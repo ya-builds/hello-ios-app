@@ -22,8 +22,9 @@ struct LinkItem: Identifiable, Codable, Equatable {
     var isArchived: Bool?
     var doneAt: Date?
     var skippedAt: Date?
+    var isOptional: Bool?
 
-    init(id: UUID = UUID(), title: String, urlString: String, isPinned: Bool = false, lastOpenedAt: Date? = nil, category: String? = "勉強", tags: [String]? = nil, checkTiming: String? = nil, lastCheckedAt: Date? = nil, pageZoom: Double? = nil, memo: String? = nil, isLinkBroken: Bool? = nil, createdAt: Date? = nil, isArchived: Bool? = nil, doneAt: Date? = nil, skippedAt: Date? = nil) {
+    init(id: UUID = UUID(), title: String, urlString: String, isPinned: Bool = false, lastOpenedAt: Date? = nil, category: String? = "勉強", tags: [String]? = nil, checkTiming: String? = nil, lastCheckedAt: Date? = nil, pageZoom: Double? = nil, memo: String? = nil, isLinkBroken: Bool? = nil, createdAt: Date? = nil, isArchived: Bool? = nil, doneAt: Date? = nil, skippedAt: Date? = nil, isOptional: Bool? = nil) {
         self.id = id
         self.title = title
         self.urlString = urlString
@@ -40,6 +41,7 @@ struct LinkItem: Identifiable, Codable, Equatable {
         self.isArchived = isArchived
         self.doneAt = doneAt
         self.skippedAt = skippedAt
+        self.isOptional = isOptional
     }
 
     var tagNames: [String] {
@@ -55,6 +57,7 @@ struct LinkItem: Identifiable, Codable, Equatable {
     var categoryName: String { tagNames.first ?? "未分類" }
     var isDoneToday: Bool { doneAt.map { Calendar.current.isDateInToday($0) } ?? false }
     var isSkippedToday: Bool { skippedAt.map { Calendar.current.isDateInToday($0) } ?? false }
+    var isOptionalSite: Bool { isOptional == true }
 
     var url: URL? { URL(string: urlString) }
     var host: String { url?.host ?? urlString }
@@ -107,6 +110,7 @@ struct DayRecord: Codable, Equatable {
     var targetCount: Int
     var hasSkipped: Bool
     var memo: String? = nil
+    var bonusCount: Int? = nil
 }
 
 @MainActor
@@ -247,6 +251,11 @@ final class LinkStore: ObservableObject {
         guard let index = items.firstIndex(where: { $0.id == item.id }) else { return }
         items[index].skippedAt = skipped ? Date() : nil
         if skipped { items[index].doneAt = nil }
+    }
+
+    func setOptional(_ item: LinkItem, _ optional: Bool) {
+        guard let index = items.firstIndex(where: { $0.id == item.id }) else { return }
+        items[index].isOptional = optional
     }
 
     func upsert(_ item: LinkItem) {
@@ -1028,6 +1037,7 @@ struct ContentView: View {
     private var bearProgressBar: some View {
         let targets = badgeTargetItems
         let done = targets.filter(\.isDoneToday).count
+        let bonusDone = optionalTargetItems.filter(\.isDoneToday).count
         let progress = targets.isEmpty ? 0 : Double(done) / Double(targets.count)
         let allDone = !targets.isEmpty && done == targets.count
         return HStack(spacing: 8) {
@@ -1053,7 +1063,7 @@ struct ContentView: View {
             VStack(alignment: .leading, spacing: 0) {
                 Text(allDone ? "\(characterName)：やったね！" : "\(characterName)：\(bearDailyPhrase)")
                     .font(.caption2).lineLimit(1)
-                Text(targets.isEmpty ? "今日の対象なし" : "\(done)/\(targets.count) 済み")
+                Text((targets.isEmpty ? "今日の対象なし" : "\(done)/\(targets.count) 済み") + (bonusDone > 0 ? "・ボーナス\(bonusDone)" : ""))
                     .font(.caption2).foregroundStyle(.secondary)
             }
             .frame(width: 132, alignment: .leading)
@@ -1078,6 +1088,12 @@ struct ContentView: View {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.28) { bearBounce = false }
             }
             previousDoneCount = new
+        }
+        .onChange(of: bonusDone) { old, new in
+            if new > old {
+                bearBounce = true
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.28) { bearBounce = false }
+            }
         }
         .onAppear { previousDoneCount = done }
     }
@@ -1245,6 +1261,11 @@ struct ContentView: View {
             store.setSkippedToday(item, !item.isSkippedToday)
         } label: {
             Label(item.isSkippedToday ? "やらない解除" : "今日はやらない", systemImage: item.isSkippedToday ? "arrow.uturn.backward" : "moon.fill")
+        }
+        Button {
+            store.setOptional(item, !item.isOptionalSite)
+        } label: {
+            Label(item.isOptionalSite ? "任意を外す" : "任意サイトにする", systemImage: item.isOptionalSite ? "star.slash" : "star")
         }
         Button {
             requestCheck(item)
@@ -1665,7 +1686,17 @@ struct ContentView: View {
     private var badgeTargetItems: [LinkItem] {
         guard let target = todayBadgeTarget else { return [] }
         return store.items.filter { item in
-            item.isArchived != true &&
+            item.isArchived != true && !item.isOptionalSite &&
+            (target == "すべて" || item.tagNames.contains(target))
+        }
+    }
+
+    /// Optional sites in today's target scope: excluded from badge/completion/record
+    /// targets, but finishing one counts as a bonus.
+    private var optionalTargetItems: [LinkItem] {
+        guard let target = todayBadgeTarget else { return [] }
+        return store.items.filter { item in
+            item.isArchived != true && item.isOptionalSite &&
             (target == "すべて" || item.tagNames.contains(target))
         }
     }
@@ -1709,7 +1740,8 @@ struct ContentView: View {
             doneCount: targets.filter(\.isDoneToday).count,
             targetCount: targets.count,
             hasSkipped: targets.contains(where: \.isSkippedToday),
-            memo: dayRecords[key]?.memo
+            memo: dayRecords[key]?.memo,
+            bonusCount: optionalTargetItems.filter(\.isDoneToday).count
         )
         guard dayRecords[key] != record else { return }
         dayRecords[key] = record
@@ -2117,11 +2149,12 @@ struct RecordCalendarView: View {
 
     private var selectedText: String {
         let dateText = selectedDate.formatted(.dateTime.month().day())
-        guard let record = record(for: selectedDate), record.targetCount > 0 else {
+        guard let record = record(for: selectedDate), record.targetCount > 0 || (record.bonusCount ?? 0) > 0 else {
             return "\(dateText)：記録なし"
         }
-        var text = "\(dateText)：\(record.targetCount)件中\(record.doneCount)件済み"
+        var text = record.targetCount > 0 ? "\(dateText)：\(record.targetCount)件中\(record.doneCount)件済み" : "\(dateText)：対象なし"
         if record.hasSkipped { text += "・今日はやらないあり" }
+        if (record.bonusCount ?? 0) > 0 { text += "・任意ボーナス\(record.bonusCount ?? 0)件" }
         return text
     }
 
@@ -2139,19 +2172,26 @@ struct RecordCalendarView: View {
         records.values.filter { $0.targetCount > 0 && $0.doneCount >= $0.targetCount && !$0.hasSkipped }.count
     }
 
+    private var bonusCount: Int {
+        records.values.reduce(0) { $0 + ($1.bonusCount ?? 0) }
+    }
+
+    /// Room decorations and collection cards advance with stamps plus optional bonuses.
+    private var roomProgress: Int { stampCount + bonusCount }
+
     private var bearRoom: some View {
         HStack(spacing: 10) {
-            BearFigure(themeColor: themeColor, happy: stampCount > 0, accessory: accessory, scarfColor: scarfColor, sleeping: stampCount == 0, character: character)
+            BearFigure(themeColor: themeColor, happy: roomProgress > 0, accessory: accessory, scarfColor: scarfColor, sleeping: roomProgress == 0, character: character)
             VStack(alignment: .leading, spacing: 2) {
                 Text("\(bearName)の部屋").font(.subheadline.weight(.semibold))
-                Text("スタンプ \(stampCount)こ").font(.caption).foregroundStyle(.secondary)
+                Text("スタンプ \(stampCount)こ" + (bonusCount > 0 ? "・ボーナス \(bonusCount)こ" : "")).font(.caption).foregroundStyle(.secondary)
             }
             Spacer()
-            if stampCount >= 1 { Image(systemName: "book.fill").foregroundStyle(themeColor) }
-            if stampCount >= 3 { Image(systemName: "sofa.fill").foregroundStyle(.brown) }
-            if stampCount >= 5 { Image(systemName: "camera.macro").foregroundStyle(.pink) }
-            if stampCount >= 10 { Image(systemName: "lamp.desk.fill").foregroundStyle(.orange) }
-            if stampCount >= 20 { Image(systemName: "star.fill").foregroundStyle(.yellow) }
+            if roomProgress >= 1 { Image(systemName: "book.fill").foregroundStyle(themeColor) }
+            if roomProgress >= 3 { Image(systemName: "sofa.fill").foregroundStyle(.brown) }
+            if roomProgress >= 5 { Image(systemName: "camera.macro").foregroundStyle(.pink) }
+            if roomProgress >= 10 { Image(systemName: "lamp.desk.fill").foregroundStyle(.orange) }
+            if roomProgress >= 20 { Image(systemName: "star.fill").foregroundStyle(.yellow) }
         }
         .padding(10)
         .background(themeColor.opacity(0.10), in: RoundedRectangle(cornerRadius: 12))
@@ -2163,14 +2203,14 @@ struct RecordCalendarView: View {
             Text("コレクションカード").font(.caption).foregroundStyle(.secondary)
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 8) {
-                    ForEach(0..<max(1, min(stampCount, 24)), id: \.self) { i in
+                    ForEach(0..<max(1, min(roomProgress, 24)), id: \.self) { i in
                         VStack(spacing: 3) {
                             Image(systemName: symbols[i % symbols.count]).foregroundStyle(themeColor)
                             Text("\(i + 1)").font(.caption2).foregroundStyle(.secondary)
                         }
                         .frame(width: 42, height: 52)
                         .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
-                        .opacity(stampCount == 0 ? 0.35 : 1)
+                        .opacity(roomProgress == 0 ? 0.35 : 1)
                     }
                 }
             }
@@ -2332,6 +2372,14 @@ struct LinkRow: View {
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
+                    if item.isOptionalSite {
+                        Text("任意")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.orange)
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1)
+                            .background(Color.orange.opacity(0.15), in: Capsule())
+                    }
                 }
                 if !item.tagNames.isEmpty { TagNamesText(tags: item.tagNames, tagColors: tagColors) }
                 Text("確認: " + timingLabel).font(.caption2).foregroundStyle(.secondary)
@@ -2406,6 +2454,14 @@ struct LinkCard: View {
                 if item.isPinned {
                     Image(systemName: "pin.fill")
                         .foregroundStyle(.secondary)
+                }
+                if item.isOptionalSite {
+                    Text("任意")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.orange)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1)
+                        .background(Color.orange.opacity(0.15), in: Capsule())
                 }
                 Image(systemName: "chevron.right")
                     .font(.caption.weight(.semibold))
@@ -2491,6 +2547,7 @@ struct LinkEditView: View {
     @State private var memo: String
     @State private var urlString: String
     @State private var isPinned: Bool
+    @State private var isOptional: Bool
     @State private var selectedTags: Set<String>
     @State private var checkTimingRaw: String
     @State private var newTag = ""
@@ -2506,6 +2563,7 @@ struct LinkEditView: View {
         _memo = State(initialValue: item?.memo ?? "")
         _urlString = State(initialValue: item?.urlString ?? "")
         _isPinned = State(initialValue: item?.isPinned ?? false)
+        _isOptional = State(initialValue: item?.isOptionalSite ?? false)
         _selectedTags = State(initialValue: Set(item?.tagNames ?? [categories.first ?? "勉強"]))
         _checkTimingRaw = State(initialValue: item?.checkTiming ?? "inherit")
     }
@@ -2573,6 +2631,10 @@ struct LinkEditView: View {
                 }
                 Section {
                     Toggle("上に固定", isOn: $isPinned)
+                    Toggle("任意サイト", isOn: $isOptional)
+                    Text("任意サイトはバッジ・完了判定・記録の対象に入りません。済みにするとボーナスになります。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                 }
                 if let errorMessage {
                     Section {
@@ -2634,7 +2696,8 @@ struct LinkEditView: View {
                 createdAt: original?.createdAt ?? Date(),
                 isArchived: original?.isArchived,
                 doneAt: original?.doneAt,
-                skippedAt: original?.skippedAt
+                skippedAt: original?.skippedAt,
+                isOptional: isOptional
         ))
         dismiss()
     }
