@@ -472,6 +472,8 @@ struct ContentView: View {
     @AppStorage("pocketLink.fontStyle") private var fontStyleRaw = "standard"
     @AppStorage("pocketLink.character") private var characterRaw = "bear"
     @AppStorage("pocketLink.characterNames") private var characterNamesRaw = "{}"
+    @AppStorage("pocketLink.characterDisplayMode") private var characterDisplayModeRaw = "large"
+    @AppStorage("pocketLink.roomBackgroundMode") private var roomBackgroundModeRaw = "strong"
     @Environment(\.scenePhase) private var scenePhase
     @State private var pendingIndividualCheckIDs: Set<UUID> = []
     @State private var successfulCheckIDs: Set<UUID> = []
@@ -563,7 +565,15 @@ struct ContentView: View {
 
     var body: some View {
         NavigationStack {
-            VStack(spacing: 0) {
+            ZStack {
+                if roomBackgroundModeRaw != "none" {
+                    RoomBackground(themeColor: themeColor, room: headerRoomProgress, fullScreen: true)
+                        .ignoresSafeArea()
+                    if roomBackgroundModeRaw == "light" {
+                        Color(.systemBackground).opacity(0.55).ignoresSafeArea()
+                    }
+                }
+                VStack(spacing: 0) {
                 bearProgressBar
                 categoryBar
                 searchRow
@@ -584,6 +594,7 @@ struct ContentView: View {
                     listView
                 } else {
                     cardView
+                }
                 }
                 }
             }
@@ -983,6 +994,19 @@ struct ContentView: View {
                             Text("大").tag(1.15)
                             Text("特大").tag(1.3)
                         }
+                        Picker("キャラクター表示", selection: $characterDisplayModeRaw) {
+                            Text("大きく表示").tag("large")
+                            Text("小さく表示").tag("small")
+                            Text("表示しない").tag("hidden")
+                        }
+                        Picker("部屋の背景", selection: $roomBackgroundModeRaw) {
+                            Text("しっかり").tag("strong")
+                            Text("うすく").tag("light")
+                            Text("なし").tag("none")
+                        }
+                        Button { closeSettingsThen { bearNameText = characterName; showingCharacter = true } } label: {
+                            Label("キャラクター設定・プレビュー", systemImage: "pawprint.fill")
+                        }
                         Toggle("スワイプ左右を入れ替え", isOn: $swipeSwapped)
                         Toggle("今日は済みを下へ移動", isOn: $moveDoneToBottom)
                         Toggle("Wi-Fi先読み", isOn: $wifiPrefetch)
@@ -1121,15 +1145,38 @@ struct ContentView: View {
     private var characterSheet: some View {
         NavigationStack {
             Form {
-                Section {
-                    HStack(spacing: 12) {
-                        BearFigure(themeColor: themeColor, happy: true, accessory: bearAccessory, scarfColor: bearScarfColor, sleeping: false, character: characterRaw)
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(characterName).font(.headline)
-                            Text(bearDailyPhrase).font(.caption).foregroundStyle(.secondary)
-                                .fixedSize(horizontal: false, vertical: true)
+                Section("プレビュー") {
+                    ZStack(alignment: .bottomLeading) {
+                        RoomBackground(themeColor: themeColor, room: headerRoomProgress)
+                        HStack(alignment: .bottom, spacing: 12) {
+                            CharacterPortrait(themeColor: themeColor, happy: true, accessory: bearAccessory, scarfColor: bearScarfColor, sleeping: false, character: characterRaw, size: characterDisplayModeRaw == "small" ? 72 : 118)
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(characterName).font(.headline).foregroundStyle(Color(red: 0.30, green: 0.20, blue: 0.12))
+                                Text(bearDailyPhrase).font(.caption).foregroundStyle(Color(red: 0.38, green: 0.28, blue: 0.18))
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                            .padding(8)
+                            .background(Color.white.opacity(0.88), in: RoundedRectangle(cornerRadius: 12))
+                            Spacer(minLength: 0)
                         }
+                        .padding(12)
                     }
+                    .frame(height: characterDisplayModeRaw == "small" ? 112 : 168)
+                    .listRowInsets(EdgeInsets(top: 8, leading: 12, bottom: 8, trailing: 12))
+                    Picker("一覧での表示", selection: $characterDisplayModeRaw) {
+                        Text("大きく表示").tag("large")
+                        Text("小さく表示").tag("small")
+                        Text("表示しない").tag("hidden")
+                    }
+                    .pickerStyle(.segmented)
+                    Picker("部屋の背景", selection: $roomBackgroundModeRaw) {
+                        Text("しっかり").tag("strong")
+                        Text("うすく").tag("light")
+                        Text("なし").tag("none")
+                    }
+                    .pickerStyle(.segmented)
+                }
+                Section {
                     HStack(spacing: 8) {
                         TextField("名前", text: $bearNameText)
                         Button("保存") {
@@ -1214,120 +1261,78 @@ struct ContentView: View {
         let progress = targets.isEmpty ? 0 : Double(done) / Double(targets.count)
         let allDone = !targets.isEmpty && done == targets.count
         let room = headerRoomProgress
-        return HStack(spacing: 10) {
-            BearFigure(themeColor: themeColor, happy: allDone, accessory: bearAccessory, scarfColor: bearScarfColor, sleeping: allDone || (!targets.isEmpty && targets.allSatisfy(\.isSkippedToday)), character: characterRaw)
-                .scaleEffect(1.9)
-                .frame(width: 62, height: 62)
-                .offset(y: bearBounce ? -6 : 0)
-                .animation(.spring(response: 0.28, dampingFraction: 0.45), value: bearBounce)
-                .contentShape(Rectangle())
-                .onTapGesture { bearNameText = characterName; showingCharacter = true }
-                .accessibilityLabel("キャラクター設定を開く")
-            VStack(alignment: .leading, spacing: 5) {
-                Text(allDone ? "\(characterName)：やったね！" : "\(characterName)：\(bearDailyPhrase)")
-                    .font(.subheadline.weight(.medium))
-                    .lineLimit(2)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .layoutPriority(1)
-                GeometryReader { geo in
-                    ZStack(alignment: .leading) {
-                        Capsule().fill(Color.secondary.opacity(0.18)).frame(height: 7)
-                        Capsule().fill(themeColor.opacity(0.65)).frame(width: max(7, geo.size.width * progress), height: 7)
-                        ForEach(0..<4, id: \.self) { i in
-                            Image(systemName: characterSymbol)
-                                .font(.system(size: 7))
-                                .foregroundStyle(themeColor.opacity(progress >= Double(i + 1) / 4 ? 0.85 : 0.25))
-                                .offset(x: geo.size.width * Double(i + 1) / 4 - 4, y: i.isMultiple(of: 2) ? 8 : -8)
+        let isSmall = characterDisplayModeRaw == "small"
+        let ink = Color(red: 0.30, green: 0.20, blue: 0.12)
+        return Group {
+            if characterDisplayModeRaw != "hidden" {
+                ZStack(alignment: .bottomLeading) {
+                    if roomBackgroundModeRaw == "none" {
+                        RoomBackground(themeColor: themeColor, room: room)
+                    }
+                    HStack(alignment: .bottom, spacing: 12) {
+                        CharacterPortrait(themeColor: themeColor, happy: allDone, accessory: bearAccessory, scarfColor: bearScarfColor, sleeping: allDone || (!targets.isEmpty && targets.allSatisfy(\.isSkippedToday)), character: characterRaw, size: isSmall ? 68 : 124)
+                            .offset(y: bearBounce ? -7 : 0)
+                            .animation(.spring(response: 0.28, dampingFraction: 0.45), value: bearBounce)
+                            .contentShape(Rectangle())
+                            .onTapGesture { bearNameText = characterName; showingCharacter = true }
+                            .accessibilityLabel("キャラクター設定を開く")
+                        VStack(alignment: .leading, spacing: isSmall ? 4 : 7) {
+                            Text(allDone ? "\(characterName)：やったね！" : "\(characterName)：\(bearDailyPhrase)")
+                                .font(isSmall ? .caption.weight(.semibold) : .subheadline.weight(.semibold))
+                                .foregroundStyle(ink)
+                                .lineLimit(2)
+                                .fixedSize(horizontal: false, vertical: true)
+                                .padding(.horizontal, 9)
+                                .padding(.vertical, 6)
+                                .background(Color.white.opacity(0.90), in: RoundedRectangle(cornerRadius: 12))
+                            GeometryReader { geo in
+                                ZStack(alignment: .leading) {
+                                    Capsule().fill(Color.white.opacity(0.75)).frame(height: 9)
+                                    Capsule().fill(themeColor).frame(width: max(9, geo.size.width * progress), height: 9)
+                                    ForEach(0..<4, id: \.self) { i in
+                                        Image(systemName: characterSymbol)
+                                            .font(.system(size: 8, weight: .bold))
+                                            .foregroundStyle(progress >= Double(i + 1) / 4 ? themeColor : Color.brown.opacity(0.35))
+                                            .offset(x: geo.size.width * Double(i + 1) / 4 - 5, y: i.isMultiple(of: 2) ? 10 : -10)
+                                    }
+                                }
+                                .frame(height: 24)
+                            }
+                            .frame(height: 24)
+                            HStack(spacing: 6) {
+                                Text(targets.isEmpty ? "今日の対象なし" : "\(done)/\(targets.count) 済み")
+                                    .font(.caption.weight(.bold))
+                                    .foregroundStyle(ink)
+                                    .padding(.horizontal, 7)
+                                    .padding(.vertical, 3)
+                                    .background(Color.white.opacity(0.85), in: Capsule())
+                                if bonusDone > 0 {
+                                    Text("ボーナス\(bonusDone)")
+                                        .font(.caption2.weight(.bold)).foregroundStyle(ink)
+                                        .padding(.horizontal, 7).padding(.vertical, 3)
+                                        .background(Color.yellow.opacity(0.75), in: Capsule())
+                                }
+                                Spacer(minLength: 0)
+                                if allDone {
+                                    Label("済", systemImage: "pawprint.fill")
+                                        .font(.caption.weight(.bold))
+                                        .foregroundStyle(Color.red.opacity(0.85))
+                                        .rotationEffect(.degrees(-8))
+                                }
+                            }
                         }
+                        .padding(.bottom, isSmall ? 2 : 8)
                     }
-                    .frame(height: 22)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, isSmall ? 8 : 12)
                 }
-                .frame(height: 22)
-                HStack(spacing: 6) {
-                    Text(targets.isEmpty ? "今日の対象なし" : "\(done)/\(targets.count) 済み")
-                        .font(.caption.weight(.semibold))
-                    if bonusDone > 0 {
-                        Text("ボーナス\(bonusDone)").font(.caption2).foregroundStyle(.secondary)
-                    }
-                    Spacer(minLength: 0)
-                    if allDone {
-                        Label("済", systemImage: "pawprint.fill")
-                            .font(.caption.weight(.bold))
-                            .foregroundStyle(Color.red.opacity(0.8))
-                            .rotationEffect(.degrees(-8))
-                    }
-                }
+                .frame(height: isSmall ? 104 : 172)
+                .padding(.horizontal, roomBackgroundModeRaw == "none" ? 12 : 2)
+                .padding(.top, 6)
+                .padding(.bottom, 4)
+                .shadow(color: roomBackgroundModeRaw == "none" ? Color.brown.opacity(0.18) : .clear, radius: 6, y: 2)
             }
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 8)
-        .background {
-            ZStack {
-                RoundedRectangle(cornerRadius: 16).fill(themeColor.opacity(0.10))
-                VStack(spacing: 0) {
-                    Spacer()
-                    Rectangle().fill(Color.brown.opacity(0.16)).frame(height: 20)
-                }
-                .clipShape(RoundedRectangle(cornerRadius: 16))
-                // window
-                VStack(spacing: 0) {
-                    HStack(spacing: 0) {
-                        Spacer()
-                        ZStack {
-                            RoundedRectangle(cornerRadius: 4).fill(Color.blue.opacity(0.14))
-                            Rectangle().fill(Color.white.opacity(0.55)).frame(width: 2)
-                            Rectangle().fill(Color.white.opacity(0.55)).frame(height: 2)
-                        }
-                        .frame(width: 34, height: 30)
-                        .overlay(RoundedRectangle(cornerRadius: 4).stroke(Color.brown.opacity(0.35), lineWidth: 2))
-                        .padding(.top, 8)
-                        .padding(.trailing, 14)
-                    }
-                    Spacer()
-                }
-                // bookshelf
-                VStack(spacing: 0) {
-                    Spacer()
-                    HStack(alignment: .bottom, spacing: 2) {
-                        ForEach(0..<5, id: \.self) { i in
-                            RoundedRectangle(cornerRadius: 1)
-                                .fill([Color.red, .blue, .green, .orange, .purple][i].opacity(room >= 1 ? 0.55 : 0.18))
-                                .frame(width: 5, height: CGFloat(14 + (i % 3) * 3))
-                        }
-                    }
-                    .padding(.leading, 10)
-                    Rectangle().fill(Color.brown.opacity(0.40)).frame(width: 44, height: 3)
-                        .padding(.leading, 6)
-                        .padding(.bottom, 14)
-                    HStack { Spacer() }
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                // decorations grow with stamps + bonuses
-                VStack(spacing: 0) {
-                    HStack(spacing: 8) {
-                        if room >= 5 { Image(systemName: "camera.macro").foregroundStyle(.pink) }
-                        if room >= 10 { Image(systemName: "lamp.desk.fill").foregroundStyle(.orange) }
-                        if room >= 20 { Image(systemName: "star.fill").foregroundStyle(.yellow) }
-                        Spacer()
-                    }
-                    .font(.system(size: 12))
-                    .padding(.top, 8)
-                    .padding(.leading, 74)
-                    Spacer()
-                    HStack(spacing: 8) {
-                        Spacer()
-                        if room >= 3 { Image(systemName: "sofa.fill").foregroundStyle(.brown.opacity(0.65)) }
-                        if room >= 1 { Image(systemName: "book.fill").foregroundStyle(themeColor.opacity(0.7)) }
-                    }
-                    .font(.system(size: 12))
-                    .padding(.trailing, 12)
-                    .padding(.bottom, 6)
-                }
-            }
-        }
-        .padding(.horizontal)
-        .padding(.top, 4)
-        .padding(.bottom, 2)
         .onChange(of: done) { old, new in
             if let previousDoneCount, new > previousDoneCount {
                 bearBounce = true
@@ -1462,6 +1467,13 @@ struct ContentView: View {
                     LinkRow(item: item, isChecking: browserSession.checkingIDs.contains(item.id), isSimple: displayMode == .simple, timingLabel: (item.checkTiming.flatMap(CheckTiming.init(rawValue:)) ?? globalCheckTiming).label, tagColors: store.tagColors) { requestCheck(item) }
                 }
                 .buttonStyle(.plain)
+                .listRowBackground(
+                    RoundedRectangle(cornerRadius: 14)
+                        .fill(Color(.secondarySystemBackground).opacity(roomBackgroundModeRaw == "none" ? 0 : 0.94))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 2)
+                )
+                .listRowSeparator(roomBackgroundModeRaw == "none" ? .automatic : .hidden)
                 .contextMenu { itemMenu(item) }
                 .swipeActions(edge: .leading, allowsFullSwipe: true) {
                     swipeButton(item, rightward: true)
@@ -1482,6 +1494,7 @@ struct ContentView: View {
             }
         }
         .listStyle(.plain)
+        .scrollContentBackground(.hidden)
         .contentMargins(.top, 0, for: .scrollContent)
     }
 
@@ -2310,6 +2323,200 @@ struct ShareSheet: UIViewControllerRepresentable {
 
 
 
+
+/// Room backdrop that is always visible (no setting needed), in light and dark mode.
+struct RoomBackground: View {
+    let themeColor: Color
+    var room: Int = 0
+    var fullScreen: Bool = false
+    var body: some View {
+        GeometryReader { geo in
+            let w = geo.size.width
+            let h = geo.size.height
+            ZStack {
+                // wall
+                LinearGradient(colors: [Color(red: 1.0, green: 0.94, blue: 0.82), Color(red: 0.99, green: 0.87, blue: 0.72)], startPoint: .top, endPoint: .bottom)
+                // wallpaper dots
+                ForEach(0..<7, id: \.self) { row in
+                    ForEach(0..<10, id: \.self) { col in
+                        Circle().fill(themeColor.opacity(0.10))
+                            .frame(width: 5, height: 5)
+                            .position(x: CGFloat(col) * w / 9 + (row.isMultiple(of: 2) ? 8 : 22), y: CGFloat(row) * h / 8 + 12)
+                    }
+                }
+                // garland
+                ForEach(0..<7, id: \.self) { i in
+                    Image(systemName: "triangle.fill")
+                        .font(.system(size: 11))
+                        .foregroundStyle([Color.pink, .orange, .yellow, .green, .teal, .blue, .purple][i].opacity(0.85))
+                        .rotationEffect(.degrees(180))
+                        .position(x: w * CGFloat(i + 1) / 8, y: 12 + (i.isMultiple(of: 2) ? 0 : 5))
+                }
+                // window with curtains
+                ZStack {
+                    RoundedRectangle(cornerRadius: 8).fill(Color(red: 0.62, green: 0.85, blue: 0.97))
+                    Circle().fill(Color.yellow.opacity(0.95)).frame(width: 20, height: 20).offset(x: -16, y: -14)
+                    Ellipse().fill(Color.white.opacity(0.95)).frame(width: 34, height: 14).offset(x: 12, y: 8)
+                    Ellipse().fill(Color.white.opacity(0.9)).frame(width: 24, height: 11).offset(x: -14, y: 16)
+                    Rectangle().fill(Color.white).frame(width: 3)
+                    Rectangle().fill(Color.white).frame(height: 3)
+                    HStack {
+                        Rectangle().fill(Color.pink.opacity(0.85)).frame(width: 12)
+                        Spacer()
+                        Rectangle().fill(Color.pink.opacity(0.85)).frame(width: 12)
+                    }
+                }
+                .frame(width: 82, height: 68)
+                .clipShape(RoundedRectangle(cornerRadius: 8))
+                .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color(red: 0.55, green: 0.36, blue: 0.20), lineWidth: 4))
+                .position(x: w - 58, y: fullScreen ? 150 : 52)
+                // floor
+                VStack(spacing: 0) {
+                    Spacer()
+                    Rectangle().fill(Color(red: 0.98, green: 0.90, blue: 0.76)).frame(height: 5)
+                    ZStack {
+                        LinearGradient(colors: [Color(red: 0.80, green: 0.58, blue: 0.38), Color(red: 0.66, green: 0.44, blue: 0.27)], startPoint: .top, endPoint: .bottom)
+                        VStack(spacing: 0) {
+                            ForEach(0..<3, id: \.self) { _ in
+                                Spacer()
+                                Rectangle().fill(Color.brown.opacity(0.35)).frame(height: 1.5)
+                            }
+                        }
+                    }
+                    .frame(height: max(34, h * 0.27))
+                }
+                // rug
+                Ellipse().fill(themeColor.opacity(0.35))
+                    .frame(width: w * 0.55, height: 30)
+                    .overlay(Ellipse().stroke(Color.white.opacity(0.65), lineWidth: 3))
+                    .position(x: w * 0.42, y: h - 20)
+                // bookshelf (always visible)
+                VStack(spacing: 2) {
+                    HStack(alignment: .bottom, spacing: 2) {
+                        ForEach(0..<6, id: \.self) { i in
+                            RoundedRectangle(cornerRadius: 1.5)
+                                .fill([Color.red, .orange, .yellow, .green, .teal, .purple][i].opacity(0.9))
+                                .frame(width: 7, height: CGFloat(24 + (i % 3) * 6))
+                        }
+                    }
+                    Rectangle().fill(Color(red: 0.45, green: 0.28, blue: 0.15)).frame(width: 62, height: 5)
+                    HStack(alignment: .bottom, spacing: 2) {
+                        ForEach(0..<5, id: \.self) { i in
+                            RoundedRectangle(cornerRadius: 1.5)
+                                .fill([Color.blue, .pink, .green, .orange, .teal][i].opacity(0.9))
+                                .frame(width: 7, height: CGFloat(20 + (i % 2) * 7))
+                        }
+                    }
+                    Rectangle().fill(Color(red: 0.45, green: 0.28, blue: 0.15)).frame(width: 62, height: 5)
+                }
+                .padding(5)
+                .background(Color(red: 0.62, green: 0.42, blue: 0.24).opacity(0.9), in: RoundedRectangle(cornerRadius: 6))
+                .position(x: w - 42, y: fullScreen ? h - 110 : h - 52)
+                // plant (always) and growing decorations
+                Image(systemName: "leaf.fill").font(.system(size: 22)).foregroundStyle(.green)
+                    .position(x: 24, y: h - 42)
+                if room >= 3 {
+                    Image(systemName: "sofa.fill").font(.system(size: 26)).foregroundStyle(Color(red: 0.72, green: 0.45, blue: 0.35))
+                        .position(x: w - 104, y: h - 30)
+                }
+                if room >= 5 {
+                    Image(systemName: "camera.macro").font(.system(size: 20)).foregroundStyle(.pink)
+                        .position(x: w - 104, y: 92)
+                }
+                if room >= 10 {
+                    Image(systemName: "lamp.desk.fill").font(.system(size: 24)).foregroundStyle(.orange)
+                        .position(x: 30, y: 52)
+                }
+                if room >= 20 {
+                    Image(systemName: "star.fill").font(.system(size: 22)).foregroundStyle(.yellow)
+                        .position(x: w * 0.5, y: 34)
+                }
+            }
+        }
+        .clipShape(RoundedRectangle(cornerRadius: fullScreen ? 0 : 20))
+        .overlay {
+            if !fullScreen {
+                RoundedRectangle(cornerRadius: 20).stroke(Color(red: 0.55, green: 0.36, blue: 0.20).opacity(0.45), lineWidth: 2)
+            }
+        }
+        .accessibilityHidden(true)
+    }
+}
+
+/// Large cute character portrait. The bear uses the app-icon artwork;
+/// other characters use the drawn figure at a large size.
+struct CharacterPortrait: View {
+    let themeColor: Color
+    let happy: Bool
+    var accessory: String = "season"
+    var scarfColor: Color = .teal
+    var sleeping: Bool = false
+    var character: String = "bear"
+    var size: CGFloat = 118
+    private var month: Int { Calendar.current.component(.month, from: Date()) }
+    var body: some View {
+        ZStack(alignment: .topTrailing) {
+            if character == "bear", let image = BearPortraitImage.image {
+                Image(uiImage: image)
+                    .resizable()
+                    .scaledToFill()
+                    .frame(width: size * 0.86, height: size)
+                    .clipShape(RoundedRectangle(cornerRadius: 24))
+                    .overlay(RoundedRectangle(cornerRadius: 24).stroke(Color.white.opacity(0.9), lineWidth: 3))
+                    .shadow(color: Color.brown.opacity(0.30), radius: 5, y: 3)
+            } else {
+                ZStack {
+                    Circle().fill(Color.white.opacity(0.88))
+                    Circle().stroke(themeColor.opacity(0.55), lineWidth: 3)
+                    BearFigure(themeColor: themeColor, happy: happy, accessory: accessory, scarfColor: scarfColor, sleeping: sleeping, character: character)
+                        .scaleEffect(size / 46)
+                }
+                .frame(width: size, height: size)
+                .shadow(color: Color.brown.opacity(0.25), radius: 5, y: 3)
+            }
+            accessoryBadge
+            if happy {
+                Image(systemName: "heart.fill").font(.system(size: 18)).foregroundStyle(.pink)
+                    .offset(x: 4, y: -4)
+            }
+            if sleeping {
+                Text("Zzz").font(.system(size: 15, weight: .bold)).foregroundStyle(Color(red: 0.35, green: 0.30, blue: 0.55))
+                    .offset(x: 6, y: -6)
+            }
+        }
+        .frame(width: size, height: size)
+        .accessibilityHidden(true)
+    }
+    @ViewBuilder private var accessoryBadge: some View {
+        // Reflect dress-up choices on the portrait too, so preview changes are visible.
+        switch accessory {
+        case "hat":
+            Image(systemName: "graduationcap.fill").font(.system(size: 24)).foregroundStyle(themeColor).offset(x: -size * 0.55, y: -4)
+        case "flower":
+            Image(systemName: "camera.macro").font(.system(size: 22)).foregroundStyle(.pink).offset(x: 2, y: 6)
+        case "scarf":
+            Capsule().fill(scarfColor).frame(width: size * 0.55, height: 13)
+                .overlay(Capsule().stroke(Color.white.opacity(0.7), lineWidth: 2))
+                .offset(x: -size * 0.22, y: size * 0.62)
+        case "none":
+            EmptyView()
+        default:
+            switch month {
+            case 12, 1, 2:
+                Capsule().fill(scarfColor).frame(width: size * 0.55, height: 13)
+                    .overlay(Capsule().stroke(Color.white.opacity(0.7), lineWidth: 2))
+                    .offset(x: -size * 0.22, y: size * 0.62)
+            case 3, 4, 5:
+                Image(systemName: "camera.macro").font(.system(size: 20)).foregroundStyle(.pink).offset(x: 2, y: 6)
+            case 6, 7, 8:
+                Image(systemName: "leaf.fill").font(.system(size: 20)).foregroundStyle(.green).offset(x: 2, y: 6)
+            default:
+                Image(systemName: "leaf.fill").font(.system(size: 20)).foregroundStyle(.orange).offset(x: 2, y: 6)
+            }
+        }
+    }
+}
+
 struct BearFigure: View {
     let themeColor: Color
     let happy: Bool
@@ -2337,9 +2544,15 @@ struct BearFigure: View {
                 Image(systemName: "triangle.fill").font(.system(size: 11)).foregroundStyle(bodyColor).offset(x: -9, y: -11)
                 Image(systemName: "triangle.fill").font(.system(size: 11)).foregroundStyle(bodyColor).offset(x: 9, y: -11)
             } else if character == "bear" {
-                Circle().fill(bodyColor).frame(width: 11, height: 11).offset(x: -8, y: -9)
-                Circle().fill(bodyColor).frame(width: 11, height: 11).offset(x: 8, y: -9)
+                Circle().fill(bodyColor).frame(width: 12, height: 12).offset(x: -9, y: -10)
+                Circle().fill(bodyColor).frame(width: 12, height: 12).offset(x: 9, y: -10)
+                Circle().fill(Color(red: 0.98, green: 0.80, blue: 0.70)).frame(width: 6, height: 6).offset(x: -9, y: -10)
+                Circle().fill(Color(red: 0.98, green: 0.80, blue: 0.70)).frame(width: 6, height: 6).offset(x: 9, y: -10)
             }
+            Ellipse().fill(bodyColor).frame(width: 22, height: 18).offset(y: 17)
+            Ellipse().fill(Color.white.opacity(0.55)).frame(width: 13, height: 11).offset(y: 18)
+            Ellipse().fill(bodyColor).frame(width: 9, height: 6).offset(x: -9, y: 25)
+            Ellipse().fill(bodyColor).frame(width: 9, height: 6).offset(x: 9, y: 25)
             Circle().fill(bodyColor).frame(width: 26, height: 26)
             if character == "penguin" || character == "bird" {
                 Ellipse().fill(.white).frame(width: 16, height: 18).offset(y: 5)
@@ -2351,6 +2564,14 @@ struct BearFigure: View {
             Capsule().fill(.black).frame(width: 3, height: eyesOpen && !sleeping ? 3 : 1).offset(x: -6, y: -3)
             Capsule().fill(.black).frame(width: 3, height: eyesOpen && !sleeping ? 3 : 1).offset(x: 6, y: -3)
             Ellipse().fill(.black).frame(width: 5, height: 3.5).offset(y: 3)
+            Circle().fill(Color.pink.opacity(0.55)).frame(width: 6, height: 6).offset(x: -10, y: 4)
+            Circle().fill(Color.pink.opacity(0.55)).frame(width: 6, height: 6).offset(x: 10, y: 4)
+            Path { path in
+                path.addArc(center: CGPoint(x: 0, y: 4), radius: 4, startAngle: .degrees(20), endAngle: .degrees(160), clockwise: false)
+            }
+            .stroke(Color.black.opacity(0.75), lineWidth: 1.2)
+            .frame(width: 10, height: 10)
+            .offset(y: 5)
             if happy {
                 Image(systemName: "heart.fill").font(.system(size: 9)).foregroundStyle(.pink).offset(x: 14, y: -13)
             }
@@ -2359,8 +2580,8 @@ struct BearFigure: View {
                 Text("Zzz").font(.system(size: 8, weight: .bold)).foregroundStyle(.secondary).offset(x: 16, y: -14)
             }
         }
-        .frame(width: 30, height: 30)
-        .rotationEffect(.degrees(sleeping ? 18 : 0))
+        .frame(width: 34, height: 42)
+        .rotationEffect(.degrees(sleeping ? 14 : 0))
         .task {
             while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(Double.random(in: 2.5...5.5)))
@@ -2472,22 +2693,25 @@ struct RecordCalendarView: View {
     private var roomProgress: Int { stampCount + bonusCount }
 
     private var bearRoom: some View {
-        HStack(spacing: 10) {
-            BearFigure(themeColor: themeColor, happy: roomProgress > 0, accessory: accessory, scarfColor: scarfColor, sleeping: roomProgress == 0, character: character)
-            VStack(alignment: .leading, spacing: 2) {
-                Label("\(bearName)の部屋", systemImage: "house.fill").font(.headline)
-                Text("スタンプ \(stampCount)こ" + (bonusCount > 0 ? "・ボーナス \(bonusCount)こ" : "") + "／飾りが少しずつ増えるよ").font(.caption).foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
+        ZStack(alignment: .bottomLeading) {
+            RoomBackground(themeColor: themeColor, room: roomProgress)
+            HStack(alignment: .bottom, spacing: 12) {
+                CharacterPortrait(themeColor: themeColor, happy: roomProgress > 0, accessory: accessory, scarfColor: scarfColor, sleeping: roomProgress == 0, character: character, size: 104)
+                VStack(alignment: .leading, spacing: 4) {
+                    Label("\(bearName)の部屋", systemImage: "house.fill").font(.headline)
+                        .foregroundStyle(Color(red: 0.30, green: 0.20, blue: 0.12))
+                    Text("スタンプ \(stampCount)こ" + (bonusCount > 0 ? "・ボーナス \(bonusCount)こ" : "") + "／飾りが少しずつ増えるよ")
+                        .font(.caption).foregroundStyle(Color(red: 0.38, green: 0.28, blue: 0.18))
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .padding(8)
+                .background(Color.white.opacity(0.88), in: RoundedRectangle(cornerRadius: 12))
+                Spacer(minLength: 0)
             }
-            Spacer()
-            if roomProgress >= 1 { Image(systemName: "book.fill").foregroundStyle(themeColor) }
-            if roomProgress >= 3 { Image(systemName: "sofa.fill").foregroundStyle(.brown) }
-            if roomProgress >= 5 { Image(systemName: "camera.macro").foregroundStyle(.pink) }
-            if roomProgress >= 10 { Image(systemName: "lamp.desk.fill").foregroundStyle(.orange) }
-            if roomProgress >= 20 { Image(systemName: "star.fill").foregroundStyle(.yellow) }
+            .padding(12)
         }
-        .padding(10)
-        .background(themeColor.opacity(0.10), in: RoundedRectangle(cornerRadius: 12))
+        .frame(height: 148)
+        .shadow(color: Color.brown.opacity(0.18), radius: 6, y: 2)
     }
 
     private var collectionCards: some View {
@@ -2782,7 +3006,8 @@ struct LinkCard: View {
         }
         .frame(maxWidth: .infinity, minHeight: isSimple ? 92 : 132, alignment: .leading)
         .padding(14)
-        .background(.quaternary.opacity(0.55), in: RoundedRectangle(cornerRadius: 18))
+        .background(Color(.secondarySystemBackground).opacity(0.94), in: RoundedRectangle(cornerRadius: 18))
+        .shadow(color: Color.brown.opacity(0.15), radius: 4, y: 2)
         .opacity(isChecking ? 0.55 : ((item.isDoneToday || item.isSkippedToday) ? 0.5 : 1))
         .overlay {
             if isChecking { ProgressView() }
