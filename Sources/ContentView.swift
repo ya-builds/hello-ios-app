@@ -170,7 +170,9 @@ struct ContentView: View {
     @State private var browsingItem: LinkItem?
     @State private var showingImporter = false
     @State private var message: String?
+    @AppStorage("pocketLink.initialCategory") private var initialCategory = "すべて"
     @State private var selectedCategory = "すべて"
+    @State private var didApplyInitialCategory = false
     @State private var showingAddCategory = false
     @State private var newCategory = ""
 
@@ -208,6 +210,12 @@ struct ContentView: View {
                 }
             }
             .navigationTitle("ポケットリンク")
+            .onAppear {
+                if !didApplyInitialCategory {
+                    selectedCategory = (initialCategory == "すべて" || store.categories.contains(initialCategory)) ? initialCategory : "すべて"
+                    didApplyInitialCategory = true
+                }
+            }
             .searchable(text: $searchText, prompt: "検索")
             .toolbar {
                 ToolbarItemGroup(placement: .topBarTrailing) {
@@ -280,14 +288,21 @@ struct ContentView: View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 8) {
                 ForEach(["すべて"] + store.categories, id: \.self) { category in
-                    Button { selectedCategory = category } label: { Text(category) }
+                    Button { selectedCategory = category } label: { Text(initialCategory == category ? "★ " + category : category) }
                         .buttonStyle(.bordered)
                         .tint(selectedCategory == category ? .teal : .gray)
                         .contextMenu {
+                            Button {
+                                initialCategory = category
+                                selectedCategory = category
+                            } label: {
+                                Label("最初に表示する", systemImage: "star")
+                            }
                             if category != "すべて" {
                                 Button(role: .destructive) {
                                     store.deleteCategory(category)
                                     if selectedCategory == category { selectedCategory = "すべて" }
+                                    if initialCategory == category { initialCategory = "すべて" }
                                 } label: {
                                     Label("タブを削除", systemImage: "trash")
                                 }
