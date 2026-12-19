@@ -678,6 +678,9 @@ struct ContentView: View {
                 searchRow
                     .background(.regularMaterial)
             }
+            .transaction(value: characterDisplayModeRaw) { transaction in
+                transaction.animation = nil
+            }
             .navigationTitle("毎日ちょっとずつ")
             .navigationBarTitleDisplayMode(.inline)
             .tint(themeColor)
@@ -752,6 +755,36 @@ struct ContentView: View {
 
     @ToolbarContentBuilder
     private var mainToolbar: some ToolbarContent {
+                ToolbarItem(placement: .principal) {
+                    HStack(spacing: 6) {
+                        Text("毎日ちょっとずつ")
+                            .font(.headline)
+                            .lineLimit(1)
+                            .fixedSize()
+                        Button {
+                            bearNameText = characterName
+                            showingCharacter = true
+                        } label: {
+                            ZStack {
+                                RoundedRectangle(cornerRadius: 6)
+                                    .fill(isDarkAppearance ? Color(red: 0.07, green: 0.14, blue: 0.38) : Color(red: 0.35, green: 0.72, blue: 0.95))
+                                Image(systemName: isDarkAppearance ? "moon.fill" : "sun.max.fill")
+                                    .font(.system(size: 11, weight: .bold))
+                                    .foregroundStyle(.yellow)
+                                    .offset(x: -5, y: -3)
+                                Ellipse()
+                                    .fill(Color.white.opacity(isDarkAppearance ? 0.30 : 0.95))
+                                    .frame(width: 16, height: 7)
+                                    .offset(x: 5, y: 5)
+                            }
+                            .frame(width: 36, height: 28)
+                            .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color.pink.opacity(0.85), lineWidth: 2))
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("キャラクター設定を開く")
+                    }
+                }
                 ToolbarItemGroup(placement: .topBarLeading) {
                     Button { showingRecords = true } label: {
                         ZStack(alignment: .topTrailing) {
@@ -1339,20 +1372,33 @@ struct ContentView: View {
                 Section("プレビュー") {
                     ZStack(alignment: .bottomLeading) {
                         RoomBackground(themeColor: themeColor, room: headerRoomProgress)
-                        HStack(alignment: .bottom, spacing: 12) {
-                            CharacterPortrait(themeColor: themeColor, happy: true, accessory: bearAccessory, scarfColor: bearScarfColor, sleeping: previewSleeping, character: characterRaw, size: characterDisplayModeRaw == "small" ? 72 : 118)
-                            VStack(alignment: .leading, spacing: 4) {
-                                Text(characterName).font(.headline).foregroundStyle(isDarkAppearance ? Color(red: 0.96, green: 0.90, blue: 0.80) : Color(red: 0.30, green: 0.20, blue: 0.12))
-                                Text(bearDailyPhrase).font(.caption).foregroundStyle(isDarkAppearance ? Color(red: 0.88, green: 0.80, blue: 0.68) : Color(red: 0.38, green: 0.28, blue: 0.18))
-                                    .fixedSize(horizontal: false, vertical: true)
+                        if characterDisplayModeRaw == "hidden" {
+                            HStack(spacing: 8) {
+                                Image(systemName: "eye.slash")
+                                Text("一覧では表示されません")
+                                    .font(.subheadline.weight(.semibold))
+                                Spacer(minLength: 0)
                             }
-                            .padding(8)
+                            .foregroundStyle(isDarkAppearance ? Color(red: 0.96, green: 0.90, blue: 0.80) : Color(red: 0.30, green: 0.20, blue: 0.12))
+                            .padding(10)
                             .background((isDarkAppearance ? Color.black.opacity(0.62) : Color.white.opacity(0.88)), in: RoundedRectangle(cornerRadius: 12))
-                            Spacer(minLength: 0)
+                            .padding(12)
+                        } else {
+                            HStack(alignment: .bottom, spacing: 12) {
+                                CharacterPortrait(themeColor: themeColor, happy: true, accessory: bearAccessory, scarfColor: bearScarfColor, sleeping: previewSleeping, character: characterRaw, size: characterDisplayModeRaw == "small" ? 72 : 118)
+                                VStack(alignment: .leading, spacing: 4) {
+                                    Text(characterName).font(.headline).foregroundStyle(isDarkAppearance ? Color(red: 0.96, green: 0.90, blue: 0.80) : Color(red: 0.30, green: 0.20, blue: 0.12))
+                                    Text(bearDailyPhrase).font(.caption).foregroundStyle(isDarkAppearance ? Color(red: 0.88, green: 0.80, blue: 0.68) : Color(red: 0.38, green: 0.28, blue: 0.18))
+                                        .fixedSize(horizontal: false, vertical: true)
+                                }
+                                .padding(8)
+                                .background((isDarkAppearance ? Color.black.opacity(0.62) : Color.white.opacity(0.88)), in: RoundedRectangle(cornerRadius: 12))
+                                Spacer(minLength: 0)
+                            }
+                            .padding(12)
                         }
-                        .padding(12)
                     }
-                    .frame(height: characterDisplayModeRaw == "small" ? 112 : 168)
+                    .frame(height: characterDisplayModeRaw == "hidden" ? 72 : (characterDisplayModeRaw == "small" ? 112 : 168))
                     .listRowInsets(EdgeInsets(top: 8, leading: 12, bottom: 8, trailing: 12))
                     Picker("一覧での表示", selection: $characterDisplayModeRaw) {
                         Text("大きく表示").tag("large")
@@ -1529,6 +1575,37 @@ struct ContentView: View {
         return stamps + bonus
     }
 
+    private var sequenceButtons: some View {
+        HStack(spacing: 6) {
+            Button { startSequence(shuffled: false) } label: {
+                ZStack(alignment: .bottomTrailing) {
+                    Image(systemName: "play.fill").font(.system(size: 13, weight: .bold))
+                    Image(systemName: "pawprint.fill").font(.system(size: 7)).offset(x: 3, y: 3)
+                }
+                .foregroundStyle(.white)
+                .frame(width: 34, height: 34)
+                .background(Color.pink.opacity(0.85), in: Circle())
+                .overlay(Circle().stroke(Color.white.opacity(isDarkAppearance ? 0.35 : 0.9), lineWidth: 2))
+            }
+            .disabled(sequenceTargets.isEmpty)
+            .opacity(sequenceTargets.isEmpty ? 0.4 : 1)
+            .accessibilityLabel("順番にやる")
+            Button { startSequence(shuffled: true) } label: {
+                ZStack(alignment: .bottomTrailing) {
+                    Image(systemName: "shuffle").font(.system(size: 13, weight: .bold))
+                    Image(systemName: "pawprint.fill").font(.system(size: 7)).offset(x: 3, y: 3)
+                }
+                .foregroundStyle(.white)
+                .frame(width: 34, height: 34)
+                .background(themeColor.opacity(0.9), in: Circle())
+                .overlay(Circle().stroke(Color.white.opacity(isDarkAppearance ? 0.35 : 0.9), lineWidth: 2))
+            }
+            .disabled(sequenceTargets.isEmpty)
+            .opacity(sequenceTargets.isEmpty ? 0.4 : 1)
+            .accessibilityLabel("シャッフルで順番にやる")
+        }
+    }
+
     private var bearProgressBar: some View {
         let targets = badgeTargetItems
         let done = targets.filter(\.isDoneToday).count
@@ -1589,32 +1666,7 @@ struct ContentView: View {
                                         .background(Color.yellow.opacity(0.75), in: Capsule())
                                 }
                                 Spacer(minLength: 0)
-                                Button { startSequence(shuffled: false) } label: {
-                                    ZStack(alignment: .bottomTrailing) {
-                                        Image(systemName: "play.fill").font(.system(size: 13, weight: .bold))
-                                        Image(systemName: "pawprint.fill").font(.system(size: 7)).offset(x: 3, y: 3)
-                                    }
-                                    .foregroundStyle(.white)
-                                    .frame(width: 34, height: 34)
-                                    .background(Color.pink.opacity(0.85), in: Circle())
-                                    .overlay(Circle().stroke(Color.white.opacity(isDarkAppearance ? 0.35 : 0.9), lineWidth: 2))
-                                }
-                                .disabled(sequenceTargets.isEmpty)
-                                .opacity(sequenceTargets.isEmpty ? 0.4 : 1)
-                                .accessibilityLabel("順番にやる")
-                                Button { startSequence(shuffled: true) } label: {
-                                    ZStack(alignment: .bottomTrailing) {
-                                        Image(systemName: "shuffle").font(.system(size: 13, weight: .bold))
-                                        Image(systemName: "pawprint.fill").font(.system(size: 7)).offset(x: 3, y: 3)
-                                    }
-                                    .foregroundStyle(.white)
-                                    .frame(width: 34, height: 34)
-                                    .background(themeColor.opacity(0.9), in: Circle())
-                                    .overlay(Circle().stroke(Color.white.opacity(isDarkAppearance ? 0.35 : 0.9), lineWidth: 2))
-                                }
-                                .disabled(sequenceTargets.isEmpty)
-                                .opacity(sequenceTargets.isEmpty ? 0.4 : 1)
-                                .accessibilityLabel("シャッフルで順番にやる")
+                                sequenceButtons
                                 if allDone {
                                     Label("済", systemImage: "pawprint.fill")
                                         .font(.caption.weight(.bold))
@@ -1677,13 +1729,20 @@ struct ContentView: View {
             .padding(.vertical, 7)
             .background(Color.secondary.opacity(0.20), in: Capsule())
             if searchFocused {
-                Button("キャンセル") {
+                Button {
                     searchText = ""
                     searchFocused = false
+                } label: {
+                    Text("キャンセル")
+                        .font(.subheadline.weight(.semibold))
+                        .padding(.horizontal, 10)
+                        .frame(height: 44)
+                        .background(Color.secondary.opacity(0.20), in: Capsule())
+                        .contentShape(Rectangle())
                 }
-                .font(.subheadline)
+                .buttonStyle(.plain)
                 .fixedSize()
-            }
+            } else {
             Menu {
                 Picker("並び替え", selection: $sortModeRaw) {
                     Text("手動順").tag("manual")
@@ -1705,17 +1764,11 @@ struct ContentView: View {
                     .background(themeColor.opacity(0.28), in: Circle())
             }
             .accessibilityLabel("リンクを追加")
+            }
         }
         .padding(.horizontal)
         .padding(.vertical, 4)
-        .toolbar {
-            ToolbarItemGroup(placement: .keyboard) {
-                Button("消す") { searchText = "" }
-                    .disabled(searchText.isEmpty)
-                Spacer()
-                Button("完了") { searchFocused = false }
-            }
-        }
+        .animation(.easeInOut(duration: 0.25), value: searchFocused)
     }
 
     private var untaggedCount: Int {
@@ -1791,6 +1844,12 @@ struct ContentView: View {
         .tint(showUntaggedOnly ? themeColor : .gray)
         .padding(.horizontal, 8)
         .accessibilityLabel("タグなしのサイトだけ表示")
+        if characterDisplayModeRaw == "hidden" {
+            Divider().frame(height: 28)
+            sequenceButtons
+                .padding(.horizontal, 8)
+                .padding(.vertical, 2)
+        }
         }
     }
 
@@ -2665,6 +2724,7 @@ struct ShareSheet: UIViewControllerRepresentable {
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("5.2", ["キャラクター非表示時のプレビューと順番ボタンを修正", "タイトル右の窓タップでキャラクター設定", "検索バーのキーボード表示とキャンセルを改善"]),
         ("5.1", ["編集画面の更新タイミングの名前を分かりやすく"]),
         ("5.0", ["上部アイコンをすっきりさせ、設定のクイック操作に集約", "設定のデータタブに更新内容を追加", "通知をタップすると設定画面を開くように"]),
         ("4.9", ["診断用スクリプトを除去した正式版"]),
