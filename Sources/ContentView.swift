@@ -20,8 +20,9 @@ struct LinkItem: Identifiable, Codable, Equatable {
     var isLinkBroken: Bool?
     var createdAt: Date?
     var isArchived: Bool?
+    var doneAt: Date?
 
-    init(id: UUID = UUID(), title: String, urlString: String, isPinned: Bool = false, lastOpenedAt: Date? = nil, category: String? = "勉強", tags: [String]? = nil, checkTiming: String? = nil, lastCheckedAt: Date? = nil, pageZoom: Double? = nil, memo: String? = nil, isLinkBroken: Bool? = nil, createdAt: Date? = nil, isArchived: Bool? = nil) {
+    init(id: UUID = UUID(), title: String, urlString: String, isPinned: Bool = false, lastOpenedAt: Date? = nil, category: String? = "勉強", tags: [String]? = nil, checkTiming: String? = nil, lastCheckedAt: Date? = nil, pageZoom: Double? = nil, memo: String? = nil, isLinkBroken: Bool? = nil, createdAt: Date? = nil, isArchived: Bool? = nil, doneAt: Date? = nil) {
         self.id = id
         self.title = title
         self.urlString = urlString
@@ -36,6 +37,7 @@ struct LinkItem: Identifiable, Codable, Equatable {
         self.isLinkBroken = isLinkBroken
         self.createdAt = createdAt
         self.isArchived = isArchived
+        self.doneAt = doneAt
     }
 
     var tagNames: [String] {
@@ -49,6 +51,7 @@ struct LinkItem: Identifiable, Codable, Equatable {
     }
 
     var categoryName: String { tagNames.first ?? "未分類" }
+    var isDoneToday: Bool { doneAt.map { Calendar.current.isDateInToday($0) } ?? false }
 
     var url: URL? { URL(string: urlString) }
     var host: String { url?.host ?? urlString }
@@ -210,6 +213,7 @@ final class LinkStore: ObservableObject {
         copy.lastOpenedAt = nil
         copy.createdAt = Date()
         copy.isArchived = false
+        copy.doneAt = nil
         if let index = items.firstIndex(where: { $0.id == item.id }) {
             items.insert(copy, at: index + 1)
         } else {
@@ -220,6 +224,11 @@ final class LinkStore: ObservableObject {
     func setArchived(_ item: LinkItem, _ archived: Bool) {
         guard let index = items.firstIndex(where: { $0.id == item.id }) else { return }
         items[index].isArchived = archived
+    }
+
+    func setDoneToday(_ item: LinkItem, _ done: Bool) {
+        guard let index = items.firstIndex(where: { $0.id == item.id }) else { return }
+        items[index].doneAt = done ? Date() : nil
     }
 
     func upsert(_ item: LinkItem) {
@@ -397,6 +406,11 @@ struct ContentView: View {
     @AppStorage("pocketLink.globalPageZoom") private var globalPageZoom = 1.0
     @AppStorage("pocketLink.lastExportAt") private var lastExportAt = 0.0
     @AppStorage("pocketLink.lastBackupPromptAt") private var lastBackupPromptAt = 0.0
+    @AppStorage("pocketLink.badgeTarget") private var badgeTarget = "すべて"
+    @AppStorage("pocketLink.moveDoneToBottom") private var moveDoneToBottom = true
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var pendingIndividualCheckIDs: Set<UUID> = []
+    @State private var successfulCheckIDs: Set<UUID> = []
     @State private var didRestoreStartup = false
     private var globalCheckTiming: CheckTiming { CheckTiming(rawValue: globalCheckTimingRaw) ?? .always }
     @State private var selectedTags: Set<String> = []
@@ -438,30 +452,33 @@ struct ContentView: View {
              item.urlString.localizedCaseInsensitiveContains(query) ||
              item.tagNames.contains { $0.localizedCaseInsensitiveContains(query) })
         }
+        let sorted: [LinkItem]
         switch sortModeRaw {
         case "recent":
-            return filtered.sorted {
+            sorted = filtered.sorted {
                 if $0.isPinned != $1.isPinned { return $0.isPinned && !$1.isPinned }
                 return ($0.lastOpenedAt ?? .distantPast) > ($1.lastOpenedAt ?? .distantPast)
             }
         case "oldestChecked":
-            return filtered.sorted {
+            sorted = filtered.sorted {
                 if $0.isPinned != $1.isPinned { return $0.isPinned && !$1.isPinned }
                 return ($0.lastCheckedAt ?? .distantPast) < ($1.lastCheckedAt ?? .distantPast)
             }
         case "name":
-            return filtered.sorted {
+            sorted = filtered.sorted {
                 if $0.isPinned != $1.isPinned { return $0.isPinned && !$1.isPinned }
                 return $0.title.localizedStandardCompare($1.title) == .orderedAscending
             }
         case "added":
-            return filtered.sorted {
+            sorted = filtered.sorted {
                 if $0.isPinned != $1.isPinned { return $0.isPinned && !$1.isPinned }
                 return ($0.createdAt ?? .distantPast) > ($1.createdAt ?? .distantPast)
             }
         default:
-            return filtered
+            sorted = filtered
         }
+        guard moveDoneToBottom else { return sorted }
+        return sorted.filter { !$0.isDoneToday } + sorted.filter { $0.isDoneToday }
     }
 
     var body: some View {
@@ -509,8 +526,22 @@ struct ContentView: View {
                     selectedTags = (initialCategory != "すべて" && store.categories.contains(initialCategory)) ? [initialCategory] : []
                     didApplyInitialCategory = true
                 }
+                updateBadge()
+                handlePendingIntentAction()
             }
             .onReceive(NotificationCenter.default.publisher(for: Notification.Name("pocketLink.openPendingLink"))) { _ in openPendingLinkIfNeeded() }
+            .onReceive(NotificationCenter.default.publisher(for: Notification.Name("pocketLink.pendingIntentAction"))) { _ in handlePendingIntentAction() }
+            .onChange(of: scenePhase) { _, phase in
+                if phase == .active {
+                    updateBadge()
+                    handlePendingIntentAction()
+                }
+            }
+            .onChange(of: store.items) { _, _ in updateBadge() }
+            .onChange(of: badgeTarget) { _, _ in updateBadge() }
+            .onChange(of: browserSession.checkingIDs) { oldIDs, newIDs in
+                handleCheckingFinished(removed: oldIDs.subtracting(newIDs))
+            }
             .searchable(text: $searchText, prompt: "検索")
             .overlay(alignment: .bottom) {
                 if let deletedItem {
@@ -584,6 +615,15 @@ struct ContentView: View {
                                 Text("特大").tag(1.3)
                             }
                         } label: { Label("全体の文字サイズ", systemImage: "textformat.size") }
+                        Menu {
+                            Picker("バッジ対象", selection: $badgeTarget) {
+                                Text("すべて").tag("すべて")
+                                ForEach(store.categories, id: \.self) { tag in Text(tag).tag(tag) }
+                            }
+                        } label: { Label("バッジ対象", systemImage: "app.badge") }
+                        Toggle(isOn: $moveDoneToBottom) {
+                            Label("今日は済みを下へ移動", systemImage: "arrow.down.to.line")
+                        }
                         Button { showingArchive = true } label: {
                             Label("アーカイブ", systemImage: "archivebox")
                         }
@@ -655,7 +695,7 @@ struct ContentView: View {
             LinkEditView(item: item, categories: store.categories, existingItems: store.items) { store.upsert($0) }
         }
         .fullScreenCover(item: $browsingItem) { item in
-            BrowserView(item: item, session: browserSession, items: store.items, globalCheckTiming: globalCheckTiming, globalPageZoom: globalPageZoom, onChecked: { id, date in store.markChecked(id, at: date) }, onZoomChanged: { id, zoom in store.setZoom(id, zoom: zoom) })
+            BrowserView(item: item, session: browserSession, items: store.items, globalCheckTiming: globalCheckTiming, globalPageZoom: globalPageZoom, onChecked: { id, date in handleChecked(id, at: date) }, onZoomChanged: { id, zoom in store.setZoom(id, zoom: zoom) })
         }
         .alert("タグを追加", isPresented: $showingAddCategory) {
             TextField("タグ名", text: $newCategory)
@@ -675,6 +715,7 @@ struct ContentView: View {
                     store.renameCategory(old, to: new)
                     if selectedTags.contains(old) { selectedTags.remove(old); if !new.isEmpty && new != "すべて" { selectedTags.insert(new) } }
                     if initialCategory == old && !new.isEmpty && new != "すべて" { initialCategory = new }
+                    if badgeTarget == old && !new.isEmpty && new != "すべて" { badgeTarget = new }
                 }
                 renamingCategory = nil
             }
@@ -770,6 +811,7 @@ struct ContentView: View {
                                     store.deleteCategory(category)
                                     selectedTags.remove(category)
                                     if initialCategory == category { initialCategory = "すべて" }
+                                    if badgeTarget == category { badgeTarget = "すべて" }
                                 } label: { Label("タグを削除", systemImage: "trash") }
                             }
                         }
@@ -793,6 +835,14 @@ struct ContentView: View {
                 }
                 .buttonStyle(.plain)
                 .contextMenu { itemMenu(item) }
+                .swipeActions(edge: .leading) {
+                    Button {
+                        store.setDoneToday(item, !item.isDoneToday)
+                    } label: {
+                        Label(item.isDoneToday ? "済み解除" : "今日は済み", systemImage: item.isDoneToday ? "arrow.uturn.backward" : "checkmark.circle")
+                    }
+                    .tint(item.isDoneToday ? .gray : .green)
+                }
             }
             .onMove { offsets, destination in
                 guard searchText.isEmpty else { return }
@@ -830,6 +880,11 @@ struct ContentView: View {
 
     @ViewBuilder
     private func itemMenu(_ item: LinkItem) -> some View {
+        Button {
+            store.setDoneToday(item, !item.isDoneToday)
+        } label: {
+            Label(item.isDoneToday ? "済み解除" : "今日は済み", systemImage: item.isDoneToday ? "arrow.uturn.backward" : "checkmark.circle")
+        }
         Button {
             requestCheck(item)
         } label: {
@@ -996,7 +1051,8 @@ struct ContentView: View {
             return includeWiFiOnly || timing != .wifiOnly
         }
         checkAllIDs = Set(targets.map(\.id))
-        targets.forEach(performCheck)
+        successfulCheckIDs.subtract(checkAllIDs)
+        for item in targets { performCheck(item, individual: false) }
     }
 
     private func openPendingLinkIfNeeded() {
@@ -1146,15 +1202,87 @@ struct ContentView: View {
         }
     }
 
-    private func performCheck(_ item: LinkItem) {
-        browserSession.check(item, globalCheckTiming: globalCheckTiming) { id, date in
-            store.markChecked(id, at: date)
+    private func performCheck(_ item: LinkItem, individual: Bool = true) {
+        if individual {
+            pendingIndividualCheckIDs.insert(item.id)
+            successfulCheckIDs.remove(item.id)
         }
+        browserSession.check(item, globalCheckTiming: globalCheckTiming) { id, date in
+            handleChecked(id, at: date)
+        }
+    }
+
+    private func handleChecked(_ id: UUID, at date: Date) {
+        store.markChecked(id, at: date)
+        if pendingIndividualCheckIDs.contains(id) || checkAllIDs.contains(id) {
+            successfulCheckIDs.insert(id)
+        }
+    }
+
+    private func handleCheckingFinished(removed: Set<UUID>) {
+        guard !removed.isEmpty else { return }
+        var shouldHaptic = false
+        for id in removed where pendingIndividualCheckIDs.contains(id) {
+            if successfulCheckIDs.contains(id) { shouldHaptic = true }
+            pendingIndividualCheckIDs.remove(id)
+            successfulCheckIDs.remove(id)
+        }
+        if !checkAllIDs.isEmpty && browserSession.checkingIDs.isDisjoint(with: checkAllIDs) {
+            if !successfulCheckIDs.intersection(checkAllIDs).isEmpty { shouldHaptic = true }
+            successfulCheckIDs.subtract(checkAllIDs)
+            checkAllIDs = []
+        }
+        if shouldHaptic {
+            UINotificationFeedbackGenerator().notificationOccurred(.success)
+        }
+    }
+
+    private func updateBadge() {
+        let count = store.items.filter { item in
+            item.isArchived != true &&
+            (badgeTarget == "すべて" || item.tagNames.contains(badgeTarget)) &&
+            !item.isDoneToday &&
+            !(item.lastOpenedAt.map { Calendar.current.isDateInToday($0) } ?? false)
+        }.count
+        Task {
+            let center = UNUserNotificationCenter.current()
+            let settings = await center.notificationSettings()
+            if settings.authorizationStatus == .notDetermined {
+                _ = try? await center.requestAuthorization(options: [.badge])
+            }
+            try? await center.setBadgeCount(count)
+        }
+    }
+
+    private func handlePendingIntentAction() {
+        let defaults = UserDefaults.standard
+        guard let action = defaults.string(forKey: "pocketLink.pendingIntentAction") else { return }
+        let value = defaults.string(forKey: "pocketLink.pendingIntentValue") ?? ""
+        defaults.removeObject(forKey: "pocketLink.pendingIntentAction")
+        defaults.removeObject(forKey: "pocketLink.pendingIntentValue")
+        switch action {
+        case "openSite":
+            if let id = UUID(uuidString: value), let item = store.items.first(where: { $0.id == id && $0.isArchived != true }) {
+                open(item)
+            }
+        case "openTag":
+            browsingItem = nil
+            searchText = ""
+            selectedTags = value.isEmpty || value == "すべて" ? [] : [value]
+        case "refresh":
+            browsingItem = nil
+            searchText = ""
+            selectedTags = value.isEmpty || value == "すべて" ? [] : [value]
+            requestCheckAll()
+        default:
+            break
+        }
+        updateBadge()
     }
 
     private func open(_ item: LinkItem) {
         store.markOpened(item)
-        browserSession.open(item, globalCheckTiming: globalCheckTiming) { id, date in store.markChecked(id, at: date) }
+        browserSession.open(item, globalCheckTiming: globalCheckTiming) { id, date in handleChecked(id, at: date) }
         browsingItem = item
     }
 
@@ -1366,6 +1494,11 @@ struct LinkRow: View {
                         .lineLimit(2)
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .fixedSize(horizontal: false, vertical: true)
+                    if item.isDoneToday {
+                        Image(systemName: "checkmark.circle.fill")
+                            .font(.caption)
+                            .foregroundStyle(.green)
+                    }
                     if item.isPinned {
                         Image(systemName: "pin.fill")
                             .font(.caption)
@@ -1405,7 +1538,7 @@ struct LinkRow: View {
         }
         .contentShape(Rectangle())
         .padding(.vertical, isSimple ? 1 : 3)
-        .opacity(isChecking ? 0.55 : 1)
+        .opacity(isChecking ? 0.55 : (item.isDoneToday ? 0.5 : 1))
         .overlay {
             if isChecking { ProgressView() }
         }
@@ -1434,6 +1567,10 @@ struct LinkCard: View {
                 }
                 .buttonStyle(.borderless)
                 .accessibilityLabel("最新確認")
+                if item.isDoneToday {
+                    Image(systemName: "checkmark.circle.fill")
+                        .foregroundStyle(.green)
+                }
                 if item.isPinned {
                     Image(systemName: "pin.fill")
                         .foregroundStyle(.secondary)
@@ -1465,7 +1602,7 @@ struct LinkCard: View {
         .frame(maxWidth: .infinity, minHeight: isSimple ? 92 : 132, alignment: .leading)
         .padding(14)
         .background(.quaternary.opacity(0.55), in: RoundedRectangle(cornerRadius: 18))
-        .opacity(isChecking ? 0.55 : 1)
+        .opacity(isChecking ? 0.55 : (item.isDoneToday ? 0.5 : 1))
         .overlay {
             if isChecking { ProgressView() }
         }
@@ -1663,7 +1800,8 @@ struct LinkEditView: View {
                 memo: memo.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : memo.trimmingCharacters(in: .whitespacesAndNewlines),
                 isLinkBroken: original?.isLinkBroken,
                 createdAt: original?.createdAt ?? Date(),
-                isArchived: original?.isArchived
+                isArchived: original?.isArchived,
+                doneAt: original?.doneAt
         ))
         dismiss()
     }
