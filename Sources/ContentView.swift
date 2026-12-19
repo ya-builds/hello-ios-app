@@ -511,6 +511,9 @@ struct ContentView: View {
     @State private var undoToken = UUID()
     @State private var websiteDataSizeText = "計算中"
     @State private var showingBearName = false
+    @State private var showingSettings = false
+    @State private var showingBadgeTargets = false
+    @State private var showingCharacter = false
     @State private var bearNameText = ""
     @State private var bearBounce = false
     @State private var previousDoneCount: Int?
@@ -696,149 +699,16 @@ struct ContentView: View {
                         Button { showingRecords = true } label: {
                             Label("\(characterName)の部屋・記録", systemImage: "house.fill")
                         }
+                        Button { showingBadgeTargets = true } label: {
+                            Label("バッジ対象", systemImage: "app.badge")
+                        }
+                        Button { showingSettings = true } label: {
+                            Label("設定", systemImage: "gearshape")
+                        }
                         Button {
                             Task { await checkAppUpdate(showResult: true) }
                         } label: {
                             Label(latestAppVersion == nil ? "更新確認" : "更新あり \(latestAppVersion!)", systemImage: "arrow.down.circle")
-                        }
-                        Menu {
-                            Picker("並び替え", selection: $sortModeRaw) {
-                                Text("手動順").tag("manual")
-                                Text("最近開いた順").tag("recent")
-                                Text("最終確認が古い順").tag("oldestChecked")
-                                Text("名前順").tag("name")
-                                Text("追加日順").tag("added")
-                            }
-                        } label: {
-                            Label("並び替え", systemImage: "arrow.up.arrow.down")
-                        }
-                        Menu {
-                            Picker("起動時", selection: $startupModeRaw) {
-                                Text("一覧").tag("list")
-                                Text("最後のサイト").tag("last")
-                                Text("一覧＋前回復元").tag("restore")
-                            }
-                        } label: {
-                            Label("起動時", systemImage: "play.circle")
-                        }
-                        Menu {
-                            Picker("全体の文字サイズ", selection: $globalPageZoom) {
-                                Text("小").tag(0.85)
-                                Text("標準").tag(1.0)
-                                Text("大").tag(1.15)
-                                Text("特大").tag(1.3)
-                            }
-                        } label: { Label("全体の文字サイズ", systemImage: "textformat.size") }
-                        Menu {
-                            Picker("標準", selection: $badgeTarget) {
-                                Text("すべて").tag("すべて")
-                                ForEach(store.categories, id: \.self) { tag in Text(tag).tag(tag) }
-                            }
-                            Divider()
-                            ForEach([2, 3, 4, 5, 6, 7, 1], id: \.self) { weekday in
-                                Menu {
-                                    Picker(weekdayLabel(weekday), selection: weekdayTargetBinding(weekday)) {
-                                        Text("標準に従う").tag("")
-                                        Text("すべて").tag("すべて")
-                                        Text("対象なし").tag("対象なし")
-                                        ForEach(store.categories, id: \.self) { tag in Text(tag).tag(tag) }
-                                    }
-                                } label: {
-                                    Label(weekdayLabel(weekday) + "：" + weekdayTargetLabel(weekday), systemImage: "calendar")
-                                }
-                            }
-                        } label: { Label("バッジ対象", systemImage: "app.badge") }
-                        Toggle(isOn: $swipeSwapped) {
-                            Label("スワイプ左右を入れ替え", systemImage: "arrow.left.arrow.right")
-                        }
-                        Toggle(isOn: $moveDoneToBottom) {
-                            Label("今日は済みを下へ移動", systemImage: "arrow.down.to.line")
-                        }
-                        Toggle(isOn: $wifiPrefetch) {
-                            Label("Wi-Fi先読み", systemImage: "wifi")
-                        }
-                        Button { bearNameText = characterName; showingBearName = true } label: {
-                            Label("キャラクターの名前", systemImage: "pawprint")
-                        }
-                        Menu {
-                            Picker("テーマカラー", selection: $themeColorRaw) {
-                                Text("ティール").tag("teal")
-                                Text("ピンク").tag("pink")
-                                Text("オレンジ").tag("orange")
-                                Text("パープル").tag("purple")
-                                Text("ブルー").tag("blue")
-                                Text("グリーン").tag("green")
-                                Text("パステルピンク").tag("pastelPink")
-                                Text("ミント").tag("mint")
-                                Text("ラベンダー").tag("lavender")
-                                Text("パステルイエロー").tag("pastelYellow")
-                            }
-                        } label: { Label("テーマカラー", systemImage: "paintpalette") }
-                        Menu {
-                            Picker("キャラクター", selection: $characterRaw) {
-                                Text("くま").tag("bear")
-                                Text("ねこ").tag("cat")
-                                Text("うさぎ").tag("rabbit")
-                                Text("ペンギン").tag("penguin")
-                                Text("ことり").tag("bird")
-                            }
-                        } label: { Label("キャラクター", systemImage: "pawprint") }
-                        Menu {
-                            Picker("小物", selection: $bearAccessory) {
-                                Text("季節に合わせる").tag("season")
-                                Text("帽子").tag("hat")
-                                Text("花").tag("flower")
-                                Text("マフラー").tag("scarf")
-                                Text("なし").tag("none")
-                            }
-                            Picker("マフラー色", selection: $bearScarfColorRaw) {
-                                Text("テーマカラー").tag("theme")
-                                Text("赤").tag("red")
-                                Text("ピンク").tag("pink")
-                                Text("青").tag("blue")
-                                Text("黄色").tag("yellow")
-                            }
-                        } label: { Label("着せ替え", systemImage: "tshirt") }
-                        Menu {
-                            Picker("フォント", selection: $fontStyleRaw) {
-                                Text("標準").tag("standard")
-                                Text("丸ゴシック風").tag("rounded")
-                                Text("明朝風").tag("serif")
-                                Text("大きめ").tag("large")
-                            }
-                        } label: { Label("フォント", systemImage: "textformat") }
-                        Menu {
-                            Button { setAlternateIcon(nil) } label: { Label("ちゃくま", systemImage: "pawprint") }
-                            Button { setAlternateIcon("WhiteBear") } label: { Label("しろくま", systemImage: "pawprint.fill") }
-                        } label: { Label("アイコン違い", systemImage: "app") }
-                        Button { showingRecords = true } label: {
-                            Label("記録・\(characterName)の部屋", systemImage: "calendar")
-                        }
-                        Button { showingArchive = true } label: {
-                            Label("アーカイブ", systemImage: "archivebox")
-                        }
-                        Menu {
-                            Button { prepareExport() } label: { Label("リンクだけ", systemImage: "link") }
-                            Button { prepareSettingsExport() } label: { Label("設定だけ", systemImage: "gearshape") }
-                            Button { prepareCombinedExport() } label: { Label("全部", systemImage: "square.and.arrow.up.on.square") }
-                        } label: { Label("書き出し", systemImage: "square.and.arrow.up") }
-                        Button {
-                            showingImporter = true
-                        } label: {
-                            Label("読み込み", systemImage: "square.and.arrow.down")
-                        }
-                        Button { showingBulkTags = true } label: { Label("一括タグ付け", systemImage: "tag") }
-                        Button { browserSession.clearOpened() } label: {
-                            Label("開いたサイトを全部閉じる", systemImage: "xmark.circle")
-                        }
-                        .disabled(browserSession.openedIDs.isEmpty)
-                        Button { Task { await updateWebsiteDataSize() } } label: {
-                            Label("Webサイトデータ 約\(websiteDataSizeText)", systemImage: "internaldrive")
-                        }
-                        Button {
-                            clearWebCache()
-                        } label: {
-                            Label("キャッシュ掃除", systemImage: "trash")
                         }
                     } label: {
                         Image(systemName: "ellipsis.circle")
@@ -876,6 +746,9 @@ struct ContentView: View {
                 }
             }
         }
+        .sheet(isPresented: $showingSettings) { settingsSheet }
+        .sheet(isPresented: $showingBadgeTargets) { badgeTargetSheet }
+        .sheet(isPresented: $showingCharacter) { characterSheet }
         .sheet(isPresented: $showingArchive) {
             ArchiveListView(items: store.items.filter { $0.isArchived == true }, onRestore: { store.setArchived($0, false) }, onDelete: { showingArchive = false; deleteWithUndo($0) })
         }
@@ -1052,6 +925,166 @@ struct ContentView: View {
         }
     }
 
+
+    private func closeSettingsThen(_ action: @escaping () -> Void) {
+        showingSettings = false
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { action() }
+    }
+
+    private var settingsSheet: some View {
+        NavigationStack {
+            Form {
+                Section("表示・動作") {
+                    Picker("並び替え", selection: $sortModeRaw) {
+                        Text("手動順").tag("manual")
+                        Text("最近開いた順").tag("recent")
+                        Text("最終確認が古い順").tag("oldestChecked")
+                        Text("名前順").tag("name")
+                        Text("追加日順").tag("added")
+                    }
+                    Picker("起動時", selection: $startupModeRaw) {
+                        Text("一覧").tag("list")
+                        Text("最後のサイト").tag("last")
+                        Text("一覧＋前回復元").tag("restore")
+                    }
+                    Picker("全体の文字サイズ", selection: $globalPageZoom) {
+                        Text("小").tag(0.85)
+                        Text("標準").tag(1.0)
+                        Text("大").tag(1.15)
+                        Text("特大").tag(1.3)
+                    }
+                    Toggle("スワイプ左右を入れ替え", isOn: $swipeSwapped)
+                    Toggle("今日は済みを下へ移動", isOn: $moveDoneToBottom)
+                    Toggle("Wi-Fi先読み", isOn: $wifiPrefetch)
+                }
+                Section("データ") {
+                    Button { closeSettingsThen { showingArchive = true } } label: { Label("アーカイブ", systemImage: "archivebox") }
+                    Button { closeSettingsThen { showingBulkTags = true } } label: { Label("一括タグ付け", systemImage: "tag") }
+                    Menu {
+                        Button { closeSettingsThen { prepareExport() } } label: { Label("リンクだけ", systemImage: "link") }
+                        Button { closeSettingsThen { prepareSettingsExport() } } label: { Label("設定だけ", systemImage: "gearshape") }
+                        Button { closeSettingsThen { prepareCombinedExport() } } label: { Label("全部", systemImage: "square.and.arrow.up.on.square") }
+                    } label: { Label("書き出し", systemImage: "square.and.arrow.up") }
+                    Button { closeSettingsThen { showingImporter = true } } label: { Label("読み込み", systemImage: "square.and.arrow.down") }
+                }
+                Section("その他") {
+                    Button { browserSession.clearOpened() } label: { Label("開いたサイトを全部閉じる", systemImage: "xmark.circle") }
+                        .disabled(browserSession.openedIDs.isEmpty)
+                    Button { Task { await updateWebsiteDataSize() } } label: { Label("Webサイトデータ 約\(websiteDataSizeText)", systemImage: "internaldrive") }
+                    Button(role: .destructive) { clearWebCache() } label: { Label("キャッシュ掃除", systemImage: "trash") }
+                }
+            }
+            .navigationTitle("設定")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar { ToolbarItem(placement: .cancellationAction) { Button("閉じる") { showingSettings = false } } }
+        }
+    }
+
+    private var badgeTargetSheet: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    Picker("標準の対象", selection: $badgeTarget) {
+                        Text("すべて").tag("すべて")
+                        ForEach(store.categories, id: \.self) { tag in Text(tag).tag(tag) }
+                    }
+                } header: {
+                    Text("標準")
+                } footer: {
+                    Text("バッジ件数と「今日は済み」の対象です。任意サイトは入りません。")
+                }
+                Section("曜日ごと") {
+                    ForEach([2, 3, 4, 5, 6, 7, 1], id: \.self) { weekday in
+                        Picker(weekdayLabel(weekday), selection: weekdayTargetBinding(weekday)) {
+                            Text("標準に従う").tag("")
+                            Text("すべて").tag("すべて")
+                            Text("対象なし").tag("対象なし")
+                            ForEach(store.categories, id: \.self) { tag in Text(tag).tag(tag) }
+                        }
+                    }
+                }
+            }
+            .navigationTitle("バッジ対象")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar { ToolbarItem(placement: .cancellationAction) { Button("閉じる") { showingBadgeTargets = false } } }
+        }
+    }
+
+    private var characterSheet: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    HStack(spacing: 12) {
+                        BearFigure(themeColor: themeColor, happy: true, accessory: bearAccessory, scarfColor: bearScarfColor, sleeping: false, character: characterRaw)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(characterName).font(.headline)
+                            Text(bearDailyPhrase).font(.caption).foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                    HStack(spacing: 8) {
+                        TextField("名前", text: $bearNameText)
+                        Button("保存") {
+                            let name = bearNameText.trimmingCharacters(in: .whitespacesAndNewlines)
+                            if !name.isEmpty { setCharacterName(name) }
+                        }
+                    }
+                    Picker("キャラクター", selection: $characterRaw) {
+                        Text("くま").tag("bear")
+                        Text("ねこ").tag("cat")
+                        Text("うさぎ").tag("rabbit")
+                        Text("ペンギン").tag("penguin")
+                        Text("ことり").tag("bird")
+                    }
+                    .onChange(of: characterRaw) { _, _ in bearNameText = characterName }
+                }
+                Section("着せ替え") {
+                    Picker("小物", selection: $bearAccessory) {
+                        Text("季節に合わせる").tag("season")
+                        Text("帽子").tag("hat")
+                        Text("花").tag("flower")
+                        Text("マフラー").tag("scarf")
+                        Text("なし").tag("none")
+                    }
+                    Picker("マフラー色", selection: $bearScarfColorRaw) {
+                        Text("テーマカラー").tag("theme")
+                        Text("赤").tag("red")
+                        Text("ピンク").tag("pink")
+                        Text("青").tag("blue")
+                        Text("黄色").tag("yellow")
+                    }
+                }
+                Section("見た目") {
+                    Picker("テーマカラー", selection: $themeColorRaw) {
+                        Text("ティール").tag("teal")
+                        Text("ピンク").tag("pink")
+                        Text("オレンジ").tag("orange")
+                        Text("パープル").tag("purple")
+                        Text("ブルー").tag("blue")
+                        Text("グリーン").tag("green")
+                        Text("パステルピンク").tag("pastelPink")
+                        Text("ミント").tag("mint")
+                        Text("ラベンダー").tag("lavender")
+                        Text("パステルイエロー").tag("pastelYellow")
+                    }
+                    Picker("フォント", selection: $fontStyleRaw) {
+                        Text("標準").tag("standard")
+                        Text("丸ゴシック風").tag("rounded")
+                        Text("明朝風").tag("serif")
+                        Text("大きめ").tag("large")
+                    }
+                    Menu {
+                        Button { setAlternateIcon(nil) } label: { Label("ちゃくま", systemImage: "pawprint") }
+                        Button { setAlternateIcon("WhiteBear") } label: { Label("しろくま", systemImage: "pawprint.fill") }
+                    } label: { Label("アイコン違い", systemImage: "app") }
+                }
+            }
+            .navigationTitle("キャラクター")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar { ToolbarItem(placement: .cancellationAction) { Button("閉じる") { showingCharacter = false } } }
+        }
+    }
+
     private var bearDailyPhrase: String {
         let phrases = ["今日もちょっとずつ。", "一歩で十分だよ。", "焦らなくて大丈夫。", "始めたら半分進んだ気分。", "休む日も大事だよ。", "昨日の自分より少しだけ。", "できるところからいこう。"]
         let day = Calendar.current.ordinality(of: .day, in: .year, for: Date()) ?? 1
@@ -1060,63 +1093,132 @@ struct ContentView: View {
         return greeting + phrases[(day - 1) % phrases.count]
     }
 
+    private var headerRoomProgress: Int {
+        let stamps = dayRecords.values.filter { $0.targetCount > 0 && $0.doneCount >= $0.targetCount && !$0.hasSkipped }.count
+        let bonus = dayRecords.values.reduce(0) { $0 + ($1.bonusCount ?? 0) }
+        return stamps + bonus
+    }
+
     private var bearProgressBar: some View {
         let targets = badgeTargetItems
         let done = targets.filter(\.isDoneToday).count
         let bonusDone = optionalTargetItems.filter(\.isDoneToday).count
         let progress = targets.isEmpty ? 0 : Double(done) / Double(targets.count)
         let allDone = !targets.isEmpty && done == targets.count
-        return VStack(alignment: .leading, spacing: 2) {
-            HStack(spacing: 8) {
-            GeometryReader { geo in
-                ZStack(alignment: .leading) {
-                    Capsule().fill(Color.secondary.opacity(0.15)).frame(height: 6)
-                    Capsule().fill(themeColor.opacity(0.55)).frame(width: max(6, geo.size.width * progress), height: 6)
-                    ForEach(0..<4, id: \.self) { i in
-                        Image(systemName: characterSymbol)
-                            .font(.system(size: 7))
-                            .foregroundStyle(themeColor.opacity(progress >= Double(i + 1) / 4 ? 0.8 : 0.2))
-                            .offset(x: geo.size.width * Double(i + 1) / 4 - 4, y: i.isMultiple(of: 2) ? 7 : -7)
-                    }
-                    BearFigure(themeColor: themeColor, happy: allDone, accessory: bearAccessory, scarfColor: bearScarfColor, sleeping: allDone || (!targets.isEmpty && targets.allSatisfy(\.isSkippedToday)), character: characterRaw)
-                        .offset(y: bearBounce ? -7 : 0)
-                        .animation(.spring(response: 0.28, dampingFraction: 0.45), value: bearBounce)
-                        .offset(x: max(0, (geo.size.width - 30) * progress))
-                        .animation(.easeInOut(duration: 0.45), value: progress)
-                }
-                .frame(height: 30)
-            }
-            .frame(maxWidth: 230)
-            .frame(height: 30)
-            Spacer(minLength: 0)
-            if allDone {
-                ZStack {
-                    Circle().stroke(Color.red.opacity(0.75), lineWidth: 2)
-                    VStack(spacing: -2) {
-                        Image(systemName: "pawprint.fill").font(.system(size: 11))
-                        Text("済").font(.system(size: 10, weight: .bold))
-                    }
-                    .foregroundStyle(Color.red.opacity(0.8))
-                }
-                .frame(width: 34, height: 34)
-                .rotationEffect(.degrees(-10))
-            }
-            }
-            HStack(alignment: .firstTextBaseline, spacing: 8) {
+        let room = headerRoomProgress
+        return HStack(spacing: 10) {
+            BearFigure(themeColor: themeColor, happy: allDone, accessory: bearAccessory, scarfColor: bearScarfColor, sleeping: allDone || (!targets.isEmpty && targets.allSatisfy(\.isSkippedToday)), character: characterRaw)
+                .scaleEffect(1.9)
+                .frame(width: 62, height: 62)
+                .offset(y: bearBounce ? -6 : 0)
+                .animation(.spring(response: 0.28, dampingFraction: 0.45), value: bearBounce)
+                .contentShape(Rectangle())
+                .onTapGesture { bearNameText = characterName; showingCharacter = true }
+                .accessibilityLabel("キャラクター設定を開く")
+            VStack(alignment: .leading, spacing: 5) {
                 Text(allDone ? "\(characterName)：やったね！" : "\(characterName)：\(bearDailyPhrase)")
-                    .font(.caption)
+                    .font(.subheadline.weight(.medium))
                     .lineLimit(2)
                     .fixedSize(horizontal: false, vertical: true)
                     .layoutPriority(1)
-                Spacer(minLength: 4)
-                Text((targets.isEmpty ? "今日の対象なし" : "\(done)/\(targets.count) 済み") + (bonusDone > 0 ? "・ボーナス\(bonusDone)" : ""))
-                    .font(.caption2).foregroundStyle(.secondary)
-                    .lineLimit(1)
-                    .fixedSize(horizontal: true, vertical: false)
+                GeometryReader { geo in
+                    ZStack(alignment: .leading) {
+                        Capsule().fill(Color.secondary.opacity(0.18)).frame(height: 7)
+                        Capsule().fill(themeColor.opacity(0.65)).frame(width: max(7, geo.size.width * progress), height: 7)
+                        ForEach(0..<4, id: \.self) { i in
+                            Image(systemName: characterSymbol)
+                                .font(.system(size: 7))
+                                .foregroundStyle(themeColor.opacity(progress >= Double(i + 1) / 4 ? 0.85 : 0.25))
+                                .offset(x: geo.size.width * Double(i + 1) / 4 - 4, y: i.isMultiple(of: 2) ? 8 : -8)
+                        }
+                    }
+                    .frame(height: 22)
+                }
+                .frame(height: 22)
+                HStack(spacing: 6) {
+                    Text(targets.isEmpty ? "今日の対象なし" : "\(done)/\(targets.count) 済み")
+                        .font(.caption.weight(.semibold))
+                    if bonusDone > 0 {
+                        Text("ボーナス\(bonusDone)").font(.caption2).foregroundStyle(.secondary)
+                    }
+                    Spacer(minLength: 0)
+                    if allDone {
+                        Label("済", systemImage: "pawprint.fill")
+                            .font(.caption.weight(.bold))
+                            .foregroundStyle(Color.red.opacity(0.8))
+                            .rotationEffect(.degrees(-8))
+                    }
+                }
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .background {
+            ZStack {
+                RoundedRectangle(cornerRadius: 16).fill(themeColor.opacity(0.10))
+                VStack(spacing: 0) {
+                    Spacer()
+                    Rectangle().fill(Color.brown.opacity(0.16)).frame(height: 20)
+                }
+                .clipShape(RoundedRectangle(cornerRadius: 16))
+                // window
+                VStack(spacing: 0) {
+                    HStack(spacing: 0) {
+                        Spacer()
+                        ZStack {
+                            RoundedRectangle(cornerRadius: 4).fill(Color.blue.opacity(0.14))
+                            Rectangle().fill(Color.white.opacity(0.55)).frame(width: 2)
+                            Rectangle().fill(Color.white.opacity(0.55)).frame(height: 2)
+                        }
+                        .frame(width: 34, height: 30)
+                        .overlay(RoundedRectangle(cornerRadius: 4).stroke(Color.brown.opacity(0.35), lineWidth: 2))
+                        .padding(.top, 8)
+                        .padding(.trailing, 14)
+                    }
+                    Spacer()
+                }
+                // bookshelf
+                VStack(spacing: 0) {
+                    Spacer()
+                    HStack(alignment: .bottom, spacing: 2) {
+                        ForEach(0..<5, id: \.self) { i in
+                            RoundedRectangle(cornerRadius: 1)
+                                .fill([Color.red, .blue, .green, .orange, .purple][i].opacity(room >= 1 ? 0.55 : 0.18))
+                                .frame(width: 5, height: CGFloat(14 + (i % 3) * 3))
+                        }
+                    }
+                    .padding(.leading, 10)
+                    Rectangle().fill(Color.brown.opacity(0.40)).frame(width: 44, height: 3)
+                        .padding(.leading, 6)
+                        .padding(.bottom, 14)
+                    HStack { Spacer() }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                // decorations grow with stamps + bonuses
+                VStack(spacing: 0) {
+                    HStack(spacing: 8) {
+                        if room >= 5 { Image(systemName: "camera.macro").foregroundStyle(.pink) }
+                        if room >= 10 { Image(systemName: "lamp.desk.fill").foregroundStyle(.orange) }
+                        if room >= 20 { Image(systemName: "star.fill").foregroundStyle(.yellow) }
+                        Spacer()
+                    }
+                    .font(.system(size: 12))
+                    .padding(.top, 8)
+                    .padding(.leading, 74)
+                    Spacer()
+                    HStack(spacing: 8) {
+                        Spacer()
+                        if room >= 3 { Image(systemName: "sofa.fill").foregroundStyle(.brown.opacity(0.65)) }
+                        if room >= 1 { Image(systemName: "book.fill").foregroundStyle(themeColor.opacity(0.7)) }
+                    }
+                    .font(.system(size: 12))
+                    .padding(.trailing, 12)
+                    .padding(.bottom, 6)
+                }
             }
         }
         .padding(.horizontal)
-        .padding(.bottom, 4)
+        .padding(.bottom, 6)
         .onChange(of: done) { old, new in
             if let previousDoneCount, new > previousDoneCount {
                 bearBounce = true
