@@ -10,20 +10,29 @@ struct LinkItem: Identifiable, Codable, Equatable {
     var isPinned: Bool
     var lastOpenedAt: Date?
     var category: String?
+    var tags: [String]?
 
-    init(id: UUID = UUID(), title: String, urlString: String, isPinned: Bool = false, lastOpenedAt: Date? = nil, category: String? = "勉強") {
+    init(id: UUID = UUID(), title: String, urlString: String, isPinned: Bool = false, lastOpenedAt: Date? = nil, category: String? = "勉強", tags: [String]? = nil) {
         self.id = id
         self.title = title
         self.urlString = urlString
         self.isPinned = isPinned
         self.lastOpenedAt = lastOpenedAt
         self.category = category
+        self.tags = tags
     }
 
-    var categoryName: String {
-        let value = category?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        return value.isEmpty ? "未分類" : value
+    var tagNames: [String] {
+        let source = tags ?? [category ?? ""]
+        var result: [String] = []
+        for tag in source {
+            let value = tag.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !value.isEmpty, !result.contains(value) { result.append(value) }
+        }
+        return result
     }
+
+    var categoryName: String { tagNames.first ?? "未分類" }
 
     var url: URL? { URL(string: urlString) }
     var host: String { url?.host ?? urlString }
@@ -85,14 +94,15 @@ final class LinkStore: ObservableObject {
 
     func deleteCategory(_ name: String) {
         categories.removeAll { $0 == name }
-        for index in items.indices where items[index].categoryName == name {
-            items[index].category = "未分類"
+        for index in items.indices {
+            let remaining = items[index].tagNames.filter { $0 != name }
+            items[index].tags = remaining
+            items[index].category = remaining.first
         }
-        if !categories.contains("未分類") { categories.append("未分類") }
     }
 
     func upsert(_ item: LinkItem) {
-        addCategory(item.categoryName)
+        item.tagNames.forEach(addCategory)
         if let index = items.firstIndex(where: { $0.id == item.id }) {
             items[index] = item
         } else {
@@ -138,6 +148,7 @@ final class LinkStore: ObservableObject {
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
         let decoded = try decoder.decode([LinkItem].self, from: data)
+        decoded.flatMap(\.tagNames).forEach(addCategory)
         items = decoded
         UserDefaults.standard.set(true, forKey: seededKey)
     }
@@ -183,10 +194,11 @@ struct ContentView: View {
     private var visibleItems: [LinkItem] {
         let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
         return store.sortedItems.filter { item in
-            (selectedCategory == "すべて" || item.categoryName == selectedCategory) &&
+            (selectedCategory == "すべて" || item.tagNames.contains(selectedCategory)) &&
             (query.isEmpty ||
              item.title.localizedCaseInsensitiveContains(query) ||
-             item.urlString.localizedCaseInsensitiveContains(query))
+             item.urlString.localizedCaseInsensitiveContains(query) ||
+             item.tagNames.contains { $0.localizedCaseInsensitiveContains(query) })
         }
     }
 
@@ -262,8 +274,8 @@ struct ContentView: View {
         .fullScreenCover(item: $browsingItem) { item in
             BrowserView(item: item, session: browserSession, items: store.items)
         }
-        .alert("タブを追加", isPresented: $showingAddCategory) {
-            TextField("タブ名", text: $newCategory)
+        .alert("タグを追加", isPresented: $showingAddCategory) {
+            TextField("タグ名", text: $newCategory)
             Button("キャンセル", role: .cancel) { newCategory = "" }
             Button("追加") {
                 store.addCategory(newCategory)
@@ -304,7 +316,7 @@ struct ContentView: View {
                                     if selectedCategory == category { selectedCategory = "すべて" }
                                     if initialCategory == category { initialCategory = "すべて" }
                                 } label: {
-                                    Label("タブを削除", systemImage: "trash")
+                                    Label("タグを削除", systemImage: "trash")
                                 }
                             }
                         }
@@ -315,7 +327,7 @@ struct ContentView: View {
                     Image(systemName: "plus")
                 }
                 .buttonStyle(.bordered)
-                .accessibilityLabel("タブを追加")
+                .accessibilityLabel("タグを追加")
             }
             .padding(.horizontal)
             .padding(.vertical, 8)
@@ -466,6 +478,12 @@ struct LinkRow: View {
                             .foregroundStyle(.secondary)
                     }
                 }
+                if !item.tagNames.isEmpty {
+                    Text(item.tagNames.map { "#" + $0 }.joined(separator: " "))
+                        .font(.caption)
+                        .foregroundStyle(.teal)
+                        .lineLimit(1)
+                }
                 Text(lastOpenedText(item.lastOpenedAt))
                     .font(.caption)
                     .foregroundStyle(.secondary)
@@ -498,6 +516,12 @@ struct LinkCard: View {
                 .multilineTextAlignment(.leading)
                 .lineLimit(3)
             Spacer(minLength: 0)
+            if !item.tagNames.isEmpty {
+                Text(item.tagNames.map { "#" + $0 }.joined(separator: " "))
+                    .font(.caption)
+                    .foregroundStyle(.teal)
+                    .lineLimit(1)
+            }
             Text(lastOpenedText(item.lastOpenedAt))
                 .font(.caption)
                 .foregroundStyle(.secondary)
@@ -546,7 +570,8 @@ struct LinkEditView: View {
     @State private var title: String
     @State private var urlString: String
     @State private var isPinned: Bool
-    @State private var category: String
+    @State private var selectedTags: Set<String>
+    @State private var newTag = ""
     @State private var isFetchingTitle = false
     @State private var errorMessage: String?
 
@@ -557,7 +582,7 @@ struct LinkEditView: View {
         _title = State(initialValue: item?.title ?? "")
         _urlString = State(initialValue: item?.urlString ?? "")
         _isPinned = State(initialValue: item?.isPinned ?? false)
-        _category = State(initialValue: item?.categoryName ?? categories.first ?? "勉強")
+        _selectedTags = State(initialValue: Set(item?.tagNames ?? [categories.first ?? "勉強"]))
     }
 
     var body: some View {
@@ -582,12 +607,31 @@ struct LinkEditView: View {
                         .disabled(isFetchingTitle || normalizedURL == nil)
                     }
                 }
-                Section {
-                    Picker("タブ", selection: $category) {
-                        ForEach(Array(Set(categories + [category])).sorted(), id: \.self) { value in
-                            Text(value).tag(value)
+                Section("タグ") {
+                    ForEach(Array(Set(categories).union(selectedTags)).sorted(), id: \.self) { value in
+                        Button {
+                            if selectedTags.contains(value) { selectedTags.remove(value) } else { selectedTags.insert(value) }
+                        } label: {
+                            HStack {
+                                Text(value).foregroundStyle(.primary)
+                                Spacer()
+                                if selectedTags.contains(value) {
+                                    Image(systemName: "checkmark").foregroundStyle(.teal)
+                                }
+                            }
                         }
                     }
+                    HStack {
+                        TextField("新しいタグ", text: $newTag)
+                        Button("追加") {
+                            let value = newTag.trimmingCharacters(in: .whitespacesAndNewlines)
+                            if !value.isEmpty, value != "すべて" { selectedTags.insert(value) }
+                            newTag = ""
+                        }
+                        .disabled(newTag.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    }
+                }
+                Section {
                     Toggle("上に固定", isOn: $isPinned)
                 }
                 if let errorMessage {
@@ -635,7 +679,8 @@ struct LinkEditView: View {
             urlString: url.absoluteString,
             isPinned: isPinned,
             lastOpenedAt: original?.lastOpenedAt,
-            category: category
+            category: selectedTags.sorted().first,
+            tags: selectedTags.sorted()
         ))
         dismiss()
     }
