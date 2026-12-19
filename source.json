@@ -19,19 +19,19 @@
       "tintColor": "14B8A6",
       "version": "",
       "buildVersion": "",
-      "versionDate": "2026-12-19T05:06:46Z",
+      "versionDate": "2026-12-19T05:12:20Z",
       "versionDescription": "ポケットリンク ",
       "downloadURL": "https://github.com/ya-builds/hello-ios-app/releases/download/v/HelloApp.ipa",
-      "size": 846436,
+      "size": 846437,
       "versions": [
         {
           "version": "",
           "buildVersion": "",
-          "date": "2026-12-19T05:06:46Z",
+          "date": "2026-12-19T05:12:20Z",
           "localizedDescription": "ポケットリンク ",
           "downloadURL": "https://github.com/ya-builds/hello-ios-app/releases/download/v/HelloApp.ipa",
-          "size": 846436,
-          "sha256": "2a936a4ce6572ca81dc9dc04cd0e3fb651589478da11e841d00cde28f05cf4c6",
+          "size": 846437,
+          "sha256": "6535a60b48c10f09f5b7c73c8aac63f23661135a02c75fa06f11a2a1fcf74167",
           "minOSVersion": "17.0"
         }
       ],
