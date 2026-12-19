@@ -501,6 +501,8 @@ struct ContentView: View {
     @AppStorage("pocketLink.characterNames") private var characterNamesRaw = "{}"
     @AppStorage("pocketLink.characterDisplayMode") private var characterDisplayModeRaw = "large"
     @AppStorage("pocketLink.roomBackgroundMode") private var roomBackgroundModeRaw = "strong"
+    @AppStorage("pocketLink.appearanceMode") private var appearanceModeRaw = "system"
+    @Environment(\.colorScheme) private var systemColorScheme
     @Environment(\.scenePhase) private var scenePhase
     @State private var pendingIndividualCheckIDs: Set<UUID> = []
     @State private var successfulCheckIDs: Set<UUID> = []
@@ -787,31 +789,39 @@ struct ContentView: View {
                     UserDefaults.standard.set(data, forKey: "pocketLink.dayRecords.v1")
                 }
             }
+            .preferredColorScheme(appearanceColorScheme)
         }
-        .sheet(isPresented: $showingSettings) { settingsSheet }
-        .sheet(isPresented: $showingBadgeTargets) { badgeTargetSheet }
-        .sheet(isPresented: $showingCharacter) { characterSheet }
+        .sheet(isPresented: $showingSettings) { settingsSheet.preferredColorScheme(appearanceColorScheme) }
+        .sheet(isPresented: $showingBadgeTargets) { badgeTargetSheet.preferredColorScheme(appearanceColorScheme) }
+        .sheet(isPresented: $showingCharacter) { characterSheet.preferredColorScheme(appearanceColorScheme) }
         .sheet(isPresented: $showingArchive) {
             ArchiveListView(items: store.items.filter { $0.isArchived == true }, onRestore: { store.setArchived($0, false) }, onDelete: { showingArchive = false; deleteWithUndo($0) })
+                .preferredColorScheme(appearanceColorScheme)
         }
         .sheet(item: $exportFileURL) { url in ShareSheet(items: [url]) }
         .sheet(isPresented: $showingReminders) {
             ReminderListView(store: reminderStore, links: store.items.filter { $0.isArchived != true })
+                .preferredColorScheme(appearanceColorScheme)
         }
         .sheet(isPresented: $showingBulkTags) {
             BulkTagView(items: store.items.filter { $0.isArchived != true }, categories: store.categories) { ids, tags in store.applyTags(tags, to: ids) }
+                .preferredColorScheme(appearanceColorScheme)
         }
         .sheet(item: Binding(get: { pendingSettings.map { SettingsBackupBox(backup: $0) } }, set: { if $0 == nil { pendingSettings = nil } })) { box in
             SettingsCompareView(current: currentSettingsBackup(), backup: box.backup) { selected in applySettings(box.backup, selected: selected) }
+                .preferredColorScheme(appearanceColorScheme)
         }
         .sheet(isPresented: $showingAdd) {
             LinkEditView(item: nil, categories: store.categories, existingItems: store.items) { store.upsert($0) }
+                .preferredColorScheme(appearanceColorScheme)
         }
         .sheet(item: $editingItem) { item in
             LinkEditView(item: item, categories: store.categories, existingItems: store.items) { store.upsert($0) }
+                .preferredColorScheme(appearanceColorScheme)
         }
         .fullScreenCover(item: $browsingItem) { item in
             BrowserView(item: item, session: browserSession, items: store.items, globalCheckTiming: globalCheckTiming, globalPageZoom: globalPageZoom, sequenceRemaining: sequenceQueue.count, onSequenceAction: sequenceQueue.isEmpty ? nil : { done in sequenceAdvance(done: done) }, onExitSequence: { sequenceQueue = [] }, onChecked: { id, date in handleChecked(id, at: date) }, onZoomChanged: { id, zoom in store.setZoom(id, zoom: zoom) })
+                .preferredColorScheme(appearanceColorScheme)
         }
         .alert("タグを追加", isPresented: $showingAddCategory) {
             TextField("タグ名", text: $newCategory)
@@ -894,6 +904,7 @@ struct ContentView: View {
         } message: {
             Text(message ?? "")
         }
+        .preferredColorScheme(appearanceColorScheme)
     }
 
 
@@ -957,6 +968,19 @@ struct ContentView: View {
         }
     }
 
+    /// nil follows the system appearance (the previous behaviour).
+    private var appearanceColorScheme: ColorScheme? {
+        switch appearanceModeRaw {
+        case "light": return .light
+        case "dark": return .dark
+        default: return nil
+        }
+    }
+
+    private var isDarkAppearance: Bool {
+        appearanceColorScheme == .dark || (appearanceColorScheme == nil && systemColorScheme == .dark)
+    }
+
     private var bearScarfColor: Color {
         switch bearScarfColorRaw {
         case "red": return .red
@@ -1007,6 +1031,11 @@ struct ContentView: View {
             TabView {
                 Form {
                     Section("表示・動作") {
+                        Picker("明るさ", selection: $appearanceModeRaw) {
+                            Text("明るい").tag("light")
+                            Text("暗め").tag("dark")
+                            Text("システムに合わせる").tag("system")
+                        }
                         Picker("並び替え", selection: $sortModeRaw) {
                             Text("手動順").tag("manual")
                             Text("最近開いた順").tag("recent")
@@ -1182,12 +1211,12 @@ struct ContentView: View {
                         HStack(alignment: .bottom, spacing: 12) {
                             CharacterPortrait(themeColor: themeColor, happy: true, accessory: bearAccessory, scarfColor: bearScarfColor, sleeping: previewSleeping, character: characterRaw, size: characterDisplayModeRaw == "small" ? 72 : 118)
                             VStack(alignment: .leading, spacing: 4) {
-                                Text(characterName).font(.headline).foregroundStyle(Color(red: 0.30, green: 0.20, blue: 0.12))
-                                Text(bearDailyPhrase).font(.caption).foregroundStyle(Color(red: 0.38, green: 0.28, blue: 0.18))
+                                Text(characterName).font(.headline).foregroundStyle(isDarkAppearance ? Color(red: 0.96, green: 0.90, blue: 0.80) : Color(red: 0.30, green: 0.20, blue: 0.12))
+                                Text(bearDailyPhrase).font(.caption).foregroundStyle(isDarkAppearance ? Color(red: 0.88, green: 0.80, blue: 0.68) : Color(red: 0.38, green: 0.28, blue: 0.18))
                                     .fixedSize(horizontal: false, vertical: true)
                             }
                             .padding(8)
-                            .background(Color.white.opacity(0.88), in: RoundedRectangle(cornerRadius: 12))
+                            .background((isDarkAppearance ? Color.black.opacity(0.45) : Color.white.opacity(0.88)), in: RoundedRectangle(cornerRadius: 12))
                             Spacer(minLength: 0)
                         }
                         .padding(12)
@@ -1263,6 +1292,11 @@ struct ContentView: View {
                     }
                 }
                 Section("見た目") {
+                    Picker("明るさ", selection: $appearanceModeRaw) {
+                        Text("明るい").tag("light")
+                        Text("暗め").tag("dark")
+                        Text("システムに合わせる").tag("system")
+                    }
                     Picker("テーマカラー", selection: $themeColorRaw) {
                         Text("ティール").tag("teal")
                         Text("ピンク").tag("pink")
@@ -1323,7 +1357,8 @@ struct ContentView: View {
         let allDone = !targets.isEmpty && done == targets.count
         let room = headerRoomProgress
         let isSmall = characterDisplayModeRaw == "small"
-        let ink = Color(red: 0.30, green: 0.20, blue: 0.12)
+        let ink = isDarkAppearance ? Color(red: 0.96, green: 0.90, blue: 0.80) : Color(red: 0.30, green: 0.20, blue: 0.12)
+        let bubble = isDarkAppearance ? Color.black.opacity(0.45) : Color.white.opacity(0.90)
         return Group {
             if characterDisplayModeRaw != "hidden" {
                 ZStack(alignment: .bottomLeading) {
@@ -1345,15 +1380,15 @@ struct ContentView: View {
                                 .fixedSize(horizontal: false, vertical: true)
                                 .padding(.horizontal, 9)
                                 .padding(.vertical, 6)
-                                .background(Color.white.opacity(0.90), in: RoundedRectangle(cornerRadius: 12))
+                                .background(bubble, in: RoundedRectangle(cornerRadius: 12))
                             GeometryReader { geo in
                                 ZStack(alignment: .leading) {
-                                    Capsule().fill(Color.white.opacity(0.75)).frame(height: 9)
+                                    Capsule().fill(isDarkAppearance ? Color.white.opacity(0.20) : Color.white.opacity(0.75)).frame(height: 9)
                                     Capsule().fill(themeColor).frame(width: max(9, geo.size.width * progress), height: 9)
                                     ForEach(0..<4, id: \.self) { i in
                                         Image(systemName: characterSymbol)
                                             .font(.system(size: 8, weight: .bold))
-                                            .foregroundStyle(progress >= Double(i + 1) / 4 ? themeColor : Color.brown.opacity(0.35))
+                                            .foregroundStyle(progress >= Double(i + 1) / 4 ? themeColor : (isDarkAppearance ? Color.white.opacity(0.35) : Color.brown.opacity(0.35)))
                                             .offset(x: geo.size.width * Double(i + 1) / 4 - 5, y: i.isMultiple(of: 2) ? 10 : -10)
                                     }
                                 }
@@ -1366,10 +1401,10 @@ struct ContentView: View {
                                     .foregroundStyle(ink)
                                     .padding(.horizontal, 7)
                                     .padding(.vertical, 3)
-                                    .background(Color.white.opacity(0.85), in: Capsule())
+                                    .background(isDarkAppearance ? Color.black.opacity(0.45) : Color.white.opacity(0.85), in: Capsule())
                                 if bonusDone > 0 {
                                     Text("ボーナス\(bonusDone)")
-                                        .font(.caption2.weight(.bold)).foregroundStyle(ink)
+                                        .font(.caption2.weight(.bold)).foregroundStyle(Color(red: 0.30, green: 0.20, blue: 0.12))
                                         .padding(.horizontal, 7).padding(.vertical, 3)
                                         .background(Color.yellow.opacity(0.75), in: Capsule())
                                 }
@@ -1382,7 +1417,7 @@ struct ContentView: View {
                                     .foregroundStyle(.white)
                                     .frame(width: 34, height: 34)
                                     .background(Color.pink.opacity(0.85), in: Circle())
-                                    .overlay(Circle().stroke(Color.white.opacity(0.9), lineWidth: 2))
+                                    .overlay(Circle().stroke(Color.white.opacity(isDarkAppearance ? 0.35 : 0.9), lineWidth: 2))
                                 }
                                 .disabled(sequenceTargets.isEmpty)
                                 .opacity(sequenceTargets.isEmpty ? 0.4 : 1)
@@ -1395,7 +1430,7 @@ struct ContentView: View {
                                     .foregroundStyle(.white)
                                     .frame(width: 34, height: 34)
                                     .background(themeColor.opacity(0.9), in: Circle())
-                                    .overlay(Circle().stroke(Color.white.opacity(0.9), lineWidth: 2))
+                                    .overlay(Circle().stroke(Color.white.opacity(isDarkAppearance ? 0.35 : 0.9), lineWidth: 2))
                                 }
                                 .disabled(sequenceTargets.isEmpty)
                                 .opacity(sequenceTargets.isEmpty ? 0.4 : 1)
@@ -2429,17 +2464,19 @@ struct RoomBackground: View {
     let themeColor: Color
     var room: Int = 0
     var fullScreen: Bool = false
+    @Environment(\.colorScheme) private var colorScheme
+    private var dark: Bool { colorScheme == .dark }
     var body: some View {
         GeometryReader { geo in
             let w = geo.size.width
             let h = geo.size.height
             ZStack {
                 // wall
-                LinearGradient(colors: [Color(red: 1.0, green: 0.94, blue: 0.82), Color(red: 0.99, green: 0.87, blue: 0.72)], startPoint: .top, endPoint: .bottom)
+                LinearGradient(colors: dark ? [Color(red: 0.15, green: 0.14, blue: 0.21), Color(red: 0.22, green: 0.17, blue: 0.16)] : [Color(red: 1.0, green: 0.94, blue: 0.82), Color(red: 0.99, green: 0.87, blue: 0.72)], startPoint: .top, endPoint: .bottom)
                 // wallpaper dots
                 ForEach(0..<7, id: \.self) { row in
                     ForEach(0..<10, id: \.self) { col in
-                        Circle().fill(themeColor.opacity(0.10))
+                        Circle().fill(themeColor.opacity(dark ? 0.16 : 0.10))
                             .frame(width: 5, height: 5)
                             .position(x: CGFloat(col) * w / 9 + (row.isMultiple(of: 2) ? 8 : 22), y: CGFloat(row) * h / 8 + 12)
                     }
@@ -2448,75 +2485,82 @@ struct RoomBackground: View {
                 ForEach(0..<7, id: \.self) { i in
                     Image(systemName: "triangle.fill")
                         .font(.system(size: 11))
-                        .foregroundStyle([Color.pink, .orange, .yellow, .green, .teal, .blue, .purple][i].opacity(0.85))
+                        .foregroundStyle([Color.pink, .orange, .yellow, .green, .teal, .blue, .purple][i].opacity(dark ? 0.55 : 0.85))
                         .rotationEffect(.degrees(180))
                         .position(x: w * CGFloat(i + 1) / 8, y: 12 + (i.isMultiple(of: 2) ? 0 : 5))
                 }
                 // window with curtains
                 ZStack {
-                    RoundedRectangle(cornerRadius: 8).fill(Color(red: 0.62, green: 0.85, blue: 0.97))
-                    Circle().fill(Color.yellow.opacity(0.95)).frame(width: 20, height: 20).offset(x: -16, y: -14)
-                    Ellipse().fill(Color.white.opacity(0.95)).frame(width: 34, height: 14).offset(x: 12, y: 8)
-                    Ellipse().fill(Color.white.opacity(0.9)).frame(width: 24, height: 11).offset(x: -14, y: 16)
-                    Rectangle().fill(Color.white).frame(width: 3)
-                    Rectangle().fill(Color.white).frame(height: 3)
+                    RoundedRectangle(cornerRadius: 8).fill(dark ? Color(red: 0.10, green: 0.16, blue: 0.32) : Color(red: 0.62, green: 0.85, blue: 0.97))
+                    if dark {
+                        Image(systemName: "moon.fill").font(.system(size: 16)).foregroundStyle(Color.yellow.opacity(0.9)).offset(x: -16, y: -14)
+                        Circle().fill(Color.white.opacity(0.85)).frame(width: 3, height: 3).offset(x: 14, y: -16)
+                        Circle().fill(Color.white.opacity(0.7)).frame(width: 2.5, height: 2.5).offset(x: 24, y: -4)
+                        Circle().fill(Color.white.opacity(0.6)).frame(width: 2, height: 2).offset(x: -2, y: -20)
+                    } else {
+                        Circle().fill(Color.yellow.opacity(0.95)).frame(width: 20, height: 20).offset(x: -16, y: -14)
+                    }
+                    Ellipse().fill(Color.white.opacity(dark ? 0.18 : 0.95)).frame(width: 34, height: 14).offset(x: 12, y: 8)
+                    Ellipse().fill(Color.white.opacity(dark ? 0.14 : 0.9)).frame(width: 24, height: 11).offset(x: -14, y: 16)
+                    Rectangle().fill(dark ? Color(red: 0.35, green: 0.26, blue: 0.20) : Color.white).frame(width: 3)
+                    Rectangle().fill(dark ? Color(red: 0.35, green: 0.26, blue: 0.20) : Color.white).frame(height: 3)
                     HStack {
-                        Rectangle().fill(Color.pink.opacity(0.85)).frame(width: 12)
+                        Rectangle().fill(Color.pink.opacity(dark ? 0.45 : 0.85)).frame(width: 12)
                         Spacer()
-                        Rectangle().fill(Color.pink.opacity(0.85)).frame(width: 12)
+                        Rectangle().fill(Color.pink.opacity(dark ? 0.45 : 0.85)).frame(width: 12)
                     }
                 }
                 .frame(width: 82, height: 68)
                 .clipShape(RoundedRectangle(cornerRadius: 8))
-                .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color(red: 0.55, green: 0.36, blue: 0.20), lineWidth: 4))
+                .overlay(RoundedRectangle(cornerRadius: 8).stroke(dark ? Color(red: 0.35, green: 0.26, blue: 0.20) : Color(red: 0.55, green: 0.36, blue: 0.20), lineWidth: 4))
                 .position(x: w - 58, y: fullScreen ? 150 : 52)
                 // floor
                 VStack(spacing: 0) {
                     Spacer()
-                    Rectangle().fill(Color(red: 0.98, green: 0.90, blue: 0.76)).frame(height: 5)
+                    Rectangle().fill(dark ? Color(red: 0.30, green: 0.24, blue: 0.19) : Color(red: 0.98, green: 0.90, blue: 0.76)).frame(height: 5)
                     ZStack {
-                        LinearGradient(colors: [Color(red: 0.80, green: 0.58, blue: 0.38), Color(red: 0.66, green: 0.44, blue: 0.27)], startPoint: .top, endPoint: .bottom)
+                        LinearGradient(colors: dark ? [Color(red: 0.30, green: 0.22, blue: 0.16), Color(red: 0.22, green: 0.16, blue: 0.12)] : [Color(red: 0.80, green: 0.58, blue: 0.38), Color(red: 0.66, green: 0.44, blue: 0.27)], startPoint: .top, endPoint: .bottom)
                         VStack(spacing: 0) {
                             ForEach(0..<3, id: \.self) { _ in
                                 Spacer()
-                                Rectangle().fill(Color.brown.opacity(0.35)).frame(height: 1.5)
+                                Rectangle().fill(Color.brown.opacity(dark ? 0.5 : 0.35)).frame(height: 1.5)
                             }
                         }
                     }
                     .frame(height: max(34, h * 0.27))
                 }
                 // rug
-                Ellipse().fill(themeColor.opacity(0.35))
+                Ellipse().fill(themeColor.opacity(dark ? 0.22 : 0.35))
                     .frame(width: w * 0.55, height: 30)
-                    .overlay(Ellipse().stroke(Color.white.opacity(0.65), lineWidth: 3))
+                    .overlay(Ellipse().stroke(Color.white.opacity(dark ? 0.20 : 0.65), lineWidth: 3))
                     .position(x: w * 0.42, y: h - 20)
                 // bookshelf (always visible)
                 VStack(spacing: 2) {
                     HStack(alignment: .bottom, spacing: 2) {
                         ForEach(0..<6, id: \.self) { i in
                             RoundedRectangle(cornerRadius: 1.5)
-                                .fill([Color.red, .orange, .yellow, .green, .teal, .purple][i].opacity(0.9))
+                                .fill([Color.red, .orange, .yellow, .green, .teal, .purple][i].opacity(dark ? 0.6 : 0.9))
                                 .frame(width: 7, height: CGFloat(24 + (i % 3) * 6))
                         }
                     }
-                    Rectangle().fill(Color(red: 0.45, green: 0.28, blue: 0.15)).frame(width: 62, height: 5)
+                    Rectangle().fill(dark ? Color(red: 0.28, green: 0.19, blue: 0.12) : Color(red: 0.45, green: 0.28, blue: 0.15)).frame(width: 62, height: 5)
                     HStack(alignment: .bottom, spacing: 2) {
                         ForEach(0..<5, id: \.self) { i in
                             RoundedRectangle(cornerRadius: 1.5)
-                                .fill([Color.blue, .pink, .green, .orange, .teal][i].opacity(0.9))
+                                .fill([Color.blue, .pink, .green, .orange, .teal][i].opacity(dark ? 0.6 : 0.9))
                                 .frame(width: 7, height: CGFloat(20 + (i % 2) * 7))
                         }
                     }
-                    Rectangle().fill(Color(red: 0.45, green: 0.28, blue: 0.15)).frame(width: 62, height: 5)
+                    Rectangle().fill(dark ? Color(red: 0.28, green: 0.19, blue: 0.12) : Color(red: 0.45, green: 0.28, blue: 0.15)).frame(width: 62, height: 5)
                 }
                 .padding(5)
-                .background(Color(red: 0.62, green: 0.42, blue: 0.24).opacity(0.9), in: RoundedRectangle(cornerRadius: 6))
+                .background((dark ? Color(red: 0.32, green: 0.23, blue: 0.16) : Color(red: 0.62, green: 0.42, blue: 0.24)).opacity(0.9), in: RoundedRectangle(cornerRadius: 6))
                 .position(x: w - 42, y: fullScreen ? h - 110 : h - 52)
                 // plant (always) and growing decorations
-                Image(systemName: "leaf.fill").font(.system(size: 22)).foregroundStyle(.green)
+                Image(systemName: "leaf.fill").font(.system(size: 22)).foregroundStyle(dark ? Color.green.opacity(0.65) : Color.green)
                     .position(x: 24, y: h - 42)
                 if room >= 3 {
-                    Image(systemName: "sofa.fill").font(.system(size: 26)).foregroundStyle(Color(red: 0.72, green: 0.45, blue: 0.35))
+                    Image(systemName: "sofa.fill").font(.system(size: 26)).foregroundStyle(dark ? Color(red: 0.48, green: 0.32, blue: 0.27) : Color(red: 0.72, green: 0.45, blue: 0.35))
                         .position(x: w - 104, y: h - 30)
                 }
                 if room >= 5 {
@@ -2536,7 +2580,7 @@ struct RoomBackground: View {
         .clipShape(RoundedRectangle(cornerRadius: fullScreen ? 0 : 20))
         .overlay {
             if !fullScreen {
-                RoundedRectangle(cornerRadius: 20).stroke(Color(red: 0.55, green: 0.36, blue: 0.20).opacity(0.45), lineWidth: 2)
+                RoundedRectangle(cornerRadius: 20).stroke((dark ? Color(red: 0.45, green: 0.36, blue: 0.28) : Color(red: 0.55, green: 0.36, blue: 0.20)).opacity(0.45), lineWidth: 2)
             }
         }
         .accessibilityHidden(true)
@@ -2555,13 +2599,15 @@ struct CharacterPortrait: View {
     var size: CGFloat = 118
     private var month: Int { Calendar.current.component(.month, from: Date()) }
     @State private var sway = false
+    @Environment(\.colorScheme) private var colorScheme
+    private var dark: Bool { colorScheme == .dark }
     var body: some View {
         ZStack(alignment: .topTrailing) {
             // cushion / rug the character lounges on when gorogoro
             if sleeping {
                 Ellipse().fill(Color.pink.opacity(0.55))
                     .frame(width: size * 1.15, height: size * 0.34)
-                    .overlay(Ellipse().stroke(Color.white.opacity(0.8), lineWidth: 3))
+                    .overlay(Ellipse().stroke(Color.white.opacity(dark ? 0.3 : 0.8), lineWidth: 3))
                     .offset(x: -size * 0.08, y: size * 0.72)
                 Image(systemName: "moon.fill").font(.system(size: 20)).foregroundStyle(.yellow)
                     .offset(x: -size * 0.72, y: -2)
@@ -2573,11 +2619,11 @@ struct CharacterPortrait: View {
                     .scaledToFill()
                     .frame(width: size * 0.86, height: size)
                     .clipShape(RoundedRectangle(cornerRadius: 24))
-                    .overlay(RoundedRectangle(cornerRadius: 24).stroke(Color.white.opacity(0.9), lineWidth: 3))
+                    .overlay(RoundedRectangle(cornerRadius: 24).stroke(Color.white.opacity(dark ? 0.35 : 0.9), lineWidth: 3))
                     .shadow(color: Color.brown.opacity(0.30), radius: 5, y: 3)
             } else {
                 ZStack {
-                    Circle().fill(Color.white.opacity(0.88))
+                    Circle().fill(dark ? Color(red: 0.23, green: 0.21, blue: 0.27).opacity(0.92) : Color.white.opacity(0.88))
                     Circle().stroke(themeColor.opacity(0.55), lineWidth: 3)
                     BearFigure(themeColor: themeColor, happy: happy, accessory: accessory, scarfColor: scarfColor, sleeping: sleeping, character: character)
                         .scaleEffect(size / 46)
@@ -2597,7 +2643,7 @@ struct CharacterPortrait: View {
                     .offset(x: 4, y: -4)
             }
             if sleeping {
-                Text("Zzz").font(.system(size: 20, weight: .bold)).foregroundStyle(Color(red: 0.35, green: 0.30, blue: 0.55))
+                Text("Zzz").font(.system(size: 20, weight: .bold)).foregroundStyle(dark ? Color(red: 0.75, green: 0.72, blue: 0.95) : Color(red: 0.35, green: 0.30, blue: 0.55))
                     .offset(x: 8, y: -10)
             }
         }
@@ -2736,6 +2782,7 @@ struct BearFigure: View {
 
 struct RecordCalendarView: View {
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.colorScheme) private var colorScheme
     let records: [String: DayRecord]
     var themeColor: Color = .teal
     var bearName: String = "くま"
@@ -2816,13 +2863,13 @@ struct RecordCalendarView: View {
                 CharacterPortrait(themeColor: themeColor, happy: roomProgress > 0, accessory: accessory, scarfColor: scarfColor, sleeping: roomProgress == 0, character: character, size: 104)
                 VStack(alignment: .leading, spacing: 4) {
                     Label("\(bearName)の部屋", systemImage: "house.fill").font(.headline)
-                        .foregroundStyle(Color(red: 0.30, green: 0.20, blue: 0.12))
+                        .foregroundStyle(colorScheme == .dark ? Color(red: 0.96, green: 0.90, blue: 0.80) : Color(red: 0.30, green: 0.20, blue: 0.12))
                     Text("スタンプ \(stampCount)こ" + (bonusCount > 0 ? "・ボーナス \(bonusCount)こ" : "") + "／飾りが少しずつ増えるよ")
-                        .font(.caption).foregroundStyle(Color(red: 0.38, green: 0.28, blue: 0.18))
+                        .font(.caption).foregroundStyle(colorScheme == .dark ? Color(red: 0.88, green: 0.80, blue: 0.68) : Color(red: 0.38, green: 0.28, blue: 0.18))
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 .padding(8)
-                .background(Color.white.opacity(0.88), in: RoundedRectangle(cornerRadius: 12))
+                .background((colorScheme == .dark ? Color.black.opacity(0.45) : Color.white.opacity(0.88)), in: RoundedRectangle(cornerRadius: 12))
                 Spacer(minLength: 0)
             }
             .padding(12)
