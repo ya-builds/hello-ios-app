@@ -258,7 +258,6 @@ struct ContentView: View {
             .navigationTitle("ポケットリンク")
             .onAppear {
                 Task { await reminderStore.scheduleAll(requestPermission: false) }
-                Task { await checkAppUpdate(showResult: false) }
                 if !didApplyInitialCategory {
                     selectedCategory = (initialCategory == "すべて" || store.categories.contains(initialCategory)) ? initialCategory : "すべて"
                     didApplyInitialCategory = true
