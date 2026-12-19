@@ -81,7 +81,7 @@ struct PocketLinkTagQuery: EntityStringQuery {
 
 struct OpenPocketLinkSiteIntent: AppIntent {
     static var title: LocalizedStringResource = "サイトを開く"
-    static var description = IntentDescription("ポケットリンクで指定したサイトを開きます。")
+    static var description = IntentDescription("毎日ちょっとずつで指定したサイトを開きます。")
     static var openAppWhenRun = true
 
     @Parameter(title: "サイト")
@@ -99,7 +99,7 @@ struct OpenPocketLinkSiteIntent: AppIntent {
 
 struct OpenPocketLinkTagIntent: AppIntent {
     static var title: LocalizedStringResource = "タグの一覧を開く"
-    static var description = IntentDescription("ポケットリンクで指定したタグの一覧を開きます。")
+    static var description = IntentDescription("毎日ちょっとずつで指定したタグの一覧を開きます。")
     static var openAppWhenRun = true
 
     @Parameter(title: "タグ")
@@ -117,7 +117,7 @@ struct OpenPocketLinkTagIntent: AppIntent {
 
 struct RefreshPocketLinkIntent: AppIntent {
     static var title: LocalizedStringResource = "全更新する"
-    static var description = IntentDescription("ポケットリンクを開いて、すべてまたは指定タグのサイトを最新確認します。")
+    static var description = IntentDescription("毎日ちょっとずつを開いて、すべてまたは指定タグのサイトを最新確認します。")
     static var openAppWhenRun = true
 
     @Parameter(title: "タグ（空ならすべて）")

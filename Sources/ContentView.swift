@@ -539,7 +539,7 @@ struct ContentView: View {
                 }
                 }
             }
-            .navigationTitle("ポケットリンク")
+            .navigationTitle("毎日ちょっとずつ")
             .onAppear {
                 loadDayRecords()
                 saveTodayRecord()
@@ -850,7 +850,7 @@ struct ContentView: View {
             Button("あとで", role: .cancel) { lastBackupPromptAt = Date().timeIntervalSince1970 }
             Button("全部書き出す") { prepareCombinedExport() }
         } message: { Text("最後の書き出しから30日以上たっています。リンクと設定を書き出しておきませんか？") }
-        .alert("ポケットリンク", isPresented: Binding(
+        .alert("毎日ちょっとずつ", isPresented: Binding(
             get: { message != nil },
             set: { if !$0 { message = nil } }
         )) {
@@ -2377,7 +2377,7 @@ final class ReminderStore: ObservableObject {
         }
         for item in items where item.isEnabled {
             let content = UNMutableNotificationContent()
-            content.title = "ポケットリンク"
+            content.title = "毎日ちょっとずつ"
             content.body = item.message
             content.sound = .default
             if let linkID = item.linkID { content.userInfo = ["linkID": linkID.uuidString] }
