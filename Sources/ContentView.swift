@@ -368,7 +368,7 @@ struct ContentView: View {
             Text("Wi-Fi時のみ確認するサイトがあります。モバイル通信でどうしますか？")
         }
         .alert("アプリ更新", isPresented: $showingAppUpdate) {
-            Button("あとで", role: .cancel) {}
+            Button("閉じる", role: .cancel) {}
             if let latestAppDownloadURL {
                 Button("SideStoreで更新") {
                     openSideStoreInstall(latestAppDownloadURL)
