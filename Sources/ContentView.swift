@@ -127,6 +127,7 @@ final class LinkStore: ObservableObject {
 
     private let itemsKey = "pocketLink.items.v1"
     private let seededKey = "pocketLink.seeded.v1"
+    private let seededExtraSitesKey = "pocketLink.seededExtraSites.v1"
     private let categoriesKey = "pocketLink.categories.v1"
     private let tagColorsKey = "pocketLink.tagColors.v1"
 
@@ -145,6 +146,22 @@ final class LinkStore: ObservableObject {
             UserDefaults.standard.set(true, forKey: seededKey)
             save()
         }
+        // One-time migration: add the three newer default sites to existing
+        // installs only if the same URL is not registered. The flag prevents
+        // resurrecting them after the user deletes them.
+        if !UserDefaults.standard.bool(forKey: seededExtraSitesKey) {
+            let existingURLs = Set(items.map(\.urlString))
+            let additions = Self.extraDefaults.filter { !existingURLs.contains($0.urlString) }
+            if !additions.isEmpty {
+                items.append(contentsOf: additions)
+                for tag in additions.flatMap(\.tagNames) where !categories.contains(tag) {
+                    categories.append(tag)
+                }
+                save()
+                saveCategories()
+            }
+            UserDefaults.standard.set(true, forKey: seededExtraSitesKey)
+        }
     }
 
     static let defaults: [LinkItem] = [
@@ -152,6 +169,12 @@ final class LinkStore: ObservableObject {
         LinkItem(title: "共通テスト朝トレ 10教科", urlString: "https://muse.ai/s/gong-tong-tesutoqing-bao-1ri-1wen-yt6xt9u7qxm84/xx_RfN9mDUz5Tseu47GXBUSI656j7QFwxxDGweEjQ9g"),
         LinkItem(title: "暗記カード", urlString: "https://muse.ai/s/an-ji-kado-pxh6xtysxuxnxxxxxv/zidCAMMK_hL-7ByG6H20G56vYpqBgBUPZR-CtSzIGmA"),
         LinkItem(title: "英作文練習", urlString: "https://muse.ai/s/ying-zuo-wen-lian-xi-xzb6xtxat6velxr/Kb33hESXUIzt_TZvnzYhaRBVsovs8B9ch2XfN-XX9AU")
+    ] + extraDefaults
+
+    static let extraDefaults: [LinkItem] = [
+        LinkItem(title: "時事クイズ", urlString: "https://muse.ai/s/shi-shi-kuizu-ue6xuxt8xxsxrxks/akYs6Wv5ys5ZBe-ERg8vJTRmHfBZxABqE0w1A_MjOWo", category: "勉強", tags: ["勉強"]),
+        LinkItem(title: "毎日雑学", urlString: "https://muse.ai/s/mei-ri-za-xue-cxg6xuxtexyxafsxk/sYgTQPF27hf09RysbMYMBPYekgL7jDfK4V0RWNJHj2U", category: "気軽", tags: ["気軽"], isOptional: true),
+        LinkItem(title: "ことわざ・四字熟語", urlString: "https://muse.ai/s/kotowaza-si-zi-shou-yu-xaxt6xuxtgxz8oxb8/UHMnbzckFy7G5abUSP0OWslQGiYZeNv4c-AqkNZUIUs", category: "気軽", tags: ["気軽"], isOptional: true)
     ]
 
     var sortedItems: [LinkItem] {
