@@ -15,8 +15,9 @@ struct LinkItem: Identifiable, Codable, Equatable {
     var tags: [String]?
     var checkTiming: String?
     var lastCheckedAt: Date?
+    var pageZoom: Double?
 
-    init(id: UUID = UUID(), title: String, urlString: String, isPinned: Bool = false, lastOpenedAt: Date? = nil, category: String? = "勉強", tags: [String]? = nil, checkTiming: String? = nil, lastCheckedAt: Date? = nil) {
+    init(id: UUID = UUID(), title: String, urlString: String, isPinned: Bool = false, lastOpenedAt: Date? = nil, category: String? = "勉強", tags: [String]? = nil, checkTiming: String? = nil, lastCheckedAt: Date? = nil, pageZoom: Double? = nil) {
         self.id = id
         self.title = title
         self.urlString = urlString
@@ -26,6 +27,7 @@ struct LinkItem: Identifiable, Codable, Equatable {
         self.tags = tags
         self.checkTiming = checkTiming
         self.lastCheckedAt = lastCheckedAt
+        self.pageZoom = pageZoom
     }
 
     var tagNames: [String] {
@@ -146,6 +148,11 @@ final class LinkStore: ObservableObject {
     func markChecked(_ id: UUID, at date: Date) {
         guard let index = items.firstIndex(where: { $0.id == id }) else { return }
         items[index].lastCheckedAt = date
+    }
+
+    func setZoom(_ id: UUID, zoom: Double) {
+        guard let index = items.firstIndex(where: { $0.id == id }) else { return }
+        items[index].pageZoom = zoom
     }
 
     func move(_ item: LinkItem, by offset: Int) {
@@ -391,7 +398,7 @@ struct ContentView: View {
             LinkEditView(item: item, categories: store.categories, existingItems: store.items) { store.upsert($0) }
         }
         .fullScreenCover(item: $browsingItem) { item in
-            BrowserView(item: item, session: browserSession, items: store.items, globalCheckTiming: globalCheckTiming) { id, date in store.markChecked(id, at: date) }
+            BrowserView(item: item, session: browserSession, items: store.items, globalCheckTiming: globalCheckTiming, onChecked: { id, date in store.markChecked(id, at: date) }, onZoomChanged: { id, zoom in store.setZoom(id, zoom: zoom) })
         }
         .alert("タグを追加", isPresented: $showingAddCategory) {
             TextField("タグ名", text: $newCategory)
@@ -944,25 +951,6 @@ struct LinkEditView: View {
             .navigationTitle(original == nil ? "リンクを追加" : "リンクを編集")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItemGroup(placement: .bottomBar) {
-                    Button {
-                        page.webView.goBack()
-                    } label: {
-                        Image(systemName: "chevron.backward")
-                    }
-                    .disabled(!page.canGoBack)
-                    .accessibilityLabel("戻る")
-                    Spacer()
-                    Button {
-                        page.webView.goForward()
-                    } label: {
-                        Image(systemName: "chevron.forward")
-                    }
-                    .disabled(!page.canGoForward)
-                    .accessibilityLabel("進む")
-                }
-            }
-            .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("キャンセル") { dismiss() }
                 }
@@ -1005,7 +993,8 @@ struct LinkEditView: View {
             category: selectedTags.sorted().first,
             tags: selectedTags.sorted(),
             checkTiming: checkTimingRaw == "inherit" ? nil : checkTimingRaw,
-            lastCheckedAt: original?.lastCheckedAt
+            lastCheckedAt: original?.lastCheckedAt,
+                pageZoom: original?.pageZoom
         ))
         dismiss()
     }
@@ -1240,25 +1229,6 @@ struct ReminderListView: View {
             .navigationTitle("リマインダー")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItemGroup(placement: .bottomBar) {
-                    Button {
-                        page.webView.goBack()
-                    } label: {
-                        Image(systemName: "chevron.backward")
-                    }
-                    .disabled(!page.canGoBack)
-                    .accessibilityLabel("戻る")
-                    Spacer()
-                    Button {
-                        page.webView.goForward()
-                    } label: {
-                        Image(systemName: "chevron.forward")
-                    }
-                    .disabled(!page.canGoForward)
-                    .accessibilityLabel("進む")
-                }
-            }
-            .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("閉じる") { dismiss() } }
                 ToolbarItem(placement: .confirmationAction) {
                     Button { showingAdd = true } label: { Image(systemName: "plus") }.accessibilityLabel("リマインダーを追加")
@@ -1313,25 +1283,6 @@ struct ReminderEditView: View {
             }
             .navigationTitle(original == nil ? "リマインダーを追加" : "リマインダーを編集")
             .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItemGroup(placement: .bottomBar) {
-                    Button {
-                        page.webView.goBack()
-                    } label: {
-                        Image(systemName: "chevron.backward")
-                    }
-                    .disabled(!page.canGoBack)
-                    .accessibilityLabel("戻る")
-                    Spacer()
-                    Button {
-                        page.webView.goForward()
-                    } label: {
-                        Image(systemName: "chevron.forward")
-                    }
-                    .disabled(!page.canGoForward)
-                    .accessibilityLabel("進む")
-                }
-            }
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("キャンセル") { dismiss() } }
                 ToolbarItem(placement: .confirmationAction) {
@@ -1457,6 +1408,7 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
         webView.navigationDelegate = self
         webView.uiDelegate = self
         webView.allowsBackForwardNavigationGestures = true
+        webView.pageZoom = item.pageZoom ?? 1
         if let url {
             var request = URLRequest(url: url)
             switch timing {
@@ -1536,6 +1488,7 @@ struct BrowserView: View {
     let items: [LinkItem]
     let globalCheckTiming: CheckTiming
     let onChecked: (UUID, Date) -> Void
+    let onZoomChanged: (UUID, Double) -> Void
     @State private var showingReloadAccessPrompt = false
 
     private var currentItem: LinkItem {
@@ -1556,25 +1509,6 @@ struct BrowserView: View {
                     .id(currentItem.id)
             }
             .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItemGroup(placement: .bottomBar) {
-                    Button {
-                        page.webView.goBack()
-                    } label: {
-                        Image(systemName: "chevron.backward")
-                    }
-                    .disabled(!page.canGoBack)
-                    .accessibilityLabel("戻る")
-                    Spacer()
-                    Button {
-                        page.webView.goForward()
-                    } label: {
-                        Image(systemName: "chevron.forward")
-                    }
-                    .disabled(!page.canGoForward)
-                    .accessibilityLabel("進む")
-                }
-            }
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
                     Button {
@@ -1620,6 +1554,22 @@ struct BrowserView: View {
 
                     if let url = currentItem.url {
                         Menu {
+                            Menu {
+                                Picker("文字サイズ", selection: Binding(
+                                    get: { currentItem.pageZoom ?? 1 },
+                                    set: { zoom in
+                                        page.webView.pageZoom = zoom
+                                        onZoomChanged(currentItem.id, zoom)
+                                    }
+                                )) {
+                                    Text("小").tag(0.85)
+                                    Text("標準").tag(1.0)
+                                    Text("大").tag(1.15)
+                                    Text("特大").tag(1.3)
+                                }
+                            } label: {
+                                Label("文字サイズ", systemImage: "textformat.size")
+                            }
                             ShareLink(item: url) {
                                 Label("共有", systemImage: "square.and.arrow.up")
                             }
