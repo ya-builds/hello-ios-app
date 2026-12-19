@@ -267,7 +267,7 @@ final class LinkStore: ObservableObject {
         items[index].isLinkBroken = broken
     }
 
-    func setZoom(_ id: UUID, zoom: Double) {
+    func setZoom(_ id: UUID, zoom: Double?) {
         guard let index = items.firstIndex(where: { $0.id == id }) else { return }
         items[index].pageZoom = zoom
     }
@@ -370,6 +370,12 @@ struct SettingsBackup: Codable {
     var signingMinute: Int
     var shortcutName: String
     var categories: [String]
+    var globalPageZoom: Double?
+}
+
+struct CombinedBackup: Codable {
+    var links: [LinkItem]
+    var settings: SettingsBackup
 }
 
 struct ContentView: View {
@@ -388,6 +394,9 @@ struct ContentView: View {
     @AppStorage("pocketLink.checkTiming") private var globalCheckTimingRaw = CheckTiming.always.rawValue
     @AppStorage("pocketLink.sortMode") private var sortModeRaw = "manual"
     @AppStorage("pocketLink.startupMode") private var startupModeRaw = "restore"
+    @AppStorage("pocketLink.globalPageZoom") private var globalPageZoom = 1.0
+    @AppStorage("pocketLink.lastExportAt") private var lastExportAt = 0.0
+    @AppStorage("pocketLink.lastBackupPromptAt") private var lastBackupPromptAt = 0.0
     @State private var didRestoreStartup = false
     private var globalCheckTiming: CheckTiming { CheckTiming(rawValue: globalCheckTimingRaw) ?? .always }
     @State private var selectedTags: Set<String> = []
@@ -407,8 +416,9 @@ struct ContentView: View {
     @State private var exportFileURL: URL?
     @State private var checkAllIDs: Set<UUID> = []
     @State private var showingBulkTags = false
-    @State private var showingSettingsImporter = false
     @State private var pendingSettings: SettingsBackup?
+    @State private var pendingCombinedSettings: SettingsBackup?
+    @State private var showingBackupPrompt = false
     @State private var deletedItem: LinkItem?
     @State private var deletedIndex = 0
     @State private var undoToken = UUID()
@@ -483,6 +493,7 @@ struct ContentView: View {
             .onAppear {
                 openPendingLinkIfNeeded()
                 Task { await updateWebsiteDataSize() }
+                checkBackupPrompt()
                 Task { await reminderStore.scheduleAll(requestPermission: false)
             Task { await checkLinkStatuses() }
             if !didRestoreStartup {
@@ -565,20 +576,28 @@ struct ContentView: View {
                         } label: {
                             Label("起動時", systemImage: "play.circle")
                         }
+                        Menu {
+                            Picker("全体の文字サイズ", selection: $globalPageZoom) {
+                                Text("小").tag(0.85)
+                                Text("標準").tag(1.0)
+                                Text("大").tag(1.15)
+                                Text("特大").tag(1.3)
+                            }
+                        } label: { Label("全体の文字サイズ", systemImage: "textformat.size") }
                         Button { showingArchive = true } label: {
                             Label("アーカイブ", systemImage: "archivebox")
                         }
-                        Button { prepareExport() } label: {
-                            Label("書き出し", systemImage: "square.and.arrow.up")
-                        }
+                        Menu {
+                            Button { prepareExport() } label: { Label("リンクだけ", systemImage: "link") }
+                            Button { prepareSettingsExport() } label: { Label("設定だけ", systemImage: "gearshape") }
+                            Button { prepareCombinedExport() } label: { Label("全部", systemImage: "square.and.arrow.up.on.square") }
+                        } label: { Label("書き出し", systemImage: "square.and.arrow.up") }
                         Button {
                             showingImporter = true
                         } label: {
                             Label("読み込み", systemImage: "square.and.arrow.down")
                         }
                         Button { showingBulkTags = true } label: { Label("一括タグ付け", systemImage: "tag") }
-                        Button { prepareSettingsExport() } label: { Label("設定書き出し", systemImage: "gearshape.arrow.triangle.2.circlepath") }
-                        Button { showingSettingsImporter = true } label: { Label("設定読み込み", systemImage: "gearshape") }
                         Button { browserSession.clearOpened() } label: {
                             Label("開いたサイトを全部閉じる", systemImage: "xmark.circle")
                         }
@@ -636,7 +655,7 @@ struct ContentView: View {
             LinkEditView(item: item, categories: store.categories, existingItems: store.items) { store.upsert($0) }
         }
         .fullScreenCover(item: $browsingItem) { item in
-            BrowserView(item: item, session: browserSession, items: store.items, globalCheckTiming: globalCheckTiming, onChecked: { id, date in store.markChecked(id, at: date) }, onZoomChanged: { id, zoom in store.setZoom(id, zoom: zoom) })
+            BrowserView(item: item, session: browserSession, items: store.items, globalCheckTiming: globalCheckTiming, globalPageZoom: globalPageZoom, onChecked: { id, date in store.markChecked(id, at: date) }, onZoomChanged: { id, zoom in store.setZoom(id, zoom: zoom) })
         }
         .alert("タグを追加", isPresented: $showingAddCategory) {
             TextField("タグ名", text: $newCategory)
@@ -660,8 +679,8 @@ struct ContentView: View {
                 renamingCategory = nil
             }
         } message: { Text("既にあるタグ名にすると統合されます。") }
-        .alert("読み込み前プレビュー", isPresented: Binding(get: { pendingImportItems != nil }, set: { if !$0 { pendingImportItems = nil } })) {
-            Button("やめる", role: .cancel) { pendingImportItems = nil }
+        .alert("読み込み前プレビュー", isPresented: Binding(get: { pendingImportItems != nil }, set: { if !$0 { pendingImportItems = nil; pendingCombinedSettings = nil } })) {
+            Button("やめる", role: .cancel) { pendingImportItems = nil; pendingCombinedSettings = nil }
             Button("統合") { finishImport(merge: true) }
             Button("置換", role: .destructive) { finishImport(merge: false) }
         } message: { Text(importPreviewText) }
@@ -697,9 +716,10 @@ struct ContentView: View {
         .fileImporter(isPresented: $showingImporter, allowedContentTypes: [.json]) { result in
             importFile(result)
         }
-        .fileImporter(isPresented: $showingSettingsImporter, allowedContentTypes: [.json]) { result in
-            importSettingsFile(result)
-        }
+        .alert("バックアップ", isPresented: $showingBackupPrompt) {
+            Button("あとで", role: .cancel) { lastBackupPromptAt = Date().timeIntervalSince1970 }
+            Button("全部書き出す") { prepareCombinedExport() }
+        } message: { Text("最後の書き出しから30日以上たっています。リンクと設定を書き出しておきませんか？") }
         .alert("ポケットリンク", isPresented: Binding(
             get: { message != nil },
             set: { if !$0 { message = nil } }
@@ -988,7 +1008,7 @@ struct ContentView: View {
     }
 
     private func currentSettingsBackup() -> SettingsBackup {
-        SettingsBackup(displayMode: displayModeRaw, initialCategory: initialCategory, globalCheckTiming: globalCheckTimingRaw, sortMode: sortModeRaw, startupMode: startupModeRaw, reminders: reminderStore.items, signingEnabled: reminderStore.signingEnabled, signingHour: reminderStore.signingHour, signingMinute: reminderStore.signingMinute, shortcutName: reminderStore.shortcutName, categories: store.categories)
+        SettingsBackup(displayMode: displayModeRaw, initialCategory: initialCategory, globalCheckTiming: globalCheckTimingRaw, sortMode: sortModeRaw, startupMode: startupModeRaw, reminders: reminderStore.items, signingEnabled: reminderStore.signingEnabled, signingHour: reminderStore.signingHour, signingMinute: reminderStore.signingMinute, shortcutName: reminderStore.shortcutName, categories: store.categories, globalPageZoom: globalPageZoom)
     }
 
     private func prepareSettingsExport() {
@@ -998,16 +1018,37 @@ struct ContentView: View {
         do {
             try encoder.encode(currentSettingsBackup()).write(to: url, options: .atomic)
             exportFileURL = url
+            recordExport()
         } catch { message = "設定を書き出せませんでした。" }
     }
 
-    private func importSettingsFile(_ result: Result<URL, Error>) {
+    private func recordExport() {
+        lastExportAt = Date().timeIntervalSince1970
+        lastBackupPromptAt = 0
+    }
+
+    private func checkBackupPrompt() {
+        let now = Date().timeIntervalSince1970
+        if lastExportAt == 0 {
+            lastExportAt = now
+            return
+        }
+        let thirtyDays = 30.0 * 24 * 60 * 60
+        let sevenDays = 7.0 * 24 * 60 * 60
+        if now - lastExportAt >= thirtyDays && now - lastBackupPromptAt >= sevenDays {
+            showingBackupPrompt = true
+        }
+    }
+
+    private func prepareCombinedExport() {
+        let formatter = DateFormatter(); formatter.dateFormat = "yyMMdd"
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("pocket-link-all-\(formatter.string(from: Date())).json")
+        let encoder = JSONEncoder(); encoder.outputFormatting = [.prettyPrinted, .sortedKeys]; encoder.dateEncodingStrategy = .iso8601
         do {
-            let url = try result.get()
-            let accessed = url.startAccessingSecurityScopedResource()
-            defer { if accessed { url.stopAccessingSecurityScopedResource() } }
-            pendingSettings = try JSONDecoder().decode(SettingsBackup.self, from: Data(contentsOf: url))
-        } catch { message = "設定を読み込めませんでした。設定書き出しのJSONを選んでください。" }
+            try encoder.encode(CombinedBackup(links: store.items, settings: currentSettingsBackup())).write(to: url, options: .atomic)
+            exportFileURL = url
+            recordExport()
+        } catch { message = "書き出せませんでした。" }
     }
 
     private func applySettings(_ backup: SettingsBackup, selected: Set<Int>) {
@@ -1024,6 +1065,7 @@ struct ContentView: View {
             reminderStore.shortcutName = backup.shortcutName
         }
         if selected.contains(7) { store.categories = backup.categories.isEmpty ? ["勉強"] : backup.categories }
+        if selected.contains(8), let zoom = backup.globalPageZoom { globalPageZoom = zoom }
         Task { await reminderStore.scheduleAll(requestPermission: false) }
         message = "設定を適用しました。"
     }
@@ -1035,6 +1077,7 @@ struct ContentView: View {
         do {
             try store.exportJSON().write(to: url, atomically: true, encoding: .utf8)
             exportFileURL = url
+            recordExport()
         } catch { message = "書き出せませんでした。" }
     }
 
@@ -1048,7 +1091,8 @@ struct ContentView: View {
             additions += 1
         }
         let duplicates = pendingImportItems.count - additions
-        return "ファイル内 \(pendingImportItems.count)件\n追加 \(additions)件・重複 \(duplicates)件\n統合後 \(store.items.count + additions)件／置換後 \(pendingImportItems.count)件"
+        let combinedNote = pendingCombinedSettings == nil ? "" : "\n設定も含まれています。リンクの後に設定を比較します。"
+        return "ファイル内 \(pendingImportItems.count)件\n追加 \(additions)件・重複 \(duplicates)件\n統合後 \(store.items.count + additions)件／置換後 \(pendingImportItems.count)件" + combinedNote
     }
 
     private func prepareTagExport(_ tag: String) {
@@ -1060,6 +1104,7 @@ struct ContentView: View {
         do {
             try store.exportJSON(items: exportItems).write(to: url, atomically: true, encoding: .utf8)
             exportFileURL = url
+            recordExport()
         } catch { message = "書き出せませんでした。" }
     }
 
@@ -1067,7 +1112,12 @@ struct ContentView: View {
         guard let pendingImportItems else { return }
         self.pendingImportItems = nil
         store.importItems(pendingImportItems, merge: merge)
-        message = merge ? "リンク一覧を統合しました。" : "リンク一覧を置換しました。"
+        if let pendingCombinedSettings {
+            self.pendingCombinedSettings = nil
+            pendingSettings = pendingCombinedSettings
+        } else {
+            message = merge ? "リンク一覧を統合しました。" : "リンク一覧を置換しました。"
+        }
     }
 
     private func checkLinkStatuses() async {
@@ -1131,7 +1181,17 @@ struct ContentView: View {
             let url = try result.get()
             let accessed = url.startAccessingSecurityScopedResource()
             defer { if accessed { url.stopAccessingSecurityScopedResource() } }
-            pendingImportItems = try store.decodeImportJSON(try Data(contentsOf: url))
+            let data = try Data(contentsOf: url)
+            let decoder = JSONDecoder(); decoder.dateDecodingStrategy = .iso8601
+            if let combined = try? decoder.decode(CombinedBackup.self, from: data) {
+                pendingCombinedSettings = combined.settings
+                pendingImportItems = combined.links
+            } else if let links = try? store.decodeImportJSON(data) {
+                pendingCombinedSettings = nil
+                pendingImportItems = links
+            } else {
+                pendingSettings = try decoder.decode(SettingsBackup.self, from: data)
+            }
         } catch {
             message = "読み込めませんでした。書き出したJSONファイルを選んでください。"
         }
@@ -1187,7 +1247,7 @@ struct SettingsCompareView: View {
     let current: SettingsBackup
     let backup: SettingsBackup
     let onApply: (Set<Int>) -> Void
-    @State private var selected: Set<Int> = Set(0..<8)
+    @State private var selected: Set<Int> = Set(0..<9)
     private var rows: [(String, String, String)] {
         [
             ("表示方法", DisplayMode(rawValue: current.displayMode)?.label ?? current.displayMode, DisplayMode(rawValue: backup.displayMode)?.label ?? backup.displayMode),
@@ -1197,8 +1257,17 @@ struct SettingsCompareView: View {
             ("起動時", current.startupMode, backup.startupMode),
             ("リマインダー一覧", "\(current.reminders.count)件", "\(backup.reminders.count)件"),
             ("署名通知", "\(current.signingEnabled ? "オン" : "オフ") \(current.signingHour):\(String(format: "%02d", current.signingMinute)) \(current.shortcutName)", "\(backup.signingEnabled ? "オン" : "オフ") \(backup.signingHour):\(String(format: "%02d", backup.signingMinute)) \(backup.shortcutName)"),
-            ("タグ一覧", current.categories.joined(separator: ", "), backup.categories.joined(separator: ", "))
+            ("タグ一覧", current.categories.joined(separator: ", "), backup.categories.joined(separator: ", ")),
+            ("全体の文字サイズ", zoomLabel(current.globalPageZoom), zoomLabel(backup.globalPageZoom))
         ]
+    }
+    private func zoomLabel(_ zoom: Double?) -> String {
+        switch zoom {
+        case 0.85: return "小"
+        case 1.15: return "大"
+        case 1.3: return "特大"
+        default: return "標準"
+        }
     }
     var body: some View {
         NavigationStack {
@@ -1993,12 +2062,13 @@ final class BrowserSession: ObservableObject {
         self.currentID = openedIDs[next]
     }
 
-    func page(for item: LinkItem, globalCheckTiming: CheckTiming, onChecked: @escaping (UUID, Date) -> Void) -> WebPage {
+    func page(for item: LinkItem, globalCheckTiming: CheckTiming, globalPageZoom: Double = 1, onChecked: @escaping (UUID, Date) -> Void) -> WebPage {
         let timing = item.checkTiming.flatMap(CheckTiming.init(rawValue:)) ?? globalCheckTiming
         if let page = pages[item.id], page.url == item.url, page.timing == timing {
+            page.webView.pageZoom = item.pageZoom ?? globalPageZoom
             return page
         }
-        let page = WebPage(item: item, timing: timing, isWiFi: isWiFi, onChecked: { [weak self] id, date in
+        let page = WebPage(item: item, timing: timing, isWiFi: isWiFi, globalPageZoom: globalPageZoom, onChecked: { [weak self] id, date in
             onChecked(id, date)
             self?.checkingIDs.remove(id)
         }, onCheckEnded: { [weak self] id in
@@ -2023,7 +2093,7 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
     private let onCheckEnded: (UUID) -> Void
     private var pendingNetworkCheck: Bool
 
-    init(item: LinkItem, timing: CheckTiming, isWiFi: Bool, onChecked: @escaping (UUID, Date) -> Void, onCheckEnded: @escaping (UUID) -> Void = { _ in }) {
+    init(item: LinkItem, timing: CheckTiming, isWiFi: Bool, globalPageZoom: Double = 1, onChecked: @escaping (UUID, Date) -> Void, onCheckEnded: @escaping (UUID) -> Void = { _ in }) {
         itemID = item.id
         self.onChecked = onChecked
         self.onCheckEnded = onCheckEnded
@@ -2038,7 +2108,7 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
         webView.navigationDelegate = self
         webView.uiDelegate = self
         webView.allowsBackForwardNavigationGestures = true
-        webView.pageZoom = item.pageZoom ?? 1
+        webView.pageZoom = item.pageZoom ?? globalPageZoom
         if let url {
             var request = URLRequest(url: url)
             switch timing {
@@ -2117,8 +2187,9 @@ struct BrowserView: View {
     @ObservedObject var session: BrowserSession
     let items: [LinkItem]
     let globalCheckTiming: CheckTiming
+    let globalPageZoom: Double
     let onChecked: (UUID, Date) -> Void
-    let onZoomChanged: (UUID, Double) -> Void
+    let onZoomChanged: (UUID, Double?) -> Void
     @State private var showingReloadAccessPrompt = false
 
     private var currentItem: LinkItem {
@@ -2126,7 +2197,7 @@ struct BrowserView: View {
     }
 
     var body: some View {
-        let page = session.page(for: currentItem, globalCheckTiming: globalCheckTiming, onChecked: onChecked)
+        let page = session.page(for: currentItem, globalCheckTiming: globalCheckTiming, globalPageZoom: globalPageZoom, onChecked: onChecked)
         NavigationStack {
             ZStack(alignment: .top) {
                 if currentItem.url != nil {
@@ -2186,12 +2257,13 @@ struct BrowserView: View {
                         Menu {
                             Menu {
                                 Picker("文字サイズ", selection: Binding(
-                                    get: { currentItem.pageZoom ?? 1 },
+                                    get: { currentItem.pageZoom ?? 0 },
                                     set: { zoom in
-                                        page.webView.pageZoom = zoom
-                                        onZoomChanged(currentItem.id, zoom)
+                                        page.webView.pageZoom = zoom == 0 ? globalPageZoom : zoom
+                                        onZoomChanged(currentItem.id, zoom == 0 ? nil : zoom)
                                     }
                                 )) {
+                                    Text("全体設定に従う").tag(0.0)
                                     Text("小").tag(0.85)
                                     Text("標準").tag(1.0)
                                     Text("大").tag(1.15)
