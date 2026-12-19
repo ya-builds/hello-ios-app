@@ -491,6 +491,8 @@ struct ContentView: View {
     @AppStorage("pocketLink.badgeTargetsByWeekday") private var badgeTargetsByWeekdayRaw = "{}"
     @AppStorage("pocketLink.swipeSwapped") private var swipeSwapped = false
     @AppStorage("pocketLink.moveDoneToBottom") private var moveDoneToBottom = true
+    @AppStorage("pocketLink.hideDoneToday") private var hideDoneToday = false
+    @State private var showHiddenToday = false
     @AppStorage("pocketLink.wifiPrefetch") private var wifiPrefetch = true
     @AppStorage("pocketLink.bearName") private var bearName = "くま"
     @AppStorage("pocketLink.themeColor") private var themeColorRaw = "teal"
@@ -589,8 +591,26 @@ struct ContentView: View {
         default:
             sorted = filtered
         }
+        if hideDoneToday && !showHiddenToday {
+            return sorted.filter { !$0.isDoneToday && !$0.isSkippedToday }
+        }
         guard moveDoneToBottom else { return sorted }
         return sorted.filter { !$0.isDoneToday && !$0.isSkippedToday } + sorted.filter { $0.isDoneToday || $0.isSkippedToday }
+    }
+
+    private var hiddenTodayItems: [LinkItem] {
+        store.items.filter { $0.isArchived != true && ($0.isDoneToday || $0.isSkippedToday) }
+    }
+
+    private var doneDisplayMode: Binding<String> {
+        Binding(
+            get: { hideDoneToday ? "hide" : (moveDoneToBottom ? "bottom" : "stay") },
+            set: { value in
+                hideDoneToday = value == "hide"
+                moveDoneToBottom = value == "bottom"
+                if value != "hide" { showHiddenToday = false }
+            }
+        )
     }
 
     var body: some View {
@@ -606,6 +626,18 @@ struct ContentView: View {
                 VStack(spacing: 0) {
                 bearProgressBar
                 categoryBar
+                if hideDoneToday && !hiddenTodayItems.isEmpty {
+                    Button {
+                        showHiddenToday.toggle()
+                    } label: {
+                        Label(showHiddenToday ? "今日消した\(hiddenTodayItems.count)件を隠す" : "今日消した\(hiddenTodayItems.count)件を表示",
+                              systemImage: showHiddenToday ? "eye.slash" : "eye")
+                            .font(.caption.weight(.semibold))
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .padding(.vertical, 2)
+                }
                 if !checkAllIDs.isEmpty && !browserSession.checkingIDs.isDisjoint(with: checkAllIDs) {
                     Text("確認中 \(checkAllIDs.count - browserSession.checkingIDs.intersection(checkAllIDs).count)/\(checkAllIDs.count)")
                         .font(.caption)
@@ -617,7 +649,7 @@ struct ContentView: View {
                     ContentUnavailableView(
                         searchText.isEmpty ? "リンクがありません" : "見つかりません",
                         systemImage: "link",
-                        description: Text(searchText.isEmpty ? "検索バー横の＋から追加できます。" : "検索語を変えてみてください。")
+                        description: Text(hideDoneToday && !hiddenTodayItems.isEmpty && searchText.isEmpty ? "今日の分は消してあります。上のボタンや記録画面から戻せます。" : (searchText.isEmpty ? "検索バー横の＋から追加できます。" : "検索語を変えてみてください。"))
                     )
                 } else if displayMode == .list || displayMode == .simple {
                     listView
@@ -780,7 +812,10 @@ struct ContentView: View {
             }
         }
         .sheet(isPresented: $showingRecords) {
-            RecordCalendarView(records: dayRecords, themeColor: themeColor, bearName: characterName, accessory: bearAccessory, scarfColor: bearScarfColor, character: characterRaw, characterSymbol: characterSymbol) { date, memo in
+            RecordCalendarView(records: dayRecords, themeColor: themeColor, bearName: characterName, accessory: bearAccessory, scarfColor: bearScarfColor, character: characterRaw, characterSymbol: characterSymbol, hiddenTodayItems: hiddenTodayItems, onRestoreToday: { item in
+                store.setDoneToday(item, false)
+                store.setSkippedToday(item, false)
+            }) { date, memo in
                 let key = Self.dayKey(for: date)
                 var record = dayRecords[key] ?? DayRecord(doneCount: 0, targetCount: 0, hasSkipped: false)
                 record.memo = memo.isEmpty ? nil : memo
@@ -1068,7 +1103,11 @@ struct ContentView: View {
                             Label("キャラクター設定・プレビュー", systemImage: "pawprint.fill")
                         }
                         Toggle("スワイプ左右を入れ替え", isOn: $swipeSwapped)
-                        Toggle("今日は済みを下へ移動", isOn: $moveDoneToBottom)
+                        Picker("済み・やらないの表示", selection: doneDisplayMode) {
+                            Text("そのまま").tag("stay")
+                            Text("下へ移動").tag("bottom")
+                            Text("今日は消す（非表示）").tag("hide")
+                        }
                         Toggle("Wi-Fi先読み", isOn: $wifiPrefetch)
                     }
                 }
@@ -1276,20 +1315,16 @@ struct ContentView: View {
                     }
                 }
                 Section("着せ替え") {
-                    Picker("小物", selection: $bearAccessory) {
-                        Text("季節に合わせる").tag("season")
-                        Text("帽子").tag("hat")
-                        Text("花").tag("flower")
-                        Text("マフラー").tag("scarf")
-                        Text("なし").tag("none")
-                    }
-                    Picker("マフラー色", selection: $bearScarfColorRaw) {
-                        Text("テーマカラー").tag("theme")
-                        Text("赤").tag("red")
-                        Text("ピンク").tag("pink")
-                        Text("青").tag("blue")
-                        Text("黄色").tag("yellow")
-                    }
+                    unlockRow(title: "小物：季節に合わせる", requiredStamps: 0, isSelected: bearAccessory == "season") { bearAccessory = "season" }
+                    unlockRow(title: "小物：花", requiredStamps: 3, isSelected: bearAccessory == "flower") { bearAccessory = "flower" }
+                    unlockRow(title: "小物：帽子", requiredStamps: 7, isSelected: bearAccessory == "hat") { bearAccessory = "hat" }
+                    unlockRow(title: "小物：マフラー", requiredStamps: 14, isSelected: bearAccessory == "scarf") { bearAccessory = "scarf" }
+                    unlockRow(title: "小物：なし", requiredStamps: 0, isSelected: bearAccessory == "none") { bearAccessory = "none" }
+                    unlockRow(title: "マフラー色：テーマカラー", requiredStamps: 0, isSelected: bearScarfColorRaw == "theme") { bearScarfColorRaw = "theme" }
+                    unlockRow(title: "マフラー色：赤", requiredStamps: 0, isSelected: bearScarfColorRaw == "red") { bearScarfColorRaw = "red" }
+                    unlockRow(title: "マフラー色：ピンク", requiredStamps: 3, isSelected: bearScarfColorRaw == "pink") { bearScarfColorRaw = "pink" }
+                    unlockRow(title: "マフラー色：青", requiredStamps: 7, isSelected: bearScarfColorRaw == "blue") { bearScarfColorRaw = "blue" }
+                    unlockRow(title: "マフラー色：黄色", requiredStamps: 14, isSelected: bearScarfColorRaw == "yellow") { bearScarfColorRaw = "yellow" }
                 }
                 Section("見た目") {
                     Picker("明るさ", selection: $appearanceModeRaw) {
@@ -1297,34 +1332,52 @@ struct ContentView: View {
                         Text("暗め").tag("dark")
                         Text("システムに合わせる").tag("system")
                     }
-                    Picker("テーマカラー", selection: $themeColorRaw) {
-                        Text("ティール").tag("teal")
-                        Text("ピンク").tag("pink")
-                        Text("オレンジ").tag("orange")
-                        Text("パープル").tag("purple")
-                        Text("ブルー").tag("blue")
-                        Text("グリーン").tag("green")
-                        Text("パステルピンク").tag("pastelPink")
-                        Text("ミント").tag("mint")
-                        Text("ラベンダー").tag("lavender")
-                        Text("パステルイエロー").tag("pastelYellow")
-                    }
-                    Picker("フォント", selection: $fontStyleRaw) {
-                        Text("標準").tag("standard")
-                        Text("丸ゴシック風").tag("rounded")
-                        Text("明朝風").tag("serif")
-                        Text("大きめ").tag("large")
-                    }
-                    Menu {
-                        Button { setAlternateIcon(nil) } label: { Label("ちゃくま", systemImage: "pawprint") }
-                        Button { setAlternateIcon("WhiteBear") } label: { Label("しろくま", systemImage: "pawprint.fill") }
-                    } label: { Label("アイコン違い", systemImage: "app") }
+                    unlockRow(title: "テーマカラー：ティール", requiredStamps: 0, isSelected: themeColorRaw == "teal") { themeColorRaw = "teal" }
+                    unlockRow(title: "テーマカラー：ピンク", requiredStamps: 3, isSelected: themeColorRaw == "pink") { themeColorRaw = "pink" }
+                    unlockRow(title: "テーマカラー：オレンジ", requiredStamps: 5, isSelected: themeColorRaw == "orange") { themeColorRaw = "orange" }
+                    unlockRow(title: "テーマカラー：ブルー", requiredStamps: 7, isSelected: themeColorRaw == "blue") { themeColorRaw = "blue" }
+                    unlockRow(title: "テーマカラー：グリーン", requiredStamps: 10, isSelected: themeColorRaw == "green") { themeColorRaw = "green" }
+                    unlockRow(title: "テーマカラー：パープル", requiredStamps: 14, isSelected: themeColorRaw == "purple") { themeColorRaw = "purple" }
+                    unlockRow(title: "テーマカラー：パステルピンク", requiredStamps: 14, isSelected: themeColorRaw == "pastelPink") { themeColorRaw = "pastelPink" }
+                    unlockRow(title: "テーマカラー：ミント", requiredStamps: 17, isSelected: themeColorRaw == "mint") { themeColorRaw = "mint" }
+                    unlockRow(title: "テーマカラー：ラベンダー", requiredStamps: 21, isSelected: themeColorRaw == "lavender") { themeColorRaw = "lavender" }
+                    unlockRow(title: "テーマカラー：パステルイエロー", requiredStamps: 21, isSelected: themeColorRaw == "pastelYellow") { themeColorRaw = "pastelYellow" }
+                    unlockRow(title: "フォント：標準", requiredStamps: 0, isSelected: fontStyleRaw == "standard") { fontStyleRaw = "standard" }
+                    unlockRow(title: "フォント：大きめ", requiredStamps: 0, isSelected: fontStyleRaw == "large") { fontStyleRaw = "large" }
+                    unlockRow(title: "フォント：丸ゴシック風", requiredStamps: 7, isSelected: fontStyleRaw == "rounded") { fontStyleRaw = "rounded" }
+                    unlockRow(title: "フォント：明朝風", requiredStamps: 14, isSelected: fontStyleRaw == "serif") { fontStyleRaw = "serif" }
+                    unlockRow(title: "アイコン：ちゃくま", requiredStamps: 0, isSelected: UIApplication.shared.alternateIconName == nil) { setAlternateIcon(nil) }
+                    unlockRow(title: "アイコン：しろくま", requiredStamps: 10, isSelected: UIApplication.shared.alternateIconName == "WhiteBear") { setAlternateIcon("WhiteBear") }
                 }
             }
             .navigationTitle("キャラクター")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .cancellationAction) { Button("閉じる") { showingCharacter = false } } }
         }
+    }
+
+    /// Cosmetic options unlock gradually with stamps (same count as room
+    /// decorations). The currently selected option always stays usable.
+    @ViewBuilder
+    private func unlockRow(title: String, requiredStamps: Int, isSelected: Bool, action: @escaping () -> Void) -> some View {
+        let unlocked = headerRoomProgress >= requiredStamps || isSelected
+        Button(action: action) {
+            HStack(spacing: 8) {
+                Text(title).foregroundStyle(unlocked ? .primary : .secondary)
+                Spacer()
+                if isSelected {
+                    Text("選択中").font(.caption).foregroundStyle(.secondary)
+                    Image(systemName: "checkmark.circle.fill").foregroundStyle(themeColor)
+                } else if unlocked {
+                    Image(systemName: "circle").foregroundStyle(.secondary)
+                } else {
+                    Text("スタンプ\(requiredStamps)個で解放（今\(headerRoomProgress)個）")
+                        .font(.caption).foregroundStyle(.secondary)
+                    Image(systemName: "lock.fill").foregroundStyle(.secondary)
+                }
+            }
+        }
+        .disabled(!unlocked)
     }
 
     static let characterOptions: [(id: String, name: String, requiredStamps: Int)] = [
@@ -2790,6 +2843,8 @@ struct RecordCalendarView: View {
     var scarfColor: Color = .teal
     var character: String = "bear"
     var characterSymbol: String = "pawprint.fill"
+    var hiddenTodayItems: [LinkItem] = []
+    var onRestoreToday: (LinkItem) -> Void = { _ in }
     var onSaveMemo: (Date, String) -> Void = { _, _ in }
     @State private var memoText = ""
     @State private var displayedMonth: Date = Calendar.current.date(from: Calendar.current.dateComponents([.year, .month], from: Date())) ?? Date()
@@ -2900,6 +2955,7 @@ struct RecordCalendarView: View {
 
     var body: some View {
         NavigationStack {
+            ScrollView {
             VStack(spacing: 16) {
                 bearRoom
                 HStack {
@@ -2959,9 +3015,30 @@ struct RecordCalendarView: View {
                         .textFieldStyle(.roundedBorder)
                     Button("保存") { onSaveMemo(selectedDate, memoText.trimmingCharacters(in: .whitespacesAndNewlines)) }
                 }
-                Spacer()
+                if !hiddenTodayItems.isEmpty {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("今日済み・やらない（\(hiddenTodayItems.count)件）").font(.caption).foregroundStyle(.secondary)
+                        ForEach(hiddenTodayItems) { item in
+                            HStack(spacing: 8) {
+                                Image(systemName: item.isDoneToday ? "checkmark.circle.fill" : "moon.fill")
+                                    .foregroundStyle(item.isDoneToday ? .green : .indigo)
+                                Text(item.title).lineLimit(1)
+                                Spacer()
+                                Button("戻す") { onRestoreToday(item) }
+                                    .font(.caption.weight(.semibold))
+                            }
+                            .padding(.horizontal, 10).padding(.vertical, 6)
+                            .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
+                        }
+                        Text("「今日は消す」で消えた分も、ここから戻せます。翌日には自動で戻ります。")
+                            .font(.caption2).foregroundStyle(.secondary)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                Spacer(minLength: 0)
             }
             .padding()
+            }
             .background(seasonalBackground)
             .onAppear { memoText = record(for: selectedDate)?.memo ?? "" }
             .onChange(of: selectedDate) { _, date in memoText = record(for: date)?.memo ?? "" }
