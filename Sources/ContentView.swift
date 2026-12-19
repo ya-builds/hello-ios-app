@@ -190,9 +190,29 @@ final class LinkStore: ObservableObject {
 enum DisplayMode: String, CaseIterable {
     case list
     case card
+    case simple
 
-    var label: String { self == .list ? "一覧" : "カード" }
-    var icon: String { self == .list ? "list.bullet" : "square.grid.2x2" }
+    var label: String {
+        switch self {
+        case .list: return "一覧"
+        case .card: return "カード"
+        case .simple: return "シンプルカード"
+        }
+    }
+    var icon: String {
+        switch self {
+        case .list: return "list.bullet"
+        case .card: return "square.grid.2x2"
+        case .simple: return "rectangle.grid.1x2"
+        }
+    }
+    var next: DisplayMode {
+        switch self {
+        case .list: return .card
+        case .card: return .simple
+        case .simple: return .list
+        }
+    }
 }
 
 struct ContentView: View {
@@ -267,22 +287,26 @@ struct ContentView: View {
             .toolbar {
                 ToolbarItemGroup(placement: .topBarTrailing) {
                     Button {
-                        displayModeRaw = (displayMode == .list ? DisplayMode.card : DisplayMode.list).rawValue
+                        displayModeRaw = displayMode.next.rawValue
                     } label: {
-                        Image(systemName: displayMode == .list ? DisplayMode.card.icon : DisplayMode.list.icon)
+                        Image(systemName: displayMode.next.icon)
                     }
-                    .accessibilityLabel(displayMode == .list ? "カード表示" : "一覧表示")
+                    .accessibilityLabel(displayMode.next.label + "表示")
 
                     Menu {
                         Button {
                             Task { await checkAppUpdate(showResult: true) }
                         } label: {
-                            Label(latestAppVersion == nil ? "アプリ更新を確認" : "アプリ更新あり \(latestAppVersion!)", systemImage: "arrow.down.circle")
+                            Label(latestAppVersion == nil ? "更新確認" : "更新あり \(latestAppVersion!)", systemImage: "arrow.down.circle")
                         }
-                        Picker("確認タイミング", selection: $globalCheckTimingRaw) {
-                            ForEach(CheckTiming.allCases) { timing in
-                                Text(timing.label).tag(timing.rawValue)
+                        Menu {
+                            Picker("確認タイミング", selection: $globalCheckTimingRaw) {
+                                ForEach(CheckTiming.allCases) { timing in
+                                    Text(timing.label).tag(timing.rawValue)
+                                }
                             }
+                        } label: {
+                            Label("確認タイミング", systemImage: "clock")
                         }
                         Button {
                             showingReminders = true
@@ -290,17 +314,17 @@ struct ContentView: View {
                             Label("リマインダー", systemImage: "bell")
                         }
                         ShareLink(item: store.exportJSON()) {
-                            Label("リンク一覧を書き出す", systemImage: "square.and.arrow.up")
+                            Label("書き出し", systemImage: "square.and.arrow.up")
                         }
                         Button {
                             showingImporter = true
                         } label: {
-                            Label("リンク一覧を読み込む", systemImage: "square.and.arrow.down")
+                            Label("読み込み", systemImage: "square.and.arrow.down")
                         }
                         Button {
                             clearWebCache()
                         } label: {
-                            Label("Webキャッシュを掃除", systemImage: "trash")
+                            Label("キャッシュ掃除", systemImage: "trash")
                         }
                     } label: {
                         Image(systemName: "ellipsis.circle")
@@ -463,7 +487,7 @@ struct ContentView: View {
                     Button {
                         open(item)
                     } label: {
-                        LinkCard(item: item, isChecking: browserSession.checkingIDs.contains(item.id)) { requestCheck(item) }
+                        LinkCard(item: item, isChecking: browserSession.checkingIDs.contains(item.id), isSimple: displayMode == .simple) { requestCheck(item) }
                     }
                     .buttonStyle(.plain)
                     .contextMenu { itemMenu(item) }
@@ -673,7 +697,7 @@ struct LinkRow: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
-            Spacer()
+            .frame(maxWidth: .infinity, alignment: .leading)
             Button {
                 onCheck()
             } label: {
@@ -697,12 +721,15 @@ struct LinkRow: View {
 struct LinkCard: View {
     let item: LinkItem
     let isChecking: Bool
+    let isSimple: Bool
     let onCheck: () -> Void
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack {
-                LinkIcon(item: item, size: 44)
+                if !isSimple {
+                    LinkIcon(item: item, size: 44)
+                }
                 Spacer()
                 Button {
                     onCheck()
@@ -715,6 +742,9 @@ struct LinkCard: View {
                     Image(systemName: "pin.fill")
                         .foregroundStyle(.secondary)
                 }
+                Image(systemName: "chevron.right")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.tertiary)
             }
             Text(item.title)
                 .font(.headline)
@@ -731,7 +761,7 @@ struct LinkCard: View {
                 .font(.caption)
                 .foregroundStyle(.secondary)
         }
-        .frame(maxWidth: .infinity, minHeight: 132, alignment: .leading)
+        .frame(maxWidth: .infinity, minHeight: isSimple ? 92 : 132, alignment: .leading)
         .padding(14)
         .background(.quaternary.opacity(0.55), in: RoundedRectangle(cornerRadius: 18))
         .opacity(isChecking ? 0.55 : 1)
