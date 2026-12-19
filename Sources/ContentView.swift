@@ -2,6 +2,7 @@ import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
 import WebKit
+import UserNotifications
 
 struct LinkItem: Identifiable, Codable, Equatable {
     var id: UUID
@@ -174,6 +175,8 @@ enum DisplayMode: String, CaseIterable {
 struct ContentView: View {
     @StateObject private var store = LinkStore()
     @StateObject private var browserSession = BrowserSession()
+    @StateObject private var reminderStore = ReminderStore()
+    @State private var showingReminders = false
     @AppStorage("pocketLink.displayMode") private var displayModeRaw = DisplayMode.list.rawValue
     @State private var searchText = ""
     @State private var editingItem: LinkItem?
@@ -223,6 +226,7 @@ struct ContentView: View {
             }
             .navigationTitle("ポケットリンク")
             .onAppear {
+                Task { await reminderStore.scheduleAll(requestPermission: false) }
                 if !didApplyInitialCategory {
                     selectedCategory = (initialCategory == "すべて" || store.categories.contains(initialCategory)) ? initialCategory : "すべて"
                     didApplyInitialCategory = true
@@ -239,6 +243,11 @@ struct ContentView: View {
                     .accessibilityLabel(displayMode == .list ? "カード表示" : "一覧表示")
 
                     Menu {
+                        Button {
+                            showingReminders = true
+                        } label: {
+                            Label("リマインダー", systemImage: "bell")
+                        }
                         ShareLink(item: store.exportJSON()) {
                             Label("リンク一覧を書き出す", systemImage: "square.and.arrow.up")
                         }
@@ -264,6 +273,9 @@ struct ContentView: View {
                     .accessibilityLabel("リンクを追加")
                 }
             }
+        }
+        .sheet(isPresented: $showingReminders) {
+            ReminderListView(store: reminderStore)
         }
         .sheet(isPresented: $showingAdd) {
             LinkEditView(item: nil, categories: store.categories) { store.upsert($0) }
@@ -728,6 +740,250 @@ struct LinkEditView: View {
     }
 }
 
+
+enum ReminderRepeat: String, Codable, CaseIterable, Identifiable {
+    case daily, weekdays, weekends, once
+    var id: String { rawValue }
+    var label: String {
+        switch self {
+        case .daily: return "毎日"
+        case .weekdays: return "平日"
+        case .weekends: return "土日"
+        case .once: return "1回"
+        }
+    }
+    var weekdays: [Int?] {
+        switch self {
+        case .daily, .once: return [nil]
+        case .weekdays: return [2, 3, 4, 5, 6]
+        case .weekends: return [1, 7]
+        }
+    }
+}
+
+struct ReminderItem: Identifiable, Codable, Equatable {
+    var id = UUID()
+    var message: String
+    var hour: Int
+    var minute: Int
+    var repeatRule: ReminderRepeat
+    var isEnabled: Bool = true
+    var timeText: String { String(format: "%d:%02d", hour, minute) }
+}
+
+@MainActor
+final class ReminderStore: ObservableObject {
+    @Published var items: [ReminderItem] = [] { didSet { save() } }
+    @Published var signingEnabled: Bool { didSet { UserDefaults.standard.set(signingEnabled, forKey: "pocketLink.signingReminder.enabled") } }
+    @Published var signingHour: Int { didSet { UserDefaults.standard.set(signingHour, forKey: "pocketLink.signingReminder.hour") } }
+    @Published var signingMinute: Int { didSet { UserDefaults.standard.set(signingMinute, forKey: "pocketLink.signingReminder.minute") } }
+    @Published var manualExpiry: Date? { didSet { UserDefaults.standard.set(manualExpiry?.timeIntervalSince1970, forKey: "pocketLink.signingReminder.manualExpiry") } }
+
+    private let itemsKey = "pocketLink.reminders.v1"
+
+    init() {
+        signingEnabled = UserDefaults.standard.bool(forKey: "pocketLink.signingReminder.enabled")
+        signingHour = UserDefaults.standard.object(forKey: "pocketLink.signingReminder.hour") as? Int ?? 20
+        signingMinute = UserDefaults.standard.object(forKey: "pocketLink.signingReminder.minute") as? Int ?? 0
+        if let value = UserDefaults.standard.object(forKey: "pocketLink.signingReminder.manualExpiry") as? Double, value > 0 {
+            manualExpiry = Date(timeIntervalSince1970: value)
+        } else { manualExpiry = nil }
+        if let data = UserDefaults.standard.data(forKey: itemsKey),
+           let decoded = try? JSONDecoder().decode([ReminderItem].self, from: data) {
+            items = decoded
+        }
+    }
+
+    var profileExpiry: Date? { Self.readProfileExpiry() }
+    var signingExpiry: Date? { profileExpiry ?? manualExpiry }
+
+    func upsert(_ item: ReminderItem) {
+        if let index = items.firstIndex(where: { $0.id == item.id }) { items[index] = item } else { items.append(item) }
+        Task { await scheduleAll(requestPermission: item.isEnabled) }
+    }
+    func delete(_ item: ReminderItem) { items.removeAll { $0.id == item.id }; Task { await scheduleAll(requestPermission: false) } }
+    func setEnabled(_ item: ReminderItem, _ enabled: Bool) {
+        guard let index = items.firstIndex(where: { $0.id == item.id }) else { return }
+        items[index].isEnabled = enabled
+        Task { await scheduleAll(requestPermission: enabled) }
+    }
+    func markRefreshedToday() {
+        manualExpiry = Calendar.current.date(byAdding: .day, value: 7, to: Date())
+        Task { await scheduleAll(requestPermission: signingEnabled) }
+    }
+
+    func scheduleAll(requestPermission: Bool) async {
+        let center = UNUserNotificationCenter.current()
+        let pending = await center.pendingNotificationRequests()
+        center.removePendingNotificationRequests(withIdentifiers: pending.map(\.identifier).filter { $0.hasPrefix("reminder.") || $0.hasPrefix("signing.") })
+        let needsPermission = signingEnabled || items.contains(where: \.isEnabled)
+        guard needsPermission else { return }
+        if requestPermission {
+            _ = try? await center.requestAuthorization(options: [.alert, .sound, .badge])
+        }
+        for item in items where item.isEnabled {
+            let content = UNMutableNotificationContent()
+            content.title = "ポケットリンク"
+            content.body = item.message
+            content.sound = .default
+            for weekday in item.repeatRule.weekdays {
+                var components = DateComponents()
+                components.hour = item.hour; components.minute = item.minute; components.weekday = weekday
+                if item.repeatRule == .once {
+                    let next = Calendar.current.nextDate(after: Date(), matching: components, matchingPolicy: .nextTime) ?? Date().addingTimeInterval(60)
+                    components = Calendar.current.dateComponents([.year, .month, .day, .hour, .minute], from: next)
+                }
+                let trigger = UNCalendarNotificationTrigger(dateMatching: components, repeats: item.repeatRule != .once)
+                let suffix = weekday.map(String.init) ?? "all"
+                try? await center.add(UNNotificationRequest(identifier: "reminder.\(item.id.uuidString).\(suffix)", content: content, trigger: trigger))
+            }
+        }
+        if signingEnabled, let expiry = signingExpiry {
+            for daysBefore in [2, 1, 0] {
+                guard let day = Calendar.current.date(byAdding: .day, value: -daysBefore, to: expiry) else { continue }
+                var components = Calendar.current.dateComponents([.year, .month, .day], from: day)
+                components.hour = signingHour; components.minute = signingMinute
+                guard let fireDate = Calendar.current.date(from: components), fireDate > Date() else { continue }
+                let content = UNMutableNotificationContent()
+                content.title = "署名更新してね"
+                content.body = daysBefore == 0 ? "今日が署名期限です。SideStoreでRefreshしてね。" : "署名期限まであと\(daysBefore)日です。SideStoreでRefreshしてね。"
+                content.sound = .default
+                let trigger = UNCalendarNotificationTrigger(dateMatching: components, repeats: false)
+                try? await center.add(UNNotificationRequest(identifier: "signing.\(daysBefore)", content: content, trigger: trigger))
+            }
+        }
+    }
+
+    private func save() {
+        if let data = try? JSONEncoder().encode(items) { UserDefaults.standard.set(data, forKey: itemsKey) }
+    }
+
+    private static func readProfileExpiry() -> Date? {
+        guard let url = Bundle.main.url(forResource: "embedded", withExtension: "mobileprovision"),
+              let data = try? Data(contentsOf: url),
+              let text = String(data: data, encoding: .isoLatin1),
+              let keyRange = text.range(of: "<key>ExpirationDate</key>"),
+              let dateStart = text.range(of: "<date>", range: keyRange.upperBound..<text.endIndex),
+              let dateEnd = text.range(of: "</date>", range: dateStart.upperBound..<text.endIndex) else { return nil }
+        return ISO8601DateFormatter().date(from: String(text[dateStart.upperBound..<dateEnd.lowerBound]))
+    }
+}
+
+struct ReminderListView: View {
+    @Environment(\.dismiss) private var dismiss
+    @ObservedObject var store: ReminderStore
+    @State private var editingItem: ReminderItem?
+    @State private var showingAdd = false
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section("署名更新") {
+                    HStack {
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text("署名更新してね")
+                            Text(expiryText).font(.caption).foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Toggle("", isOn: Binding(get: { store.signingEnabled }, set: { value in
+                            store.signingEnabled = value
+                            Task { await store.scheduleAll(requestPermission: value) }
+                        })).labelsHidden()
+                    }
+                    DatePicker("通知時刻", selection: signingTime, displayedComponents: .hourAndMinute)
+                    if store.profileExpiry == nil {
+                        Button("今日更新した") { store.markRefreshedToday() }
+                    }
+                }
+                Section("リマインダー") {
+                    if store.items.isEmpty {
+                        Text("右上の＋から追加できます。").foregroundStyle(.secondary)
+                    }
+                    ForEach(store.items) { item in
+                        HStack {
+                            Button { editingItem = item } label: {
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text(item.message).foregroundStyle(.primary)
+                                    Text("\(item.repeatRule.label) \(item.timeText)").font(.caption).foregroundStyle(.secondary)
+                                }
+                            }
+                            Spacer()
+                            Toggle("", isOn: Binding(get: { item.isEnabled }, set: { store.setEnabled(item, $0) })).labelsHidden()
+                        }
+                    }
+                    .onDelete { offsets in offsets.map { store.items[$0] }.forEach(store.delete) }
+                }
+            }
+            .navigationTitle("リマインダー")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("閉じる") { dismiss() } }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button { showingAdd = true } label: { Image(systemName: "plus") }.accessibilityLabel("リマインダーを追加")
+                }
+            }
+            .sheet(isPresented: $showingAdd) { ReminderEditView(item: nil) { store.upsert($0) } }
+            .sheet(item: $editingItem) { item in ReminderEditView(item: item) { store.upsert($0) } }
+        }
+    }
+
+    private var expiryText: String {
+        guard let expiry = store.signingExpiry else { return "期限不明。更新したら「今日更新した」を押してね" }
+        return "期限 \(expiry.formatted(date: .abbreviated, time: .shortened))"
+    }
+    private var signingTime: Binding<Date> {
+        Binding(
+            get: { Calendar.current.date(bySettingHour: store.signingHour, minute: store.signingMinute, second: 0, of: Date()) ?? Date() },
+            set: { date in
+                let parts = Calendar.current.dateComponents([.hour, .minute], from: date)
+                store.signingHour = parts.hour ?? 20; store.signingMinute = parts.minute ?? 0
+                Task { await store.scheduleAll(requestPermission: store.signingEnabled) }
+            }
+        )
+    }
+}
+
+struct ReminderEditView: View {
+    @Environment(\.dismiss) private var dismiss
+    let original: ReminderItem?
+    let onSave: (ReminderItem) -> Void
+    @State private var message: String
+    @State private var time: Date
+    @State private var repeatRule: ReminderRepeat
+    @State private var isEnabled: Bool
+
+    init(item: ReminderItem?, onSave: @escaping (ReminderItem) -> Void) {
+        original = item; self.onSave = onSave
+        _message = State(initialValue: item?.message ?? "")
+        _time = State(initialValue: Calendar.current.date(bySettingHour: item?.hour ?? 20, minute: item?.minute ?? 0, second: 0, of: Date()) ?? Date())
+        _repeatRule = State(initialValue: item?.repeatRule ?? .daily)
+        _isEnabled = State(initialValue: item?.isEnabled ?? true)
+    }
+    var body: some View {
+        NavigationStack {
+            Form {
+                TextField("メッセージ", text: $message)
+                DatePicker("時刻", selection: $time, displayedComponents: .hourAndMinute)
+                Picker("繰り返し", selection: $repeatRule) {
+                    ForEach(ReminderRepeat.allCases) { rule in Text(rule.label).tag(rule) }
+                }
+                Toggle("通知する", isOn: $isEnabled)
+            }
+            .navigationTitle(original == nil ? "リマインダーを追加" : "リマインダーを編集")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("キャンセル") { dismiss() } }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("保存") {
+                        let parts = Calendar.current.dateComponents([.hour, .minute], from: time)
+                        onSave(ReminderItem(id: original?.id ?? UUID(), message: message.trimmingCharacters(in: .whitespacesAndNewlines), hour: parts.hour ?? 20, minute: parts.minute ?? 0, repeatRule: repeatRule, isEnabled: isEnabled))
+                        dismiss()
+                    }.disabled(message.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+            }
+        }
+    }
+}
 
 @MainActor
 final class BrowserSession: ObservableObject {
