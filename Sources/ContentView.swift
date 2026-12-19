@@ -106,6 +106,7 @@ struct DayRecord: Codable, Equatable {
     var doneCount: Int
     var targetCount: Int
     var hasSkipped: Bool
+    var memo: String? = nil
 }
 
 @MainActor
@@ -434,6 +435,11 @@ struct ContentView: View {
     @AppStorage("pocketLink.wifiPrefetch") private var wifiPrefetch = true
     @AppStorage("pocketLink.bearName") private var bearName = "くま"
     @AppStorage("pocketLink.themeColor") private var themeColorRaw = "teal"
+    @AppStorage("pocketLink.bearAccessory") private var bearAccessory = "season"
+    @AppStorage("pocketLink.bearScarfColor") private var bearScarfColorRaw = "theme"
+    @AppStorage("pocketLink.fontStyle") private var fontStyleRaw = "standard"
+    @AppStorage("pocketLink.character") private var characterRaw = "bear"
+    @AppStorage("pocketLink.characterNames") private var characterNamesRaw = "{}"
     @Environment(\.scenePhase) private var scenePhase
     @State private var pendingIndividualCheckIDs: Set<UUID> = []
     @State private var successfulCheckIDs: Set<UUID> = []
@@ -474,6 +480,8 @@ struct ContentView: View {
     @State private var websiteDataSizeText = "計算中"
     @State private var showingBearName = false
     @State private var bearNameText = ""
+    @State private var bearBounce = false
+    @State private var previousDoneCount: Int?
 
     private var displayMode: DisplayMode {
         DisplayMode(rawValue: displayModeRaw) ?? .list
@@ -546,6 +554,8 @@ struct ContentView: View {
             }
             .navigationTitle("毎日ちょっとずつ")
             .tint(themeColor)
+            .fontDesign(fontStyleRaw == "rounded" ? .rounded : (fontStyleRaw == "serif" ? .serif : .default))
+            .dynamicTypeSize(fontStyleRaw == "large" ? .xLarge : .large)
             .onAppear {
                 loadDayRecords()
                 saveTodayRecord()
@@ -712,8 +722,8 @@ struct ContentView: View {
                         Toggle(isOn: $wifiPrefetch) {
                             Label("Wi-Fi先読み", systemImage: "wifi")
                         }
-                        Button { bearNameText = bearName; showingBearName = true } label: {
-                            Label("くまの名前", systemImage: "pawprint")
+                        Button { bearNameText = characterName; showingBearName = true } label: {
+                            Label("キャラクターの名前", systemImage: "pawprint")
                         }
                         Menu {
                             Picker("テーマカラー", selection: $themeColorRaw) {
@@ -723,8 +733,49 @@ struct ContentView: View {
                                 Text("パープル").tag("purple")
                                 Text("ブルー").tag("blue")
                                 Text("グリーン").tag("green")
+                                Text("パステルピンク").tag("pastelPink")
+                                Text("ミント").tag("mint")
+                                Text("ラベンダー").tag("lavender")
+                                Text("パステルイエロー").tag("pastelYellow")
                             }
                         } label: { Label("テーマカラー", systemImage: "paintpalette") }
+                        Menu {
+                            Picker("キャラクター", selection: $characterRaw) {
+                                Text("くま").tag("bear")
+                                Text("ねこ").tag("cat")
+                                Text("うさぎ").tag("rabbit")
+                                Text("ペンギン").tag("penguin")
+                                Text("ことり").tag("bird")
+                            }
+                        } label: { Label("キャラクター", systemImage: "pawprint") }
+                        Menu {
+                            Picker("小物", selection: $bearAccessory) {
+                                Text("季節に合わせる").tag("season")
+                                Text("帽子").tag("hat")
+                                Text("花").tag("flower")
+                                Text("マフラー").tag("scarf")
+                                Text("なし").tag("none")
+                            }
+                            Picker("マフラー色", selection: $bearScarfColorRaw) {
+                                Text("テーマカラー").tag("theme")
+                                Text("赤").tag("red")
+                                Text("ピンク").tag("pink")
+                                Text("青").tag("blue")
+                                Text("黄色").tag("yellow")
+                            }
+                        } label: { Label("着せ替え", systemImage: "tshirt") }
+                        Menu {
+                            Picker("フォント", selection: $fontStyleRaw) {
+                                Text("標準").tag("standard")
+                                Text("丸ゴシック風").tag("rounded")
+                                Text("明朝風").tag("serif")
+                                Text("大きめ").tag("large")
+                            }
+                        } label: { Label("フォント", systemImage: "textformat") }
+                        Menu {
+                            Button { setAlternateIcon(nil) } label: { Label("ちゃくま", systemImage: "pawprint") }
+                            Button { setAlternateIcon("WhiteBear") } label: { Label("しろくま", systemImage: "pawprint.fill") }
+                        } label: { Label("アイコン違い", systemImage: "app") }
                         Button { showingRecords = true } label: {
                             Label("記録", systemImage: "calendar")
                         }
@@ -780,7 +831,15 @@ struct ContentView: View {
             }
         }
         .sheet(isPresented: $showingRecords) {
-            RecordCalendarView(records: dayRecords, themeColor: themeColor)
+            RecordCalendarView(records: dayRecords, themeColor: themeColor, bearName: characterName, accessory: bearAccessory, scarfColor: bearScarfColor, character: characterRaw, characterSymbol: characterSymbol) { date, memo in
+                let key = Self.dayKey(for: date)
+                var record = dayRecords[key] ?? DayRecord(doneCount: 0, targetCount: 0, hasSkipped: false)
+                record.memo = memo.isEmpty ? nil : memo
+                dayRecords[key] = record
+                if let data = try? JSONEncoder().encode(dayRecords) {
+                    UserDefaults.standard.set(data, forKey: "pocketLink.dayRecords.v1")
+                }
+            }
         }
         .sheet(isPresented: $showingArchive) {
             ArchiveListView(items: store.items.filter { $0.isArchived == true }, onRestore: { store.setArchived($0, false) }, onDelete: { showingArchive = false; deleteWithUndo($0) })
@@ -865,12 +924,12 @@ struct ContentView: View {
         .fileImporter(isPresented: $showingImporter, allowedContentTypes: [.json]) { result in
             importFile(result)
         }
-        .alert("くまの名前", isPresented: $showingBearName) {
+        .alert("キャラクターの名前", isPresented: $showingBearName) {
             TextField("名前", text: $bearNameText)
             Button("キャンセル", role: .cancel) {}
             Button("保存") {
                 let name = bearNameText.trimmingCharacters(in: .whitespacesAndNewlines)
-                bearName = name.isEmpty ? "くま" : name
+                setCharacterName(name.isEmpty ? defaultCharacterName : name)
             }
         }
         .alert("バックアップ", isPresented: $showingBackupPrompt) {
@@ -888,6 +947,51 @@ struct ContentView: View {
     }
 
 
+    private var defaultCharacterName: String {
+        switch characterRaw {
+        case "cat": return "ねこ"
+        case "rabbit": return "うさぎ"
+        case "penguin": return "ペンギン"
+        case "bird": return "ことり"
+        default: return "くま"
+        }
+    }
+    private var characterName: String {
+        if let data = characterNamesRaw.data(using: .utf8),
+           let dict = try? JSONDecoder().decode([String: String].self, from: data),
+           let name = dict[characterRaw], !name.isEmpty { return name }
+        return characterRaw == "bear" ? bearName : defaultCharacterName
+    }
+    private func setCharacterName(_ name: String) {
+        var dict: [String: String] = [:]
+        if let data = characterNamesRaw.data(using: .utf8),
+           let decoded = try? JSONDecoder().decode([String: String].self, from: data) { dict = decoded }
+        dict[characterRaw] = name
+        if characterRaw == "bear" { bearName = name }
+        if let data = try? JSONEncoder().encode(dict), let text = String(data: data, encoding: .utf8) {
+            characterNamesRaw = text
+        }
+    }
+    private var characterSymbol: String {
+        switch characterRaw {
+        case "bird": return "bird.fill"
+        case "penguin": return "snowflake"
+        default: return "pawprint.fill"
+        }
+    }
+
+    private func setAlternateIcon(_ name: String?) {
+        guard UIApplication.shared.supportsAlternateIcons else {
+            message = "この環境ではアイコンを変更できません。"
+            return
+        }
+        UIApplication.shared.setAlternateIconName(name) { error in
+            if error != nil {
+                DispatchQueue.main.async { message = "アイコンを変更できませんでした。" }
+            }
+        }
+    }
+
     private var themeColor: Color {
         switch themeColorRaw {
         case "pink": return .pink
@@ -895,14 +999,30 @@ struct ContentView: View {
         case "purple": return .purple
         case "blue": return .blue
         case "green": return .green
+        case "pastelPink": return Color(red: 0.96, green: 0.62, blue: 0.75)
+        case "mint": return Color(red: 0.45, green: 0.85, blue: 0.70)
+        case "lavender": return Color(red: 0.70, green: 0.62, blue: 0.95)
+        case "pastelYellow": return Color(red: 0.95, green: 0.80, blue: 0.35)
         default: return .teal
+        }
+    }
+
+    private var bearScarfColor: Color {
+        switch bearScarfColorRaw {
+        case "red": return .red
+        case "pink": return .pink
+        case "blue": return .blue
+        case "yellow": return .yellow
+        default: return themeColor
         }
     }
 
     private var bearDailyPhrase: String {
         let phrases = ["今日もちょっとずつ。", "一歩で十分だよ。", "焦らなくて大丈夫。", "始めたら半分進んだ気分。", "休む日も大事だよ。", "昨日の自分より少しだけ。", "できるところからいこう。"]
         let day = Calendar.current.ordinality(of: .day, in: .year, for: Date()) ?? 1
-        return phrases[(day - 1) % phrases.count]
+        let hour = Calendar.current.component(.hour, from: Date())
+        let greeting = hour < 11 ? "おはよう。" : (hour < 17 ? "こんにちは。" : "こんばんは。")
+        return greeting + phrases[(day - 1) % phrases.count]
     }
 
     private var bearProgressBar: some View {
@@ -916,12 +1036,14 @@ struct ContentView: View {
                     Capsule().fill(Color.secondary.opacity(0.15)).frame(height: 6)
                     Capsule().fill(themeColor.opacity(0.55)).frame(width: max(6, geo.size.width * progress), height: 6)
                     ForEach(0..<4, id: \.self) { i in
-                        Image(systemName: "pawprint.fill")
+                        Image(systemName: characterSymbol)
                             .font(.system(size: 7))
                             .foregroundStyle(themeColor.opacity(progress >= Double(i + 1) / 4 ? 0.8 : 0.2))
                             .offset(x: geo.size.width * Double(i + 1) / 4 - 4, y: i.isMultiple(of: 2) ? 7 : -7)
                     }
-                    BearFigure(themeColor: themeColor, happy: allDone)
+                    BearFigure(themeColor: themeColor, happy: allDone, accessory: bearAccessory, scarfColor: bearScarfColor, sleeping: allDone || (!targets.isEmpty && targets.allSatisfy(\.isSkippedToday)), character: characterRaw)
+                        .offset(y: bearBounce ? -7 : 0)
+                        .animation(.spring(response: 0.28, dampingFraction: 0.45), value: bearBounce)
                         .offset(x: max(0, (geo.size.width - 30) * progress))
                         .animation(.easeInOut(duration: 0.45), value: progress)
                 }
@@ -929,7 +1051,7 @@ struct ContentView: View {
             }
             .frame(height: 30)
             VStack(alignment: .leading, spacing: 0) {
-                Text(allDone ? "\(bearName)：やったね！" : "\(bearName)：\(bearDailyPhrase)")
+                Text(allDone ? "\(characterName)：やったね！" : "\(characterName)：\(bearDailyPhrase)")
                     .font(.caption2).lineLimit(1)
                 Text(targets.isEmpty ? "今日の対象なし" : "\(done)/\(targets.count) 済み")
                     .font(.caption2).foregroundStyle(.secondary)
@@ -950,6 +1072,14 @@ struct ContentView: View {
         }
         .padding(.horizontal)
         .padding(.bottom, 4)
+        .onChange(of: done) { old, new in
+            if let previousDoneCount, new > previousDoneCount {
+                bearBounce = true
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.28) { bearBounce = false }
+            }
+            previousDoneCount = new
+        }
+        .onAppear { previousDoneCount = done }
     }
 
     private var categoryBar: some View {
@@ -1574,12 +1704,13 @@ struct ContentView: View {
     private func saveTodayRecord() {
         loadDayRecords()
         let targets = badgeTargetItems
+        let key = Self.dayKey(for: Date())
         let record = DayRecord(
             doneCount: targets.filter(\.isDoneToday).count,
             targetCount: targets.count,
-            hasSkipped: targets.contains(where: \.isSkippedToday)
+            hasSkipped: targets.contains(where: \.isSkippedToday),
+            memo: dayRecords[key]?.memo
         )
-        let key = Self.dayKey(for: Date())
         guard dayRecords[key] != record else { return }
         dayRecords[key] = record
         if let data = try? JSONEncoder().encode(dayRecords) {
@@ -1858,34 +1989,85 @@ struct ShareSheet: UIViewControllerRepresentable {
 struct BearFigure: View {
     let themeColor: Color
     let happy: Bool
+    var accessory: String = "season"
+    var scarfColor: Color = .teal
+    var sleeping: Bool = false
+    var character: String = "bear"
+    @State private var eyesOpen = true
+    private var bodyColor: Color {
+        switch character {
+        case "cat": return .orange
+        case "rabbit": return Color(red: 0.92, green: 0.82, blue: 0.86)
+        case "penguin": return Color(red: 0.16, green: 0.22, blue: 0.34)
+        case "bird": return Color(red: 0.45, green: 0.75, blue: 0.95)
+        default: return .brown
+        }
+    }
     private var month: Int { Calendar.current.component(.month, from: Date()) }
     var body: some View {
         ZStack {
-            Circle().fill(Color.brown).frame(width: 11, height: 11).offset(x: -8, y: -9)
-            Circle().fill(Color.brown).frame(width: 11, height: 11).offset(x: 8, y: -9)
-            Circle().fill(Color.brown).frame(width: 26, height: 26)
+            if character == "rabbit" {
+                Capsule().fill(bodyColor).frame(width: 8, height: 20).offset(x: -8, y: -16)
+                Capsule().fill(bodyColor).frame(width: 8, height: 20).offset(x: 8, y: -16)
+            } else if character == "cat" {
+                Image(systemName: "triangle.fill").font(.system(size: 11)).foregroundStyle(bodyColor).offset(x: -9, y: -11)
+                Image(systemName: "triangle.fill").font(.system(size: 11)).foregroundStyle(bodyColor).offset(x: 9, y: -11)
+            } else if character == "bear" {
+                Circle().fill(bodyColor).frame(width: 11, height: 11).offset(x: -8, y: -9)
+                Circle().fill(bodyColor).frame(width: 11, height: 11).offset(x: 8, y: -9)
+            }
+            Circle().fill(bodyColor).frame(width: 26, height: 26)
+            if character == "penguin" || character == "bird" {
+                Ellipse().fill(.white).frame(width: 16, height: 18).offset(y: 5)
+            }
+            if character == "bird" {
+                Image(systemName: "triangle.fill").font(.system(size: 7)).foregroundStyle(.orange).rotationEffect(.degrees(90)).offset(y: 3)
+            }
             Ellipse().fill(Color(red: 0.98, green: 0.90, blue: 0.76)).frame(width: 14, height: 10).offset(y: 5)
-            Circle().fill(.black).frame(width: 3, height: 3).offset(x: -6, y: -3)
-            Circle().fill(.black).frame(width: 3, height: 3).offset(x: 6, y: -3)
+            Capsule().fill(.black).frame(width: 3, height: eyesOpen && !sleeping ? 3 : 1).offset(x: -6, y: -3)
+            Capsule().fill(.black).frame(width: 3, height: eyesOpen && !sleeping ? 3 : 1).offset(x: 6, y: -3)
             Ellipse().fill(.black).frame(width: 5, height: 3.5).offset(y: 3)
             if happy {
                 Image(systemName: "heart.fill").font(.system(size: 9)).foregroundStyle(.pink).offset(x: 14, y: -13)
             }
             seasonalAccessory
+            if sleeping {
+                Text("Zzz").font(.system(size: 8, weight: .bold)).foregroundStyle(.secondary).offset(x: 16, y: -14)
+            }
         }
         .frame(width: 30, height: 30)
+        .rotationEffect(.degrees(sleeping ? 18 : 0))
+        .task {
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(Double.random(in: 2.5...5.5)))
+                eyesOpen = false
+                try? await Task.sleep(for: .milliseconds(140))
+                eyesOpen = true
+            }
+        }
         .accessibilityHidden(true)
     }
     @ViewBuilder private var seasonalAccessory: some View {
-        switch month {
-        case 12, 1, 2:
-            Capsule().fill(themeColor).frame(width: 24, height: 6).offset(y: 13)
-        case 3, 4, 5:
-            Image(systemName: "camera.macro").font(.system(size: 10)).foregroundStyle(.pink).offset(x: 12, y: -12)
-        case 6, 7, 8:
-            Image(systemName: "leaf.fill").font(.system(size: 10)).foregroundStyle(.green).offset(x: 12, y: -12)
+        switch accessory {
+        case "hat":
+            Image(systemName: "graduationcap.fill").font(.system(size: 14)).foregroundStyle(themeColor).offset(y: -14)
+        case "flower":
+            Image(systemName: "camera.macro").font(.system(size: 11)).foregroundStyle(.pink).offset(x: 12, y: -12)
+        case "scarf":
+            Capsule().fill(scarfColor).frame(width: 24, height: 6).offset(y: 13)
+        case "none":
+            EmptyView()
         default:
-            Image(systemName: "leaf.fill").font(.system(size: 10)).foregroundStyle(.orange).offset(x: 12, y: -12)
+            switch month {
+            case 12, 1, 2:
+                Capsule().fill(scarfColor).frame(width: 24, height: 6).offset(y: 13)
+            case 3, 4, 5:
+                Image(systemName: "camera.macro").font(.system(size: 10)).foregroundStyle(.pink).offset(x: 12, y: -12)
+            case 6, 7, 8:
+                Image(systemName: "leaf.fill").font(.system(size: 10)).foregroundStyle(.green).offset(x: 12, y: -12)
+            default:
+                Image(systemName: "leaf.fill").font(.system(size: 10)).foregroundStyle(.orange).offset(x: 12, y: -12)
+            }
         }
     }
 }
@@ -1894,6 +2076,13 @@ struct RecordCalendarView: View {
     @Environment(\.dismiss) private var dismiss
     let records: [String: DayRecord]
     var themeColor: Color = .teal
+    var bearName: String = "くま"
+    var accessory: String = "season"
+    var scarfColor: Color = .teal
+    var character: String = "bear"
+    var characterSymbol: String = "pawprint.fill"
+    var onSaveMemo: (Date, String) -> Void = { _, _ in }
+    @State private var memoText = ""
     @State private var displayedMonth: Date = Calendar.current.date(from: Calendar.current.dateComponents([.year, .month], from: Date())) ?? Date()
     @State private var selectedDate: Date = Date()
 
@@ -1936,6 +2125,58 @@ struct RecordCalendarView: View {
         return text
     }
 
+
+    private var seasonalBackground: Color {
+        switch Calendar.current.component(.month, from: displayedMonth) {
+        case 12, 1, 2: return Color.blue.opacity(0.07)
+        case 3, 4, 5: return Color.pink.opacity(0.08)
+        case 6, 7, 8: return Color.green.opacity(0.08)
+        default: return Color.orange.opacity(0.08)
+        }
+    }
+
+    private var stampCount: Int {
+        records.values.filter { $0.targetCount > 0 && $0.doneCount >= $0.targetCount && !$0.hasSkipped }.count
+    }
+
+    private var bearRoom: some View {
+        HStack(spacing: 10) {
+            BearFigure(themeColor: themeColor, happy: stampCount > 0, accessory: accessory, scarfColor: scarfColor, sleeping: stampCount == 0, character: character)
+            VStack(alignment: .leading, spacing: 2) {
+                Text("\(bearName)の部屋").font(.subheadline.weight(.semibold))
+                Text("スタンプ \(stampCount)こ").font(.caption).foregroundStyle(.secondary)
+            }
+            Spacer()
+            if stampCount >= 1 { Image(systemName: "book.fill").foregroundStyle(themeColor) }
+            if stampCount >= 3 { Image(systemName: "sofa.fill").foregroundStyle(.brown) }
+            if stampCount >= 5 { Image(systemName: "camera.macro").foregroundStyle(.pink) }
+            if stampCount >= 10 { Image(systemName: "lamp.desk.fill").foregroundStyle(.orange) }
+            if stampCount >= 20 { Image(systemName: "star.fill").foregroundStyle(.yellow) }
+        }
+        .padding(10)
+        .background(themeColor.opacity(0.10), in: RoundedRectangle(cornerRadius: 12))
+    }
+
+    private var collectionCards: some View {
+        let symbols = ["pawprint.fill", "book.fill", "camera.macro", "leaf.fill", "star.fill", "heart.fill", "moon.fill", "sun.max.fill"]
+        return VStack(alignment: .leading, spacing: 6) {
+            Text("コレクションカード").font(.caption).foregroundStyle(.secondary)
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    ForEach(0..<max(1, min(stampCount, 24)), id: \.self) { i in
+                        VStack(spacing: 3) {
+                            Image(systemName: symbols[i % symbols.count]).foregroundStyle(themeColor)
+                            Text("\(i + 1)").font(.caption2).foregroundStyle(.secondary)
+                        }
+                        .frame(width: 42, height: 52)
+                        .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
+                        .opacity(stampCount == 0 ? 0.35 : 1)
+                    }
+                }
+            }
+        }
+    }
+
     var body: some View {
         NavigationStack {
             VStack(spacing: 16) {
@@ -1965,14 +2206,14 @@ struct RecordCalendarView: View {
                                     if let record = record(for: day), record.targetCount > 0, record.doneCount >= record.targetCount, !record.hasSkipped {
                                         ZStack {
                                             Circle().stroke(Color.red.opacity(0.7), lineWidth: 1.5)
-                                            Image(systemName: "pawprint.fill")
+                                            Image(systemName: characterSymbol)
                                                 .font(.system(size: 10))
                                                 .foregroundStyle(Color.red.opacity(0.75))
                                         }
                                         .frame(width: 18, height: 18)
                                         .rotationEffect(.degrees(-10))
                                     } else {
-                                        Image(systemName: "pawprint.fill")
+                                        Image(systemName: characterSymbol)
                                             .font(.system(size: 9))
                                             .foregroundStyle(dotColor(for: record(for: day)) ?? .clear)
                                             .frame(height: 18)
@@ -1990,9 +2231,19 @@ struct RecordCalendarView: View {
                 Text(selectedText)
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
+                bearRoom
+                collectionCards
+                HStack(spacing: 8) {
+                    TextField("今日のひとことメモ", text: $memoText)
+                        .textFieldStyle(.roundedBorder)
+                    Button("保存") { onSaveMemo(selectedDate, memoText.trimmingCharacters(in: .whitespacesAndNewlines)) }
+                }
                 Spacer()
             }
             .padding()
+            .background(seasonalBackground)
+            .onAppear { memoText = record(for: selectedDate)?.memo ?? "" }
+            .onChange(of: selectedDate) { _, date in memoText = record(for: date)?.memo ?? "" }
             .navigationTitle("記録")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .cancellationAction) { Button("閉じる") { dismiss() } } }

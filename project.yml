@@ -8,16 +8,29 @@ targets:
     type: application
     platform: iOS
     sources:
-      - Sources
+      - path: Sources
+        excludes:
+          - AlternateIcons/**
+    preBuildScripts:
+      - name: Decode alternate icon
+        script: |
+          python3 -c "import base64,pathlib; [pathlib.Path(f'Sources/AlternateIcons/WhiteBear@{n}x.png').write_bytes(base64.b64decode(pathlib.Path(f'Sources/AlternateIcons/WhiteBear@{n}x.png.b64').read_text())) for n in (2,3)]"
     resources:
       - path: Sources/Assets.xcassets
+      - path: Sources/AlternateIcons
     info:
       path: Sources/Info.plist
       properties:
         CFBundleDisplayName: 毎日ちょっとずつ
-        CFBundleShortVersionString: "3.3"
-        CFBundleVersion: "38"
+        CFBundleShortVersionString: "3.4"
+        CFBundleVersion: "39"
         UILaunchStoryboardName: ""
+        CFBundleIcons:
+          CFBundleAlternateIcons:
+            WhiteBear:
+              CFBundleIconFiles:
+                - WhiteBear
+              UIPrerenderedIcon: true
         UIApplicationSceneManifest:
           UIApplicationSupportsMultipleScenes: false
         UISupportedInterfaceOrientations:
@@ -27,6 +40,6 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: com.example.helloapp
         TARGETED_DEVICE_FAMILY: "1,2"
         SWIFT_VERSION: "5.0"
-        MARKETING_VERSION: "3.3"
-        CURRENT_PROJECT_VERSION: "38"
+        MARKETING_VERSION: "3.4"
+        CURRENT_PROJECT_VERSION: "39"
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
