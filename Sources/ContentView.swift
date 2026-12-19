@@ -397,11 +397,15 @@ struct SettingsBackup: Codable {
     var shortcutName: String
     var categories: [String]
     var globalPageZoom: Double?
+    var badgeTarget: String?
+    var badgeTargetsByWeekday: [String: String]?
+    var swipeSwapped: Bool?
 }
 
 struct CombinedBackup: Codable {
     var links: [LinkItem]
     var settings: SettingsBackup
+    var dayRecords: [String: DayRecord]?
 }
 
 struct ContentView: View {
@@ -424,6 +428,8 @@ struct ContentView: View {
     @AppStorage("pocketLink.lastExportAt") private var lastExportAt = 0.0
     @AppStorage("pocketLink.lastBackupPromptAt") private var lastBackupPromptAt = 0.0
     @AppStorage("pocketLink.badgeTarget") private var badgeTarget = "すべて"
+    @AppStorage("pocketLink.badgeTargetsByWeekday") private var badgeTargetsByWeekdayRaw = "{}"
+    @AppStorage("pocketLink.swipeSwapped") private var swipeSwapped = false
     @AppStorage("pocketLink.moveDoneToBottom") private var moveDoneToBottom = true
     @AppStorage("pocketLink.wifiPrefetch") private var wifiPrefetch = true
     @Environment(\.scenePhase) private var scenePhase
@@ -456,6 +462,9 @@ struct ContentView: View {
     @State private var showingBulkTags = false
     @State private var pendingSettings: SettingsBackup?
     @State private var pendingCombinedSettings: SettingsBackup?
+    @State private var pendingCombinedRecords: [String: DayRecord]?
+    @State private var sequenceQueue: [UUID] = []
+    @State private var cardDragOffsets: [UUID: CGFloat] = [:]
     @State private var showingBackupPrompt = false
     @State private var deletedItem: LinkItem?
     @State private var deletedIndex = 0
@@ -577,6 +586,11 @@ struct ContentView: View {
                 saveTodayRecord()
                 wasAllDone = isAllBadgeTargetsDone
             }
+            .onChange(of: badgeTargetsByWeekdayRaw) { _, _ in
+                updateBadge()
+                saveTodayRecord()
+                wasAllDone = isAllBadgeTargetsDone
+            }
             .onChange(of: browserSession.checkingIDs) { oldIDs, newIDs in
                 handleCheckingFinished(removed: oldIDs.subtracting(newIDs))
             }
@@ -665,11 +679,27 @@ struct ContentView: View {
                             }
                         } label: { Label("全体の文字サイズ", systemImage: "textformat.size") }
                         Menu {
-                            Picker("バッジ対象", selection: $badgeTarget) {
+                            Picker("標準", selection: $badgeTarget) {
                                 Text("すべて").tag("すべて")
                                 ForEach(store.categories, id: \.self) { tag in Text(tag).tag(tag) }
                             }
+                            Divider()
+                            ForEach([2, 3, 4, 5, 6, 7, 1], id: \.self) { weekday in
+                                Menu {
+                                    Picker(weekdayLabel(weekday), selection: weekdayTargetBinding(weekday)) {
+                                        Text("標準に従う").tag("")
+                                        Text("すべて").tag("すべて")
+                                        Text("対象なし").tag("対象なし")
+                                        ForEach(store.categories, id: \.self) { tag in Text(tag).tag(tag) }
+                                    }
+                                } label: {
+                                    Label(weekdayLabel(weekday) + "：" + weekdayTargetLabel(weekday), systemImage: "calendar")
+                                }
+                            }
                         } label: { Label("バッジ対象", systemImage: "app.badge") }
+                        Toggle(isOn: $swipeSwapped) {
+                            Label("スワイプ左右を入れ替え", systemImage: "arrow.left.arrow.right")
+                        }
                         Toggle(isOn: $moveDoneToBottom) {
                             Label("今日は済みを下へ移動", systemImage: "arrow.down.to.line")
                         }
@@ -753,7 +783,7 @@ struct ContentView: View {
             LinkEditView(item: item, categories: store.categories, existingItems: store.items) { store.upsert($0) }
         }
         .fullScreenCover(item: $browsingItem) { item in
-            BrowserView(item: item, session: browserSession, items: store.items, globalCheckTiming: globalCheckTiming, globalPageZoom: globalPageZoom, onChecked: { id, date in handleChecked(id, at: date) }, onZoomChanged: { id, zoom in store.setZoom(id, zoom: zoom) })
+            BrowserView(item: item, session: browserSession, items: store.items, globalCheckTiming: globalCheckTiming, globalPageZoom: globalPageZoom, sequenceRemaining: sequenceQueue.count, onSequenceAction: sequenceQueue.isEmpty ? nil : { done in sequenceAdvance(done: done) }, onExitSequence: { sequenceQueue = [] }, onChecked: { id, date in handleChecked(id, at: date) }, onZoomChanged: { id, zoom in store.setZoom(id, zoom: zoom) })
         }
         .alert("タグを追加", isPresented: $showingAddCategory) {
             TextField("タグ名", text: $newCategory)
@@ -774,12 +804,13 @@ struct ContentView: View {
                     if selectedTags.contains(old) { selectedTags.remove(old); if !new.isEmpty && new != "すべて" { selectedTags.insert(new) } }
                     if initialCategory == old && !new.isEmpty && new != "すべて" { initialCategory = new }
                     if badgeTarget == old && !new.isEmpty && new != "すべて" { badgeTarget = new }
+                    if !new.isEmpty && new != "すべて" { renameWeekdayTarget(old, to: new) }
                 }
                 renamingCategory = nil
             }
         } message: { Text("既にあるタグ名にすると統合されます。") }
-        .alert("読み込み前プレビュー", isPresented: Binding(get: { pendingImportItems != nil }, set: { if !$0 { pendingImportItems = nil; pendingCombinedSettings = nil } })) {
-            Button("やめる", role: .cancel) { pendingImportItems = nil; pendingCombinedSettings = nil }
+        .alert("読み込み前プレビュー", isPresented: Binding(get: { pendingImportItems != nil }, set: { if !$0 { pendingImportItems = nil; pendingCombinedSettings = nil; pendingCombinedRecords = nil } })) {
+            Button("やめる", role: .cancel) { pendingImportItems = nil; pendingCombinedSettings = nil; pendingCombinedRecords = nil }
             Button("統合") { finishImport(merge: true) }
             Button("置換", role: .destructive) { finishImport(merge: false) }
         } message: { Text(importPreviewText) }
@@ -830,6 +861,7 @@ struct ContentView: View {
     }
 
     private var categoryBar: some View {
+        HStack(spacing: 8) {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 8) {
                 ForEach(["すべて"] + store.categories, id: \.self) { category in
@@ -870,6 +902,7 @@ struct ContentView: View {
                                     selectedTags.remove(category)
                                     if initialCategory == category { initialCategory = "すべて" }
                                     if badgeTarget == category { badgeTarget = "すべて" }
+                                    renameWeekdayTarget(category, to: "すべて")
                                 } label: { Label("タグを削除", systemImage: "trash") }
                             }
                         }
@@ -878,9 +911,19 @@ struct ContentView: View {
                     .buttonStyle(.bordered)
                     .accessibilityLabel("タグを追加")
             }
-            .padding(.horizontal)
+            .padding(.leading)
             .padding(.vertical, 8)
         }
+        Button { startSequence(shuffled: false) } label: { Image(systemName: "play.fill") }
+            .buttonStyle(.bordered)
+            .disabled(sequenceTargets.isEmpty)
+            .accessibilityLabel("順番にやる")
+        Button { startSequence(shuffled: true) } label: { Image(systemName: "shuffle") }
+            .buttonStyle(.bordered)
+            .disabled(sequenceTargets.isEmpty)
+            .accessibilityLabel("シャッフルで順番にやる")
+        }
+        .padding(.trailing)
     }
 
     private var listView: some View {
@@ -893,19 +936,11 @@ struct ContentView: View {
                 }
                 .buttonStyle(.plain)
                 .contextMenu { itemMenu(item) }
-                .swipeActions(edge: .leading) {
-                    Button {
-                        store.setDoneToday(item, !item.isDoneToday)
-                    } label: {
-                        Label(item.isDoneToday ? "済み解除" : "今日は済み", systemImage: item.isDoneToday ? "arrow.uturn.backward" : "checkmark.circle")
-                    }
-                    .tint(item.isDoneToday ? .gray : .green)
-                    Button {
-                        store.setSkippedToday(item, !item.isSkippedToday)
-                    } label: {
-                        Label(item.isSkippedToday ? "やらない解除" : "今日はやらない", systemImage: item.isSkippedToday ? "arrow.uturn.backward" : "moon.fill")
-                    }
-                    .tint(.indigo)
+                .swipeActions(edge: .leading, allowsFullSwipe: true) {
+                    swipeButton(item, rightward: true)
+                }
+                .swipeActions(edge: .trailing, allowsFullSwipe: true) {
+                    swipeButton(item, rightward: false)
                 }
             }
             .onMove { offsets, destination in
@@ -917,9 +952,6 @@ struct ContentView: View {
                     return
                 }
                 store.move(fromOffsets: offsets, toOffset: destination)
-            }
-            .onDelete { offsets in
-                offsets.map { visibleItems[$0] }.forEach(deleteWithUndo)
             }
         }
         .listStyle(.insetGrouped)
@@ -935,10 +967,48 @@ struct ContentView: View {
                         LinkCard(item: item, isChecking: browserSession.checkingIDs.contains(item.id), isSimple: false, timingLabel: (item.checkTiming.flatMap(CheckTiming.init(rawValue:)) ?? globalCheckTiming).label, tagColors: store.tagColors) { requestCheck(item) }
                     }
                     .buttonStyle(.plain)
+                    .offset(x: cardDragOffsets[item.id] ?? 0)
+                    .simultaneousGesture(
+                        DragGesture(minimumDistance: 40)
+                            .onChanged { value in
+                                if abs(value.translation.width) > abs(value.translation.height) {
+                                    cardDragOffsets[item.id] = max(-90, min(90, value.translation.width))
+                                }
+                            }
+                            .onEnded { value in
+                                cardDragOffsets[item.id] = nil
+                                guard abs(value.translation.width) > 70,
+                                      abs(value.translation.width) > abs(value.translation.height) else { return }
+                                performSwipe(item, rightward: value.translation.width > 0)
+                            }
+                    )
                     .contextMenu { itemMenu(item) }
                 }
             }
             .padding()
+        }
+    }
+
+    @ViewBuilder
+    private func swipeButton(_ item: LinkItem, rightward: Bool) -> some View {
+        let isDoneAction = rightward != swipeSwapped
+        Button {
+            performSwipe(item, rightward: rightward)
+        } label: {
+            if isDoneAction {
+                Label(item.isDoneToday ? "済み解除" : "今日は済み", systemImage: item.isDoneToday ? "arrow.uturn.backward" : "checkmark.circle")
+            } else {
+                Label(item.isSkippedToday ? "やらない解除" : "今日はやらない", systemImage: item.isSkippedToday ? "arrow.uturn.backward" : "moon.fill")
+            }
+        }
+        .tint(isDoneAction ? (item.isDoneToday ? .gray : .green) : .indigo)
+    }
+
+    private func performSwipe(_ item: LinkItem, rightward: Bool) {
+        if rightward != swipeSwapped {
+            store.setDoneToday(item, !item.isDoneToday)
+        } else {
+            store.setSkippedToday(item, !item.isSkippedToday)
         }
     }
 
@@ -1133,7 +1203,7 @@ struct ContentView: View {
     }
 
     private func currentSettingsBackup() -> SettingsBackup {
-        SettingsBackup(displayMode: displayModeRaw, initialCategory: initialCategory, globalCheckTiming: globalCheckTimingRaw, sortMode: sortModeRaw, startupMode: startupModeRaw, reminders: reminderStore.items, signingEnabled: reminderStore.signingEnabled, signingHour: reminderStore.signingHour, signingMinute: reminderStore.signingMinute, shortcutName: reminderStore.shortcutName, categories: store.categories, globalPageZoom: globalPageZoom)
+        SettingsBackup(displayMode: displayModeRaw, initialCategory: initialCategory, globalCheckTiming: globalCheckTimingRaw, sortMode: sortModeRaw, startupMode: startupModeRaw, reminders: reminderStore.items, signingEnabled: reminderStore.signingEnabled, signingHour: reminderStore.signingHour, signingMinute: reminderStore.signingMinute, shortcutName: reminderStore.shortcutName, categories: store.categories, globalPageZoom: globalPageZoom, badgeTarget: badgeTarget, badgeTargetsByWeekday: badgeTargetsByWeekday, swipeSwapped: swipeSwapped)
     }
 
     private func prepareSettingsExport() {
@@ -1170,7 +1240,9 @@ struct ContentView: View {
         let url = FileManager.default.temporaryDirectory.appendingPathComponent("pocket-link-all-\(formatter.string(from: Date())).json")
         let encoder = JSONEncoder(); encoder.outputFormatting = [.prettyPrinted, .sortedKeys]; encoder.dateEncodingStrategy = .iso8601
         do {
-            try encoder.encode(CombinedBackup(links: store.items, settings: currentSettingsBackup())).write(to: url, options: .atomic)
+            loadDayRecords()
+            saveTodayRecord()
+            try encoder.encode(CombinedBackup(links: store.items, settings: currentSettingsBackup(), dayRecords: dayRecords)).write(to: url, options: .atomic)
             exportFileURL = url
             recordExport()
         } catch { message = "書き出せませんでした。" }
@@ -1191,6 +1263,11 @@ struct ContentView: View {
         }
         if selected.contains(7) { store.categories = backup.categories.isEmpty ? ["勉強"] : backup.categories }
         if selected.contains(8), let zoom = backup.globalPageZoom { globalPageZoom = zoom }
+        if selected.contains(9) {
+            if let target = backup.badgeTarget { badgeTarget = target }
+            if let byWeekday = backup.badgeTargetsByWeekday { badgeTargetsByWeekday = byWeekday }
+        }
+        if selected.contains(10), let swapped = backup.swipeSwapped { swipeSwapped = swapped }
         Task { await reminderStore.scheduleAll(requestPermission: false) }
         message = "設定を適用しました。"
     }
@@ -1216,7 +1293,7 @@ struct ContentView: View {
             additions += 1
         }
         let duplicates = pendingImportItems.count - additions
-        let combinedNote = pendingCombinedSettings == nil ? "" : "\n設定も含まれています。リンクの後に設定を比較します。"
+        let combinedNote = (pendingCombinedSettings == nil ? "" : "\n設定も含まれています。リンクの後に設定を比較します。") + (pendingCombinedRecords == nil ? "" : "\n済み記録も含まれています。")
         return "ファイル内 \(pendingImportItems.count)件\n追加 \(additions)件・重複 \(duplicates)件\n統合後 \(store.items.count + additions)件／置換後 \(pendingImportItems.count)件" + combinedNote
     }
 
@@ -1236,6 +1313,14 @@ struct ContentView: View {
     private func finishImport(merge: Bool) {
         guard let pendingImportItems else { return }
         self.pendingImportItems = nil
+        if let pendingCombinedRecords {
+            self.pendingCombinedRecords = nil
+            loadDayRecords()
+            for (key, record) in pendingCombinedRecords { dayRecords[key] = record }
+            if let data = try? JSONEncoder().encode(dayRecords) {
+                UserDefaults.standard.set(data, forKey: "pocketLink.dayRecords.v1")
+            }
+        }
         store.importItems(pendingImportItems, merge: merge)
         if let pendingCombinedSettings {
             self.pendingCombinedSettings = nil
@@ -1306,10 +1391,60 @@ struct ContentView: View {
         }
     }
 
+    private var badgeTargetsByWeekday: [String: String] {
+        get {
+            guard let data = badgeTargetsByWeekdayRaw.data(using: .utf8),
+                  let decoded = try? JSONDecoder().decode([String: String].self, from: data) else { return [:] }
+            return decoded
+        }
+        nonmutating set {
+            if let data = try? JSONEncoder().encode(newValue),
+               let text = String(data: data, encoding: .utf8) {
+                badgeTargetsByWeekdayRaw = text
+            }
+        }
+    }
+
+    private func weekdayLabel(_ weekday: Int) -> String {
+        ["日曜", "月曜", "火曜", "水曜", "木曜", "金曜", "土曜"][max(1, min(7, weekday)) - 1]
+    }
+
+    private func weekdayTargetLabel(_ weekday: Int) -> String {
+        let value = badgeTargetsByWeekday[String(weekday)] ?? ""
+        return value.isEmpty ? "標準" : value
+    }
+
+    private func weekdayTargetBinding(_ weekday: Int) -> Binding<String> {
+        Binding(
+            get: { badgeTargetsByWeekday[String(weekday)] ?? "" },
+            set: { value in
+                var dict = badgeTargetsByWeekday
+                if value.isEmpty { dict.removeValue(forKey: String(weekday)) }
+                else { dict[String(weekday)] = value }
+                badgeTargetsByWeekday = dict
+            }
+        )
+    }
+
+    private func renameWeekdayTarget(_ old: String, to new: String) {
+        var dict = badgeTargetsByWeekday
+        for key in dict.keys where dict[key] == old { dict[key] = new }
+        badgeTargetsByWeekday = dict
+    }
+
+    /// nil means no target today (対象なし).
+    private var todayBadgeTarget: String? {
+        let weekday = Calendar.current.component(.weekday, from: Date())
+        let value = badgeTargetsByWeekday[String(weekday)] ?? ""
+        if value.isEmpty { return badgeTarget }
+        return value == "対象なし" ? nil : value
+    }
+
     private var badgeTargetItems: [LinkItem] {
-        store.items.filter { item in
+        guard let target = todayBadgeTarget else { return [] }
+        return store.items.filter { item in
             item.isArchived != true &&
-            (badgeTarget == "すべて" || item.tagNames.contains(badgeTarget))
+            (target == "すべて" || item.tagNames.contains(target))
         }
     }
 
@@ -1380,9 +1515,7 @@ struct ContentView: View {
     }
 
     private func updateBadge() {
-        let count = store.items.filter { item in
-            item.isArchived != true &&
-            (badgeTarget == "すべて" || item.tagNames.contains(badgeTarget)) &&
+        let count = badgeTargetItems.filter { item in
             !item.isDoneToday && !item.isSkippedToday &&
             !(item.lastOpenedAt.map { Calendar.current.isDateInToday($0) } ?? false)
         }.count
@@ -1428,6 +1561,55 @@ struct ContentView: View {
         browsingItem = item
     }
 
+    /// Sequence mode targets the currently displayed tag/search condition.
+    private var sequenceTargets: [LinkItem] {
+        visibleItems.filter { !$0.isDoneToday && !$0.isSkippedToday }
+    }
+
+    private func startSequence(shuffled: Bool) {
+        let targets = sequenceTargets
+        guard let first = targets.first else {
+            message = "順番にやる対象のサイトはありません。"
+            return
+        }
+        sequenceQueue = (shuffled ? targets.shuffled() : targets).map(\.id)
+        if let firstID = sequenceQueue.first,
+           let firstItem = store.items.first(where: { $0.id == firstID }) {
+            open(firstItem)
+        } else {
+            open(first)
+        }
+    }
+
+    private func sequenceAdvance(done: Bool) {
+        guard let currentID = sequenceQueue.first,
+              let current = store.items.first(where: { $0.id == currentID }) else {
+            sequenceQueue = []
+            browsingItem = nil
+            return
+        }
+        if done { store.setDoneToday(current, true) }
+        else { store.setSkippedToday(current, true) }
+        sequenceQueue.removeFirst()
+        while let nextID = sequenceQueue.first {
+            if let next = store.items.first(where: { $0.id == nextID }),
+               next.isArchived != true, !next.isDoneToday, !next.isSkippedToday {
+                store.markOpened(next)
+                browserSession.open(next, globalCheckTiming: globalCheckTiming) { id, date in handleChecked(id, at: date) }
+                return
+            }
+            sequenceQueue.removeFirst()
+        }
+        browsingItem = nil
+        showingCompletionToast = true
+        let token = UUID()
+        completionToastToken = token
+        Task {
+            try? await Task.sleep(for: .seconds(3))
+            if completionToastToken == token { showingCompletionToast = false }
+        }
+    }
+
     private func clearWebCache() {
         let types: Set<String> = [
             WKWebsiteDataTypeDiskCache,
@@ -1455,9 +1637,11 @@ struct ContentView: View {
             let decoder = JSONDecoder(); decoder.dateDecodingStrategy = .iso8601
             if let combined = try? decoder.decode(CombinedBackup.self, from: data) {
                 pendingCombinedSettings = combined.settings
+                pendingCombinedRecords = combined.dayRecords
                 pendingImportItems = combined.links
             } else if let links = try? store.decodeImportJSON(data) {
                 pendingCombinedSettings = nil
+                pendingCombinedRecords = nil
                 pendingImportItems = links
             } else {
                 pendingSettings = try decoder.decode(SettingsBackup.self, from: data)
@@ -1501,6 +1685,24 @@ struct BulkTagView: View {
             }
             .navigationTitle("一括タグ付け")
             .navigationBarTitleDisplayMode(.inline)
+            .safeAreaInset(edge: .top) {
+                if sequenceRemaining > 0, let onSequenceAction {
+                    HStack(spacing: 10) {
+                        Text("あと\(sequenceRemaining)件")
+                            .font(.subheadline.weight(.semibold))
+                        Spacer()
+                        Button("済み") { onSequenceAction(true) }
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.small)
+                        Button("やらない") { onSequenceAction(false) }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                    }
+                    .padding(.horizontal)
+                    .padding(.vertical, 6)
+                    .background(.bar)
+                }
+            }
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("キャンセル") { dismiss() } }
                 ToolbarItem(placement: .confirmationAction) {
@@ -1517,7 +1719,7 @@ struct SettingsCompareView: View {
     let current: SettingsBackup
     let backup: SettingsBackup
     let onApply: (Set<Int>) -> Void
-    @State private var selected: Set<Int> = Set(0..<9)
+    @State private var selected: Set<Int> = Set(0..<11)
     private var rows: [(String, String, String)] {
         [
             ("表示方法", DisplayMode(rawValue: current.displayMode)?.label ?? current.displayMode, DisplayMode(rawValue: backup.displayMode)?.label ?? backup.displayMode),
@@ -1528,8 +1730,15 @@ struct SettingsCompareView: View {
             ("リマインダー一覧", "\(current.reminders.count)件", "\(backup.reminders.count)件"),
             ("署名通知", "\(current.signingEnabled ? "オン" : "オフ") \(current.signingHour):\(String(format: "%02d", current.signingMinute)) \(current.shortcutName)", "\(backup.signingEnabled ? "オン" : "オフ") \(backup.signingHour):\(String(format: "%02d", backup.signingMinute)) \(backup.shortcutName)"),
             ("タグ一覧", current.categories.joined(separator: ", "), backup.categories.joined(separator: ", ")),
-            ("全体の文字サイズ", zoomLabel(current.globalPageZoom), zoomLabel(backup.globalPageZoom))
+            ("全体の文字サイズ", zoomLabel(current.globalPageZoom), zoomLabel(backup.globalPageZoom)),
+            ("バッジ対象・曜日", badgeLabel(current), badgeLabel(backup)),
+            ("スワイプ左右入替", (current.swipeSwapped ?? false) ? "オン" : "オフ", (backup.swipeSwapped ?? false) ? "オン" : "オフ")
         ]
+    }
+    private func badgeLabel(_ backup: SettingsBackup) -> String {
+        let standard = backup.badgeTarget ?? "すべて"
+        let count = backup.badgeTargetsByWeekday?.count ?? 0
+        return count == 0 ? standard : standard + "（曜日別\(count)件）"
     }
     private func zoomLabel(_ zoom: Double?) -> String {
         switch zoom {
@@ -2576,6 +2785,9 @@ struct BrowserView: View {
     let items: [LinkItem]
     let globalCheckTiming: CheckTiming
     let globalPageZoom: Double
+    var sequenceRemaining: Int = 0
+    var onSequenceAction: ((Bool) -> Void)? = nil
+    var onExitSequence: () -> Void = {}
     let onChecked: (UUID, Date) -> Void
     let onZoomChanged: (UUID, Double?) -> Void
     @State private var showingReloadAccessPrompt = false
@@ -2601,6 +2813,7 @@ struct BrowserView: View {
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
                     Button {
+                        onExitSequence()
                         dismiss()
                     } label: {
                         Image(systemName: "list.bullet")
@@ -2614,7 +2827,7 @@ struct BrowserView: View {
                         } label: {
                             Image(systemName: "chevron.left")
                         }
-                        .disabled(session.openedIDs.count < 2)
+                        .disabled(session.openedIDs.count < 2 || sequenceRemaining > 0)
                         .accessibilityLabel("前のサイト")
                         Text(currentItem.title)
                             .font(.headline)
@@ -2624,7 +2837,7 @@ struct BrowserView: View {
                         } label: {
                             Image(systemName: "chevron.right")
                         }
-                        .disabled(session.openedIDs.count < 2)
+                        .disabled(session.openedIDs.count < 2 || sequenceRemaining > 0)
                         .accessibilityLabel("次のサイト")
                     }
                 }
@@ -2674,6 +2887,7 @@ struct BrowserView: View {
                                 Label("Safariで開く", systemImage: "safari")
                             }
                             Button(role: .destructive) {
+                                onExitSequence()
                                 session.close(currentItem.id)
                                 dismiss()
                             } label: {
