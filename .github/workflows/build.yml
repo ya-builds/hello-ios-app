@@ -4,12 +4,22 @@ on:
   workflow_dispatch:
   push:
     branches: [main]
+    paths-ignore:
+      - source.json
+
+permissions:
+  contents: write
 
 jobs:
   build:
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
+
+      - name: Prepare app icon
+        run: |
+          base64 -D -i icon/AppIcon-1024.png.b64 -o icon/AppIcon-1024.png
+          cp icon/AppIcon-1024.png Sources/Assets.xcassets/AppIcon.appiconset/AppIcon-1024.png
 
       - name: Install XcodeGen
         run: |
@@ -43,3 +53,97 @@ jobs:
         with:
           name: HelloApp-ipa
           path: HelloApp.ipa
+
+      - name: Publish release and SideStore source
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          VERSION=$(awk -F'"' '/MARKETING_VERSION/ {print $2; exit}' project.yml)
+          BUILD=$(awk -F'"' '/CURRENT_PROJECT_VERSION/ {print $2; exit}' project.yml)
+          TAG="v${VERSION}"
+          export VERSION BUILD TAG
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" HelloApp.ipa icon/AppIcon-1024.png --clobber
+          else
+            gh release create "$TAG" HelloApp.ipa icon/AppIcon-1024.png \
+              --title "ポケットリンク ${VERSION}" \
+              --notes "SideStoreで更新するためのビルドです。"
+          fi
+
+          python3 <<'PY'
+          import datetime
+          import hashlib
+          import json
+          import os
+
+          version = os.environ["VERSION"]
+          build = os.environ["BUILD"]
+          tag = os.environ["TAG"]
+          repo = os.environ["GITHUB_REPOSITORY"]
+          date = datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+          download_url = f"https://github.com/{repo}/releases/download/{tag}/HelloApp.ipa"
+          icon_url = f"https://github.com/{repo}/releases/download/{tag}/AppIcon-1024.png"
+          size = os.path.getsize("HelloApp.ipa")
+          with open("HelloApp.ipa", "rb") as f:
+              sha256 = hashlib.sha256(f.read()).hexdigest()
+
+          source = {
+              "name": "ポケットリンク",
+              "identifier": "com.example.helloapp.sidestore-source",
+              "subtitle": "ポケットリンクの更新用",
+              "description": "公開サイトへのリンクを登録して、アプリの中で開けるポケットリンクの更新用ソースです。",
+              "iconURL": icon_url,
+              "website": f"https://github.com/{repo}",
+              "featuredApps": ["com.example.helloapp"],
+              "apps": [
+                  {
+                      "name": "ポケットリンク",
+                      "bundleIdentifier": "com.example.helloapp",
+                      "developerName": "ya-builds",
+                      "subtitle": "リンクをポケットに",
+                      "localizedDescription": "公開サイトへのリンクを登録し、一覧とカードを切り替えながらアプリの中で開けます。",
+                      "iconURL": icon_url,
+                      "tintColor": "14B8A6",
+                      "version": version,
+                      "buildVersion": build,
+                      "versionDate": date,
+                      "versionDescription": f"ポケットリンク {version}",
+                      "downloadURL": download_url,
+                      "size": size,
+                      "versions": [
+                          {
+                              "version": version,
+                              "buildVersion": build,
+                              "date": date,
+                              "localizedDescription": f"ポケットリンク {version}",
+                              "downloadURL": download_url,
+                              "size": size,
+                              "sha256": sha256,
+                              "minOSVersion": "17.0"
+                          }
+                      ],
+                      "appPermissions": {
+                          "entitlements": [],
+                          "privacy": {}
+                      }
+                  }
+              ],
+              "news": []
+          }
+
+          with open("source.json", "w", encoding="utf-8") as f:
+              json.dump(source, f, ensure_ascii=False, indent=2)
+              f.write("\n")
+          PY
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add source.json
+          if git diff --cached --quiet; then
+            echo "source.json is already up to date"
+          else
+            git commit -m "Update SideStore source [skip ci]"
+            git pull --rebase origin main
+            git push origin HEAD:main
+          fi
