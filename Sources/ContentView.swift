@@ -214,6 +214,7 @@ struct ContentView: View {
     @State private var didApplyInitialCategory = false
     @State private var showingAddCategory = false
     @State private var pendingCheckItem: LinkItem?
+    @State private var showingCheckAllAccessPrompt = false
     @State private var newCategory = ""
 
     private var displayMode: DisplayMode {
@@ -302,6 +303,13 @@ struct ContentView: View {
                         Image(systemName: "plus")
                     }
                     .accessibilityLabel("リンクを追加")
+
+                    Button {
+                        requestCheckAll()
+                    } label: {
+                        Image(systemName: "arrow.clockwise")
+                    }
+                    .accessibilityLabel("すべて最新確認")
                 }
             }
         }
@@ -337,6 +345,13 @@ struct ContentView: View {
             }
         } message: {
             Text("Wi-Fi時のみ確認する設定です。モバイル通信で最新確認しますか？")
+        }
+        .alert("アクセスしますか？", isPresented: $showingCheckAllAccessPrompt) {
+            Button("やめる", role: .cancel) {}
+            Button("Wi-Fi対象を除いて更新") { performCheckAll(includeWiFiOnly: false) }
+            Button("すべてアクセスする") { performCheckAll(includeWiFiOnly: true) }
+        } message: {
+            Text("Wi-Fi時のみ確認するサイトがあります。モバイル通信でどうしますか？")
         }
         .fileImporter(isPresented: $showingImporter, allowedContentTypes: [.json]) { result in
             importFile(result)
@@ -481,6 +496,25 @@ struct ContentView: View {
             store.delete(item)
         } label: {
             Label("削除", systemImage: "trash")
+        }
+    }
+
+    private func requestCheckAll() {
+        let hasWiFiOnly = store.items.contains {
+            ($0.checkTiming.flatMap(CheckTiming.init(rawValue:)) ?? globalCheckTiming) == .wifiOnly
+        }
+        if hasWiFiOnly && !browserSession.isWiFi {
+            showingCheckAllAccessPrompt = true
+        } else {
+            performCheckAll(includeWiFiOnly: true)
+        }
+    }
+
+    private func performCheckAll(includeWiFiOnly: Bool) {
+        for item in store.items {
+            let timing = item.checkTiming.flatMap(CheckTiming.init(rawValue:)) ?? globalCheckTiming
+            if !includeWiFiOnly && timing == .wifiOnly { continue }
+            performCheck(item)
         }
     }
 
