@@ -778,10 +778,12 @@ final class ReminderStore: ObservableObject {
     @Published var signingHour: Int { didSet { UserDefaults.standard.set(signingHour, forKey: "pocketLink.signingReminder.hour") } }
     @Published var signingMinute: Int { didSet { UserDefaults.standard.set(signingMinute, forKey: "pocketLink.signingReminder.minute") } }
     @Published var manualExpiry: Date? { didSet { UserDefaults.standard.set(manualExpiry?.timeIntervalSince1970, forKey: "pocketLink.signingReminder.manualExpiry") } }
+    @Published var shortcutName: String { didSet { UserDefaults.standard.set(shortcutName, forKey: "pocketLink.signingReminder.shortcutName") } }
 
     private let itemsKey = "pocketLink.reminders.v1"
 
     init() {
+        shortcutName = UserDefaults.standard.string(forKey: "pocketLink.signingReminder.shortcutName") ?? "SideStore更新"
         signingEnabled = UserDefaults.standard.bool(forKey: "pocketLink.signingReminder.enabled")
         signingHour = UserDefaults.standard.object(forKey: "pocketLink.signingReminder.hour") as? Int ?? 20
         signingMinute = UserDefaults.standard.object(forKey: "pocketLink.signingReminder.minute") as? Int ?? 0
@@ -806,6 +808,13 @@ final class ReminderStore: ObservableObject {
         guard let index = items.firstIndex(where: { $0.id == item.id }) else { return }
         items[index].isEnabled = enabled
         Task { await scheduleAll(requestPermission: enabled) }
+    }
+    func runShortcut() {
+        let name = shortcutName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty,
+              let encoded = name.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
+              let url = URL(string: "shortcuts://run-shortcut?name=\(encoded)") else { return }
+        UIApplication.shared.open(url)
     }
     func markRefreshedToday() {
         manualExpiry = Calendar.current.date(byAdding: .day, value: 7, to: Date())
@@ -848,6 +857,8 @@ final class ReminderStore: ObservableObject {
                 content.title = "署名更新してね"
                 content.body = daysBefore == 0 ? "今日が署名期限です。SideStoreでRefreshしてね。" : "署名期限まであと\(daysBefore)日です。SideStoreでRefreshしてね。"
                 content.sound = .default
+                let name = shortcutName.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !name.isEmpty { content.userInfo = ["shortcutName": name] }
                 let trigger = UNCalendarNotificationTrigger(dateMatching: components, repeats: false)
                 try? await center.add(UNNotificationRequest(identifier: "signing.\(daysBefore)", content: content, trigger: trigger))
             }
@@ -891,6 +902,11 @@ struct ReminderListView: View {
                         })).labelsHidden()
                     }
                     DatePicker("通知時刻", selection: signingTime, displayedComponents: .hourAndMinute)
+                    HStack {
+                        TextField("ショートカット名", text: $store.shortcutName)
+                        Button("実行") { store.runShortcut() }
+                            .disabled(store.shortcutName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    }
                     if store.profileExpiry == nil {
                         Button("今日更新した") { store.markRefreshedToday() }
                     }
