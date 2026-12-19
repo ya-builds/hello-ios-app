@@ -3,6 +3,7 @@ import UIKit
 import UniformTypeIdentifiers
 import WebKit
 import UserNotifications
+import Network
 
 struct LinkItem: Identifiable, Codable, Equatable {
     var id: UUID
@@ -12,8 +13,9 @@ struct LinkItem: Identifiable, Codable, Equatable {
     var lastOpenedAt: Date?
     var category: String?
     var tags: [String]?
+    var checkTiming: String?
 
-    init(id: UUID = UUID(), title: String, urlString: String, isPinned: Bool = false, lastOpenedAt: Date? = nil, category: String? = "勉強", tags: [String]? = nil) {
+    init(id: UUID = UUID(), title: String, urlString: String, isPinned: Bool = false, lastOpenedAt: Date? = nil, category: String? = "勉強", tags: [String]? = nil, checkTiming: String? = nil) {
         self.id = id
         self.title = title
         self.urlString = urlString
@@ -21,6 +23,7 @@ struct LinkItem: Identifiable, Codable, Equatable {
         self.lastOpenedAt = lastOpenedAt
         self.category = category
         self.tags = tags
+        self.checkTiming = checkTiming
     }
 
     var tagNames: [String] {
@@ -41,6 +44,19 @@ struct LinkItem: Identifiable, Codable, Equatable {
         let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.hasPrefix("IPA") { return "PM" }
         return String(trimmed.prefix(1)).isEmpty ? "?" : String(trimmed.prefix(1))
+    }
+}
+
+enum CheckTiming: String, Codable, CaseIterable, Identifiable {
+    case always, wifiOnly, cache, manual
+    var id: String { rawValue }
+    var label: String {
+        switch self {
+        case .always: return "常時"
+        case .wifiOnly: return "Wi-Fi時のみ"
+        case .cache: return "キャッシュ利用"
+        case .manual: return "手動"
+        }
     }
 }
 
@@ -185,6 +201,8 @@ struct ContentView: View {
     @State private var showingImporter = false
     @State private var message: String?
     @AppStorage("pocketLink.initialCategory") private var initialCategory = "すべて"
+    @AppStorage("pocketLink.checkTiming") private var globalCheckTimingRaw = CheckTiming.always.rawValue
+    private var globalCheckTiming: CheckTiming { CheckTiming(rawValue: globalCheckTimingRaw) ?? .always }
     @State private var selectedCategory = "すべて"
     @State private var didApplyInitialCategory = false
     @State private var showingAddCategory = false
@@ -243,6 +261,11 @@ struct ContentView: View {
                     .accessibilityLabel(displayMode == .list ? "カード表示" : "一覧表示")
 
                     Menu {
+                        Picker("確認タイミング", selection: $globalCheckTimingRaw) {
+                            ForEach(CheckTiming.allCases) { timing in
+                                Text(timing.label).tag(timing.rawValue)
+                            }
+                        }
                         Button {
                             showingReminders = true
                         } label: {
@@ -284,7 +307,7 @@ struct ContentView: View {
             LinkEditView(item: item, categories: store.categories) { store.upsert($0) }
         }
         .fullScreenCover(item: $browsingItem) { item in
-            BrowserView(item: item, session: browserSession, items: store.items)
+            BrowserView(item: item, session: browserSession, items: store.items, globalCheckTiming: globalCheckTiming)
         }
         .alert("タグを追加", isPresented: $showingAddCategory) {
             TextField("タグ名", text: $newCategory)
@@ -438,7 +461,7 @@ struct ContentView: View {
 
     private func open(_ item: LinkItem) {
         store.markOpened(item)
-        browserSession.open(item)
+        browserSession.open(item, globalCheckTiming: globalCheckTiming)
         browsingItem = item
     }
 
@@ -583,6 +606,7 @@ struct LinkEditView: View {
     @State private var urlString: String
     @State private var isPinned: Bool
     @State private var selectedTags: Set<String>
+    @State private var checkTimingRaw: String
     @State private var newTag = ""
     @State private var isFetchingTitle = false
     @State private var errorMessage: String?
@@ -595,6 +619,7 @@ struct LinkEditView: View {
         _urlString = State(initialValue: item?.urlString ?? "")
         _isPinned = State(initialValue: item?.isPinned ?? false)
         _selectedTags = State(initialValue: Set(item?.tagNames ?? [categories.first ?? "勉強"]))
+        _checkTimingRaw = State(initialValue: item?.checkTiming ?? "inherit")
     }
 
     var body: some View {
@@ -649,6 +674,14 @@ struct LinkEditView: View {
                         .disabled(newTag.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                     }
                 }
+                Section("確認タイミング") {
+                    Picker("確認タイミング", selection: $checkTimingRaw) {
+                        Text("全体設定に従う").tag("inherit")
+                        ForEach(CheckTiming.allCases) { timing in
+                            Text(timing.label).tag(timing.rawValue)
+                        }
+                    }
+                }
                 Section {
                     Toggle("上に固定", isOn: $isPinned)
                 }
@@ -698,7 +731,8 @@ struct LinkEditView: View {
             isPinned: isPinned,
             lastOpenedAt: original?.lastOpenedAt,
             category: selectedTags.sorted().first,
-            tags: selectedTags.sorted()
+            tags: selectedTags.sorted(),
+            checkTiming: checkTimingRaw == "inherit" ? nil : checkTimingRaw
         ))
         dismiss()
     }
@@ -1007,13 +1041,22 @@ final class BrowserSession: ObservableObject {
     @Published var currentID: UUID?
     private var pages: [UUID: WebPage] = [:]
     private let maxOpened = 5
+    private let pathMonitor = NWPathMonitor()
+    private(set) var isWiFi = true
 
-    func open(_ item: LinkItem) {
+    init() {
+        pathMonitor.pathUpdateHandler = { [weak self] path in
+            Task { @MainActor in self?.isWiFi = path.usesInterfaceType(.wifi) }
+        }
+        pathMonitor.start(queue: DispatchQueue(label: "pocketLink.pathMonitor"))
+    }
+
+    func open(_ item: LinkItem, globalCheckTiming: CheckTiming) {
         if !openedIDs.contains(item.id) {
             openedIDs.append(item.id)
         }
         currentID = item.id
-        _ = page(for: item)
+        _ = page(for: item, globalCheckTiming: globalCheckTiming)
         while openedIDs.count > maxOpened {
             guard let oldest = openedIDs.first(where: { $0 != currentID }) else { break }
             close(oldest)
@@ -1032,11 +1075,12 @@ final class BrowserSession: ObservableObject {
         self.currentID = openedIDs[next]
     }
 
-    func page(for item: LinkItem) -> WebPage {
-        if let page = pages[item.id], page.url == item.url {
+    func page(for item: LinkItem, globalCheckTiming: CheckTiming) -> WebPage {
+        let timing = item.checkTiming.flatMap(CheckTiming.init(rawValue:)) ?? globalCheckTiming
+        if let page = pages[item.id], page.url == item.url, page.timing == timing {
             return page
         }
-        let page = WebPage(item: item)
+        let page = WebPage(item: item, timing: timing, isWiFi: isWiFi)
         pages[item.id] = page
         return page
     }
@@ -1045,11 +1089,14 @@ final class BrowserSession: ObservableObject {
 @MainActor
 final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDelegate {
     let url: URL?
+    let timing: CheckTiming
     @Published var isLoading = true
+    @Published var needsAccessPrompt = false
     let webView: WKWebView
 
-    init(item: LinkItem) {
+    init(item: LinkItem, timing: CheckTiming, isWiFi: Bool) {
         url = item.url
+        self.timing = timing
         let configuration = WKWebViewConfiguration()
         configuration.websiteDataStore = .default()
         configuration.allowsInlineMediaPlayback = true
@@ -1059,7 +1106,16 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
         webView.uiDelegate = self
         webView.allowsBackForwardNavigationGestures = true
         if let url {
-            webView.load(URLRequest(url: url))
+            var request = URLRequest(url: url)
+            switch timing {
+            case .always:
+                request.cachePolicy = .useProtocolCachePolicy
+            case .wifiOnly:
+                request.cachePolicy = isWiFi ? .useProtocolCachePolicy : .returnCacheDataDontLoad
+            case .cache, .manual:
+                request.cachePolicy = .returnCacheDataDontLoad
+            }
+            webView.load(request)
         } else {
             isLoading = false
         }
@@ -1071,6 +1127,15 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         isLoading = false
+        needsAccessPrompt = false
+    }
+
+    func loadFromNetwork() {
+        guard let url else { return }
+        needsAccessPrompt = false
+        var request = URLRequest(url: url)
+        request.cachePolicy = .reloadRevalidatingCacheData
+        webView.load(request)
     }
 
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
@@ -1079,6 +1144,9 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
 
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
         isLoading = false
+        if timing == .cache || timing == .wifiOnly {
+            needsAccessPrompt = true
+        }
     }
 
     func webView(
@@ -1099,13 +1167,15 @@ struct BrowserView: View {
     let item: LinkItem
     @ObservedObject var session: BrowserSession
     let items: [LinkItem]
+    let globalCheckTiming: CheckTiming
+    @State private var showingReloadAccessPrompt = false
 
     private var currentItem: LinkItem {
         items.first(where: { $0.id == session.currentID }) ?? item
     }
 
     var body: some View {
-        let page = session.page(for: currentItem)
+        let page = session.page(for: currentItem, globalCheckTiming: globalCheckTiming)
         NavigationStack {
             ZStack(alignment: .top) {
                 if currentItem.url != nil {
@@ -1150,7 +1220,12 @@ struct BrowserView: View {
                 }
                 ToolbarItemGroup(placement: .topBarTrailing) {
                     Button {
-                        page.webView.reload()
+                        let timing = currentItem.checkTiming.flatMap(CheckTiming.init(rawValue:)) ?? globalCheckTiming
+                        if timing == .wifiOnly && !session.isWiFi {
+                            showingReloadAccessPrompt = true
+                        } else {
+                            page.loadFromNetwork()
+                        }
                     } label: {
                         Image(systemName: "arrow.clockwise")
                     }
@@ -1182,6 +1257,21 @@ struct BrowserView: View {
                         }
                     }
                 }
+            }
+            .alert("アクセスしますか？", isPresented: Binding(
+                get: { page.needsAccessPrompt },
+                set: { if !$0 { page.needsAccessPrompt = false } }
+            )) {
+                Button("やめる", role: .cancel) { page.needsAccessPrompt = false }
+                Button("アクセスする") { page.loadFromNetwork() }
+            } message: {
+                Text("キャッシュに表示できる内容がありません。サーバーへアクセスしますか？")
+            }
+            .alert("アクセスしますか？", isPresented: $showingReloadAccessPrompt) {
+                Button("やめる", role: .cancel) {}
+                Button("アクセスする") { page.loadFromNetwork() }
+            } message: {
+                Text("Wi-Fi時のみ確認する設定です。モバイル通信で最新確認しますか？")
             }
         }
     }
