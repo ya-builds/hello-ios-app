@@ -195,6 +195,28 @@ final class LinkStore: ObservableObject {
         }
     }
 
+    func moveCategory(_ name: String, by offset: Int) {
+        guard let index = categories.firstIndex(of: name) else { return }
+        let destination = index + offset
+        guard categories.indices.contains(destination) else { return }
+        categories.swapAt(index, destination)
+    }
+
+    func duplicate(_ item: LinkItem) {
+        var copy = item
+        copy.id = UUID()
+        copy.title = item.title + "のコピー"
+        copy.isPinned = false
+        copy.lastOpenedAt = nil
+        copy.createdAt = Date()
+        copy.isArchived = false
+        if let index = items.firstIndex(where: { $0.id == item.id }) {
+            items.insert(copy, at: index + 1)
+        } else {
+            items.append(copy)
+        }
+    }
+
     func setArchived(_ item: LinkItem, _ archived: Bool) {
         guard let index = items.firstIndex(where: { $0.id == item.id }) else { return }
         items[index].isArchived = archived
@@ -261,27 +283,41 @@ final class LinkStore: ObservableObject {
         items.move(fromOffsets: fromOffsets, toOffset: toOffset)
     }
 
-    func exportJSON() -> String {
+    func exportJSON() -> String { exportJSON(items: items) }
+
+    func exportJSON(items exportItems: [LinkItem]) -> String {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         encoder.dateEncodingStrategy = .iso8601
-        guard let data = try? encoder.encode(items),
+        guard let data = try? encoder.encode(exportItems),
               let text = String(data: data, encoding: .utf8) else { return "[]" }
         return text
     }
 
-    func importJSON(_ data: Data, merge: Bool) throws {
+    func decodeImportJSON(_ data: Data) throws -> [LinkItem] {
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
-        let decoded = try decoder.decode([LinkItem].self, from: data)
+        return try decoder.decode([LinkItem].self, from: data)
+    }
+
+    func importItems(_ decoded: [LinkItem], merge: Bool) {
         decoded.flatMap(\.tagNames).forEach(addCategory)
         if merge {
-            let existingURLs = Set(items.map(\.urlString))
-            items.append(contentsOf: decoded.filter { !existingURLs.contains($0.urlString) })
+            var seenURLs = Set(items.map(\.urlString))
+            var additions: [LinkItem] = []
+            for item in decoded where !seenURLs.contains(item.urlString) {
+                seenURLs.insert(item.urlString)
+                additions.append(item)
+            }
+            items.append(contentsOf: additions)
         } else {
             items = decoded
         }
         UserDefaults.standard.set(true, forKey: seededKey)
+    }
+
+    func importJSON(_ data: Data, merge: Bool) throws {
+        importItems(try decodeImportJSON(data), merge: merge)
     }
 
     private func saveCategories() {
@@ -367,7 +403,7 @@ struct ContentView: View {
     @State private var renamingCategory: String?
     @State private var renameCategoryText = ""
     @State private var showingArchive = false
-    @State private var pendingImportData: Data?
+    @State private var pendingImportItems: [LinkItem]?
     @State private var exportFileURL: URL?
     @State private var checkAllIDs: Set<UUID> = []
     @State private var showingBulkTags = false
@@ -624,11 +660,11 @@ struct ContentView: View {
                 renamingCategory = nil
             }
         } message: { Text("既にあるタグ名にすると統合されます。") }
-        .alert("読み込み方法", isPresented: Binding(get: { pendingImportData != nil }, set: { if !$0 { pendingImportData = nil } })) {
-            Button("キャンセル", role: .cancel) { pendingImportData = nil }
+        .alert("読み込み前プレビュー", isPresented: Binding(get: { pendingImportItems != nil }, set: { if !$0 { pendingImportItems = nil } })) {
+            Button("やめる", role: .cancel) { pendingImportItems = nil }
             Button("統合") { finishImport(merge: true) }
             Button("置換", role: .destructive) { finishImport(merge: false) }
-        } message: { Text("統合は同じURLを除いて追加します。置換は今の一覧と入れ替えます。") }
+        } message: { Text(importPreviewText) }
         .alert("アクセスしますか？", isPresented: Binding(
             get: { pendingCheckItem != nil },
             set: { if !$0 { pendingCheckItem = nil } }
@@ -705,6 +741,11 @@ struct ContentView: View {
                                     }
                                     Button { store.setTagColor(category, color: nil) } label: { Label("標準に戻す", systemImage: "circle") }
                                 } label: { Label("色", systemImage: "paintpalette") }
+                                Button { store.moveCategory(category, by: -1) } label: { Label("前へ", systemImage: "arrow.left") }
+                                    .disabled(store.categories.first == category)
+                                Button { store.moveCategory(category, by: 1) } label: { Label("後ろへ", systemImage: "arrow.right") }
+                                    .disabled(store.categories.last == category)
+                                Button { prepareTagExport(category) } label: { Label("このタグを書き出す", systemImage: "square.and.arrow.up") }
                                 Button(role: .destructive) {
                                     store.deleteCategory(category)
                                     selectedTags.remove(category)
@@ -783,6 +824,11 @@ struct ContentView: View {
             editingItem = item
         } label: {
             Label("編集", systemImage: "pencil")
+        }
+        Button {
+            store.duplicate(item)
+        } label: {
+            Label("複製", systemImage: "plus.square.on.square")
         }
         Button {
             store.move(item, by: -1)
@@ -992,13 +1038,36 @@ struct ContentView: View {
         } catch { message = "書き出せませんでした。" }
     }
 
-    private func finishImport(merge: Bool) {
-        guard let data = pendingImportData else { return }
-        pendingImportData = nil
+    private var importPreviewText: String {
+        guard let pendingImportItems else { return "" }
+        let currentURLs = Set(store.items.map(\.urlString))
+        var seen = currentURLs
+        var additions = 0
+        for item in pendingImportItems where !seen.contains(item.urlString) {
+            seen.insert(item.urlString)
+            additions += 1
+        }
+        let duplicates = pendingImportItems.count - additions
+        return "ファイル内 \(pendingImportItems.count)件\n追加 \(additions)件・重複 \(duplicates)件\n統合後 \(store.items.count + additions)件／置換後 \(pendingImportItems.count)件"
+    }
+
+    private func prepareTagExport(_ tag: String) {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "yyMMdd"
+        let safeTag = tag.components(separatedBy: CharacterSet(charactersIn: "/\\:?%*|\"<>")).joined(separator: "-")
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("pocket-link-\(safeTag)-\(formatter.string(from: Date())).json")
+        let exportItems = store.items.filter { $0.tagNames.contains(tag) }
         do {
-            try store.importJSON(data, merge: merge)
-            message = merge ? "リンク一覧を統合しました。" : "リンク一覧を置換しました。"
-        } catch { message = "読み込めませんでした。書き出したJSONファイルを選んでください。" }
+            try store.exportJSON(items: exportItems).write(to: url, atomically: true, encoding: .utf8)
+            exportFileURL = url
+        } catch { message = "書き出せませんでした。" }
+    }
+
+    private func finishImport(merge: Bool) {
+        guard let pendingImportItems else { return }
+        self.pendingImportItems = nil
+        store.importItems(pendingImportItems, merge: merge)
+        message = merge ? "リンク一覧を統合しました。" : "リンク一覧を置換しました。"
     }
 
     private func checkLinkStatuses() async {
@@ -1062,7 +1131,7 @@ struct ContentView: View {
             let url = try result.get()
             let accessed = url.startAccessingSecurityScopedResource()
             defer { if accessed { url.stopAccessingSecurityScopedResource() } }
-            pendingImportData = try Data(contentsOf: url)
+            pendingImportItems = try store.decodeImportJSON(try Data(contentsOf: url))
         } catch {
             message = "読み込めませんでした。書き出したJSONファイルを選んでください。"
         }
@@ -1505,7 +1574,8 @@ struct LinkEditView: View {
             errorMessage = "URLを確認してください。"
             return
         }
-        if existingItems.contains(where: { $0.id != original?.id && $0.urlString == url.absoluteString }) {
+        if url.absoluteString != original?.urlString,
+           existingItems.contains(where: { $0.id != original?.id && $0.urlString == url.absoluteString }) {
             errorMessage = "同じURLが既に登録されています。"
             return
         }
