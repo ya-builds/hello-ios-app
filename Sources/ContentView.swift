@@ -518,6 +518,7 @@ struct ContentView: View {
     @State private var showingCharacter = false
     @State private var bearNameText = ""
     @State private var bearBounce = false
+    @State private var previewSleeping = false
     @State private var previousDoneCount: Int?
 
     private var displayMode: DisplayMode {
@@ -1149,7 +1150,7 @@ struct ContentView: View {
                     ZStack(alignment: .bottomLeading) {
                         RoomBackground(themeColor: themeColor, room: headerRoomProgress)
                         HStack(alignment: .bottom, spacing: 12) {
-                            CharacterPortrait(themeColor: themeColor, happy: true, accessory: bearAccessory, scarfColor: bearScarfColor, sleeping: false, character: characterRaw, size: characterDisplayModeRaw == "small" ? 72 : 118)
+                            CharacterPortrait(themeColor: themeColor, happy: true, accessory: bearAccessory, scarfColor: bearScarfColor, sleeping: previewSleeping, character: characterRaw, size: characterDisplayModeRaw == "small" ? 72 : 118)
                             VStack(alignment: .leading, spacing: 4) {
                                 Text(characterName).font(.headline).foregroundStyle(Color(red: 0.30, green: 0.20, blue: 0.12))
                                 Text(bearDailyPhrase).font(.caption).foregroundStyle(Color(red: 0.38, green: 0.28, blue: 0.18))
@@ -1173,6 +1174,11 @@ struct ContentView: View {
                         Text("しっかり").tag("strong")
                         Text("うすく").tag("light")
                         Text("なし").tag("none")
+                    }
+                    .pickerStyle(.segmented)
+                    Picker("プレビューの姿", selection: $previewSleeping) {
+                        Text("通常").tag(false)
+                        Text("ごろごろ").tag(true)
                     }
                     .pickerStyle(.segmented)
                 }
@@ -2454,8 +2460,19 @@ struct CharacterPortrait: View {
     var character: String = "bear"
     var size: CGFloat = 118
     private var month: Int { Calendar.current.component(.month, from: Date()) }
+    @State private var sway = false
     var body: some View {
         ZStack(alignment: .topTrailing) {
+            // cushion / rug the character lounges on when gorogoro
+            if sleeping {
+                Ellipse().fill(Color.pink.opacity(0.55))
+                    .frame(width: size * 1.15, height: size * 0.34)
+                    .overlay(Ellipse().stroke(Color.white.opacity(0.8), lineWidth: 3))
+                    .offset(x: -size * 0.08, y: size * 0.72)
+                Image(systemName: "moon.fill").font(.system(size: 20)).foregroundStyle(.yellow)
+                    .offset(x: -size * 0.72, y: -2)
+            }
+            Group {
             if character == "bear", let image = BearPortraitImage.image {
                 Image(uiImage: image)
                     .resizable()
@@ -2474,14 +2491,20 @@ struct CharacterPortrait: View {
                 .frame(width: size, height: size)
                 .shadow(color: Color.brown.opacity(0.25), radius: 5, y: 3)
             }
+            }
+            .rotationEffect(.degrees(sleeping ? -20 : (sway ? 2 : -2)), anchor: .bottom)
+            .scaleEffect(x: sleeping ? 1.08 : 1, y: sleeping ? 0.86 : 1, anchor: .bottom)
+            .offset(y: sleeping ? size * 0.10 : 0)
+            .animation(.easeInOut(duration: 1.6).repeatForever(autoreverses: true), value: sway)
+            .onAppear { sway = true }
             accessoryBadge
             if happy {
                 Image(systemName: "heart.fill").font(.system(size: 18)).foregroundStyle(.pink)
                     .offset(x: 4, y: -4)
             }
             if sleeping {
-                Text("Zzz").font(.system(size: 15, weight: .bold)).foregroundStyle(Color(red: 0.35, green: 0.30, blue: 0.55))
-                    .offset(x: 6, y: -6)
+                Text("Zzz").font(.system(size: 20, weight: .bold)).foregroundStyle(Color(red: 0.35, green: 0.30, blue: 0.55))
+                    .offset(x: 8, y: -10)
             }
         }
         .frame(width: size, height: size)
