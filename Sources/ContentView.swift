@@ -229,6 +229,7 @@ struct ContentView: View {
     @State private var message: String?
     @AppStorage("pocketLink.initialCategory") private var initialCategory = "すべて"
     @AppStorage("pocketLink.checkTiming") private var globalCheckTimingRaw = CheckTiming.always.rawValue
+    @AppStorage("pocketLink.sortMode") private var sortModeRaw = "manual"
     private var globalCheckTiming: CheckTiming { CheckTiming(rawValue: globalCheckTimingRaw) ?? .always }
     @State private var selectedCategory = "すべて"
     @State private var didApplyInitialCategory = false
@@ -247,12 +248,31 @@ struct ContentView: View {
 
     private var visibleItems: [LinkItem] {
         let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
-        return store.sortedItems.filter { item in
+        let filtered = store.sortedItems.filter { item in
             (selectedCategory == "すべて" || item.tagNames.contains(selectedCategory)) &&
             (query.isEmpty ||
              item.title.localizedCaseInsensitiveContains(query) ||
              item.urlString.localizedCaseInsensitiveContains(query) ||
              item.tagNames.contains { $0.localizedCaseInsensitiveContains(query) })
+        }
+        switch sortModeRaw {
+        case "recent":
+            return filtered.sorted {
+                if $0.isPinned != $1.isPinned { return $0.isPinned && !$1.isPinned }
+                return ($0.lastOpenedAt ?? .distantPast) > ($1.lastOpenedAt ?? .distantPast)
+            }
+        case "oldestChecked":
+            return filtered.sorted {
+                if $0.isPinned != $1.isPinned { return $0.isPinned && !$1.isPinned }
+                return ($0.lastCheckedAt ?? .distantPast) < ($1.lastCheckedAt ?? .distantPast)
+            }
+        case "name":
+            return filtered.sorted {
+                if $0.isPinned != $1.isPinned { return $0.isPinned && !$1.isPinned }
+                return $0.title.localizedStandardCompare($1.title) == .orderedAscending
+            }
+        default:
+            return filtered
         }
     }
 
@@ -308,6 +328,16 @@ struct ContentView: View {
                         } label: {
                             Label("確認タイミング", systemImage: "clock")
                         }
+                        Menu {
+                            Picker("並び替え", selection: $sortModeRaw) {
+                                Text("手動順").tag("manual")
+                                Text("最近開いた順").tag("recent")
+                                Text("最終確認が古い順").tag("oldestChecked")
+                                Text("名前順").tag("name")
+                            }
+                        } label: {
+                            Label("並び替え", systemImage: "arrow.up.arrow.down")
+                        }
                         Button {
                             showingReminders = true
                         } label: {
@@ -355,10 +385,10 @@ struct ContentView: View {
             ReminderListView(store: reminderStore)
         }
         .sheet(isPresented: $showingAdd) {
-            LinkEditView(item: nil, categories: store.categories) { store.upsert($0) }
+            LinkEditView(item: nil, categories: store.categories, existingItems: store.items) { store.upsert($0) }
         }
         .sheet(item: $editingItem) { item in
-            LinkEditView(item: item, categories: store.categories) { store.upsert($0) }
+            LinkEditView(item: item, categories: store.categories, existingItems: store.items) { store.upsert($0) }
         }
         .fullScreenCover(item: $browsingItem) { item in
             BrowserView(item: item, session: browserSession, items: store.items, globalCheckTiming: globalCheckTiming) { id, date in store.markChecked(id, at: date) }
@@ -598,7 +628,7 @@ struct ContentView: View {
     }
 
     private func requestCheckAll() {
-        let hasWiFiOnly = store.items.contains {
+        let hasWiFiOnly = visibleItems.contains {
             ($0.checkTiming.flatMap(CheckTiming.init(rawValue:)) ?? globalCheckTiming) == .wifiOnly
         }
         if hasWiFiOnly && !browserSession.isWiFi {
@@ -609,7 +639,7 @@ struct ContentView: View {
     }
 
     private func performCheckAll(includeWiFiOnly: Bool) {
-        for item in store.items {
+        for item in visibleItems {
             let timing = item.checkTiming.flatMap(CheckTiming.init(rawValue:)) ?? globalCheckTiming
             if !includeWiFiOnly && timing == .wifiOnly { continue }
             performCheck(item)
@@ -817,6 +847,7 @@ struct LinkEditView: View {
     @Environment(\.dismiss) private var dismiss
     let original: LinkItem?
     let categories: [String]
+    let existingItems: [LinkItem]
     let onSave: (LinkItem) -> Void
 
     @State private var title: String
@@ -828,9 +859,10 @@ struct LinkEditView: View {
     @State private var isFetchingTitle = false
     @State private var errorMessage: String?
 
-    init(item: LinkItem?, categories: [String], onSave: @escaping (LinkItem) -> Void) {
+    init(item: LinkItem?, categories: [String], existingItems: [LinkItem], onSave: @escaping (LinkItem) -> Void) {
         original = item
         self.categories = categories
+        self.existingItems = existingItems
         self.onSave = onSave
         _title = State(initialValue: item?.title ?? "")
         _urlString = State(initialValue: item?.urlString ?? "")
@@ -912,6 +944,25 @@ struct LinkEditView: View {
             .navigationTitle(original == nil ? "リンクを追加" : "リンクを編集")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
+                ToolbarItemGroup(placement: .bottomBar) {
+                    Button {
+                        page.webView.goBack()
+                    } label: {
+                        Image(systemName: "chevron.backward")
+                    }
+                    .disabled(!page.canGoBack)
+                    .accessibilityLabel("戻る")
+                    Spacer()
+                    Button {
+                        page.webView.goForward()
+                    } label: {
+                        Image(systemName: "chevron.forward")
+                    }
+                    .disabled(!page.canGoForward)
+                    .accessibilityLabel("進む")
+                }
+            }
+            .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("キャンセル") { dismiss() }
                 }
@@ -938,6 +989,10 @@ struct LinkEditView: View {
     private func save() {
         guard let url = normalizedURL else {
             errorMessage = "URLを確認してください。"
+            return
+        }
+        if existingItems.contains(where: { $0.id != original?.id && $0.urlString == url.absoluteString }) {
+            errorMessage = "同じURLが既に登録されています。"
             return
         }
         let finalTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1185,6 +1240,25 @@ struct ReminderListView: View {
             .navigationTitle("リマインダー")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
+                ToolbarItemGroup(placement: .bottomBar) {
+                    Button {
+                        page.webView.goBack()
+                    } label: {
+                        Image(systemName: "chevron.backward")
+                    }
+                    .disabled(!page.canGoBack)
+                    .accessibilityLabel("戻る")
+                    Spacer()
+                    Button {
+                        page.webView.goForward()
+                    } label: {
+                        Image(systemName: "chevron.forward")
+                    }
+                    .disabled(!page.canGoForward)
+                    .accessibilityLabel("進む")
+                }
+            }
+            .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("閉じる") { dismiss() } }
                 ToolbarItem(placement: .confirmationAction) {
                     Button { showingAdd = true } label: { Image(systemName: "plus") }.accessibilityLabel("リマインダーを追加")
@@ -1239,6 +1313,25 @@ struct ReminderEditView: View {
             }
             .navigationTitle(original == nil ? "リマインダーを追加" : "リマインダーを編集")
             .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItemGroup(placement: .bottomBar) {
+                    Button {
+                        page.webView.goBack()
+                    } label: {
+                        Image(systemName: "chevron.backward")
+                    }
+                    .disabled(!page.canGoBack)
+                    .accessibilityLabel("戻る")
+                    Spacer()
+                    Button {
+                        page.webView.goForward()
+                    } label: {
+                        Image(systemName: "chevron.forward")
+                    }
+                    .disabled(!page.canGoForward)
+                    .accessibilityLabel("進む")
+                }
+            }
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("キャンセル") { dismiss() } }
                 ToolbarItem(placement: .confirmationAction) {
@@ -1341,6 +1434,8 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
     let timing: CheckTiming
     @Published var isLoading = true
     @Published var needsAccessPrompt = false
+    @Published var canGoBack = false
+    @Published var canGoForward = false
     let webView: WKWebView
     private let itemID: UUID
     private let onChecked: (UUID, Date) -> Void
@@ -1384,6 +1479,8 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         isLoading = false
+        canGoBack = webView.canGoBack
+        canGoForward = webView.canGoForward
         needsAccessPrompt = false
         if pendingNetworkCheck {
             pendingNetworkCheck = false
@@ -1459,6 +1556,25 @@ struct BrowserView: View {
                     .id(currentItem.id)
             }
             .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItemGroup(placement: .bottomBar) {
+                    Button {
+                        page.webView.goBack()
+                    } label: {
+                        Image(systemName: "chevron.backward")
+                    }
+                    .disabled(!page.canGoBack)
+                    .accessibilityLabel("戻る")
+                    Spacer()
+                    Button {
+                        page.webView.goForward()
+                    } label: {
+                        Image(systemName: "chevron.forward")
+                    }
+                    .disabled(!page.canGoForward)
+                    .accessibilityLabel("進む")
+                }
+            }
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
                     Button {
