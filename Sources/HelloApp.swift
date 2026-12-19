@@ -18,11 +18,15 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
             NotificationCenter.default.post(name: Notification.Name("pocketLink.openPendingLink"), object: nil)
             return
         }
-        guard let name = response.notification.request.content.userInfo["shortcutName"] as? String,
-              !name.isEmpty,
-              let encoded = name.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
-              let url = URL(string: "shortcuts://run-shortcut?name=\(encoded)") else { return }
-        await UIApplication.shared.open(url)
+        if let name = response.notification.request.content.userInfo["shortcutName"] as? String,
+           !name.isEmpty,
+           let encoded = name.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
+           let url = URL(string: "shortcuts://run-shortcut?name=\(encoded)") {
+            await UIApplication.shared.open(url)
+            return
+        }
+        UserDefaults.standard.set(true, forKey: "pocketLink.pendingOpenSettings")
+        NotificationCenter.default.post(name: Notification.Name("pocketLink.openSettings"), object: nil)
     }
 }
 

@@ -551,6 +551,8 @@ struct ContentView: View {
     @State private var websiteDataSizeText = "計算中"
     @State private var showingBearName = false
     @State private var showingSettings = false
+    @State private var settingsTab = 0
+    @State private var showingChangelog = false
     @State private var showingBadgeTargets = false
     @State private var showingCharacter = false
     @State private var bearNameText = ""
@@ -712,6 +714,7 @@ struct ContentView: View {
             }
             .onReceive(NotificationCenter.default.publisher(for: Notification.Name("pocketLink.openPendingLink"))) { _ in openPendingLinkIfNeeded() }
             .onReceive(NotificationCenter.default.publisher(for: Notification.Name("pocketLink.pendingIntentAction"))) { _ in handlePendingIntentAction() }
+            .onReceive(NotificationCenter.default.publisher(for: Notification.Name("pocketLink.openSettings"))) { _ in openSettingsFromNotification() }
             .onChange(of: doneDisplayModeRaw) { _, value in
                 if !value.isEmpty { applyDoneDisplayMode(value) }
             }
@@ -761,22 +764,12 @@ struct ContentView: View {
                         }
                     }
                     .accessibilityLabel("記録・\(characterName)の部屋（\(todayRecordLabel)）")
-                    Button { showingReminders = true } label: { Image(systemName: "bell") }
-                        .accessibilityLabel("リマインダー")
-                    Menu {
-                        Picker("確認タイミング", selection: $globalCheckTimingRaw) {
-                            ForEach(CheckTiming.allCases) { timing in Text(timing.label).tag(timing.rawValue) }
-                        }
-                    } label: { Image(systemName: "clock") }
-                    .accessibilityLabel("確認タイミング")
                 }
                 ToolbarItemGroup(placement: .topBarTrailing) {
-                    Button {
-                        displayModeRaw = displayMode.next.rawValue
-                    } label: {
-                        Image(systemName: displayMode.next.icon)
+                    Button { settingsTab = 0; showingSettings = true } label: {
+                        Image(systemName: "gearshape")
                     }
-                    .accessibilityLabel(displayMode.next.label + "表示")
+                    .accessibilityLabel("設定")
 
                     Menu {
                         Button { showingBadgeTargets = true } label: {
@@ -794,17 +787,6 @@ struct ContentView: View {
                         Image(systemName: "ellipsis.circle")
                     }
 
-                    Button {
-                        requestCheckAll()
-                    } label: {
-                        if browserSession.checkingIDs.isEmpty {
-                            Image(systemName: "arrow.clockwise")
-                        } else {
-                            ProgressView()
-                        }
-                    }
-                    .disabled(!browserSession.checkingIDs.isEmpty)
-                    .accessibilityLabel("すべて最新確認")
                 }
                 }
 
@@ -858,6 +840,7 @@ struct ContentView: View {
             .preferredColorScheme(appearanceColorScheme)
         }
         .sheet(isPresented: $showingSettings) { settingsSheet.preferredColorScheme(appearanceColorScheme) }
+        .sheet(isPresented: $showingChangelog) { ChangelogView().preferredColorScheme(appearanceColorScheme) }
         .sheet(isPresented: $showingBadgeTargets) { badgeTargetSheet.preferredColorScheme(appearanceColorScheme) }
         .sheet(isPresented: $showingCharacter) { characterSheet.preferredColorScheme(appearanceColorScheme) }
         .sheet(isPresented: $showingArchive) {
@@ -1088,6 +1071,18 @@ struct ContentView: View {
         }
     }
 
+    private var appVersionText: String {
+        let v = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?"
+        let b = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "?"
+        return "\(v) (\(b))"
+    }
+
+    private func openSettingsFromNotification() {
+        UserDefaults.standard.removeObject(forKey: "pocketLink.pendingOpenSettings")
+        settingsTab = 4
+        showingSettings = true
+    }
+
     private func closeSettingsThen(_ action: @escaping () -> Void) {
         showingSettings = false
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { action() }
@@ -1095,6 +1090,21 @@ struct ContentView: View {
 
     private var displaySettingsForm: some View {
     Form {
+        Section("クイック操作") {
+            Button { closeSettingsThen { showingRecords = true } } label: { Label("記録・\(characterName)の部屋", systemImage: "calendar") }
+            Button { closeSettingsThen { showingReminders = true } } label: { Label("リマインダー", systemImage: "bell") }
+            Button { closeSettingsThen { requestCheckAll() } } label: { Label("すべて最新確認", systemImage: "arrow.clockwise") }
+                .disabled(!browserSession.checkingIDs.isEmpty)
+            Picker("表示形式", selection: $displayModeRaw) {
+                Text("一覧").tag("list")
+                Text("カード").tag("card")
+                Text("シンプル一覧").tag("simple")
+            }
+            Picker("確認タイミング", selection: $globalCheckTimingRaw) {
+                ForEach(CheckTiming.allCases) { timing in Text(timing.label).tag(timing.rawValue) }
+            }
+            Button { settingsTab = 1 } label: { Label("バッジ対象", systemImage: "app.badge") }
+        }
         Section("表示・動作") {
             Picker("明るさ", selection: $appearanceModeRaw) {
                 Text("明るい").tag("light")
@@ -1240,6 +1250,17 @@ struct ContentView: View {
             } label: { Label("書き出し", systemImage: "square.and.arrow.up") }
             Button { closeSettingsThen { showingImporter = true } } label: { Label("読み込み", systemImage: "square.and.arrow.down") }
         }
+        Section("アプリ") {
+            HStack {
+                Label("現在のバージョン", systemImage: "info.circle")
+                Spacer()
+                Text(appVersionText).foregroundStyle(.secondary)
+            }
+            Button { Task { await checkAppUpdate(showResult: true) } } label: {
+                Label(latestAppVersion == nil ? "更新確認" : "更新あり \(latestAppVersion!)", systemImage: "arrow.down.circle")
+            }
+            Button { closeSettingsThen { showingChangelog = true } } label: { Label("更新内容", systemImage: "list.bullet.rectangle") }
+        }
         Section("その他") {
             Button { browserSession.clearOpened() } label: { Label("開いたサイトを全部閉じる", systemImage: "xmark.circle") }
                 .disabled(browserSession.openedIDs.isEmpty)
@@ -1251,21 +1272,26 @@ struct ContentView: View {
 
     private var settingsSheet: some View {
         NavigationStack {
-            TabView {
+            TabView(selection: $settingsTab) {
                 displaySettingsForm
                 .tabItem { Label("表示", systemImage: "rectangle.grid.1x2") }
+                .tag(0)
 
                 badgeTargetForm
                     .tabItem { Label("対象", systemImage: "app.badge") }
+                    .tag(1)
 
                 tagSettingsForm
                 .tabItem { Label("タグ", systemImage: "tag") }
+                .tag(2)
 
                 recordSettingsForm
                 .tabItem { Label("記録", systemImage: "calendar") }
+                .tag(3)
 
                 dataSettingsForm
                 .tabItem { Label("データ", systemImage: "externaldrive") }
+                .tag(4)
             }
             .navigationTitle("設定")
             .navigationBarTitleDisplayMode(.inline)
@@ -2636,6 +2662,37 @@ struct ShareSheet: UIViewControllerRepresentable {
 
 
 /// Room backdrop that is always visible (no setting needed), in light and dark mode.
+struct ChangelogView: View {
+    @Environment(\.dismiss) private var dismiss
+    private let entries: [(version: String, items: [String])] = [
+        ("5.0", ["上部アイコンをすっきりさせ、設定のクイック操作に集約", "設定のデータタブに更新内容を追加", "通知をタップすると設定画面を開くように"]),
+        ("4.9", ["診断用スクリプトを除去した正式版"]),
+        ("4.8", ["暗めテーマ（明るい／暗め／システム）", "お着替え・テーマ・フォント・アイコンの段階解放", "済み・やらないを今日は消す表示", "シンプル系アイコン4種（足跡・本と星・チェック・毎）", "タグなし絞り込み、タグ並び替え、色アイコン修正", "記録カレンダーの日本語表記", "リマインダーの毎週・複数曜日", "部屋背景とヘッダーの調整"]),
+        ("4.7", ["暗めテーマを追加"]),
+        ("4.6", ["タグバー1行化、順番モードのボタン位置", "くまを丸く柔らかく"]),
+        ("4.5", ["キャラクターの段階解放", "検索バーを下部へ"]),
+        ("4.4", ["検索のクリア改善"]),
+        ("4.3", ["ゲーム系サイトを初期追加"]),
+        ("4.2", ["部屋全体背景、キャラクター表示モード"])
+    ]
+    var body: some View {
+        NavigationStack {
+            List {
+                ForEach(entries, id: \.version) { entry in
+                    Section("バージョン \(entry.version)") {
+                        ForEach(entry.items, id: \.self) { item in
+                            Text(item).font(.subheadline)
+                        }
+                    }
+                }
+            }
+            .navigationTitle("更新内容")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar { ToolbarItem(placement: .cancellationAction) { Button("閉じる") { dismiss() } } }
+        }
+    }
+}
+
 struct IconOptionRow: View {
     let title: String
     let iconName: String?
