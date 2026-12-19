@@ -772,10 +772,12 @@ struct BrowserView: View {
             ZStack(alignment: .top) {
                 if currentItem.url != nil {
                     RetainedWebView(page: page)
+                        .id(currentItem.id)
                 } else {
                     ContentUnavailableView("URLを開けません", systemImage: "link.badge.plus")
                 }
                 LoadingIndicator(page: page)
+                    .id(currentItem.id)
             }
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
