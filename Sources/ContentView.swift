@@ -620,7 +620,7 @@ struct ContentView: View {
                     RoomBackground(themeColor: themeColor, room: headerRoomProgress, fullScreen: true)
                         .ignoresSafeArea()
                     if roomBackgroundModeRaw == "light" {
-                        Color(.systemBackground).opacity(0.55).ignoresSafeArea()
+                        Color(.systemBackground).opacity(0.38).ignoresSafeArea()
                     }
                 }
                 VStack(spacing: 0) {
@@ -661,7 +661,7 @@ struct ContentView: View {
             }
             .safeAreaInset(edge: .bottom) {
                 searchRow
-                    .background(.ultraThinMaterial)
+                    .background(.regularMaterial)
             }
             .navigationTitle("毎日ちょっとずつ")
             .tint(themeColor)
@@ -1255,7 +1255,7 @@ struct ContentView: View {
                                     .fixedSize(horizontal: false, vertical: true)
                             }
                             .padding(8)
-                            .background((isDarkAppearance ? Color.black.opacity(0.45) : Color.white.opacity(0.88)), in: RoundedRectangle(cornerRadius: 12))
+                            .background((isDarkAppearance ? Color.black.opacity(0.62) : Color.white.opacity(0.88)), in: RoundedRectangle(cornerRadius: 12))
                             Spacer(minLength: 0)
                         }
                         .padding(12)
@@ -1358,26 +1358,9 @@ struct ContentView: View {
 
     /// Cosmetic options unlock gradually with stamps (same count as room
     /// decorations). The currently selected option always stays usable.
-    @ViewBuilder
     private func unlockRow(title: String, requiredStamps: Int, isSelected: Bool, action: @escaping () -> Void) -> some View {
-        let unlocked = headerRoomProgress >= requiredStamps || isSelected
-        Button(action: action) {
-            HStack(spacing: 8) {
-                Text(title).foregroundStyle(unlocked ? .primary : .secondary)
-                Spacer()
-                if isSelected {
-                    Text("選択中").font(.caption).foregroundStyle(.secondary)
-                    Image(systemName: "checkmark.circle.fill").foregroundStyle(themeColor)
-                } else if unlocked {
-                    Image(systemName: "circle").foregroundStyle(.secondary)
-                } else {
-                    Text("スタンプ\(requiredStamps)個で解放（今\(headerRoomProgress)個）")
-                        .font(.caption).foregroundStyle(.secondary)
-                    Image(systemName: "lock.fill").foregroundStyle(.secondary)
-                }
-            }
-        }
-        .disabled(!unlocked)
+        UnlockRowView(title: title, requiredStamps: requiredStamps, currentStamps: headerRoomProgress,
+                      isSelected: isSelected, themeColor: themeColor, action: action)
     }
 
     static let characterOptions: [(id: String, name: String, requiredStamps: Int)] = [
@@ -1411,7 +1394,7 @@ struct ContentView: View {
         let room = headerRoomProgress
         let isSmall = characterDisplayModeRaw == "small"
         let ink = isDarkAppearance ? Color(red: 0.96, green: 0.90, blue: 0.80) : Color(red: 0.30, green: 0.20, blue: 0.12)
-        let bubble = isDarkAppearance ? Color.black.opacity(0.45) : Color.white.opacity(0.90)
+        let bubble = isDarkAppearance ? Color.black.opacity(0.62) : Color.white.opacity(0.97)
         return Group {
             if characterDisplayModeRaw != "hidden" {
                 ZStack(alignment: .bottomLeading) {
@@ -1436,7 +1419,7 @@ struct ContentView: View {
                                 .background(bubble, in: RoundedRectangle(cornerRadius: 12))
                             GeometryReader { geo in
                                 ZStack(alignment: .leading) {
-                                    Capsule().fill(isDarkAppearance ? Color.white.opacity(0.20) : Color.white.opacity(0.75)).frame(height: 9)
+                                    Capsule().fill(isDarkAppearance ? Color.white.opacity(0.30) : Color.white.opacity(0.92)).frame(height: 9)
                                     Capsule().fill(themeColor).frame(width: max(9, geo.size.width * progress), height: 9)
                                     ForEach(0..<4, id: \.self) { i in
                                         Image(systemName: characterSymbol)
@@ -1454,7 +1437,7 @@ struct ContentView: View {
                                     .foregroundStyle(ink)
                                     .padding(.horizontal, 7)
                                     .padding(.vertical, 3)
-                                    .background(isDarkAppearance ? Color.black.opacity(0.45) : Color.white.opacity(0.85), in: Capsule())
+                                    .background(isDarkAppearance ? Color.black.opacity(0.62) : Color.white.opacity(0.96), in: Capsule())
                                 if bonusDone > 0 {
                                     Text("ボーナス\(bonusDone)")
                                         .font(.caption2.weight(.bold)).foregroundStyle(Color(red: 0.30, green: 0.20, blue: 0.12))
@@ -1548,7 +1531,7 @@ struct ContentView: View {
             }
             .padding(.horizontal, 10)
             .padding(.vertical, 7)
-            .background(Color.secondary.opacity(0.12), in: Capsule())
+            .background(Color.secondary.opacity(0.20), in: Capsule())
             if searchFocused {
                 Button("キャンセル") {
                     searchText = ""
@@ -1568,14 +1551,14 @@ struct ContentView: View {
             } label: {
                 Image(systemName: "arrow.up.arrow.down")
                     .frame(width: 34, height: 34)
-                    .background(Color.secondary.opacity(0.12), in: Circle())
+                    .background(Color.secondary.opacity(0.20), in: Circle())
             }
             .accessibilityLabel("並び替え")
             Button { showingAdd = true } label: {
                 Image(systemName: "plus")
                     .font(.system(size: 16, weight: .semibold))
                     .frame(width: 34, height: 34)
-                    .background(themeColor.opacity(0.16), in: Circle())
+                    .background(themeColor.opacity(0.28), in: Circle())
             }
             .accessibilityLabel("リンクを追加")
         }
@@ -1657,7 +1640,7 @@ struct ContentView: View {
                 .buttonStyle(.plain)
                 .listRowBackground(
                     RoundedRectangle(cornerRadius: 14)
-                        .fill(Color(.secondarySystemBackground).opacity(roomBackgroundModeRaw == "none" ? 0 : 0.94))
+                        .fill((isDarkAppearance ? Color(red: 0.17, green: 0.16, blue: 0.21) : Color(red: 1.0, green: 0.98, blue: 0.93)).opacity(roomBackgroundModeRaw == "none" ? 0 : 0.98))
                         .padding(.horizontal, 8)
                         .padding(.vertical, 2)
                 )
@@ -2513,6 +2496,37 @@ struct ShareSheet: UIViewControllerRepresentable {
 
 
 /// Room backdrop that is always visible (no setting needed), in light and dark mode.
+struct UnlockRowView: View {
+    let title: String
+    let requiredStamps: Int
+    let currentStamps: Int
+    let isSelected: Bool
+    let themeColor: Color
+    let action: () -> Void
+
+    private var unlocked: Bool { currentStamps >= requiredStamps || isSelected }
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 8) {
+                Text(title).foregroundStyle(unlocked ? Color.primary : Color.secondary)
+                Spacer()
+                if isSelected {
+                    Text("選択中").font(.caption).foregroundStyle(.secondary)
+                    Image(systemName: "checkmark.circle.fill").foregroundStyle(themeColor)
+                } else if unlocked {
+                    Image(systemName: "circle").foregroundStyle(.secondary)
+                } else {
+                    Text("スタンプ\(requiredStamps)個で解放（今\(currentStamps)個）")
+                        .font(.caption).foregroundStyle(.secondary)
+                    Image(systemName: "lock.fill").foregroundStyle(.secondary)
+                }
+            }
+        }
+        .disabled(!unlocked)
+    }
+}
+
 struct RoomBackground: View {
     let themeColor: Color
     var room: Int = 0
@@ -2525,11 +2539,11 @@ struct RoomBackground: View {
             let h = geo.size.height
             ZStack {
                 // wall
-                LinearGradient(colors: dark ? [Color(red: 0.15, green: 0.14, blue: 0.21), Color(red: 0.22, green: 0.17, blue: 0.16)] : [Color(red: 1.0, green: 0.94, blue: 0.82), Color(red: 0.99, green: 0.87, blue: 0.72)], startPoint: .top, endPoint: .bottom)
+                LinearGradient(colors: dark ? [Color(red: 0.11, green: 0.11, blue: 0.22), Color(red: 0.24, green: 0.16, blue: 0.14)] : [Color(red: 0.99, green: 0.86, blue: 0.63), Color(red: 0.97, green: 0.75, blue: 0.50)], startPoint: .top, endPoint: .bottom)
                 // wallpaper dots
                 ForEach(0..<7, id: \.self) { row in
                     ForEach(0..<10, id: \.self) { col in
-                        Circle().fill(themeColor.opacity(dark ? 0.16 : 0.10))
+                        Circle().fill(themeColor.opacity(dark ? 0.22 : 0.18))
                             .frame(width: 5, height: 5)
                             .position(x: CGFloat(col) * w / 9 + (row.isMultiple(of: 2) ? 8 : 22), y: CGFloat(row) * h / 8 + 12)
                     }
@@ -2538,13 +2552,13 @@ struct RoomBackground: View {
                 ForEach(0..<7, id: \.self) { i in
                     Image(systemName: "triangle.fill")
                         .font(.system(size: 11))
-                        .foregroundStyle([Color.pink, .orange, .yellow, .green, .teal, .blue, .purple][i].opacity(dark ? 0.55 : 0.85))
+                        .foregroundStyle([Color.pink, .orange, .yellow, .green, .teal, .blue, .purple][i].opacity(dark ? 0.75 : 0.95))
                         .rotationEffect(.degrees(180))
                         .position(x: w * CGFloat(i + 1) / 8, y: 12 + (i.isMultiple(of: 2) ? 0 : 5))
                 }
                 // window with curtains
                 ZStack {
-                    RoundedRectangle(cornerRadius: 8).fill(dark ? Color(red: 0.10, green: 0.16, blue: 0.32) : Color(red: 0.62, green: 0.85, blue: 0.97))
+                    RoundedRectangle(cornerRadius: 8).fill(dark ? Color(red: 0.07, green: 0.14, blue: 0.38) : Color(red: 0.35, green: 0.72, blue: 0.95))
                     if dark {
                         Image(systemName: "moon.fill").font(.system(size: 16)).foregroundStyle(Color.yellow.opacity(0.9)).offset(x: -16, y: -14)
                         Circle().fill(Color.white.opacity(0.85)).frame(width: 3, height: 3).offset(x: 14, y: -16)
@@ -2553,14 +2567,14 @@ struct RoomBackground: View {
                     } else {
                         Circle().fill(Color.yellow.opacity(0.95)).frame(width: 20, height: 20).offset(x: -16, y: -14)
                     }
-                    Ellipse().fill(Color.white.opacity(dark ? 0.18 : 0.95)).frame(width: 34, height: 14).offset(x: 12, y: 8)
+                    Ellipse().fill(Color.white.opacity(dark ? 0.25 : 0.98)).frame(width: 34, height: 14).offset(x: 12, y: 8)
                     Ellipse().fill(Color.white.opacity(dark ? 0.14 : 0.9)).frame(width: 24, height: 11).offset(x: -14, y: 16)
                     Rectangle().fill(dark ? Color(red: 0.35, green: 0.26, blue: 0.20) : Color.white).frame(width: 3)
                     Rectangle().fill(dark ? Color(red: 0.35, green: 0.26, blue: 0.20) : Color.white).frame(height: 3)
                     HStack {
-                        Rectangle().fill(Color.pink.opacity(dark ? 0.45 : 0.85)).frame(width: 12)
+                        Rectangle().fill(Color.pink.opacity(dark ? 0.65 : 0.95)).frame(width: 12)
                         Spacer()
-                        Rectangle().fill(Color.pink.opacity(dark ? 0.45 : 0.85)).frame(width: 12)
+                        Rectangle().fill(Color.pink.opacity(dark ? 0.65 : 0.95)).frame(width: 12)
                     }
                 }
                 .frame(width: 82, height: 68)
@@ -2570,9 +2584,9 @@ struct RoomBackground: View {
                 // floor
                 VStack(spacing: 0) {
                     Spacer()
-                    Rectangle().fill(dark ? Color(red: 0.30, green: 0.24, blue: 0.19) : Color(red: 0.98, green: 0.90, blue: 0.76)).frame(height: 5)
+                    Rectangle().fill(dark ? Color(red: 0.38, green: 0.28, blue: 0.20) : Color(red: 0.94, green: 0.78, blue: 0.55)).frame(height: 5)
                     ZStack {
-                        LinearGradient(colors: dark ? [Color(red: 0.30, green: 0.22, blue: 0.16), Color(red: 0.22, green: 0.16, blue: 0.12)] : [Color(red: 0.80, green: 0.58, blue: 0.38), Color(red: 0.66, green: 0.44, blue: 0.27)], startPoint: .top, endPoint: .bottom)
+                        LinearGradient(colors: dark ? [Color(red: 0.36, green: 0.25, blue: 0.17), Color(red: 0.25, green: 0.17, blue: 0.12)] : [Color(red: 0.76, green: 0.52, blue: 0.30), Color(red: 0.60, green: 0.38, blue: 0.21)], startPoint: .top, endPoint: .bottom)
                         VStack(spacing: 0) {
                             ForEach(0..<3, id: \.self) { _ in
                                 Spacer()
@@ -2583,16 +2597,16 @@ struct RoomBackground: View {
                     .frame(height: max(34, h * 0.27))
                 }
                 // rug
-                Ellipse().fill(themeColor.opacity(dark ? 0.22 : 0.35))
+                Ellipse().fill(themeColor.opacity(dark ? 0.38 : 0.55))
                     .frame(width: w * 0.55, height: 30)
-                    .overlay(Ellipse().stroke(Color.white.opacity(dark ? 0.20 : 0.65), lineWidth: 3))
+                    .overlay(Ellipse().stroke(Color.white.opacity(dark ? 0.35 : 0.85), lineWidth: 3))
                     .position(x: w * 0.42, y: h - 20)
                 // bookshelf (always visible)
                 VStack(spacing: 2) {
                     HStack(alignment: .bottom, spacing: 2) {
                         ForEach(0..<6, id: \.self) { i in
                             RoundedRectangle(cornerRadius: 1.5)
-                                .fill([Color.red, .orange, .yellow, .green, .teal, .purple][i].opacity(dark ? 0.6 : 0.9))
+                                .fill([Color.red, .orange, .yellow, .green, .teal, .purple][i].opacity(dark ? 0.85 : 1.0))
                                 .frame(width: 7, height: CGFloat(24 + (i % 3) * 6))
                         }
                     }
@@ -2600,20 +2614,20 @@ struct RoomBackground: View {
                     HStack(alignment: .bottom, spacing: 2) {
                         ForEach(0..<5, id: \.self) { i in
                             RoundedRectangle(cornerRadius: 1.5)
-                                .fill([Color.blue, .pink, .green, .orange, .teal][i].opacity(dark ? 0.6 : 0.9))
+                                .fill([Color.blue, .pink, .green, .orange, .teal][i].opacity(dark ? 0.85 : 1.0))
                                 .frame(width: 7, height: CGFloat(20 + (i % 2) * 7))
                         }
                     }
                     Rectangle().fill(dark ? Color(red: 0.28, green: 0.19, blue: 0.12) : Color(red: 0.45, green: 0.28, blue: 0.15)).frame(width: 62, height: 5)
                 }
                 .padding(5)
-                .background((dark ? Color(red: 0.32, green: 0.23, blue: 0.16) : Color(red: 0.62, green: 0.42, blue: 0.24)).opacity(0.9), in: RoundedRectangle(cornerRadius: 6))
+                .background((dark ? Color(red: 0.38, green: 0.26, blue: 0.17) : Color(red: 0.55, green: 0.35, blue: 0.18)).opacity(0.98), in: RoundedRectangle(cornerRadius: 6))
                 .position(x: w - 42, y: fullScreen ? h - 110 : h - 52)
                 // plant (always) and growing decorations
-                Image(systemName: "leaf.fill").font(.system(size: 22)).foregroundStyle(dark ? Color.green.opacity(0.65) : Color.green)
+                Image(systemName: "leaf.fill").font(.system(size: 22)).foregroundStyle(dark ? Color.green.opacity(0.85) : Color.green)
                     .position(x: 24, y: h - 42)
                 if room >= 3 {
-                    Image(systemName: "sofa.fill").font(.system(size: 26)).foregroundStyle(dark ? Color(red: 0.48, green: 0.32, blue: 0.27) : Color(red: 0.72, green: 0.45, blue: 0.35))
+                    Image(systemName: "sofa.fill").font(.system(size: 26)).foregroundStyle(dark ? Color(red: 0.62, green: 0.38, blue: 0.30) : Color(red: 0.75, green: 0.42, blue: 0.30))
                         .position(x: w - 104, y: h - 30)
                 }
                 if room >= 5 {
@@ -2676,7 +2690,7 @@ struct CharacterPortrait: View {
                     .shadow(color: Color.brown.opacity(0.30), radius: 5, y: 3)
             } else {
                 ZStack {
-                    Circle().fill(dark ? Color(red: 0.23, green: 0.21, blue: 0.27).opacity(0.92) : Color.white.opacity(0.88))
+                    Circle().fill(dark ? Color(red: 0.25, green: 0.23, blue: 0.32).opacity(0.98) : Color.white.opacity(0.97))
                     Circle().stroke(themeColor.opacity(0.55), lineWidth: 3)
                     BearFigure(themeColor: themeColor, happy: happy, accessory: accessory, scarfColor: scarfColor, sleeping: sleeping, character: character)
                         .scaleEffect(size / 46)
@@ -2924,7 +2938,7 @@ struct RecordCalendarView: View {
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 .padding(8)
-                .background((colorScheme == .dark ? Color.black.opacity(0.45) : Color.white.opacity(0.88)), in: RoundedRectangle(cornerRadius: 12))
+                .background((colorScheme == .dark ? Color.black.opacity(0.62) : Color.white.opacity(0.88)), in: RoundedRectangle(cornerRadius: 12))
                 Spacer(minLength: 0)
             }
             .padding(12)
@@ -3180,6 +3194,7 @@ struct LinkRow: View {
 }
 
 struct LinkCard: View {
+    @Environment(\.colorScheme) private var colorScheme
     let item: LinkItem
     let isChecking: Bool
     let isSimple: Bool
@@ -3247,7 +3262,7 @@ struct LinkCard: View {
         }
         .frame(maxWidth: .infinity, minHeight: isSimple ? 92 : 132, alignment: .leading)
         .padding(14)
-        .background(Color(.secondarySystemBackground).opacity(0.94), in: RoundedRectangle(cornerRadius: 18))
+        .background((colorScheme == .dark ? Color(red: 0.17, green: 0.16, blue: 0.21) : Color(red: 1.0, green: 0.98, blue: 0.93)).opacity(0.98), in: RoundedRectangle(cornerRadius: 18))
         .shadow(color: Color.brown.opacity(0.15), radius: 4, y: 2)
         .opacity(isChecking ? 0.55 : ((item.isDoneToday || item.isSkippedToday) ? 0.5 : 1))
         .overlay {
