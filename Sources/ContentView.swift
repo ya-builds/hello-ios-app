@@ -21,8 +21,9 @@ struct LinkItem: Identifiable, Codable, Equatable {
     var createdAt: Date?
     var isArchived: Bool?
     var doneAt: Date?
+    var skippedAt: Date?
 
-    init(id: UUID = UUID(), title: String, urlString: String, isPinned: Bool = false, lastOpenedAt: Date? = nil, category: String? = "勉強", tags: [String]? = nil, checkTiming: String? = nil, lastCheckedAt: Date? = nil, pageZoom: Double? = nil, memo: String? = nil, isLinkBroken: Bool? = nil, createdAt: Date? = nil, isArchived: Bool? = nil, doneAt: Date? = nil) {
+    init(id: UUID = UUID(), title: String, urlString: String, isPinned: Bool = false, lastOpenedAt: Date? = nil, category: String? = "勉強", tags: [String]? = nil, checkTiming: String? = nil, lastCheckedAt: Date? = nil, pageZoom: Double? = nil, memo: String? = nil, isLinkBroken: Bool? = nil, createdAt: Date? = nil, isArchived: Bool? = nil, doneAt: Date? = nil, skippedAt: Date? = nil) {
         self.id = id
         self.title = title
         self.urlString = urlString
@@ -38,6 +39,7 @@ struct LinkItem: Identifiable, Codable, Equatable {
         self.createdAt = createdAt
         self.isArchived = isArchived
         self.doneAt = doneAt
+        self.skippedAt = skippedAt
     }
 
     var tagNames: [String] {
@@ -52,6 +54,7 @@ struct LinkItem: Identifiable, Codable, Equatable {
 
     var categoryName: String { tagNames.first ?? "未分類" }
     var isDoneToday: Bool { doneAt.map { Calendar.current.isDateInToday($0) } ?? false }
+    var isSkippedToday: Bool { skippedAt.map { Calendar.current.isDateInToday($0) } ?? false }
 
     var url: URL? { URL(string: urlString) }
     var host: String { url?.host ?? urlString }
@@ -97,6 +100,12 @@ enum TagColor: String, CaseIterable {
         case .gray: return .gray
         }
     }
+}
+
+struct DayRecord: Codable, Equatable {
+    var doneCount: Int
+    var targetCount: Int
+    var hasSkipped: Bool
 }
 
 @MainActor
@@ -214,6 +223,7 @@ final class LinkStore: ObservableObject {
         copy.createdAt = Date()
         copy.isArchived = false
         copy.doneAt = nil
+        copy.skippedAt = nil
         if let index = items.firstIndex(where: { $0.id == item.id }) {
             items.insert(copy, at: index + 1)
         } else {
@@ -229,6 +239,13 @@ final class LinkStore: ObservableObject {
     func setDoneToday(_ item: LinkItem, _ done: Bool) {
         guard let index = items.firstIndex(where: { $0.id == item.id }) else { return }
         items[index].doneAt = done ? Date() : nil
+        if done { items[index].skippedAt = nil }
+    }
+
+    func setSkippedToday(_ item: LinkItem, _ skipped: Bool) {
+        guard let index = items.firstIndex(where: { $0.id == item.id }) else { return }
+        items[index].skippedAt = skipped ? Date() : nil
+        if skipped { items[index].doneAt = nil }
     }
 
     func upsert(_ item: LinkItem) {
@@ -408,6 +425,7 @@ struct ContentView: View {
     @AppStorage("pocketLink.lastBackupPromptAt") private var lastBackupPromptAt = 0.0
     @AppStorage("pocketLink.badgeTarget") private var badgeTarget = "すべて"
     @AppStorage("pocketLink.moveDoneToBottom") private var moveDoneToBottom = true
+    @AppStorage("pocketLink.wifiPrefetch") private var wifiPrefetch = true
     @Environment(\.scenePhase) private var scenePhase
     @State private var pendingIndividualCheckIDs: Set<UUID> = []
     @State private var successfulCheckIDs: Set<UUID> = []
@@ -426,6 +444,12 @@ struct ContentView: View {
     @State private var renamingCategory: String?
     @State private var renameCategoryText = ""
     @State private var showingArchive = false
+    @State private var showingRecords = false
+    @State private var dayRecords: [String: DayRecord] = [:]
+    @State private var showingCompletionToast = false
+    @State private var completionToastToken = UUID()
+    @State private var wasAllDone: Bool?
+    @State private var lastPrefetchAttempts: [UUID: Date] = [:]
     @State private var pendingImportItems: [LinkItem]?
     @State private var exportFileURL: URL?
     @State private var checkAllIDs: Set<UUID> = []
@@ -478,7 +502,7 @@ struct ContentView: View {
             sorted = filtered
         }
         guard moveDoneToBottom else { return sorted }
-        return sorted.filter { !$0.isDoneToday } + sorted.filter { $0.isDoneToday }
+        return sorted.filter { !$0.isDoneToday && !$0.isSkippedToday } + sorted.filter { $0.isDoneToday || $0.isSkippedToday }
     }
 
     var body: some View {
@@ -508,7 +532,11 @@ struct ContentView: View {
             }
             .navigationTitle("ポケットリンク")
             .onAppear {
+                loadDayRecords()
+                saveTodayRecord()
+                wasAllDone = isAllBadgeTargetsDone
                 openPendingLinkIfNeeded()
+                Task { await prefetchOnWiFi() }
                 Task { await updateWebsiteDataSize() }
                 checkBackupPrompt()
                 Task { await reminderStore.scheduleAll(requestPermission: false)
@@ -534,16 +562,35 @@ struct ContentView: View {
             .onChange(of: scenePhase) { _, phase in
                 if phase == .active {
                     updateBadge()
+                    saveTodayRecord()
                     handlePendingIntentAction()
+                    Task { await prefetchOnWiFi() }
                 }
             }
-            .onChange(of: store.items) { _, _ in updateBadge() }
-            .onChange(of: badgeTarget) { _, _ in updateBadge() }
+            .onChange(of: store.items) { _, _ in
+                updateBadge()
+                saveTodayRecord()
+                checkCompletionToast()
+            }
+            .onChange(of: badgeTarget) { _, _ in
+                updateBadge()
+                saveTodayRecord()
+                wasAllDone = isAllBadgeTargetsDone
+            }
             .onChange(of: browserSession.checkingIDs) { oldIDs, newIDs in
                 handleCheckingFinished(removed: oldIDs.subtracting(newIDs))
             }
             .searchable(text: $searchText, prompt: "検索")
             .overlay(alignment: .bottom) {
+                VStack(spacing: 8) {
+                if showingCompletionToast {
+                    Text("今日の分は終わり。おつかれさま")
+                        .font(.subheadline.weight(.semibold))
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 12)
+                        .background(.regularMaterial, in: Capsule())
+                        .shadow(radius: 6)
+                }
                 if let deletedItem {
                     HStack(spacing: 16) {
                         Text("「\(deletedItem.title)」を削除しました").lineLimit(1)
@@ -561,6 +608,8 @@ struct ContentView: View {
                     .padding(.horizontal)
                     .padding(.bottom, 12)
                 }
+                }
+                .padding(.bottom, deletedItem == nil ? 12 : 0)
             }
             .toolbar {
                 ToolbarItemGroup(placement: .topBarLeading) {
@@ -624,6 +673,12 @@ struct ContentView: View {
                         Toggle(isOn: $moveDoneToBottom) {
                             Label("今日は済みを下へ移動", systemImage: "arrow.down.to.line")
                         }
+                        Toggle(isOn: $wifiPrefetch) {
+                            Label("Wi-Fi先読み", systemImage: "wifi")
+                        }
+                        Button { showingRecords = true } label: {
+                            Label("記録", systemImage: "calendar")
+                        }
                         Button { showingArchive = true } label: {
                             Label("アーカイブ", systemImage: "archivebox")
                         }
@@ -674,6 +729,9 @@ struct ContentView: View {
                     .accessibilityLabel("すべて最新確認")
                 }
             }
+        }
+        .sheet(isPresented: $showingRecords) {
+            RecordCalendarView(records: dayRecords)
         }
         .sheet(isPresented: $showingArchive) {
             ArchiveListView(items: store.items.filter { $0.isArchived == true }, onRestore: { store.setArchived($0, false) }, onDelete: { showingArchive = false; deleteWithUndo($0) })
@@ -842,6 +900,12 @@ struct ContentView: View {
                         Label(item.isDoneToday ? "済み解除" : "今日は済み", systemImage: item.isDoneToday ? "arrow.uturn.backward" : "checkmark.circle")
                     }
                     .tint(item.isDoneToday ? .gray : .green)
+                    Button {
+                        store.setSkippedToday(item, !item.isSkippedToday)
+                    } label: {
+                        Label(item.isSkippedToday ? "やらない解除" : "今日はやらない", systemImage: item.isSkippedToday ? "arrow.uturn.backward" : "moon.fill")
+                    }
+                    .tint(.indigo)
                 }
             }
             .onMove { offsets, destination in
@@ -884,6 +948,11 @@ struct ContentView: View {
             store.setDoneToday(item, !item.isDoneToday)
         } label: {
             Label(item.isDoneToday ? "済み解除" : "今日は済み", systemImage: item.isDoneToday ? "arrow.uturn.backward" : "checkmark.circle")
+        }
+        Button {
+            store.setSkippedToday(item, !item.isSkippedToday)
+        } label: {
+            Label(item.isSkippedToday ? "やらない解除" : "今日はやらない", systemImage: item.isSkippedToday ? "arrow.uturn.backward" : "moon.fill")
         }
         Button {
             requestCheck(item)
@@ -1237,11 +1306,84 @@ struct ContentView: View {
         }
     }
 
+    private var badgeTargetItems: [LinkItem] {
+        store.items.filter { item in
+            item.isArchived != true &&
+            (badgeTarget == "すべて" || item.tagNames.contains(badgeTarget))
+        }
+    }
+
+    private var isAllBadgeTargetsDone: Bool {
+        !badgeTargetItems.isEmpty && badgeTargetItems.allSatisfy(\.isDoneToday)
+    }
+
+    private func checkCompletionToast() {
+        let allDone = isAllBadgeTargetsDone
+        defer { wasAllDone = allDone }
+        guard wasAllDone == false, allDone else { return }
+        showingCompletionToast = true
+        let token = UUID()
+        completionToastToken = token
+        Task {
+            try? await Task.sleep(for: .seconds(3))
+            if completionToastToken == token { showingCompletionToast = false }
+        }
+    }
+
+    private static func dayKey(for date: Date) -> String {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "yyyy-MM-dd"
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        return formatter.string(from: date)
+    }
+
+    private func loadDayRecords() {
+        guard dayRecords.isEmpty,
+              let data = UserDefaults.standard.data(forKey: "pocketLink.dayRecords.v1"),
+              let decoded = try? JSONDecoder().decode([String: DayRecord].self, from: data) else { return }
+        dayRecords = decoded
+    }
+
+    private func saveTodayRecord() {
+        loadDayRecords()
+        let targets = badgeTargetItems
+        let record = DayRecord(
+            doneCount: targets.filter(\.isDoneToday).count,
+            targetCount: targets.count,
+            hasSkipped: targets.contains(where: \.isSkippedToday)
+        )
+        let key = Self.dayKey(for: Date())
+        guard dayRecords[key] != record else { return }
+        dayRecords[key] = record
+        if let data = try? JSONEncoder().encode(dayRecords) {
+            UserDefaults.standard.set(data, forKey: "pocketLink.dayRecords.v1")
+        }
+    }
+
+    private func prefetchOnWiFi() async {
+        guard wifiPrefetch else { return }
+        // Let the path monitor settle so the initial assumed Wi-Fi state
+        // does not trigger prefetch on mobile data.
+        try? await Task.sleep(for: .seconds(1))
+        guard wifiPrefetch, browserSession.isWiFi else { return }
+        let now = Date()
+        for item in store.items {
+            guard item.isArchived != true,
+                  !(item.lastCheckedAt.map { Calendar.current.isDateInToday($0) } ?? false),
+                  !browserSession.checkingIDs.contains(item.id) else { continue }
+            let timing = item.checkTiming.flatMap(CheckTiming.init(rawValue:)) ?? globalCheckTiming
+            guard timing == .always || timing == .wifiOnly else { continue }
+            if let last = lastPrefetchAttempts[item.id], now.timeIntervalSince(last) < 600 { continue }
+            lastPrefetchAttempts[item.id] = now
+            performCheck(item, individual: false)
+        }
+    }
+
     private func updateBadge() {
         let count = store.items.filter { item in
             item.isArchived != true &&
             (badgeTarget == "すべて" || item.tagNames.contains(badgeTarget)) &&
-            !item.isDoneToday &&
+            !item.isDoneToday && !item.isSkippedToday &&
             !(item.lastOpenedAt.map { Calendar.current.isDateInToday($0) } ?? false)
         }.count
         Task {
@@ -1428,6 +1570,104 @@ struct ShareSheet: UIViewControllerRepresentable {
     func updateUIViewController(_ controller: UIActivityViewController, context: Context) {}
 }
 
+
+struct RecordCalendarView: View {
+    @Environment(\.dismiss) private var dismiss
+    let records: [String: DayRecord]
+    @State private var displayedMonth: Date = Calendar.current.date(from: Calendar.current.dateComponents([.year, .month], from: Date())) ?? Date()
+    @State private var selectedDate: Date = Date()
+
+    private var calendar: Calendar { Calendar.current }
+
+    private var daysInMonth: [Date?] {
+        guard let range = calendar.range(of: .day, in: .month, for: displayedMonth),
+              let first = calendar.date(from: calendar.dateComponents([.year, .month], from: displayedMonth)) else { return [] }
+        let leadingBlanks = (calendar.component(.weekday, from: first) - calendar.firstWeekday + 7) % 7
+        var days: [Date?] = Array(repeating: nil, count: leadingBlanks)
+        for day in range {
+            days.append(calendar.date(byAdding: .day, value: day - 1, to: first))
+        }
+        while days.count % 7 != 0 { days.append(nil) }
+        return days
+    }
+
+    private func record(for date: Date) -> DayRecord? {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "yyyy-MM-dd"
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        return records[formatter.string(from: date)]
+    }
+
+    private func dotColor(for record: DayRecord?) -> Color? {
+        guard let record, record.targetCount > 0 else { return nil }
+        if record.hasSkipped { return .gray }
+        if record.doneCount >= record.targetCount { return .teal }
+        if record.doneCount > 0 { return .teal.opacity(0.35) }
+        return nil
+    }
+
+    private var selectedText: String {
+        let dateText = selectedDate.formatted(.dateTime.month().day())
+        guard let record = record(for: selectedDate), record.targetCount > 0 else {
+            return "\(dateText)：記録なし"
+        }
+        var text = "\(dateText)：\(record.targetCount)件中\(record.doneCount)件済み"
+        if record.hasSkipped { text += "・今日はやらないあり" }
+        return text
+    }
+
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 16) {
+                HStack {
+                    Button {
+                        if let prev = calendar.date(byAdding: .month, value: -1, to: displayedMonth) { displayedMonth = prev }
+                    } label: { Image(systemName: "chevron.left") }
+                    .accessibilityLabel("前の月")
+                    Spacer()
+                    Text(displayedMonth.formatted(.dateTime.year().month()))
+                        .font(.headline)
+                    Spacer()
+                    Button {
+                        if let next = calendar.date(byAdding: .month, value: 1, to: displayedMonth) { displayedMonth = next }
+                    } label: { Image(systemName: "chevron.right") }
+                    .accessibilityLabel("次の月")
+                }
+                LazyVGrid(columns: Array(repeating: GridItem(.flexible()), count: 7), spacing: 10) {
+                    ForEach(Array(daysInMonth.enumerated()), id: \.offset) { _, day in
+                        if let day {
+                            Button { selectedDate = day } label: {
+                                VStack(spacing: 3) {
+                                    Text("\(calendar.component(.day, from: day))")
+                                        .font(.body)
+                                        .fontWeight(calendar.isDate(day, inSameDayAs: selectedDate) ? .bold : .regular)
+                                        .foregroundStyle(calendar.isDateInToday(day) ? .teal : .primary)
+                                    Circle()
+                                        .fill(dotColor(for: record(for: day)) ?? .clear)
+                                        .frame(width: 7, height: 7)
+                                }
+                                .frame(maxWidth: .infinity, minHeight: 38)
+                                .background(calendar.isDate(day, inSameDayAs: selectedDate) ? Color.teal.opacity(0.12) : .clear, in: RoundedRectangle(cornerRadius: 8))
+                            }
+                            .buttonStyle(.plain)
+                        } else {
+                            Color.clear.frame(minHeight: 38)
+                        }
+                    }
+                }
+                Text(selectedText)
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                Spacer()
+            }
+            .padding()
+            .navigationTitle("記録")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar { ToolbarItem(placement: .cancellationAction) { Button("閉じる") { dismiss() } } }
+        }
+    }
+}
+
 struct ArchiveListView: View {
     @Environment(\.dismiss) private var dismiss
     let items: [LinkItem]
@@ -1499,6 +1739,11 @@ struct LinkRow: View {
                             .font(.caption)
                             .foregroundStyle(.green)
                     }
+                    if item.isSkippedToday {
+                        Image(systemName: "moon.fill")
+                            .font(.caption)
+                            .foregroundStyle(.indigo)
+                    }
                     if item.isPinned {
                         Image(systemName: "pin.fill")
                             .font(.caption)
@@ -1538,7 +1783,7 @@ struct LinkRow: View {
         }
         .contentShape(Rectangle())
         .padding(.vertical, isSimple ? 1 : 3)
-        .opacity(isChecking ? 0.55 : (item.isDoneToday ? 0.5 : 1))
+        .opacity(isChecking ? 0.55 : ((item.isDoneToday || item.isSkippedToday) ? 0.5 : 1))
         .overlay {
             if isChecking { ProgressView() }
         }
@@ -1571,6 +1816,10 @@ struct LinkCard: View {
                     Image(systemName: "checkmark.circle.fill")
                         .foregroundStyle(.green)
                 }
+                if item.isSkippedToday {
+                    Image(systemName: "moon.fill")
+                        .foregroundStyle(.indigo)
+                }
                 if item.isPinned {
                     Image(systemName: "pin.fill")
                         .foregroundStyle(.secondary)
@@ -1602,7 +1851,7 @@ struct LinkCard: View {
         .frame(maxWidth: .infinity, minHeight: isSimple ? 92 : 132, alignment: .leading)
         .padding(14)
         .background(.quaternary.opacity(0.55), in: RoundedRectangle(cornerRadius: 18))
-        .opacity(isChecking ? 0.55 : (item.isDoneToday ? 0.5 : 1))
+        .opacity(isChecking ? 0.55 : ((item.isDoneToday || item.isSkippedToday) ? 0.5 : 1))
         .overlay {
             if isChecking { ProgressView() }
         }
@@ -1801,7 +2050,8 @@ struct LinkEditView: View {
                 isLinkBroken: original?.isLinkBroken,
                 createdAt: original?.createdAt ?? Date(),
                 isArchived: original?.isArchived,
-                doneAt: original?.doneAt
+                doneAt: original?.doneAt,
+                skippedAt: original?.skippedAt
         ))
         dismiss()
     }
