@@ -564,15 +564,14 @@ struct ContentView: View {
     var body: some View {
         NavigationStack {
             VStack(spacing: 0) {
-                categoryBar
                 bearProgressBar
+                categoryBar
                 if !checkAllIDs.isEmpty && !browserSession.checkingIDs.isDisjoint(with: checkAllIDs) {
                     Text("確認中 \(checkAllIDs.count - browserSession.checkingIDs.intersection(checkAllIDs).count)/\(checkAllIDs.count)")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .padding(.vertical, 4)
                 }
-                Divider()
                 Group {
                 if visibleItems.isEmpty {
                     ContentUnavailableView(
@@ -678,6 +677,17 @@ struct ContentView: View {
             }
             .toolbar {
                 ToolbarItemGroup(placement: .topBarLeading) {
+                    Button { showingRecords = true } label: {
+                        ZStack(alignment: .topTrailing) {
+                            Image(systemName: "calendar")
+                            Image(systemName: todayRecordIcon)
+                                .font(.system(size: 9, weight: .bold))
+                                .foregroundStyle(todayRecordColor)
+                                .background(Circle().fill(Color(.systemBackground)))
+                                .offset(x: 5, y: -5)
+                        }
+                    }
+                    .accessibilityLabel("記録・\(characterName)の部屋（\(todayRecordLabel)）")
                     Button { showingReminders = true } label: { Image(systemName: "bell") }
                         .accessibilityLabel("リマインダー")
                     Menu {
@@ -696,9 +706,6 @@ struct ContentView: View {
                     .accessibilityLabel(displayMode.next.label + "表示")
 
                     Menu {
-                        Button { showingRecords = true } label: {
-                            Label("\(characterName)の部屋・記録", systemImage: "house.fill")
-                        }
                         Button { showingBadgeTargets = true } label: {
                             Label("バッジ対象", systemImage: "app.badge")
                         }
@@ -926,6 +933,35 @@ struct ContentView: View {
     }
 
 
+    private var todayDoneState: Int {
+        let targets = badgeTargetItems
+        if targets.isEmpty { return 0 }
+        let done = targets.filter(\.isDoneToday).count
+        if done == targets.count { return 2 }
+        return done > 0 ? 1 : 0
+    }
+    private var todayRecordIcon: String {
+        switch todayDoneState {
+        case 2: return "checkmark.circle.fill"
+        case 1: return "circle.lefthalf.filled"
+        default: return "circle"
+        }
+    }
+    private var todayRecordColor: Color {
+        switch todayDoneState {
+        case 2: return .green
+        case 1: return .orange
+        default: return .secondary
+        }
+    }
+    private var todayRecordLabel: String {
+        switch todayDoneState {
+        case 2: return "全部済み"
+        case 1: return "一部済み"
+        default: return "未済み"
+        }
+    }
+
     private func closeSettingsThen(_ action: @escaping () -> Void) {
         showingSettings = false
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { action() }
@@ -933,46 +969,121 @@ struct ContentView: View {
 
     private var settingsSheet: some View {
         NavigationStack {
-            Form {
-                Section("表示・動作") {
-                    Picker("並び替え", selection: $sortModeRaw) {
-                        Text("手動順").tag("manual")
-                        Text("最近開いた順").tag("recent")
-                        Text("最終確認が古い順").tag("oldestChecked")
-                        Text("名前順").tag("name")
-                        Text("追加日順").tag("added")
+            TabView {
+                Form {
+                    Section("表示・動作") {
+                        Picker("並び替え", selection: $sortModeRaw) {
+                            Text("手動順").tag("manual")
+                            Text("最近開いた順").tag("recent")
+                            Text("最終確認が古い順").tag("oldestChecked")
+                            Text("名前順").tag("name")
+                            Text("追加日順").tag("added")
+                        }
+                        Picker("起動時", selection: $startupModeRaw) {
+                            Text("一覧").tag("list")
+                            Text("最後のサイト").tag("last")
+                            Text("一覧＋前回復元").tag("restore")
+                        }
+                        Picker("全体の文字サイズ", selection: $globalPageZoom) {
+                            Text("小").tag(0.85)
+                            Text("標準").tag(1.0)
+                            Text("大").tag(1.15)
+                            Text("特大").tag(1.3)
+                        }
+                        Toggle("スワイプ左右を入れ替え", isOn: $swipeSwapped)
+                        Toggle("今日は済みを下へ移動", isOn: $moveDoneToBottom)
+                        Toggle("Wi-Fi先読み", isOn: $wifiPrefetch)
                     }
-                    Picker("起動時", selection: $startupModeRaw) {
-                        Text("一覧").tag("list")
-                        Text("最後のサイト").tag("last")
-                        Text("一覧＋前回復元").tag("restore")
+                }
+                .tabItem { Label("表示", systemImage: "rectangle.grid.1x2") }
+
+                badgeTargetForm
+                    .tabItem { Label("対象", systemImage: "app.badge") }
+
+                Form {
+                    Section {
+                        ForEach(store.categories, id: \.self) { category in
+                            HStack(spacing: 8) {
+                                Circle().fill(tagTint(category, selected: true)).frame(width: 12, height: 12)
+                                Text(category)
+                                if initialCategory == category {
+                                    Image(systemName: "star.fill").foregroundStyle(.yellow).font(.caption)
+                                }
+                                Spacer()
+                                Text("\(store.items.filter { $0.isArchived != true && $0.tagNames.contains(category) }.count)件")
+                                    .font(.caption).foregroundStyle(.secondary)
+                                Menu {
+                                    Button {
+                                        initialCategory = category
+                                        selectedTags = [category]
+                                    } label: { Label("最初に表示する", systemImage: "star") }
+                                    Button {
+                                        closeSettingsThen {
+                                            renamingCategory = category
+                                            renameCategoryText = category
+                                        }
+                                    } label: { Label("タグ名を変更・統合", systemImage: "pencil") }
+                                    Menu {
+                                        ForEach(TagColor.allCases, id: \.rawValue) { color in
+                                            Button { store.setTagColor(category, color: color) } label: {
+                                                Label(color.label, systemImage: store.tagColors[category] == color.rawValue ? "checkmark.circle.fill" : "circle.fill")
+                                            }
+                                        }
+                                        Button { store.setTagColor(category, color: nil) } label: { Label("標準に戻す", systemImage: "circle") }
+                                    } label: { Label("色", systemImage: "paintpalette") }
+                                    Button { store.moveCategory(category, by: -1) } label: { Label("前へ", systemImage: "arrow.left") }
+                                        .disabled(store.categories.first == category)
+                                    Button { store.moveCategory(category, by: 1) } label: { Label("後ろへ", systemImage: "arrow.right") }
+                                        .disabled(store.categories.last == category)
+                                    Button { closeSettingsThen { prepareTagExport(category) } } label: { Label("このタグを書き出す", systemImage: "square.and.arrow.up") }
+                                    Button(role: .destructive) {
+                                        store.deleteCategory(category)
+                                        selectedTags.remove(category)
+                                        if initialCategory == category { initialCategory = "すべて" }
+                                        if badgeTarget == category { badgeTarget = "すべて" }
+                                        renameWeekdayTarget(category, to: "すべて")
+                                    } label: { Label("タグを削除", systemImage: "trash") }
+                                } label: {
+                                    Image(systemName: "ellipsis.circle")
+                                }
+                            }
+                        }
+                        Button { closeSettingsThen { showingAddCategory = true } } label: { Label("タグを追加", systemImage: "plus") }
+                    } header: {
+                        Text("タグ")
+                    } footer: {
+                        Text("右の…から名前変更・統合、色、並び替え、削除、書き出し、最初に表示ができます。タグバーの長押しでも同じ操作ができます。")
                     }
-                    Picker("全体の文字サイズ", selection: $globalPageZoom) {
-                        Text("小").tag(0.85)
-                        Text("標準").tag(1.0)
-                        Text("大").tag(1.15)
-                        Text("特大").tag(1.3)
+                }
+                .tabItem { Label("タグ", systemImage: "tag") }
+
+                Form {
+                    Section("記録") {
+                        Button { closeSettingsThen { showingRecords = true } } label: { Label("\(characterName)の部屋・記録", systemImage: "house.fill") }
+                        Button { closeSettingsThen { showingBadgeTargets = true } } label: { Label("バッジ対象", systemImage: "app.badge") }
+                        Button { closeSettingsThen { showingArchive = true } } label: { Label("アーカイブ", systemImage: "archivebox") }
+                        Button { closeSettingsThen { showingBulkTags = true } } label: { Label("一括タグ付け", systemImage: "tag") }
                     }
-                    Toggle("スワイプ左右を入れ替え", isOn: $swipeSwapped)
-                    Toggle("今日は済みを下へ移動", isOn: $moveDoneToBottom)
-                    Toggle("Wi-Fi先読み", isOn: $wifiPrefetch)
                 }
-                Section("データ") {
-                    Button { closeSettingsThen { showingArchive = true } } label: { Label("アーカイブ", systemImage: "archivebox") }
-                    Button { closeSettingsThen { showingBulkTags = true } } label: { Label("一括タグ付け", systemImage: "tag") }
-                    Menu {
-                        Button { closeSettingsThen { prepareExport() } } label: { Label("リンクだけ", systemImage: "link") }
-                        Button { closeSettingsThen { prepareSettingsExport() } } label: { Label("設定だけ", systemImage: "gearshape") }
-                        Button { closeSettingsThen { prepareCombinedExport() } } label: { Label("全部", systemImage: "square.and.arrow.up.on.square") }
-                    } label: { Label("書き出し", systemImage: "square.and.arrow.up") }
-                    Button { closeSettingsThen { showingImporter = true } } label: { Label("読み込み", systemImage: "square.and.arrow.down") }
+                .tabItem { Label("記録", systemImage: "calendar") }
+
+                Form {
+                    Section("書き出し・読み込み") {
+                        Menu {
+                            Button { closeSettingsThen { prepareExport() } } label: { Label("リンクだけ", systemImage: "link") }
+                            Button { closeSettingsThen { prepareSettingsExport() } } label: { Label("設定だけ", systemImage: "gearshape") }
+                            Button { closeSettingsThen { prepareCombinedExport() } } label: { Label("全部", systemImage: "square.and.arrow.up.on.square") }
+                        } label: { Label("書き出し", systemImage: "square.and.arrow.up") }
+                        Button { closeSettingsThen { showingImporter = true } } label: { Label("読み込み", systemImage: "square.and.arrow.down") }
+                    }
+                    Section("その他") {
+                        Button { browserSession.clearOpened() } label: { Label("開いたサイトを全部閉じる", systemImage: "xmark.circle") }
+                            .disabled(browserSession.openedIDs.isEmpty)
+                        Button { Task { await updateWebsiteDataSize() } } label: { Label("Webサイトデータ 約\(websiteDataSizeText)", systemImage: "internaldrive") }
+                        Button(role: .destructive) { clearWebCache() } label: { Label("キャッシュ掃除", systemImage: "trash") }
+                    }
                 }
-                Section("その他") {
-                    Button { browserSession.clearOpened() } label: { Label("開いたサイトを全部閉じる", systemImage: "xmark.circle") }
-                        .disabled(browserSession.openedIDs.isEmpty)
-                    Button { Task { await updateWebsiteDataSize() } } label: { Label("Webサイトデータ 約\(websiteDataSizeText)", systemImage: "internaldrive") }
-                    Button(role: .destructive) { clearWebCache() } label: { Label("キャッシュ掃除", systemImage: "trash") }
-                }
+                .tabItem { Label("データ", systemImage: "externaldrive") }
             }
             .navigationTitle("設定")
             .navigationBarTitleDisplayMode(.inline)
@@ -980,30 +1091,34 @@ struct ContentView: View {
         }
     }
 
-    private var badgeTargetSheet: some View {
-        NavigationStack {
-            Form {
-                Section {
-                    Picker("標準の対象", selection: $badgeTarget) {
-                        Text("すべて").tag("すべて")
-                        ForEach(store.categories, id: \.self) { tag in Text(tag).tag(tag) }
-                    }
-                } header: {
-                    Text("標準")
-                } footer: {
-                    Text("バッジ件数と「今日は済み」の対象です。任意サイトは入りません。")
+    private var badgeTargetForm: some View {
+        Form {
+            Section {
+                Picker("標準の対象", selection: $badgeTarget) {
+                    Text("すべて").tag("すべて")
+                    ForEach(store.categories, id: \.self) { tag in Text(tag).tag(tag) }
                 }
-                Section("曜日ごと") {
-                    ForEach([2, 3, 4, 5, 6, 7, 1], id: \.self) { weekday in
-                        Picker(weekdayLabel(weekday), selection: weekdayTargetBinding(weekday)) {
-                            Text("標準に従う").tag("")
-                            Text("すべて").tag("すべて")
-                            Text("対象なし").tag("対象なし")
-                            ForEach(store.categories, id: \.self) { tag in Text(tag).tag(tag) }
-                        }
+            } header: {
+                Text("標準")
+            } footer: {
+                Text("バッジ件数と「今日は済み」の対象です。任意サイトは入りません。")
+            }
+            Section("曜日ごと") {
+                ForEach([2, 3, 4, 5, 6, 7, 1], id: \.self) { weekday in
+                    Picker(weekdayLabel(weekday), selection: weekdayTargetBinding(weekday)) {
+                        Text("標準に従う").tag("")
+                        Text("すべて").tag("すべて")
+                        Text("対象なし").tag("対象なし")
+                        ForEach(store.categories, id: \.self) { tag in Text(tag).tag(tag) }
                     }
                 }
             }
+        }
+    }
+
+    private var badgeTargetSheet: some View {
+        NavigationStack {
+            badgeTargetForm
             .navigationTitle("バッジ対象")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .cancellationAction) { Button("閉じる") { showingBadgeTargets = false } } }
@@ -1218,7 +1333,8 @@ struct ContentView: View {
             }
         }
         .padding(.horizontal)
-        .padding(.bottom, 6)
+        .padding(.top, 4)
+        .padding(.bottom, 2)
         .onChange(of: done) { old, new in
             if let previousDoneCount, new > previousDoneCount {
                 bearBounce = true
@@ -1287,7 +1403,7 @@ struct ContentView: View {
                     .accessibilityLabel("タグを追加")
             }
             .padding(.leading)
-            .padding(.vertical, 8)
+            .padding(.vertical, 4)
         }
         Button { startSequence(shuffled: false) } label: { Image(systemName: "play.fill") }
             .buttonStyle(.bordered)
@@ -1329,7 +1445,8 @@ struct ContentView: View {
                 store.move(fromOffsets: offsets, toOffset: destination)
             }
         }
-        .listStyle(.insetGrouped)
+        .listStyle(.plain)
+        .contentMargins(.top, 0, for: .scrollContent)
     }
 
     private var cardView: some View {
@@ -1360,7 +1477,9 @@ struct ContentView: View {
                     .contextMenu { itemMenu(item) }
                 }
             }
-            .padding()
+            .padding(.horizontal)
+            .padding(.top, 4)
+            .padding(.bottom)
         }
     }
 

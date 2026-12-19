@@ -22,8 +22,8 @@ targets:
       path: Sources/Info.plist
       properties:
         CFBundleDisplayName: 毎日ちょっとずつ
-        CFBundleShortVersionString: "3.8"
-        CFBundleVersion: "43"
+        CFBundleShortVersionString: "3.9"
+        CFBundleVersion: "44"
         UILaunchStoryboardName: ""
         CFBundleIcons:
           CFBundleAlternateIcons:
@@ -40,6 +40,6 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: com.example.helloapp
         TARGETED_DEVICE_FAMILY: "1,2"
         SWIFT_VERSION: "5.0"
-        MARKETING_VERSION: "3.8"
-        CURRENT_PROJECT_VERSION: "43"
+        MARKETING_VERSION: "3.9"
+        CURRENT_PROJECT_VERSION: "44"
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
