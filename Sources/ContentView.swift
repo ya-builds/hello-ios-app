@@ -1374,6 +1374,32 @@ struct ContentView: View {
                                         .background(Color.yellow.opacity(0.75), in: Capsule())
                                 }
                                 Spacer(minLength: 0)
+                                Button { startSequence(shuffled: false) } label: {
+                                    ZStack(alignment: .bottomTrailing) {
+                                        Image(systemName: "play.fill").font(.system(size: 13, weight: .bold))
+                                        Image(systemName: "pawprint.fill").font(.system(size: 7)).offset(x: 3, y: 3)
+                                    }
+                                    .foregroundStyle(.white)
+                                    .frame(width: 34, height: 34)
+                                    .background(Color.pink.opacity(0.85), in: Circle())
+                                    .overlay(Circle().stroke(Color.white.opacity(0.9), lineWidth: 2))
+                                }
+                                .disabled(sequenceTargets.isEmpty)
+                                .opacity(sequenceTargets.isEmpty ? 0.4 : 1)
+                                .accessibilityLabel("順番にやる")
+                                Button { startSequence(shuffled: true) } label: {
+                                    ZStack(alignment: .bottomTrailing) {
+                                        Image(systemName: "shuffle").font(.system(size: 13, weight: .bold))
+                                        Image(systemName: "pawprint.fill").font(.system(size: 7)).offset(x: 3, y: 3)
+                                    }
+                                    .foregroundStyle(.white)
+                                    .frame(width: 34, height: 34)
+                                    .background(themeColor.opacity(0.9), in: Circle())
+                                    .overlay(Circle().stroke(Color.white.opacity(0.9), lineWidth: 2))
+                                }
+                                .disabled(sequenceTargets.isEmpty)
+                                .opacity(sequenceTargets.isEmpty ? 0.4 : 1)
+                                .accessibilityLabel("シャッフルで順番にやる")
                                 if allDone {
                                     Label("済", systemImage: "pawprint.fill")
                                         .font(.caption.weight(.bold))
@@ -1478,7 +1504,6 @@ struct ContentView: View {
     }
 
     private var categoryBar: some View {
-        HStack(spacing: 8) {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 8) {
                 ForEach(["すべて"] + store.categories, id: \.self) { category in
@@ -1528,19 +1553,9 @@ struct ContentView: View {
                     .buttonStyle(.bordered)
                     .accessibilityLabel("タグを追加")
             }
-            .padding(.leading)
+            .padding(.horizontal)
             .padding(.vertical, 4)
         }
-        Button { startSequence(shuffled: false) } label: { Image(systemName: "play.fill") }
-            .buttonStyle(.bordered)
-            .disabled(sequenceTargets.isEmpty)
-            .accessibilityLabel("順番にやる")
-        Button { startSequence(shuffled: true) } label: { Image(systemName: "shuffle") }
-            .buttonStyle(.bordered)
-            .disabled(sequenceTargets.isEmpty)
-            .accessibilityLabel("シャッフルで順番にやる")
-        }
-        .padding(.trailing)
     }
 
     private var listView: some View {
