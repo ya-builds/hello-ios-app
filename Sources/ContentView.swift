@@ -693,6 +693,9 @@ struct ContentView: View {
                     .accessibilityLabel(displayMode.next.label + "表示")
 
                     Menu {
+                        Button { showingRecords = true } label: {
+                            Label("\(characterName)の部屋・記録", systemImage: "house.fill")
+                        }
                         Button {
                             Task { await checkAppUpdate(showResult: true) }
                         } label: {
@@ -809,7 +812,7 @@ struct ContentView: View {
                             Button { setAlternateIcon("WhiteBear") } label: { Label("しろくま", systemImage: "pawprint.fill") }
                         } label: { Label("アイコン違い", systemImage: "app") }
                         Button { showingRecords = true } label: {
-                            Label("記録", systemImage: "calendar")
+                            Label("記録・\(characterName)の部屋", systemImage: "calendar")
                         }
                         Button { showingArchive = true } label: {
                             Label("アーカイブ", systemImage: "archivebox")
@@ -1063,7 +1066,8 @@ struct ContentView: View {
         let bonusDone = optionalTargetItems.filter(\.isDoneToday).count
         let progress = targets.isEmpty ? 0 : Double(done) / Double(targets.count)
         let allDone = !targets.isEmpty && done == targets.count
-        return HStack(spacing: 8) {
+        return VStack(alignment: .leading, spacing: 2) {
+            HStack(spacing: 8) {
             GeometryReader { geo in
                 ZStack(alignment: .leading) {
                     Capsule().fill(Color.secondary.opacity(0.15)).frame(height: 6)
@@ -1082,14 +1086,9 @@ struct ContentView: View {
                 }
                 .frame(height: 30)
             }
+            .frame(maxWidth: 230)
             .frame(height: 30)
-            VStack(alignment: .leading, spacing: 0) {
-                Text(allDone ? "\(characterName)：やったね！" : "\(characterName)：\(bearDailyPhrase)")
-                    .font(.caption2).lineLimit(1)
-                Text((targets.isEmpty ? "今日の対象なし" : "\(done)/\(targets.count) 済み") + (bonusDone > 0 ? "・ボーナス\(bonusDone)" : ""))
-                    .font(.caption2).foregroundStyle(.secondary)
-            }
-            .frame(width: 132, alignment: .leading)
+            Spacer(minLength: 0)
             if allDone {
                 ZStack {
                     Circle().stroke(Color.red.opacity(0.75), lineWidth: 2)
@@ -1101,6 +1100,19 @@ struct ContentView: View {
                 }
                 .frame(width: 34, height: 34)
                 .rotationEffect(.degrees(-10))
+            }
+            }
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Text(allDone ? "\(characterName)：やったね！" : "\(characterName)：\(bearDailyPhrase)")
+                    .font(.caption)
+                    .lineLimit(2)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .layoutPriority(1)
+                Spacer(minLength: 4)
+                Text((targets.isEmpty ? "今日の対象なし" : "\(done)/\(targets.count) 済み") + (bonusDone > 0 ? "・ボーナス\(bonusDone)" : ""))
+                    .font(.caption2).foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
             }
         }
         .padding(.horizontal)
@@ -2206,8 +2218,9 @@ struct RecordCalendarView: View {
         HStack(spacing: 10) {
             BearFigure(themeColor: themeColor, happy: roomProgress > 0, accessory: accessory, scarfColor: scarfColor, sleeping: roomProgress == 0, character: character)
             VStack(alignment: .leading, spacing: 2) {
-                Text("\(bearName)の部屋").font(.subheadline.weight(.semibold))
-                Text("スタンプ \(stampCount)こ" + (bonusCount > 0 ? "・ボーナス \(bonusCount)こ" : "")).font(.caption).foregroundStyle(.secondary)
+                Label("\(bearName)の部屋", systemImage: "house.fill").font(.headline)
+                Text("スタンプ \(stampCount)こ" + (bonusCount > 0 ? "・ボーナス \(bonusCount)こ" : "") + "／飾りが少しずつ増えるよ").font(.caption).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
             Spacer()
             if roomProgress >= 1 { Image(systemName: "book.fill").foregroundStyle(themeColor) }
@@ -2243,6 +2256,7 @@ struct RecordCalendarView: View {
     var body: some View {
         NavigationStack {
             VStack(spacing: 16) {
+                bearRoom
                 HStack {
                     Button {
                         if let prev = calendar.date(byAdding: .month, value: -1, to: displayedMonth) { displayedMonth = prev }
@@ -2294,7 +2308,6 @@ struct RecordCalendarView: View {
                 Text(selectedText)
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
-                bearRoom
                 collectionCards
                 HStack(spacing: 8) {
                     TextField("今日のひとことメモ", text: $memoText)
@@ -2307,7 +2320,7 @@ struct RecordCalendarView: View {
             .background(seasonalBackground)
             .onAppear { memoText = record(for: selectedDate)?.memo ?? "" }
             .onChange(of: selectedDate) { _, date in memoText = record(for: date)?.memo ?? "" }
-            .navigationTitle("記録")
+            .navigationTitle("記録・\(bearName)の部屋")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .cancellationAction) { Button("閉じる") { dismiss() } } }
         }
