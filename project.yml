@@ -13,8 +13,26 @@ targets:
           - AlternateIcons/**
     preBuildScripts:
       - name: Decode alternate icon
+        basedOnDependencyAnalysis: false
         script: |
+          set -e
           python3 -c "import base64,pathlib; pathlib.Path('Sources/Assets.xcassets/WhiteBear.appiconset/WhiteBear-1024.png').write_bytes(base64.b64decode(pathlib.Path('icon/WhiteBear-1024.png.b64').read_text()))"
+          cd Sources/Assets.xcassets/WhiteBear.appiconset
+          for spec in "40 WhiteBear20@2x.png" "60 WhiteBear20@3x.png" "58 WhiteBear29@2x.png" "87 WhiteBear29@3x.png" "80 WhiteBear40@2x.png" "120 WhiteBear40@3x.png" "120 WhiteBear60@2x.png" "180 WhiteBear60@3x.png"; do
+            set -- $spec
+            sips -z "$1" "$1" WhiteBear-1024.png --out "$2" >/dev/null
+          done
+    postBuildScripts:
+      - name: Install loose alternate icon files
+        basedOnDependencyAnalysis: false
+        script: |
+          set -e
+          export DEST="$TARGET_BUILD_DIR/$UNLOCALIZED_RESOURCES_FOLDER_PATH"
+          mkdir -p "$DEST"
+          python3 -c "import base64,pathlib,os; pathlib.Path(os.environ['DEST'],'WhiteBear-1024.png').write_bytes(base64.b64decode(pathlib.Path('icon/WhiteBear-1024.png.b64').read_text()))"
+          sips -z 120 120 "$DEST/WhiteBear-1024.png" --out "$DEST/WhiteBear60x60@2x.png" >/dev/null
+          sips -z 180 180 "$DEST/WhiteBear-1024.png" --out "$DEST/WhiteBear60x60@3x.png" >/dev/null
+          rm -f "$DEST/WhiteBear-1024.png"
     resources:
       - path: Sources/Assets.xcassets
     info:
@@ -28,6 +46,17 @@ targets:
           UIApplicationSupportsMultipleScenes: false
         UISupportedInterfaceOrientations:
           - UIInterfaceOrientationPortrait
+        CFBundleIcons:
+          CFBundlePrimaryIcon:
+            CFBundleIconFiles:
+              - AppIcon60x60
+            CFBundleIconName: AppIcon
+          CFBundleAlternateIcons:
+            WhiteBear:
+              CFBundleIconFiles:
+                - WhiteBear60x60
+              CFBundleIconName: WhiteBear
+              UIPrerenderedIcon: false
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.example.helloapp
@@ -38,3 +67,4 @@ targets:
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         ASSETCATALOG_COMPILER_ALTERNATE_APPICON_NAMES: WhiteBear
         ASSETCATALOG_COMPILER_INCLUDE_ALL_APPICON_ASSETS: "YES"
+        ENABLE_USER_SCRIPT_SANDBOXING: "NO"

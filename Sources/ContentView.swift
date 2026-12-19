@@ -664,6 +664,7 @@ struct ContentView: View {
                     .background(.regularMaterial)
             }
             .navigationTitle("毎日ちょっとずつ")
+            .navigationBarTitleDisplayMode(.inline)
             .tint(themeColor)
             .fontDesign(fontStyleRaw == "rounded" ? .rounded : (fontStyleRaw == "serif" ? .serif : .default))
             .dynamicTypeSize(fontStyleRaw == "large" ? .xLarge : .large)
@@ -1314,12 +1315,14 @@ struct ContentView: View {
                         .disabled(!unlocked)
                     }
                 }
-                Section("着せ替え") {
+                Section("着せ替え・小物") {
                     unlockRow(title: "小物：季節に合わせる", requiredStamps: 0, isSelected: bearAccessory == "season") { bearAccessory = "season" }
                     unlockRow(title: "小物：花", requiredStamps: 3, isSelected: bearAccessory == "flower") { bearAccessory = "flower" }
                     unlockRow(title: "小物：帽子", requiredStamps: 7, isSelected: bearAccessory == "hat") { bearAccessory = "hat" }
                     unlockRow(title: "小物：マフラー", requiredStamps: 14, isSelected: bearAccessory == "scarf") { bearAccessory = "scarf" }
                     unlockRow(title: "小物：なし", requiredStamps: 0, isSelected: bearAccessory == "none") { bearAccessory = "none" }
+                }
+                Section("着せ替え・マフラー色") {
                     unlockRow(title: "マフラー色：テーマカラー", requiredStamps: 0, isSelected: bearScarfColorRaw == "theme") { bearScarfColorRaw = "theme" }
                     unlockRow(title: "マフラー色：赤", requiredStamps: 0, isSelected: bearScarfColorRaw == "red") { bearScarfColorRaw = "red" }
                     unlockRow(title: "マフラー色：ピンク", requiredStamps: 3, isSelected: bearScarfColorRaw == "pink") { bearScarfColorRaw = "pink" }
@@ -1332,6 +1335,8 @@ struct ContentView: View {
                         Text("暗め").tag("dark")
                         Text("システムに合わせる").tag("system")
                     }
+                }
+                Section("テーマカラー") {
                     unlockRow(title: "テーマカラー：ティール", requiredStamps: 0, isSelected: themeColorRaw == "teal") { themeColorRaw = "teal" }
                     unlockRow(title: "テーマカラー：ピンク", requiredStamps: 3, isSelected: themeColorRaw == "pink") { themeColorRaw = "pink" }
                     unlockRow(title: "テーマカラー：オレンジ", requiredStamps: 5, isSelected: themeColorRaw == "orange") { themeColorRaw = "orange" }
@@ -1342,6 +1347,8 @@ struct ContentView: View {
                     unlockRow(title: "テーマカラー：ミント", requiredStamps: 17, isSelected: themeColorRaw == "mint") { themeColorRaw = "mint" }
                     unlockRow(title: "テーマカラー：ラベンダー", requiredStamps: 21, isSelected: themeColorRaw == "lavender") { themeColorRaw = "lavender" }
                     unlockRow(title: "テーマカラー：パステルイエロー", requiredStamps: 21, isSelected: themeColorRaw == "pastelYellow") { themeColorRaw = "pastelYellow" }
+                }
+                Section("フォント・アイコン") {
                     unlockRow(title: "フォント：標準", requiredStamps: 0, isSelected: fontStyleRaw == "standard") { fontStyleRaw = "standard" }
                     unlockRow(title: "フォント：大きめ", requiredStamps: 0, isSelected: fontStyleRaw == "large") { fontStyleRaw = "large" }
                     unlockRow(title: "フォント：丸ゴシック風", requiredStamps: 7, isSelected: fontStyleRaw == "rounded") { fontStyleRaw = "rounded" }
@@ -1402,7 +1409,7 @@ struct ContentView: View {
                         RoomBackground(themeColor: themeColor, room: room)
                     }
                     HStack(alignment: .bottom, spacing: 12) {
-                        CharacterPortrait(themeColor: themeColor, happy: allDone, accessory: bearAccessory, scarfColor: bearScarfColor, sleeping: allDone || (!targets.isEmpty && targets.allSatisfy(\.isSkippedToday)), character: characterRaw, size: isSmall ? 68 : 124)
+                        CharacterPortrait(themeColor: themeColor, happy: allDone, accessory: bearAccessory, scarfColor: bearScarfColor, sleeping: allDone || (!targets.isEmpty && targets.allSatisfy(\.isSkippedToday)), character: characterRaw, size: isSmall ? 56 : 92)
                             .offset(y: bearBounce ? -7 : 0)
                             .animation(.spring(response: 0.28, dampingFraction: 0.45), value: bearBounce)
                             .contentShape(Rectangle())
@@ -1482,9 +1489,9 @@ struct ContentView: View {
                         .padding(.bottom, isSmall ? 2 : 8)
                     }
                     .padding(.horizontal, 14)
-                    .padding(.vertical, isSmall ? 8 : 12)
+                    .padding(.vertical, isSmall ? 6 : 8)
                 }
-                .frame(height: isSmall ? 104 : 172)
+                .frame(height: isSmall ? 84 : 128)
                 .padding(.horizontal, roomBackgroundModeRaw == "none" ? 12 : 2)
                 .padding(.top, 6)
                 .padding(.bottom, 4)
@@ -1640,11 +1647,12 @@ struct ContentView: View {
                 .buttonStyle(.plain)
                 .listRowBackground(
                     RoundedRectangle(cornerRadius: 14)
-                        .fill((isDarkAppearance ? Color(red: 0.17, green: 0.16, blue: 0.21) : Color(red: 1.0, green: 0.98, blue: 0.93)).opacity(roomBackgroundModeRaw == "none" ? 0 : 0.98))
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 2)
+                        .fill((isDarkAppearance ? Color(red: 0.17, green: 0.16, blue: 0.21) : Color(red: 1.0, green: 0.98, blue: 0.93)).opacity(roomBackgroundModeRaw == "none" ? 0 : (isDarkAppearance ? 0.86 : 0.82)))
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 3)
                 )
                 .listRowSeparator(roomBackgroundModeRaw == "none" ? .automatic : .hidden)
+                .listRowInsets(EdgeInsets(top: 3, leading: 14, bottom: 3, trailing: 14))
                 .contextMenu { itemMenu(item) }
                 .swipeActions(edge: .leading, allowsFullSwipe: true) {
                     swipeButton(item, rightward: true)
@@ -2580,7 +2588,7 @@ struct RoomBackground: View {
                 .frame(width: 82, height: 68)
                 .clipShape(RoundedRectangle(cornerRadius: 8))
                 .overlay(RoundedRectangle(cornerRadius: 8).stroke(dark ? Color(red: 0.35, green: 0.26, blue: 0.20) : Color(red: 0.55, green: 0.36, blue: 0.20), lineWidth: 4))
-                .position(x: w - 58, y: fullScreen ? 150 : 52)
+                .position(x: w - 58, y: fullScreen ? 118 : 52)
                 // floor
                 VStack(spacing: 0) {
                     Spacer()
@@ -2600,7 +2608,7 @@ struct RoomBackground: View {
                 Ellipse().fill(themeColor.opacity(dark ? 0.38 : 0.55))
                     .frame(width: w * 0.55, height: 30)
                     .overlay(Ellipse().stroke(Color.white.opacity(dark ? 0.35 : 0.85), lineWidth: 3))
-                    .position(x: w * 0.42, y: h - 20)
+                    .position(x: w * 0.42, y: fullScreen ? h * 0.90 : h - 20)
                 // bookshelf (always visible)
                 VStack(spacing: 2) {
                     HStack(alignment: .bottom, spacing: 2) {
@@ -2622,25 +2630,25 @@ struct RoomBackground: View {
                 }
                 .padding(5)
                 .background((dark ? Color(red: 0.38, green: 0.26, blue: 0.17) : Color(red: 0.55, green: 0.35, blue: 0.18)).opacity(0.98), in: RoundedRectangle(cornerRadius: 6))
-                .position(x: w - 42, y: fullScreen ? h - 110 : h - 52)
+                .position(x: w - 42, y: fullScreen ? h * 0.62 : h - 52)
                 // plant (always) and growing decorations
                 Image(systemName: "leaf.fill").font(.system(size: 22)).foregroundStyle(dark ? Color.green.opacity(0.85) : Color.green)
-                    .position(x: 24, y: h - 42)
+                    .position(x: 24, y: fullScreen ? h * 0.48 : h - 42)
                 if room >= 3 {
                     Image(systemName: "sofa.fill").font(.system(size: 26)).foregroundStyle(dark ? Color(red: 0.62, green: 0.38, blue: 0.30) : Color(red: 0.75, green: 0.42, blue: 0.30))
-                        .position(x: w - 104, y: h - 30)
+                        .position(x: w - 104, y: fullScreen ? h * 0.82 : h - 30)
                 }
                 if room >= 5 {
                     Image(systemName: "camera.macro").font(.system(size: 20)).foregroundStyle(.pink)
-                        .position(x: w - 104, y: 92)
+                        .position(x: 34, y: fullScreen ? h * 0.30 : 92)
                 }
                 if room >= 10 {
                     Image(systemName: "lamp.desk.fill").font(.system(size: 24)).foregroundStyle(.orange)
-                        .position(x: 30, y: 52)
+                        .position(x: 30, y: fullScreen ? h * 0.72 : 52)
                 }
                 if room >= 20 {
                     Image(systemName: "star.fill").font(.system(size: 22)).foregroundStyle(.yellow)
-                        .position(x: w * 0.5, y: 34)
+                        .position(x: w * 0.5, y: fullScreen ? h * 0.40 : 34)
                 }
             }
         }
@@ -3262,7 +3270,7 @@ struct LinkCard: View {
         }
         .frame(maxWidth: .infinity, minHeight: isSimple ? 92 : 132, alignment: .leading)
         .padding(14)
-        .background((colorScheme == .dark ? Color(red: 0.17, green: 0.16, blue: 0.21) : Color(red: 1.0, green: 0.98, blue: 0.93)).opacity(0.98), in: RoundedRectangle(cornerRadius: 18))
+        .background((colorScheme == .dark ? Color(red: 0.17, green: 0.16, blue: 0.21) : Color(red: 1.0, green: 0.98, blue: 0.93)).opacity(colorScheme == .dark ? 0.88 : 0.86), in: RoundedRectangle(cornerRadius: 18))
         .shadow(color: Color.brown.opacity(0.15), radius: 4, y: 2)
         .opacity(isChecking ? 0.55 : ((item.isDoneToday || item.isSkippedToday) ? 0.5 : 1))
         .overlay {
