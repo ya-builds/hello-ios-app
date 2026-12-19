@@ -196,14 +196,14 @@ enum DisplayMode: String, CaseIterable {
         switch self {
         case .list: return "一覧"
         case .card: return "カード"
-        case .simple: return "シンプルカード"
+        case .simple: return "シンプル一覧"
         }
     }
     var icon: String {
         switch self {
         case .list: return "list.bullet"
         case .card: return "square.grid.2x2"
-        case .simple: return "rectangle.grid.1x2"
+        case .simple: return "list.bullet.rectangle"
         }
     }
     var next: DisplayMode {
@@ -268,7 +268,7 @@ struct ContentView: View {
                         systemImage: "link",
                         description: Text(searchText.isEmpty ? "右上の＋から追加できます。" : "検索語を変えてみてください。")
                     )
-                } else if displayMode == .list {
+                } else if displayMode == .list || displayMode == .simple {
                     listView
                 } else {
                     cardView
@@ -458,7 +458,7 @@ struct ContentView: View {
                 Button {
                     open(item)
                 } label: {
-                    LinkRow(item: item, isChecking: browserSession.checkingIDs.contains(item.id)) { requestCheck(item) }
+                    LinkRow(item: item, isChecking: browserSession.checkingIDs.contains(item.id), isSimple: false) { requestCheck(item) }
                 }
                 .buttonStyle(.plain)
                 .contextMenu { itemMenu(item) }
@@ -487,7 +487,7 @@ struct ContentView: View {
                     Button {
                         open(item)
                     } label: {
-                        LinkCard(item: item, isChecking: browserSession.checkingIDs.contains(item.id), isSimple: displayMode == .simple) { requestCheck(item) }
+                        LinkCard(item: item, isChecking: browserSession.checkingIDs.contains(item.id), isSimple: false) { requestCheck(item) }
                     }
                     .buttonStyle(.plain)
                     .contextMenu { itemMenu(item) }
@@ -671,11 +671,14 @@ struct ContentView: View {
 struct LinkRow: View {
     let item: LinkItem
     let isChecking: Bool
+    let isSimple: Bool
     let onCheck: () -> Void
 
     var body: some View {
         HStack(spacing: 12) {
-            LinkIcon(item: item, size: 42)
+            if !isSimple {
+                LinkIcon(item: item, size: 42)
+            }
             VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 5) {
                     Text(item.title)
@@ -710,7 +713,7 @@ struct LinkRow: View {
                 .foregroundStyle(.tertiary)
         }
         .contentShape(Rectangle())
-        .padding(.vertical, 3)
+        .padding(.vertical, isSimple ? 1 : 3)
         .opacity(isChecking ? 0.55 : 1)
         .overlay {
             if isChecking { ProgressView() }
