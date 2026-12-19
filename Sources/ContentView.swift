@@ -268,6 +268,10 @@ final class LinkStore: ObservableObject {
         categories.swapAt(index, destination)
     }
 
+    func moveCategories(fromOffsets: IndexSet, toOffset: Int) {
+        categories.move(fromOffsets: fromOffsets, toOffset: toOffset)
+    }
+
     func duplicate(_ item: LinkItem) {
         var copy = item
         copy.id = UUID()
@@ -492,6 +496,7 @@ struct ContentView: View {
     @AppStorage("pocketLink.swipeSwapped") private var swipeSwapped = false
     @AppStorage("pocketLink.moveDoneToBottom") private var moveDoneToBottom = true
     @AppStorage("pocketLink.hideDoneToday") private var hideDoneToday = false
+    @AppStorage("pocketLink.doneDisplayMode") private var doneDisplayModeRaw = ""
     @State private var showHiddenToday = false
     @AppStorage("pocketLink.wifiPrefetch") private var wifiPrefetch = true
     @AppStorage("pocketLink.bearName") private var bearName = "くま"
@@ -598,19 +603,32 @@ struct ContentView: View {
         return sorted.filter { !$0.isDoneToday && !$0.isSkippedToday } + sorted.filter { $0.isDoneToday || $0.isSkippedToday }
     }
 
+    @ViewBuilder
+    private var hiddenTodayChip: some View {
+        if hideDoneToday && !hiddenTodayItems.isEmpty {
+            Button {
+                showHiddenToday.toggle()
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: showHiddenToday ? "eye.slash" : "eye")
+                    Text(showHiddenToday ? "今日消した\(hiddenTodayItems.count)件を隠す" : "今日消した\(hiddenTodayItems.count)件を表示")
+                }
+                .font(.caption.weight(.semibold))
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            .padding(.vertical, 2)
+        }
+    }
+
     private var hiddenTodayItems: [LinkItem] {
         store.items.filter { $0.isArchived != true && ($0.isDoneToday || $0.isSkippedToday) }
     }
 
-    private var doneDisplayMode: Binding<String> {
-        Binding(
-            get: { hideDoneToday ? "hide" : (moveDoneToBottom ? "bottom" : "stay") },
-            set: { value in
-                hideDoneToday = value == "hide"
-                moveDoneToBottom = value == "bottom"
-                if value != "hide" { showHiddenToday = false }
-            }
-        )
+    private func applyDoneDisplayMode(_ value: String) {
+        hideDoneToday = value == "hide"
+        moveDoneToBottom = value == "bottom"
+        if value != "hide" { showHiddenToday = false }
     }
 
     var body: some View {
@@ -626,18 +644,7 @@ struct ContentView: View {
                 VStack(spacing: 0) {
                 bearProgressBar
                 categoryBar
-                if hideDoneToday && !hiddenTodayItems.isEmpty {
-                    Button {
-                        showHiddenToday.toggle()
-                    } label: {
-                        Label(showHiddenToday ? "今日消した\(hiddenTodayItems.count)件を隠す" : "今日消した\(hiddenTodayItems.count)件を表示",
-                              systemImage: showHiddenToday ? "eye.slash" : "eye")
-                            .font(.caption.weight(.semibold))
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                    .padding(.vertical, 2)
-                }
+                hiddenTodayChip
                 if !checkAllIDs.isEmpty && !browserSession.checkingIDs.isDisjoint(with: checkAllIDs) {
                     Text("確認中 \(checkAllIDs.count - browserSession.checkingIDs.intersection(checkAllIDs).count)/\(checkAllIDs.count)")
                         .font(.caption)
@@ -669,6 +676,9 @@ struct ContentView: View {
             .fontDesign(fontStyleRaw == "rounded" ? .rounded : (fontStyleRaw == "serif" ? .serif : .default))
             .dynamicTypeSize(fontStyleRaw == "large" ? .xLarge : .large)
             .onAppear {
+                if doneDisplayModeRaw.isEmpty {
+                    doneDisplayModeRaw = hideDoneToday ? "hide" : (moveDoneToBottom ? "bottom" : "stay")
+                }
                 loadDayRecords()
                 saveTodayRecord()
                 wasAllDone = isAllBadgeTargetsDone
@@ -696,6 +706,9 @@ struct ContentView: View {
             }
             .onReceive(NotificationCenter.default.publisher(for: Notification.Name("pocketLink.openPendingLink"))) { _ in openPendingLinkIfNeeded() }
             .onReceive(NotificationCenter.default.publisher(for: Notification.Name("pocketLink.pendingIntentAction"))) { _ in handlePendingIntentAction() }
+            .onChange(of: doneDisplayModeRaw) { _, value in
+                if !value.isEmpty { applyDoneDisplayMode(value) }
+            }
             .onChange(of: scenePhase) { _, phase in
                 if phase == .active {
                     updateBadge()
@@ -1104,7 +1117,7 @@ struct ContentView: View {
                             Label("キャラクター設定・プレビュー", systemImage: "pawprint.fill")
                         }
                         Toggle("スワイプ左右を入れ替え", isOn: $swipeSwapped)
-                        Picker("済み・やらないの表示", selection: doneDisplayMode) {
+                        Picker("済み・やらないの表示", selection: $doneDisplayModeRaw) {
                             Text("そのまま").tag("stay")
                             Text("下へ移動").tag("bottom")
                             Text("今日は消す（非表示）").tag("hide")
@@ -1129,6 +1142,18 @@ struct ContentView: View {
                                 Spacer()
                                 Text("\(store.items.filter { $0.isArchived != true && $0.tagNames.contains(category) }.count)件")
                                     .font(.caption).foregroundStyle(.secondary)
+                                Button { store.moveCategory(category, by: -1) } label: {
+                                    Image(systemName: "chevron.up").frame(width: 28, height: 28).contentShape(Rectangle())
+                                }
+                                .buttonStyle(.borderless)
+                                .disabled(store.categories.first == category)
+                                .accessibilityLabel("\(category)を上へ")
+                                Button { store.moveCategory(category, by: 1) } label: {
+                                    Image(systemName: "chevron.down").frame(width: 28, height: 28).contentShape(Rectangle())
+                                }
+                                .buttonStyle(.borderless)
+                                .disabled(store.categories.last == category)
+                                .accessibilityLabel("\(category)を下へ")
                                 Menu {
                                     Button {
                                         initialCategory = category
@@ -1145,6 +1170,7 @@ struct ContentView: View {
                                             Button { store.setTagColor(category, color: color) } label: {
                                                 Label(color.label, systemImage: store.tagColors[category] == color.rawValue ? "checkmark.circle.fill" : "circle.fill")
                                             }
+                                            .tint(color.color)
                                         }
                                         Button { store.setTagColor(category, color: nil) } label: { Label("標準に戻す", systemImage: "circle") }
                                     } label: { Label("色", systemImage: "paintpalette") }
@@ -1165,11 +1191,16 @@ struct ContentView: View {
                                 }
                             }
                         }
+                        .onMove { offsets, destination in store.moveCategories(fromOffsets: offsets, toOffset: destination) }
                         Button { closeSettingsThen { showingAddCategory = true } } label: { Label("タグを追加", systemImage: "plus") }
                     } header: {
-                        Text("タグ")
+                        HStack {
+                            Text("タグ")
+                            Spacer()
+                            EditButton()
+                        }
                     } footer: {
-                        Text("右の…から名前変更・統合、色、並び替え、削除、書き出し、最初に表示ができます。タグバーの長押しでも同じ操作ができます。")
+                        Text("上下ボタンか、編集でドラッグして並び替えられます。順番はタグバーに反映されます。右の…から名前変更・統合、色、削除、書き出し、最初に表示ができます。")
                     }
                 }
                 .tabItem { Label("タグ", systemImage: "tag") }
@@ -1316,18 +1347,18 @@ struct ContentView: View {
                     }
                 }
                 Section("着せ替え・小物") {
-                    unlockRow(title: "小物：季節に合わせる", requiredStamps: 0, isSelected: bearAccessory == "season") { bearAccessory = "season" }
-                    unlockRow(title: "小物：花", requiredStamps: 3, isSelected: bearAccessory == "flower") { bearAccessory = "flower" }
-                    unlockRow(title: "小物：帽子", requiredStamps: 7, isSelected: bearAccessory == "hat") { bearAccessory = "hat" }
-                    unlockRow(title: "小物：マフラー", requiredStamps: 14, isSelected: bearAccessory == "scarf") { bearAccessory = "scarf" }
-                    unlockRow(title: "小物：なし", requiredStamps: 0, isSelected: bearAccessory == "none") { bearAccessory = "none" }
+                    ForEach(Self.accessoryOptions, id: \.id) { option in
+                        unlockRow(title: option.title, requiredStamps: option.requiredStamps, isSelected: bearAccessory == option.id) {
+                            bearAccessory = option.id
+                        }
+                    }
                 }
                 Section("着せ替え・マフラー色") {
-                    unlockRow(title: "マフラー色：テーマカラー", requiredStamps: 0, isSelected: bearScarfColorRaw == "theme") { bearScarfColorRaw = "theme" }
-                    unlockRow(title: "マフラー色：赤", requiredStamps: 0, isSelected: bearScarfColorRaw == "red") { bearScarfColorRaw = "red" }
-                    unlockRow(title: "マフラー色：ピンク", requiredStamps: 3, isSelected: bearScarfColorRaw == "pink") { bearScarfColorRaw = "pink" }
-                    unlockRow(title: "マフラー色：青", requiredStamps: 7, isSelected: bearScarfColorRaw == "blue") { bearScarfColorRaw = "blue" }
-                    unlockRow(title: "マフラー色：黄色", requiredStamps: 14, isSelected: bearScarfColorRaw == "yellow") { bearScarfColorRaw = "yellow" }
+                    ForEach(Self.scarfColorOptions, id: \.id) { option in
+                        unlockRow(title: option.title, requiredStamps: option.requiredStamps, isSelected: bearScarfColorRaw == option.id) {
+                            bearScarfColorRaw = option.id
+                        }
+                    }
                 }
                 Section("見た目") {
                     Picker("明るさ", selection: $appearanceModeRaw) {
@@ -1337,22 +1368,18 @@ struct ContentView: View {
                     }
                 }
                 Section("テーマカラー") {
-                    unlockRow(title: "テーマカラー：ティール", requiredStamps: 0, isSelected: themeColorRaw == "teal") { themeColorRaw = "teal" }
-                    unlockRow(title: "テーマカラー：ピンク", requiredStamps: 3, isSelected: themeColorRaw == "pink") { themeColorRaw = "pink" }
-                    unlockRow(title: "テーマカラー：オレンジ", requiredStamps: 5, isSelected: themeColorRaw == "orange") { themeColorRaw = "orange" }
-                    unlockRow(title: "テーマカラー：ブルー", requiredStamps: 7, isSelected: themeColorRaw == "blue") { themeColorRaw = "blue" }
-                    unlockRow(title: "テーマカラー：グリーン", requiredStamps: 10, isSelected: themeColorRaw == "green") { themeColorRaw = "green" }
-                    unlockRow(title: "テーマカラー：パープル", requiredStamps: 14, isSelected: themeColorRaw == "purple") { themeColorRaw = "purple" }
-                    unlockRow(title: "テーマカラー：パステルピンク", requiredStamps: 14, isSelected: themeColorRaw == "pastelPink") { themeColorRaw = "pastelPink" }
-                    unlockRow(title: "テーマカラー：ミント", requiredStamps: 17, isSelected: themeColorRaw == "mint") { themeColorRaw = "mint" }
-                    unlockRow(title: "テーマカラー：ラベンダー", requiredStamps: 21, isSelected: themeColorRaw == "lavender") { themeColorRaw = "lavender" }
-                    unlockRow(title: "テーマカラー：パステルイエロー", requiredStamps: 21, isSelected: themeColorRaw == "pastelYellow") { themeColorRaw = "pastelYellow" }
+                    ForEach(Self.themeColorOptions, id: \.id) { option in
+                        unlockRow(title: option.title, requiredStamps: option.requiredStamps, isSelected: themeColorRaw == option.id) {
+                            themeColorRaw = option.id
+                        }
+                    }
                 }
                 Section("フォント・アイコン") {
-                    unlockRow(title: "フォント：標準", requiredStamps: 0, isSelected: fontStyleRaw == "standard") { fontStyleRaw = "standard" }
-                    unlockRow(title: "フォント：大きめ", requiredStamps: 0, isSelected: fontStyleRaw == "large") { fontStyleRaw = "large" }
-                    unlockRow(title: "フォント：丸ゴシック風", requiredStamps: 7, isSelected: fontStyleRaw == "rounded") { fontStyleRaw = "rounded" }
-                    unlockRow(title: "フォント：明朝風", requiredStamps: 14, isSelected: fontStyleRaw == "serif") { fontStyleRaw = "serif" }
+                    ForEach(Self.fontOptions, id: \.id) { option in
+                        unlockRow(title: option.title, requiredStamps: option.requiredStamps, isSelected: fontStyleRaw == option.id) {
+                            fontStyleRaw = option.id
+                        }
+                    }
                     unlockRow(title: "アイコン：ちゃくま", requiredStamps: 0, isSelected: UIApplication.shared.alternateIconName == nil) { setAlternateIcon(nil) }
                     unlockRow(title: "アイコン：しろくま", requiredStamps: 10, isSelected: UIApplication.shared.alternateIconName == "WhiteBear") { setAlternateIcon("WhiteBear") }
                 }
@@ -1369,6 +1396,39 @@ struct ContentView: View {
         UnlockRowView(title: title, requiredStamps: requiredStamps, currentStamps: headerRoomProgress,
                       isSelected: isSelected, themeColor: themeColor, action: action)
     }
+
+    static let accessoryOptions: [(id: String, title: String, requiredStamps: Int)] = [
+        ("season", "小物：季節に合わせる", 0),
+        ("flower", "小物：花", 3),
+        ("hat", "小物：帽子", 7),
+        ("scarf", "小物：マフラー", 14),
+        ("none", "小物：なし", 0)
+    ]
+    static let scarfColorOptions: [(id: String, title: String, requiredStamps: Int)] = [
+        ("theme", "マフラー色：テーマカラー", 0),
+        ("red", "マフラー色：赤", 0),
+        ("pink", "マフラー色：ピンク", 3),
+        ("blue", "マフラー色：青", 7),
+        ("yellow", "マフラー色：黄色", 14)
+    ]
+    static let themeColorOptions: [(id: String, title: String, requiredStamps: Int)] = [
+        ("teal", "テーマカラー：ティール", 0),
+        ("pink", "テーマカラー：ピンク", 3),
+        ("orange", "テーマカラー：オレンジ", 5),
+        ("blue", "テーマカラー：ブルー", 7),
+        ("green", "テーマカラー：グリーン", 10),
+        ("purple", "テーマカラー：パープル", 14),
+        ("pastelPink", "テーマカラー：パステルピンク", 14),
+        ("mint", "テーマカラー：ミント", 17),
+        ("lavender", "テーマカラー：ラベンダー", 21),
+        ("pastelYellow", "テーマカラー：パステルイエロー", 21)
+    ]
+    static let fontOptions: [(id: String, title: String, requiredStamps: Int)] = [
+        ("standard", "フォント：標準", 0),
+        ("large", "フォント：大きめ", 0),
+        ("rounded", "フォント：丸ゴシック風", 7),
+        ("serif", "フォント：明朝風", 14)
+    ]
 
     static let characterOptions: [(id: String, name: String, requiredStamps: Int)] = [
         ("bear", "くま", 0),
@@ -1609,6 +1669,7 @@ struct ContentView: View {
                                         Button { store.setTagColor(category, color: color) } label: {
                                             Label(color.label, systemImage: store.tagColors[category] == color.rawValue ? "checkmark.circle.fill" : "circle.fill")
                                         }
+                                        .tint(color.color)
                                     }
                                     Button { store.setTagColor(category, color: nil) } label: { Label("標準に戻す", systemImage: "circle") }
                                 } label: { Label("色", systemImage: "paintpalette") }
