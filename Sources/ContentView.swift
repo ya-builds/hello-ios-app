@@ -608,18 +608,24 @@ struct LinkEditView: View {
                     }
                 }
                 Section("タグ") {
-                    ForEach(Array(Set(categories).union(selectedTags)).sorted(), id: \.self) { value in
-                        Button {
-                            if selectedTags.contains(value) { selectedTags.remove(value) } else { selectedTags.insert(value) }
-                        } label: {
-                            HStack {
-                                Text(value).foregroundStyle(.primary)
-                                Spacer()
-                                if selectedTags.contains(value) {
-                                    Image(systemName: "checkmark").foregroundStyle(.teal)
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            ForEach(Array(Set(categories).union(selectedTags)).sorted(), id: \.self) { value in
+                                Button {
+                                    if selectedTags.contains(value) { selectedTags.remove(value) } else { selectedTags.insert(value) }
+                                } label: {
+                                    HStack(spacing: 4) {
+                                        if selectedTags.contains(value) {
+                                            Image(systemName: "checkmark")
+                                        }
+                                        Text(value)
+                                    }
                                 }
+                                .buttonStyle(.bordered)
+                                .tint(selectedTags.contains(value) ? .teal : .gray)
                             }
                         }
+                        .padding(.vertical, 2)
                     }
                     HStack {
                         TextField("新しいタグ", text: $newTag)
