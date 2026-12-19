@@ -1,0 +1,45 @@
+{
+  "name": "ポケットリンク",
+  "identifier": "com.example.helloapp.sidestore-source",
+  "subtitle": "ポケットリンクの更新用",
+  "description": "公開サイトへのリンクを登録して、アプリの中で開けるポケットリンクの更新用ソースです。",
+  "iconURL": "https://github.com/ya-builds/hello-ios-app/releases/download/v1.2/AppIcon-1024.png",
+  "website": "https://github.com/ya-builds/hello-ios-app",
+  "featuredApps": [
+    "com.example.helloapp"
+  ],
+  "apps": [
+    {
+      "name": "ポケットリンク",
+      "bundleIdentifier": "com.example.helloapp",
+      "developerName": "ya-builds",
+      "subtitle": "リンクをポケットに",
+      "localizedDescription": "公開サイトへのリンクを登録し、一覧とカードを切り替えながらアプリの中で開けます。",
+      "iconURL": "https://github.com/ya-builds/hello-ios-app/releases/download/v1.2/AppIcon-1024.png",
+      "tintColor": "14B8A6",
+      "version": "1.2",
+      "buildVersion": "3",
+      "versionDate": "2026-12-19T05:01:11Z",
+      "versionDescription": "ポケットリンク 1.2",
+      "downloadURL": "https://github.com/ya-builds/hello-ios-app/releases/download/v1.2/HelloApp.ipa",
+      "size": 846436,
+      "versions": [
+        {
+          "version": "1.2",
+          "buildVersion": "3",
+          "date": "2026-12-19T05:01:11Z",
+          "localizedDescription": "ポケットリンク 1.2",
+          "downloadURL": "https://github.com/ya-builds/hello-ios-app/releases/download/v1.2/HelloApp.ipa",
+          "size": 846436,
+          "sha256": "b2bdd9f9ad97c3a92b07ae4155c5ce0538d06febf634ed5265454add9aada3d4",
+          "minOSVersion": "17.0"
+        }
+      ],
+      "appPermissions": {
+        "entitlements": [],
+        "privacy": {}
+      }
+    }
+  ],
+  "news": []
+}
