@@ -604,7 +604,6 @@ struct ContentView: View {
                 VStack(spacing: 0) {
                 bearProgressBar
                 categoryBar
-                searchRow
                 if !checkAllIDs.isEmpty && !browserSession.checkingIDs.isDisjoint(with: checkAllIDs) {
                     Text("確認中 \(checkAllIDs.count - browserSession.checkingIDs.intersection(checkAllIDs).count)/\(checkAllIDs.count)")
                         .font(.caption)
@@ -625,6 +624,10 @@ struct ContentView: View {
                 }
                 }
                 }
+            }
+            .safeAreaInset(edge: .bottom) {
+                searchRow
+                    .background(.ultraThinMaterial)
             }
             .navigationTitle("毎日ちょっとずつ")
             .tint(themeColor)
@@ -1217,14 +1220,31 @@ struct ContentView: View {
                             if !name.isEmpty { setCharacterName(name) }
                         }
                     }
-                    Picker("キャラクター", selection: $characterRaw) {
-                        Text("くま").tag("bear")
-                        Text("ねこ").tag("cat")
-                        Text("うさぎ").tag("rabbit")
-                        Text("ペンギン").tag("penguin")
-                        Text("ことり").tag("bird")
+                    ForEach(Self.characterOptions, id: \.id) { option in
+                        let unlocked = headerRoomProgress >= option.requiredStamps || characterRaw == option.id
+                        Button {
+                            characterRaw = option.id
+                            bearNameText = characterName
+                        } label: {
+                            HStack(spacing: 12) {
+                                CharacterPortrait(themeColor: themeColor, happy: true, accessory: "none", character: option.id, size: 44)
+                                    .grayscale(unlocked ? 0 : 1)
+                                    .opacity(unlocked ? 1 : 0.35)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(unlocked ? option.name : "？？？").foregroundStyle(.primary)
+                                    Text(unlocked ? (characterRaw == option.id ? "選択中" : "解放済み") : "スタンプ\(option.requiredStamps)個で解放（今\(headerRoomProgress)個）")
+                                        .font(.caption).foregroundStyle(.secondary)
+                                }
+                                Spacer()
+                                if characterRaw == option.id {
+                                    Image(systemName: "checkmark.circle.fill").foregroundStyle(themeColor)
+                                } else if !unlocked {
+                                    Image(systemName: "lock.fill").foregroundStyle(.secondary)
+                                }
+                            }
+                        }
+                        .disabled(!unlocked)
                     }
-                    .onChange(of: characterRaw) { _, _ in bearNameText = characterName }
                 }
                 Section("着せ替え") {
                     Picker("小物", selection: $bearAccessory) {
@@ -1272,6 +1292,14 @@ struct ContentView: View {
             .toolbar { ToolbarItem(placement: .cancellationAction) { Button("閉じる") { showingCharacter = false } } }
         }
     }
+
+    static let characterOptions: [(id: String, name: String, requiredStamps: Int)] = [
+        ("bear", "くま", 0),
+        ("cat", "ねこ", 3),
+        ("rabbit", "うさぎ", 7),
+        ("penguin", "ペンギン", 14),
+        ("bird", "ことり", 21)
+    ]
 
     private var bearDailyPhrase: String {
         let phrases = ["今日もちょっとずつ。", "一歩で十分だよ。", "焦らなくて大丈夫。", "始めたら半分進んだ気分。", "休む日も大事だよ。", "昨日の自分より少しだけ。", "できるところからいこう。"]

@@ -14,23 +14,16 @@ targets:
     preBuildScripts:
       - name: Decode alternate icon
         script: |
-          python3 -c "import base64,pathlib; [pathlib.Path(f'Sources/AlternateIcons/WhiteBear@{n}x.png').write_bytes(base64.b64decode(pathlib.Path(f'Sources/AlternateIcons/WhiteBear@{n}x.png.b64').read_text())) for n in (2,3)]"
+          python3 -c "import base64,pathlib; pathlib.Path('Sources/Assets.xcassets/WhiteBear.appiconset/WhiteBear-1024.png').write_bytes(base64.b64decode(pathlib.Path('icon/WhiteBear-1024.png.b64').read_text()))"
     resources:
       - path: Sources/Assets.xcassets
-      - path: Sources/AlternateIcons
     info:
       path: Sources/Info.plist
       properties:
         CFBundleDisplayName: 毎日ちょっとずつ
-        CFBundleShortVersionString: "4.4"
-        CFBundleVersion: "49"
+        CFBundleShortVersionString: "4.5"
+        CFBundleVersion: "50"
         UILaunchStoryboardName: ""
-        CFBundleIcons:
-          CFBundleAlternateIcons:
-            WhiteBear:
-              CFBundleIconFiles:
-                - WhiteBear
-              UIPrerenderedIcon: true
         UIApplicationSceneManifest:
           UIApplicationSupportsMultipleScenes: false
         UISupportedInterfaceOrientations:
@@ -40,6 +33,8 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: com.example.helloapp
         TARGETED_DEVICE_FAMILY: "1,2"
         SWIFT_VERSION: "5.0"
-        MARKETING_VERSION: "4.4"
-        CURRENT_PROJECT_VERSION: "49"
+        MARKETING_VERSION: "4.5"
+        CURRENT_PROJECT_VERSION: "50"
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        ASSETCATALOG_COMPILER_ALTERNATE_APPICON_NAMES: WhiteBear
+        ASSETCATALOG_COMPILER_INCLUDE_ALL_APPICON_ASSETS: "YES"
