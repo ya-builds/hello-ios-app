@@ -18,8 +18,10 @@ struct LinkItem: Identifiable, Codable, Equatable {
     var pageZoom: Double?
     var memo: String?
     var isLinkBroken: Bool?
+    var createdAt: Date?
+    var isArchived: Bool?
 
-    init(id: UUID = UUID(), title: String, urlString: String, isPinned: Bool = false, lastOpenedAt: Date? = nil, category: String? = "勉強", tags: [String]? = nil, checkTiming: String? = nil, lastCheckedAt: Date? = nil, pageZoom: Double? = nil, memo: String? = nil, isLinkBroken: Bool? = nil) {
+    init(id: UUID = UUID(), title: String, urlString: String, isPinned: Bool = false, lastOpenedAt: Date? = nil, category: String? = "勉強", tags: [String]? = nil, checkTiming: String? = nil, lastCheckedAt: Date? = nil, pageZoom: Double? = nil, memo: String? = nil, isLinkBroken: Bool? = nil, createdAt: Date? = nil, isArchived: Bool? = nil) {
         self.id = id
         self.title = title
         self.urlString = urlString
@@ -32,6 +34,8 @@ struct LinkItem: Identifiable, Codable, Equatable {
         self.pageZoom = pageZoom
         self.memo = memo
         self.isLinkBroken = isLinkBroken
+        self.createdAt = createdAt
+        self.isArchived = isArchived
     }
 
     var tagNames: [String] {
@@ -126,6 +130,32 @@ final class LinkStore: ObservableObject {
         }
     }
 
+    func renameCategory(_ old: String, to newName: String) {
+        let new = newName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !new.isEmpty, new != "すべて", old != new else { return }
+        if categories.contains(new) {
+            categories.removeAll { $0 == old }
+        } else if let index = categories.firstIndex(of: old) {
+            categories[index] = new
+        } else {
+            categories.append(new)
+        }
+        for index in items.indices {
+            var tags: [String] = []
+            for tag in items[index].tagNames {
+                let value = tag == old ? new : tag
+                if !tags.contains(value) { tags.append(value) }
+            }
+            items[index].tags = tags
+            items[index].category = tags.first
+        }
+    }
+
+    func setArchived(_ item: LinkItem, _ archived: Bool) {
+        guard let index = items.firstIndex(where: { $0.id == item.id }) else { return }
+        items[index].isArchived = archived
+    }
+
     func upsert(_ item: LinkItem) {
         item.tagNames.forEach(addCategory)
         if let index = items.firstIndex(where: { $0.id == item.id }) {
@@ -185,12 +215,17 @@ final class LinkStore: ObservableObject {
         return text
     }
 
-    func importJSON(_ data: Data) throws {
+    func importJSON(_ data: Data, merge: Bool) throws {
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
         let decoded = try decoder.decode([LinkItem].self, from: data)
         decoded.flatMap(\.tagNames).forEach(addCategory)
-        items = decoded
+        if merge {
+            let existingURLs = Set(items.map(\.urlString))
+            items.append(contentsOf: decoded.filter { !existingURLs.contains($0.urlString) })
+        } else {
+            items = decoded
+        }
         UserDefaults.standard.set(true, forKey: seededKey)
     }
 
@@ -250,7 +285,7 @@ struct ContentView: View {
     @AppStorage("pocketLink.startupMode") private var startupModeRaw = "restore"
     @State private var didRestoreStartup = false
     private var globalCheckTiming: CheckTiming { CheckTiming(rawValue: globalCheckTimingRaw) ?? .always }
-    @State private var selectedCategory = "すべて"
+    @State private var selectedTags: Set<String> = []
     @State private var didApplyInitialCategory = false
     @State private var showingAddCategory = false
     @State private var pendingCheckItem: LinkItem?
@@ -260,6 +295,12 @@ struct ContentView: View {
     @State private var showingAppUpdate = false
     @State private var appUpdateMessage: String?
     @State private var newCategory = ""
+    @State private var renamingCategory: String?
+    @State private var renameCategoryText = ""
+    @State private var showingArchive = false
+    @State private var pendingImportData: Data?
+    @State private var exportFileURL: URL?
+    @State private var checkAllIDs: Set<UUID> = []
 
     private var displayMode: DisplayMode {
         DisplayMode(rawValue: displayModeRaw) ?? .list
@@ -268,7 +309,8 @@ struct ContentView: View {
     private var visibleItems: [LinkItem] {
         let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
         let filtered = store.sortedItems.filter { item in
-            (selectedCategory == "すべて" || item.tagNames.contains(selectedCategory)) &&
+            item.isArchived != true &&
+            selectedTags.isSubset(of: Set(item.tagNames)) &&
             (query.isEmpty ||
              item.title.localizedCaseInsensitiveContains(query) || (item.memo?.localizedCaseInsensitiveContains(query) ?? false) ||
              item.urlString.localizedCaseInsensitiveContains(query) ||
@@ -290,6 +332,11 @@ struct ContentView: View {
                 if $0.isPinned != $1.isPinned { return $0.isPinned && !$1.isPinned }
                 return $0.title.localizedStandardCompare($1.title) == .orderedAscending
             }
+        case "added":
+            return filtered.sorted {
+                if $0.isPinned != $1.isPinned { return $0.isPinned && !$1.isPinned }
+                return ($0.createdAt ?? .distantPast) > ($1.createdAt ?? .distantPast)
+            }
         default:
             return filtered
         }
@@ -299,6 +346,12 @@ struct ContentView: View {
         NavigationStack {
             VStack(spacing: 0) {
                 categoryBar
+                if !checkAllIDs.isEmpty && !browserSession.checkingIDs.isDisjoint(with: checkAllIDs) {
+                    Text("確認中 \(checkAllIDs.count - browserSession.checkingIDs.intersection(checkAllIDs).count)/\(checkAllIDs.count)")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .padding(.vertical, 4)
+                }
                 Divider()
                 Group {
                 if visibleItems.isEmpty {
@@ -328,12 +381,22 @@ struct ContentView: View {
             }
         }
                 if !didApplyInitialCategory {
-                    selectedCategory = (initialCategory == "すべて" || store.categories.contains(initialCategory)) ? initialCategory : "すべて"
+                    selectedTags = (initialCategory != "すべて" && store.categories.contains(initialCategory)) ? [initialCategory] : []
                     didApplyInitialCategory = true
                 }
             }
             .searchable(text: $searchText, prompt: "検索")
             .toolbar {
+                ToolbarItemGroup(placement: .topBarLeading) {
+                    Button { showingReminders = true } label: { Image(systemName: "bell") }
+                        .accessibilityLabel("リマインダー")
+                    Menu {
+                        Picker("確認タイミング", selection: $globalCheckTimingRaw) {
+                            ForEach(CheckTiming.allCases) { timing in Text(timing.label).tag(timing.rawValue) }
+                        }
+                    } label: { Image(systemName: "clock") }
+                    .accessibilityLabel("確認タイミング")
+                }
                 ToolbarItemGroup(placement: .topBarTrailing) {
                     Button {
                         displayModeRaw = displayMode.next.rawValue
@@ -349,20 +412,12 @@ struct ContentView: View {
                             Label(latestAppVersion == nil ? "更新確認" : "更新あり \(latestAppVersion!)", systemImage: "arrow.down.circle")
                         }
                         Menu {
-                            Picker("確認タイミング", selection: $globalCheckTimingRaw) {
-                                ForEach(CheckTiming.allCases) { timing in
-                                    Text(timing.label).tag(timing.rawValue)
-                                }
-                            }
-                        } label: {
-                            Label("確認タイミング", systemImage: "clock")
-                        }
-                        Menu {
                             Picker("並び替え", selection: $sortModeRaw) {
                                 Text("手動順").tag("manual")
                                 Text("最近開いた順").tag("recent")
                                 Text("最終確認が古い順").tag("oldestChecked")
                                 Text("名前順").tag("name")
+                                Text("追加日順").tag("added")
                             }
                         } label: {
                             Label("並び替え", systemImage: "arrow.up.arrow.down")
@@ -376,12 +431,10 @@ struct ContentView: View {
                         } label: {
                             Label("起動時", systemImage: "play.circle")
                         }
-                        Button {
-                            showingReminders = true
-                        } label: {
-                            Label("リマインダー", systemImage: "bell")
+                        Button { showingArchive = true } label: {
+                            Label("アーカイブ", systemImage: "archivebox")
                         }
-                        ShareLink(item: store.exportJSON()) {
+                        Button { prepareExport() } label: {
                             Label("書き出し", systemImage: "square.and.arrow.up")
                         }
                         Button {
@@ -419,6 +472,10 @@ struct ContentView: View {
                 }
             }
         }
+        .sheet(isPresented: $showingArchive) {
+            ArchiveListView(items: store.items.filter { $0.isArchived == true }, onRestore: { store.setArchived($0, false) }, onDelete: { browserSession.close($0.id); store.delete($0) })
+        }
+        .sheet(item: $exportFileURL) { url in ShareSheet(items: [url]) }
         .sheet(isPresented: $showingReminders) {
             ReminderListView(store: reminderStore)
         }
@@ -436,10 +493,28 @@ struct ContentView: View {
             Button("キャンセル", role: .cancel) { newCategory = "" }
             Button("追加") {
                 store.addCategory(newCategory)
-                selectedCategory = newCategory.trimmingCharacters(in: .whitespacesAndNewlines)
+                selectedTags = [newCategory.trimmingCharacters(in: .whitespacesAndNewlines)]
                 newCategory = ""
             }
         }
+        .alert("タグ名を変更", isPresented: Binding(get: { renamingCategory != nil }, set: { if !$0 { renamingCategory = nil } })) {
+            TextField("タグ名", text: $renameCategoryText)
+            Button("キャンセル", role: .cancel) { renamingCategory = nil }
+            Button("変更") {
+                if let old = renamingCategory {
+                    let new = renameCategoryText.trimmingCharacters(in: .whitespacesAndNewlines)
+                    store.renameCategory(old, to: new)
+                    if selectedTags.contains(old) { selectedTags.remove(old); if !new.isEmpty && new != "すべて" { selectedTags.insert(new) } }
+                    if initialCategory == old && !new.isEmpty && new != "すべて" { initialCategory = new }
+                }
+                renamingCategory = nil
+            }
+        } message: { Text("既にあるタグ名にすると統合されます。") }
+        .alert("読み込み方法", isPresented: Binding(get: { pendingImportData != nil }, set: { if !$0 { pendingImportData = nil } })) {
+            Button("キャンセル", role: .cancel) { pendingImportData = nil }
+            Button("統合") { finishImport(merge: true) }
+            Button("置換", role: .destructive) { finishImport(merge: false) }
+        } message: { Text("統合は同じURLを除いて追加します。置換は今の一覧と入れ替えます。") }
         .alert("アクセスしますか？", isPresented: Binding(
             get: { pendingCheckItem != nil },
             set: { if !$0 { pendingCheckItem = nil } }
@@ -486,34 +561,36 @@ struct ContentView: View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 8) {
                 ForEach(["すべて"] + store.categories, id: \.self) { category in
-                    Button { selectedCategory = category } label: { Text(initialCategory == category ? "★ " + category : category) }
+                    let count = category == "すべて" ? store.items.filter { $0.isArchived != true }.count : store.items.filter { $0.isArchived != true && $0.tagNames.contains(category) }.count
+                    let isSelected = category == "すべて" ? selectedTags.isEmpty : selectedTags.contains(category)
+                    Button {
+                        if category == "すべて" { selectedTags = [] }
+                        else if selectedTags.contains(category) { selectedTags.remove(category) }
+                        else { selectedTags.insert(category) }
+                    } label: { Text((initialCategory == category ? "★ " : "") + category + " " + String(count)) }
                         .buttonStyle(.bordered)
-                        .tint(selectedCategory == category ? .teal : .gray)
+                        .tint(isSelected ? .teal : .gray)
                         .contextMenu {
                             Button {
                                 initialCategory = category
-                                selectedCategory = category
-                            } label: {
-                                Label("最初に表示する", systemImage: "star")
-                            }
+                                selectedTags = category == "すべて" ? [] : [category]
+                            } label: { Label("最初に表示する", systemImage: "star") }
                             if category != "すべて" {
+                                Button {
+                                    renamingCategory = category
+                                    renameCategoryText = category
+                                } label: { Label("タグ名を変更・統合", systemImage: "pencil") }
                                 Button(role: .destructive) {
                                     store.deleteCategory(category)
-                                    if selectedCategory == category { selectedCategory = "すべて" }
+                                    selectedTags.remove(category)
                                     if initialCategory == category { initialCategory = "すべて" }
-                                } label: {
-                                    Label("タグを削除", systemImage: "trash")
-                                }
+                                } label: { Label("タグを削除", systemImage: "trash") }
                             }
                         }
                 }
-                Button {
-                    showingAddCategory = true
-                } label: {
-                    Image(systemName: "plus")
-                }
-                .buttonStyle(.bordered)
-                .accessibilityLabel("タグを追加")
+                Button { showingAddCategory = true } label: { Image(systemName: "plus") }
+                    .buttonStyle(.bordered)
+                    .accessibilityLabel("タグを追加")
             }
             .padding(.horizontal)
             .padding(.vertical, 8)
@@ -526,7 +603,7 @@ struct ContentView: View {
                 Button {
                     open(item)
                 } label: {
-                    LinkRow(item: item, isChecking: browserSession.checkingIDs.contains(item.id), isSimple: displayMode == .simple) { requestCheck(item) }
+                    LinkRow(item: item, isChecking: browserSession.checkingIDs.contains(item.id), isSimple: displayMode == .simple, timingLabel: (item.checkTiming.flatMap(CheckTiming.init(rawValue:)) ?? globalCheckTiming).label) { requestCheck(item) }
                 }
                 .buttonStyle(.plain)
                 .contextMenu { itemMenu(item) }
@@ -555,7 +632,7 @@ struct ContentView: View {
                     Button {
                         open(item)
                     } label: {
-                        LinkCard(item: item, isChecking: browserSession.checkingIDs.contains(item.id), isSimple: false) { requestCheck(item) }
+                        LinkCard(item: item, isChecking: browserSession.checkingIDs.contains(item.id), isSimple: false, timingLabel: (item.checkTiming.flatMap(CheckTiming.init(rawValue:)) ?? globalCheckTiming).label) { requestCheck(item) }
                     }
                     .buttonStyle(.plain)
                     .contextMenu { itemMenu(item) }
@@ -607,6 +684,10 @@ struct ContentView: View {
                 Label("Safariで開く", systemImage: "safari")
             }
         }
+        Button {
+            browserSession.close(item.id)
+            store.setArchived(item, true)
+        } label: { Label("アーカイブする", systemImage: "archivebox") }
         Button(role: .destructive) {
             browserSession.close(item.id)
             store.delete(item)
@@ -677,11 +758,31 @@ struct ContentView: View {
     }
 
     private func performCheckAll(includeWiFiOnly: Bool) {
-        for item in visibleItems {
+        let targets = visibleItems.filter { item in
             let timing = item.checkTiming.flatMap(CheckTiming.init(rawValue:)) ?? globalCheckTiming
-            if !includeWiFiOnly && timing == .wifiOnly { continue }
-            performCheck(item)
+            return includeWiFiOnly || timing != .wifiOnly
         }
+        checkAllIDs = Set(targets.map(\.id))
+        targets.forEach(performCheck)
+    }
+
+    private func prepareExport() {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "yyMMdd"
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("pocket-link-\(formatter.string(from: Date())).json")
+        do {
+            try store.exportJSON().write(to: url, atomically: true, encoding: .utf8)
+            exportFileURL = url
+        } catch { message = "書き出せませんでした。" }
+    }
+
+    private func finishImport(merge: Bool) {
+        guard let data = pendingImportData else { return }
+        pendingImportData = nil
+        do {
+            try store.importJSON(data, merge: merge)
+            message = merge ? "リンク一覧を統合しました。" : "リンク一覧を置換しました。"
+        } catch { message = "読み込めませんでした。書き出したJSONファイルを選んでください。" }
     }
 
     private func checkLinkStatuses() async {
@@ -744,11 +845,48 @@ struct ContentView: View {
             let url = try result.get()
             let accessed = url.startAccessingSecurityScopedResource()
             defer { if accessed { url.stopAccessingSecurityScopedResource() } }
-            let data = try Data(contentsOf: url)
-            try store.importJSON(data)
-            message = "リンク一覧を読み込みました。"
+            pendingImportData = try Data(contentsOf: url)
         } catch {
             message = "読み込めませんでした。書き出したJSONファイルを選んでください。"
+        }
+    }
+}
+
+extension URL: @retroactive Identifiable { public var id: String { absoluteString } }
+
+struct ShareSheet: UIViewControllerRepresentable {
+    let items: [Any]
+    func makeUIViewController(context: Context) -> UIActivityViewController { UIActivityViewController(activityItems: items, applicationActivities: nil) }
+    func updateUIViewController(_ controller: UIActivityViewController, context: Context) {}
+}
+
+struct ArchiveListView: View {
+    @Environment(\.dismiss) private var dismiss
+    let items: [LinkItem]
+    let onRestore: (LinkItem) -> Void
+    let onDelete: (LinkItem) -> Void
+    var body: some View {
+        NavigationStack {
+            List {
+                if items.isEmpty { Text("アーカイブはありません。").foregroundStyle(.secondary) }
+                ForEach(items) { item in
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(item.title)
+                        Text(item.host).font(.caption).foregroundStyle(.secondary)
+                    }
+                    .contextMenu {
+                        Button { onRestore(item) } label: { Label("一覧に戻す", systemImage: "tray.and.arrow.up") }
+                        Button(role: .destructive) { onDelete(item) } label: { Label("削除", systemImage: "trash") }
+                    }
+                    .swipeActions {
+                        Button { onRestore(item) } label: { Label("戻す", systemImage: "tray.and.arrow.up") }
+                        Button(role: .destructive) { onDelete(item) } label: { Label("削除", systemImage: "trash") }
+                    }
+                }
+            }
+            .navigationTitle("アーカイブ")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar { ToolbarItem(placement: .cancellationAction) { Button("閉じる") { dismiss() } } }
         }
     }
 }
@@ -757,6 +895,7 @@ struct LinkRow: View {
     let item: LinkItem
     let isChecking: Bool
     let isSimple: Bool
+    let timingLabel: String
     let onCheck: () -> Void
 
     var body: some View {
@@ -783,7 +922,9 @@ struct LinkRow: View {
                         .foregroundStyle(.teal)
                         .lineLimit(1)
                 }
-                if let memo = item.memo, !memo.isEmpty {
+                Text("確認: " + timingLabel).font(.caption2).foregroundStyle(.secondary)
+                Text("確認: " + timingLabel).font(.caption2).foregroundStyle(.secondary)
+            if let memo = item.memo, !memo.isEmpty {
                     Text(memo)
                         .font(.caption)
                         .foregroundStyle(.secondary)
@@ -825,6 +966,7 @@ struct LinkCard: View {
     let item: LinkItem
     let isChecking: Bool
     let isSimple: Bool
+    let timingLabel: String
     let onCheck: () -> Void
 
     var body: some View {
@@ -958,6 +1100,7 @@ struct LinkEditView: View {
             Form {
                 Section("リンク") {
                     TextField("名前", text: $title)
+                    TextField("メモ", text: $memo)
                     TextField("URL", text: $urlString)
                         .keyboardType(.URL)
                         .textInputAutocapitalization(.never)
@@ -1071,7 +1214,9 @@ struct LinkEditView: View {
             lastCheckedAt: original?.lastCheckedAt,
                 pageZoom: original?.pageZoom,
                 memo: memo.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : memo.trimmingCharacters(in: .whitespacesAndNewlines),
-                isLinkBroken: original?.isLinkBroken
+                isLinkBroken: original?.isLinkBroken,
+                createdAt: original?.createdAt ?? Date(),
+                isArchived: original?.isArchived
         ))
         dismiss()
     }
