@@ -644,7 +644,7 @@ struct LinkIcon: View {
 
 func lastCheckedText(_ date: Date?) -> String {
     guard let date else { return "最終確認 未確認" }
-    return "最終確認 " + date.formatted(.dateTime.month().day().hour().minute())
+    return "最終確認 " + date.formatted(.dateTime.year(.twoDigits).month(.twoDigits).day(.twoDigits).hour(.twoDigits(amPM: .omitted)).minute(.twoDigits))
 }
 
 func lastOpenedText(_ date: Date?) -> String {
