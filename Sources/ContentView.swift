@@ -16,8 +16,10 @@ struct LinkItem: Identifiable, Codable, Equatable {
     var checkTiming: String?
     var lastCheckedAt: Date?
     var pageZoom: Double?
+    var memo: String?
+    var isLinkBroken: Bool?
 
-    init(id: UUID = UUID(), title: String, urlString: String, isPinned: Bool = false, lastOpenedAt: Date? = nil, category: String? = "勉強", tags: [String]? = nil, checkTiming: String? = nil, lastCheckedAt: Date? = nil, pageZoom: Double? = nil) {
+    init(id: UUID = UUID(), title: String, urlString: String, isPinned: Bool = false, lastOpenedAt: Date? = nil, category: String? = "勉強", tags: [String]? = nil, checkTiming: String? = nil, lastCheckedAt: Date? = nil, pageZoom: Double? = nil, memo: String? = nil, isLinkBroken: Bool? = nil) {
         self.id = id
         self.title = title
         self.urlString = urlString
@@ -28,6 +30,8 @@ struct LinkItem: Identifiable, Codable, Equatable {
         self.checkTiming = checkTiming
         self.lastCheckedAt = lastCheckedAt
         self.pageZoom = pageZoom
+        self.memo = memo
+        self.isLinkBroken = isLinkBroken
     }
 
     var tagNames: [String] {
@@ -148,6 +152,12 @@ final class LinkStore: ObservableObject {
     func markChecked(_ id: UUID, at date: Date) {
         guard let index = items.firstIndex(where: { $0.id == id }) else { return }
         items[index].lastCheckedAt = date
+        items[index].isLinkBroken = false
+    }
+
+    func setLinkBroken(_ id: UUID, broken: Bool) {
+        guard let index = items.firstIndex(where: { $0.id == id }) else { return }
+        items[index].isLinkBroken = broken
     }
 
     func setZoom(_ id: UUID, zoom: Double) {
@@ -237,6 +247,8 @@ struct ContentView: View {
     @AppStorage("pocketLink.initialCategory") private var initialCategory = "すべて"
     @AppStorage("pocketLink.checkTiming") private var globalCheckTimingRaw = CheckTiming.always.rawValue
     @AppStorage("pocketLink.sortMode") private var sortModeRaw = "manual"
+    @AppStorage("pocketLink.startupMode") private var startupModeRaw = "restore"
+    @State private var didRestoreStartup = false
     private var globalCheckTiming: CheckTiming { CheckTiming(rawValue: globalCheckTimingRaw) ?? .always }
     @State private var selectedCategory = "すべて"
     @State private var didApplyInitialCategory = false
@@ -258,7 +270,7 @@ struct ContentView: View {
         let filtered = store.sortedItems.filter { item in
             (selectedCategory == "すべて" || item.tagNames.contains(selectedCategory)) &&
             (query.isEmpty ||
-             item.title.localizedCaseInsensitiveContains(query) ||
+             item.title.localizedCaseInsensitiveContains(query) || (item.memo?.localizedCaseInsensitiveContains(query) ?? false) ||
              item.urlString.localizedCaseInsensitiveContains(query) ||
              item.tagNames.contains { $0.localizedCaseInsensitiveContains(query) })
         }
@@ -304,7 +316,17 @@ struct ContentView: View {
             }
             .navigationTitle("ポケットリンク")
             .onAppear {
-                Task { await reminderStore.scheduleAll(requestPermission: false) }
+                Task { await reminderStore.scheduleAll(requestPermission: false)
+            Task { await checkLinkStatuses() }
+            if !didRestoreStartup {
+                didRestoreStartup = true
+                if startupModeRaw == "list" {
+                    browserSession.clearOpened()
+                } else if startupModeRaw == "last", let id = browserSession.currentID, let item = store.items.first(where: { $0.id == id }) {
+                    browsingItem = item
+                }
+            }
+        }
                 if !didApplyInitialCategory {
                     selectedCategory = (initialCategory == "すべて" || store.categories.contains(initialCategory)) ? initialCategory : "すべて"
                     didApplyInitialCategory = true
@@ -344,6 +366,15 @@ struct ContentView: View {
                             }
                         } label: {
                             Label("並び替え", systemImage: "arrow.up.arrow.down")
+                        }
+                        Menu {
+                            Picker("起動時", selection: $startupModeRaw) {
+                                Text("一覧").tag("list")
+                                Text("最後のサイト").tag("last")
+                                Text("一覧＋前回復元").tag("restore")
+                            }
+                        } label: {
+                            Label("起動時", systemImage: "play.circle")
                         }
                         Button {
                             showingReminders = true
@@ -653,6 +684,23 @@ struct ContentView: View {
         }
     }
 
+    private func checkLinkStatuses() async {
+        guard browserSession.isWiFi else { return }
+        for item in store.items {
+            guard let url = item.url else { continue }
+            var request = URLRequest(url: url, timeoutInterval: 10)
+            request.httpMethod = "HEAD"
+            do {
+                let (_, response) = try await URLSession.shared.data(for: request)
+                if let http = response as? HTTPURLResponse {
+                    store.setLinkBroken(item.id, broken: http.statusCode >= 400 && http.statusCode != 401 && http.statusCode != 403 && http.statusCode != 405)
+                }
+            } catch {
+                store.setLinkBroken(item.id, broken: true)
+            }
+        }
+    }
+
     private func requestCheck(_ item: LinkItem) {
         let timing = item.checkTiming.flatMap(CheckTiming.init(rawValue:)) ?? globalCheckTiming
         if timing == .wifiOnly && !browserSession.isWiFi {
@@ -718,7 +766,7 @@ struct LinkRow: View {
             }
             VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 5) {
-                    Text(item.title)
+                    Text((item.isLinkBroken == true ? "⚠️ " : "") + item.title)
                         .font(.body.weight(.semibold))
                         .lineLimit(2)
                         .frame(maxWidth: .infinity, alignment: .leading)
@@ -735,9 +783,19 @@ struct LinkRow: View {
                         .foregroundStyle(.teal)
                         .lineLimit(1)
                 }
-                Text(lastOpenedText(item.lastOpenedAt) + "・" + lastCheckedText(item.lastCheckedAt))
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                if let memo = item.memo, !memo.isEmpty {
+                    Text(memo)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+                HStack(spacing: 2) {
+                    Text(lastOpenedText(item.lastOpenedAt) + "・")
+                    Text(lastCheckedText(item.lastCheckedAt))
+                        .foregroundStyle(isStale(item.lastCheckedAt) ? .orange : .secondary)
+                }
+                .font(.caption)
+                .foregroundStyle(.secondary)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .layoutPriority(1)
@@ -791,7 +849,7 @@ struct LinkCard: View {
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(.tertiary)
             }
-            Text(item.title)
+            Text((item.isLinkBroken == true ? "⚠️ " : "") + item.title)
                 .font(.headline)
                 .multilineTextAlignment(.leading)
                 .lineLimit(3)
@@ -802,9 +860,19 @@ struct LinkCard: View {
                     .foregroundStyle(.teal)
                     .lineLimit(1)
             }
-            Text(lastOpenedText(item.lastOpenedAt) + "・" + lastCheckedText(item.lastCheckedAt))
-                .font(.caption)
-                .foregroundStyle(.secondary)
+            if let memo = item.memo, !memo.isEmpty {
+                Text(memo)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+            HStack(spacing: 2) {
+                Text(lastOpenedText(item.lastOpenedAt) + "・")
+                Text(lastCheckedText(item.lastCheckedAt))
+                    .foregroundStyle(isStale(item.lastCheckedAt) ? .orange : .secondary)
+            }
+            .font(.caption)
+            .foregroundStyle(.secondary)
         }
         .frame(maxWidth: .infinity, minHeight: isSimple ? 92 : 132, alignment: .leading)
         .padding(14)
@@ -835,6 +903,11 @@ struct LinkIcon: View {
     }
 }
 
+func isStale(_ date: Date?) -> Bool {
+    guard let date else { return true }
+    return !Calendar.current.isDateInToday(date)
+}
+
 func lastCheckedText(_ date: Date?) -> String {
     guard let date else { return "最終確認 未確認" }
     return "最終確認 " + date.formatted(.dateTime.year(.twoDigits).month(.twoDigits).day(.twoDigits).hour(.twoDigits(amPM: .omitted)).minute(.twoDigits))
@@ -858,6 +931,7 @@ struct LinkEditView: View {
     let onSave: (LinkItem) -> Void
 
     @State private var title: String
+    @State private var memo: String
     @State private var urlString: String
     @State private var isPinned: Bool
     @State private var selectedTags: Set<String>
@@ -872,6 +946,7 @@ struct LinkEditView: View {
         self.existingItems = existingItems
         self.onSave = onSave
         _title = State(initialValue: item?.title ?? "")
+        _memo = State(initialValue: item?.memo ?? "")
         _urlString = State(initialValue: item?.urlString ?? "")
         _isPinned = State(initialValue: item?.isPinned ?? false)
         _selectedTags = State(initialValue: Set(item?.tagNames ?? [categories.first ?? "勉強"]))
@@ -994,7 +1069,9 @@ struct LinkEditView: View {
             tags: selectedTags.sorted(),
             checkTiming: checkTimingRaw == "inherit" ? nil : checkTimingRaw,
             lastCheckedAt: original?.lastCheckedAt,
-                pageZoom: original?.pageZoom
+                pageZoom: original?.pageZoom,
+                memo: memo.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : memo.trimmingCharacters(in: .whitespacesAndNewlines),
+                isLinkBroken: original?.isLinkBroken
         ))
         dismiss()
     }
@@ -1299,8 +1376,8 @@ struct ReminderEditView: View {
 
 @MainActor
 final class BrowserSession: ObservableObject {
-    @Published private(set) var openedIDs: [UUID] = []
-    @Published var currentID: UUID?
+    @Published private(set) var openedIDs: [UUID] = [] { didSet { saveOpened() } }
+    @Published var currentID: UUID? { didSet { saveOpened() } }
     @Published private(set) var checkingIDs: Set<UUID> = []
     private var pages: [UUID: WebPage] = [:]
     private var checkingPages: [UUID: WebPage] = [:]
@@ -1309,10 +1386,30 @@ final class BrowserSession: ObservableObject {
     private(set) var isWiFi = true
 
     init() {
+        if let data = UserDefaults.standard.data(forKey: "pocketLink.openedIDs"),
+           let ids = try? JSONDecoder().decode([UUID].self, from: data) {
+            openedIDs = ids
+        }
+        if let string = UserDefaults.standard.string(forKey: "pocketLink.currentID") {
+            currentID = UUID(uuidString: string)
+        }
         pathMonitor.pathUpdateHandler = { [weak self] path in
             Task { @MainActor in self?.isWiFi = path.usesInterfaceType(.wifi) }
         }
         pathMonitor.start(queue: DispatchQueue(label: "pocketLink.pathMonitor"))
+    }
+
+    private func saveOpened() {
+        if let data = try? JSONEncoder().encode(openedIDs) {
+            UserDefaults.standard.set(data, forKey: "pocketLink.openedIDs")
+        }
+        UserDefaults.standard.set(currentID?.uuidString, forKey: "pocketLink.currentID")
+    }
+
+    func clearOpened() {
+        openedIDs = []
+        currentID = nil
+        pages.removeAll()
     }
 
     func open(_ item: LinkItem, globalCheckTiming: CheckTiming, onChecked: @escaping (UUID, Date) -> Void) {
