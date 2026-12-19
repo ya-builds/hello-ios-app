@@ -458,7 +458,7 @@ struct ContentView: View {
                 Button {
                     open(item)
                 } label: {
-                    LinkRow(item: item, isChecking: browserSession.checkingIDs.contains(item.id), isSimple: false) { requestCheck(item) }
+                    LinkRow(item: item, isChecking: browserSession.checkingIDs.contains(item.id), isSimple: displayMode == .simple) { requestCheck(item) }
                 }
                 .buttonStyle(.plain)
                 .contextMenu { itemMenu(item) }
