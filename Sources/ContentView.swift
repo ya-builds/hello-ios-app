@@ -20,8 +20,9 @@ struct LinkItem: Identifiable, Codable, Equatable {
     var isLinkBroken: Bool?
     var createdAt: Date?
     var isArchived: Bool?
+    var openCount: Int?
 
-    init(id: UUID = UUID(), title: String, urlString: String, isPinned: Bool = false, lastOpenedAt: Date? = nil, category: String? = "勉強", tags: [String]? = nil, checkTiming: String? = nil, lastCheckedAt: Date? = nil, pageZoom: Double? = nil, memo: String? = nil, isLinkBroken: Bool? = nil, createdAt: Date? = nil, isArchived: Bool? = nil) {
+    init(id: UUID = UUID(), title: String, urlString: String, isPinned: Bool = false, lastOpenedAt: Date? = nil, category: String? = "勉強", tags: [String]? = nil, checkTiming: String? = nil, lastCheckedAt: Date? = nil, pageZoom: Double? = nil, memo: String? = nil, isLinkBroken: Bool? = nil, createdAt: Date? = nil, isArchived: Bool? = nil, openCount: Int? = nil) {
         self.id = id
         self.title = title
         self.urlString = urlString
@@ -36,6 +37,7 @@ struct LinkItem: Identifiable, Codable, Equatable {
         self.isLinkBroken = isLinkBroken
         self.createdAt = createdAt
         self.isArchived = isArchived
+        self.openCount = openCount
     }
 
     var tagNames: [String] {
@@ -72,6 +74,30 @@ enum CheckTiming: String, Codable, CaseIterable, Identifiable {
     }
 }
 
+enum TagColor: String, CaseIterable {
+    case blue, green, orange, pink, purple, gray
+    var label: String {
+        switch self {
+        case .blue: return "青"
+        case .green: return "緑"
+        case .orange: return "オレンジ"
+        case .pink: return "ピンク"
+        case .purple: return "紫"
+        case .gray: return "グレー"
+        }
+    }
+    var color: Color {
+        switch self {
+        case .blue: return .blue
+        case .green: return .green
+        case .orange: return .orange
+        case .pink: return .pink
+        case .purple: return .purple
+        case .gray: return .gray
+        }
+    }
+}
+
 @MainActor
 final class LinkStore: ObservableObject {
     @Published var items: [LinkItem] = [] {
@@ -80,14 +106,21 @@ final class LinkStore: ObservableObject {
     @Published var categories: [String] = ["勉強"] {
         didSet { saveCategories() }
     }
+    @Published var tagColors: [String: String] = [:] {
+        didSet { UserDefaults.standard.set(tagColors, forKey: tagColorsKey) }
+    }
 
     private let itemsKey = "pocketLink.items.v1"
     private let seededKey = "pocketLink.seeded.v1"
     private let categoriesKey = "pocketLink.categories.v1"
+    private let tagColorsKey = "pocketLink.tagColors.v1"
 
     init() {
         if let saved = UserDefaults.standard.stringArray(forKey: categoriesKey), !saved.isEmpty {
             categories = saved
+        }
+        if let savedColors = UserDefaults.standard.dictionary(forKey: tagColorsKey) as? [String: String] {
+            tagColors = savedColors
         }
         if let data = UserDefaults.standard.data(forKey: itemsKey),
            let decoded = try? JSONDecoder().decode([LinkItem].self, from: data) {
@@ -123,6 +156,7 @@ final class LinkStore: ObservableObject {
 
     func deleteCategory(_ name: String) {
         categories.removeAll { $0 == name }
+        tagColors.removeValue(forKey: name)
         for index in items.indices {
             let remaining = items[index].tagNames.filter { $0 != name }
             items[index].tags = remaining
@@ -140,6 +174,8 @@ final class LinkStore: ObservableObject {
         } else {
             categories.append(new)
         }
+        if tagColors[new] == nil { tagColors[new] = tagColors[old] }
+        tagColors.removeValue(forKey: old)
         for index in items.indices {
             var tags: [String] = []
             for tag in items[index].tagNames {
@@ -179,6 +215,17 @@ final class LinkStore: ObservableObject {
         items.removeAll { $0.id == item.id }
     }
 
+    func restoreDeleted(_ item: LinkItem, at index: Int) {
+        guard !items.contains(where: { $0.id == item.id }) else { return }
+        item.tagNames.forEach(addCategory)
+        items.insert(item, at: min(max(index, 0), items.count))
+    }
+
+    func setTagColor(_ tag: String, color: TagColor?) {
+        if let color { tagColors[tag] = color.rawValue }
+        else { tagColors.removeValue(forKey: tag) }
+    }
+
     func togglePin(_ item: LinkItem) {
         guard let index = items.firstIndex(where: { $0.id == item.id }) else { return }
         items[index].isPinned.toggle()
@@ -187,6 +234,7 @@ final class LinkStore: ObservableObject {
     func markOpened(_ item: LinkItem) {
         guard let index = items.firstIndex(where: { $0.id == item.id }) else { return }
         items[index].lastOpenedAt = Date()
+        items[index].openCount = (items[index].openCount ?? 0) + 1
     }
 
     func markChecked(_ id: UUID, at date: Date) {
@@ -328,6 +376,10 @@ struct ContentView: View {
     @State private var showingBulkTags = false
     @State private var showingSettingsImporter = false
     @State private var pendingSettings: SettingsBackup?
+    @State private var deletedItem: LinkItem?
+    @State private var deletedIndex = 0
+    @State private var undoToken = UUID()
+    @State private var websiteDataSizeText = "計算中"
 
     private var displayMode: DisplayMode {
         DisplayMode(rawValue: displayModeRaw) ?? .list
@@ -358,6 +410,12 @@ struct ContentView: View {
             return filtered.sorted {
                 if $0.isPinned != $1.isPinned { return $0.isPinned && !$1.isPinned }
                 return $0.title.localizedStandardCompare($1.title) == .orderedAscending
+            }
+        case "frequent":
+            return filtered.sorted {
+                if $0.isPinned != $1.isPinned { return $0.isPinned && !$1.isPinned }
+                if ($0.openCount ?? 0) != ($1.openCount ?? 0) { return ($0.openCount ?? 0) > ($1.openCount ?? 0) }
+                return ($0.lastOpenedAt ?? .distantPast) > ($1.lastOpenedAt ?? .distantPast)
             }
         case "added":
             return filtered.sorted {
@@ -397,6 +455,7 @@ struct ContentView: View {
             .navigationTitle("ポケットリンク")
             .onAppear {
                 openPendingLinkIfNeeded()
+                Task { await updateWebsiteDataSize() }
                 Task { await reminderStore.scheduleAll(requestPermission: false)
             Task { await checkLinkStatuses() }
             if !didRestoreStartup {
@@ -415,6 +474,25 @@ struct ContentView: View {
             }
             .onReceive(NotificationCenter.default.publisher(for: Notification.Name("pocketLink.openPendingLink"))) { _ in openPendingLinkIfNeeded() }
             .searchable(text: $searchText, prompt: "検索")
+            .overlay(alignment: .bottom) {
+                if let deletedItem {
+                    HStack(spacing: 16) {
+                        Text("「\(deletedItem.title)」を削除しました").lineLimit(1)
+                        Button("元に戻す") {
+                            store.restoreDeleted(deletedItem, at: deletedIndex)
+                            self.deletedItem = nil
+                        }
+                        .fontWeight(.semibold)
+                    }
+                    .font(.subheadline)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 12)
+                    .background(.regularMaterial, in: Capsule())
+                    .shadow(radius: 6)
+                    .padding(.horizontal)
+                    .padding(.bottom, 12)
+                }
+            }
             .toolbar {
                 ToolbarItemGroup(placement: .topBarLeading) {
                     Button { showingReminders = true } label: { Image(systemName: "bell") }
@@ -447,6 +525,7 @@ struct ContentView: View {
                                 Text("最終確認が古い順").tag("oldestChecked")
                                 Text("名前順").tag("name")
                                 Text("追加日順").tag("added")
+                                Text("よく開く順").tag("frequent")
                             }
                         } label: {
                             Label("並び替え", systemImage: "arrow.up.arrow.down")
@@ -474,6 +553,13 @@ struct ContentView: View {
                         Button { showingBulkTags = true } label: { Label("一括タグ付け", systemImage: "tag") }
                         Button { prepareSettingsExport() } label: { Label("設定書き出し", systemImage: "gearshape.arrow.triangle.2.circlepath") }
                         Button { showingSettingsImporter = true } label: { Label("設定読み込み", systemImage: "gearshape") }
+                        Button { browserSession.clearOpened() } label: {
+                            Label("開いたサイトを全部閉じる", systemImage: "xmark.circle")
+                        }
+                        .disabled(browserSession.openedIDs.isEmpty)
+                        Button { Task { await updateWebsiteDataSize() } } label: {
+                            Label("Webサイトデータ 約\(websiteDataSizeText)", systemImage: "internaldrive")
+                        }
                         Button {
                             clearWebCache()
                         } label: {
@@ -505,7 +591,7 @@ struct ContentView: View {
             }
         }
         .sheet(isPresented: $showingArchive) {
-            ArchiveListView(items: store.items.filter { $0.isArchived == true }, onRestore: { store.setArchived($0, false) }, onDelete: { browserSession.close($0.id); store.delete($0) })
+            ArchiveListView(items: store.items.filter { $0.isArchived == true }, onRestore: { store.setArchived($0, false) }, onDelete: { showingArchive = false; deleteWithUndo($0) })
         }
         .sheet(item: $exportFileURL) { url in ShareSheet(items: [url]) }
         .sheet(isPresented: $showingReminders) {
@@ -608,9 +694,9 @@ struct ContentView: View {
                         if category == "すべて" { selectedTags = [] }
                         else if selectedTags.contains(category) { selectedTags.remove(category) }
                         else { selectedTags.insert(category) }
-                    } label: { Text((initialCategory == category ? "★ " : "") + category + " " + String(count)) }
+                    } label: { Text((isSelected ? "✓ " : "") + (initialCategory == category ? "★ " : "") + category + " " + String(count)) }
                         .buttonStyle(.bordered)
-                        .tint(isSelected ? .teal : .gray)
+                        .tint(tagTint(category, selected: isSelected))
                         .contextMenu {
                             Button {
                                 initialCategory = category
@@ -621,6 +707,14 @@ struct ContentView: View {
                                     renamingCategory = category
                                     renameCategoryText = category
                                 } label: { Label("タグ名を変更・統合", systemImage: "pencil") }
+                                Menu {
+                                    ForEach(TagColor.allCases, id: \.rawValue) { color in
+                                        Button { store.setTagColor(category, color: color) } label: {
+                                            Label(color.label, systemImage: store.tagColors[category] == color.rawValue ? "checkmark.circle.fill" : "circle.fill")
+                                        }
+                                    }
+                                    Button { store.setTagColor(category, color: nil) } label: { Label("標準に戻す", systemImage: "circle") }
+                                } label: { Label("色", systemImage: "paintpalette") }
                                 Button(role: .destructive) {
                                     store.deleteCategory(category)
                                     selectedTags.remove(category)
@@ -644,7 +738,7 @@ struct ContentView: View {
                 Button {
                     open(item)
                 } label: {
-                    LinkRow(item: item, isChecking: browserSession.checkingIDs.contains(item.id), isSimple: displayMode == .simple, timingLabel: (item.checkTiming.flatMap(CheckTiming.init(rawValue:)) ?? globalCheckTiming).label) { requestCheck(item) }
+                    LinkRow(item: item, isChecking: browserSession.checkingIDs.contains(item.id), isSimple: displayMode == .simple, timingLabel: (item.checkTiming.flatMap(CheckTiming.init(rawValue:)) ?? globalCheckTiming).label, tagColors: store.tagColors) { requestCheck(item) }
                 }
                 .buttonStyle(.plain)
                 .contextMenu { itemMenu(item) }
@@ -660,7 +754,7 @@ struct ContentView: View {
                 store.move(fromOffsets: offsets, toOffset: destination)
             }
             .onDelete { offsets in
-                offsets.map { visibleItems[$0] }.forEach(store.delete)
+                offsets.map { visibleItems[$0] }.forEach(deleteWithUndo)
             }
         }
         .listStyle(.insetGrouped)
@@ -673,7 +767,7 @@ struct ContentView: View {
                     Button {
                         open(item)
                     } label: {
-                        LinkCard(item: item, isChecking: browserSession.checkingIDs.contains(item.id), isSimple: false, timingLabel: (item.checkTiming.flatMap(CheckTiming.init(rawValue:)) ?? globalCheckTiming).label) { requestCheck(item) }
+                        LinkCard(item: item, isChecking: browserSession.checkingIDs.contains(item.id), isSimple: false, timingLabel: (item.checkTiming.flatMap(CheckTiming.init(rawValue:)) ?? globalCheckTiming).label, tagColors: store.tagColors) { requestCheck(item) }
                     }
                     .buttonStyle(.plain)
                     .contextMenu { itemMenu(item) }
@@ -730,11 +824,53 @@ struct ContentView: View {
             store.setArchived(item, true)
         } label: { Label("アーカイブする", systemImage: "archivebox") }
         Button(role: .destructive) {
-            browserSession.close(item.id)
-            store.delete(item)
+            deleteWithUndo(item)
         } label: {
             Label("削除", systemImage: "trash")
         }
+    }
+
+    private func tagTint(_ category: String, selected: Bool) -> Color {
+        if category == "すべて" { return selected ? .teal : .gray }
+        guard let raw = store.tagColors[category], let color = TagColor(rawValue: raw) else {
+            return selected ? .teal : .gray
+        }
+        return selected ? color.color : color.color.opacity(0.45)
+    }
+
+    private func deleteWithUndo(_ item: LinkItem) {
+        deletedIndex = store.items.firstIndex(where: { $0.id == item.id }) ?? store.items.count
+        deletedItem = item
+        browserSession.close(item.id)
+        store.delete(item)
+        let token = UUID()
+        undoToken = token
+        Task {
+            try? await Task.sleep(for: .seconds(5))
+            if undoToken == token { deletedItem = nil }
+        }
+    }
+
+    private func updateWebsiteDataSize() async {
+        let bytes = await Task.detached(priority: .utility) { () -> Int64 in
+            let fileManager = FileManager.default
+            var total: Int64 = 0
+            var roots: [URL] = []
+            if let library = fileManager.urls(for: .libraryDirectory, in: .userDomainMask).first {
+                roots.append(library.appendingPathComponent("WebKit", isDirectory: true))
+                roots.append(library.appendingPathComponent("Caches", isDirectory: true))
+            }
+            for root in roots {
+                guard let enumerator = fileManager.enumerator(at: root, includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey]) else { continue }
+                for case let url as URL in enumerator {
+                    if let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]), values.isRegularFile == true {
+                        total += Int64(values.fileSize ?? 0)
+                    }
+                }
+            }
+            return total
+        }.value
+        websiteDataSizeText = ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
     }
 
     private func checkAppUpdate(showResult: Bool) async {
@@ -926,6 +1062,7 @@ struct ContentView: View {
         ) {
             Task { @MainActor in
                 message = "Webキャッシュを掃除しました。各サイトの記録は消していません。"
+                Task { await updateWebsiteDataSize() }
             }
         }
     }
@@ -1066,11 +1203,27 @@ struct ArchiveListView: View {
     }
 }
 
+struct TagNamesText: View {
+    let tags: [String]
+    let tagColors: [String: String]
+    var body: some View {
+        HStack(spacing: 4) {
+            ForEach(tags, id: \.self) { tag in
+                Text("#" + tag)
+                    .foregroundStyle(TagColor(rawValue: tagColors[tag] ?? "")?.color ?? .teal)
+            }
+        }
+        .font(.caption)
+        .lineLimit(1)
+    }
+}
+
 struct LinkRow: View {
     let item: LinkItem
     let isChecking: Bool
     let isSimple: Bool
     let timingLabel: String
+    let tagColors: [String: String]
     let onCheck: () -> Void
 
     var body: some View {
@@ -1091,13 +1244,7 @@ struct LinkRow: View {
                             .foregroundStyle(.secondary)
                     }
                 }
-                if !item.tagNames.isEmpty {
-                    Text(item.tagNames.map { "#" + $0 }.joined(separator: " "))
-                        .font(.caption)
-                        .foregroundStyle(.teal)
-                        .lineLimit(1)
-                }
-                Text("確認: " + timingLabel).font(.caption2).foregroundStyle(.secondary)
+                if !item.tagNames.isEmpty { TagNamesText(tags: item.tagNames, tagColors: tagColors) }
                 Text("確認: " + timingLabel).font(.caption2).foregroundStyle(.secondary)
             if let memo = item.memo, !memo.isEmpty {
                     Text(memo)
@@ -1142,6 +1289,7 @@ struct LinkCard: View {
     let isChecking: Bool
     let isSimple: Bool
     let timingLabel: String
+    let tagColors: [String: String]
     let onCheck: () -> Void
 
     var body: some View {
@@ -1171,12 +1319,7 @@ struct LinkCard: View {
                 .multilineTextAlignment(.leading)
                 .lineLimit(3)
             Spacer(minLength: 0)
-            if !item.tagNames.isEmpty {
-                Text(item.tagNames.map { "#" + $0 }.joined(separator: " "))
-                    .font(.caption)
-                    .foregroundStyle(.teal)
-                    .lineLimit(1)
-            }
+            if !item.tagNames.isEmpty { TagNamesText(tags: item.tagNames, tagColors: tagColors) }
             if let memo = item.memo, !memo.isEmpty {
                 Text(memo)
                     .font(.caption)
@@ -1391,7 +1534,8 @@ struct LinkEditView: View {
                 memo: memo.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : memo.trimmingCharacters(in: .whitespacesAndNewlines),
                 isLinkBroken: original?.isLinkBroken,
                 createdAt: original?.createdAt ?? Date(),
-                isArchived: original?.isArchived
+                isArchived: original?.isArchived,
+                openCount: original?.openCount
         ))
         dismiss()
     }
