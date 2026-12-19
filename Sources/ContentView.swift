@@ -566,6 +566,7 @@ struct ContentView: View {
             VStack(spacing: 0) {
                 bearProgressBar
                 categoryBar
+                searchRow
                 if !checkAllIDs.isEmpty && !browserSession.checkingIDs.isDisjoint(with: checkAllIDs) {
                     Text("確認中 \(checkAllIDs.count - browserSession.checkingIDs.intersection(checkAllIDs).count)/\(checkAllIDs.count)")
                         .font(.caption)
@@ -577,7 +578,7 @@ struct ContentView: View {
                     ContentUnavailableView(
                         searchText.isEmpty ? "リンクがありません" : "見つかりません",
                         systemImage: "link",
-                        description: Text(searchText.isEmpty ? "右上の＋から追加できます。" : "検索語を変えてみてください。")
+                        description: Text(searchText.isEmpty ? "検索バー横の＋から追加できます。" : "検索語を変えてみてください。")
                     )
                 } else if displayMode == .list || displayMode == .simple {
                     listView
@@ -644,7 +645,6 @@ struct ContentView: View {
             .onChange(of: browserSession.checkingIDs) { oldIDs, newIDs in
                 handleCheckingFinished(removed: oldIDs.subtracting(newIDs))
             }
-            .searchable(text: $searchText, prompt: "検索")
             .overlay(alignment: .bottom) {
                 VStack(spacing: 8) {
                 if showingCompletionToast {
@@ -720,13 +720,6 @@ struct ContentView: View {
                     } label: {
                         Image(systemName: "ellipsis.circle")
                     }
-
-                    Button {
-                        showingAdd = true
-                    } label: {
-                        Image(systemName: "plus")
-                    }
-                    .accessibilityLabel("リンクを追加")
 
                     Button {
                         requestCheckAll()
@@ -1349,6 +1342,49 @@ struct ContentView: View {
             }
         }
         .onAppear { previousDoneCount = done }
+    }
+
+    private var searchRow: some View {
+        HStack(spacing: 8) {
+            HStack(spacing: 6) {
+                Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
+                TextField("検索", text: $searchText)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                if !searchText.isEmpty {
+                    Button { searchText = "" } label: {
+                        Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
+                    }
+                    .accessibilityLabel("検索を消す")
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 7)
+            .background(Color.secondary.opacity(0.12), in: Capsule())
+            Menu {
+                Picker("並び替え", selection: $sortModeRaw) {
+                    Text("手動順").tag("manual")
+                    Text("最近開いた順").tag("recent")
+                    Text("最終確認が古い順").tag("oldestChecked")
+                    Text("名前順").tag("name")
+                    Text("追加日順").tag("added")
+                }
+            } label: {
+                Image(systemName: "arrow.up.arrow.down")
+                    .frame(width: 34, height: 34)
+                    .background(Color.secondary.opacity(0.12), in: Circle())
+            }
+            .accessibilityLabel("並び替え")
+            Button { showingAdd = true } label: {
+                Image(systemName: "plus")
+                    .font(.system(size: 16, weight: .semibold))
+                    .frame(width: 34, height: 34)
+                    .background(themeColor.opacity(0.16), in: Circle())
+            }
+            .accessibilityLabel("リンクを追加")
+        }
+        .padding(.horizontal)
+        .padding(.vertical, 4)
     }
 
     private var categoryBar: some View {
@@ -3528,7 +3564,8 @@ struct BrowserView: View {
                         onExitSequence()
                         dismiss()
                     } label: {
-                        Image(systemName: "list.bullet")
+                        Image(systemName: "chevron.left")
+                            .font(.system(size: 17, weight: .semibold))
                     }
                     .accessibilityLabel("一覧へ戻る")
                 }
