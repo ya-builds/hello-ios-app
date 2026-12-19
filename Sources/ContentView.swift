@@ -280,7 +280,7 @@ struct ContentView: View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 8) {
                 ForEach(["すべて"] + store.categories, id: \.self) { category in
-                    Button(category) { selectedCategory = category }
+                    Button { selectedCategory = category } label: { Text(category) }
                         .buttonStyle(.bordered)
                         .tint(selectedCategory == category ? .teal : .gray)
                         .contextMenu {
