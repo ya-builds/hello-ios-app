@@ -608,10 +608,6 @@ struct LinkEditView: View {
         return url
     }
 
-    private func saveCategories() {
-        UserDefaults.standard.set(categories, forKey: categoriesKey)
-    }
-
     private func save() {
         guard let url = normalizedURL else {
             errorMessage = "URLを確認してください。"
