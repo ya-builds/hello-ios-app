@@ -307,8 +307,13 @@ struct ContentView: View {
                     Button {
                         requestCheckAll()
                     } label: {
-                        Image(systemName: "arrow.clockwise")
+                        if browserSession.checkingIDs.isEmpty {
+                            Image(systemName: "arrow.clockwise")
+                        } else {
+                            ProgressView()
+                        }
                     }
+                    .disabled(!browserSession.checkingIDs.isEmpty)
                     .accessibilityLabel("すべて最新確認")
                 }
             }
@@ -410,7 +415,7 @@ struct ContentView: View {
                 Button {
                     open(item)
                 } label: {
-                    LinkRow(item: item) { requestCheck(item) }
+                    LinkRow(item: item, isChecking: browserSession.checkingIDs.contains(item.id)) { requestCheck(item) }
                 }
                 .buttonStyle(.plain)
                 .contextMenu { itemMenu(item) }
@@ -439,7 +444,7 @@ struct ContentView: View {
                     Button {
                         open(item)
                     } label: {
-                        LinkCard(item: item) { requestCheck(item) }
+                        LinkCard(item: item, isChecking: browserSession.checkingIDs.contains(item.id)) { requestCheck(item) }
                     }
                     .buttonStyle(.plain)
                     .contextMenu { itemMenu(item) }
@@ -572,6 +577,7 @@ struct ContentView: View {
 
 struct LinkRow: View {
     let item: LinkItem
+    let isChecking: Bool
     let onCheck: () -> Void
 
     var body: some View {
@@ -612,11 +618,16 @@ struct LinkRow: View {
         }
         .contentShape(Rectangle())
         .padding(.vertical, 3)
+        .opacity(isChecking ? 0.55 : 1)
+        .overlay {
+            if isChecking { ProgressView() }
+        }
     }
 }
 
 struct LinkCard: View {
     let item: LinkItem
+    let isChecking: Bool
     let onCheck: () -> Void
 
     var body: some View {
@@ -654,6 +665,10 @@ struct LinkCard: View {
         .frame(maxWidth: .infinity, minHeight: 132, alignment: .leading)
         .padding(14)
         .background(.quaternary.opacity(0.55), in: RoundedRectangle(cornerRadius: 18))
+        .opacity(isChecking ? 0.55 : 1)
+        .overlay {
+            if isChecking { ProgressView() }
+        }
     }
 }
 
@@ -1135,6 +1150,7 @@ struct ReminderEditView: View {
 final class BrowserSession: ObservableObject {
     @Published private(set) var openedIDs: [UUID] = []
     @Published var currentID: UUID?
+    @Published private(set) var checkingIDs: Set<UUID> = []
     private var pages: [UUID: WebPage] = [:]
     private var checkingPages: [UUID: WebPage] = [:]
     private let maxOpened = 5
@@ -1161,15 +1177,25 @@ final class BrowserSession: ObservableObject {
     }
 
     func check(_ item: LinkItem, globalCheckTiming: CheckTiming, onChecked: @escaping (UUID, Date) -> Void) {
+        checkingIDs.insert(item.id)
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(30))
+            self?.checkingIDs.remove(item.id)
+            self?.checkingPages[item.id] = nil
+        }
         if let page = pages[item.id] {
             page.loadFromNetwork()
             return
         }
         let timing = item.checkTiming.flatMap(CheckTiming.init(rawValue:)) ?? globalCheckTiming
-        let page = WebPage(item: item, timing: timing, isWiFi: isWiFi) { [weak self] id, date in
+        let page = WebPage(item: item, timing: timing, isWiFi: isWiFi, onChecked: { [weak self] id, date in
             onChecked(id, date)
+            self?.checkingIDs.remove(id)
             self?.checkingPages[id] = nil
-        }
+        }, onCheckEnded: { [weak self] id in
+            self?.checkingIDs.remove(id)
+            self?.checkingPages[id] = nil
+        })
         checkingPages[item.id] = page
         page.loadFromNetwork()
     }
@@ -1191,7 +1217,12 @@ final class BrowserSession: ObservableObject {
         if let page = pages[item.id], page.url == item.url, page.timing == timing {
             return page
         }
-        let page = WebPage(item: item, timing: timing, isWiFi: isWiFi, onChecked: onChecked)
+        let page = WebPage(item: item, timing: timing, isWiFi: isWiFi, onChecked: { [weak self] id, date in
+            onChecked(id, date)
+            self?.checkingIDs.remove(id)
+        }, onCheckEnded: { [weak self] id in
+            self?.checkingIDs.remove(id)
+        })
         pages[item.id] = page
         return page
     }
@@ -1206,11 +1237,13 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
     let webView: WKWebView
     private let itemID: UUID
     private let onChecked: (UUID, Date) -> Void
+    private let onCheckEnded: (UUID) -> Void
     private var pendingNetworkCheck: Bool
 
-    init(item: LinkItem, timing: CheckTiming, isWiFi: Bool, onChecked: @escaping (UUID, Date) -> Void) {
+    init(item: LinkItem, timing: CheckTiming, isWiFi: Bool, onChecked: @escaping (UUID, Date) -> Void, onCheckEnded: @escaping (UUID) -> Void = { _ in }) {
         itemID = item.id
         self.onChecked = onChecked
+        self.onCheckEnded = onCheckEnded
         pendingNetworkCheck = timing == .always || (timing == .wifiOnly && isWiFi)
         url = item.url
         self.timing = timing
@@ -1262,11 +1295,18 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
 
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
         isLoading = false
+        if pendingNetworkCheck {
+            pendingNetworkCheck = false
+            onCheckEnded(itemID)
+        }
     }
 
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
         isLoading = false
-        pendingNetworkCheck = false
+        if pendingNetworkCheck {
+            pendingNetworkCheck = false
+            onCheckEnded(itemID)
+        }
         if timing == .cache || timing == .wifiOnly {
             needsAccessPrompt = true
         }
