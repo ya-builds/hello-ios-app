@@ -9,13 +9,20 @@ struct LinkItem: Identifiable, Codable, Equatable {
     var urlString: String
     var isPinned: Bool
     var lastOpenedAt: Date?
+    var category: String?
 
-    init(id: UUID = UUID(), title: String, urlString: String, isPinned: Bool = false, lastOpenedAt: Date? = nil) {
+    init(id: UUID = UUID(), title: String, urlString: String, isPinned: Bool = false, lastOpenedAt: Date? = nil, category: String? = "勉強") {
         self.id = id
         self.title = title
         self.urlString = urlString
         self.isPinned = isPinned
         self.lastOpenedAt = lastOpenedAt
+        self.category = category
+    }
+
+    var categoryName: String {
+        let value = category?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return value.isEmpty ? "未分類" : value
     }
 
     var url: URL? { URL(string: urlString) }
@@ -32,11 +39,18 @@ final class LinkStore: ObservableObject {
     @Published var items: [LinkItem] = [] {
         didSet { save() }
     }
+    @Published var categories: [String] = ["勉強"] {
+        didSet { saveCategories() }
+    }
 
     private let itemsKey = "pocketLink.items.v1"
     private let seededKey = "pocketLink.seeded.v1"
+    private let categoriesKey = "pocketLink.categories.v1"
 
     init() {
+        if let saved = UserDefaults.standard.stringArray(forKey: categoriesKey), !saved.isEmpty {
+            categories = saved
+        }
         if let data = UserDefaults.standard.data(forKey: itemsKey),
            let decoded = try? JSONDecoder().decode([LinkItem].self, from: data) {
             items = decoded
@@ -63,7 +77,22 @@ final class LinkStore: ObservableObject {
         }.map(\.element)
     }
 
+    func addCategory(_ name: String) {
+        let value = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !value.isEmpty, value != "すべて", !categories.contains(value) else { return }
+        categories.append(value)
+    }
+
+    func deleteCategory(_ name: String) {
+        categories.removeAll { $0 == name }
+        for index in items.indices where items[index].categoryName == name {
+            items[index].category = "未分類"
+        }
+        if !categories.contains("未分類") { categories.append("未分類") }
+    }
+
     func upsert(_ item: LinkItem) {
+        addCategory(item.categoryName)
         if let index = items.firstIndex(where: { $0.id == item.id }) {
             items[index] = item
         } else {
@@ -113,6 +142,10 @@ final class LinkStore: ObservableObject {
         UserDefaults.standard.set(true, forKey: seededKey)
     }
 
+    private func saveCategories() {
+        UserDefaults.standard.set(categories, forKey: categoriesKey)
+    }
+
     private func save() {
         guard let data = try? JSONEncoder().encode(items) else { return }
         UserDefaults.standard.set(data, forKey: itemsKey)
@@ -129,6 +162,7 @@ enum DisplayMode: String, CaseIterable {
 
 struct ContentView: View {
     @StateObject private var store = LinkStore()
+    @StateObject private var browserSession = BrowserSession()
     @AppStorage("pocketLink.displayMode") private var displayModeRaw = DisplayMode.list.rawValue
     @State private var searchText = ""
     @State private var editingItem: LinkItem?
@@ -136,6 +170,9 @@ struct ContentView: View {
     @State private var browsingItem: LinkItem?
     @State private var showingImporter = false
     @State private var message: String?
+    @State private var selectedCategory = "すべて"
+    @State private var showingAddCategory = false
+    @State private var newCategory = ""
 
     private var displayMode: DisplayMode {
         DisplayMode(rawValue: displayModeRaw) ?? .list
@@ -143,16 +180,20 @@ struct ContentView: View {
 
     private var visibleItems: [LinkItem] {
         let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !query.isEmpty else { return store.sortedItems }
-        return store.sortedItems.filter {
-            $0.title.localizedCaseInsensitiveContains(query) ||
-            $0.urlString.localizedCaseInsensitiveContains(query)
+        return store.sortedItems.filter { item in
+            (selectedCategory == "すべて" || item.categoryName == selectedCategory) &&
+            (query.isEmpty ||
+             item.title.localizedCaseInsensitiveContains(query) ||
+             item.urlString.localizedCaseInsensitiveContains(query))
         }
     }
 
     var body: some View {
         NavigationStack {
-            Group {
+            VStack(spacing: 0) {
+                categoryBar
+                Divider()
+                Group {
                 if visibleItems.isEmpty {
                     ContentUnavailableView(
                         searchText.isEmpty ? "リンクがありません" : "見つかりません",
@@ -163,6 +204,7 @@ struct ContentView: View {
                     listView
                 } else {
                     cardView
+                }
                 }
             }
             .navigationTitle("ポケットリンク")
@@ -204,13 +246,22 @@ struct ContentView: View {
             }
         }
         .sheet(isPresented: $showingAdd) {
-            LinkEditView(item: nil) { store.upsert($0) }
+            LinkEditView(item: nil, categories: store.categories) { store.upsert($0) }
         }
         .sheet(item: $editingItem) { item in
-            LinkEditView(item: item) { store.upsert($0) }
+            LinkEditView(item: item, categories: store.categories) { store.upsert($0) }
         }
         .fullScreenCover(item: $browsingItem) { item in
-            BrowserView(item: item)
+            BrowserView(item: item, session: browserSession, items: store.items)
+        }
+        .alert("タブを追加", isPresented: $showingAddCategory) {
+            TextField("タブ名", text: $newCategory)
+            Button("キャンセル", role: .cancel) { newCategory = "" }
+            Button("追加") {
+                store.addCategory(newCategory)
+                selectedCategory = newCategory.trimmingCharacters(in: .whitespacesAndNewlines)
+                newCategory = ""
+            }
         }
         .fileImporter(isPresented: $showingImporter, allowedContentTypes: [.json]) { result in
             importFile(result)
@@ -222,6 +273,37 @@ struct ContentView: View {
             Button("OK", role: .cancel) { message = nil }
         } message: {
             Text(message ?? "")
+        }
+    }
+
+    private var categoryBar: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                ForEach(["すべて"] + store.categories, id: \.self) { category in
+                    Button(category) { selectedCategory = category }
+                        .buttonStyle(.bordered)
+                        .tint(selectedCategory == category ? .teal : .gray)
+                        .contextMenu {
+                            if category != "すべて" {
+                                Button(role: .destructive) {
+                                    store.deleteCategory(category)
+                                    if selectedCategory == category { selectedCategory = "すべて" }
+                                } label: {
+                                    Label("タブを削除", systemImage: "trash")
+                                }
+                            }
+                        }
+                }
+                Button {
+                    showingAddCategory = true
+                } label: {
+                    Image(systemName: "plus")
+                }
+                .buttonStyle(.bordered)
+                .accessibilityLabel("タブを追加")
+            }
+            .padding(.horizontal)
+            .padding(.vertical, 8)
         }
     }
 
@@ -308,6 +390,7 @@ struct ContentView: View {
             }
         }
         Button(role: .destructive) {
+            browserSession.close(item.id)
             store.delete(item)
         } label: {
             Label("削除", systemImage: "trash")
@@ -316,6 +399,7 @@ struct ContentView: View {
 
     private func open(_ item: LinkItem) {
         store.markOpened(item)
+        browserSession.open(item)
         browsingItem = item
     }
 
@@ -441,20 +525,24 @@ func lastOpenedText(_ date: Date?) -> String {
 struct LinkEditView: View {
     @Environment(\.dismiss) private var dismiss
     let original: LinkItem?
+    let categories: [String]
     let onSave: (LinkItem) -> Void
 
     @State private var title: String
     @State private var urlString: String
     @State private var isPinned: Bool
+    @State private var category: String
     @State private var isFetchingTitle = false
     @State private var errorMessage: String?
 
-    init(item: LinkItem?, onSave: @escaping (LinkItem) -> Void) {
+    init(item: LinkItem?, categories: [String], onSave: @escaping (LinkItem) -> Void) {
         original = item
+        self.categories = categories
         self.onSave = onSave
         _title = State(initialValue: item?.title ?? "")
         _urlString = State(initialValue: item?.urlString ?? "")
         _isPinned = State(initialValue: item?.isPinned ?? false)
+        _category = State(initialValue: item?.categoryName ?? categories.first ?? "勉強")
     }
 
     var body: some View {
@@ -480,6 +568,11 @@ struct LinkEditView: View {
                     }
                 }
                 Section {
+                    Picker("タブ", selection: $category) {
+                        ForEach(Array(Set(categories + [category])).sorted(), id: \.self) { value in
+                            Text(value).tag(value)
+                        }
+                    }
                     Toggle("上に固定", isOn: $isPinned)
                 }
                 if let errorMessage {
@@ -515,6 +608,10 @@ struct LinkEditView: View {
         return url
     }
 
+    private func saveCategories() {
+        UserDefaults.standard.set(categories, forKey: categoriesKey)
+    }
+
     private func save() {
         guard let url = normalizedURL else {
             errorMessage = "URLを確認してください。"
@@ -526,7 +623,8 @@ struct LinkEditView: View {
             title: finalTitle.isEmpty ? (url.host ?? "リンク") : finalTitle,
             urlString: url.absoluteString,
             isPinned: isPinned,
-            lastOpenedAt: original?.lastOpenedAt
+            lastOpenedAt: original?.lastOpenedAt,
+            category: category
         ))
         dismiss()
     }
@@ -568,44 +666,161 @@ struct LinkEditView: View {
     }
 }
 
+
+@MainActor
+final class BrowserSession: ObservableObject {
+    @Published private(set) var openedIDs: [UUID] = []
+    @Published var currentID: UUID?
+    private var pages: [UUID: WebPage] = [:]
+    private let maxOpened = 5
+
+    func open(_ item: LinkItem) {
+        if !openedIDs.contains(item.id) {
+            openedIDs.append(item.id)
+        }
+        currentID = item.id
+        _ = page(for: item)
+        while openedIDs.count > maxOpened {
+            guard let oldest = openedIDs.first(where: { $0 != currentID }) else { break }
+            close(oldest)
+        }
+    }
+
+    func close(_ id: UUID) {
+        openedIDs.removeAll { $0 == id }
+        pages[id] = nil
+        if currentID == id { currentID = openedIDs.last }
+    }
+
+    func move(by offset: Int) {
+        guard let currentID, let index = openedIDs.firstIndex(of: currentID), !openedIDs.isEmpty else { return }
+        let next = (index + offset + openedIDs.count) % openedIDs.count
+        self.currentID = openedIDs[next]
+    }
+
+    func page(for item: LinkItem) -> WebPage {
+        if let page = pages[item.id], page.url == item.url {
+            return page
+        }
+        let page = WebPage(item: item)
+        pages[item.id] = page
+        return page
+    }
+}
+
+@MainActor
+final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDelegate {
+    let url: URL?
+    @Published var isLoading = true
+    let webView: WKWebView
+
+    init(item: LinkItem) {
+        url = item.url
+        let configuration = WKWebViewConfiguration()
+        configuration.websiteDataStore = .default()
+        configuration.allowsInlineMediaPlayback = true
+        webView = WKWebView(frame: .zero, configuration: configuration)
+        super.init()
+        webView.navigationDelegate = self
+        webView.uiDelegate = self
+        webView.allowsBackForwardNavigationGestures = true
+        if let url {
+            webView.load(URLRequest(url: url))
+        } else {
+            isLoading = false
+        }
+    }
+
+    func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
+        isLoading = true
+    }
+
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        isLoading = false
+    }
+
+    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+        isLoading = false
+    }
+
+    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+        isLoading = false
+    }
+
+    func webView(
+        _ webView: WKWebView,
+        createWebViewWith configuration: WKWebViewConfiguration,
+        for navigationAction: WKNavigationAction,
+        windowFeatures: WKWindowFeatures
+    ) -> WKWebView? {
+        if navigationAction.targetFrame == nil, let url = navigationAction.request.url {
+            webView.load(URLRequest(url: url))
+        }
+        return nil
+    }
+}
+
 struct BrowserView: View {
     @Environment(\.dismiss) private var dismiss
     let item: LinkItem
-    @State private var reloadToken = UUID()
-    @State private var isLoading = true
+    @ObservedObject var session: BrowserSession
+    let items: [LinkItem]
+
+    private var currentItem: LinkItem {
+        items.first(where: { $0.id == session.currentID }) ?? item
+    }
 
     var body: some View {
+        let page = session.page(for: currentItem)
         NavigationStack {
             ZStack(alignment: .top) {
-                if let url = item.url {
-                    WebView(url: url, reloadToken: reloadToken, isLoading: $isLoading)
+                if currentItem.url != nil {
+                    RetainedWebView(page: page)
                 } else {
                     ContentUnavailableView("URLを開けません", systemImage: "link.badge.plus")
                 }
-                if isLoading {
-                    ProgressView()
-                        .padding(.top, 8)
-                }
+                LoadingIndicator(page: page)
             }
-            .navigationTitle(item.title)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
                     Button {
                         dismiss()
                     } label: {
-                        Label("ポケットリンク", systemImage: "chevron.left")
+                        Image(systemName: "list.bullet")
+                    }
+                    .accessibilityLabel("一覧へ戻る")
+                }
+                ToolbarItem(placement: .principal) {
+                    HStack(spacing: 10) {
+                        Button {
+                            session.move(by: -1)
+                        } label: {
+                            Image(systemName: "chevron.left")
+                        }
+                        .disabled(session.openedIDs.count < 2)
+                        .accessibilityLabel("前のサイト")
+                        Text(currentItem.title)
+                            .font(.headline)
+                            .lineLimit(1)
+                        Button {
+                            session.move(by: 1)
+                        } label: {
+                            Image(systemName: "chevron.right")
+                        }
+                        .disabled(session.openedIDs.count < 2)
+                        .accessibilityLabel("次のサイト")
                     }
                 }
                 ToolbarItemGroup(placement: .topBarTrailing) {
                     Button {
-                        reloadToken = UUID()
+                        page.webView.reload()
                     } label: {
                         Image(systemName: "arrow.clockwise")
                     }
                     .accessibilityLabel("再読み込み")
 
-                    if let url = item.url {
+                    if let url = currentItem.url {
                         Menu {
                             ShareLink(item: url) {
                                 Label("共有", systemImage: "square.and.arrow.up")
@@ -620,6 +835,12 @@ struct BrowserView: View {
                             } label: {
                                 Label("Safariで開く", systemImage: "safari")
                             }
+                            Button(role: .destructive) {
+                                session.close(currentItem.id)
+                                dismiss()
+                            } label: {
+                                Label("このサイトを閉じる", systemImage: "xmark")
+                            }
                         } label: {
                             Image(systemName: "ellipsis.circle")
                         }
@@ -630,71 +851,24 @@ struct BrowserView: View {
     }
 }
 
-struct WebView: UIViewRepresentable {
-    let url: URL
-    let reloadToken: UUID
-    @Binding var isLoading: Bool
-
-    func makeCoordinator() -> Coordinator {
-        Coordinator(isLoading: $isLoading)
-    }
+struct RetainedWebView: UIViewRepresentable {
+    let page: WebPage
 
     func makeUIView(context: Context) -> WKWebView {
-        let configuration = WKWebViewConfiguration()
-        configuration.websiteDataStore = .default()
-        configuration.allowsInlineMediaPlayback = true
-        let webView = WKWebView(frame: .zero, configuration: configuration)
-        webView.navigationDelegate = context.coordinator
-        webView.uiDelegate = context.coordinator
-        webView.allowsBackForwardNavigationGestures = true
-        context.coordinator.loadedURL = url
-        context.coordinator.reloadToken = reloadToken
-        webView.load(URLRequest(url: url))
-        return webView
+        page.webView
     }
 
-    func updateUIView(_ webView: WKWebView, context: Context) {
-        if context.coordinator.reloadToken != reloadToken {
-            context.coordinator.reloadToken = reloadToken
-            webView.reload()
-        }
-    }
+    func updateUIView(_ webView: WKWebView, context: Context) {}
+}
 
-    final class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate {
-        @Binding var isLoading: Bool
-        var loadedURL: URL?
-        var reloadToken: UUID?
 
-        init(isLoading: Binding<Bool>) {
-            _isLoading = isLoading
-        }
+struct LoadingIndicator: View {
+    @ObservedObject var page: WebPage
 
-        func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
-            isLoading = true
-        }
-
-        func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
-            isLoading = false
-        }
-
-        func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
-            isLoading = false
-        }
-
-        func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
-            isLoading = false
-        }
-
-        func webView(
-            _ webView: WKWebView,
-            createWebViewWith configuration: WKWebViewConfiguration,
-            for navigationAction: WKNavigationAction,
-            windowFeatures: WKWindowFeatures
-        ) -> WKWebView? {
-            if navigationAction.targetFrame == nil, let url = navigationAction.request.url {
-                webView.load(URLRequest(url: url))
-            }
-            return nil
+    var body: some View {
+        if page.isLoading {
+            ProgressView()
+                .padding(.top, 8)
         }
     }
 }
