@@ -474,6 +474,7 @@ struct ContentView: View {
     @State private var showingReminders = false
     @AppStorage("pocketLink.displayMode") private var displayModeRaw = DisplayMode.list.rawValue
     @State private var searchText = ""
+    @FocusState private var searchFocused: Bool
     @State private var editingItem: LinkItem?
     @State private var showingAdd = false
     @State private var browsingItem: LinkItem?
@@ -1388,16 +1389,32 @@ struct ContentView: View {
                 TextField("検索", text: $searchText)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
+                    .submitLabel(.search)
+                    .focused($searchFocused)
+                    .onSubmit { searchFocused = false }
                 if !searchText.isEmpty {
                     Button { searchText = "" } label: {
-                        Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.system(size: 18))
+                            .foregroundStyle(.secondary)
+                            .frame(width: 32, height: 32)
+                            .contentShape(Rectangle())
                     }
+                    .buttonStyle(.plain)
                     .accessibilityLabel("検索を消す")
                 }
             }
             .padding(.horizontal, 10)
             .padding(.vertical, 7)
             .background(Color.secondary.opacity(0.12), in: Capsule())
+            if searchFocused {
+                Button("キャンセル") {
+                    searchText = ""
+                    searchFocused = false
+                }
+                .font(.subheadline)
+                .fixedSize()
+            }
             Menu {
                 Picker("並び替え", selection: $sortModeRaw) {
                     Text("手動順").tag("manual")
@@ -1422,6 +1439,14 @@ struct ContentView: View {
         }
         .padding(.horizontal)
         .padding(.vertical, 4)
+        .toolbar {
+            ToolbarItemGroup(placement: .keyboard) {
+                Button("消す") { searchText = "" }
+                    .disabled(searchText.isEmpty)
+                Spacer()
+                Button("完了") { searchFocused = false }
+            }
+        }
     }
 
     private var categoryBar: some View {
