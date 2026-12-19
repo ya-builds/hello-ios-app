@@ -516,6 +516,7 @@ struct ContentView: View {
     @State private var didRestoreStartup = false
     private var globalCheckTiming: CheckTiming { CheckTiming(rawValue: globalCheckTimingRaw) ?? .always }
     @State private var selectedTags: Set<String> = []
+    @State private var showUntaggedOnly = false
     @State private var didApplyInitialCategory = false
     @State private var showingAddCategory = false
     @State private var pendingCheckItem: LinkItem?
@@ -565,7 +566,7 @@ struct ContentView: View {
         let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
         let filtered = store.sortedItems.filter { item in
             item.isArchived != true &&
-            selectedTags.isSubset(of: Set(item.tagNames)) &&
+            (showUntaggedOnly ? item.tagNames.isEmpty : selectedTags.isSubset(of: Set(item.tagNames))) &&
             (query.isEmpty ||
              item.title.localizedCaseInsensitiveContains(query) || (item.memo?.localizedCaseInsensitiveContains(query) ?? false) ||
              item.urlString.localizedCaseInsensitiveContains(query) ||
@@ -1641,13 +1642,19 @@ struct ContentView: View {
         }
     }
 
+    private var untaggedCount: Int {
+        store.items.filter { $0.isArchived != true && $0.tagNames.isEmpty }.count
+    }
+
     private var categoryBar: some View {
+        HStack(spacing: 0) {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 8) {
                 ForEach(["すべて"] + store.categories, id: \.self) { category in
                     let count = category == "すべて" ? store.items.filter { $0.isArchived != true }.count : store.items.filter { $0.isArchived != true && $0.tagNames.contains(category) }.count
-                    let isSelected = category == "すべて" ? selectedTags.isEmpty : selectedTags.contains(category)
+                    let isSelected = !showUntaggedOnly && (category == "すべて" ? selectedTags.isEmpty : selectedTags.contains(category))
                     Button {
+                        showUntaggedOnly = false
                         if category == "すべて" { selectedTags = [] }
                         else if selectedTags.contains(category) { selectedTags.remove(category) }
                         else { selectedTags.insert(category) }
@@ -1692,8 +1699,22 @@ struct ContentView: View {
                     .buttonStyle(.bordered)
                     .accessibilityLabel("タグを追加")
             }
-            .padding(.horizontal)
+            .padding(.leading)
+            .padding(.trailing, 8)
             .padding(.vertical, 4)
+        }
+        Divider().frame(height: 28)
+        Button {
+            showUntaggedOnly.toggle()
+            if showUntaggedOnly { selectedTags = [] }
+        } label: {
+            Text((showUntaggedOnly ? "✓ " : "") + "タグなし " + String(untaggedCount))
+                .fixedSize()
+        }
+        .buttonStyle(.bordered)
+        .tint(showUntaggedOnly ? themeColor : .gray)
+        .padding(.horizontal, 8)
+        .accessibilityLabel("タグなしのサイトだけ表示")
         }
     }
 
