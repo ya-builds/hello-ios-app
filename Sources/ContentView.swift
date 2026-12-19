@@ -1685,24 +1685,6 @@ struct BulkTagView: View {
             }
             .navigationTitle("一括タグ付け")
             .navigationBarTitleDisplayMode(.inline)
-            .safeAreaInset(edge: .top) {
-                if sequenceRemaining > 0, let onSequenceAction {
-                    HStack(spacing: 10) {
-                        Text("あと\(sequenceRemaining)件")
-                            .font(.subheadline.weight(.semibold))
-                        Spacer()
-                        Button("済み") { onSequenceAction(true) }
-                            .buttonStyle(.borderedProminent)
-                            .controlSize(.small)
-                        Button("やらない") { onSequenceAction(false) }
-                            .buttonStyle(.bordered)
-                            .controlSize(.small)
-                    }
-                    .padding(.horizontal)
-                    .padding(.vertical, 6)
-                    .background(.bar)
-                }
-            }
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("キャンセル") { dismiss() } }
                 ToolbarItem(placement: .confirmationAction) {
@@ -2810,6 +2792,24 @@ struct BrowserView: View {
                     .id(currentItem.id)
             }
             .navigationBarTitleDisplayMode(.inline)
+            .safeAreaInset(edge: .top) {
+                if sequenceRemaining > 0, let onSequenceAction {
+                    HStack(spacing: 10) {
+                        Text("あと\(sequenceRemaining)件")
+                            .font(.subheadline.weight(.semibold))
+                        Spacer()
+                        Button("済み") { onSequenceAction(true) }
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.small)
+                        Button("やらない") { onSequenceAction(false) }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                    }
+                    .padding(.horizontal)
+                    .padding(.vertical, 6)
+                    .background(.bar)
+                }
+            }
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
                     Button {
