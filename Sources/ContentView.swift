@@ -215,6 +215,10 @@ struct ContentView: View {
     @State private var showingAddCategory = false
     @State private var pendingCheckItem: LinkItem?
     @State private var showingCheckAllAccessPrompt = false
+    @State private var latestAppVersion: String?
+    @State private var latestAppDownloadURL: URL?
+    @State private var showingAppUpdate = false
+    @State private var appUpdateMessage: String?
     @State private var newCategory = ""
 
     private var displayMode: DisplayMode {
@@ -254,6 +258,7 @@ struct ContentView: View {
             .navigationTitle("ポケットリンク")
             .onAppear {
                 Task { await reminderStore.scheduleAll(requestPermission: false) }
+                Task { await checkAppUpdate(showResult: false) }
                 if !didApplyInitialCategory {
                     selectedCategory = (initialCategory == "すべて" || store.categories.contains(initialCategory)) ? initialCategory : "すべて"
                     didApplyInitialCategory = true
@@ -270,6 +275,11 @@ struct ContentView: View {
                     .accessibilityLabel(displayMode == .list ? "カード表示" : "一覧表示")
 
                     Menu {
+                        Button {
+                            Task { await checkAppUpdate(showResult: true) }
+                        } label: {
+                            Label(latestAppVersion == nil ? "アプリ更新を確認" : "アプリ更新あり \(latestAppVersion!)", systemImage: "arrow.down.circle")
+                        }
                         Picker("確認タイミング", selection: $globalCheckTimingRaw) {
                             ForEach(CheckTiming.allCases) { timing in
                                 Text(timing.label).tag(timing.rawValue)
@@ -357,6 +367,16 @@ struct ContentView: View {
             Button("すべてアクセスする") { performCheckAll(includeWiFiOnly: true) }
         } message: {
             Text("Wi-Fi時のみ確認するサイトがあります。モバイル通信でどうしますか？")
+        }
+        .alert("アプリ更新", isPresented: $showingAppUpdate) {
+            Button("あとで", role: .cancel) {}
+            if let latestAppDownloadURL {
+                Button("SideStoreで更新") {
+                    openSideStoreInstall(latestAppDownloadURL)
+                }
+            }
+        } message: {
+            Text(appUpdateMessage ?? "")
         }
         .fileImporter(isPresented: $showingImporter, allowedContentTypes: [.json]) { result in
             importFile(result)
@@ -501,6 +521,56 @@ struct ContentView: View {
             store.delete(item)
         } label: {
             Label("削除", systemImage: "trash")
+        }
+    }
+
+    private func checkAppUpdate(showResult: Bool) async {
+        struct Source: Decodable {
+            struct App: Decodable {
+                let version: String
+                let buildVersion: String
+                let downloadURL: URL
+            }
+            let apps: [App]
+        }
+        let currentVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0"
+        let currentBuild = Int(Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "0") ?? 0
+        do {
+            var components = URLComponents(string: "https://raw.githubusercontent.com/ya-builds/hello-ios-app/main/source.json")!
+            components.queryItems = [URLQueryItem(name: "t", value: String(Int(Date().timeIntervalSince1970)))]
+            var request = URLRequest(url: components.url!)
+            request.cachePolicy = .reloadIgnoringLocalCacheData
+            let (data, _) = try await URLSession.shared.data(for: request)
+            guard let app = try JSONDecoder().decode(Source.self, from: data).apps.first else { return }
+            let latestBuild = Int(app.buildVersion) ?? 0
+            if latestBuild > currentBuild {
+                latestAppVersion = app.version
+                latestAppDownloadURL = app.downloadURL
+                appUpdateMessage = "新しい版 \(app.version) があります。今は \(currentVersion) です。VPNをオンにしてSideStoreで更新してください。"
+                if showResult { showingAppUpdate = true }
+            } else {
+                latestAppVersion = nil
+                latestAppDownloadURL = nil
+                if showResult {
+                    appUpdateMessage = "最新版 \(currentVersion) です。"
+                    showingAppUpdate = true
+                }
+            }
+        } catch {
+            if showResult {
+                appUpdateMessage = "更新情報を確認できませんでした。"
+                showingAppUpdate = true
+            }
+        }
+    }
+
+    private func openSideStoreInstall(_ downloadURL: URL) {
+        var components = URLComponents()
+        components.scheme = "sidestore"
+        components.host = "install"
+        components.queryItems = [URLQueryItem(name: "url", value: downloadURL.absoluteString)]
+        if let url = components.url {
+            UIApplication.shared.open(url)
         }
     }
 
