@@ -684,6 +684,8 @@ struct LinkRow: View {
                     Text(item.title)
                         .font(.body.weight(.semibold))
                         .lineLimit(2)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .fixedSize(horizontal: false, vertical: true)
                     if item.isPinned {
                         Image(systemName: "pin.fill")
                             .font(.caption)
@@ -701,14 +703,17 @@ struct LinkRow: View {
                     .foregroundStyle(.secondary)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
+            .layoutPriority(1)
             Button {
                 onCheck()
             } label: {
                 Image(systemName: "arrow.clockwise")
             }
             .buttonStyle(.borderless)
+            .fixedSize()
             .accessibilityLabel("最新確認")
             Image(systemName: "chevron.right")
+                .fixedSize()
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(.tertiary)
         }
