@@ -213,6 +213,7 @@ struct ContentView: View {
     @State private var selectedCategory = "すべて"
     @State private var didApplyInitialCategory = false
     @State private var showingAddCategory = false
+    @State private var pendingCheckItem: LinkItem?
     @State private var newCategory = ""
 
     private var displayMode: DisplayMode {
@@ -325,6 +326,18 @@ struct ContentView: View {
                 newCategory = ""
             }
         }
+        .alert("アクセスしますか？", isPresented: Binding(
+            get: { pendingCheckItem != nil },
+            set: { if !$0 { pendingCheckItem = nil } }
+        )) {
+            Button("やめる", role: .cancel) { pendingCheckItem = nil }
+            Button("アクセスする") {
+                if let item = pendingCheckItem { performCheck(item) }
+                pendingCheckItem = nil
+            }
+        } message: {
+            Text("Wi-Fi時のみ確認する設定です。モバイル通信で最新確認しますか？")
+        }
         .fileImporter(isPresented: $showingImporter, allowedContentTypes: [.json]) { result in
             importFile(result)
         }
@@ -382,7 +395,7 @@ struct ContentView: View {
                 Button {
                     open(item)
                 } label: {
-                    LinkRow(item: item)
+                    LinkRow(item: item) { requestCheck(item) }
                 }
                 .buttonStyle(.plain)
                 .contextMenu { itemMenu(item) }
@@ -411,7 +424,7 @@ struct ContentView: View {
                     Button {
                         open(item)
                     } label: {
-                        LinkCard(item: item)
+                        LinkCard(item: item) { requestCheck(item) }
                     }
                     .buttonStyle(.plain)
                     .contextMenu { itemMenu(item) }
@@ -423,6 +436,11 @@ struct ContentView: View {
 
     @ViewBuilder
     private func itemMenu(_ item: LinkItem) -> some View {
+        Button {
+            requestCheck(item)
+        } label: {
+            Label("最新確認", systemImage: "arrow.clockwise")
+        }
         Button {
             store.togglePin(item)
         } label: {
@@ -466,6 +484,21 @@ struct ContentView: View {
         }
     }
 
+    private func requestCheck(_ item: LinkItem) {
+        let timing = item.checkTiming.flatMap(CheckTiming.init(rawValue:)) ?? globalCheckTiming
+        if timing == .wifiOnly && !browserSession.isWiFi {
+            pendingCheckItem = item
+        } else {
+            performCheck(item)
+        }
+    }
+
+    private func performCheck(_ item: LinkItem) {
+        browserSession.check(item, globalCheckTiming: globalCheckTiming) { id, date in
+            store.markChecked(id, at: date)
+        }
+    }
+
     private func open(_ item: LinkItem) {
         store.markOpened(item)
         browserSession.open(item, globalCheckTiming: globalCheckTiming) { id, date in store.markChecked(id, at: date) }
@@ -505,6 +538,7 @@ struct ContentView: View {
 
 struct LinkRow: View {
     let item: LinkItem
+    let onCheck: () -> Void
 
     var body: some View {
         HStack(spacing: 12) {
@@ -531,6 +565,13 @@ struct LinkRow: View {
                     .foregroundStyle(.secondary)
             }
             Spacer()
+            Button {
+                onCheck()
+            } label: {
+                Image(systemName: "arrow.clockwise")
+            }
+            .buttonStyle(.borderless)
+            .accessibilityLabel("最新確認")
             Image(systemName: "chevron.right")
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(.tertiary)
@@ -542,12 +583,20 @@ struct LinkRow: View {
 
 struct LinkCard: View {
     let item: LinkItem
+    let onCheck: () -> Void
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack {
                 LinkIcon(item: item, size: 44)
                 Spacer()
+                Button {
+                    onCheck()
+                } label: {
+                    Image(systemName: "arrow.clockwise")
+                }
+                .buttonStyle(.borderless)
+                .accessibilityLabel("最新確認")
                 if item.isPinned {
                     Image(systemName: "pin.fill")
                         .foregroundStyle(.secondary)
@@ -1053,6 +1102,7 @@ final class BrowserSession: ObservableObject {
     @Published private(set) var openedIDs: [UUID] = []
     @Published var currentID: UUID?
     private var pages: [UUID: WebPage] = [:]
+    private var checkingPages: [UUID: WebPage] = [:]
     private let maxOpened = 5
     private let pathMonitor = NWPathMonitor()
     private(set) var isWiFi = true
@@ -1074,6 +1124,20 @@ final class BrowserSession: ObservableObject {
             guard let oldest = openedIDs.first(where: { $0 != currentID }) else { break }
             close(oldest)
         }
+    }
+
+    func check(_ item: LinkItem, globalCheckTiming: CheckTiming, onChecked: @escaping (UUID, Date) -> Void) {
+        if let page = pages[item.id] {
+            page.loadFromNetwork()
+            return
+        }
+        let timing = item.checkTiming.flatMap(CheckTiming.init(rawValue:)) ?? globalCheckTiming
+        let page = WebPage(item: item, timing: timing, isWiFi: isWiFi) { [weak self] id, date in
+            onChecked(id, date)
+            self?.checkingPages[id] = nil
+        }
+        checkingPages[item.id] = page
+        page.loadFromNetwork()
     }
 
     func close(_ id: UUID) {
