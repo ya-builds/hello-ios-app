@@ -2561,16 +2561,6 @@ struct BulkTagView: View {
     var body: some View {
         NavigationStack {
             List {
-                Section("更新タイミング") {
-                    Picker("更新タイミング", selection: $checkTimingRaw) {
-                        Text("全体設定に従う").tag("inherit")
-                        Text("常時").tag("always")
-                        Text("Wi-Fi時のみ").tag("wifiOnly")
-                        Text("キャッシュ利用").tag("cache")
-                        Text("手動").tag("manual")
-                    }
-                    .pickerStyle(.menu)
-                }
                 Section("タグ") {
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 8) {
@@ -2675,7 +2665,7 @@ struct ShareSheet: UIViewControllerRepresentable {
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
-        ("5.1", ["編集画面の更新タイミングを見つけやすく上部に表示"]),
+        ("5.1", ["編集画面の更新タイミングの名前を分かりやすく"]),
         ("5.0", ["上部アイコンをすっきりさせ、設定のクイック操作に集約", "設定のデータタブに更新内容を追加", "通知をタップすると設定画面を開くように"]),
         ("4.9", ["診断用スクリプトを除去した正式版"]),
         ("4.8", ["暗めテーマ（明るい／暗め／システム）", "お着替え・テーマ・フォント・アイコンの段階解放", "済み・やらないを今日は消す表示", "シンプル系アイコン4種（足跡・本と星・チェック・毎）", "タグなし絞り込み、タグ並び替え、色アイコン修正", "記録カレンダーの日本語表記", "リマインダーの毎週・複数曜日", "部屋背景とヘッダーの調整"]),
@@ -3621,26 +3611,7 @@ struct LinkEditView: View {
     var body: some View {
         NavigationStack {
             Form {
-                Section("リンク") {
-                    TextField("名前", text: $title)
-                    TextField("メモ", text: $memo)
-                    TextField("URL", text: $urlString)
-                        .keyboardType(.URL)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                    HStack {
-                        Button("コピーしたURLを貼る") {
-                            if let copied = UIPasteboard.general.string {
-                                urlString = copied.trimmingCharacters(in: .whitespacesAndNewlines)
-                            }
-                        }
-                        Spacer()
-                        Button(isFetchingTitle ? "取得中…" : "名前を取得") {
-                            Task { await fetchTitle() }
-                        }
-                        .disabled(isFetchingTitle || normalizedURL == nil)
-                    }
-                }
+                editLinkSection
                 Section("タグ") {
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 8) {
@@ -3678,6 +3649,7 @@ struct LinkEditView: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
+                editTimingSection
                 if let errorMessage {
                     Section {
                         Text(errorMessage)
@@ -3696,6 +3668,44 @@ struct LinkEditView: View {
                         .disabled(normalizedURL == nil)
                 }
             }
+        }
+    }
+
+    @ViewBuilder
+    private var editLinkSection: some View {
+        Section("リンク") {
+            TextField("名前", text: $title)
+            TextField("メモ", text: $memo)
+            TextField("URL", text: $urlString)
+                .keyboardType(.URL)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+            HStack {
+                Button("コピーしたURLを貼る") {
+                    if let copied = UIPasteboard.general.string {
+                        urlString = copied.trimmingCharacters(in: .whitespacesAndNewlines)
+                    }
+                }
+                Spacer()
+                Button(isFetchingTitle ? "取得中…" : "名前を取得") {
+                    Task { await fetchTitle() }
+                }
+                .disabled(isFetchingTitle || normalizedURL == nil)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var editTimingSection: some View {
+        Section("更新タイミング") {
+            Picker("更新タイミング", selection: $checkTimingRaw) {
+                Text("全体設定に従う").tag("inherit")
+                Text("常時").tag("always")
+                Text("Wi-Fi時のみ").tag("wifiOnly")
+                Text("キャッシュ利用").tag("cache")
+                Text("手動").tag("manual")
+            }
+            .pickerStyle(.menu)
         }
     }
 
