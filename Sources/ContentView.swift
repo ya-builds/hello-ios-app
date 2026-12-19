@@ -20,9 +20,8 @@ struct LinkItem: Identifiable, Codable, Equatable {
     var isLinkBroken: Bool?
     var createdAt: Date?
     var isArchived: Bool?
-    var openCount: Int?
 
-    init(id: UUID = UUID(), title: String, urlString: String, isPinned: Bool = false, lastOpenedAt: Date? = nil, category: String? = "勉強", tags: [String]? = nil, checkTiming: String? = nil, lastCheckedAt: Date? = nil, pageZoom: Double? = nil, memo: String? = nil, isLinkBroken: Bool? = nil, createdAt: Date? = nil, isArchived: Bool? = nil, openCount: Int? = nil) {
+    init(id: UUID = UUID(), title: String, urlString: String, isPinned: Bool = false, lastOpenedAt: Date? = nil, category: String? = "勉強", tags: [String]? = nil, checkTiming: String? = nil, lastCheckedAt: Date? = nil, pageZoom: Double? = nil, memo: String? = nil, isLinkBroken: Bool? = nil, createdAt: Date? = nil, isArchived: Bool? = nil) {
         self.id = id
         self.title = title
         self.urlString = urlString
@@ -37,7 +36,6 @@ struct LinkItem: Identifiable, Codable, Equatable {
         self.isLinkBroken = isLinkBroken
         self.createdAt = createdAt
         self.isArchived = isArchived
-        self.openCount = openCount
     }
 
     var tagNames: [String] {
@@ -234,7 +232,6 @@ final class LinkStore: ObservableObject {
     func markOpened(_ item: LinkItem) {
         guard let index = items.firstIndex(where: { $0.id == item.id }) else { return }
         items[index].lastOpenedAt = Date()
-        items[index].openCount = (items[index].openCount ?? 0) + 1
     }
 
     func markChecked(_ id: UUID, at date: Date) {
@@ -411,12 +408,6 @@ struct ContentView: View {
                 if $0.isPinned != $1.isPinned { return $0.isPinned && !$1.isPinned }
                 return $0.title.localizedStandardCompare($1.title) == .orderedAscending
             }
-        case "frequent":
-            return filtered.sorted {
-                if $0.isPinned != $1.isPinned { return $0.isPinned && !$1.isPinned }
-                if ($0.openCount ?? 0) != ($1.openCount ?? 0) { return ($0.openCount ?? 0) > ($1.openCount ?? 0) }
-                return ($0.lastOpenedAt ?? .distantPast) > ($1.lastOpenedAt ?? .distantPast)
-            }
         case "added":
             return filtered.sorted {
                 if $0.isPinned != $1.isPinned { return $0.isPinned && !$1.isPinned }
@@ -525,7 +516,6 @@ struct ContentView: View {
                                 Text("最終確認が古い順").tag("oldestChecked")
                                 Text("名前順").tag("name")
                                 Text("追加日順").tag("added")
-                                Text("よく開く順").tag("frequent")
                             }
                         } label: {
                             Label("並び替え", systemImage: "arrow.up.arrow.down")
@@ -1534,8 +1524,7 @@ struct LinkEditView: View {
                 memo: memo.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : memo.trimmingCharacters(in: .whitespacesAndNewlines),
                 isLinkBroken: original?.isLinkBroken,
                 createdAt: original?.createdAt ?? Date(),
-                isArchived: original?.isArchived,
-                openCount: original?.openCount
+                isArchived: original?.isArchived
         ))
         dismiss()
     }
