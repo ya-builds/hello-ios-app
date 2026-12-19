@@ -151,6 +151,16 @@ final class LinkStore: ObservableObject {
         }
     }
 
+    func applyTags(_ tags: Set<String>, to ids: Set<UUID>) {
+        tags.forEach(addCategory)
+        for index in items.indices where ids.contains(items[index].id) {
+            var merged = items[index].tagNames
+            for tag in tags.sorted() where !merged.contains(tag) { merged.append(tag) }
+            items[index].tags = merged
+            items[index].category = merged.first
+        }
+    }
+
     func setArchived(_ item: LinkItem, _ archived: Bool) {
         guard let index = items.firstIndex(where: { $0.id == item.id }) else { return }
         items[index].isArchived = archived
@@ -267,6 +277,20 @@ enum DisplayMode: String, CaseIterable {
     }
 }
 
+struct SettingsBackup: Codable {
+    var displayMode: String
+    var initialCategory: String
+    var globalCheckTiming: String
+    var sortMode: String
+    var startupMode: String
+    var reminders: [ReminderItem]
+    var signingEnabled: Bool
+    var signingHour: Int
+    var signingMinute: Int
+    var shortcutName: String
+    var categories: [String]
+}
+
 struct ContentView: View {
     @StateObject private var store = LinkStore()
     @StateObject private var browserSession = BrowserSession()
@@ -301,6 +325,9 @@ struct ContentView: View {
     @State private var pendingImportData: Data?
     @State private var exportFileURL: URL?
     @State private var checkAllIDs: Set<UUID> = []
+    @State private var showingBulkTags = false
+    @State private var showingSettingsImporter = false
+    @State private var pendingSettings: SettingsBackup?
 
     private var displayMode: DisplayMode {
         DisplayMode(rawValue: displayModeRaw) ?? .list
@@ -369,6 +396,7 @@ struct ContentView: View {
             }
             .navigationTitle("ポケットリンク")
             .onAppear {
+                openPendingLinkIfNeeded()
                 Task { await reminderStore.scheduleAll(requestPermission: false)
             Task { await checkLinkStatuses() }
             if !didRestoreStartup {
@@ -385,6 +413,7 @@ struct ContentView: View {
                     didApplyInitialCategory = true
                 }
             }
+            .onReceive(NotificationCenter.default.publisher(for: Notification.Name("pocketLink.openPendingLink"))) { _ in openPendingLinkIfNeeded() }
             .searchable(text: $searchText, prompt: "検索")
             .toolbar {
                 ToolbarItemGroup(placement: .topBarLeading) {
@@ -442,6 +471,9 @@ struct ContentView: View {
                         } label: {
                             Label("読み込み", systemImage: "square.and.arrow.down")
                         }
+                        Button { showingBulkTags = true } label: { Label("一括タグ付け", systemImage: "tag") }
+                        Button { prepareSettingsExport() } label: { Label("設定書き出し", systemImage: "gearshape.arrow.triangle.2.circlepath") }
+                        Button { showingSettingsImporter = true } label: { Label("設定読み込み", systemImage: "gearshape") }
                         Button {
                             clearWebCache()
                         } label: {
@@ -477,7 +509,13 @@ struct ContentView: View {
         }
         .sheet(item: $exportFileURL) { url in ShareSheet(items: [url]) }
         .sheet(isPresented: $showingReminders) {
-            ReminderListView(store: reminderStore)
+            ReminderListView(store: reminderStore, links: store.items.filter { $0.isArchived != true })
+        }
+        .sheet(isPresented: $showingBulkTags) {
+            BulkTagView(items: store.items.filter { $0.isArchived != true }, categories: store.categories) { ids, tags in store.applyTags(tags, to: ids) }
+        }
+        .sheet(item: Binding(get: { pendingSettings.map { SettingsBackupBox(backup: $0) } }, set: { if $0 == nil { pendingSettings = nil } })) { box in
+            SettingsCompareView(current: currentSettingsBackup(), backup: box.backup) { selected in applySettings(box.backup, selected: selected) }
         }
         .sheet(isPresented: $showingAdd) {
             LinkEditView(item: nil, categories: store.categories, existingItems: store.items) { store.upsert($0) }
@@ -546,6 +584,9 @@ struct ContentView: View {
         }
         .fileImporter(isPresented: $showingImporter, allowedContentTypes: [.json]) { result in
             importFile(result)
+        }
+        .fileImporter(isPresented: $showingSettingsImporter, allowedContentTypes: [.json]) { result in
+            importSettingsFile(result)
         }
         .alert("ポケットリンク", isPresented: Binding(
             get: { message != nil },
@@ -766,6 +807,55 @@ struct ContentView: View {
         targets.forEach(performCheck)
     }
 
+    private func openPendingLinkIfNeeded() {
+        guard let string = UserDefaults.standard.string(forKey: "pocketLink.pendingOpenLinkID"),
+              let id = UUID(uuidString: string),
+              let item = store.items.first(where: { $0.id == id }) else { return }
+        UserDefaults.standard.removeObject(forKey: "pocketLink.pendingOpenLinkID")
+        open(item)
+    }
+
+    private func currentSettingsBackup() -> SettingsBackup {
+        SettingsBackup(displayMode: displayModeRaw, initialCategory: initialCategory, globalCheckTiming: globalCheckTimingRaw, sortMode: sortModeRaw, startupMode: startupModeRaw, reminders: reminderStore.items, signingEnabled: reminderStore.signingEnabled, signingHour: reminderStore.signingHour, signingMinute: reminderStore.signingMinute, shortcutName: reminderStore.shortcutName, categories: store.categories)
+    }
+
+    private func prepareSettingsExport() {
+        let formatter = DateFormatter(); formatter.dateFormat = "yyMMdd"
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("pocket-link-settings-\(formatter.string(from: Date())).json")
+        let encoder = JSONEncoder(); encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        do {
+            try encoder.encode(currentSettingsBackup()).write(to: url, options: .atomic)
+            exportFileURL = url
+        } catch { message = "設定を書き出せませんでした。" }
+    }
+
+    private func importSettingsFile(_ result: Result<URL, Error>) {
+        do {
+            let url = try result.get()
+            let accessed = url.startAccessingSecurityScopedResource()
+            defer { if accessed { url.stopAccessingSecurityScopedResource() } }
+            pendingSettings = try JSONDecoder().decode(SettingsBackup.self, from: Data(contentsOf: url))
+        } catch { message = "設定を読み込めませんでした。設定書き出しのJSONを選んでください。" }
+    }
+
+    private func applySettings(_ backup: SettingsBackup, selected: Set<Int>) {
+        if selected.contains(0) { displayModeRaw = backup.displayMode }
+        if selected.contains(1) { initialCategory = backup.initialCategory }
+        if selected.contains(2) { globalCheckTimingRaw = backup.globalCheckTiming }
+        if selected.contains(3) { sortModeRaw = backup.sortMode }
+        if selected.contains(4) { startupModeRaw = backup.startupMode }
+        if selected.contains(5) { reminderStore.items = backup.reminders }
+        if selected.contains(6) {
+            reminderStore.signingEnabled = backup.signingEnabled
+            reminderStore.signingHour = backup.signingHour
+            reminderStore.signingMinute = backup.signingMinute
+            reminderStore.shortcutName = backup.shortcutName
+        }
+        if selected.contains(7) { store.categories = backup.categories.isEmpty ? ["勉強"] : backup.categories }
+        Task { await reminderStore.scheduleAll(requestPermission: false) }
+        message = "設定を適用しました。"
+    }
+
     private func prepareExport() {
         let formatter = DateFormatter()
         formatter.dateFormat = "yyMMdd"
@@ -848,6 +938,91 @@ struct ContentView: View {
             pendingImportData = try Data(contentsOf: url)
         } catch {
             message = "読み込めませんでした。書き出したJSONファイルを選んでください。"
+        }
+    }
+}
+
+struct SettingsBackupBox: Identifiable { let id = UUID(); let backup: SettingsBackup }
+
+struct BulkTagView: View {
+    @Environment(\.dismiss) private var dismiss
+    let items: [LinkItem]
+    let categories: [String]
+    let onApply: (Set<UUID>, Set<String>) -> Void
+    @State private var selectedIDs: Set<UUID> = []
+    @State private var selectedTags: Set<String> = []
+    var body: some View {
+        NavigationStack {
+            List {
+                Section("タグ") {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            ForEach(categories, id: \.self) { tag in
+                                Button { if selectedTags.contains(tag) { selectedTags.remove(tag) } else { selectedTags.insert(tag) } } label: {
+                                    HStack(spacing: 4) { if selectedTags.contains(tag) { Image(systemName: "checkmark") }; Text(tag) }
+                                }.buttonStyle(.bordered).tint(selectedTags.contains(tag) ? .teal : .gray)
+                            }
+                        }.padding(.vertical, 2)
+                    }
+                }
+                Section("サイト") {
+                    ForEach(items) { item in
+                        Button { if selectedIDs.contains(item.id) { selectedIDs.remove(item.id) } else { selectedIDs.insert(item.id) } } label: {
+                            HStack { Image(systemName: selectedIDs.contains(item.id) ? "checkmark.circle.fill" : "circle"); Text(item.title).foregroundStyle(.primary); Spacer() }
+                        }
+                    }
+                }
+            }
+            .navigationTitle("一括タグ付け")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("キャンセル") { dismiss() } }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("適用") { onApply(selectedIDs, selectedTags); dismiss() }
+                        .disabled(selectedIDs.isEmpty || selectedTags.isEmpty)
+                }
+            }
+        }
+    }
+}
+
+struct SettingsCompareView: View {
+    @Environment(\.dismiss) private var dismiss
+    let current: SettingsBackup
+    let backup: SettingsBackup
+    let onApply: (Set<Int>) -> Void
+    @State private var selected: Set<Int> = Set(0..<8)
+    private var rows: [(String, String, String)] {
+        [
+            ("表示方法", DisplayMode(rawValue: current.displayMode)?.label ?? current.displayMode, DisplayMode(rawValue: backup.displayMode)?.label ?? backup.displayMode),
+            ("初期タグ", current.initialCategory, backup.initialCategory),
+            ("全体確認タイミング", CheckTiming(rawValue: current.globalCheckTiming)?.label ?? current.globalCheckTiming, CheckTiming(rawValue: backup.globalCheckTiming)?.label ?? backup.globalCheckTiming),
+            ("並び替え", current.sortMode, backup.sortMode),
+            ("起動時", current.startupMode, backup.startupMode),
+            ("リマインダー一覧", "\(current.reminders.count)件", "\(backup.reminders.count)件"),
+            ("署名通知", "\(current.signingEnabled ? "オン" : "オフ") \(current.signingHour):\(String(format: "%02d", current.signingMinute)) \(current.shortcutName)", "\(backup.signingEnabled ? "オン" : "オフ") \(backup.signingHour):\(String(format: "%02d", backup.signingMinute)) \(backup.shortcutName)"),
+            ("タグ一覧", current.categories.joined(separator: ", "), backup.categories.joined(separator: ", "))
+        ]
+    }
+    var body: some View {
+        NavigationStack {
+            List {
+                ForEach(Array(rows.enumerated()), id: \.offset) { index, row in
+                    Toggle(isOn: Binding(get: { selected.contains(index) }, set: { if $0 { selected.insert(index) } else { selected.remove(index) } })) {
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(row.0).font(.headline)
+                            Text("現在: " + row.1).font(.caption).foregroundStyle(.secondary)
+                            Text("バックアップ: " + row.2).font(.caption)
+                        }
+                    }
+                }
+            }
+            .navigationTitle("設定を比較")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("キャンセル") { dismiss() } }
+                ToolbarItem(placement: .confirmationAction) { Button("適用") { onApply(selected); dismiss() }.disabled(selected.isEmpty) }
+            }
         }
     }
 }
@@ -1286,6 +1461,7 @@ struct ReminderItem: Identifiable, Codable, Equatable {
     var minute: Int
     var repeatRule: ReminderRepeat
     var isEnabled: Bool = true
+    var linkID: UUID?
     var timeText: String { String(format: "%d:%02d", hour, minute) }
 }
 
@@ -1353,6 +1529,7 @@ final class ReminderStore: ObservableObject {
             content.title = "ポケットリンク"
             content.body = item.message
             content.sound = .default
+            if let linkID = item.linkID { content.userInfo = ["linkID": linkID.uuidString] }
             for weekday in item.repeatRule.weekdays {
                 var components = DateComponents()
                 components.hour = item.hour; components.minute = item.minute; components.weekday = weekday
@@ -1401,6 +1578,7 @@ final class ReminderStore: ObservableObject {
 struct ReminderListView: View {
     @Environment(\.dismiss) private var dismiss
     @ObservedObject var store: ReminderStore
+    let links: [LinkItem]
     @State private var editingItem: ReminderItem?
     @State private var showingAdd = false
 
@@ -1438,7 +1616,7 @@ struct ReminderListView: View {
                             Button { editingItem = item } label: {
                                 VStack(alignment: .leading, spacing: 3) {
                                     Text(item.message).foregroundStyle(.primary)
-                                    Text("\(item.repeatRule.label) \(item.timeText)").font(.caption).foregroundStyle(.secondary)
+                                    Text("\(item.repeatRule.label) \(item.timeText)" + (links.first(where: { $0.id == item.linkID }).map { "・" + $0.title } ?? "")).font(.caption).foregroundStyle(.secondary)
                                 }
                             }
                             Spacer()
@@ -1456,8 +1634,8 @@ struct ReminderListView: View {
                     Button { showingAdd = true } label: { Image(systemName: "plus") }.accessibilityLabel("リマインダーを追加")
                 }
             }
-            .sheet(isPresented: $showingAdd) { ReminderEditView(item: nil) { store.upsert($0) } }
-            .sheet(item: $editingItem) { item in ReminderEditView(item: item) { store.upsert($0) } }
+            .sheet(isPresented: $showingAdd) { ReminderEditView(item: nil, links: links) { store.upsert($0) } }
+            .sheet(item: $editingItem) { item in ReminderEditView(item: item, links: links) { store.upsert($0) } }
         }
     }
 
@@ -1480,18 +1658,21 @@ struct ReminderListView: View {
 struct ReminderEditView: View {
     @Environment(\.dismiss) private var dismiss
     let original: ReminderItem?
+    let links: [LinkItem]
     let onSave: (ReminderItem) -> Void
     @State private var message: String
     @State private var time: Date
     @State private var repeatRule: ReminderRepeat
     @State private var isEnabled: Bool
+    @State private var linkID: UUID?
 
-    init(item: ReminderItem?, onSave: @escaping (ReminderItem) -> Void) {
-        original = item; self.onSave = onSave
+    init(item: ReminderItem?, links: [LinkItem], onSave: @escaping (ReminderItem) -> Void) {
+        original = item; self.links = links; self.onSave = onSave
         _message = State(initialValue: item?.message ?? "")
         _time = State(initialValue: Calendar.current.date(bySettingHour: item?.hour ?? 20, minute: item?.minute ?? 0, second: 0, of: Date()) ?? Date())
         _repeatRule = State(initialValue: item?.repeatRule ?? .daily)
         _isEnabled = State(initialValue: item?.isEnabled ?? true)
+        _linkID = State(initialValue: item?.linkID)
     }
     var body: some View {
         NavigationStack {
@@ -1500,6 +1681,10 @@ struct ReminderEditView: View {
                 DatePicker("時刻", selection: $time, displayedComponents: .hourAndMinute)
                 Picker("繰り返し", selection: $repeatRule) {
                     ForEach(ReminderRepeat.allCases) { rule in Text(rule.label).tag(rule) }
+                }
+                Picker("開くサイト", selection: $linkID) {
+                    Text("なし").tag(UUID?.none)
+                    ForEach(links) { link in Text(link.title).tag(UUID?.some(link.id)) }
                 }
                 Toggle("通知する", isOn: $isEnabled)
             }
@@ -1510,7 +1695,7 @@ struct ReminderEditView: View {
                 ToolbarItem(placement: .confirmationAction) {
                     Button("保存") {
                         let parts = Calendar.current.dateComponents([.hour, .minute], from: time)
-                        onSave(ReminderItem(id: original?.id ?? UUID(), message: message.trimmingCharacters(in: .whitespacesAndNewlines), hour: parts.hour ?? 20, minute: parts.minute ?? 0, repeatRule: repeatRule, isEnabled: isEnabled))
+                        onSave(ReminderItem(id: original?.id ?? UUID(), message: message.trimmingCharacters(in: .whitespacesAndNewlines), hour: parts.hour ?? 20, minute: parts.minute ?? 0, repeatRule: repeatRule, isEnabled: isEnabled, linkID: linkID))
                         dismiss()
                     }.disabled(message.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }

@@ -13,6 +13,11 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
     }
 
     func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse) async {
+        if let linkID = response.notification.request.content.userInfo["linkID"] as? String, !linkID.isEmpty {
+            UserDefaults.standard.set(linkID, forKey: "pocketLink.pendingOpenLinkID")
+            NotificationCenter.default.post(name: Notification.Name("pocketLink.openPendingLink"), object: nil)
+            return
+        }
         guard let name = response.notification.request.content.userInfo["shortcutName"] as? String,
               !name.isEmpty,
               let encoded = name.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
