@@ -556,6 +556,7 @@ struct ContentView: View {
     @State private var bearNameText = ""
     @State private var bearBounce = false
     @State private var previewSleeping = false
+    @State private var iconRefreshToken = 0
     @State private var previousDoneCount: Int?
 
     private var displayMode: DisplayMode {
@@ -1005,8 +1006,9 @@ struct ContentView: View {
             return
         }
         UIApplication.shared.setAlternateIconName(name) { error in
-            if error != nil {
-                DispatchQueue.main.async { message = "アイコンを変更できませんでした。" }
+            DispatchQueue.main.async {
+                iconRefreshToken += 1
+                if error != nil { message = "アイコンを変更できませんでした。" }
             }
         }
     }
@@ -1383,14 +1385,23 @@ struct ContentView: View {
                         }
                     }
                 }
-                Section("フォント・アイコン") {
+                Section("フォント") {
                     ForEach(Self.fontOptions, id: \.id) { option in
                         unlockRow(title: option.title, requiredStamps: option.requiredStamps, isSelected: fontStyleRaw == option.id) {
                             fontStyleRaw = option.id
                         }
                     }
-                    unlockRow(title: "アイコン：ちゃくま", requiredStamps: 0, isSelected: UIApplication.shared.alternateIconName == nil) { setAlternateIcon(nil) }
-                    unlockRow(title: "アイコン：しろくま", requiredStamps: 10, isSelected: UIApplication.shared.alternateIconName == "WhiteBear") { setAlternateIcon("WhiteBear") }
+                }
+                Section("アイコン") {
+                    ForEach(Self.iconOptions, id: \.title) { option in
+                        IconOptionRow(title: option.title, iconName: option.iconName,
+                                      requiredStamps: option.requiredStamps, currentStamps: headerRoomProgress,
+                                      isSelected: UIApplication.shared.alternateIconName == option.iconName,
+                                      themeColor: themeColor) {
+                            setAlternateIcon(option.iconName)
+                        }
+                    }
+                    .id(iconRefreshToken)
                 }
             }
             .navigationTitle("キャラクター")
@@ -1431,6 +1442,14 @@ struct ContentView: View {
         ("mint", "テーマカラー：ミント", 17),
         ("lavender", "テーマカラー：ラベンダー", 21),
         ("pastelYellow", "テーマカラー：パステルイエロー", 21)
+    ]
+    static let iconOptions: [(iconName: String?, title: String, requiredStamps: Int)] = [
+        (nil, "ちゃくま", 0),
+        ("PawIcon", "足跡だけ", 3),
+        ("BookStarIcon", "本と星", 7),
+        ("CheckIcon", "チェックマーク", 10),
+        ("WhiteBear", "しろくま", 10),
+        ("MaiIcon", "「毎」の文字", 14)
     ]
     static let fontOptions: [(id: String, title: String, requiredStamps: Int)] = [
         ("standard", "フォント：標準", 0),
@@ -2594,6 +2613,57 @@ struct ShareSheet: UIViewControllerRepresentable {
 
 
 /// Room backdrop that is always visible (no setting needed), in light and dark mode.
+struct IconOptionRow: View {
+    let title: String
+    let iconName: String?
+    let requiredStamps: Int
+    let currentStamps: Int
+    let isSelected: Bool
+    let themeColor: Color
+    let action: () -> Void
+
+    private var unlocked: Bool { currentStamps >= requiredStamps || isSelected }
+    private var previewImage: UIImage? {
+        if let iconName {
+            return UIImage(named: "\(iconName)60x60") ?? UIImage(named: iconName)
+        }
+        return BearPortraitImage.image
+    }
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 12) {
+                Group {
+                    if let previewImage {
+                        Image(uiImage: previewImage).resizable().scaledToFill()
+                    } else {
+                        Image(systemName: "app.fill").resizable().scaledToFit().foregroundStyle(.secondary)
+                    }
+                }
+                .frame(width: 48, height: 48)
+                .clipShape(RoundedRectangle(cornerRadius: 11))
+                .opacity(unlocked ? 1 : 0.35)
+                .grayscale(unlocked ? 0 : 1)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(title).foregroundStyle(unlocked ? Color.primary : Color.secondary)
+                    if !unlocked {
+                        Text("スタンプ\(requiredStamps)個で解放（今\(currentStamps)個）")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+                Spacer()
+                if isSelected {
+                    Text("選択中").font(.caption).foregroundStyle(.secondary)
+                    Image(systemName: "checkmark.circle.fill").foregroundStyle(themeColor)
+                } else if !unlocked {
+                    Image(systemName: "lock.fill").foregroundStyle(.secondary)
+                }
+            }
+        }
+        .disabled(!unlocked)
+    }
+}
+
 struct UnlockRowView: View {
     let title: String
     let requiredStamps: Int
