@@ -1098,7 +1098,7 @@ final class ReminderStore: ObservableObject {
                 components.hour = signingHour; components.minute = signingMinute
                 guard let fireDate = Calendar.current.date(from: components), fireDate > Date() else { continue }
                 let content = UNMutableNotificationContent()
-                content.title = "署名更新してね"
+                content.title = "署名を更新してください"
                 content.body = daysBefore == 0 ? "今日が署名期限です。SideStoreでRefreshしてね。" : "署名期限まであと\(daysBefore)日です。SideStoreでRefreshしてね。"
                 content.sound = .default
                 let name = shortcutName.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1136,7 +1136,7 @@ struct ReminderListView: View {
                 Section("署名更新") {
                     HStack {
                         VStack(alignment: .leading, spacing: 3) {
-                            Text("署名更新してね")
+                            Text("署名を更新してください")
                             Text(expiryText).font(.caption).foregroundStyle(.secondary)
                         }
                         Spacer()
@@ -1189,7 +1189,7 @@ struct ReminderListView: View {
 
     private var expiryText: String {
         guard let expiry = store.signingExpiry else { return "期限不明。更新したら「今日更新した」を押してね" }
-        return "期限 \(expiry.formatted(date: .abbreviated, time: .shortened))"
+        return "期限 " + expiry.formatted(.dateTime.year(.twoDigits).month(.twoDigits).day(.twoDigits).hour(.twoDigits(amPM: .omitted)).minute(.twoDigits))
     }
     private var signingTime: Binding<Date> {
         Binding(
