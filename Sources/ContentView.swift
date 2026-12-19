@@ -14,8 +14,9 @@ struct LinkItem: Identifiable, Codable, Equatable {
     var category: String?
     var tags: [String]?
     var checkTiming: String?
+    var lastCheckedAt: Date?
 
-    init(id: UUID = UUID(), title: String, urlString: String, isPinned: Bool = false, lastOpenedAt: Date? = nil, category: String? = "勉強", tags: [String]? = nil, checkTiming: String? = nil) {
+    init(id: UUID = UUID(), title: String, urlString: String, isPinned: Bool = false, lastOpenedAt: Date? = nil, category: String? = "勉強", tags: [String]? = nil, checkTiming: String? = nil, lastCheckedAt: Date? = nil) {
         self.id = id
         self.title = title
         self.urlString = urlString
@@ -24,6 +25,7 @@ struct LinkItem: Identifiable, Codable, Equatable {
         self.category = category
         self.tags = tags
         self.checkTiming = checkTiming
+        self.lastCheckedAt = lastCheckedAt
     }
 
     var tagNames: [String] {
@@ -139,6 +141,11 @@ final class LinkStore: ObservableObject {
     func markOpened(_ item: LinkItem) {
         guard let index = items.firstIndex(where: { $0.id == item.id }) else { return }
         items[index].lastOpenedAt = Date()
+    }
+
+    func markChecked(_ id: UUID, at date: Date) {
+        guard let index = items.firstIndex(where: { $0.id == id }) else { return }
+        items[index].lastCheckedAt = date
     }
 
     func move(_ item: LinkItem, by offset: Int) {
@@ -307,7 +314,7 @@ struct ContentView: View {
             LinkEditView(item: item, categories: store.categories) { store.upsert($0) }
         }
         .fullScreenCover(item: $browsingItem) { item in
-            BrowserView(item: item, session: browserSession, items: store.items, globalCheckTiming: globalCheckTiming)
+            BrowserView(item: item, session: browserSession, items: store.items, globalCheckTiming: globalCheckTiming) { id, date in store.markChecked(id, at: date) }
         }
         .alert("タグを追加", isPresented: $showingAddCategory) {
             TextField("タグ名", text: $newCategory)
@@ -461,7 +468,7 @@ struct ContentView: View {
 
     private func open(_ item: LinkItem) {
         store.markOpened(item)
-        browserSession.open(item, globalCheckTiming: globalCheckTiming)
+        browserSession.open(item, globalCheckTiming: globalCheckTiming) { id, date in store.markChecked(id, at: date) }
         browsingItem = item
     }
 
@@ -519,7 +526,7 @@ struct LinkRow: View {
                         .foregroundStyle(.teal)
                         .lineLimit(1)
                 }
-                Text(lastOpenedText(item.lastOpenedAt))
+                Text(lastOpenedText(item.lastOpenedAt) + "・" + lastCheckedText(item.lastCheckedAt))
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -557,7 +564,7 @@ struct LinkCard: View {
                     .foregroundStyle(.teal)
                     .lineLimit(1)
             }
-            Text(lastOpenedText(item.lastOpenedAt))
+            Text(lastOpenedText(item.lastOpenedAt) + "・" + lastCheckedText(item.lastCheckedAt))
                 .font(.caption)
                 .foregroundStyle(.secondary)
         }
@@ -584,6 +591,11 @@ struct LinkIcon: View {
         let value = item.title.unicodeScalars.reduce(0) { $0 + Int($1.value) }
         return palette[value % palette.count]
     }
+}
+
+func lastCheckedText(_ date: Date?) -> String {
+    guard let date else { return "最終確認 未確認" }
+    return "最終確認 " + date.formatted(.dateTime.month().day().hour().minute())
 }
 
 func lastOpenedText(_ date: Date?) -> String {
@@ -732,7 +744,8 @@ struct LinkEditView: View {
             lastOpenedAt: original?.lastOpenedAt,
             category: selectedTags.sorted().first,
             tags: selectedTags.sorted(),
-            checkTiming: checkTimingRaw == "inherit" ? nil : checkTimingRaw
+            checkTiming: checkTimingRaw == "inherit" ? nil : checkTimingRaw,
+            lastCheckedAt: original?.lastCheckedAt
         ))
         dismiss()
     }
@@ -1051,12 +1064,12 @@ final class BrowserSession: ObservableObject {
         pathMonitor.start(queue: DispatchQueue(label: "pocketLink.pathMonitor"))
     }
 
-    func open(_ item: LinkItem, globalCheckTiming: CheckTiming) {
+    func open(_ item: LinkItem, globalCheckTiming: CheckTiming, onChecked: @escaping (UUID, Date) -> Void) {
         if !openedIDs.contains(item.id) {
             openedIDs.append(item.id)
         }
         currentID = item.id
-        _ = page(for: item, globalCheckTiming: globalCheckTiming)
+        _ = page(for: item, globalCheckTiming: globalCheckTiming, onChecked: onChecked)
         while openedIDs.count > maxOpened {
             guard let oldest = openedIDs.first(where: { $0 != currentID }) else { break }
             close(oldest)
@@ -1075,12 +1088,12 @@ final class BrowserSession: ObservableObject {
         self.currentID = openedIDs[next]
     }
 
-    func page(for item: LinkItem, globalCheckTiming: CheckTiming) -> WebPage {
+    func page(for item: LinkItem, globalCheckTiming: CheckTiming, onChecked: @escaping (UUID, Date) -> Void) -> WebPage {
         let timing = item.checkTiming.flatMap(CheckTiming.init(rawValue:)) ?? globalCheckTiming
         if let page = pages[item.id], page.url == item.url, page.timing == timing {
             return page
         }
-        let page = WebPage(item: item, timing: timing, isWiFi: isWiFi)
+        let page = WebPage(item: item, timing: timing, isWiFi: isWiFi, onChecked: onChecked)
         pages[item.id] = page
         return page
     }
@@ -1093,8 +1106,14 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
     @Published var isLoading = true
     @Published var needsAccessPrompt = false
     let webView: WKWebView
+    private let itemID: UUID
+    private let onChecked: (UUID, Date) -> Void
+    private var pendingNetworkCheck: Bool
 
-    init(item: LinkItem, timing: CheckTiming, isWiFi: Bool) {
+    init(item: LinkItem, timing: CheckTiming, isWiFi: Bool, onChecked: @escaping (UUID, Date) -> Void) {
+        itemID = item.id
+        self.onChecked = onChecked
+        pendingNetworkCheck = timing == .always || (timing == .wifiOnly && isWiFi)
         url = item.url
         self.timing = timing
         let configuration = WKWebViewConfiguration()
@@ -1128,11 +1147,16 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         isLoading = false
         needsAccessPrompt = false
+        if pendingNetworkCheck {
+            pendingNetworkCheck = false
+            onChecked(itemID, Date())
+        }
     }
 
     func loadFromNetwork() {
         guard let url else { return }
         needsAccessPrompt = false
+        pendingNetworkCheck = true
         var request = URLRequest(url: url)
         request.cachePolicy = .reloadRevalidatingCacheData
         webView.load(request)
@@ -1144,6 +1168,7 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
 
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
         isLoading = false
+        pendingNetworkCheck = false
         if timing == .cache || timing == .wifiOnly {
             needsAccessPrompt = true
         }
@@ -1168,6 +1193,7 @@ struct BrowserView: View {
     @ObservedObject var session: BrowserSession
     let items: [LinkItem]
     let globalCheckTiming: CheckTiming
+    let onChecked: (UUID, Date) -> Void
     @State private var showingReloadAccessPrompt = false
 
     private var currentItem: LinkItem {
@@ -1175,7 +1201,7 @@ struct BrowserView: View {
     }
 
     var body: some View {
-        let page = session.page(for: currentItem, globalCheckTiming: globalCheckTiming)
+        let page = session.page(for: currentItem, globalCheckTiming: globalCheckTiming, onChecked: onChecked)
         NavigationStack {
             ZStack(alignment: .top) {
                 if currentItem.url != nil {
