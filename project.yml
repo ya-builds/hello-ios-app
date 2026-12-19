@@ -22,13 +22,6 @@ targets:
             set -- $spec
             sips -z "$1" "$1" WhiteBear-1024.png --out "$2" >/dev/null
           done
-      - name: Diagnose typecheck
-        basedOnDependencyAnalysis: false
-        script: |
-          SDK=$(xcrun --sdk iphoneos --show-sdk-path)
-          xcrun --sdk iphoneos swiftc -typecheck -target arm64-apple-ios17.0 -sdk "$SDK" Sources/ContentView.swift Sources/HelloApp.swift Sources/AppIntents.swift Sources/BearPortraitImage.swift > /tmp/typecheck.log 2>&1 || true
-          grep -E "error:" /tmp/typecheck.log | head -20 | while IFS= read -r line; do echo "::error::$line"; done
-          echo "typecheck errors: $(grep -c 'error:' /tmp/typecheck.log || true)"
     postBuildScripts:
       - name: Install loose alternate icon files
         basedOnDependencyAnalysis: false

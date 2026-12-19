@@ -633,6 +633,10 @@ struct ContentView: View {
     }
 
     var body: some View {
+        presentations(mainView)
+    }
+
+    private var mainView: some View {
         NavigationStack {
             ZStack {
                 if roomBackgroundModeRaw != "none" {
@@ -826,6 +830,10 @@ struct ContentView: View {
                 }
             }
         }
+    }
+
+    private func presentations<V: View>(_ content: V) -> some View {
+        content
         .sheet(isPresented: $showingRecords) {
             RecordCalendarView(records: dayRecords, themeColor: themeColor, bearName: characterName, accessory: bearAccessory, scarfColor: bearScarfColor, character: characterRaw, characterSymbol: characterSymbol, hiddenTodayItems: hiddenTodayItems, onRestoreToday: { item in
                 store.setDoneToday(item, false)
@@ -2959,7 +2967,7 @@ struct RecordCalendarView: View {
     private var daysInMonth: [Date?] {
         guard let range = calendar.range(of: .day, in: .month, for: displayedMonth),
               let first = calendar.date(from: calendar.dateComponents([.year, .month], from: displayedMonth)) else { return [] }
-        let leadingBlanks = (calendar.component(.weekday, from: first) - calendar.firstWeekday + 7) % 7
+        let leadingBlanks = calendar.component(.weekday, from: first) - 1
         var days: [Date?] = Array(repeating: nil, count: leadingBlanks)
         for day in range {
             days.append(calendar.date(byAdding: .day, value: day - 1, to: first))
@@ -2983,8 +2991,17 @@ struct RecordCalendarView: View {
         return nil
     }
 
+    private var monthTitle: String {
+        let year = calendar.component(.year, from: displayedMonth)
+        let month = calendar.component(.month, from: displayedMonth)
+        return "\(year)年\(month)月"
+    }
+
     private var selectedText: String {
-        let dateText = selectedDate.formatted(.dateTime.month().day())
+        let month = calendar.component(.month, from: selectedDate)
+        let day = calendar.component(.day, from: selectedDate)
+        let weekday = ["日", "月", "火", "水", "木", "金", "土"][calendar.component(.weekday, from: selectedDate) - 1]
+        let dateText = "\(month)月\(day)日（\(weekday)）"
         guard let record = record(for: selectedDate), record.targetCount > 0 || (record.bonusCount ?? 0) > 0 else {
             return "\(dateText)：記録なし"
         }
@@ -3068,13 +3085,21 @@ struct RecordCalendarView: View {
                     } label: { Image(systemName: "chevron.left") }
                     .accessibilityLabel("前の月")
                     Spacer()
-                    Text(displayedMonth.formatted(.dateTime.year().month()))
+                    Text(monthTitle)
                         .font(.headline)
                     Spacer()
                     Button {
                         if let next = calendar.date(byAdding: .month, value: 1, to: displayedMonth) { displayedMonth = next }
                     } label: { Image(systemName: "chevron.right") }
                     .accessibilityLabel("次の月")
+                }
+                HStack(spacing: 10) {
+                    ForEach(Array(["日", "月", "火", "水", "木", "金", "土"].enumerated()), id: \.offset) { index, label in
+                        Text(label)
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(index == 0 ? Color.red.opacity(0.8) : (index == 6 ? Color.blue.opacity(0.8) : Color.secondary))
+                            .frame(maxWidth: .infinity)
+                    }
                 }
                 LazyVGrid(columns: Array(repeating: GridItem(.flexible()), count: 7), spacing: 10) {
                     ForEach(Array(daysInMonth.enumerated()), id: \.offset) { _, day in
@@ -3605,13 +3630,14 @@ struct LinkEditView: View {
 
 
 enum ReminderRepeat: String, Codable, CaseIterable, Identifiable {
-    case daily, weekdays, weekends, once
+    case daily, weekdays, weekends, weekly, once
     var id: String { rawValue }
     var label: String {
         switch self {
         case .daily: return "毎日"
         case .weekdays: return "平日"
         case .weekends: return "土日"
+        case .weekly: return "毎週"
         case .once: return "1回"
         }
     }
@@ -3620,6 +3646,7 @@ enum ReminderRepeat: String, Codable, CaseIterable, Identifiable {
         case .daily, .once: return [nil]
         case .weekdays: return [2, 3, 4, 5, 6]
         case .weekends: return [1, 7]
+        case .weekly: return []
         }
     }
 }
@@ -3632,7 +3659,24 @@ struct ReminderItem: Identifiable, Codable, Equatable {
     var repeatRule: ReminderRepeat
     var isEnabled: Bool = true
     var linkID: UUID?
+    /// Selected weekdays for .weekly (1=Sun ... 7=Sat). Optional so
+    /// reminders saved before this field existed still decode.
+    var weekdays: [Int]?
     var timeText: String { String(format: "%d:%02d", hour, minute) }
+    var effectiveWeekdays: [Int?] {
+        if repeatRule == .weekly {
+            let days = (weekdays ?? []).filter { (1...7).contains($0) }
+            return days.isEmpty ? [nil] : days.sorted().map { Optional($0) }
+        }
+        return repeatRule.weekdays
+    }
+    var repeatLabel: String {
+        guard repeatRule == .weekly else { return repeatRule.label }
+        let names = ["日", "月", "火", "水", "木", "金", "土"]
+        let days = (weekdays ?? []).filter { (1...7).contains($0) }.sorted()
+        if days.isEmpty { return "毎週" }
+        return "毎週 " + days.map { names[$0 - 1] }.joined(separator: "・")
+    }
 }
 
 @MainActor
@@ -3700,7 +3744,7 @@ final class ReminderStore: ObservableObject {
             content.body = item.message
             content.sound = .default
             if let linkID = item.linkID { content.userInfo = ["linkID": linkID.uuidString] }
-            for weekday in item.repeatRule.weekdays {
+            for weekday in item.effectiveWeekdays {
                 var components = DateComponents()
                 components.hour = item.hour; components.minute = item.minute; components.weekday = weekday
                 if item.repeatRule == .once {
@@ -3786,7 +3830,7 @@ struct ReminderListView: View {
                             Button { editingItem = item } label: {
                                 VStack(alignment: .leading, spacing: 3) {
                                     Text(item.message).foregroundStyle(.primary)
-                                    Text("\(item.repeatRule.label) \(item.timeText)" + (links.first(where: { $0.id == item.linkID }).map { "・" + $0.title } ?? "")).font(.caption).foregroundStyle(.secondary)
+                                    Text("\(item.repeatLabel) \(item.timeText)" + (links.first(where: { $0.id == item.linkID }).map { "・" + $0.title } ?? "")).font(.caption).foregroundStyle(.secondary)
                                 }
                             }
                             Spacer()
@@ -3833,6 +3877,7 @@ struct ReminderEditView: View {
     @State private var message: String
     @State private var time: Date
     @State private var repeatRule: ReminderRepeat
+    @State private var selectedWeekdays: Set<Int>
     @State private var isEnabled: Bool
     @State private var linkID: UUID?
 
@@ -3841,6 +3886,7 @@ struct ReminderEditView: View {
         _message = State(initialValue: item?.message ?? "")
         _time = State(initialValue: Calendar.current.date(bySettingHour: item?.hour ?? 20, minute: item?.minute ?? 0, second: 0, of: Date()) ?? Date())
         _repeatRule = State(initialValue: item?.repeatRule ?? .daily)
+        _selectedWeekdays = State(initialValue: Set(item?.weekdays ?? [Calendar.current.component(.weekday, from: Date())]))
         _isEnabled = State(initialValue: item?.isEnabled ?? true)
         _linkID = State(initialValue: item?.linkID)
     }
@@ -3851,6 +3897,28 @@ struct ReminderEditView: View {
                 DatePicker("時刻", selection: $time, displayedComponents: .hourAndMinute)
                 Picker("繰り返し", selection: $repeatRule) {
                     ForEach(ReminderRepeat.allCases) { rule in Text(rule.label).tag(rule) }
+                }
+                if repeatRule == .weekly {
+                    HStack(spacing: 6) {
+                        ForEach(Array(["日", "月", "火", "水", "木", "金", "土"].enumerated()), id: \.offset) { index, label in
+                            let weekday = index + 1
+                            Button {
+                                if selectedWeekdays.contains(weekday) { selectedWeekdays.remove(weekday) }
+                                else { selectedWeekdays.insert(weekday) }
+                            } label: {
+                                Text(label)
+                                    .font(.subheadline.weight(.semibold))
+                                    .frame(width: 36, height: 36)
+                                    .background(selectedWeekdays.contains(weekday) ? Color.accentColor : Color.secondary.opacity(0.15), in: Circle())
+                                    .foregroundStyle(selectedWeekdays.contains(weekday) ? Color.white : Color.primary)
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("\(label)曜日")
+                        }
+                    }
+                    if selectedWeekdays.isEmpty {
+                        Text("曜日を1つ以上選んでください。").font(.caption).foregroundStyle(.secondary)
+                    }
                 }
                 Picker("開くサイト", selection: $linkID) {
                     Text("なし").tag(UUID?.none)
@@ -3865,9 +3933,9 @@ struct ReminderEditView: View {
                 ToolbarItem(placement: .confirmationAction) {
                     Button("保存") {
                         let parts = Calendar.current.dateComponents([.hour, .minute], from: time)
-                        onSave(ReminderItem(id: original?.id ?? UUID(), message: message.trimmingCharacters(in: .whitespacesAndNewlines), hour: parts.hour ?? 20, minute: parts.minute ?? 0, repeatRule: repeatRule, isEnabled: isEnabled, linkID: linkID))
+                        onSave(ReminderItem(id: original?.id ?? UUID(), message: message.trimmingCharacters(in: .whitespacesAndNewlines), hour: parts.hour ?? 20, minute: parts.minute ?? 0, repeatRule: repeatRule, isEnabled: isEnabled, linkID: linkID, weekdays: repeatRule == .weekly ? selectedWeekdays.sorted() : nil))
                         dismiss()
-                    }.disabled(message.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    }.disabled(message.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || (repeatRule == .weekly && selectedWeekdays.isEmpty))
                 }
             }
         }
