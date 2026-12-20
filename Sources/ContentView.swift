@@ -824,6 +824,24 @@ struct ContentView: View {
                     .accessibilityLabel("記録・\(characterName)の部屋（\(todayRecordLabel)）")
                 }
                 ToolbarItemGroup(placement: .topBarTrailing) {
+                    Menu {
+                        Button { showingReminders = true } label: { Label("リマインダー", systemImage: "bell") }
+                        Button { requestCheckAll() } label: { Label("すべて最新確認", systemImage: "arrow.clockwise") }
+                            .disabled(!browserSession.checkingIDs.isEmpty)
+                        Picker("表示形式", selection: $displayModeRaw) {
+                            Text("一覧").tag("list")
+                            Text("カード").tag("card")
+                            Text("シンプル一覧").tag("simple")
+                        }
+                        Picker("確認タイミング", selection: $globalCheckTimingRaw) {
+                            ForEach(CheckTiming.allCases) { timing in Text(timing.label).tag(timing.rawValue) }
+                        }
+                        Button { browserSession.clearOpened() } label: { Label("開いたサイトを全部閉じる", systemImage: "xmark.circle") }
+                            .disabled(browserSession.openedIDs.isEmpty)
+                    } label: {
+                        Image(systemName: "bolt.circle")
+                    }
+                    .accessibilityLabel("クイック操作")
                     Button { settingsTab = 0; showingSettings = true } label: {
                         Image(systemName: "gearshape")
                     }
@@ -1131,26 +1149,24 @@ struct ContentView: View {
 
     private var displaySettingsForm: some View {
     Form {
-        Section("クイック操作") {
-            Button { closeSettingsThen { showingRecords = true } } label: { Label("記録・\(characterName)の部屋", systemImage: "calendar") }
-            Button { closeSettingsThen { showingReminders = true } } label: { Label("リマインダー", systemImage: "bell") }
-            Button { closeSettingsThen { requestCheckAll() } } label: { Label("すべて最新確認", systemImage: "arrow.clockwise") }
-                .disabled(!browserSession.checkingIDs.isEmpty)
-            Picker("表示形式", selection: $displayModeRaw) {
-                Text("一覧").tag("list")
-                Text("カード").tag("card")
-                Text("シンプル一覧").tag("simple")
-            }
-            Picker("確認タイミング", selection: $globalCheckTimingRaw) {
-                ForEach(CheckTiming.allCases) { timing in Text(timing.label).tag(timing.rawValue) }
-            }
-            Button { settingsTab = 1 } label: { Label("バッジ対象", systemImage: "app.badge") }
-        }
-        Section("表示・動作") {
+        displayBasicSection
+        themeColorSection
+        fontSection
+        iconSection
+    }
+    }
+
+    private var displayBasicSection: some View {
+        Section("表示") {
             Picker("明るさ", selection: $appearanceModeRaw) {
                 Text("明るい").tag("light")
                 Text("暗め").tag("dark")
                 Text("システムに合わせる").tag("system")
+            }
+            Picker("表示形式", selection: $displayModeRaw) {
+                Text("一覧").tag("list")
+                Text("カード").tag("card")
+                Text("シンプル一覧").tag("simple")
             }
             Picker("並び替え", selection: $sortModeRaw) {
                 Text("手動順").tag("manual")
@@ -1159,29 +1175,56 @@ struct ContentView: View {
                 Text("名前順").tag("name")
                 Text("追加日順").tag("added")
             }
-            Picker("起動時", selection: $startupModeRaw) {
-                Text("一覧").tag("list")
-                Text("最後のサイト").tag("last")
-                Text("一覧＋前回復元").tag("restore")
-            }
             Picker("全体の文字サイズ", selection: $globalPageZoom) {
                 Text("小").tag(0.85)
                 Text("標準").tag(1.0)
                 Text("大").tag(1.15)
                 Text("特大").tag(1.3)
             }
-            Picker("キャラクター表示", selection: $characterDisplayModeRaw) {
-                Text("大きく表示").tag("large")
-                Text("小さく表示").tag("small")
-                Text("表示しない").tag("hidden")
+        }
+    }
+
+    private var themeColorSection: some View {
+        Section("テーマカラー") {
+            ForEach(Self.themeColorOptions, id: \.id) { option in
+                unlockRow(title: option.title, requiredStamps: option.requiredStamps, isSelected: themeColorRaw == option.id) {
+                    themeColorRaw = option.id
+                }
             }
-            Picker("部屋の背景", selection: $roomBackgroundModeRaw) {
-                Text("しっかり").tag("strong")
-                Text("うすく").tag("light")
-                Text("なし").tag("none")
+        }
+    }
+
+    private var fontSection: some View {
+        Section("フォント") {
+            ForEach(Self.fontOptions, id: \.id) { option in
+                unlockRow(title: option.title, requiredStamps: option.requiredStamps, isSelected: fontStyleRaw == option.id) {
+                    fontStyleRaw = option.id
+                }
             }
-            Button { closeSettingsThen { bearNameText = characterName; showingCharacter = true } } label: {
-                Label("キャラクター設定・プレビュー", systemImage: "pawprint.fill")
+        }
+    }
+
+    private var iconSection: some View {
+        Section("アイコン") {
+            ForEach(Self.iconOptions, id: \.title) { option in
+                IconOptionRow(title: option.title, iconName: option.iconName,
+                              requiredStamps: option.requiredStamps, currentStamps: headerRoomProgress,
+                              isSelected: UIApplication.shared.alternateIconName == option.iconName,
+                              themeColor: themeColor) {
+                    setAlternateIcon(option.iconName)
+                }
+            }
+            .id(iconRefreshToken)
+        }
+    }
+
+    private var behaviorSettingsForm: some View {
+    Form {
+        Section("動作") {
+            Picker("起動時", selection: $startupModeRaw) {
+                Text("一覧").tag("list")
+                Text("最後のサイト").tag("last")
+                Text("一覧＋前回復元").tag("restore")
             }
             Toggle("スワイプ左右を入れ替え", isOn: $swipeSwapped)
             Picker("済み・やらないの表示", selection: $doneDisplayModeRaw) {
@@ -1189,7 +1232,11 @@ struct ContentView: View {
                 Text("下へ移動").tag("bottom")
                 Text("今日は消す（非表示）").tag("hide")
             }
+            Picker("確認タイミング", selection: $globalCheckTimingRaw) {
+                ForEach(CheckTiming.allCases) { timing in Text(timing.label).tag(timing.rawValue) }
+            }
             Toggle("Wi-Fi先読み", isOn: $wifiPrefetch)
+            Button { closeSettingsThen { showingReminders = true } } label: { Label("リマインダー", systemImage: "bell") }
         }
     }
     }
@@ -1267,14 +1314,7 @@ struct ContentView: View {
         } footer: {
             Text("上下ボタンか、編集でドラッグして並び替えられます。順番はタグバーに反映されます。右の…から名前変更・統合、色、削除、書き出し、最初に表示ができます。")
         }
-    }
-    }
-
-    private var recordSettingsForm: some View {
-    Form {
-        Section("記録") {
-            Button { closeSettingsThen { showingRecords = true } } label: { Label("\(characterName)の部屋・記録", systemImage: "house.fill") }
-            Button { closeSettingsThen { showingBadgeTargets = true } } label: { Label("バッジ対象", systemImage: "app.badge") }
+        Section("整理") {
             Button { closeSettingsThen { showingArchive = true } } label: { Label("アーカイブ", systemImage: "archivebox") }
             Button { closeSettingsThen { showingBulkTags = true } } label: { Label("一括タグ付け", systemImage: "tag") }
         }
@@ -1313,9 +1353,9 @@ struct ContentView: View {
 
     private var settingsTabTitle: String {
         switch settingsTab {
-        case 1: return "対象"
-        case 2: return "タグ"
-        case 3: return "記録"
+        case 1: return "動作"
+        case 2: return "対象"
+        case 3: return "タグ"
         case 4: return "データ"
         default: return "表示"
         }
@@ -1328,16 +1368,16 @@ struct ContentView: View {
                 .tabItem { Label("表示", systemImage: "rectangle.grid.1x2") }
                 .tag(0)
 
+                behaviorSettingsForm
+                .tabItem { Label("動作", systemImage: "slider.horizontal.3") }
+                .tag(1)
+
                 badgeTargetForm
                     .tabItem { Label("対象", systemImage: "app.badge") }
-                    .tag(1)
+                    .tag(2)
 
                 tagSettingsForm
                 .tabItem { Label("タグ", systemImage: "tag") }
-                .tag(2)
-
-                recordSettingsForm
-                .tabItem { Label("記録", systemImage: "calendar") }
                 .tag(3)
 
                 dataSettingsForm
@@ -1483,38 +1523,6 @@ struct ContentView: View {
                             bearScarfColorRaw = option.id
                         }
                     }
-                }
-                Section("見た目") {
-                    Picker("明るさ", selection: $appearanceModeRaw) {
-                        Text("明るい").tag("light")
-                        Text("暗め").tag("dark")
-                        Text("システムに合わせる").tag("system")
-                    }
-                }
-                Section("テーマカラー") {
-                    ForEach(Self.themeColorOptions, id: \.id) { option in
-                        unlockRow(title: option.title, requiredStamps: option.requiredStamps, isSelected: themeColorRaw == option.id) {
-                            themeColorRaw = option.id
-                        }
-                    }
-                }
-                Section("フォント") {
-                    ForEach(Self.fontOptions, id: \.id) { option in
-                        unlockRow(title: option.title, requiredStamps: option.requiredStamps, isSelected: fontStyleRaw == option.id) {
-                            fontStyleRaw = option.id
-                        }
-                    }
-                }
-                Section("アイコン") {
-                    ForEach(Self.iconOptions, id: \.title) { option in
-                        IconOptionRow(title: option.title, iconName: option.iconName,
-                                      requiredStamps: option.requiredStamps, currentStamps: headerRoomProgress,
-                                      isSelected: UIApplication.shared.alternateIconName == option.iconName,
-                                      themeColor: themeColor) {
-                            setAlternateIcon(option.iconName)
-                        }
-                    }
-                    .id(iconRefreshToken)
                 }
             }
             .navigationTitle("キャラクター")
@@ -2742,6 +2750,7 @@ struct ShareSheet: UIViewControllerRepresentable {
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("5.7", ["設定画面を整理しました。表示・動作・対象・タグ・データに分け、クイック操作は上部のアイコンにまとめました。"]),
         ("5.6", ["設定画面の上の表示を、タブに合わせて変えるようにしました。"]),
         ("5.5", ["上部のメニューをなくして、設定にまとめました。"]),
         ("5.4", ["既定サイトに『朝刊の活用術ナレッジ』を追加しました。"]),
