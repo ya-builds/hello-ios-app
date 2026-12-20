@@ -254,7 +254,7 @@ final class LinkStore: ObservableObject {
 
     func addCategory(_ name: String) {
         let value = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !value.isEmpty, value != "すべて", !categories.contains(value) else { return }
+        guard !value.isEmpty, value != "すべて", value != "なし", !categories.contains(value) else { return }
         categories.append(value)
     }
 
@@ -270,7 +270,7 @@ final class LinkStore: ObservableObject {
 
     func renameCategory(_ old: String, to newName: String) {
         let new = newName.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !new.isEmpty, new != "すべて", old != new else { return }
+        guard !new.isEmpty, new != "すべて", new != "なし", old != new else { return }
         if categories.contains(new) {
             categories.removeAll { $0 == old }
         } else if let index = categories.firstIndex(of: old) {
@@ -509,6 +509,8 @@ struct SettingsBackup: Codable {
     var badgeTargetsByWeekday: [String: String]?
     var swipeSwapped: Bool?
     var badgeWeekdaysByTag: [String: [Int]]?
+    var tagDisplayOrder: [String]?
+    var tagColors: [String: String]?
 }
 
 struct CombinedBackup: Codable {
@@ -603,8 +605,8 @@ struct ContentView: View {
     @State private var showingSettings = false
     @State private var settingsTab = 0
     @State private var showingChangelog = false
-    @State private var tagSettingsMode = "manage"
-    @State private var siteCacheOnly = false
+    @State private var siteTimingFilterRaw = "all"
+    @AppStorage("pocketLink.tagDisplayOrder") private var tagDisplayOrderRaw = ""
     @State private var pendingCheckAllIDs: Set<UUID>?
     @State private var showingCharacter = false
     @State private var bearNameText = ""
@@ -694,12 +696,13 @@ struct ContentView: View {
     private var mainView: some View {
         NavigationStack {
             ZStack {
-                if roomBackgroundModeRaw != "none" {
+                if showsCharacterBackground {
                     RoomBackground(themeColor: themeColor, room: headerRoomProgress, fullScreen: true)
                         .ignoresSafeArea()
                     if roomBackgroundModeRaw == "light" {
                         Color(.systemBackground).opacity(0.38).ignoresSafeArea()
                     }
+                    backgroundCharacter
                 }
                 VStack(spacing: 0) {
                 bearProgressBar
@@ -739,6 +742,7 @@ struct ContentView: View {
             .fontDesign(fontStyleRaw == "rounded" ? .rounded : (fontStyleRaw == "serif" ? .serif : .default))
             .dynamicTypeSize(fontStyleRaw == "large" ? .xLarge : .large)
             .onAppear {
+                migrateCharacterBackgroundLinkage()
                 if initialCategory == "活用術ナレッジ" { initialCategory = "ナレッジ" }
                 if badgeTarget == "活用術ナレッジ" { badgeTarget = "ナレッジ" }
                 renameWeekdayTarget("活用術ナレッジ", to: "ナレッジ")
@@ -765,7 +769,12 @@ struct ContentView: View {
             }
         }
                 if !didApplyInitialCategory {
-                    selectedTags = (initialCategory != "すべて" && store.categories.contains(initialCategory)) ? [initialCategory] : []
+                    if initialCategory == "なし" {
+                        showUntaggedOnly = true
+                        selectedTags = []
+                    } else {
+                        selectedTags = (initialCategory != "すべて" && store.categories.contains(initialCategory)) ? [initialCategory] : []
+                    }
                     didApplyInitialCategory = true
                 }
                 updateBadge()
@@ -869,9 +878,11 @@ struct ContentView: View {
                             Text("カード").tag("card")
                             Text("シンプル一覧").tag("simple")
                         }
+                        .tint(.primary)
                         Picker("確認タイミング", selection: $globalCheckTimingRaw) {
                             ForEach(CheckTiming.allCases) { timing in Text(timing.label).tag(timing.rawValue) }
                         }
+                        .tint(.primary)
                         Button { browserSession.clearOpened() } label: { Label("開いたサイトを全部閉じる", systemImage: "xmark.circle") }
                             .disabled(browserSession.openedIDs.isEmpty)
                     } label: {
@@ -982,10 +993,11 @@ struct ContentView: View {
                 if let old = renamingCategory {
                     let new = renameCategoryText.trimmingCharacters(in: .whitespacesAndNewlines)
                     store.renameCategory(old, to: new)
-                    if selectedTags.contains(old) { selectedTags.remove(old); if !new.isEmpty && new != "すべて" { selectedTags.insert(new) } }
-                    if initialCategory == old && !new.isEmpty && new != "すべて" { initialCategory = new }
-                    if badgeTarget == old && !new.isEmpty && new != "すべて" { badgeTarget = new }
-                    if !new.isEmpty && new != "すべて" { renameWeekdayTarget(old, to: new); renameBadgeWeekdayTag(old, to: new) }
+                    if !new.isEmpty && new != "すべて" && new != "なし" { renameTagDisplayOrder(old, to: new) }
+                    if selectedTags.contains(old) { selectedTags.remove(old); if !new.isEmpty && new != "すべて" && new != "なし" { selectedTags.insert(new) } }
+                    if initialCategory == old && !new.isEmpty && new != "すべて" && new != "なし" { initialCategory = new }
+                    if badgeTarget == old && !new.isEmpty && new != "すべて" && new != "なし" { badgeTarget = new }
+                    if !new.isEmpty && new != "すべて" && new != "なし" { renameWeekdayTarget(old, to: new); renameBadgeWeekdayTag(old, to: new) }
                 }
                 renamingCategory = nil
             }
@@ -1127,6 +1139,90 @@ struct ContentView: View {
         appearanceColorScheme == .dark || (appearanceColorScheme == nil && systemColorScheme == .dark)
     }
 
+    /// Background room and character are linked: both shown or both hidden.
+    private var showsCharacterBackground: Bool {
+        characterDisplayModeRaw != "hidden" && roomBackgroundModeRaw != "none"
+    }
+
+    /// One-time migration to the linked behaviour, preserving whichever of
+    /// the character / background the user had visible.
+    private func migrateCharacterBackgroundLinkage() {
+        let characterHidden = characterDisplayModeRaw == "hidden"
+        let backgroundHidden = roomBackgroundModeRaw == "none"
+        if characterHidden && !backgroundHidden {
+            characterDisplayModeRaw = "large"
+        } else if !characterHidden && backgroundHidden {
+            roomBackgroundModeRaw = "strong"
+        }
+    }
+
+    private var characterDisplayBinding: Binding<String> {
+        Binding(get: { characterDisplayModeRaw }, set: { value in
+            characterDisplayModeRaw = value
+            if value == "hidden" {
+                roomBackgroundModeRaw = "none"
+            } else if roomBackgroundModeRaw == "none" {
+                roomBackgroundModeRaw = "strong"
+            }
+        })
+    }
+
+    private var roomBackgroundBinding: Binding<String> {
+        Binding(get: { roomBackgroundModeRaw }, set: { value in
+            roomBackgroundModeRaw = value
+            if value == "none" {
+                characterDisplayModeRaw = "hidden"
+            } else if characterDisplayModeRaw == "hidden" {
+                characterDisplayModeRaw = "large"
+            }
+        })
+    }
+
+    /// Display order for the tag bar and tag settings, including the
+    /// pseudo tags すべて / なし. Missing tags are inserted in their
+    /// previous default positions; deleted tags drop out.
+    private var tagDisplayOrder: [String] {
+        let valid = Set(["すべて", "なし"] + store.categories)
+        var order: [String] = []
+        if let data = tagDisplayOrderRaw.data(using: .utf8),
+           let decoded = try? JSONDecoder().decode([String].self, from: data) {
+            for tag in decoded where valid.contains(tag) && !order.contains(tag) {
+                order.append(tag)
+            }
+        }
+        if !order.contains("すべて") { order.insert("すべて", at: 0) }
+        for tag in store.categories where !order.contains(tag) {
+            if let noneIndex = order.firstIndex(of: "なし") {
+                order.insert(tag, at: noneIndex)
+            } else {
+                order.append(tag)
+            }
+        }
+        if !order.contains("なし") { order.append("なし") }
+        return order
+    }
+
+    private func saveTagDisplayOrder(_ order: [String]) {
+        if let data = try? JSONEncoder().encode(order),
+           let text = String(data: data, encoding: .utf8) {
+            tagDisplayOrderRaw = text
+        }
+        let realTags = order.filter { $0 != "すべて" && $0 != "なし" }
+        if realTags != store.categories {
+            store.categories = realTags
+        }
+    }
+
+    private func renameTagDisplayOrder(_ old: String, to new: String) {
+        var order = tagDisplayOrder
+        if order.contains(new) {
+            order.removeAll { $0 == old }
+        } else if let index = order.firstIndex(of: old) {
+            order[index] = new
+        }
+        saveTagDisplayOrder(order)
+    }
+
     private var bearScarfColor: Color {
         switch bearScarfColorRaw {
         case "red": return .red
@@ -1197,11 +1293,13 @@ struct ContentView: View {
                 Text("暗め").tag("dark")
                 Text("システムに合わせる").tag("system")
             }
+            .tint(.primary)
             Picker("表示形式", selection: $displayModeRaw) {
                 Text("一覧").tag("list")
                 Text("カード").tag("card")
                 Text("シンプル一覧").tag("simple")
             }
+            .tint(.primary)
             Picker("並び替え", selection: $sortModeRaw) {
                 Text("手動順").tag("manual")
                 Text("最近開いた順").tag("recent")
@@ -1209,12 +1307,14 @@ struct ContentView: View {
                 Text("名前順").tag("name")
                 Text("追加日順").tag("added")
             }
+            .tint(.primary)
             Picker("全体の文字サイズ", selection: $globalPageZoom) {
                 Text("小").tag(0.85)
                 Text("標準").tag(1.0)
                 Text("大").tag(1.15)
                 Text("特大").tag(1.3)
             }
+            .tint(.primary)
             .pickerStyle(.menu)
             themeColorMenuRow
             fontMenuRow
@@ -1306,15 +1406,18 @@ struct ContentView: View {
                 Text("最後のサイト").tag("last")
                 Text("一覧＋前回復元").tag("restore")
             }
+            .tint(.primary)
             Toggle("スワイプ左右を入れ替え", isOn: $swipeSwapped)
             Picker("済み・やらないの表示", selection: $doneDisplayModeRaw) {
                 Text("そのまま").tag("stay")
                 Text("下へ移動").tag("bottom")
                 Text("今日は消す").tag("hide")
             }
+            .tint(.primary)
             Picker("確認タイミング", selection: $globalCheckTimingRaw) {
                 ForEach(CheckTiming.allCases) { timing in Text(timing.label).tag(timing.rawValue) }
             }
+            .tint(.primary)
             Toggle("Wi-Fi先読み", isOn: $wifiPrefetch)
             Button { closeSettingsThen { showingReminders = true } } label: { Label("リマインダー", systemImage: "bell") }
         }
@@ -1322,14 +1425,16 @@ struct ContentView: View {
             Picker("標準のバッジ対象", selection: $badgeTarget) {
                 Text("すべて").tag("すべて")
                 ForEach(store.categories, id: \.self) { tag in Text(tag).tag(tag) }
+                Text("なし").tag("なし")
             }
+            .tint(.primary)
             .pickerStyle(.menu)
         } header: {
             Text("バッジ")
         } footer: {
             Text(storedBadgeWeekdaysByTag == nil
                  ? "バッジ件数と「今日は済み」の対象です。任意サイトは入りません。曜日ごとの対象はタグタブで設定できます。"
-                 : "タグタブで曜日ごとの対象を設定しているため、そちらが優先されます。標準に戻すにはタグタブの「バッジ対象」で曜日設定をやめてください。")
+                 : "タグタブで曜日ごとの対象を設定しているため、そちらが優先されます。標準に戻すにはタグタブで曜日設定をやめてください。")
         }
     }
     }
@@ -1337,71 +1442,85 @@ struct ContentView: View {
     private var tagSettingsForm: some View {
     Form {
         Section {
-            Picker("切り替え", selection: $tagSettingsMode) {
-                Text("管理").tag("manage")
-                Text("バッジ対象").tag("badge")
+            ForEach(tagDisplayOrder, id: \.self) { category in
+                tagSettingsRow(category)
             }
-            .pickerStyle(.segmented)
-            .labelsHidden()
-        }
-        if tagSettingsMode == "badge" {
-            badgeWeekdaySection
-        } else {
-            tagManagementSections
+            .onMove { offsets, destination in
+                var order = tagDisplayOrder
+                order.move(fromOffsets: offsets, toOffset: destination)
+                saveTagDisplayOrder(order)
+            }
+            Button { closeSettingsThen { showingAddCategory = true } } label: { Label("タグを追加", systemImage: "plus") }
+            if storedBadgeWeekdaysByTag != nil {
+                Button(role: .destructive) { badgeWeekdaysByTagRaw = "" } label: {
+                    Label("曜日設定をやめて標準に戻す", systemImage: "arrow.uturn.backward")
+                }
+            }
+        } header: {
+            Text("タグとバッジ対象")
+        } footer: {
+            Text("ドラッグで並び替えられます。順番はタグバーに反映されます。下の曜日で、バッジと「今日は済み」の対象にする曜日を選べます。ここで設定すると、標準のバッジ対象より曜日ごとの設定が優先されます。任意サイトは入りません。「すべて」と「なし」は色と順序だけ変えられます。右の…から名前変更・統合、色、削除、書き出し、最初に表示ができます。")
         }
     }
+    .environment(\.editMode, .constant(.active))
+    }
+
+    private func tagCount(_ category: String) -> Int {
+        if category == "すべて" {
+            return store.items.filter { $0.isArchived != true }.count
+        }
+        if category == "なし" {
+            return untaggedCount
+        }
+        return store.items.filter { $0.isArchived != true && $0.tagNames.contains(category) }.count
     }
 
     @ViewBuilder
-    private var tagManagementSections: some View {
-        Section {
-            ForEach(store.categories, id: \.self) { category in
-                HStack(spacing: 8) {
-                    Circle().fill(tagTint(category, selected: true)).frame(width: 12, height: 12)
-                    Text(category)
-                    if initialCategory == category {
-                        Image(systemName: "star.fill").foregroundStyle(.yellow).font(.caption)
-                    }
-                    Spacer()
-                    Text("\(store.items.filter { $0.isArchived != true && $0.tagNames.contains(category) }.count)件")
-                        .font(.caption).foregroundStyle(.secondary)
-                    Button { store.moveCategory(category, by: -1) } label: {
-                        Image(systemName: "chevron.up").frame(width: 28, height: 28).contentShape(Rectangle())
-                    }
-                    .buttonStyle(.borderless)
-                    .disabled(store.categories.first == category)
-                    .accessibilityLabel("\(category)を上へ")
-                    Button { store.moveCategory(category, by: 1) } label: {
-                        Image(systemName: "chevron.down").frame(width: 28, height: 28).contentShape(Rectangle())
-                    }
-                    .buttonStyle(.borderless)
-                    .disabled(store.categories.last == category)
-                    .accessibilityLabel("\(category)を下へ")
-                    Menu {
-                        Button {
-                            initialCategory = category
+    private func tagSettingsRow(_ category: String) -> some View {
+        let isPseudo = category == "すべて" || category == "なし"
+        VStack(spacing: 6) {
+            HStack(spacing: 8) {
+                Circle().fill(tagTint(category, selected: true)).frame(width: 12, height: 12)
+                Text(category)
+                if initialCategory == category {
+                    Image(systemName: "star.fill").foregroundStyle(.yellow).font(.caption)
+                }
+                Spacer()
+                Text("\(tagCount(category))件")
+                    .font(.caption).foregroundStyle(.secondary)
+                Menu {
+                    Button {
+                        initialCategory = category
+                        if category == "すべて" {
+                            selectedTags = []
+                            showUntaggedOnly = false
+                        } else if category == "なし" {
+                            selectedTags = []
+                            showUntaggedOnly = true
+                        } else {
                             selectedTags = [category]
-                        } label: { Label("最初に表示する", systemImage: "star") }
+                            showUntaggedOnly = false
+                        }
+                    } label: { Label("最初に表示する", systemImage: "star") }
+                    if !isPseudo {
                         Button {
                             closeSettingsThen {
                                 renamingCategory = category
                                 renameCategoryText = category
                             }
                         } label: { Label("タグ名を変更・統合", systemImage: "pencil") }
-                        Menu {
-                            ForEach(TagColor.allCases, id: \.rawValue) { color in
-                                Button { store.setTagColor(category, color: color) } label: {
-                                    Label(color.label, systemImage: store.tagColors[category] == color.rawValue ? "checkmark.circle.fill" : "circle.fill")
-                                }
-                                .tint(color.color)
+                    }
+                    Menu {
+                        ForEach(TagColor.allCases, id: \.rawValue) { color in
+                            Button { store.setTagColor(category, color: color) } label: {
+                                Label(color.label, systemImage: store.tagColors[category] == color.rawValue ? "checkmark.circle.fill" : "circle.fill")
                             }
-                            Button { store.setTagColor(category, color: nil) } label: { Label("標準に戻す", systemImage: "circle") }
-                        } label: { Label("色", systemImage: "paintpalette") }
-                        Button { store.moveCategory(category, by: -1) } label: { Label("前へ", systemImage: "arrow.left") }
-                            .disabled(store.categories.first == category)
-                        Button { store.moveCategory(category, by: 1) } label: { Label("後ろへ", systemImage: "arrow.right") }
-                            .disabled(store.categories.last == category)
-                        Button { closeSettingsThen { prepareTagExport(category) } } label: { Label("このタグを書き出す", systemImage: "square.and.arrow.up") }
+                            .tint(color.color)
+                        }
+                        Button { store.setTagColor(category, color: nil) } label: { Label("標準に戻す", systemImage: "circle") }
+                    } label: { Label("色", systemImage: "paintpalette") }
+                    Button { closeSettingsThen { prepareTagExport(category) } } label: { Label("このタグを書き出す", systemImage: "square.and.arrow.up") }
+                    if !isPseudo {
                         Button(role: .destructive) {
                             store.deleteCategory(category)
                             selectedTags.remove(category)
@@ -1409,52 +1528,29 @@ struct ContentView: View {
                             if badgeTarget == category { badgeTarget = "すべて" }
                             removeBadgeWeekdayTag(category)
                         } label: { Label("タグを削除", systemImage: "trash") }
-                    } label: {
-                        Image(systemName: "ellipsis.circle")
                     }
+                } label: {
+                    Image(systemName: "ellipsis.circle")
                 }
+                .tint(.primary)
             }
-            .onMove { offsets, destination in store.moveCategories(fromOffsets: offsets, toOffset: destination) }
-            Button { closeSettingsThen { showingAddCategory = true } } label: { Label("タグを追加", systemImage: "plus") }
-        } header: {
-            HStack {
-                Text("タグ")
-                Spacer()
-                EditButton()
-            }
-        } footer: {
-            Text("上下ボタンか、編集でドラッグして並び替えられます。順番はタグバーに反映されます。右の…から名前変更・統合、色、削除、書き出し、最初に表示ができます。")
+            WeekdayToggleRowView(
+                tag: category,
+                weekdays: badgeWeekdaysByTag[category] ?? [],
+                tint: tagTint(category, selected: true),
+                onToggle: { weekday in toggleBadgeWeekday(tag: category, weekday: weekday) },
+                onAll: { setBadgeWeekdays(tag: category, all: true) },
+                onNone: { setBadgeWeekdays(tag: category, all: false) }
+            )
         }
-    }
-
-    private var badgeWeekdaySection: some View {
-        Section {
-            ForEach(["すべて"] + store.categories, id: \.self) { tag in
-                BadgeWeekdayRowView(
-                    tag: tag,
-                    weekdays: badgeWeekdaysByTag[tag] ?? [],
-                    tint: tag == "すべて" ? themeColor : tagTint(tag, selected: true),
-                    onToggle: { weekday in toggleBadgeWeekday(tag: tag, weekday: weekday) },
-                    onAll: { setBadgeWeekdays(tag: tag, all: true) },
-                    onNone: { setBadgeWeekdays(tag: tag, all: false) }
-                )
-            }
-            if storedBadgeWeekdaysByTag != nil {
-                Button(role: .destructive) { badgeWeekdaysByTagRaw = "" } label: {
-                    Label("曜日設定をやめて標準に戻す", systemImage: "arrow.uturn.backward")
-                }
-            }
-        } header: {
-            Text("バッジ対象")
-        } footer: {
-            Text("タグごとに、バッジと「今日は済み」の対象にする曜日を選べます。ここで設定すると、標準のバッジ対象より曜日ごとの設定が優先されます。任意サイトは入りません。")
-        }
+        .padding(.vertical, 2)
     }
 
     private var siteSettingsItems: [LinkItem] {
         let base = store.items.filter { item in
             item.isArchived != true &&
-            (!siteCacheOnly || (item.checkTiming.flatMap(CheckTiming.init(rawValue:)) ?? globalCheckTiming) == .cache)
+            (siteTimingFilterRaw == "all" ||
+             (item.checkTiming.flatMap(CheckTiming.init(rawValue:)) ?? globalCheckTiming).rawValue == siteTimingFilterRaw)
         }
         switch siteSettingsSortRaw {
         case "added":
@@ -1507,24 +1603,14 @@ struct ContentView: View {
         Section {
             Button { closeSettingsThen { showingArchive = true } } label: { Label("アーカイブ", systemImage: "archivebox") }
             Button { closeSettingsThen { showingBulkTags = true } } label: { Label("一括タグ付け", systemImage: "tag") }
-            Picker("並び順", selection: $siteSettingsSortRaw) {
-                Text("名前順").tag("name")
-                Text("追加した順").tag("added")
-                Text("最終確認が古い順").tag("oldestChecked")
-                Text("最終確認が新しい順").tag("newestChecked")
-                Text("タグ順").tag("tag")
-                Text("ピン留めが先").tag("pinned")
-            }
-            .pickerStyle(.menu)
-            Toggle("キャッシュ利用だけ表示", isOn: $siteCacheOnly)
             Button { requestCheckUncheckedToday() } label: {
                 Label("今日未確認をまとめて最新確認（\(uncheckedTodayItems.count)件）", systemImage: "arrow.clockwise")
             }
             .disabled(uncheckedTodayItems.isEmpty || !browserSession.checkingIDs.isEmpty)
         }
-        Section("サイト") {
+        Section {
             if siteSettingsItems.isEmpty {
-                Text(siteCacheOnly ? "キャッシュ利用のサイトはありません。" : "サイトはありません。")
+                Text(siteTimingFilterRaw == "all" ? "サイトはありません。" : "この更新タイミングのサイトはありません。")
                     .foregroundStyle(.secondary)
             }
             ForEach(siteSettingsItems) { item in
@@ -1536,6 +1622,42 @@ struct ContentView: View {
                     onOptional: { store.setOptional(item, $0) }
                 )
             }
+        } header: {
+            HStack(spacing: 8) {
+                Text("サイト")
+                Spacer()
+                Menu {
+                    Picker("並び替え", selection: $siteSettingsSortRaw) {
+                        Text("名前順").tag("name")
+                        Text("追加した順").tag("added")
+                        Text("最終確認が古い順").tag("oldestChecked")
+                        Text("最終確認が新しい順").tag("newestChecked")
+                        Text("タグ順").tag("tag")
+                        Text("ピン留めが先").tag("pinned")
+                    }
+                    .tint(.primary)
+                } label: {
+                    Image(systemName: "arrow.up.arrow.down")
+                        .frame(width: 30, height: 30)
+                        .background(Color.secondary.opacity(0.20), in: Circle())
+                }
+                .tint(.primary)
+                .accessibilityLabel("サイトの並び替え")
+                Menu {
+                    Picker("更新タイミング", selection: $siteTimingFilterRaw) {
+                        Text("すべて").tag("all")
+                        ForEach(CheckTiming.allCases) { timing in Text(timing.label).tag(timing.rawValue) }
+                    }
+                    .tint(.primary)
+                } label: {
+                    Image(systemName: "clock")
+                        .frame(width: 30, height: 30)
+                        .background((siteTimingFilterRaw == "all" ? Color.secondary.opacity(0.20) : themeColor.opacity(0.35)), in: Circle())
+                }
+                .tint(.primary)
+                .accessibilityLabel("更新タイミングで絞り込む")
+            }
+            .textCase(nil)
         }
     }
     }
@@ -1614,11 +1736,16 @@ struct ContentView: View {
             Form {
                 Section("プレビュー") {
                     ZStack(alignment: .bottomLeading) {
-                        RoomBackground(themeColor: themeColor, room: headerRoomProgress)
-                        if characterDisplayModeRaw == "hidden" {
+                        if showsCharacterBackground {
+                            RoomBackground(themeColor: themeColor, room: headerRoomProgress)
+                        } else {
+                            RoundedRectangle(cornerRadius: 20)
+                                .fill(Color.secondary.opacity(0.12))
+                        }
+                        if !showsCharacterBackground {
                             HStack(spacing: 8) {
                                 Image(systemName: "eye.slash")
-                                Text("一覧では表示されません")
+                                Text("背景とキャラクターは表示されません")
                                     .font(.subheadline.weight(.semibold))
                                 Spacer(minLength: 0)
                             }
@@ -1641,23 +1768,25 @@ struct ContentView: View {
                             .padding(12)
                         }
                     }
-                    .frame(height: characterDisplayModeRaw == "hidden" ? 72 : (characterDisplayModeRaw == "small" ? 112 : 168))
+                    .frame(height: !showsCharacterBackground ? 72 : (characterDisplayModeRaw == "small" ? 112 : 168))
                     .listRowInsets(EdgeInsets(top: 8, leading: 12, bottom: 8, trailing: 12))
-                    Picker("一覧での表示", selection: $characterDisplayModeRaw) {
+                    Picker("背景での表示", selection: characterDisplayBinding) {
                         Text("大きく表示").tag("large")
                         Text("小さく表示").tag("small")
                         Text("表示しない").tag("hidden")
                     }
                     .pickerStyle(.segmented)
-                    Picker("部屋の背景", selection: $roomBackgroundModeRaw) {
-                        Text("しっかり").tag("strong")
-                        Text("うすく").tag("light")
-                        Text("なし").tag("none")
-                    }
-                    .pickerStyle(.segmented)
                     Picker("プレビューの姿", selection: $previewSleeping) {
                         Text("通常").tag(false)
                         Text("ごろごろ").tag(true)
+                    }
+                    .pickerStyle(.segmented)
+                    .disabled(!showsCharacterBackground)
+                    .opacity(showsCharacterBackground ? 1 : 0.4)
+                    Picker("部屋の背景", selection: roomBackgroundBinding) {
+                        Text("しっかり").tag("strong")
+                        Text("うすく").tag("light")
+                        Text("なし").tag("none")
                     }
                     .pickerStyle(.segmented)
                 }
@@ -1817,87 +1946,86 @@ struct ContentView: View {
         }
     }
 
+    /// Large character in the room background (not in the top header).
+    private var backgroundCharacter: some View {
+        let targets = badgeTargetItems
+        let allDone = !targets.isEmpty && targets.allSatisfy(\.isDoneToday)
+        let sleeping = allDone || (!targets.isEmpty && targets.allSatisfy(\.isSkippedToday))
+        return VStack {
+            Spacer()
+            HStack {
+                Spacer()
+                CharacterPortrait(themeColor: themeColor, happy: allDone, accessory: bearAccessory, scarfColor: bearScarfColor, sleeping: sleeping, character: characterRaw, size: characterDisplayModeRaw == "small" ? 150 : 230)
+                    .offset(y: bearBounce ? -10 : 0)
+                    .animation(.spring(response: 0.28, dampingFraction: 0.45), value: bearBounce)
+                    .opacity(roomBackgroundModeRaw == "light" ? 0.92 : 1)
+            }
+            .padding(.trailing, 4)
+            .padding(.bottom, 64)
+        }
+        .ignoresSafeArea()
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
+    }
+
     private var bearProgressBar: some View {
         let targets = badgeTargetItems
         let done = targets.filter(\.isDoneToday).count
         let bonusDone = optionalTargetItems.filter(\.isDoneToday).count
         let progress = targets.isEmpty ? 0 : Double(done) / Double(targets.count)
         let allDone = !targets.isEmpty && done == targets.count
-        let room = headerRoomProgress
-        let isSmall = characterDisplayModeRaw == "small"
         let ink = isDarkAppearance ? Color(red: 0.96, green: 0.90, blue: 0.80) : Color(red: 0.30, green: 0.20, blue: 0.12)
         let bubble = isDarkAppearance ? Color.black.opacity(0.62) : Color.white.opacity(0.97)
-        return Group {
-            if characterDisplayModeRaw != "hidden" {
-                ZStack(alignment: .bottomLeading) {
-                    if roomBackgroundModeRaw == "none" {
-                        RoomBackground(themeColor: themeColor, room: room)
-                    }
-                    HStack(alignment: .bottom, spacing: 12) {
-                        CharacterPortrait(themeColor: themeColor, happy: allDone, accessory: bearAccessory, scarfColor: bearScarfColor, sleeping: allDone || (!targets.isEmpty && targets.allSatisfy(\.isSkippedToday)), character: characterRaw, size: isSmall ? 56 : 92)
-                            .offset(y: bearBounce ? -7 : 0)
-                            .animation(.spring(response: 0.28, dampingFraction: 0.45), value: bearBounce)
-                            .contentShape(Rectangle())
-                            .onTapGesture { bearNameText = characterName; showingCharacter = true }
-                            .accessibilityLabel("キャラクター設定を開く")
-                        VStack(alignment: .leading, spacing: isSmall ? 4 : 7) {
-                            Text(allDone ? "\(characterName)：やったね！" : "\(characterName)：\(bearDailyPhrase)")
-                                .font(isSmall ? .caption.weight(.semibold) : .subheadline.weight(.semibold))
-                                .foregroundStyle(ink)
-                                .lineLimit(2)
-                                .fixedSize(horizontal: false, vertical: true)
-                                .padding(.horizontal, 9)
-                                .padding(.vertical, 6)
-                                .background(bubble, in: RoundedRectangle(cornerRadius: 12))
-                            GeometryReader { geo in
-                                ZStack(alignment: .leading) {
-                                    Capsule().fill(isDarkAppearance ? Color.white.opacity(0.30) : Color.white.opacity(0.92)).frame(height: 9)
-                                    Capsule().fill(themeColor).frame(width: max(9, geo.size.width * progress), height: 9)
-                                    ForEach(0..<4, id: \.self) { i in
-                                        Image(systemName: characterSymbol)
-                                            .font(.system(size: 8, weight: .bold))
-                                            .foregroundStyle(progress >= Double(i + 1) / 4 ? themeColor : (isDarkAppearance ? Color.white.opacity(0.35) : Color.brown.opacity(0.35)))
-                                            .offset(x: geo.size.width * Double(i + 1) / 4 - 5, y: i.isMultiple(of: 2) ? 10 : -10)
-                                    }
-                                }
-                                .frame(height: 24)
-                            }
-                            .frame(height: 24)
-                            HStack(spacing: 6) {
-                                Text(targets.isEmpty ? "今日の対象なし" : "\(done)/\(targets.count) 済み")
-                                    .font(.caption.weight(.bold))
-                                    .foregroundStyle(ink)
-                                    .padding(.horizontal, 7)
-                                    .padding(.vertical, 3)
-                                    .background(isDarkAppearance ? Color.black.opacity(0.62) : Color.white.opacity(0.96), in: Capsule())
-                                if bonusDone > 0 {
-                                    Text("ボーナス\(bonusDone)")
-                                        .font(.caption2.weight(.bold)).foregroundStyle(Color(red: 0.30, green: 0.20, blue: 0.12))
-                                        .padding(.horizontal, 7).padding(.vertical, 3)
-                                        .background(Color.yellow.opacity(0.75), in: Capsule())
-                                }
-                                Spacer(minLength: 0)
-                                sequenceButtons
-                                if allDone {
-                                    Label("済", systemImage: "pawprint.fill")
-                                        .font(.caption.weight(.bold))
-                                        .foregroundStyle(Color.red.opacity(0.85))
-                                        .rotationEffect(.degrees(-8))
-                                }
-                            }
-                        }
-                        .padding(.bottom, isSmall ? 2 : 8)
-                    }
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, isSmall ? 6 : 8)
+        return VStack(alignment: .leading, spacing: 5) {
+            HStack(alignment: .center, spacing: 8) {
+                if showsCharacterBackground {
+                    Text(allDone ? "\(characterName)：やったね！" : "\(characterName)：\(bearDailyPhrase)")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(ink)
+                        .lineLimit(1)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 5)
+                        .background(bubble, in: RoundedRectangle(cornerRadius: 10))
                 }
-                .frame(height: isSmall ? 84 : 128)
-                .padding(.horizontal, roomBackgroundModeRaw == "none" ? 12 : 2)
-                .padding(.top, 6)
-                .padding(.bottom, 4)
-                .shadow(color: roomBackgroundModeRaw == "none" ? Color.brown.opacity(0.18) : .clear, radius: 6, y: 2)
+                Spacer(minLength: 0)
+                Text(targets.isEmpty ? "今日の対象なし" : "\(done)/\(targets.count) 済み")
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(ink)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 3)
+                    .background(isDarkAppearance ? Color.black.opacity(0.62) : Color.white.opacity(0.96), in: Capsule())
+                if bonusDone > 0 {
+                    Text("ボーナス\(bonusDone)")
+                        .font(.caption2.weight(.bold)).foregroundStyle(Color(red: 0.30, green: 0.20, blue: 0.12))
+                        .padding(.horizontal, 7).padding(.vertical, 3)
+                        .background(Color.yellow.opacity(0.75), in: Capsule())
+                }
+                sequenceButtons
+                if allDone {
+                    Label("済", systemImage: "pawprint.fill")
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(Color.red.opacity(0.85))
+                        .rotationEffect(.degrees(-8))
+                }
             }
+            GeometryReader { geo in
+                ZStack(alignment: .leading) {
+                    Capsule().fill(isDarkAppearance ? Color.white.opacity(0.30) : Color.white.opacity(0.92)).frame(height: 9)
+                    Capsule().fill(themeColor).frame(width: max(9, geo.size.width * progress), height: 9)
+                    ForEach(0..<4, id: \.self) { i in
+                        Image(systemName: characterSymbol)
+                            .font(.system(size: 8, weight: .bold))
+                            .foregroundStyle(progress >= Double(i + 1) / 4 ? themeColor : (isDarkAppearance ? Color.white.opacity(0.35) : Color.brown.opacity(0.35)))
+                            .offset(x: geo.size.width * Double(i + 1) / 4 - 5, y: i.isMultiple(of: 2) ? 10 : -10)
+                    }
+                }
+                .frame(height: 24)
+            }
+            .frame(height: 24)
         }
+        .padding(.horizontal, 14)
+        .padding(.top, 6)
+        .padding(.bottom, 2)
         .onChange(of: done) { old, new in
             if let previousDoneCount, new > previousDoneCount {
                 bearBounce = true
@@ -1962,6 +2090,7 @@ struct ContentView: View {
                     Text("名前順").tag("name")
                     Text("追加日順").tag("added")
                 }
+                .tint(.primary)
             } label: {
                 Image(systemName: "arrow.up.arrow.down")
                     .frame(width: 34, height: 34)
@@ -1987,12 +2116,13 @@ struct ContentView: View {
     }
 
     private var categoryBar: some View {
-        HStack(spacing: 0) {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 8) {
-                ForEach(["すべて"] + store.categories, id: \.self) { category in
-                    let count = category == "すべて" ? store.items.filter { $0.isArchived != true }.count : store.items.filter { $0.isArchived != true && $0.tagNames.contains(category) }.count
-                    let isSelected = !showUntaggedOnly && (category == "すべて" ? selectedTags.isEmpty : selectedTags.contains(category))
+                ForEach(tagDisplayOrder, id: \.self) { category in
+                    let count = tagCount(category)
+                    let isSelected = category == "なし"
+                        ? showUntaggedOnly
+                        : (!showUntaggedOnly && (category == "すべて" ? selectedTags.isEmpty : selectedTags.contains(category)))
                     Text((isSelected ? "✓ " : "") + (initialCategory == category ? "★ " : "") + category + " " + String(count))
                         .foregroundStyle(tagTint(category, selected: isSelected))
                         .padding(.horizontal, 12)
@@ -2003,49 +2133,46 @@ struct ContentView: View {
                             LongPressGesture(minimumDuration: 0.45)
                                 .exclusively(before: TapGesture())
                                 .onEnded { value in
-                                    showUntaggedOnly = false
                                     switch value {
                                     case .first:
-                                        if category == "すべて" { selectedTags = [] }
-                                        else { selectedTags.insert(category) }
+                                        if category == "すべて" {
+                                            selectedTags = []
+                                            showUntaggedOnly = false
+                                        } else if category == "なし" {
+                                            selectedTags = []
+                                            showUntaggedOnly = true
+                                        } else {
+                                            showUntaggedOnly = false
+                                            selectedTags.insert(category)
+                                        }
                                         UIImpactFeedbackGenerator(style: .light).impactOccurred()
                                     case .second:
-                                        if category == "すべて" { selectedTags = [] }
-                                        else if selectedTags == [category] { selectedTags = [] }
-                                        else { selectedTags = [category] }
+                                        if category == "すべて" {
+                                            selectedTags = []
+                                            showUntaggedOnly = false
+                                        } else if category == "なし" {
+                                            selectedTags = []
+                                            showUntaggedOnly.toggle()
+                                        } else if !showUntaggedOnly && selectedTags == [category] {
+                                            selectedTags = []
+                                        } else {
+                                            showUntaggedOnly = false
+                                            selectedTags = [category]
+                                        }
                                     }
                                 }
                         )
                         .accessibilityAddTraits(.isButton)
-                        .accessibilityLabel(category)
-                        .accessibilityHint(category == "すべて" ? "タップですべて表示" : "タップでこのタグだけ表示、長押しでAND検索に追加")
+                        .accessibilityLabel(category == "なし" ? "タグなしのサイトだけ表示" : category)
+                        .accessibilityHint(category == "すべて" ? "タップですべて表示" : (category == "なし" ? "タップでタグなしのサイトだけ表示" : "タップでこのタグだけ表示、長押しでAND検索に追加"))
                 }
                 Button { showingAddCategory = true } label: { Image(systemName: "plus") }
                     .buttonStyle(.bordered)
+                    .tint(.primary)
                     .accessibilityLabel("タグを追加")
             }
-            .padding(.leading)
-            .padding(.trailing, 8)
+            .padding(.horizontal)
             .padding(.vertical, 4)
-        }
-        Divider().frame(height: 28)
-        Button {
-            showUntaggedOnly.toggle()
-            if showUntaggedOnly { selectedTags = [] }
-        } label: {
-            Text((showUntaggedOnly ? "✓ " : "") + "なし " + String(untaggedCount))
-                .fixedSize()
-        }
-        .buttonStyle(.bordered)
-        .tint(showUntaggedOnly ? themeColor : .gray)
-        .padding(.horizontal, 8)
-        .accessibilityLabel("タグなしのサイトだけ表示")
-        if characterDisplayModeRaw == "hidden" {
-            Divider().frame(height: 28)
-            sequenceButtons
-                .padding(.horizontal, 8)
-                .padding(.vertical, 2)
-        }
         }
     }
 
@@ -2060,11 +2187,11 @@ struct ContentView: View {
                 .buttonStyle(.plain)
                 .listRowBackground(
                     RoundedRectangle(cornerRadius: 14)
-                        .fill((isDarkAppearance ? Color(red: 0.17, green: 0.16, blue: 0.21) : Color(red: 1.0, green: 0.98, blue: 0.93)).opacity(roomBackgroundModeRaw == "none" ? 0 : (isDarkAppearance ? 0.86 : 0.82)))
+                        .fill((isDarkAppearance ? Color(red: 0.17, green: 0.16, blue: 0.21) : Color(red: 1.0, green: 0.98, blue: 0.93)).opacity(showsCharacterBackground ? (isDarkAppearance ? 0.86 : 0.82) : 0))
                         .padding(.horizontal, 6)
                         .padding(.vertical, 3)
                 )
-                .listRowSeparator(roomBackgroundModeRaw == "none" ? .automatic : .hidden)
+                .listRowSeparator(showsCharacterBackground ? .hidden : .automatic)
                 .listRowInsets(EdgeInsets(top: 3, leading: 14, bottom: 3, trailing: 14))
                 .contextMenu { itemMenu(item) }
                 .swipeActions(edge: .leading, allowsFullSwipe: true) {
@@ -2221,7 +2348,6 @@ struct ContentView: View {
     }
 
     private func tagTint(_ category: String, selected: Bool) -> Color {
-        if category == "すべて" { return selected ? .teal : .gray }
         guard let raw = store.tagColors[category], let color = TagColor(rawValue: raw) else {
             return selected ? .teal : .gray
         }
@@ -2360,7 +2486,7 @@ struct ContentView: View {
     }
 
     private func currentSettingsBackup() -> SettingsBackup {
-        SettingsBackup(displayMode: displayModeRaw, initialCategory: initialCategory, globalCheckTiming: globalCheckTimingRaw, sortMode: sortModeRaw, startupMode: startupModeRaw, reminders: reminderStore.items, signingEnabled: reminderStore.signingEnabled, signingHour: reminderStore.signingHour, signingMinute: reminderStore.signingMinute, shortcutName: reminderStore.shortcutName, categories: store.categories, globalPageZoom: globalPageZoom, badgeTarget: badgeTarget, badgeTargetsByWeekday: badgeTargetsByWeekday, swipeSwapped: swipeSwapped, badgeWeekdaysByTag: storedBadgeWeekdaysByTag)
+        SettingsBackup(displayMode: displayModeRaw, initialCategory: initialCategory, globalCheckTiming: globalCheckTimingRaw, sortMode: sortModeRaw, startupMode: startupModeRaw, reminders: reminderStore.items, signingEnabled: reminderStore.signingEnabled, signingHour: reminderStore.signingHour, signingMinute: reminderStore.signingMinute, shortcutName: reminderStore.shortcutName, categories: store.categories, globalPageZoom: globalPageZoom, badgeTarget: badgeTarget, badgeTargetsByWeekday: badgeTargetsByWeekday, swipeSwapped: swipeSwapped, badgeWeekdaysByTag: storedBadgeWeekdaysByTag, tagDisplayOrder: tagDisplayOrder, tagColors: store.tagColors)
     }
 
     private func prepareSettingsExport() {
@@ -2418,7 +2544,11 @@ struct ContentView: View {
             reminderStore.signingMinute = backup.signingMinute
             reminderStore.shortcutName = backup.shortcutName
         }
-        if selected.contains(7) { store.categories = backup.categories.isEmpty ? ["勉強"] : backup.categories }
+        if selected.contains(7) {
+            store.categories = backup.categories.isEmpty ? ["勉強"] : backup.categories
+            if let order = backup.tagDisplayOrder { saveTagDisplayOrder(order) }
+            if let colors = backup.tagColors { store.tagColors = colors }
+        }
         if selected.contains(8), let zoom = backup.globalPageZoom { globalPageZoom = zoom }
         if selected.contains(9) {
             if let target = backup.badgeTarget { badgeTarget = target }
@@ -2464,7 +2594,11 @@ struct ContentView: View {
         formatter.dateFormat = "yyMMdd"
         let safeTag = tag.components(separatedBy: CharacterSet(charactersIn: "/\\:?%*|\"<>")).joined(separator: "-")
         let url = FileManager.default.temporaryDirectory.appendingPathComponent("pocket-link-\(safeTag)-\(formatter.string(from: Date())).json")
-        let exportItems = store.items.filter { $0.tagNames.contains(tag) }
+        let exportItems = store.items.filter { item in
+            if tag == "すべて" { return item.isArchived != true }
+            if tag == "なし" { return item.isArchived != true && item.tagNames.isEmpty }
+            return item.tagNames.contains(tag)
+        }
         do {
             try store.exportJSON(items: exportItems).write(to: url, atomically: true, encoding: .utf8)
             exportFileURL = url
@@ -2646,7 +2780,9 @@ struct ContentView: View {
 
     private func isInTodayBadgeScope(_ item: LinkItem) -> Bool {
         let tags = todayBadgeTags
-        return tags.contains("すべて") || !tags.isDisjoint(with: Set(item.tagNames))
+        return tags.contains("すべて")
+            || (tags.contains("なし") && item.tagNames.isEmpty)
+            || !tags.isDisjoint(with: Set(item.tagNames))
     }
 
     private var badgeTargetItems: [LinkItem] {
@@ -2988,6 +3124,7 @@ struct ShareSheet: UIViewControllerRepresentable {
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("5.13", ["タグ画面を1つにまとめ、背景にキャラクターを大きく出せるようにしました。プルダウンも見やすくしました。"]),
         ("5.12", ["『朝刊の活用術ナレッジ』の名前を『活用術ナレッジ』に短くしました。"]),
         ("5.11", ["タグの切り替えをしやすくしました。長押しでAND検索に追加できます。"]),
         ("5.10", ["設定画面をさらに整理しました。バッジ対象はタグごとに曜日を選べるようにし、サイトタブを追加しました。テーマカラーなどもプルダウンで選べるようにしました。"]),
@@ -3049,7 +3186,7 @@ struct IconPreviewView: View {
     }
 }
 
-struct BadgeWeekdayRowView: View {
+struct WeekdayToggleRowView: View {
     let tag: String
     let weekdays: Set<Int>
     let tint: Color
@@ -3060,36 +3197,30 @@ struct BadgeWeekdayRowView: View {
     private let labels = ["日", "月", "火", "水", "木", "金", "土"]
 
     var body: some View {
-        VStack(spacing: 6) {
-            HStack(spacing: 8) {
-                Circle().fill(tint).frame(width: 10, height: 10)
-                Text(tag).lineLimit(1)
-                Spacer()
-                Button("毎日", action: onAll)
-                    .font(.caption.weight(.semibold))
-                    .buttonStyle(.borderless)
-                Button("なし", action: onNone)
-                    .font(.caption.weight(.semibold))
-                    .buttonStyle(.borderless)
-            }
-            HStack(spacing: 6) {
-                Spacer(minLength: 0)
-                ForEach(1...7, id: \.self) { weekday in
-                    let isOn = weekdays.contains(weekday)
-                    Button { onToggle(weekday) } label: {
-                        Text(labels[weekday - 1])
-                            .font(.caption.weight(.bold))
-                            .foregroundStyle(isOn ? Color.white : Color.secondary)
-                            .frame(width: 32, height: 32)
-                            .background(isOn ? tint : Color.secondary.opacity(0.18), in: Circle())
-                            .contentShape(Circle())
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("\(tag)を\(labels[weekday - 1])曜の対象\(isOn ? "から外す" : "にする")")
+        HStack(spacing: 6) {
+            Button("毎日", action: onAll)
+                .font(.caption.weight(.semibold))
+                .buttonStyle(.borderless)
+                .tint(.primary)
+            Button("なし", action: onNone)
+                .font(.caption.weight(.semibold))
+                .buttonStyle(.borderless)
+                .tint(.primary)
+            Spacer(minLength: 0)
+            ForEach(1...7, id: \.self) { weekday in
+                let isOn = weekdays.contains(weekday)
+                Button { onToggle(weekday) } label: {
+                    Text(labels[weekday - 1])
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(isOn ? Color.white : Color.secondary)
+                        .frame(width: 32, height: 32)
+                        .background(isOn ? tint : Color.secondary.opacity(0.18), in: Circle())
+                        .contentShape(Circle())
                 }
+                .buttonStyle(.plain)
+                .accessibilityLabel("\(tag)を\(labels[weekday - 1])曜の対象\(isOn ? "から外す" : "にする")")
             }
         }
-        .padding(.vertical, 2)
     }
 }
 
@@ -3155,6 +3286,7 @@ struct SiteSettingsRowView: View {
                         .lineLimit(1)
                 }
                 .buttonStyle(.bordered)
+                .tint(.primary)
                 .controlSize(.small)
                 Menu {
                     Button { onZoom(nil) } label: {
@@ -3171,6 +3303,7 @@ struct SiteSettingsRowView: View {
                         .lineLimit(1)
                 }
                 .buttonStyle(.bordered)
+                .tint(.primary)
                 .controlSize(.small)
                 Spacer(minLength: 0)
             }
@@ -3583,6 +3716,10 @@ struct BearFigure: View {
 
 struct RecordCalendarView: View {
     @AppStorage("pocketLink.characterDisplayMode") private var characterDisplayModeRaw = "large"
+    @AppStorage("pocketLink.roomBackgroundMode") private var roomBackgroundModeRaw = "strong"
+    private var showsCharacterBackground: Bool {
+        characterDisplayModeRaw != "hidden" && roomBackgroundModeRaw != "none"
+    }
     @Environment(\.dismiss) private var dismiss
     @Environment(\.colorScheme) private var colorScheme
     let records: [String: DayRecord]
@@ -3671,9 +3808,14 @@ struct RecordCalendarView: View {
 
     private var bearRoom: some View {
         ZStack(alignment: .bottomLeading) {
-            RoomBackground(themeColor: themeColor, room: roomProgress)
+            if showsCharacterBackground {
+                RoomBackground(themeColor: themeColor, room: roomProgress)
+            } else {
+                RoundedRectangle(cornerRadius: 20)
+                    .fill(Color.secondary.opacity(0.12))
+            }
             HStack(alignment: .bottom, spacing: 12) {
-                if characterDisplayModeRaw != "hidden" {
+                if showsCharacterBackground {
                     CharacterPortrait(themeColor: themeColor, happy: roomProgress > 0, accessory: accessory, scarfColor: scarfColor, sleeping: roomProgress == 0, character: character, size: 104)
                 }
                 VStack(alignment: .leading, spacing: 4) {
@@ -4191,6 +4333,7 @@ struct LinkEditView: View {
                 Text("キャッシュ利用").tag("cache")
                 Text("手動").tag("manual")
             }
+            .tint(.primary)
             .pickerStyle(.menu)
         }
     }
@@ -4547,6 +4690,7 @@ struct ReminderEditView: View {
                 Picker("繰り返し", selection: $repeatRule) {
                     ForEach(ReminderRepeat.allCases) { rule in Text(rule.label).tag(rule) }
                 }
+                .tint(.primary)
                 if repeatRule == .weekly {
                     HStack(spacing: 6) {
                         ForEach(Array(["日", "月", "火", "水", "木", "金", "土"].enumerated()), id: \.offset) { index, label in
@@ -4573,6 +4717,7 @@ struct ReminderEditView: View {
                     Text("なし").tag(UUID?.none)
                     ForEach(links) { link in Text(link.title).tag(UUID?.some(link.id)) }
                 }
+                .tint(.primary)
                 Toggle("通知する", isOn: $isEnabled)
             }
             .navigationTitle(original == nil ? "リマインダーを追加" : "リマインダーを編集")
@@ -4907,6 +5052,7 @@ struct BrowserView: View {
                                     Text("大").tag(1.15)
                                     Text("特大").tag(1.3)
                                 }
+                                .tint(.primary)
                             } label: {
                                 Label("文字サイズ", systemImage: "textformat.size")
                             }
