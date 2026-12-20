@@ -1469,7 +1469,7 @@ struct ContentView: View {
         } header: {
             Text("タグとバッジ対象")
         } footer: {
-            Text("ドラッグで並び替えられます。順番はタグバーに反映されます。下の曜日で、バッジと「今日は済み」の対象にする曜日を選べます。ここで設定すると、標準のバッジ対象より曜日ごとの設定が優先されます。任意サイトは入りません。「すべて」と「なし」は色と順序だけ変えられます。右の…から名前変更・統合、色、削除、書き出し、最初に表示ができます。")
+            Text("ドラッグで並び替えられます。順番はタグバーに反映されます。下の曜日で、バッジと「今日は済み」の対象にする曜日を選べます。ここで設定すると、標準のバッジ対象より曜日ごとの設定が優先されます。任意サイトは入りません。「すべて」と「なし」は色と順序だけ変えられます。右の…から毎日・なし、名前変更・統合、色、削除、書き出し、最初に表示ができます。")
         }
     }
     .environment(\.editMode, .constant(.active))
@@ -1499,6 +1499,9 @@ struct ContentView: View {
                 Text("\(tagCount(category))件")
                     .font(.caption).foregroundStyle(.secondary)
                 Menu {
+                    Button { setBadgeWeekdays(tag: category, all: true) } label: { Label("毎日", systemImage: "calendar") }
+                    Button { setBadgeWeekdays(tag: category, all: false) } label: { Label("なし", systemImage: "calendar.badge.minus") }
+                    Divider()
                     Button {
                         initialCategory = category
                         if category == "すべて" {
@@ -1548,9 +1551,7 @@ struct ContentView: View {
                 tag: category,
                 weekdays: badgeWeekdaysByTag[category] ?? [],
                 tint: tagTint(category, selected: true),
-                onToggle: { weekday in toggleBadgeWeekday(tag: category, weekday: weekday) },
-                onAll: { setBadgeWeekdays(tag: category, all: true) },
-                onNone: { setBadgeWeekdays(tag: category, all: false) }
+                onToggle: { weekday in toggleBadgeWeekday(tag: category, weekday: weekday) }
             )
         }
         .padding(.vertical, 2)
@@ -3212,6 +3213,7 @@ struct ShareSheet: UIViewControllerRepresentable {
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("5.24", ["タグ画面の「毎日」と「なし」をメニューにまとめました。"]),
         ("5.23", ["一言と進捗の表示を切り替えられるようにしました。"]),
         ("5.22", ["一言をタップで全文表示できるようにしました。"]),
         ("5.21", ["サイト一覧の任意表示を見やすくしました。"]),
@@ -3289,24 +3291,11 @@ struct WeekdayToggleRowView: View {
     let weekdays: Set<Int>
     let tint: Color
     let onToggle: (Int) -> Void
-    let onAll: () -> Void
-    let onNone: () -> Void
 
     private let labels = ["日", "月", "火", "水", "木", "金", "土"]
 
     var body: some View {
         HStack(spacing: 6) {
-            VStack(alignment: .leading, spacing: 2) {
-                Button("毎日", action: onAll)
-                    .font(.caption.weight(.semibold))
-                    .buttonStyle(.borderless)
-                    .tint(.primary)
-                Button("なし", action: onNone)
-                    .font(.caption.weight(.semibold))
-                    .buttonStyle(.borderless)
-                    .tint(.primary)
-            }
-            .frame(width: 38, alignment: .leading)
             Spacer(minLength: 0)
             ForEach(1...7, id: \.self) { weekday in
                 let isOn = weekdays.contains(weekday)
