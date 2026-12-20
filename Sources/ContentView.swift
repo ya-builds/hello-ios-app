@@ -148,6 +148,13 @@ final class LinkStore: ObservableObject {
             UserDefaults.standard.set(true, forKey: seededKey)
             save()
         }
+        // Rename the former default tag, merging into ナレッジ if it exists.
+        if categories.contains("活用術ナレッジ") || items.contains(where: { $0.tagNames.contains("活用術ナレッジ") }) {
+            renameCategory("活用術ナレッジ", to: "ナレッジ")
+            save()
+            saveCategories()
+            UserDefaults.standard.set(tagColors, forKey: tagColorsKey)
+        }
         // One-time migration: add the three newer default sites to existing
         // installs only if the same URL is not registered. The flag prevents
         // resurrecting them after the user deletes them.
@@ -225,7 +232,7 @@ final class LinkStore: ObservableObject {
     ]
 
     static let knowledgeDefaults: [LinkItem] = [
-        LinkItem(title: "朝刊の活用術ナレッジ", urlString: "https://muse.ai/s/zhao-kan-nohuo-yong-shu-naretuzi-xap6xvixlfzxcyu/R9w-C6k_QIHtcrzohU2uQlyImpRGzCy4GZ_Qa3ea3yI", category: "活用術ナレッジ", tags: ["活用術ナレッジ"], isOptional: true)
+        LinkItem(title: "朝刊の活用術ナレッジ", urlString: "https://muse.ai/s/zhao-kan-nohuo-yong-shu-naretuzi-xap6xvixlfzxcyu/R9w-C6k_QIHtcrzohU2uQlyImpRGzCy4GZ_Qa3ea3yI", category: "ナレッジ", tags: ["ナレッジ"], isOptional: true)
     ]
 
     var sortedItems: [LinkItem] {
@@ -724,6 +731,10 @@ struct ContentView: View {
             .fontDesign(fontStyleRaw == "rounded" ? .rounded : (fontStyleRaw == "serif" ? .serif : .default))
             .dynamicTypeSize(fontStyleRaw == "large" ? .xLarge : .large)
             .onAppear {
+                if initialCategory == "活用術ナレッジ" { initialCategory = "ナレッジ" }
+                if badgeTarget == "活用術ナレッジ" { badgeTarget = "ナレッジ" }
+                renameWeekdayTarget("活用術ナレッジ", to: "ナレッジ")
+                renameBadgeWeekdayTag("活用術ナレッジ", to: "ナレッジ")
                 if doneDisplayModeRaw.isEmpty {
                     doneDisplayModeRaw = hideDoneToday ? "hide" : (moveDoneToBottom ? "bottom" : "stay")
                 }
@@ -1974,47 +1985,32 @@ struct ContentView: View {
                 ForEach(["すべて"] + store.categories, id: \.self) { category in
                     let count = category == "すべて" ? store.items.filter { $0.isArchived != true }.count : store.items.filter { $0.isArchived != true && $0.tagNames.contains(category) }.count
                     let isSelected = !showUntaggedOnly && (category == "すべて" ? selectedTags.isEmpty : selectedTags.contains(category))
-                    Button {
-                        showUntaggedOnly = false
-                        if category == "すべて" { selectedTags = [] }
-                        else if selectedTags.contains(category) { selectedTags.remove(category) }
-                        else { selectedTags.insert(category) }
-                    } label: { Text((isSelected ? "✓ " : "") + (initialCategory == category ? "★ " : "") + category + " " + String(count)) }
-                        .buttonStyle(.bordered)
-                        .tint(tagTint(category, selected: isSelected))
-                        .contextMenu {
-                            Button {
-                                initialCategory = category
-                                selectedTags = category == "すべて" ? [] : [category]
-                            } label: { Label("最初に表示する", systemImage: "star") }
-                            if category != "すべて" {
-                                Button {
-                                    renamingCategory = category
-                                    renameCategoryText = category
-                                } label: { Label("タグ名を変更・統合", systemImage: "pencil") }
-                                Menu {
-                                    ForEach(TagColor.allCases, id: \.rawValue) { color in
-                                        Button { store.setTagColor(category, color: color) } label: {
-                                            Label(color.label, systemImage: store.tagColors[category] == color.rawValue ? "checkmark.circle.fill" : "circle.fill")
-                                        }
-                                        .tint(color.color)
+                    Text((isSelected ? "✓ " : "") + (initialCategory == category ? "★ " : "") + category + " " + String(count))
+                        .foregroundStyle(tagTint(category, selected: isSelected))
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 7)
+                        .background(tagTint(category, selected: isSelected).opacity(isSelected ? 0.28 : 0.14), in: RoundedRectangle(cornerRadius: 8))
+                        .contentShape(Rectangle())
+                        .gesture(
+                            LongPressGesture(minimumDuration: 0.45)
+                                .exclusively(before: TapGesture())
+                                .onEnded { value in
+                                    showUntaggedOnly = false
+                                    switch value {
+                                    case .first:
+                                        if category == "すべて" { selectedTags = [] }
+                                        else { selectedTags.insert(category) }
+                                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                    case .second:
+                                        if category == "すべて" { selectedTags = [] }
+                                        else if selectedTags == [category] { selectedTags = [] }
+                                        else { selectedTags = [category] }
                                     }
-                                    Button { store.setTagColor(category, color: nil) } label: { Label("標準に戻す", systemImage: "circle") }
-                                } label: { Label("色", systemImage: "paintpalette") }
-                                Button { store.moveCategory(category, by: -1) } label: { Label("前へ", systemImage: "arrow.left") }
-                                    .disabled(store.categories.first == category)
-                                Button { store.moveCategory(category, by: 1) } label: { Label("後ろへ", systemImage: "arrow.right") }
-                                    .disabled(store.categories.last == category)
-                                Button { prepareTagExport(category) } label: { Label("このタグを書き出す", systemImage: "square.and.arrow.up") }
-                                Button(role: .destructive) {
-                                    store.deleteCategory(category)
-                                    selectedTags.remove(category)
-                                    if initialCategory == category { initialCategory = "すべて" }
-                                    if badgeTarget == category { badgeTarget = "すべて" }
-                                    removeBadgeWeekdayTag(category)
-                                } label: { Label("タグを削除", systemImage: "trash") }
-                            }
-                        }
+                                }
+                        )
+                        .accessibilityAddTraits(.isButton)
+                        .accessibilityLabel(category)
+                        .accessibilityHint(category == "すべて" ? "タップですべて表示" : "タップでこのタグだけ表示、長押しでAND検索に追加")
                 }
                 Button { showingAddCategory = true } label: { Image(systemName: "plus") }
                     .buttonStyle(.bordered)
@@ -2029,7 +2025,7 @@ struct ContentView: View {
             showUntaggedOnly.toggle()
             if showUntaggedOnly { selectedTags = [] }
         } label: {
-            Text((showUntaggedOnly ? "✓ " : "") + "タグなし " + String(untaggedCount))
+            Text((showUntaggedOnly ? "✓ " : "") + "なし " + String(untaggedCount))
                 .fixedSize()
         }
         .buttonStyle(.bordered)
@@ -2984,6 +2980,7 @@ struct ShareSheet: UIViewControllerRepresentable {
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("5.11", ["タグの切り替えをしやすくしました。長押しでAND検索に追加できます。"]),
         ("5.10", ["設定画面をさらに整理しました。バッジ対象はタグごとに曜日を選べるようにし、サイトタブを追加しました。テーマカラーなどもプルダウンで選べるようにしました。"]),
         ("5.9", ["記録画面でもキャラクター非表示設定を反映し、部屋のタイトル表示をなくしました。"]),
         ("5.8", ["部屋のタイトル表示をなくしました。"]),
