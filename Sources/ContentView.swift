@@ -3185,6 +3185,7 @@ struct ShareSheet: UIViewControllerRepresentable {
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("5.18", ["背景のキャラクターを大きくしました。"]),
         ("5.17", ["背景のキャラクターを大きくしました。"]),
         ("5.16", ["背景のキャラクターを大きくしました。"]),
         ("5.15", ["背景のキャラクターを大きくしました。"]),
@@ -3298,6 +3299,12 @@ struct SiteSettingsRowView: View {
     let onTiming: (String?) -> Void
     let onZoom: (Double?) -> Void
     let onOptional: (Bool) -> Void
+    @State private var showFullTitle = false
+
+    private var lastCheckedLabel: String {
+        guard let date = item.lastCheckedAt else { return "未確認" }
+        return date.formatted(.dateTime.year(.twoDigits).month(.twoDigits).day(.twoDigits).hour(.twoDigits(amPM: .omitted)).minute(.twoDigits))
+    }
 
     private var timingLabel: String {
         guard let raw = item.checkTiming, let timing = CheckTiming(rawValue: raw) else {
@@ -3319,24 +3326,34 @@ struct SiteSettingsRowView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 7) {
-            HStack(spacing: 8) {
+            HStack(alignment: .top, spacing: 8) {
                 VStack(alignment: .leading, spacing: 2) {
-                    HStack(spacing: 4) {
+                    HStack(alignment: .top, spacing: 4) {
                         if item.isPinned {
                             Image(systemName: "pin.fill").font(.caption2).foregroundStyle(.orange)
                         }
-                        Text(item.title).lineLimit(1)
+                        Text(item.title)
+                            .lineLimit(showFullTitle ? nil : 1)
+                            .truncationMode(.tail)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .contentShape(Rectangle())
+                            .onTapGesture { showFullTitle.toggle() }
+                            .accessibilityLabel(item.title)
+                            .accessibilityHint(showFullTitle ? "タップで短く表示" : "タップで全文表示")
                     }
-                    Text((item.tagNames.isEmpty ? "タグなし" : item.tagNames.joined(separator: "・")) + "　" + lastCheckedText(item.lastCheckedAt))
+                    Text(item.tagNames.isEmpty ? "タグなし" : item.tagNames.joined(separator: "・"))
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
                 }
+                .layoutPriority(1)
                 Spacer(minLength: 8)
-                Text("任意").font(.caption).foregroundStyle(.secondary)
-                Toggle("任意サイト", isOn: Binding(get: { item.isOptionalSite }, set: onOptional))
-                    .labelsHidden()
-                    .fixedSize()
+                Text(lastCheckedLabel)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+                    .accessibilityLabel("最終確認 \(lastCheckedLabel)")
             }
             HStack(spacing: 8) {
                 Menu {
@@ -3376,6 +3393,10 @@ struct SiteSettingsRowView: View {
                 .controlSize(.small)
                 .accessibilityLabel("文字サイズ：\(zoomLabel)")
                 Spacer(minLength: 0)
+                Text("任意").font(.caption).foregroundStyle(.secondary)
+                Toggle("任意サイト", isOn: Binding(get: { item.isOptionalSite }, set: onOptional))
+                    .labelsHidden()
+                    .fixedSize()
             }
         }
         .padding(.vertical, 2)
