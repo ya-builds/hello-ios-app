@@ -3230,6 +3230,7 @@ struct ShareSheet: UIViewControllerRepresentable {
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("5.28", ["キャラクターの表示を直しました。"]),
         ("5.27", ["マニュアルへのリンクを追加しました。"]),
         ("5.26", ["キャラクターとプルダウンを見やすくしました。"]),
         ("5.25", ["タグ画面のメニューを見やすくしました。"]),
@@ -3300,6 +3301,7 @@ struct IconPreviewView: View {
             }
         }
         .frame(width: size, height: size)
+        .background(Color(red: 0.73, green: 0.90, blue: 0.86))
         .clipShape(RoundedRectangle(cornerRadius: size * 0.22))
         .opacity(locked ? 0.35 : 1)
         .grayscale(locked ? 1 : 0)
@@ -3487,6 +3489,7 @@ struct IconOptionRow: View {
                     }
                 }
                 .frame(width: 48, height: 48)
+                .background(Color(red: 0.73, green: 0.90, blue: 0.86))
                 .clipShape(RoundedRectangle(cornerRadius: 11))
                 .opacity(unlocked ? 1 : 0.35)
                 .grayscale(unlocked ? 0 : 1)
@@ -3697,16 +3700,8 @@ struct CharacterPortrait: View {
             if character == "bear", let image = BearPortraitImage.image {
                 Image(uiImage: image)
                     .resizable()
-                    .scaledToFill()
+                    .scaledToFit()
                     .frame(width: size * 0.86, height: size)
-                    .mask(
-                        RadialGradient(colors: [.black, .black, .clear],
-                                       center: .center,
-                                       startRadius: size * 0.30,
-                                       endRadius: size * 0.52)
-                    )
-                    .blendMode(dark ? .screen : .multiply)
-                    .opacity(0.98)
             } else {
                 ZStack {
                     Circle().fill(dark ? Color(red: 0.25, green: 0.23, blue: 0.32).opacity(0.98) : Color.white.opacity(0.97))
