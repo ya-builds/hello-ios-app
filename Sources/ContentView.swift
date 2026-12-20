@@ -1471,6 +1471,7 @@ struct ContentView: View {
             Picker("バッジの数", selection: $badgeCountModeRaw) {
                 Text("今日開いていない数").tag("unopened")
                 Text("未完了の数").tag("incomplete")
+                Text("なし").tag("none")
             }
             .tint(.primary)
             .pickerStyle(.menu)
@@ -3005,7 +3006,7 @@ struct ContentView: View {
     }
 
     private func updateBadge() {
-        let count = badgeTargetItems.filter { item in
+        let count = badgeCountModeRaw == "none" ? 0 : badgeTargetItems.filter { item in
             guard !item.isDoneToday && !item.isSkippedToday else { return false }
             if badgeCountModeRaw == "incomplete" { return true }
             return !(item.lastOpenedAt.map { Calendar.current.isDateInToday($0) } ?? false)
@@ -3209,7 +3210,7 @@ struct SettingsCompareView: View {
         ]
     }
     private func badgeLabel(_ backup: SettingsBackup) -> String {
-        let mode = backup.badgeCountMode == "incomplete" ? "未完了の数" : "今日開いていない数"
+        let mode = backup.badgeCountMode == "incomplete" ? "未完了の数" : (backup.badgeCountMode == "none" ? "なし" : "今日開いていない数")
         let standard = (backup.badgeTarget ?? "すべて") + "・" + mode
         if let weekdaysByTag = backup.badgeWeekdaysByTag {
             return standard + "（タグ別曜日\(weekdaysByTag.count)件）"
@@ -3263,6 +3264,7 @@ struct ShareSheet: UIViewControllerRepresentable {
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("5.31", ["バッジをなしにできるようにしました。"]),
         ("5.30", ["バッジの数を選べるようにしました。"]),
         ("5.29", ["毎日雑学とことわざ・四字熟語のタグを勉強にしました。"]),
         ("5.28", ["キャラクターの表示を直しました。"]),
