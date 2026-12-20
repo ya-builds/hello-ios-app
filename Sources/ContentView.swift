@@ -3185,6 +3185,7 @@ struct ShareSheet: UIViewControllerRepresentable {
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("5.21", ["サイト一覧の任意表示を見やすくしました。"]),
         ("5.20", ["サイト一覧の表示を詰めました。"]),
         ("5.19", ["更新内容の記載を整えました。"]),
         ("5.18", ["最終確認日時を見やすくしました。"]),
@@ -3390,7 +3391,7 @@ struct SiteSettingsRowView: View {
                 } label: {
                     HStack(spacing: 3) {
                         Image(systemName: "textformat.size")
-                        Text(zoomLabel).lineLimit(1)
+                        Text(zoomLabel).lineLimit(1).fixedSize(horizontal: true, vertical: false)
                     }
                     .font(.caption.weight(.semibold))
                 }
@@ -3399,10 +3400,21 @@ struct SiteSettingsRowView: View {
                 .controlSize(.small)
                 .accessibilityLabel("文字サイズ：\(zoomLabel)")
                 Spacer(minLength: 0)
-                Text("任意").font(.caption).foregroundStyle(.secondary)
-                Toggle("任意サイト", isOn: Binding(get: { item.isOptionalSite }, set: onOptional))
-                    .labelsHidden()
-                    .fixedSize()
+                Button { onOptional(!item.isOptionalSite) } label: {
+                    ZStack(alignment: item.isOptionalSite ? .leading : .trailing) {
+                        Capsule().fill(item.isOptionalSite ? Color.green : Color.secondary.opacity(0.35))
+                        Text("任意")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 7)
+                        Circle().fill(.white).frame(width: 25, height: 25).padding(3)
+                            .frame(maxWidth: .infinity, alignment: item.isOptionalSite ? .trailing : .leading)
+                    }
+                    .frame(width: 62, height: 31)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("任意サイト")
+                .accessibilityValue(item.isOptionalSite ? "オン" : "オフ")
             }
         }
         .padding(.vertical, 2)
