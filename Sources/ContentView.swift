@@ -1311,6 +1311,16 @@ struct ContentView: View {
     }
     }
 
+    private var settingsTabTitle: String {
+        switch settingsTab {
+        case 1: return "対象"
+        case 2: return "タグ"
+        case 3: return "記録"
+        case 4: return "データ"
+        default: return "表示"
+        }
+    }
+
     private var settingsSheet: some View {
         NavigationStack {
             TabView(selection: $settingsTab) {
@@ -1334,7 +1344,7 @@ struct ContentView: View {
                 .tabItem { Label("データ", systemImage: "externaldrive") }
                 .tag(4)
             }
-            .navigationTitle("設定")
+            .navigationTitle(settingsTabTitle)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .cancellationAction) { Button("閉じる") { showingSettings = false } } }
         }
@@ -2732,6 +2742,7 @@ struct ShareSheet: UIViewControllerRepresentable {
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("5.6", ["設定画面の上の表示を、タブに合わせて変えるようにしました。"]),
         ("5.5", ["上部のメニューをなくして、設定にまとめました。"]),
         ("5.4", ["既定サイトに『朝刊の活用術ナレッジ』を追加しました。"]),
         ("5.3", ["更新内容の記載を整えました。"]),
