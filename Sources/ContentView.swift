@@ -528,6 +528,7 @@ struct SettingsBackup: Codable {
     var badgeTargetsByWeekday: [String: String]?
     var swipeSwapped: Bool?
     var badgeWeekdaysByTag: [String: [Int]]?
+    var badgeCountMode: String?
     var tagDisplayOrder: [String]?
     var tagColors: [String: String]?
 }
@@ -563,6 +564,7 @@ struct ContentView: View {
     // Empty means "not migrated yet": the tag/weekday view is derived from the
     // legacy standard + weekday-override settings until first edited.
     @AppStorage("pocketLink.badgeWeekdaysByTag") private var badgeWeekdaysByTagRaw = ""
+    @AppStorage("pocketLink.badgeCountMode") private var badgeCountModeRaw = "unopened"
     @AppStorage("pocketLink.siteSettingsSort") private var siteSettingsSortRaw = "name"
     @AppStorage("pocketLink.swipeSwapped") private var swipeSwapped = false
     @AppStorage("pocketLink.moveDoneToBottom") private var moveDoneToBottom = true
@@ -839,6 +841,9 @@ struct ContentView: View {
                 updateBadge()
                 saveTodayRecord()
                 wasAllDone = isAllBadgeTargetsDone
+            }
+            .onChange(of: badgeCountModeRaw) { _, _ in
+                updateBadge()
             }
             .onChange(of: browserSession.checkingIDs) { oldIDs, newIDs in
                 handleCheckingFinished(removed: oldIDs.subtracting(newIDs))
@@ -1460,6 +1465,12 @@ struct ContentView: View {
                 Text("すべて").tag("すべて")
                 ForEach(store.categories, id: \.self) { tag in Text(tag).tag(tag) }
                 Text("なし").tag("なし")
+            }
+            .tint(.primary)
+            .pickerStyle(.menu)
+            Picker("バッジの数", selection: $badgeCountModeRaw) {
+                Text("今日開いていない数").tag("unopened")
+                Text("未完了の数").tag("incomplete")
             }
             .tint(.primary)
             .pickerStyle(.menu)
@@ -2604,7 +2615,7 @@ struct ContentView: View {
     }
 
     private func currentSettingsBackup() -> SettingsBackup {
-        SettingsBackup(displayMode: displayModeRaw, initialCategory: initialCategory, globalCheckTiming: globalCheckTimingRaw, sortMode: sortModeRaw, startupMode: startupModeRaw, reminders: reminderStore.items, signingEnabled: reminderStore.signingEnabled, signingHour: reminderStore.signingHour, signingMinute: reminderStore.signingMinute, shortcutName: reminderStore.shortcutName, categories: store.categories, globalPageZoom: globalPageZoom, badgeTarget: badgeTarget, badgeTargetsByWeekday: badgeTargetsByWeekday, swipeSwapped: swipeSwapped, badgeWeekdaysByTag: storedBadgeWeekdaysByTag, tagDisplayOrder: tagDisplayOrder, tagColors: store.tagColors)
+        SettingsBackup(displayMode: displayModeRaw, initialCategory: initialCategory, globalCheckTiming: globalCheckTimingRaw, sortMode: sortModeRaw, startupMode: startupModeRaw, reminders: reminderStore.items, signingEnabled: reminderStore.signingEnabled, signingHour: reminderStore.signingHour, signingMinute: reminderStore.signingMinute, shortcutName: reminderStore.shortcutName, categories: store.categories, globalPageZoom: globalPageZoom, badgeTarget: badgeTarget, badgeTargetsByWeekday: badgeTargetsByWeekday, swipeSwapped: swipeSwapped, badgeWeekdaysByTag: storedBadgeWeekdaysByTag, badgeCountMode: badgeCountModeRaw, tagDisplayOrder: tagDisplayOrder, tagColors: store.tagColors)
     }
 
     private func prepareSettingsExport() {
@@ -2676,6 +2687,7 @@ struct ContentView: View {
             } else {
                 badgeWeekdaysByTagRaw = ""
             }
+            if let mode = backup.badgeCountMode { badgeCountModeRaw = mode }
         }
         if selected.contains(10), let swapped = backup.swipeSwapped { swipeSwapped = swapped }
         Task { await reminderStore.scheduleAll(requestPermission: false) }
@@ -2994,8 +3006,9 @@ struct ContentView: View {
 
     private func updateBadge() {
         let count = badgeTargetItems.filter { item in
-            !item.isDoneToday && !item.isSkippedToday &&
-            !(item.lastOpenedAt.map { Calendar.current.isDateInToday($0) } ?? false)
+            guard !item.isDoneToday && !item.isSkippedToday else { return false }
+            if badgeCountModeRaw == "incomplete" { return true }
+            return !(item.lastOpenedAt.map { Calendar.current.isDateInToday($0) } ?? false)
         }.count
         Task {
             let center = UNUserNotificationCenter.current()
@@ -3196,7 +3209,8 @@ struct SettingsCompareView: View {
         ]
     }
     private func badgeLabel(_ backup: SettingsBackup) -> String {
-        let standard = backup.badgeTarget ?? "すべて"
+        let mode = backup.badgeCountMode == "incomplete" ? "未完了の数" : "今日開いていない数"
+        let standard = (backup.badgeTarget ?? "すべて") + "・" + mode
         if let weekdaysByTag = backup.badgeWeekdaysByTag {
             return standard + "（タグ別曜日\(weekdaysByTag.count)件）"
         }
@@ -3249,6 +3263,7 @@ struct ShareSheet: UIViewControllerRepresentable {
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("5.30", ["バッジの数を選べるようにしました。"]),
         ("5.29", ["毎日雑学とことわざ・四字熟語のタグを勉強にしました。"]),
         ("5.28", ["キャラクターの表示を直しました。"]),
         ("5.27", ["マニュアルへのリンクを追加しました。"]),
