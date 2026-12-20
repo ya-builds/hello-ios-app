@@ -381,6 +381,11 @@ final class LinkStore: ObservableObject {
         items[index].isLinkBroken = broken
     }
 
+    func setCheckTiming(_ id: UUID, timing: String?) {
+        guard let index = items.firstIndex(where: { $0.id == id }) else { return }
+        items[index].checkTiming = timing
+    }
+
     func setZoom(_ id: UUID, zoom: Double?) {
         guard let index = items.firstIndex(where: { $0.id == id }) else { return }
         items[index].pageZoom = zoom
@@ -488,6 +493,7 @@ struct SettingsBackup: Codable {
     var badgeTarget: String?
     var badgeTargetsByWeekday: [String: String]?
     var swipeSwapped: Bool?
+    var badgeWeekdaysByTag: [String: [Int]]?
 }
 
 struct CombinedBackup: Codable {
@@ -518,6 +524,10 @@ struct ContentView: View {
     @AppStorage("pocketLink.lastBackupPromptAt") private var lastBackupPromptAt = 0.0
     @AppStorage("pocketLink.badgeTarget") private var badgeTarget = "すべて"
     @AppStorage("pocketLink.badgeTargetsByWeekday") private var badgeTargetsByWeekdayRaw = "{}"
+    // Empty means "not migrated yet": the tag/weekday view is derived from the
+    // legacy standard + weekday-override settings until first edited.
+    @AppStorage("pocketLink.badgeWeekdaysByTag") private var badgeWeekdaysByTagRaw = ""
+    @AppStorage("pocketLink.siteSettingsSort") private var siteSettingsSortRaw = "name"
     @AppStorage("pocketLink.swipeSwapped") private var swipeSwapped = false
     @AppStorage("pocketLink.moveDoneToBottom") private var moveDoneToBottom = true
     @AppStorage("pocketLink.hideDoneToday") private var hideDoneToday = false
@@ -578,7 +588,9 @@ struct ContentView: View {
     @State private var showingSettings = false
     @State private var settingsTab = 0
     @State private var showingChangelog = false
-    @State private var showingBadgeTargets = false
+    @State private var tagSettingsMode = "manage"
+    @State private var siteCacheOnly = false
+    @State private var pendingCheckAllIDs: Set<UUID>?
     @State private var showingCharacter = false
     @State private var bearNameText = ""
     @State private var bearBounce = false
@@ -769,6 +781,11 @@ struct ContentView: View {
                 saveTodayRecord()
                 wasAllDone = isAllBadgeTargetsDone
             }
+            .onChange(of: badgeWeekdaysByTagRaw) { _, _ in
+                updateBadge()
+                saveTodayRecord()
+                wasAllDone = isAllBadgeTargetsDone
+            }
             .onChange(of: browserSession.checkingIDs) { oldIDs, newIDs in
                 handleCheckingFinished(removed: oldIDs.subtracting(newIDs))
             }
@@ -900,7 +917,6 @@ struct ContentView: View {
         }
         .sheet(isPresented: $showingSettings) { settingsSheet.preferredColorScheme(appearanceColorScheme) }
         .sheet(isPresented: $showingChangelog) { ChangelogView().preferredColorScheme(appearanceColorScheme) }
-        .sheet(isPresented: $showingBadgeTargets) { badgeTargetSheet.preferredColorScheme(appearanceColorScheme) }
         .sheet(isPresented: $showingCharacter) { characterSheet.preferredColorScheme(appearanceColorScheme) }
         .sheet(isPresented: $showingArchive) {
             ArchiveListView(items: store.items.filter { $0.isArchived == true }, onRestore: { store.setArchived($0, false) }, onDelete: { showingArchive = false; deleteWithUndo($0) })
@@ -950,7 +966,7 @@ struct ContentView: View {
                     if selectedTags.contains(old) { selectedTags.remove(old); if !new.isEmpty && new != "すべて" { selectedTags.insert(new) } }
                     if initialCategory == old && !new.isEmpty && new != "すべて" { initialCategory = new }
                     if badgeTarget == old && !new.isEmpty && new != "すべて" { badgeTarget = new }
-                    if !new.isEmpty && new != "すべて" { renameWeekdayTarget(old, to: new) }
+                    if !new.isEmpty && new != "すべて" { renameWeekdayTarget(old, to: new); renameBadgeWeekdayTag(old, to: new) }
                 }
                 renamingCategory = nil
             }
@@ -1062,8 +1078,10 @@ struct ContentView: View {
         }
     }
 
-    private var themeColor: Color {
-        switch themeColorRaw {
+    private var themeColor: Color { themeColor(for: themeColorRaw) }
+
+    private func themeColor(for raw: String) -> Color {
+        switch raw {
         case "pink": return .pink
         case "orange": return .orange
         case "purple": return .purple
@@ -1150,9 +1168,6 @@ struct ContentView: View {
     private var displaySettingsForm: some View {
     Form {
         displayBasicSection
-        themeColorSection
-        fontSection
-        iconSection
     }
     }
 
@@ -1181,41 +1196,87 @@ struct ContentView: View {
                 Text("大").tag(1.15)
                 Text("特大").tag(1.3)
             }
+            .pickerStyle(.menu)
+            themeColorMenuRow
+            fontMenuRow
+            iconMenuRow
         }
     }
 
-    private var themeColorSection: some View {
-        Section("テーマカラー") {
+    private func shortOptionTitle(_ title: String) -> String {
+        title.components(separatedBy: "：").last ?? title
+    }
+
+    private var themeColorMenuRow: some View {
+        Menu {
             ForEach(Self.themeColorOptions, id: \.id) { option in
-                unlockRow(title: option.title, requiredStamps: option.requiredStamps, isSelected: themeColorRaw == option.id) {
-                    themeColorRaw = option.id
+                let unlocked = headerRoomProgress >= option.requiredStamps || themeColorRaw == option.id
+                Button { themeColorRaw = option.id } label: {
+                    Label(unlocked ? shortOptionTitle(option.title) : "\(shortOptionTitle(option.title))（スタンプ\(option.requiredStamps)個で解放）",
+                          systemImage: themeColorRaw == option.id ? "checkmark" : (unlocked ? "circle.fill" : "lock.fill"))
                 }
+                .disabled(!unlocked)
+                .tint(themeColor(for: option.id))
+            }
+        } label: {
+            HStack(spacing: 8) {
+                Text("テーマカラー").foregroundStyle(.primary)
+                Spacer()
+                Circle().fill(themeColor).frame(width: 16, height: 16)
+                Text(shortOptionTitle(Self.themeColorOptions.first { $0.id == themeColorRaw }?.title ?? "ティール"))
+                    .foregroundStyle(.secondary)
+                Image(systemName: "chevron.up.chevron.down").font(.caption).foregroundStyle(.secondary)
             }
         }
     }
 
-    private var fontSection: some View {
-        Section("フォント") {
+    private var fontMenuRow: some View {
+        Menu {
             ForEach(Self.fontOptions, id: \.id) { option in
-                unlockRow(title: option.title, requiredStamps: option.requiredStamps, isSelected: fontStyleRaw == option.id) {
-                    fontStyleRaw = option.id
+                let unlocked = headerRoomProgress >= option.requiredStamps || fontStyleRaw == option.id
+                Button { fontStyleRaw = option.id } label: {
+                    Label(unlocked ? shortOptionTitle(option.title) : "\(shortOptionTitle(option.title))（スタンプ\(option.requiredStamps)個で解放）",
+                          systemImage: fontStyleRaw == option.id ? "checkmark" : (unlocked ? "textformat" : "lock.fill"))
                 }
+                .disabled(!unlocked)
+            }
+        } label: {
+            HStack(spacing: 8) {
+                Text("フォント").foregroundStyle(.primary)
+                Spacer()
+                Text(shortOptionTitle(Self.fontOptions.first { $0.id == fontStyleRaw }?.title ?? "標準"))
+                    .foregroundStyle(.secondary)
+                Image(systemName: "chevron.up.chevron.down").font(.caption).foregroundStyle(.secondary)
             }
         }
     }
 
-    private var iconSection: some View {
-        Section("アイコン") {
+    private var iconMenuRow: some View {
+        let current = Self.iconOptions.first { $0.iconName == UIApplication.shared.alternateIconName } ?? Self.iconOptions[0]
+        return Menu {
             ForEach(Self.iconOptions, id: \.title) { option in
-                IconOptionRow(title: option.title, iconName: option.iconName,
-                              requiredStamps: option.requiredStamps, currentStamps: headerRoomProgress,
-                              isSelected: UIApplication.shared.alternateIconName == option.iconName,
-                              themeColor: themeColor) {
-                    setAlternateIcon(option.iconName)
+                let isSelected = UIApplication.shared.alternateIconName == option.iconName
+                let unlocked = headerRoomProgress >= option.requiredStamps || isSelected
+                Button { setAlternateIcon(option.iconName) } label: {
+                    HStack(spacing: 8) {
+                        IconPreviewView(iconName: option.iconName, size: 24, locked: !unlocked)
+                        Text(unlocked ? option.title : "\(option.title)（スタンプ\(option.requiredStamps)個で解放）")
+                        if isSelected { Image(systemName: "checkmark") }
+                        else if !unlocked { Image(systemName: "lock.fill") }
+                    }
                 }
+                .disabled(!unlocked)
             }
-            .id(iconRefreshToken)
+        } label: {
+            HStack(spacing: 8) {
+                Text("アイコン").foregroundStyle(.primary)
+                Spacer()
+                IconPreviewView(iconName: current.iconName, size: 28, locked: false)
+                Text(current.title).foregroundStyle(.secondary)
+                Image(systemName: "chevron.up.chevron.down").font(.caption).foregroundStyle(.secondary)
+            }
         }
+        .id(iconRefreshToken)
     }
 
     private var behaviorSettingsForm: some View {
@@ -1230,7 +1291,7 @@ struct ContentView: View {
             Picker("済み・やらないの表示", selection: $doneDisplayModeRaw) {
                 Text("そのまま").tag("stay")
                 Text("下へ移動").tag("bottom")
-                Text("今日は消す（非表示）").tag("hide")
+                Text("今日は消す").tag("hide")
             }
             Picker("確認タイミング", selection: $globalCheckTimingRaw) {
                 ForEach(CheckTiming.allCases) { timing in Text(timing.label).tag(timing.rawValue) }
@@ -1238,11 +1299,42 @@ struct ContentView: View {
             Toggle("Wi-Fi先読み", isOn: $wifiPrefetch)
             Button { closeSettingsThen { showingReminders = true } } label: { Label("リマインダー", systemImage: "bell") }
         }
+        Section {
+            Picker("標準のバッジ対象", selection: $badgeTarget) {
+                Text("すべて").tag("すべて")
+                ForEach(store.categories, id: \.self) { tag in Text(tag).tag(tag) }
+            }
+            .pickerStyle(.menu)
+        } header: {
+            Text("バッジ")
+        } footer: {
+            Text(storedBadgeWeekdaysByTag == nil
+                 ? "バッジ件数と「今日は済み」の対象です。任意サイトは入りません。曜日ごとの対象はタグタブで設定できます。"
+                 : "タグタブで曜日ごとの対象を設定しているため、そちらが優先されます。標準に戻すにはタグタブの「バッジ対象」で曜日設定をやめてください。")
+        }
     }
     }
 
     private var tagSettingsForm: some View {
     Form {
+        Section {
+            Picker("切り替え", selection: $tagSettingsMode) {
+                Text("管理").tag("manage")
+                Text("バッジ対象").tag("badge")
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+        }
+        if tagSettingsMode == "badge" {
+            badgeWeekdaySection
+        } else {
+            tagManagementSections
+        }
+    }
+    }
+
+    @ViewBuilder
+    private var tagManagementSections: some View {
         Section {
             ForEach(store.categories, id: \.self) { category in
                 HStack(spacing: 8) {
@@ -1296,7 +1388,7 @@ struct ContentView: View {
                             selectedTags.remove(category)
                             if initialCategory == category { initialCategory = "すべて" }
                             if badgeTarget == category { badgeTarget = "すべて" }
-                            renameWeekdayTarget(category, to: "すべて")
+                            removeBadgeWeekdayTag(category)
                         } label: { Label("タグを削除", systemImage: "trash") }
                     } label: {
                         Image(systemName: "ellipsis.circle")
@@ -1314,9 +1406,117 @@ struct ContentView: View {
         } footer: {
             Text("上下ボタンか、編集でドラッグして並び替えられます。順番はタグバーに反映されます。右の…から名前変更・統合、色、削除、書き出し、最初に表示ができます。")
         }
-        Section("整理") {
+    }
+
+    private var badgeWeekdaySection: some View {
+        Section {
+            ForEach(["すべて"] + store.categories, id: \.self) { tag in
+                BadgeWeekdayRowView(
+                    tag: tag,
+                    weekdays: badgeWeekdaysByTag[tag] ?? [],
+                    tint: tag == "すべて" ? themeColor : tagTint(tag, selected: true),
+                    onToggle: { weekday in toggleBadgeWeekday(tag: tag, weekday: weekday) },
+                    onAll: { setBadgeWeekdays(tag: tag, all: true) },
+                    onNone: { setBadgeWeekdays(tag: tag, all: false) }
+                )
+            }
+            if storedBadgeWeekdaysByTag != nil {
+                Button(role: .destructive) { badgeWeekdaysByTagRaw = "" } label: {
+                    Label("曜日設定をやめて標準に戻す", systemImage: "arrow.uturn.backward")
+                }
+            }
+        } header: {
+            Text("バッジ対象")
+        } footer: {
+            Text("タグごとに、バッジと「今日は済み」の対象にする曜日を選べます。ここで設定すると、標準のバッジ対象より曜日ごとの設定が優先されます。任意サイトは入りません。")
+        }
+    }
+
+    private var siteSettingsItems: [LinkItem] {
+        let base = store.items.filter { item in
+            item.isArchived != true &&
+            (!siteCacheOnly || (item.checkTiming.flatMap(CheckTiming.init(rawValue:)) ?? globalCheckTiming) == .cache)
+        }
+        switch siteSettingsSortRaw {
+        case "added":
+            return base.sorted {
+                if ($0.createdAt ?? .distantPast) != ($1.createdAt ?? .distantPast) {
+                    return ($0.createdAt ?? .distantPast) < ($1.createdAt ?? .distantPast)
+                }
+                return $0.title.localizedStandardCompare($1.title) == .orderedAscending
+            }
+        case "oldestChecked":
+            return base.sorted {
+                if ($0.lastCheckedAt ?? .distantPast) != ($1.lastCheckedAt ?? .distantPast) {
+                    return ($0.lastCheckedAt ?? .distantPast) < ($1.lastCheckedAt ?? .distantPast)
+                }
+                return $0.title.localizedStandardCompare($1.title) == .orderedAscending
+            }
+        case "newestChecked":
+            return base.sorted {
+                if ($0.lastCheckedAt ?? .distantPast) != ($1.lastCheckedAt ?? .distantPast) {
+                    return ($0.lastCheckedAt ?? .distantPast) > ($1.lastCheckedAt ?? .distantPast)
+                }
+                return $0.title.localizedStandardCompare($1.title) == .orderedAscending
+            }
+        case "tag":
+            return base.sorted {
+                let lhsTag = $0.tagNames.first ?? "￿"
+                let rhsTag = $1.tagNames.first ?? "￿"
+                if lhsTag != rhsTag { return lhsTag.localizedStandardCompare(rhsTag) == .orderedAscending }
+                return $0.title.localizedStandardCompare($1.title) == .orderedAscending
+            }
+        case "pinned":
+            return base.sorted {
+                if $0.isPinned != $1.isPinned { return $0.isPinned && !$1.isPinned }
+                return $0.title.localizedStandardCompare($1.title) == .orderedAscending
+            }
+        default:
+            return base.sorted { $0.title.localizedStandardCompare($1.title) == .orderedAscending }
+        }
+    }
+
+    private var uncheckedTodayItems: [LinkItem] {
+        store.items.filter {
+            $0.isArchived != true &&
+            !($0.lastCheckedAt.map { Calendar.current.isDateInToday($0) } ?? false)
+        }
+    }
+
+    private var siteSettingsForm: some View {
+    Form {
+        Section {
             Button { closeSettingsThen { showingArchive = true } } label: { Label("アーカイブ", systemImage: "archivebox") }
             Button { closeSettingsThen { showingBulkTags = true } } label: { Label("一括タグ付け", systemImage: "tag") }
+            Picker("並び順", selection: $siteSettingsSortRaw) {
+                Text("名前順").tag("name")
+                Text("追加した順").tag("added")
+                Text("最終確認が古い順").tag("oldestChecked")
+                Text("最終確認が新しい順").tag("newestChecked")
+                Text("タグ順").tag("tag")
+                Text("ピン留めが先").tag("pinned")
+            }
+            .pickerStyle(.menu)
+            Toggle("キャッシュ利用だけ表示", isOn: $siteCacheOnly)
+            Button { requestCheckUncheckedToday() } label: {
+                Label("今日未確認をまとめて最新確認（\(uncheckedTodayItems.count)件）", systemImage: "arrow.clockwise")
+            }
+            .disabled(uncheckedTodayItems.isEmpty || !browserSession.checkingIDs.isEmpty)
+        }
+        Section("サイト") {
+            if siteSettingsItems.isEmpty {
+                Text(siteCacheOnly ? "キャッシュ利用のサイトはありません。" : "サイトはありません。")
+                    .foregroundStyle(.secondary)
+            }
+            ForEach(siteSettingsItems) { item in
+                SiteSettingsRowView(
+                    item: item,
+                    globalTimingLabel: globalCheckTiming.label,
+                    onTiming: { store.setCheckTiming(item.id, timing: $0) },
+                    onZoom: { store.setZoom(item.id, zoom: $0) },
+                    onOptional: { store.setOptional(item, $0) }
+                )
+            }
         }
     }
     }
@@ -1354,8 +1554,8 @@ struct ContentView: View {
     private var settingsTabTitle: String {
         switch settingsTab {
         case 1: return "動作"
-        case 2: return "対象"
-        case 3: return "タグ"
+        case 2: return "タグ"
+        case 3: return "サイト"
         case 4: return "データ"
         default: return "表示"
         }
@@ -1372,12 +1572,12 @@ struct ContentView: View {
                 .tabItem { Label("動作", systemImage: "slider.horizontal.3") }
                 .tag(1)
 
-                badgeTargetForm
-                    .tabItem { Label("対象", systemImage: "app.badge") }
-                    .tag(2)
-
                 tagSettingsForm
                 .tabItem { Label("タグ", systemImage: "tag") }
+                .tag(2)
+
+                siteSettingsForm
+                .tabItem { Label("サイト", systemImage: "globe") }
                 .tag(3)
 
                 dataSettingsForm
@@ -1387,40 +1587,6 @@ struct ContentView: View {
             .navigationTitle(settingsTabTitle)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .cancellationAction) { Button("閉じる") { showingSettings = false } } }
-        }
-    }
-
-    private var badgeTargetForm: some View {
-        Form {
-            Section {
-                Picker("標準の対象", selection: $badgeTarget) {
-                    Text("すべて").tag("すべて")
-                    ForEach(store.categories, id: \.self) { tag in Text(tag).tag(tag) }
-                }
-            } header: {
-                Text("標準")
-            } footer: {
-                Text("バッジ件数と「今日は済み」の対象です。任意サイトは入りません。")
-            }
-            Section("曜日ごと") {
-                ForEach([2, 3, 4, 5, 6, 7, 1], id: \.self) { weekday in
-                    Picker(weekdayLabel(weekday), selection: weekdayTargetBinding(weekday)) {
-                        Text("標準に従う").tag("")
-                        Text("すべて").tag("すべて")
-                        Text("対象なし").tag("対象なし")
-                        ForEach(store.categories, id: \.self) { tag in Text(tag).tag(tag) }
-                    }
-                }
-            }
-        }
-    }
-
-    private var badgeTargetSheet: some View {
-        NavigationStack {
-            badgeTargetForm
-            .navigationTitle("バッジ対象")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar { ToolbarItem(placement: .cancellationAction) { Button("閉じる") { showingBadgeTargets = false } } }
         }
     }
 
@@ -1845,7 +2011,7 @@ struct ContentView: View {
                                     selectedTags.remove(category)
                                     if initialCategory == category { initialCategory = "すべて" }
                                     if badgeTarget == category { badgeTarget = "すべて" }
-                                    renameWeekdayTarget(category, to: "すべて")
+                                    removeBadgeWeekdayTag(category)
                                 } label: { Label("タグを削除", systemImage: "trash") }
                             }
                         }
@@ -2144,6 +2310,7 @@ struct ContentView: View {
     }
 
     private func requestCheckAll() {
+        pendingCheckAllIDs = nil
         let hasWiFiOnly = visibleItems.contains {
             ($0.checkTiming.flatMap(CheckTiming.init(rawValue:)) ?? globalCheckTiming) == .wifiOnly
         }
@@ -2154,8 +2321,24 @@ struct ContentView: View {
         }
     }
 
+    private func requestCheckUncheckedToday() {
+        let targets = uncheckedTodayItems
+        guard !targets.isEmpty else { return }
+        pendingCheckAllIDs = Set(targets.map(\.id))
+        let hasWiFiOnly = targets.contains {
+            ($0.checkTiming.flatMap(CheckTiming.init(rawValue:)) ?? globalCheckTiming) == .wifiOnly
+        }
+        if hasWiFiOnly && !browserSession.isWiFi {
+            closeSettingsThen { showingCheckAllAccessPrompt = true }
+        } else {
+            performCheckAll(includeWiFiOnly: true)
+        }
+    }
+
     private func performCheckAll(includeWiFiOnly: Bool) {
-        let targets = visibleItems.filter { item in
+        let baseItems = pendingCheckAllIDs.map { ids in store.items.filter { ids.contains($0.id) } } ?? visibleItems
+        pendingCheckAllIDs = nil
+        let targets = baseItems.filter { item in
             let timing = item.checkTiming.flatMap(CheckTiming.init(rawValue:)) ?? globalCheckTiming
             return includeWiFiOnly || timing != .wifiOnly
         }
@@ -2173,7 +2356,7 @@ struct ContentView: View {
     }
 
     private func currentSettingsBackup() -> SettingsBackup {
-        SettingsBackup(displayMode: displayModeRaw, initialCategory: initialCategory, globalCheckTiming: globalCheckTimingRaw, sortMode: sortModeRaw, startupMode: startupModeRaw, reminders: reminderStore.items, signingEnabled: reminderStore.signingEnabled, signingHour: reminderStore.signingHour, signingMinute: reminderStore.signingMinute, shortcutName: reminderStore.shortcutName, categories: store.categories, globalPageZoom: globalPageZoom, badgeTarget: badgeTarget, badgeTargetsByWeekday: badgeTargetsByWeekday, swipeSwapped: swipeSwapped)
+        SettingsBackup(displayMode: displayModeRaw, initialCategory: initialCategory, globalCheckTiming: globalCheckTimingRaw, sortMode: sortModeRaw, startupMode: startupModeRaw, reminders: reminderStore.items, signingEnabled: reminderStore.signingEnabled, signingHour: reminderStore.signingHour, signingMinute: reminderStore.signingMinute, shortcutName: reminderStore.shortcutName, categories: store.categories, globalPageZoom: globalPageZoom, badgeTarget: badgeTarget, badgeTargetsByWeekday: badgeTargetsByWeekday, swipeSwapped: swipeSwapped, badgeWeekdaysByTag: storedBadgeWeekdaysByTag)
     }
 
     private func prepareSettingsExport() {
@@ -2236,6 +2419,11 @@ struct ContentView: View {
         if selected.contains(9) {
             if let target = backup.badgeTarget { badgeTarget = target }
             if let byWeekday = backup.badgeTargetsByWeekday { badgeTargetsByWeekday = byWeekday }
+            if let weekdaysByTag = backup.badgeWeekdaysByTag {
+                badgeWeekdaysByTag = Dictionary(uniqueKeysWithValues: weekdaysByTag.map { ($0.key, Set($0.value)) })
+            } else {
+                badgeWeekdaysByTagRaw = ""
+            }
         }
         if selected.contains(10), let swapped = backup.swipeSwapped { swipeSwapped = swapped }
         Task { await reminderStore.scheduleAll(requestPermission: false) }
@@ -2375,56 +2563,99 @@ struct ContentView: View {
         }
     }
 
-    private func weekdayLabel(_ weekday: Int) -> String {
-        ["日曜", "月曜", "火曜", "水曜", "木曜", "金曜", "土曜"][max(1, min(7, weekday)) - 1]
-    }
-
-    private func weekdayTargetLabel(_ weekday: Int) -> String {
-        let value = badgeTargetsByWeekday[String(weekday)] ?? ""
-        return value.isEmpty ? "標準" : value
-    }
-
-    private func weekdayTargetBinding(_ weekday: Int) -> Binding<String> {
-        Binding(
-            get: { badgeTargetsByWeekday[String(weekday)] ?? "" },
-            set: { value in
-                var dict = badgeTargetsByWeekday
-                if value.isEmpty { dict.removeValue(forKey: String(weekday)) }
-                else { dict[String(weekday)] = value }
-                badgeTargetsByWeekday = dict
-            }
-        )
-    }
-
     private func renameWeekdayTarget(_ old: String, to new: String) {
         var dict = badgeTargetsByWeekday
         for key in dict.keys where dict[key] == old { dict[key] = new }
         badgeTargetsByWeekday = dict
     }
 
-    /// nil means no target today (対象なし).
-    private var todayBadgeTarget: String? {
+    /// Stored tag -> weekdays (1=Sun ... 7=Sat). Nil until the user first
+    /// edits the tag/weekday settings; until then the effective legacy
+    /// standard/weekday-override settings are derived without changing them.
+    private var storedBadgeWeekdaysByTag: [String: [Int]]? {
+        guard !badgeWeekdaysByTagRaw.isEmpty,
+              let data = badgeWeekdaysByTagRaw.data(using: .utf8),
+              let decoded = try? JSONDecoder().decode([String: [Int]].self, from: data) else { return nil }
+        return decoded
+    }
+
+    private var badgeWeekdaysByTag: [String: Set<Int>] {
+        get {
+            if let stored = storedBadgeWeekdaysByTag {
+                return Dictionary(uniqueKeysWithValues: stored.map { ($0.key, Set($0.value.filter { (1...7).contains($0) })) })
+            }
+            var derived: [String: Set<Int>] = [:]
+            for weekday in 1...7 {
+                let value = badgeTargetsByWeekday[String(weekday)] ?? badgeTarget
+                if !value.isEmpty && value != "対象なし" {
+                    derived[value, default: []].insert(weekday)
+                }
+            }
+            return derived
+        }
+        nonmutating set {
+            let stored = Dictionary(uniqueKeysWithValues: newValue.map { ($0.key, $0.value.sorted()) })
+            if let data = try? JSONEncoder().encode(stored),
+               let text = String(data: data, encoding: .utf8) {
+                badgeWeekdaysByTagRaw = text
+            }
+        }
+    }
+
+    private func toggleBadgeWeekday(tag: String, weekday: Int) {
+        var dict = badgeWeekdaysByTag
+        var days = dict[tag] ?? []
+        if days.contains(weekday) { days.remove(weekday) } else { days.insert(weekday) }
+        dict[tag] = days
+        badgeWeekdaysByTag = dict
+    }
+
+    private func setBadgeWeekdays(tag: String, all: Bool) {
+        var dict = badgeWeekdaysByTag
+        dict[tag] = all ? Set(1...7) : []
+        badgeWeekdaysByTag = dict
+    }
+
+    private func renameBadgeWeekdayTag(_ old: String, to new: String) {
+        guard storedBadgeWeekdaysByTag != nil else { return }
+        var dict = badgeWeekdaysByTag
+        if let days = dict.removeValue(forKey: old) {
+            dict[new] = (dict[new] ?? []).union(days)
+        }
+        badgeWeekdaysByTag = dict
+    }
+
+    private func removeBadgeWeekdayTag(_ tag: String) {
+        var legacy = badgeTargetsByWeekday
+        legacy = legacy.filter { $0.value != tag }
+        badgeTargetsByWeekday = legacy
+        guard storedBadgeWeekdaysByTag != nil else { return }
+        var dict = badgeWeekdaysByTag
+        dict.removeValue(forKey: tag)
+        badgeWeekdaysByTag = dict
+    }
+
+    private var todayBadgeTags: Set<String> {
         let weekday = Calendar.current.component(.weekday, from: Date())
-        let value = badgeTargetsByWeekday[String(weekday)] ?? ""
-        if value.isEmpty { return badgeTarget }
-        return value == "対象なし" ? nil : value
+        return Set(badgeWeekdaysByTag.filter { $0.value.contains(weekday) }.keys)
+    }
+
+    private func isInTodayBadgeScope(_ item: LinkItem) -> Bool {
+        let tags = todayBadgeTags
+        return tags.contains("すべて") || !tags.isDisjoint(with: Set(item.tagNames))
     }
 
     private var badgeTargetItems: [LinkItem] {
-        guard let target = todayBadgeTarget else { return [] }
-        return store.items.filter { item in
-            item.isArchived != true && !item.isOptionalSite &&
-            (target == "すべて" || item.tagNames.contains(target))
+        store.items.filter { item in
+            item.isArchived != true && !item.isOptionalSite && isInTodayBadgeScope(item)
         }
     }
 
     /// Optional sites in today's target scope: excluded from badge/completion/record
     /// targets, but finishing one counts as a bonus.
     private var optionalTargetItems: [LinkItem] {
-        guard let target = todayBadgeTarget else { return [] }
-        return store.items.filter { item in
-            item.isArchived != true && item.isOptionalSite &&
-            (target == "すべて" || item.tagNames.contains(target))
+        store.items.filter { item in
+            item.isArchived != true && item.isOptionalSite && isInTodayBadgeScope(item)
         }
     }
 
@@ -2701,6 +2932,9 @@ struct SettingsCompareView: View {
     }
     private func badgeLabel(_ backup: SettingsBackup) -> String {
         let standard = backup.badgeTarget ?? "すべて"
+        if let weekdaysByTag = backup.badgeWeekdaysByTag {
+            return standard + "（タグ別曜日\(weekdaysByTag.count)件）"
+        }
         let count = backup.badgeTargetsByWeekday?.count ?? 0
         return count == 0 ? standard : standard + "（曜日別\(count)件）"
     }
@@ -2750,6 +2984,7 @@ struct ShareSheet: UIViewControllerRepresentable {
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("5.10", ["設定画面をさらに整理しました。バッジ対象はタグごとに曜日を選べるようにし、サイトタブを追加しました。テーマカラーなどもプルダウンで選べるようにしました。"]),
         ("5.9", ["記録画面でもキャラクター非表示設定を反映し、部屋のタイトル表示をなくしました。"]),
         ("5.8", ["部屋のタイトル表示をなくしました。"]),
         ("5.7", ["設定画面を整理しました。表示・動作・対象・タグ・データに分け、クイック操作は上部のアイコンにまとめました。"]),
@@ -2778,6 +3013,163 @@ struct ChangelogView: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .cancellationAction) { Button("閉じる") { dismiss() } } }
         }
+    }
+}
+
+struct IconPreviewView: View {
+    let iconName: String?
+    let size: CGFloat
+    let locked: Bool
+
+    private var previewImage: UIImage? {
+        if let iconName {
+            return UIImage(named: "\(iconName)60x60") ?? UIImage(named: iconName)
+        }
+        return BearPortraitImage.image
+    }
+
+    var body: some View {
+        Group {
+            if let previewImage {
+                Image(uiImage: previewImage).resizable().scaledToFill()
+            } else {
+                Image(systemName: "app.fill").resizable().scaledToFit().foregroundStyle(.secondary)
+            }
+        }
+        .frame(width: size, height: size)
+        .clipShape(RoundedRectangle(cornerRadius: size * 0.22))
+        .opacity(locked ? 0.35 : 1)
+        .grayscale(locked ? 1 : 0)
+    }
+}
+
+struct BadgeWeekdayRowView: View {
+    let tag: String
+    let weekdays: Set<Int>
+    let tint: Color
+    let onToggle: (Int) -> Void
+    let onAll: () -> Void
+    let onNone: () -> Void
+
+    private let labels = ["日", "月", "火", "水", "木", "金", "土"]
+
+    var body: some View {
+        VStack(spacing: 6) {
+            HStack(spacing: 8) {
+                Circle().fill(tint).frame(width: 10, height: 10)
+                Text(tag).lineLimit(1)
+                Spacer()
+                Button("毎日", action: onAll)
+                    .font(.caption.weight(.semibold))
+                    .buttonStyle(.borderless)
+                Button("なし", action: onNone)
+                    .font(.caption.weight(.semibold))
+                    .buttonStyle(.borderless)
+            }
+            HStack(spacing: 6) {
+                Spacer(minLength: 0)
+                ForEach(1...7, id: \.self) { weekday in
+                    let isOn = weekdays.contains(weekday)
+                    Button { onToggle(weekday) } label: {
+                        Text(labels[weekday - 1])
+                            .font(.caption.weight(.bold))
+                            .foregroundStyle(isOn ? Color.white : Color.secondary)
+                            .frame(width: 32, height: 32)
+                            .background(isOn ? tint : Color.secondary.opacity(0.18), in: Circle())
+                            .contentShape(Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("\(tag)を\(labels[weekday - 1])曜の対象\(isOn ? "から外す" : "にする")")
+                }
+            }
+        }
+        .padding(.vertical, 2)
+    }
+}
+
+struct SiteSettingsRowView: View {
+    let item: LinkItem
+    let globalTimingLabel: String
+    let onTiming: (String?) -> Void
+    let onZoom: (Double?) -> Void
+    let onOptional: (Bool) -> Void
+
+    private var timingLabel: String {
+        guard let raw = item.checkTiming, let timing = CheckTiming(rawValue: raw) else {
+            return "全体（\(globalTimingLabel)）"
+        }
+        return timing.label
+    }
+
+    private var zoomLabel: String {
+        switch item.pageZoom {
+        case nil: return "全体"
+        case 0.85: return "小"
+        case 1.0: return "標準"
+        case 1.15: return "大"
+        case 1.3: return "特大"
+        case let value?: return "\(Int((value * 100).rounded()))%"
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 7) {
+            HStack(spacing: 8) {
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 4) {
+                        if item.isPinned {
+                            Image(systemName: "pin.fill").font(.caption2).foregroundStyle(.orange)
+                        }
+                        Text(item.title).lineLimit(1)
+                    }
+                    Text((item.tagNames.isEmpty ? "タグなし" : item.tagNames.joined(separator: "・")) + "　" + lastCheckedText(item.lastCheckedAt))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+                Spacer(minLength: 8)
+                Text("任意").font(.caption).foregroundStyle(.secondary)
+                Toggle("任意サイト", isOn: Binding(get: { item.isOptionalSite }, set: onOptional))
+                    .labelsHidden()
+                    .fixedSize()
+            }
+            HStack(spacing: 8) {
+                Menu {
+                    Button { onTiming(nil) } label: {
+                        Label("全体設定に従う", systemImage: item.checkTiming == nil ? "checkmark" : "circle")
+                    }
+                    ForEach(CheckTiming.allCases) { timing in
+                        Button { onTiming(timing.rawValue) } label: {
+                            Label(timing.label, systemImage: item.checkTiming == timing.rawValue ? "checkmark" : "circle")
+                        }
+                    }
+                } label: {
+                    Label("更新：\(timingLabel)", systemImage: "arrow.clockwise")
+                        .font(.caption.weight(.semibold))
+                        .lineLimit(1)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                Menu {
+                    Button { onZoom(nil) } label: {
+                        Label("全体設定に従う", systemImage: item.pageZoom == nil ? "checkmark" : "circle")
+                    }
+                    ForEach([(0.85, "小"), (1.0, "標準"), (1.15, "大"), (1.3, "特大")], id: \.0) { value, label in
+                        Button { onZoom(value) } label: {
+                            Label(label, systemImage: item.pageZoom == value ? "checkmark" : "circle")
+                        }
+                    }
+                } label: {
+                    Label("文字：\(zoomLabel)", systemImage: "textformat.size")
+                        .font(.caption.weight(.semibold))
+                        .lineLimit(1)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                Spacer(minLength: 0)
+            }
+        }
+        .padding(.vertical, 2)
     }
 }
 
