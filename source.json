@@ -1,8 +1,8 @@
 {
-  "name": "ポケットリンク",
+  "name": "毎日ちょっとずつ",
   "identifier": "com.example.helloapp.sidestore-source",
-  "subtitle": "ポケットリンクの更新用",
-  "description": "公開サイトへのリンクを登録して、アプリの中で開けるポケットリンクの更新用ソースです。",
+  "subtitle": "毎日ちょっとずつの更新用",
+  "description": "公開サイトへのリンクを登録して、アプリの中で開ける毎日ちょっとずつの更新用ソースです。",
   "iconURL": "https://github.com/ya-builds/hello-ios-app/releases/download/v5.3/AppIcon-1024.png",
   "website": "https://github.com/ya-builds/hello-ios-app",
   "featuredApps": [
@@ -10,7 +10,7 @@
   ],
   "apps": [
     {
-      "name": "ポケットリンク",
+      "name": "毎日ちょっとずつ",
       "bundleIdentifier": "com.example.helloapp",
       "developerName": "ya-builds",
       "subtitle": "リンクをポケットに",
@@ -19,19 +19,19 @@
       "tintColor": "14B8A6",
       "version": "5.3",
       "buildVersion": "58",
-      "versionDate": "2026-12-20T00:34:34Z",
-      "versionDescription": "ポケットリンク 5.3",
+      "versionDate": "2026-12-20T01:12:33Z",
+      "versionDescription": "毎日ちょっとずつ 5.3",
       "downloadURL": "https://github.com/ya-builds/hello-ios-app/releases/download/v5.3/HelloApp.ipa",
-      "size": 3069495,
+      "size": 3069497,
       "versions": [
         {
           "version": "5.3",
           "buildVersion": "58",
-          "date": "2026-12-20T00:34:34Z",
-          "localizedDescription": "ポケットリンク 5.3",
+          "date": "2026-12-20T01:12:33Z",
+          "localizedDescription": "毎日ちょっとずつ 5.3",
           "downloadURL": "https://github.com/ya-builds/hello-ios-app/releases/download/v5.3/HelloApp.ipa",
-          "size": 3069495,
-          "sha256": "84b154fc945c6718788abc9acd4240c6ab145d2725b450d94112212e331b9fb6",
+          "size": 3069497,
+          "sha256": "554f1dc49ecd84fd11a6857fa34a2fe19f969246abe7cce097862c0f3e4473a4",
           "minOSVersion": "17.0"
         }
       ],
