@@ -1356,7 +1356,9 @@ struct ContentView: View {
                     .foregroundStyle(.secondary)
                 Image(systemName: "chevron.up.chevron.down").font(.caption).foregroundStyle(.secondary)
             }
+            .foregroundStyle(.primary)
         }
+        .tint(.primary)
     }
 
     private var fontMenuRow: some View {
@@ -1377,7 +1379,9 @@ struct ContentView: View {
                     .foregroundStyle(.secondary)
                 Image(systemName: "chevron.up.chevron.down").font(.caption).foregroundStyle(.secondary)
             }
+            .foregroundStyle(.primary)
         }
+        .tint(.primary)
     }
 
     private var iconMenuRow: some View {
@@ -1405,6 +1409,7 @@ struct ContentView: View {
                 Image(systemName: "chevron.up.chevron.down").font(.caption).foregroundStyle(.secondary)
             }
         }
+        .tint(.primary)
         .id(iconRefreshToken)
     }
 
@@ -3222,6 +3227,7 @@ struct ShareSheet: UIViewControllerRepresentable {
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("5.26", ["キャラクターとプルダウンを見やすくしました。"]),
         ("5.25", ["タグ画面のメニューを見やすくしました。"]),
         ("5.24", ["タグ画面の「毎日」と「なし」をメニューにまとめました。"]),
         ("5.23", ["一言と進捗の表示を切り替えられるようにしました。"]),
@@ -3689,9 +3695,14 @@ struct CharacterPortrait: View {
                     .resizable()
                     .scaledToFill()
                     .frame(width: size * 0.86, height: size)
-                    .clipShape(RoundedRectangle(cornerRadius: 24))
-                    .overlay(RoundedRectangle(cornerRadius: 24).stroke(Color.white.opacity(dark ? 0.35 : 0.9), lineWidth: 3))
-                    .shadow(color: Color.brown.opacity(0.30), radius: 5, y: 3)
+                    .mask(
+                        RadialGradient(colors: [.black, .black, .clear],
+                                       center: .center,
+                                       startRadius: size * 0.30,
+                                       endRadius: size * 0.52)
+                    )
+                    .blendMode(dark ? .screen : .multiply)
+                    .opacity(0.98)
             } else {
                 ZStack {
                     Circle().fill(dark ? Color(red: 0.25, green: 0.23, blue: 0.32).opacity(0.98) : Color.white.opacity(0.97))
