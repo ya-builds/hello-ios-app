@@ -828,23 +828,6 @@ struct ContentView: View {
                         Image(systemName: "gearshape")
                     }
                     .accessibilityLabel("設定")
-
-                    Menu {
-                        Button { showingBadgeTargets = true } label: {
-                            Label("バッジ対象", systemImage: "app.badge")
-                        }
-                        Button { showingSettings = true } label: {
-                            Label("設定", systemImage: "gearshape")
-                        }
-                        Button {
-                            Task { await checkAppUpdate(showResult: true) }
-                        } label: {
-                            Label(latestAppVersion == nil ? "更新確認" : "更新あり \(latestAppVersion!)", systemImage: "arrow.down.circle")
-                        }
-                    } label: {
-                        Image(systemName: "ellipsis.circle")
-                    }
-
                 }
                 }
 
@@ -2749,6 +2732,7 @@ struct ShareSheet: UIViewControllerRepresentable {
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("5.5", ["上部のメニューをなくして、設定にまとめました。"]),
         ("5.4", ["既定サイトに『朝刊の活用術ナレッジ』を追加しました。"]),
         ("5.3", ["更新内容の記載を整えました。"]),
         ("5.2", ["キャラクター非表示でも再生・シャッフルがタグ行に残るようにしました。タイトル右の画像からキャラクター設定を開けるようにし、検索まわりの表示とキャンセルの押しやすさも直しました。"]),
