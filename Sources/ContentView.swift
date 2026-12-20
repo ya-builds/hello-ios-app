@@ -3124,6 +3124,7 @@ struct ShareSheet: UIViewControllerRepresentable {
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("5.15", ["背景のキャラクターを大きくしました。"]),
         ("5.14", ["背景のキャラクターを大きくしました。"]),
         ("5.13", ["タグ画面を1つにまとめ、背景にキャラクターを大きく出せるようにしました。プルダウンも見やすくしました。"]),
         ("5.12", ["『朝刊の活用術ナレッジ』の名前を『活用術ナレッジ』に短くしました。"]),
@@ -3199,14 +3200,17 @@ struct WeekdayToggleRowView: View {
 
     var body: some View {
         HStack(spacing: 6) {
-            Button("毎日", action: onAll)
-                .font(.caption.weight(.semibold))
-                .buttonStyle(.borderless)
-                .tint(.primary)
-            Button("なし", action: onNone)
-                .font(.caption.weight(.semibold))
-                .buttonStyle(.borderless)
-                .tint(.primary)
+            VStack(alignment: .leading, spacing: 2) {
+                Button("毎日", action: onAll)
+                    .font(.caption.weight(.semibold))
+                    .buttonStyle(.borderless)
+                    .tint(.primary)
+                Button("なし", action: onNone)
+                    .font(.caption.weight(.semibold))
+                    .buttonStyle(.borderless)
+                    .tint(.primary)
+            }
+            .frame(width: 38, alignment: .leading)
             Spacer(minLength: 0)
             ForEach(1...7, id: \.self) { weekday in
                 let isOn = weekdays.contains(weekday)
@@ -3271,7 +3275,7 @@ struct SiteSettingsRowView: View {
                     .labelsHidden()
                     .fixedSize()
             }
-            HStack(spacing: 8) {
+            VStack(alignment: .leading, spacing: 6) {
                 Menu {
                     Button { onTiming(nil) } label: {
                         Label("全体設定に従う", systemImage: item.checkTiming == nil ? "checkmark" : "circle")
@@ -3285,6 +3289,7 @@ struct SiteSettingsRowView: View {
                     Label("更新：\(timingLabel)", systemImage: "arrow.clockwise")
                         .font(.caption.weight(.semibold))
                         .lineLimit(1)
+                        .frame(maxWidth: .infinity, alignment: .leading)
                 }
                 .buttonStyle(.bordered)
                 .tint(.primary)
@@ -3302,11 +3307,11 @@ struct SiteSettingsRowView: View {
                     Label("文字：\(zoomLabel)", systemImage: "textformat.size")
                         .font(.caption.weight(.semibold))
                         .lineLimit(1)
+                        .frame(maxWidth: .infinity, alignment: .leading)
                 }
                 .buttonStyle(.bordered)
                 .tint(.primary)
                 .controlSize(.small)
-                Spacer(minLength: 0)
             }
         }
         .padding(.vertical, 2)
