@@ -130,6 +130,7 @@ final class LinkStore: ObservableObject {
     private let seededExtraSitesKey = "pocketLink.seededExtraSites.v1"
     private let seededGameSitesKey = "pocketLink.seededGameSites.v1"
     private let seededKnowledgeSitesKey = "pocketLink.seededKnowledgeSites.v1"
+    private let migratedLightDefaultTagsKey = "pocketLink.migratedLightDefaultTags.v1"
     private let categoriesKey = "pocketLink.categories.v1"
     private let tagColorsKey = "pocketLink.tagColors.v1"
 
@@ -163,6 +164,24 @@ final class LinkStore: ObservableObject {
             renamedKnowledgeSite = true
         }
         if renamedKnowledgeSite { save() }
+        // One-time migration: the two light default sites now use the study
+        // tag. Only migrate installs where their tags are still exactly the
+        // former default, so user-customized tags are preserved.
+        if !UserDefaults.standard.bool(forKey: migratedLightDefaultTagsKey) {
+            let targetURLs = Set(Self.extraDefaults.dropFirst().map(\.urlString))
+            var migratedLightDefaultTags = false
+            for index in items.indices where targetURLs.contains(items[index].urlString) && items[index].tagNames == ["気軽"] {
+                items[index].category = "勉強"
+                items[index].tags = ["勉強"]
+                migratedLightDefaultTags = true
+            }
+            if migratedLightDefaultTags {
+                if !categories.contains("勉強") { categories.append("勉強") }
+                save()
+                saveCategories()
+            }
+            UserDefaults.standard.set(true, forKey: migratedLightDefaultTagsKey)
+        }
         // One-time migration: add the three newer default sites to existing
         // installs only if the same URL is not registered. The flag prevents
         // resurrecting them after the user deletes them.
@@ -230,8 +249,8 @@ final class LinkStore: ObservableObject {
 
     static let extraDefaults: [LinkItem] = [
         LinkItem(title: "時事クイズ", urlString: "https://muse.ai/s/shi-shi-kuizu-ue6xuxt8xxsxrxks/akYs6Wv5ys5ZBe-ERg8vJTRmHfBZxABqE0w1A_MjOWo", category: "勉強", tags: ["勉強"]),
-        LinkItem(title: "毎日雑学", urlString: "https://muse.ai/s/mei-ri-za-xue-cxg6xuxtexyxafsxk/sYgTQPF27hf09RysbMYMBPYekgL7jDfK4V0RWNJHj2U", category: "気軽", tags: ["気軽"], isOptional: true),
-        LinkItem(title: "ことわざ・四字熟語", urlString: "https://muse.ai/s/kotowaza-si-zi-shou-yu-xaxt6xuxtgxz8oxb8/UHMnbzckFy7G5abUSP0OWslQGiYZeNv4c-AqkNZUIUs", category: "気軽", tags: ["気軽"], isOptional: true)
+        LinkItem(title: "毎日雑学", urlString: "https://muse.ai/s/mei-ri-za-xue-cxg6xuxtexyxafsxk/sYgTQPF27hf09RysbMYMBPYekgL7jDfK4V0RWNJHj2U", category: "勉強", tags: ["勉強"], isOptional: true),
+        LinkItem(title: "ことわざ・四字熟語", urlString: "https://muse.ai/s/kotowaza-si-zi-shou-yu-xaxt6xuxtgxz8oxb8/UHMnbzckFy7G5abUSP0OWslQGiYZeNv4c-AqkNZUIUs", category: "勉強", tags: ["勉強"], isOptional: true)
     ]
 
     static let gameDefaults: [LinkItem] = [
@@ -3230,6 +3249,7 @@ struct ShareSheet: UIViewControllerRepresentable {
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("5.29", ["毎日雑学とことわざ・四字熟語のタグを勉強にしました。"]),
         ("5.28", ["キャラクターの表示を直しました。"]),
         ("5.27", ["マニュアルへのリンクを追加しました。"]),
         ("5.26", ["キャラクターとプルダウンを見やすくしました。"]),
