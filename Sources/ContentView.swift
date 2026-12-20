@@ -1700,6 +1700,9 @@ struct ContentView: View {
                 Label(latestAppVersion == nil ? "更新確認" : "更新あり \(latestAppVersion!)", systemImage: "arrow.down.circle")
             }
             Button { closeSettingsThen { showingChangelog = true } } label: { Label("更新内容", systemImage: "list.bullet.rectangle") }
+            Link(destination: URL(string: "https://github.com/ya-builds/hello-ios-app")!) {
+                Label("マニュアル", systemImage: "book")
+            }
         }
         Section("その他") {
             Button { browserSession.clearOpened() } label: { Label("開いたサイトを全部閉じる", systemImage: "xmark.circle") }
@@ -3227,6 +3230,7 @@ struct ShareSheet: UIViewControllerRepresentable {
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("5.27", ["マニュアルへのリンクを追加しました。"]),
         ("5.26", ["キャラクターとプルダウンを見やすくしました。"]),
         ("5.25", ["タグ画面のメニューを見やすくしました。"]),
         ("5.24", ["タグ画面の「毎日」と「なし」をメニューにまとめました。"]),
