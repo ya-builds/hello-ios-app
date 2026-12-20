@@ -155,6 +155,14 @@ final class LinkStore: ObservableObject {
             saveCategories()
             UserDefaults.standard.set(tagColors, forKey: tagColorsKey)
         }
+        // Rename the former default site title, but only when the user has
+        // not customized it (same URL and exact former title).
+        var renamedKnowledgeSite = false
+        for index in items.indices where items[index].urlString == Self.knowledgeDefaults[0].urlString && items[index].title == "朝刊の活用術ナレッジ" {
+            items[index].title = "活用術ナレッジ"
+            renamedKnowledgeSite = true
+        }
+        if renamedKnowledgeSite { save() }
         // One-time migration: add the three newer default sites to existing
         // installs only if the same URL is not registered. The flag prevents
         // resurrecting them after the user deletes them.
@@ -232,7 +240,7 @@ final class LinkStore: ObservableObject {
     ]
 
     static let knowledgeDefaults: [LinkItem] = [
-        LinkItem(title: "朝刊の活用術ナレッジ", urlString: "https://muse.ai/s/zhao-kan-nohuo-yong-shu-naretuzi-xap6xvixlfzxcyu/R9w-C6k_QIHtcrzohU2uQlyImpRGzCy4GZ_Qa3ea3yI", category: "ナレッジ", tags: ["ナレッジ"], isOptional: true)
+        LinkItem(title: "活用術ナレッジ", urlString: "https://muse.ai/s/zhao-kan-nohuo-yong-shu-naretuzi-xap6xvixlfzxcyu/R9w-C6k_QIHtcrzohU2uQlyImpRGzCy4GZ_Qa3ea3yI", category: "ナレッジ", tags: ["ナレッジ"], isOptional: true)
     ]
 
     var sortedItems: [LinkItem] {
@@ -2980,6 +2988,7 @@ struct ShareSheet: UIViewControllerRepresentable {
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("5.12", ["『朝刊の活用術ナレッジ』の名前を『活用術ナレッジ』に短くしました。"]),
         ("5.11", ["タグの切り替えをしやすくしました。長押しでAND検索に追加できます。"]),
         ("5.10", ["設定画面をさらに整理しました。バッジ対象はタグごとに曜日を選べるようにし、サイトタブを追加しました。テーマカラーなどもプルダウンで選べるようにしました。"]),
         ("5.9", ["記録画面でもキャラクター非表示設定を反映し、部屋のタイトル表示をなくしました。"]),
