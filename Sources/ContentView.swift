@@ -605,6 +605,7 @@ struct ContentView: View {
     @State private var showingSettings = false
     @State private var settingsTab = 0
     @State private var showingChangelog = false
+    @State private var showingPhrasePopup = false
     @State private var siteTimingFilterRaw = "all"
     @AppStorage("pocketLink.tagDisplayOrder") private var tagDisplayOrderRaw = ""
     @State private var pendingCheckAllIDs: Set<UUID>?
@@ -1986,9 +1987,25 @@ struct ContentView: View {
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(ink)
                         .lineLimit(1)
+                        .truncationMode(.tail)
                         .padding(.horizontal, 9)
                         .padding(.vertical, 5)
                         .background(bubble, in: RoundedRectangle(cornerRadius: 10))
+                        .contentShape(Rectangle())
+                        .onTapGesture { showingPhrasePopup = true }
+                        .popover(isPresented: $showingPhrasePopup) {
+                            Text(allDone ? "\(characterName)：やったね！" : "\(characterName)：\(bearDailyPhrase)")
+                                .font(.body)
+                                .padding(16)
+                                .frame(maxWidth: 300)
+                                .fixedSize(horizontal: false, vertical: true)
+                                .presentationCompactAdaptation(.popover)
+                                .task {
+                                    try? await Task.sleep(nanoseconds: 3_000_000_000)
+                                    showingPhrasePopup = false
+                                }
+                        }
+                        .accessibilityHint("タップで全文表示")
                 }
                 Spacer(minLength: 0)
                 Text(targets.isEmpty ? "今日の対象なし" : "\(done)/\(targets.count) 済み")
@@ -3185,6 +3202,7 @@ struct ShareSheet: UIViewControllerRepresentable {
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("5.22", ["一言をタップで全文表示できるようにしました。"]),
         ("5.21", ["サイト一覧の任意表示を見やすくしました。"]),
         ("5.20", ["サイト一覧の表示を詰めました。"]),
         ("5.19", ["更新内容の記載を整えました。"]),
