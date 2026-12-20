@@ -67,7 +67,7 @@ jobs:
             gh release upload "$TAG" HelloApp.ipa icon/AppIcon-1024.png --clobber
           else
             gh release create "$TAG" HelloApp.ipa icon/AppIcon-1024.png \
-              --title "ポケットリンク ${VERSION}" \
+              --title "毎日ちょっとずつ ${VERSION}" \
               --notes "SideStoreで更新するためのビルドです。"
           fi
 
@@ -89,16 +89,16 @@ jobs:
               sha256 = hashlib.sha256(f.read()).hexdigest()
 
           source = {
-              "name": "ポケットリンク",
+              "name": "毎日ちょっとずつ",
               "identifier": "com.example.helloapp.sidestore-source",
-              "subtitle": "ポケットリンクの更新用",
-              "description": "公開サイトへのリンクを登録して、アプリの中で開けるポケットリンクの更新用ソースです。",
+              "subtitle": "毎日ちょっとずつの更新用",
+              "description": "公開サイトへのリンクを登録して、アプリの中で開ける毎日ちょっとずつの更新用ソースです。",
               "iconURL": icon_url,
               "website": f"https://github.com/{repo}",
               "featuredApps": ["com.example.helloapp"],
               "apps": [
                   {
-                      "name": "ポケットリンク",
+                   "name": "毎日ちょっとずつ",
                       "bundleIdentifier": "com.example.helloapp",
                       "developerName": "ya-builds",
                       "subtitle": "リンクをポケットに",
@@ -108,7 +108,7 @@ jobs:
                       "version": version,
                       "buildVersion": build,
                       "versionDate": date,
-                      "versionDescription": f"ポケットリンク {version}",
+                      "versionDescription": f"毎日ちょっとずつ {version}",
                       "downloadURL": download_url,
                       "size": size,
                       "versions": [
@@ -116,10 +116,10 @@ jobs:
                               "version": version,
                               "buildVersion": build,
                               "date": date,
-                              "localizedDescription": f"ポケットリンク {version}",
+                              "localizedDescription": f"毎日ちょっとずつ {version}",
                               "downloadURL": download_url,
                               "size": size,
-                              "sha256": sha256,
+                            "sha256": sha256,
                               "minOSVersion": "17.0"
                           }
                       ],
