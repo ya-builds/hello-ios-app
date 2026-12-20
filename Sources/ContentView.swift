@@ -1955,12 +1955,12 @@ struct ContentView: View {
             Spacer()
             HStack {
                 Spacer()
-                CharacterPortrait(themeColor: themeColor, happy: allDone, accessory: bearAccessory, scarfColor: bearScarfColor, sleeping: sleeping, character: characterRaw, size: characterDisplayModeRaw == "small" ? 150 : 230)
+                CharacterPortrait(themeColor: themeColor, happy: allDone, accessory: bearAccessory, scarfColor: bearScarfColor, sleeping: sleeping, character: characterRaw, size: characterDisplayModeRaw == "small" ? 180 : 280)
                     .offset(y: bearBounce ? -10 : 0)
                     .animation(.spring(response: 0.28, dampingFraction: 0.45), value: bearBounce)
                     .opacity(roomBackgroundModeRaw == "light" ? 0.92 : 1)
             }
-            .padding(.trailing, 4)
+            .padding(.trailing, 28)
             .padding(.bottom, 64)
         }
         .ignoresSafeArea()
@@ -3124,6 +3124,7 @@ struct ShareSheet: UIViewControllerRepresentable {
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("5.14", ["背景のキャラクターを大きくしました。"]),
         ("5.13", ["タグ画面を1つにまとめ、背景にキャラクターを大きく出せるようにしました。プルダウンも見やすくしました。"]),
         ("5.12", ["『朝刊の活用術ナレッジ』の名前を『活用術ナレッジ』に短くしました。"]),
         ("5.11", ["タグの切り替えをしやすくしました。長押しでAND検索に追加できます。"]),
