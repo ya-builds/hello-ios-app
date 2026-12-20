@@ -2750,7 +2750,8 @@ struct ShareSheet: UIViewControllerRepresentable {
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
-        ("5.8", ["記録画面ではキャラクター非表示でもキャラクターを表示し、部屋のタイトル表示をなくしました。"]),
+        ("5.9", ["記録画面でもキャラクター非表示設定を反映し、部屋のタイトル表示をなくしました。"]),
+        ("5.8", ["部屋のタイトル表示をなくしました。"]),
         ("5.7", ["設定画面を整理しました。表示・動作・対象・タグ・データに分け、クイック操作は上部のアイコンにまとめました。"]),
         ("5.6", ["設定画面の上の表示を、タブに合わせて変えるようにしました。"]),
         ("5.5", ["上部のメニューをなくして、設定にまとめました。"]),
@@ -3183,6 +3184,7 @@ struct BearFigure: View {
 }
 
 struct RecordCalendarView: View {
+    @AppStorage("pocketLink.characterDisplayMode") private var characterDisplayModeRaw = "large"
     @Environment(\.dismiss) private var dismiss
     @Environment(\.colorScheme) private var colorScheme
     let records: [String: DayRecord]
@@ -3273,7 +3275,9 @@ struct RecordCalendarView: View {
         ZStack(alignment: .bottomLeading) {
             RoomBackground(themeColor: themeColor, room: roomProgress)
             HStack(alignment: .bottom, spacing: 12) {
-                CharacterPortrait(themeColor: themeColor, happy: roomProgress > 0, accessory: accessory, scarfColor: scarfColor, sleeping: roomProgress == 0, character: character, size: 104)
+                if characterDisplayModeRaw != "hidden" {
+                    CharacterPortrait(themeColor: themeColor, happy: roomProgress > 0, accessory: accessory, scarfColor: scarfColor, sleeping: roomProgress == 0, character: character, size: 104)
+                }
                 VStack(alignment: .leading, spacing: 4) {
                      Text("スタンプ \(stampCount)こ" + (bonusCount > 0 ? "・ボーナス \(bonusCount)こ" : "") + "／飾りが少しずつ増えるよ")
                         .font(.caption).foregroundStyle(colorScheme == .dark ? Color(red: 0.88, green: 0.80, blue: 0.68) : Color(red: 0.38, green: 0.28, blue: 0.18))
