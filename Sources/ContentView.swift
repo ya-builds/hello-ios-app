@@ -821,7 +821,7 @@ struct ContentView: View {
                                 .offset(x: 5, y: -5)
                         }
                     }
-                    .accessibilityLabel("記録・\(characterName)の部屋（\(todayRecordLabel)）")
+                    .accessibilityLabel("記録（\(todayRecordLabel)）")
                 }
                 ToolbarItemGroup(placement: .topBarTrailing) {
                     Menu {
@@ -2750,6 +2750,7 @@ struct ShareSheet: UIViewControllerRepresentable {
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("5.8", ["記録画面ではキャラクター非表示でもキャラクターを表示し、部屋のタイトル表示をなくしました。"]),
         ("5.7", ["設定画面を整理しました。表示・動作・対象・タグ・データに分け、クイック操作は上部のアイコンにまとめました。"]),
         ("5.6", ["設定画面の上の表示を、タブに合わせて変えるようにしました。"]),
         ("5.5", ["上部のメニューをなくして、設定にまとめました。"]),
@@ -3274,9 +3275,7 @@ struct RecordCalendarView: View {
             HStack(alignment: .bottom, spacing: 12) {
                 CharacterPortrait(themeColor: themeColor, happy: roomProgress > 0, accessory: accessory, scarfColor: scarfColor, sleeping: roomProgress == 0, character: character, size: 104)
                 VStack(alignment: .leading, spacing: 4) {
-                    Label("\(bearName)の部屋", systemImage: "house.fill").font(.headline)
-                        .foregroundStyle(colorScheme == .dark ? Color(red: 0.96, green: 0.90, blue: 0.80) : Color(red: 0.30, green: 0.20, blue: 0.12))
-                    Text("スタンプ \(stampCount)こ" + (bonusCount > 0 ? "・ボーナス \(bonusCount)こ" : "") + "／飾りが少しずつ増えるよ")
+                     Text("スタンプ \(stampCount)こ" + (bonusCount > 0 ? "・ボーナス \(bonusCount)こ" : "") + "／飾りが少しずつ増えるよ")
                         .font(.caption).foregroundStyle(colorScheme == .dark ? Color(red: 0.88, green: 0.80, blue: 0.68) : Color(red: 0.38, green: 0.28, blue: 0.18))
                         .fixedSize(horizontal: false, vertical: true)
                 }
@@ -3407,7 +3406,7 @@ struct RecordCalendarView: View {
             .background(seasonalBackground)
             .onAppear { memoText = record(for: selectedDate)?.memo ?? "" }
             .onChange(of: selectedDate) { _, date in memoText = record(for: date)?.memo ?? "" }
-            .navigationTitle("記録・\(bearName)の部屋")
+            .navigationTitle("記録")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .cancellationAction) { Button("閉じる") { dismiss() } } }
         }
