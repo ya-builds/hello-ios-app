@@ -129,6 +129,7 @@ final class LinkStore: ObservableObject {
     private let seededKey = "pocketLink.seeded.v1"
     private let seededExtraSitesKey = "pocketLink.seededExtraSites.v1"
     private let seededGameSitesKey = "pocketLink.seededGameSites.v1"
+    private let seededKnowledgeSitesKey = "pocketLink.seededKnowledgeSites.v1"
     private let categoriesKey = "pocketLink.categories.v1"
     private let tagColorsKey = "pocketLink.tagColors.v1"
 
@@ -183,6 +184,26 @@ final class LinkStore: ObservableObject {
             }
             UserDefaults.standard.set(true, forKey: seededGameSitesKey)
         }
+        // One-time migration: add the knowledge default site to existing
+        // installs only if the same URL is not registered. The flag prevents
+        // resurrecting it after the user deletes it.
+        if !UserDefaults.standard.bool(forKey: seededKnowledgeSitesKey) {
+            let existingURLs = Set(items.map(\.urlString))
+            let additions = Self.knowledgeDefaults.filter { !existingURLs.contains($0.urlString) }
+            if !additions.isEmpty {
+                items.append(contentsOf: additions)
+                for tag in additions.flatMap(\.tagNames) where !categories.contains(tag) {
+                    categories.append(tag)
+                }
+                save()
+                saveCategories()
+            }
+            for tag in Self.knowledgeDefaults.flatMap(\.tagNames) where items.contains(where: { $0.tagNames.contains(tag) }) && !categories.contains(tag) {
+                categories.append(tag)
+                saveCategories()
+            }
+            UserDefaults.standard.set(true, forKey: seededKnowledgeSitesKey)
+        }
     }
 
     static let defaults: [LinkItem] = [
@@ -190,7 +211,7 @@ final class LinkStore: ObservableObject {
         LinkItem(title: "共通テスト朝トレ 10教科", urlString: "https://muse.ai/s/gong-tong-tesutoqing-bao-1ri-1wen-yt6xt9u7qxm84/xx_RfN9mDUz5Tseu47GXBUSI656j7QFwxxDGweEjQ9g"),
         LinkItem(title: "暗記カード", urlString: "https://muse.ai/s/an-ji-kado-pxh6xtysxuxnxxxxxv/zidCAMMK_hL-7ByG6H20G56vYpqBgBUPZR-CtSzIGmA"),
         LinkItem(title: "英作文練習", urlString: "https://muse.ai/s/ying-zuo-wen-lian-xi-xzb6xtxat6velxr/Kb33hESXUIzt_TZvnzYhaRBVsovs8B9ch2XfN-XX9AU")
-    ] + extraDefaults + gameDefaults
+    ] + extraDefaults + gameDefaults + knowledgeDefaults
 
     static let extraDefaults: [LinkItem] = [
         LinkItem(title: "時事クイズ", urlString: "https://muse.ai/s/shi-shi-kuizu-ue6xuxt8xxsxrxks/akYs6Wv5ys5ZBe-ERg8vJTRmHfBZxABqE0w1A_MjOWo", category: "勉強", tags: ["勉強"]),
@@ -201,6 +222,10 @@ final class LinkStore: ObservableObject {
     static let gameDefaults: [LinkItem] = [
         LinkItem(title: "お絵かきロジック宝探しハウス2", urlString: "https://muse.ai/s/ohui-kakirozitukugobao-mei-hausu-2-xwxm6xx0m96yxsxy/lOSVB9QaYAwg0QMSD-N-aiVPT94CBpFoD6qTDB2UWlg", category: "ゲーム", tags: ["ゲーム"], isOptional: true),
         LinkItem(title: "カラーお絵かきロジック", urlString: "https://muse.ai/s/karaohui-kakirozituku-xnj6xw4vxnb51h/cT8BcfojNFtyU5sTvMzdS6V4PthB0uPTyF_aqY_nO8I", category: "ゲーム", tags: ["ゲーム"], isOptional: true)
+    ]
+
+    static let knowledgeDefaults: [LinkItem] = [
+        LinkItem(title: "朝刊の活用術ナレッジ", urlString: "https://muse.ai/s/zhao-kan-nohuo-yong-shu-naretuzi-xap6xvixlfzxcyu/R9w-C6k_QIHtcrzohU2uQlyImpRGzCy4GZ_Qa3ea3yI", category: "活用術ナレッジ", tags: ["活用術ナレッジ"], isOptional: true)
     ]
 
     var sortedItems: [LinkItem] {
@@ -2724,6 +2749,7 @@ struct ShareSheet: UIViewControllerRepresentable {
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("5.4", ["既定サイトに『朝刊の活用術ナレッジ』を追加しました。"]),
         ("5.3", ["更新内容の記載を整えました。"]),
         ("5.2", ["キャラクター非表示でも再生・シャッフルがタグ行に残るようにしました。タイトル右の画像からキャラクター設定を開けるようにし、検索まわりの表示とキャンセルの押しやすさも直しました。"]),
         ("5.1", ["編集画面の「確認タイミング」を「更新タイミング」に名前を変えました。"]),
