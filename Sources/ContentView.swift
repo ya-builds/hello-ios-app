@@ -721,6 +721,9 @@ struct ContentView: View {
                         systemImage: "link",
                         description: Text(hideDoneToday && !hiddenTodayItems.isEmpty && searchText.isEmpty ? "今日の分は消してあります。上のボタンや記録画面から戻せます。" : (searchText.isEmpty ? "検索バー横の＋から追加できます。" : "検索語を変えてみてください。"))
                     )
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .contentShape(Rectangle())
+                    .simultaneousGesture(tagSwipeGesture)
                 } else if displayMode == .list || displayMode == .simple {
                     listView
                 } else {
@@ -2115,7 +2118,44 @@ struct ContentView: View {
         store.items.filter { $0.isArchived != true && $0.tagNames.isEmpty }.count
     }
 
+    private func moveTagSelection(by offset: Int) {
+        let order = tagDisplayOrder
+        guard !order.isEmpty else { return }
+        let current: String
+        if showUntaggedOnly {
+            current = "なし"
+        } else if selectedTags.isEmpty {
+            current = "すべて"
+        } else {
+            current = order.first { selectedTags.contains($0) } ?? "すべて"
+        }
+        let currentIndex = order.firstIndex(of: current) ?? 0
+        let nextIndex = (currentIndex + offset + order.count) % order.count
+        let next = order[nextIndex]
+        if next == "すべて" {
+            selectedTags = []
+            showUntaggedOnly = false
+        } else if next == "なし" {
+            selectedTags = []
+            showUntaggedOnly = true
+        } else {
+            selectedTags = [next]
+            showUntaggedOnly = false
+        }
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+    }
+
+    private var tagSwipeGesture: some Gesture {
+        DragGesture(minimumDistance: 40)
+            .onEnded { value in
+                guard abs(value.translation.width) > 60,
+                      abs(value.translation.width) > abs(value.translation.height) * 1.5 else { return }
+                moveTagSelection(by: value.translation.width < 0 ? 1 : -1)
+            }
+    }
+
     private var categoryBar: some View {
+        HStack(spacing: 8) {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 8) {
                 ForEach(tagDisplayOrder, id: \.self) { category in
@@ -2166,14 +2206,20 @@ struct ContentView: View {
                         .accessibilityLabel(category == "なし" ? "タグなしのサイトだけ表示" : category)
                         .accessibilityHint(category == "すべて" ? "タップですべて表示" : (category == "なし" ? "タップでタグなしのサイトだけ表示" : "タップでこのタグだけ表示、長押しでAND検索に追加"))
                 }
-                Button { showingAddCategory = true } label: { Image(systemName: "plus") }
-                    .buttonStyle(.bordered)
-                    .tint(.primary)
-                    .accessibilityLabel("タグを追加")
             }
-            .padding(.horizontal)
+            .padding(.leading)
             .padding(.vertical, 4)
         }
+        Button { showingAddCategory = true } label: {
+            Image(systemName: "plus")
+                .frame(width: 34, height: 34)
+                .background(Color.secondary.opacity(0.20), in: Circle())
+        }
+        .buttonStyle(.plain)
+        .tint(.primary)
+        .accessibilityLabel("タグを追加")
+        }
+        .padding(.trailing)
     }
 
     private var listView: some View {
@@ -2211,6 +2257,14 @@ struct ContentView: View {
                 }
                 store.move(fromOffsets: offsets, toOffset: destination)
             }
+            Color.clear
+                .frame(height: 420)
+                .contentShape(Rectangle())
+                .simultaneousGesture(tagSwipeGesture)
+                .listRowBackground(Color.clear)
+                .listRowSeparator(.hidden)
+                .listRowInsets(EdgeInsets())
+                .accessibilityHidden(true)
         }
         .listStyle(.plain)
         .scrollContentBackground(.hidden)
@@ -2219,6 +2273,7 @@ struct ContentView: View {
 
     private var cardView: some View {
         ScrollView {
+            VStack(spacing: 0) {
             LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 12) {
                 ForEach(visibleItems) { item in
                     Button {
@@ -2248,6 +2303,12 @@ struct ContentView: View {
             .padding(.horizontal)
             .padding(.top, 4)
             .padding(.bottom)
+            Color.clear
+                .frame(height: 420)
+                .contentShape(Rectangle())
+                .simultaneousGesture(tagSwipeGesture)
+                .accessibilityHidden(true)
+            }
         }
     }
 
@@ -3124,6 +3185,7 @@ struct ShareSheet: UIViewControllerRepresentable {
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("5.16", ["背景のキャラクターを大きくしました。"]),
         ("5.15", ["背景のキャラクターを大きくしました。"]),
         ("5.14", ["背景のキャラクターを大きくしました。"]),
         ("5.13", ["タグ画面を1つにまとめ、背景にキャラクターを大きく出せるようにしました。プルダウンも見やすくしました。"]),
