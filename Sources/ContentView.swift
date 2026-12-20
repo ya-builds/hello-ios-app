@@ -1469,7 +1469,7 @@ struct ContentView: View {
         } header: {
             Text("タグとバッジ対象")
         } footer: {
-            Text("ドラッグで並び替えられます。順番はタグバーに反映されます。下の曜日で、バッジと「今日は済み」の対象にする曜日を選べます。ここで設定すると、標準のバッジ対象より曜日ごとの設定が優先されます。任意サイトは入りません。「すべて」と「なし」は色と順序だけ変えられます。右の…から毎日・なし、名前変更・統合、色、削除、書き出し、最初に表示ができます。")
+            Text("ドラッグで並び替えられます。順番はタグバーに反映されます。下の曜日で、バッジと「今日は済み」の対象にする曜日を選べます。ここで設定すると、標準のバッジ対象より曜日ごとの設定が優先されます。任意サイトは入りません。「すべて」と「なし」は色と順序だけ変えられます。右の…からバッジ対象（毎日・すべてに合わせる）、名前変更・統合、色、削除、書き出し、最初に表示ができます。")
         }
     }
     .environment(\.editMode, .constant(.active))
@@ -1499,8 +1499,10 @@ struct ContentView: View {
                 Text("\(tagCount(category))件")
                     .font(.caption).foregroundStyle(.secondary)
                 Menu {
-                    Button { setBadgeWeekdays(tag: category, all: true) } label: { Label("毎日", systemImage: "calendar") }
-                    Button { setBadgeWeekdays(tag: category, all: false) } label: { Label("なし", systemImage: "calendar.badge.minus") }
+                    Menu {
+                        Button { setBadgeWeekdays(tag: category, all: true) } label: { Label("毎日", systemImage: "calendar") }
+                        Button { matchBadgeWeekdaysToAll(tag: category) } label: { Label("すべてに合わせる", systemImage: "calendar.badge.checkmark") }
+                    } label: { Label("バッジ対象", systemImage: "calendar") }
                     Divider()
                     Button {
                         initialCategory = category
@@ -2843,6 +2845,13 @@ struct ContentView: View {
         badgeWeekdaysByTag = dict
     }
 
+    private func matchBadgeWeekdaysToAll(tag: String) {
+        guard tag != "すべて" else { return }
+        var dict = badgeWeekdaysByTag
+        dict[tag] = dict["すべて"] ?? []
+        badgeWeekdaysByTag = dict
+    }
+
     private func renameBadgeWeekdayTag(_ old: String, to new: String) {
         guard storedBadgeWeekdaysByTag != nil else { return }
         var dict = badgeWeekdaysByTag
@@ -3213,6 +3222,7 @@ struct ShareSheet: UIViewControllerRepresentable {
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("5.25", ["タグ画面のメニューを見やすくしました。"]),
         ("5.24", ["タグ画面の「毎日」と「なし」をメニューにまとめました。"]),
         ("5.23", ["一言と進捗の表示を切り替えられるようにしました。"]),
         ("5.22", ["一言をタップで全文表示できるようにしました。"]),
