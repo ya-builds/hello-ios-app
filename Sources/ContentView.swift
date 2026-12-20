@@ -3185,6 +3185,7 @@ struct ShareSheet: UIViewControllerRepresentable {
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("5.20", ["サイト一覧の表示を詰めました。"]),
         ("5.19", ["更新内容の記載を整えました。"]),
         ("5.18", ["最終確認日時を見やすくしました。"]),
         ("5.17", ["サイト一覧の表示をすっきりさせました。"]),
@@ -3367,9 +3368,11 @@ struct SiteSettingsRowView: View {
                         }
                     }
                 } label: {
-                    Label(timingLabel, systemImage: "arrow.clockwise")
-                        .font(.caption.weight(.semibold))
-                        .lineLimit(1)
+                    HStack(spacing: 3) {
+                        Image(systemName: "arrow.clockwise")
+                        Text(timingLabel).lineLimit(1)
+                    }
+                    .font(.caption.weight(.semibold))
                 }
                 .buttonStyle(.bordered)
                 .tint(.primary)
@@ -3385,9 +3388,11 @@ struct SiteSettingsRowView: View {
                         }
                     }
                 } label: {
-                    Label(zoomLabel, systemImage: "textformat.size")
-                        .font(.caption.weight(.semibold))
-                        .lineLimit(1)
+                    HStack(spacing: 3) {
+                        Image(systemName: "textformat.size")
+                        Text(zoomLabel).lineLimit(1)
+                    }
+                    .font(.caption.weight(.semibold))
                 }
                 .buttonStyle(.bordered)
                 .tint(.primary)
