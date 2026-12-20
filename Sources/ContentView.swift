@@ -3185,6 +3185,7 @@ struct ShareSheet: UIViewControllerRepresentable {
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("5.17", ["背景のキャラクターを大きくしました。"]),
         ("5.16", ["背景のキャラクターを大きくしました。"]),
         ("5.15", ["背景のキャラクターを大きくしました。"]),
         ("5.14", ["背景のキャラクターを大きくしました。"]),
@@ -3337,7 +3338,7 @@ struct SiteSettingsRowView: View {
                     .labelsHidden()
                     .fixedSize()
             }
-            VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
                 Menu {
                     Button { onTiming(nil) } label: {
                         Label("全体設定に従う", systemImage: item.checkTiming == nil ? "checkmark" : "circle")
@@ -3348,14 +3349,14 @@ struct SiteSettingsRowView: View {
                         }
                     }
                 } label: {
-                    Label("更新：\(timingLabel)", systemImage: "arrow.clockwise")
+                    Label(timingLabel, systemImage: "arrow.clockwise")
                         .font(.caption.weight(.semibold))
                         .lineLimit(1)
-                        .frame(maxWidth: .infinity, alignment: .leading)
                 }
                 .buttonStyle(.bordered)
                 .tint(.primary)
                 .controlSize(.small)
+                .accessibilityLabel("更新タイミング：\(timingLabel)")
                 Menu {
                     Button { onZoom(nil) } label: {
                         Label("全体設定に従う", systemImage: item.pageZoom == nil ? "checkmark" : "circle")
@@ -3366,14 +3367,15 @@ struct SiteSettingsRowView: View {
                         }
                     }
                 } label: {
-                    Label("文字：\(zoomLabel)", systemImage: "textformat.size")
+                    Label(zoomLabel, systemImage: "textformat.size")
                         .font(.caption.weight(.semibold))
                         .lineLimit(1)
-                        .frame(maxWidth: .infinity, alignment: .leading)
                 }
                 .buttonStyle(.bordered)
                 .tint(.primary)
                 .controlSize(.small)
+                .accessibilityLabel("文字サイズ：\(zoomLabel)")
+                Spacer(minLength: 0)
             }
         }
         .padding(.vertical, 2)
