@@ -561,6 +561,9 @@ struct ContentView: View {
     @AppStorage("pocketLink.characterDisplayMode") private var characterDisplayModeRaw = "large"
     @AppStorage("pocketLink.roomBackgroundMode") private var roomBackgroundModeRaw = "strong"
     @AppStorage("pocketLink.appearanceMode") private var appearanceModeRaw = "system"
+    @AppStorage("pocketLink.showPhrase") private var showPhrase = true
+    @AppStorage("pocketLink.showDoneProgress") private var showDoneProgress = true
+    @AppStorage("pocketLink.showProgressBar") private var showProgressBar = true
     @Environment(\.colorScheme) private var systemColorScheme
     @Environment(\.scenePhase) private var scenePhase
     @State private var pendingIndividualCheckIDs: Set<UUID> = []
@@ -1323,6 +1326,9 @@ struct ContentView: View {
             themeColorMenuRow
             fontMenuRow
             iconMenuRow
+            Toggle("一言を表示", isOn: $showPhrase)
+            Toggle("済みの進捗を表示", isOn: $showDoneProgress)
+            Toggle("バーを表示", isOn: $showProgressBar)
         }
     }
 
@@ -1982,8 +1988,8 @@ struct ContentView: View {
         let bubble = isDarkAppearance ? Color.black.opacity(0.62) : Color.white.opacity(0.97)
         return VStack(alignment: .leading, spacing: 5) {
             HStack(alignment: .center, spacing: 8) {
-                if showsCharacterBackground {
-                    Text(allDone ? "\(characterName)：やったね！" : "\(characterName)：\(bearDailyPhrase)")
+                if showPhrase {
+                    Text(allDone ? "やったね！" : bearDailyPhrase)
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(ink)
                         .lineLimit(1)
@@ -1994,7 +2000,7 @@ struct ContentView: View {
                         .contentShape(Rectangle())
                         .onTapGesture { showingPhrasePopup = true }
                         .popover(isPresented: $showingPhrasePopup) {
-                            Text(allDone ? "\(characterName)：やったね！" : "\(characterName)：\(bearDailyPhrase)")
+                            Text(allDone ? "やったね！" : bearDailyPhrase)
                                 .font(.body)
                                 .padding(16)
                                 .frame(maxWidth: 300)
@@ -2008,6 +2014,7 @@ struct ContentView: View {
                         .accessibilityHint("タップで全文表示")
                 }
                 Spacer(minLength: 0)
+                if showDoneProgress {
                 Text(targets.isEmpty ? "今日の対象なし" : "\(done)/\(targets.count) 済み")
                     .font(.caption.weight(.bold))
                     .foregroundStyle(ink)
@@ -2020,14 +2027,16 @@ struct ContentView: View {
                         .padding(.horizontal, 7).padding(.vertical, 3)
                         .background(Color.yellow.opacity(0.75), in: Capsule())
                 }
+                }
                 sequenceButtons
-                if allDone {
+                if showDoneProgress && allDone {
                     Label("済", systemImage: "pawprint.fill")
                         .font(.caption.weight(.bold))
                         .foregroundStyle(Color.red.opacity(0.85))
                         .rotationEffect(.degrees(-8))
                 }
             }
+            if showProgressBar {
             GeometryReader { geo in
                 ZStack(alignment: .leading) {
                     Capsule().fill(isDarkAppearance ? Color.white.opacity(0.30) : Color.white.opacity(0.92)).frame(height: 9)
@@ -2042,6 +2051,7 @@ struct ContentView: View {
                 .frame(height: 24)
             }
             .frame(height: 24)
+            }
         }
         .padding(.horizontal, 14)
         .padding(.top, 6)
@@ -3202,6 +3212,7 @@ struct ShareSheet: UIViewControllerRepresentable {
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("5.23", ["一言と進捗の表示を切り替えられるようにしました。"]),
         ("5.22", ["一言をタップで全文表示できるようにしました。"]),
         ("5.21", ["サイト一覧の任意表示を見やすくしました。"]),
         ("5.20", ["サイト一覧の表示を詰めました。"]),
