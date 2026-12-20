@@ -19,19 +19,19 @@
       "tintColor": "14B8A6",
       "version": "5.28",
       "buildVersion": "83",
-      "versionDate": "2026-12-20T07:35:49Z",
+      "versionDate": "2026-12-20T07:42:10Z",
       "versionDescription": "毎日ちょっとずつ 5.28",
       "downloadURL": "https://github.com/ya-builds/hello-ios-app/releases/download/v5.28/HelloApp.ipa",
-      "size": 3180137,
+      "size": 3180138,
       "versions": [
         {
           "version": "5.28",
           "buildVersion": "83",
-          "date": "2026-12-20T07:35:49Z",
+          "date": "2026-12-20T07:42:10Z",
           "localizedDescription": "毎日ちょっとずつ 5.28",
           "downloadURL": "https://github.com/ya-builds/hello-ios-app/releases/download/v5.28/HelloApp.ipa",
-          "size": 3180137,
-          "sha256": "e525643b396720592abb939947b0ddcaee8d96d89559ea67fc8b828faec0ff53",
+          "size": 3180138,
+          "sha256": "23085eb3f9ae76d7775b9c478dd8add98ae3cd69ab3970eea61aeee90f852985",
           "minOSVersion": "17.0"
         }
       ],
