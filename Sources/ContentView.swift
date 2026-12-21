@@ -1859,6 +1859,13 @@ struct ContentView: View {
                 Label("マニュアル", systemImage: "book")
             }
         }
+        Section("署名更新") {
+            HStack {
+                TextField("ショートカット名", text: $reminderStore.shortcutName)
+                Button("実行") { reminderStore.runShortcut() }
+                    .disabled(reminderStore.shortcutName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+        }
         Section("その他") {
             Button { browserSession.clearOpened() } label: { Label("開いたサイトを全部閉じる（\(browserSession.openedIDs.count)件）", systemImage: "xmark.circle") }
                 .disabled(browserSession.openedIDs.isEmpty)
@@ -3584,6 +3591,7 @@ struct ShareSheet: UIViewControllerRepresentable {
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("6.2", ["設定から署名更新ショートカットを実行できるようにしました。"]),
         ("6.1", ["勉強サイトのリンクを新しい住所へ移し、登録済みのリンクも自動で差し替えるようにしました。"]),
         ("6.0", ["かわいいキャラクター・アイテム・アイコンを増やし、解放されたら設定アイコンに赤いポッチが出るようにしました。済みにした瞬間の演出、背景画像、下に引っ張って更新、更新対象から外す設定も追加しました。挨拶の時間帯やタグ欄の動きなども直しました。"]),
         ("5.31", ["バッジをなしにできるようにしました。"]),
