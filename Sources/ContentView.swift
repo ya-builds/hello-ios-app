@@ -2993,11 +2993,19 @@ struct ContentView: View {
             pendingIndividualCheckIDs.insert(item.id)
             successfulCheckIDs.remove(item.id)
         }
+        let isNovel = novelStore.isNovel(item)
+        if isNovel {
+            // Keep the spinner going until the next-episode check ends.
+            browserSession.retainChecking(item.id)
+        }
         browserSession.check(item, globalCheckTiming: globalCheckTiming) { id, date in
             handleChecked(id, at: date)
         }
-        if novelStore.isNovel(item) {
-            Task { await novelStore.checkNextEpisode(item) }
+        if isNovel {
+            Task {
+                await novelStore.checkNextEpisode(item)
+                browserSession.releaseChecking(item.id)
+            }
         }
     }
 
@@ -5296,6 +5304,9 @@ final class BrowserSession: ObservableObject {
     @Published private(set) var openedIDs: [UUID] = [] { didSet { saveOpened() } }
     @Published var currentID: UUID? { didSet { saveOpened() } }
     @Published private(set) var checkingIDs: Set<UUID> = []
+    /// Extra work (e.g. novel next-episode check) that keeps the
+    /// checking spinner going until it finishes.
+    private var checkRetainCounts: [UUID: Int] = [:]
     private var pages: [UUID: WebPage] = [:]
     private var checkingPages: [UUID: WebPage] = [:]
     private let maxOpened = 5
@@ -5341,11 +5352,32 @@ final class BrowserSession: ObservableObject {
         }
     }
 
+    func retainChecking(_ id: UUID) {
+        checkRetainCounts[id, default: 0] += 1
+        checkingIDs.insert(id)
+    }
+
+    func releaseChecking(_ id: UUID) {
+        let remaining = (checkRetainCounts[id] ?? 0) - 1
+        if remaining > 0 {
+            checkRetainCounts[id] = remaining
+        } else {
+            checkRetainCounts[id] = nil
+            checkingIDs.remove(id)
+        }
+    }
+
+    private func finishChecking(_ id: UUID) {
+        if (checkRetainCounts[id] ?? 0) <= 0 {
+            checkingIDs.remove(id)
+        }
+    }
+
     func check(_ item: LinkItem, globalCheckTiming: CheckTiming, onChecked: @escaping (UUID, Date) -> Void) {
         checkingIDs.insert(item.id)
         Task { @MainActor [weak self] in
             try? await Task.sleep(for: .seconds(30))
-            self?.checkingIDs.remove(item.id)
+            self?.finishChecking(item.id)
             self?.checkingPages[item.id] = nil
         }
         if let page = pages[item.id] {
@@ -5355,10 +5387,10 @@ final class BrowserSession: ObservableObject {
         let timing = item.isUpdateExcludedSite ? .manual : (item.checkTiming.flatMap(CheckTiming.init(rawValue:)) ?? globalCheckTiming)
         let page = WebPage(item: item, timing: timing, isWiFi: isWiFi, initialURL: item.url, onChecked: { [weak self] id, date in
             onChecked(id, date)
-            self?.checkingIDs.remove(id)
+            self?.finishChecking(id)
             self?.checkingPages[id] = nil
         }, onCheckEnded: { [weak self] id in
-            self?.checkingIDs.remove(id)
+            self?.finishChecking(id)
             self?.checkingPages[id] = nil
         })
         checkingPages[item.id] = page
@@ -5385,9 +5417,9 @@ final class BrowserSession: ObservableObject {
         }
         let page = WebPage(item: item, timing: timing, isWiFi: isWiFi, globalPageZoom: globalPageZoom, initialURL: NovelStore.shared.resumeURL(for: item) ?? item.url, onChecked: { [weak self] id, date in
             onChecked(id, date)
-            self?.checkingIDs.remove(id)
+            self?.finishChecking(id)
         }, onCheckEnded: { [weak self] id in
-            self?.checkingIDs.remove(id)
+            self?.finishChecking(id)
         })
         pages[item.id] = page
         return page
