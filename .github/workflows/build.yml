@@ -8,7 +8,7 @@ on:
         type: choice
         options:
           - github
-          - mac
+          - mac-mini-m2
         default: github
   push:
     branches: [main]
@@ -20,7 +20,7 @@ permissions:
 
 jobs:
   build:
-    runs-on: ${{ fromJSON(inputs.runner == 'mac' && '["self-hosted", "macOS", "ARM64"]' || '["macos-latest"]') }}
+    runs-on: ${{ fromJSON(inputs.runner == 'mac-mini-m2' && '["self-hosted", "macOS", "ARM64"]' || '["macos-latest"]') }}
     steps:
       - name: Add Homebrew to PATH
         run: echo "/opt/homebrew/bin" >> "$GITHUB_PATH"
