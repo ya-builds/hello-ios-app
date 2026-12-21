@@ -152,6 +152,17 @@ final class LinkStore: ObservableObject {
             UserDefaults.standard.set(true, forKey: seededKey)
             save()
         }
+        // Migrate registered study sites from the former Muse public URLs
+        // to GitHub Pages. Exact-match only, so user-changed URLs and all
+        // other registration data are preserved; safe to run every launch.
+        var migratedStudySiteURLs = false
+        for index in items.indices {
+            if let newURL = Self.studySiteURLMigrations[items[index].urlString] {
+                items[index].urlString = newURL
+                migratedStudySiteURLs = true
+            }
+        }
+        if migratedStudySiteURLs { save() }
         // Rename the former default tag, merging into ナレッジ if it exists.
         if categories.contains("活用術ナレッジ") || items.contains(where: { $0.tagNames.contains("活用術ナレッジ") }) {
             renameCategory("活用術ナレッジ", to: "ナレッジ")
@@ -243,17 +254,28 @@ final class LinkStore: ObservableObject {
         }
     }
 
+    static let studySiteURLMigrations: [String: String] = [
+        "https://muse.ai/s/ipaguo-qu-wen-db-pm-xnxv6xtb0yvxr63/IMl9ld2DcmHlQfmlK5xYA7dqdYmCarNwMjqCyEopaCM": "https://ya-builds.github.io/study-sites/ipa/",
+        "https://muse.ai/s/gong-tong-tesutoqing-bao-1ri-1wen-yt6xt9u7qxm84/xx_RfN9mDUz5Tseu47GXBUSI656j7QFwxxDGweEjQ9g": "https://ya-builds.github.io/study-sites/kyotsu/",
+        "https://muse.ai/s/an-ji-kado-pxh6xtysxuxnxxxxxv/zidCAMMK_hL-7ByG6H20G56vYpqBgBUPZR-CtSzIGmA": "https://ya-builds.github.io/study-sites/anki/",
+        "https://muse.ai/s/ying-zuo-wen-lian-xi-xzb6xtxat6velxr/Kb33hESXUIzt_TZvnzYhaRBVsovs8B9ch2XfN-XX9AU": "https://ya-builds.github.io/study-sites/eisakubun/",
+        "https://muse.ai/s/shi-shi-kuizu-ue6xuxt8xxsxrxks/akYs6Wv5ys5ZBe-ERg8vJTRmHfBZxABqE0w1A_MjOWo": "https://ya-builds.github.io/study-sites/jiji/",
+        "https://muse.ai/s/mei-ri-za-xue-cxg6xuxtexyxafsxk/sYgTQPF27hf09RysbMYMBPYekgL7jDfK4V0RWNJHj2U": "https://ya-builds.github.io/study-sites/zatsugaku/",
+        "https://muse.ai/s/kotowaza-si-zi-shou-yu-xaxt6xuxtgxz8oxb8/UHMnbzckFy7G5abUSP0OWslQGiYZeNv4c-AqkNZUIUs": "https://ya-builds.github.io/study-sites/kotowaza/",
+        "https://muse.ai/s/zhao-kan-nohuo-yong-shu-naretuzi-xap6xvixlfzxcyu/R9w-C6k_QIHtcrzohU2uQlyImpRGzCy4GZ_Qa3ea3yI": "https://ya-builds.github.io/study-sites/knowledge/",
+    ]
+
     static let defaults: [LinkItem] = [
-        LinkItem(title: "IPA過去問 PM・DB", urlString: "https://muse.ai/s/ipaguo-qu-wen-db-pm-xnxv6xtb0yvxr63/IMl9ld2DcmHlQfmlK5xYA7dqdYmCarNwMjqCyEopaCM"),
-        LinkItem(title: "共通テスト朝トレ 10教科", urlString: "https://muse.ai/s/gong-tong-tesutoqing-bao-1ri-1wen-yt6xt9u7qxm84/xx_RfN9mDUz5Tseu47GXBUSI656j7QFwxxDGweEjQ9g"),
-        LinkItem(title: "暗記カード", urlString: "https://muse.ai/s/an-ji-kado-pxh6xtysxuxnxxxxxv/zidCAMMK_hL-7ByG6H20G56vYpqBgBUPZR-CtSzIGmA"),
-        LinkItem(title: "英作文練習", urlString: "https://muse.ai/s/ying-zuo-wen-lian-xi-xzb6xtxat6velxr/Kb33hESXUIzt_TZvnzYhaRBVsovs8B9ch2XfN-XX9AU")
+        LinkItem(title: "IPA過去問 PM・DB", urlString: "https://ya-builds.github.io/study-sites/ipa/"),
+        LinkItem(title: "共通テスト朝トレ 10教科", urlString: "https://ya-builds.github.io/study-sites/kyotsu/"),
+        LinkItem(title: "暗記カード", urlString: "https://ya-builds.github.io/study-sites/anki/"),
+        LinkItem(title: "英作文練習", urlString: "https://ya-builds.github.io/study-sites/eisakubun/")
     ] + extraDefaults + gameDefaults + knowledgeDefaults
 
     static let extraDefaults: [LinkItem] = [
-        LinkItem(title: "時事クイズ", urlString: "https://muse.ai/s/shi-shi-kuizu-ue6xuxt8xxsxrxks/akYs6Wv5ys5ZBe-ERg8vJTRmHfBZxABqE0w1A_MjOWo", category: "勉強", tags: ["勉強"]),
-        LinkItem(title: "毎日雑学", urlString: "https://muse.ai/s/mei-ri-za-xue-cxg6xuxtexyxafsxk/sYgTQPF27hf09RysbMYMBPYekgL7jDfK4V0RWNJHj2U", category: "勉強", tags: ["勉強"], isOptional: true),
-        LinkItem(title: "ことわざ・四字熟語", urlString: "https://muse.ai/s/kotowaza-si-zi-shou-yu-xaxt6xuxtgxz8oxb8/UHMnbzckFy7G5abUSP0OWslQGiYZeNv4c-AqkNZUIUs", category: "勉強", tags: ["勉強"], isOptional: true)
+        LinkItem(title: "時事クイズ", urlString: "https://ya-builds.github.io/study-sites/jiji/", category: "勉強", tags: ["勉強"]),
+        LinkItem(title: "毎日雑学", urlString: "https://ya-builds.github.io/study-sites/zatsugaku/", category: "勉強", tags: ["勉強"], isOptional: true),
+        LinkItem(title: "ことわざ・四字熟語", urlString: "https://ya-builds.github.io/study-sites/kotowaza/", category: "勉強", tags: ["勉強"], isOptional: true)
     ]
 
     static let gameDefaults: [LinkItem] = [
@@ -262,7 +284,7 @@ final class LinkStore: ObservableObject {
     ]
 
     static let knowledgeDefaults: [LinkItem] = [
-        LinkItem(title: "活用術ナレッジ", urlString: "https://muse.ai/s/zhao-kan-nohuo-yong-shu-naretuzi-xap6xvixlfzxcyu/R9w-C6k_QIHtcrzohU2uQlyImpRGzCy4GZ_Qa3ea3yI", category: "ナレッジ", tags: ["ナレッジ"], isOptional: true)
+        LinkItem(title: "活用術ナレッジ", urlString: "https://ya-builds.github.io/study-sites/knowledge/", category: "ナレッジ", tags: ["ナレッジ"], isOptional: true)
     ]
 
     var sortedItems: [LinkItem] {
@@ -3562,6 +3584,7 @@ struct ShareSheet: UIViewControllerRepresentable {
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("6.1", ["勉強サイトのリンクを新しい住所へ移し、登録済みのリンクも自動で差し替えるようにしました。"]),
         ("6.0", ["かわいいキャラクター・アイテム・アイコンを増やし、解放されたら設定アイコンに赤いポッチが出るようにしました。済みにした瞬間の演出、背景画像、下に引っ張って更新、更新対象から外す設定も追加しました。挨拶の時間帯やタグ欄の動きなども直しました。"]),
         ("5.31", ["バッジをなしにできるようにしました。"]),
         ("5.30", ["バッジの数を選べるようにしました。"]),
