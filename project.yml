@@ -16,7 +16,7 @@ targets:
         basedOnDependencyAnalysis: false
         script: |
           set -e
-          for name in WhiteBear PawIcon BookStarIcon CheckIcon MaiIcon; do
+          for name in WhiteBear PawIcon BookStarIcon CheckIcon MaiIcon HeartPawIcon RibbonStarIcon PuddingIcon; do
             DIR="Sources/Assets.xcassets/$name.appiconset"
             python3 -c "import base64,pathlib,sys; name=sys.argv[1]; pathlib.Path(f'Sources/Assets.xcassets/{name}.appiconset/{name}-1024.png').write_bytes(base64.b64decode(pathlib.Path(f'icon/{name}-1024.png.b64').read_text()))" "$name"
             for spec in "40 20@2x" "60 20@3x" "58 29@2x" "87 29@3x" "80 40@2x" "120 40@3x" "120 60@2x" "180 60@3x"; do
@@ -31,7 +31,7 @@ targets:
           set -e
           export DEST="$TARGET_BUILD_DIR/$UNLOCALIZED_RESOURCES_FOLDER_PATH"
           mkdir -p "$DEST"
-          for name in WhiteBear PawIcon BookStarIcon CheckIcon MaiIcon; do
+          for name in WhiteBear PawIcon BookStarIcon CheckIcon MaiIcon HeartPawIcon RibbonStarIcon PuddingIcon; do
             python3 -c "import base64,pathlib,os,sys; name=sys.argv[1]; pathlib.Path(os.environ['DEST'],f'{name}-1024.png').write_bytes(base64.b64decode(pathlib.Path(f'icon/{name}-1024.png.b64').read_text()))" "$name"
             sips -z 120 120 "$DEST/$name-1024.png" --out "$DEST/${name}60x60@2x.png" >/dev/null
             sips -z 180 180 "$DEST/$name-1024.png" --out "$DEST/${name}60x60@3x.png" >/dev/null
@@ -43,8 +43,8 @@ targets:
       path: Sources/Info.plist
       properties:
         CFBundleDisplayName: 毎日ちょっとずつ
-        CFBundleShortVersionString: "5.31"
-        CFBundleVersion: "86"
+        CFBundleShortVersionString: "6.0"
+        CFBundleVersion: "87"
         UILaunchStoryboardName: ""
         UIApplicationSceneManifest:
           UIApplicationSupportsMultipleScenes: false
@@ -81,14 +81,29 @@ targets:
                 - MaiIcon60x60
               CFBundleIconName: MaiIcon
               UIPrerenderedIcon: false
+            HeartPawIcon:
+              CFBundleIconFiles:
+                - HeartPawIcon60x60
+              CFBundleIconName: HeartPawIcon
+              UIPrerenderedIcon: false
+            RibbonStarIcon:
+              CFBundleIconFiles:
+                - RibbonStarIcon60x60
+              CFBundleIconName: RibbonStarIcon
+              UIPrerenderedIcon: false
+            PuddingIcon:
+              CFBundleIconFiles:
+                - PuddingIcon60x60
+              CFBundleIconName: PuddingIcon
+              UIPrerenderedIcon: false
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.example.helloapp
         TARGETED_DEVICE_FAMILY: "1,2"
         SWIFT_VERSION: "5.0"
-        MARKETING_VERSION: "5.31"
-        CURRENT_PROJECT_VERSION: "86"
+        MARKETING_VERSION: "6.0"
+        CURRENT_PROJECT_VERSION: "87"
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
-        ASSETCATALOG_COMPILER_ALTERNATE_APPICON_NAMES: "WhiteBear PawIcon BookStarIcon CheckIcon MaiIcon"
+        ASSETCATALOG_COMPILER_ALTERNATE_APPICON_NAMES: "WhiteBear PawIcon BookStarIcon CheckIcon MaiIcon HeartPawIcon RibbonStarIcon PuddingIcon"
         ASSETCATALOG_COMPILER_INCLUDE_ALL_APPICON_ASSETS: "YES"
         ENABLE_USER_SCRIPT_SANDBOXING: "NO"

@@ -23,8 +23,9 @@ struct LinkItem: Identifiable, Codable, Equatable {
     var doneAt: Date?
     var skippedAt: Date?
     var isOptional: Bool?
+    var isUpdateExcluded: Bool?
 
-    init(id: UUID = UUID(), title: String, urlString: String, isPinned: Bool = false, lastOpenedAt: Date? = nil, category: String? = "勉強", tags: [String]? = nil, checkTiming: String? = nil, lastCheckedAt: Date? = nil, pageZoom: Double? = nil, memo: String? = nil, isLinkBroken: Bool? = nil, createdAt: Date? = nil, isArchived: Bool? = nil, doneAt: Date? = nil, skippedAt: Date? = nil, isOptional: Bool? = nil) {
+    init(id: UUID = UUID(), title: String, urlString: String, isPinned: Bool = false, lastOpenedAt: Date? = nil, category: String? = "勉強", tags: [String]? = nil, checkTiming: String? = nil, lastCheckedAt: Date? = nil, pageZoom: Double? = nil, memo: String? = nil, isLinkBroken: Bool? = nil, createdAt: Date? = nil, isArchived: Bool? = nil, doneAt: Date? = nil, skippedAt: Date? = nil, isOptional: Bool? = nil, isUpdateExcluded: Bool? = nil) {
         self.id = id
         self.title = title
         self.urlString = urlString
@@ -42,6 +43,7 @@ struct LinkItem: Identifiable, Codable, Equatable {
         self.doneAt = doneAt
         self.skippedAt = skippedAt
         self.isOptional = isOptional
+        self.isUpdateExcluded = isUpdateExcluded
     }
 
     var tagNames: [String] {
@@ -58,6 +60,7 @@ struct LinkItem: Identifiable, Codable, Equatable {
     var isDoneToday: Bool { doneAt.map { Calendar.current.isDateInToday($0) } ?? false }
     var isSkippedToday: Bool { skippedAt.map { Calendar.current.isDateInToday($0) } ?? false }
     var isOptionalSite: Bool { isOptional == true }
+    var isUpdateExcludedSite: Bool { isUpdateExcluded == true }
 
     var url: URL? { URL(string: urlString) }
     var host: String { url?.host ?? urlString }
@@ -370,6 +373,11 @@ final class LinkStore: ObservableObject {
         items[index].isOptional = optional
     }
 
+    func setUpdateExcluded(_ item: LinkItem, _ excluded: Bool) {
+        guard let index = items.firstIndex(where: { $0.id == item.id }) else { return }
+        items[index].isUpdateExcluded = excluded
+    }
+
     func upsert(_ item: LinkItem) {
         item.tagNames.forEach(addCategory)
         if let index = items.firstIndex(where: { $0.id == item.id }) {
@@ -585,6 +593,14 @@ struct ContentView: View {
     @AppStorage("pocketLink.showPhrase") private var showPhrase = true
     @AppStorage("pocketLink.showDoneProgress") private var showDoneProgress = true
     @AppStorage("pocketLink.showProgressBar") private var showProgressBar = true
+    @AppStorage("pocketLink.seenUnlockIDs") private var seenUnlockIDsRaw = ""
+    @AppStorage("pocketLink.unseenUnlockIDs") private var unseenUnlockIDsRaw = ""
+    @AppStorage("pocketLink.customBackgroundEnabled") private var customBackgroundEnabled = false
+    @AppStorage("pocketLink.customBackgroundMode") private var customBackgroundModeRaw = "fill"
+    @AppStorage("pocketLink.customBackgroundScale") private var customBackgroundScale = 1.0
+    @AppStorage("pocketLink.customBackgroundOffsetX") private var customBackgroundOffsetX = 0.0
+    @AppStorage("pocketLink.customBackgroundOffsetY") private var customBackgroundOffsetY = 0.0
+    @AppStorage("pocketLink.customBackgroundVersion") private var customBackgroundVersion = 0
     @Environment(\.colorScheme) private var systemColorScheme
     @Environment(\.scenePhase) private var scenePhase
     @State private var pendingIndividualCheckIDs: Set<UUID> = []
@@ -636,9 +652,14 @@ struct ContentView: View {
     @State private var showingCharacter = false
     @State private var bearNameText = ""
     @State private var bearBounce = false
-    @State private var previewSleeping = false
     @State private var iconRefreshToken = 0
     @State private var previousDoneCount: Int?
+    @State private var previousDoneIDs: Set<UUID>?
+    @State private var rewardPhrase: String?
+    @State private var rewardDecorationSymbol = "heart.fill"
+    @State private var rewardToken = UUID()
+    @State private var characterSpeech: String?
+    @State private var characterSpeechToken = UUID()
 
     private var displayMode: DisplayMode {
         DisplayMode(rawValue: displayModeRaw) ?? .list
@@ -721,7 +742,16 @@ struct ContentView: View {
     private var mainView: some View {
         NavigationStack {
             ZStack {
-                if showsCharacterBackground {
+                if customBackgroundEnabled, let customImage = customBackgroundImage {
+                    CustomBackgroundView(image: customImage, mode: customBackgroundModeRaw, scale: customBackgroundScale, offsetX: customBackgroundOffsetX, offsetY: customBackgroundOffsetY)
+                        .ignoresSafeArea()
+                    if showsCharacterBackground {
+                        RoomBackground(themeColor: themeColor, room: headerRoomProgress, fullScreen: true)
+                            .opacity(roomBackgroundModeRaw == "light" ? 0.18 : 0.34)
+                            .ignoresSafeArea()
+                        backgroundCharacter
+                    }
+                } else if showsCharacterBackground {
                     RoomBackground(themeColor: themeColor, room: headerRoomProgress, fullScreen: true)
                         .ignoresSafeArea()
                     if roomBackgroundModeRaw == "light" {
@@ -756,6 +786,25 @@ struct ContentView: View {
                 }
                 }
                 }
+                VStack {
+                    Spacer()
+                    HStack(alignment: .bottom) {
+                        TodayDecorationsView(count: todayDecorationCount)
+                        Spacer()
+                    }
+                    .padding(.leading, 14)
+                    .padding(.bottom, 74)
+                }
+                .allowsHitTesting(false)
+                if showsCharacterBackground {
+                    characterTapAndSpeechOverlay
+                }
+                if let rewardPhrase {
+                    RewardBurstView(phrase: rewardPhrase, decorationSymbol: rewardDecorationSymbol)
+                        .padding(.bottom, 120)
+                        .allowsHitTesting(false)
+                        .transition(.scale.combined(with: .opacity))
+                }
             }
             .safeAreaInset(edge: .bottom) {
                 searchRow
@@ -767,7 +816,7 @@ struct ContentView: View {
             .navigationTitle("毎日ちょっとずつ")
             .navigationBarTitleDisplayMode(.inline)
             .tint(themeColor)
-            .fontDesign(fontStyleRaw == "rounded" ? .rounded : (fontStyleRaw == "serif" ? .serif : .default))
+            .fontDesign((fontStyleRaw == "rounded" || fontStyleRaw == "soft") ? .rounded : (fontStyleRaw == "serif" ? .serif : .default))
             .dynamicTypeSize(fontStyleRaw == "large" ? .xLarge : .large)
             .onAppear {
                 migrateCharacterBackgroundLinkage()
@@ -780,6 +829,8 @@ struct ContentView: View {
                 }
                 loadDayRecords()
                 saveTodayRecord()
+                refreshUnlockNotice()
+                previousDoneIDs = Set(store.items.filter(\.isDoneToday).map(\.id))
                 wasAllDone = isAllBadgeTargetsDone
                 openPendingLinkIfNeeded()
                 Task { await prefetchOnWiFi() }
@@ -822,10 +873,20 @@ struct ContentView: View {
                     Task { await prefetchOnWiFi() }
                 }
             }
-            .onChange(of: store.items) { _, _ in
+            .onChange(of: store.items) { _, newItems in
                 updateBadge()
                 saveTodayRecord()
                 checkCompletionToast()
+                handleDoneReward(newItems: newItems)
+                refreshUnlockNotice()
+            }
+            .onChange(of: headerRoomProgress) { _, _ in
+                refreshUnlockNotice()
+            }
+            .onChange(of: settingsTab) { oldTab, newTab in
+                if oldTab != newTab {
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                }
             }
             .onChange(of: badgeTarget) { _, _ in
                 updateBadge()
@@ -914,16 +975,25 @@ struct ContentView: View {
                             ForEach(CheckTiming.allCases) { timing in Text(timing.label).tag(timing.rawValue) }
                         }
                         .tint(.primary)
-                        Button { browserSession.clearOpened() } label: { Label("開いたサイトを全部閉じる", systemImage: "xmark.circle") }
+                        Button { browserSession.clearOpened() } label: { Label("開いたサイトを全部閉じる（\(browserSession.openedIDs.count)件）", systemImage: "xmark.circle") }
                             .disabled(browserSession.openedIDs.isEmpty)
                     } label: {
                         Image(systemName: "bolt.circle")
                     }
                     .accessibilityLabel("クイック操作")
                     Button { settingsTab = 0; showingSettings = true } label: {
-                        Image(systemName: "gearshape")
+                        ZStack(alignment: .topTrailing) {
+                            Image(systemName: "gearshape")
+                            if !unseenUnlockIDs.isEmpty {
+                                Circle()
+                                    .fill(Color.red)
+                                    .frame(width: 9, height: 9)
+                                    .overlay(Circle().stroke(Color(.systemBackground), lineWidth: 1.5))
+                                    .offset(x: 5, y: -5)
+                            }
+                        }
                     }
-                    .accessibilityLabel("設定")
+                    .accessibilityLabel(unseenUnlockIDs.isEmpty ? "設定" : "設定、新しく解放されたものがあります")
                 }
                 }
 
@@ -1100,6 +1170,10 @@ struct ContentView: View {
         case "rabbit": return "うさぎ"
         case "penguin": return "ペンギン"
         case "bird": return "ことり"
+        case "panda": return "ぱんだ"
+        case "hamster": return "はむすたー"
+        case "sheep": return "ひつじ"
+        case "frog": return "かえる"
         default: return "くま"
         }
     }
@@ -1123,6 +1197,8 @@ struct ContentView: View {
         switch characterRaw {
         case "bird": return "bird.fill"
         case "penguin": return "snowflake"
+        case "frog": return "leaf.fill"
+        case "sheep": return "cloud.fill"
         default: return "pawprint.fill"
         }
     }
@@ -1153,6 +1229,10 @@ struct ContentView: View {
         case "mint": return Color(red: 0.45, green: 0.85, blue: 0.70)
         case "lavender": return Color(red: 0.70, green: 0.62, blue: 0.95)
         case "pastelYellow": return Color(red: 0.95, green: 0.80, blue: 0.35)
+        case "strawberry": return Color(red: 0.94, green: 0.38, blue: 0.52)
+        case "skySoda": return Color(red: 0.30, green: 0.72, blue: 0.92)
+        case "cocoa": return Color(red: 0.55, green: 0.36, blue: 0.24)
+        case "grapeSoda": return Color(red: 0.58, green: 0.42, blue: 0.88)
         default: return .teal
         }
     }
@@ -1260,6 +1340,9 @@ struct ContentView: View {
         case "pink": return .pink
         case "blue": return .blue
         case "yellow": return .yellow
+        case "lavender": return Color(red: 0.72, green: 0.62, blue: 0.95)
+        case "mint": return Color(red: 0.45, green: 0.85, blue: 0.70)
+        case "strawberry": return Color(red: 0.98, green: 0.62, blue: 0.72)
         default: return themeColor
         }
     }
@@ -1313,6 +1396,11 @@ struct ContentView: View {
 
     private var displaySettingsForm: some View {
     Form {
+        if !unseenUnlockIDs.isEmpty {
+            Section {
+                UnlockNoticeView(unseenIDs: unseenUnlockIDs) { confirmUnlockNotice() }
+            }
+        }
         displayBasicSection
     }
     }
@@ -1599,7 +1687,8 @@ struct ContentView: View {
         let base = store.items.filter { item in
             item.isArchived != true &&
             (siteTimingFilterRaw == "all" ||
-             (item.checkTiming.flatMap(CheckTiming.init(rawValue:)) ?? globalCheckTiming).rawValue == siteTimingFilterRaw)
+             (siteTimingFilterRaw == "excluded" ? item.isUpdateExcludedSite :
+              (!item.isUpdateExcludedSite && (item.checkTiming.flatMap(CheckTiming.init(rawValue:)) ?? globalCheckTiming).rawValue == siteTimingFilterRaw)))
         }
         switch siteSettingsSortRaw {
         case "added":
@@ -1642,7 +1731,7 @@ struct ContentView: View {
 
     private var uncheckedTodayItems: [LinkItem] {
         store.items.filter {
-            $0.isArchived != true &&
+            $0.isArchived != true && !$0.isUpdateExcludedSite &&
             !($0.lastCheckedAt.map { Calendar.current.isDateInToday($0) } ?? false)
         }
     }
@@ -1668,7 +1757,8 @@ struct ContentView: View {
                     globalTimingLabel: globalCheckTiming.label,
                     onTiming: { store.setCheckTiming(item.id, timing: $0) },
                     onZoom: { store.setZoom(item.id, zoom: $0) },
-                    onOptional: { store.setOptional(item, $0) }
+                    onOptional: { store.setOptional(item, $0) },
+                    onUpdateExcluded: { store.setUpdateExcluded(item, $0) }
                 )
             }
         } header: {
@@ -1696,6 +1786,7 @@ struct ContentView: View {
                     Picker("更新タイミング", selection: $siteTimingFilterRaw) {
                         Text("すべて").tag("all")
                         ForEach(CheckTiming.allCases) { timing in Text(timing.label).tag(timing.rawValue) }
+                        Text("更新対象外").tag("excluded")
                     }
                     .tint(.primary)
                 } label: {
@@ -1736,7 +1827,7 @@ struct ContentView: View {
             }
         }
         Section("その他") {
-            Button { browserSession.clearOpened() } label: { Label("開いたサイトを全部閉じる", systemImage: "xmark.circle") }
+            Button { browserSession.clearOpened() } label: { Label("開いたサイトを全部閉じる（\(browserSession.openedIDs.count)件）", systemImage: "xmark.circle") }
                 .disabled(browserSession.openedIDs.isEmpty)
             Button { Task { await updateWebsiteDataSize() } } label: { Label("Webサイトデータ 約\(websiteDataSizeText)", systemImage: "internaldrive") }
             Button(role: .destructive) { clearWebCache() } label: { Label("キャッシュ掃除", systemImage: "trash") }
@@ -1807,7 +1898,7 @@ struct ContentView: View {
                             .padding(12)
                         } else {
                             HStack(alignment: .bottom, spacing: 12) {
-                                CharacterPortrait(themeColor: themeColor, happy: true, accessory: bearAccessory, scarfColor: bearScarfColor, sleeping: previewSleeping, character: characterRaw, size: characterDisplayModeRaw == "small" ? 72 : 118)
+                                CharacterPortrait(themeColor: themeColor, happy: true, accessory: bearAccessory, scarfColor: bearScarfColor, sleeping: false, character: characterRaw, size: characterDisplayModeRaw == "small" ? 72 : 118)
                                 VStack(alignment: .leading, spacing: 4) {
                                     Text(characterName).font(.headline).foregroundStyle(isDarkAppearance ? Color(red: 0.96, green: 0.90, blue: 0.80) : Color(red: 0.30, green: 0.20, blue: 0.12))
                                     Text(bearDailyPhrase).font(.caption).foregroundStyle(isDarkAppearance ? Color(red: 0.88, green: 0.80, blue: 0.68) : Color(red: 0.38, green: 0.28, blue: 0.18))
@@ -1828,19 +1919,27 @@ struct ContentView: View {
                         Text("表示しない").tag("hidden")
                     }
                     .pickerStyle(.segmented)
-                    Picker("プレビューの姿", selection: $previewSleeping) {
-                        Text("通常").tag(false)
-                        Text("ごろごろ").tag(true)
-                    }
-                    .pickerStyle(.segmented)
-                    .disabled(!showsCharacterBackground)
-                    .opacity(showsCharacterBackground ? 1 : 0.4)
                     Picker("部屋の背景", selection: roomBackgroundBinding) {
                         Text("しっかり").tag("strong")
                         Text("うすく").tag("light")
                         Text("なし").tag("none")
                     }
                     .pickerStyle(.segmented)
+                }
+                if !unseenUnlockIDs.isEmpty {
+                    Section {
+                        UnlockNoticeView(unseenIDs: unseenUnlockIDs) { confirmUnlockNotice() }
+                    }
+                }
+                Section("背景画像") {
+                    CustomBackgroundSettingsView(
+                        enabled: $customBackgroundEnabled,
+                        mode: $customBackgroundModeRaw,
+                        scale: $customBackgroundScale,
+                        offsetX: $customBackgroundOffsetX,
+                        offsetY: $customBackgroundOffsetY,
+                        version: $customBackgroundVersion
+                    )
                 }
                 Section {
                     HStack(spacing: 8) {
@@ -1908,7 +2007,12 @@ struct ContentView: View {
         ("season", "小物：季節に合わせる", 0),
         ("flower", "小物：花", 3),
         ("hat", "小物：帽子", 7),
+        ("ribbon", "小物：リボン", 10),
         ("scarf", "小物：マフラー", 14),
+        ("starPin", "小物：ほしピン", 17),
+        ("glasses", "小物：まるメガネ", 24),
+        ("bag", "小物：ミニバッグ", 31),
+        ("flowerCrown", "小物：花かんむり", 38),
         ("none", "小物：なし", 0)
     ]
     static let scarfColorOptions: [(id: String, title: String, requiredStamps: Int)] = [
@@ -1916,7 +2020,10 @@ struct ContentView: View {
         ("red", "マフラー色：赤", 0),
         ("pink", "マフラー色：ピンク", 3),
         ("blue", "マフラー色：青", 7),
-        ("yellow", "マフラー色：黄色", 14)
+        ("yellow", "マフラー色：黄色", 14),
+        ("lavender", "マフラー色：ラベンダー", 21),
+        ("mint", "マフラー色：ミント", 28),
+        ("strawberry", "マフラー色：いちごミルク", 35)
     ]
     static let themeColorOptions: [(id: String, title: String, requiredStamps: Int)] = [
         ("teal", "テーマカラー：ティール", 0),
@@ -1928,7 +2035,11 @@ struct ContentView: View {
         ("pastelPink", "テーマカラー：パステルピンク", 14),
         ("mint", "テーマカラー：ミント", 17),
         ("lavender", "テーマカラー：ラベンダー", 21),
-        ("pastelYellow", "テーマカラー：パステルイエロー", 21)
+        ("pastelYellow", "テーマカラー：パステルイエロー", 21),
+        ("strawberry", "テーマカラー：いちご", 24),
+        ("skySoda", "テーマカラー：そらソーダ", 28),
+        ("cocoa", "テーマカラー：ココア", 35),
+        ("grapeSoda", "テーマカラー：ぶどうソーダ", 42)
     ]
     static let iconOptions: [(iconName: String?, title: String, requiredStamps: Int)] = [
         (nil, "ちゃくま", 0),
@@ -1936,13 +2047,17 @@ struct ContentView: View {
         ("BookStarIcon", "本と星", 7),
         ("CheckIcon", "チェックマーク", 10),
         ("WhiteBear", "しろくま", 10),
-        ("MaiIcon", "「毎」の文字", 14)
+        ("MaiIcon", "「毎」の文字", 14),
+        ("HeartPawIcon", "ハート肉球", 17),
+        ("RibbonStarIcon", "リボン星", 24),
+        ("PuddingIcon", "プリン", 35)
     ]
     static let fontOptions: [(id: String, title: String, requiredStamps: Int)] = [
         ("standard", "フォント：標準", 0),
         ("large", "フォント：大きめ", 0),
         ("rounded", "フォント：丸ゴシック風", 7),
-        ("serif", "フォント：明朝風", 14)
+        ("serif", "フォント：明朝風", 14),
+        ("soft", "フォント：やさしい丸文字", 24)
     ]
 
     static let characterOptions: [(id: String, name: String, requiredStamps: Int)] = [
@@ -1950,14 +2065,18 @@ struct ContentView: View {
         ("cat", "ねこ", 3),
         ("rabbit", "うさぎ", 7),
         ("penguin", "ペンギン", 14),
-        ("bird", "ことり", 21)
+        ("bird", "ことり", 21),
+        ("panda", "ぱんだ", 28),
+        ("hamster", "はむすたー", 35),
+        ("sheep", "ひつじ", 42),
+        ("frog", "かえる", 49)
     ]
 
     private var bearDailyPhrase: String {
         let phrases = ["今日もちょっとずつ。", "一歩で十分だよ。", "焦らなくて大丈夫。", "始めたら半分進んだ気分。", "休む日も大事だよ。", "昨日の自分より少しだけ。", "できるところからいこう。"]
         let day = Calendar.current.ordinality(of: .day, in: .year, for: Date()) ?? 1
         let hour = Calendar.current.component(.hour, from: Date())
-        let greeting = hour < 11 ? "おはよう。" : (hour < 17 ? "こんにちは。" : "こんばんは。")
+        let greeting = (5...10).contains(hour) ? "おはよう。" : ((11...16).contains(hour) ? "こんにちは。" : "こんばんは。")
         return greeting + phrases[(day - 1) % phrases.count]
     }
 
@@ -1965,6 +2084,138 @@ struct ContentView: View {
         let stamps = dayRecords.values.filter { $0.targetCount > 0 && $0.doneCount >= $0.targetCount && !$0.hasSkipped }.count
         let bonus = dayRecords.values.reduce(0) { $0 + ($1.bonusCount ?? 0) }
         return stamps + bonus
+    }
+
+
+    private var customBackgroundImage: UIImage? {
+        _ = customBackgroundVersion
+        return CustomBackgroundStore.loadImage()
+    }
+
+    private var todayDecorationCount: Int {
+        badgeTargetItems.filter(\.isDoneToday).count + optionalTargetItems.filter(\.isDoneToday).count
+    }
+
+    private func decodeUnlockIDs(_ raw: String) -> [String] {
+        guard let data = raw.data(using: .utf8),
+              let decoded = try? JSONDecoder().decode([String].self, from: data) else { return [] }
+        return decoded
+    }
+
+    private func encodeUnlockIDs(_ ids: [String]) -> String {
+        guard let data = try? JSONEncoder().encode(ids),
+              let text = String(data: data, encoding: .utf8) else { return "[]" }
+        return text
+    }
+
+    private var unseenUnlockIDs: [String] {
+        decodeUnlockIDs(unseenUnlockIDsRaw)
+    }
+
+    private func refreshUnlockNotice() {
+        let unlocked = UnlockCatalog.items.filter { headerRoomProgress >= $0.requiredStamps }
+        if seenUnlockIDsRaw.isEmpty {
+            // Existing rewards are treated as already seen on first launch after
+            // this update; rewards newly added in this version still get a dot
+            // when the user has already passed their threshold.
+            let seen = unlocked.filter { !$0.isNewInThisVersion }.map(\.id)
+            let unseen = unlocked.filter { $0.isNewInThisVersion }.map(\.id)
+            seenUnlockIDsRaw = encodeUnlockIDs(seen)
+            unseenUnlockIDsRaw = encodeUnlockIDs(unseen)
+            return
+        }
+        var seen = decodeUnlockIDs(seenUnlockIDsRaw)
+        var unseen = decodeUnlockIDs(unseenUnlockIDsRaw)
+        for item in unlocked where !seen.contains(item.id) && !unseen.contains(item.id) {
+            unseen.append(item.id)
+        }
+        // Keep the stored lists tidy if thresholds/catalog ever change.
+        seen = seen.filter { id in UnlockCatalog.items.contains { $0.id == id } }
+        unseen = unseen.filter { id in unlocked.contains { $0.id == id } }
+        let encodedSeen = encodeUnlockIDs(seen)
+        let encodedUnseen = encodeUnlockIDs(unseen)
+        if encodedSeen != seenUnlockIDsRaw { seenUnlockIDsRaw = encodedSeen }
+        if encodedUnseen != unseenUnlockIDsRaw { unseenUnlockIDsRaw = encodedUnseen }
+    }
+
+    private func confirmUnlockNotice() {
+        var seen = decodeUnlockIDs(seenUnlockIDsRaw)
+        for id in unseenUnlockIDs where !seen.contains(id) { seen.append(id) }
+        seenUnlockIDsRaw = encodeUnlockIDs(seen)
+        unseenUnlockIDsRaw = encodeUnlockIDs([])
+    }
+
+    private func handleDoneReward(newItems: [LinkItem]) {
+        let doneIDs = Set(newItems.filter(\.isDoneToday).map(\.id))
+        defer { previousDoneIDs = doneIDs }
+        guard let previousDoneIDs, !doneIDs.subtracting(previousDoneIDs).isEmpty else { return }
+        let phrases = ["やったね！", "できたね！", "いい調子だよ。", "一歩進んだね。", "すごい、済んだね！", "今日もちょっとずつ。"]
+        let symbols = ["heart.fill", "star.fill", "camera.macro", "leaf.fill", "moon.fill", "sun.max.fill", "sparkles", "pawprint.fill"]
+        rewardPhrase = phrases.randomElement() ?? "やったね！"
+        rewardDecorationSymbol = symbols.randomElement() ?? "heart.fill"
+        bearBounce = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.42) { bearBounce = false }
+        let token = UUID()
+        rewardToken = token
+        Task {
+            try? await Task.sleep(for: .seconds(2.2))
+            if rewardToken == token {
+                withAnimation(.easeOut(duration: 0.25)) { rewardPhrase = nil }
+            }
+        }
+    }
+
+    private func characterTapPhrase() -> String {
+        let hour = Calendar.current.component(.hour, from: Date())
+        let timePhrases: [String]
+        switch hour {
+        case 5...10: timePhrases = ["おはよう。今日もちょっとずつ。", "朝のひとつ、やってみる？", "いい朝だね。"]
+        case 11...16: timePhrases = ["こんにちは。休憩も大事だよ。", "午後もゆるっといこう。", "ひとつ終わると気持ちいいね。"]
+        default: timePhrases = ["こんばんは。今日もおつかれさま。", "夜は無理しないでね。", "そろそろごろごろしたいね。"]
+        }
+        let randomPhrases = ["応援してるよ。", "できるところからで大丈夫。", "スタンプ、集まってきたね。", "今日の分、見つけた？", "ちょっとずつが一番だよ。"]
+        return (timePhrases + randomPhrases + [bearDailyPhrase]).randomElement() ?? bearDailyPhrase
+    }
+
+    private func showCharacterSpeech() {
+        characterSpeech = characterTapPhrase()
+        bearBounce = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { bearBounce = false }
+        let token = UUID()
+        characterSpeechToken = token
+        Task {
+            try? await Task.sleep(for: .seconds(3))
+            if characterSpeechToken == token {
+                withAnimation(.easeOut(duration: 0.25)) { characterSpeech = nil }
+            }
+        }
+    }
+
+    private var characterTapAndSpeechOverlay: some View {
+        VStack {
+            Spacer()
+            HStack {
+                Spacer()
+                VStack(alignment: .trailing, spacing: 0) {
+                    if let characterSpeech {
+                        SpeechBubbleView(text: characterSpeech)
+                            .padding(.trailing, 18)
+                            .transition(.scale.combined(with: .opacity))
+                    }
+                    Color.clear
+                        .frame(width: 170, height: 190)
+                        .contentShape(Rectangle())
+                        .onTapGesture { showCharacterSpeech() }
+                        .accessibilityElement()
+                        .accessibilityLabel("キャラクター")
+                        .accessibilityHint("タップすると一言を言います")
+                        .accessibilityAddTraits(.isButton)
+                }
+            }
+            .padding(.bottom, 58)
+        }
+        .ignoresSafeArea(edges: .bottom)
+        .animation(.spring(response: 0.35, dampingFraction: 0.65), value: characterSpeech)
     }
 
     private var sequenceButtons: some View {
@@ -2223,8 +2474,15 @@ struct ContentView: View {
             }
     }
 
+    private var currentTagForScroll: String {
+        if showUntaggedOnly { return "なし" }
+        if selectedTags.isEmpty { return "すべて" }
+        return tagDisplayOrder.first { selectedTags.contains($0) } ?? "すべて"
+    }
+
     private var categoryBar: some View {
         HStack(spacing: 8) {
+        ScrollViewReader { proxy in
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 8) {
                 ForEach(tagDisplayOrder, id: \.self) { category in
@@ -2274,10 +2532,17 @@ struct ContentView: View {
                         .accessibilityAddTraits(.isButton)
                         .accessibilityLabel(category == "なし" ? "タグなしのサイトだけ表示" : category)
                         .accessibilityHint(category == "すべて" ? "タップですべて表示" : (category == "なし" ? "タップでタグなしのサイトだけ表示" : "タップでこのタグだけ表示、長押しでAND検索に追加"))
+                        .id(category)
                 }
             }
             .padding(.leading)
             .padding(.vertical, 4)
+        }
+        .onChange(of: currentTagForScroll) { _, tag in
+            withAnimation(.easeInOut(duration: 0.3)) {
+                proxy.scrollTo(tag, anchor: .center)
+            }
+        }
         }
         Button { showingAddCategory = true } label: {
             Image(systemName: "plus")
@@ -2297,7 +2562,7 @@ struct ContentView: View {
                 Button {
                     open(item)
                 } label: {
-                    LinkRow(item: item, isChecking: browserSession.checkingIDs.contains(item.id), isSimple: displayMode == .simple, timingLabel: (item.checkTiming.flatMap(CheckTiming.init(rawValue:)) ?? globalCheckTiming).label, tagColors: store.tagColors) { requestCheck(item) }
+                    LinkRow(item: item, isChecking: browserSession.checkingIDs.contains(item.id), isSimple: displayMode == .simple, timingLabel: timingLabel(for: item), tagColors: store.tagColors) { requestCheck(item) }
                 }
                 .buttonStyle(.plain)
                 .listRowBackground(
@@ -2338,6 +2603,7 @@ struct ContentView: View {
         .listStyle(.plain)
         .scrollContentBackground(.hidden)
         .contentMargins(.top, 0, for: .scrollContent)
+        .refreshable { await pullToRefresh() }
     }
 
     private var cardView: some View {
@@ -2348,7 +2614,7 @@ struct ContentView: View {
                     Button {
                         open(item)
                     } label: {
-                        LinkCard(item: item, isChecking: browserSession.checkingIDs.contains(item.id), isSimple: false, timingLabel: (item.checkTiming.flatMap(CheckTiming.init(rawValue:)) ?? globalCheckTiming).label, tagColors: store.tagColors) { requestCheck(item) }
+                        LinkCard(item: item, isChecking: browserSession.checkingIDs.contains(item.id), isSimple: false, timingLabel: timingLabel(for: item), tagColors: store.tagColors) { requestCheck(item) }
                     }
                     .buttonStyle(.plain)
                     .offset(x: cardDragOffsets[item.id] ?? 0)
@@ -2379,6 +2645,7 @@ struct ContentView: View {
                 .accessibilityHidden(true)
             }
         }
+        .refreshable { await pullToRefresh() }
     }
 
     @ViewBuilder
@@ -2420,6 +2687,11 @@ struct ContentView: View {
             store.setOptional(item, !item.isOptionalSite)
         } label: {
             Label(item.isOptionalSite ? "任意を外す" : "任意サイトにする", systemImage: item.isOptionalSite ? "star.slash" : "star")
+        }
+        Button {
+            store.setUpdateExcluded(item, !item.isUpdateExcludedSite)
+        } label: {
+            Label(item.isUpdateExcludedSite ? "更新対象に戻す" : "もう更新対象にしない", systemImage: item.isUpdateExcludedSite ? "arrow.clockwise" : "bell.slash")
         }
         Button {
             requestCheck(item)
@@ -2569,10 +2841,24 @@ struct ContentView: View {
         }
     }
 
+    private func timingLabel(for item: LinkItem) -> String {
+        if item.isUpdateExcludedSite { return "更新対象外" }
+        return (item.checkTiming.flatMap(CheckTiming.init(rawValue:)) ?? globalCheckTiming).label
+    }
+
+    private func pullToRefresh() async {
+        requestCheckAll()
+        // Keep the pull indicator until checks finish, but never hang forever.
+        for _ in 0..<200 {
+            if showingCheckAllAccessPrompt || browserSession.checkingIDs.isEmpty { break }
+            try? await Task.sleep(for: .milliseconds(300))
+        }
+    }
+
     private func requestCheckAll() {
         pendingCheckAllIDs = nil
         let hasWiFiOnly = visibleItems.contains {
-            ($0.checkTiming.flatMap(CheckTiming.init(rawValue:)) ?? globalCheckTiming) == .wifiOnly
+            !$0.isUpdateExcludedSite && ($0.checkTiming.flatMap(CheckTiming.init(rawValue:)) ?? globalCheckTiming) == .wifiOnly
         }
         if hasWiFiOnly && !browserSession.isWiFi {
             showingCheckAllAccessPrompt = true
@@ -2599,6 +2885,7 @@ struct ContentView: View {
         let baseItems = pendingCheckAllIDs.map { ids in store.items.filter { ids.contains($0.id) } } ?? visibleItems
         pendingCheckAllIDs = nil
         let targets = baseItems.filter { item in
+            guard !item.isUpdateExcludedSite else { return false }
             let timing = item.checkTiming.flatMap(CheckTiming.init(rawValue:)) ?? globalCheckTiming
             return includeWiFiOnly || timing != .wifiOnly
         }
@@ -2760,7 +3047,7 @@ struct ContentView: View {
     private func checkLinkStatuses() async {
         guard browserSession.isWiFi else { return }
         for item in store.items {
-            guard let url = item.url else { continue }
+            guard !item.isUpdateExcludedSite, let url = item.url else { continue }
             var request = URLRequest(url: url, timeoutInterval: 10)
             request.httpMethod = "HEAD"
             do {
@@ -2994,7 +3281,7 @@ struct ContentView: View {
         guard wifiPrefetch, browserSession.isWiFi else { return }
         let now = Date()
         for item in store.items {
-            guard item.isArchived != true,
+            guard item.isArchived != true, !item.isUpdateExcludedSite,
                   !(item.lastCheckedAt.map { Calendar.current.isDateInToday($0) } ?? false),
                   !browserSession.checkingIDs.contains(item.id) else { continue }
             let timing = item.checkTiming.flatMap(CheckTiming.init(rawValue:)) ?? globalCheckTiming
@@ -3264,6 +3551,7 @@ struct ShareSheet: UIViewControllerRepresentable {
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("6.0", ["かわいいキャラクター・アイテム・アイコンを増やし、解放されたら設定アイコンに赤いポッチが出るようにしました。済みにした瞬間の演出、背景画像、下に引っ張って更新、更新対象から外す設定も追加しました。挨拶の時間帯やタグ欄の動きなども直しました。"]),
         ("5.31", ["バッジをなしにできるようにしました。"]),
         ("5.30", ["バッジの数を選べるようにしました。"]),
         ("5.29", ["毎日雑学とことわざ・四字熟語のタグを勉強にしました。"]),
@@ -3379,6 +3667,7 @@ struct SiteSettingsRowView: View {
     let onTiming: (String?) -> Void
     let onZoom: (Double?) -> Void
     let onOptional: (Bool) -> Void
+    var onUpdateExcluded: (Bool) -> Void = { _ in }
     @State private var showFullTitle = false
 
     private var lastCheckedLabel: String {
@@ -3387,6 +3676,7 @@ struct SiteSettingsRowView: View {
     }
 
     private var timingLabel: String {
+        if item.isUpdateExcludedSite { return "更新対象外" }
         guard let raw = item.checkTiming, let timing = CheckTiming(rawValue: raw) else {
             return "全体（\(globalTimingLabel)）"
         }
@@ -3477,6 +3767,21 @@ struct SiteSettingsRowView: View {
                 .controlSize(.small)
                 .accessibilityLabel("文字サイズ：\(zoomLabel)")
                 Spacer(minLength: 0)
+                Button { onUpdateExcluded(!item.isUpdateExcludedSite) } label: {
+                    ZStack(alignment: item.isUpdateExcludedSite ? .leading : .trailing) {
+                        Capsule().fill(item.isUpdateExcludedSite ? Color.indigo : Color.secondary.opacity(0.35))
+                        Text("更新外")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 7)
+                        Circle().fill(.white).frame(width: 25, height: 25).padding(3)
+                            .frame(maxWidth: .infinity, alignment: item.isUpdateExcludedSite ? .trailing : .leading)
+                    }
+                    .frame(width: 68, height: 31)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("もう更新対象にしない")
+                .accessibilityValue(item.isUpdateExcludedSite ? "オン" : "オフ")
                 Button { onOptional(!item.isOptionalSite) } label: {
                     ZStack(alignment: item.isOptionalSite ? .leading : .trailing) {
                         Capsule().fill(item.isOptionalSite ? Color.green : Color.secondary.opacity(0.35))
@@ -3696,6 +4001,14 @@ struct RoomBackground: View {
                     Image(systemName: "star.fill").font(.system(size: 22)).foregroundStyle(.yellow)
                         .position(x: w * 0.5, y: fullScreen ? h * 0.40 : 34)
                 }
+                if room >= 28 {
+                    Image(systemName: "heart.fill").font(.system(size: 20)).foregroundStyle(.pink)
+                        .position(x: w * 0.30, y: fullScreen ? h * 0.34 : 44)
+                }
+                if room >= 42 {
+                    Image(systemName: "sparkles").font(.system(size: 24)).foregroundStyle(.purple)
+                        .position(x: w * 0.68, y: fullScreen ? h * 0.52 : 66)
+                }
             }
         }
         .clipShape(RoundedRectangle(cornerRadius: fullScreen ? 0 : 20))
@@ -3779,6 +4092,25 @@ struct CharacterPortrait: View {
             Capsule().fill(scarfColor).frame(width: size * 0.55, height: 13)
                 .overlay(Capsule().stroke(Color.white.opacity(0.7), lineWidth: 2))
                 .offset(x: -size * 0.22, y: size * 0.62)
+        case "ribbon":
+            Image(systemName: "bowtie").font(.system(size: 30, weight: .bold)).foregroundStyle(.pink).offset(x: -size * 0.18, y: -8)
+        case "starPin":
+            Image(systemName: "star.fill").font(.system(size: 26, weight: .bold)).foregroundStyle(.yellow).offset(x: 2, y: 2)
+        case "glasses":
+            HStack(spacing: size * 0.10) {
+                Circle().stroke(Color.brown, lineWidth: 4).frame(width: size * 0.24, height: size * 0.24)
+                Circle().stroke(Color.brown, lineWidth: 4).frame(width: size * 0.24, height: size * 0.24)
+            }
+            .offset(x: -size * 0.36, y: size * 0.34)
+        case "bag":
+            Image(systemName: "handbag.fill").font(.system(size: 34)).foregroundStyle(.purple).offset(x: -size * 0.08, y: size * 0.58)
+        case "flowerCrown":
+            HStack(spacing: 2) {
+                ForEach(0..<5, id: \.self) { _ in
+                    Image(systemName: "camera.macro").font(.system(size: 18)).foregroundStyle(.pink)
+                }
+            }
+            .offset(x: -size * 0.48, y: -10)
         case "none":
             EmptyView()
         default:
@@ -3812,6 +4144,10 @@ struct BearFigure: View {
         case "rabbit": return Color(red: 0.92, green: 0.82, blue: 0.86)
         case "penguin": return Color(red: 0.16, green: 0.22, blue: 0.34)
         case "bird": return Color(red: 0.45, green: 0.75, blue: 0.95)
+        case "panda": return .white
+        case "hamster": return Color(red: 0.96, green: 0.76, blue: 0.48)
+        case "sheep": return Color(red: 0.98, green: 0.94, blue: 0.88)
+        case "frog": return Color(red: 0.48, green: 0.82, blue: 0.52)
         default: return .brown
         }
     }
@@ -3830,11 +4166,36 @@ struct BearFigure: View {
                 Circle().fill(Color(red: 0.98, green: 0.80, blue: 0.70)).frame(width: 6, height: 6).offset(x: -9, y: -10)
                 Circle().fill(Color(red: 0.98, green: 0.80, blue: 0.70)).frame(width: 6, height: 6).offset(x: 9, y: -10)
             }
+            if character == "panda" || character == "hamster" {
+                Circle().fill(character == "panda" ? Color.black : bodyColor).frame(width: 12, height: 12).offset(x: -10, y: -10)
+                Circle().fill(character == "panda" ? Color.black : bodyColor).frame(width: 12, height: 12).offset(x: 10, y: -10)
+                Circle().fill(Color.pink.opacity(0.65)).frame(width: 6, height: 6).offset(x: -10, y: -10)
+                Circle().fill(Color.pink.opacity(0.65)).frame(width: 6, height: 6).offset(x: 10, y: -10)
+            } else if character == "sheep" {
+                ForEach([-11, -6, 0, 6, 11], id: \.self) { x in
+                    Circle().fill(Color.white).frame(width: 11, height: 11).offset(x: CGFloat(x), y: -12 - abs(CGFloat(x)) * 0.12)
+                }
+                Ellipse().fill(Color(red: 0.45, green: 0.36, blue: 0.34)).frame(width: 7, height: 5).offset(x: -14, y: -3)
+                Ellipse().fill(Color(red: 0.45, green: 0.36, blue: 0.34)).frame(width: 7, height: 5).offset(x: 14, y: -3)
+            } else if character == "frog" {
+                Circle().fill(bodyColor).frame(width: 11, height: 11).offset(x: -8, y: -12)
+                Circle().fill(bodyColor).frame(width: 11, height: 11).offset(x: 8, y: -12)
+                Circle().fill(.white).frame(width: 7, height: 7).offset(x: -8, y: -12)
+                Circle().fill(.white).frame(width: 7, height: 7).offset(x: 8, y: -12)
+            }
             Ellipse().fill(bodyColor).frame(width: 22, height: 18).offset(y: 17)
             Ellipse().fill(Color.white.opacity(0.55)).frame(width: 13, height: 11).offset(y: 18)
             Ellipse().fill(bodyColor).frame(width: 9, height: 6).offset(x: -9, y: 25)
             Ellipse().fill(bodyColor).frame(width: 9, height: 6).offset(x: 9, y: 25)
             Circle().fill(bodyColor).frame(width: 26, height: 26)
+            if character == "panda" {
+                Ellipse().fill(.black).frame(width: 8, height: 10).offset(x: -6, y: -3)
+                Ellipse().fill(.black).frame(width: 8, height: 10).offset(x: 6, y: -3)
+            }
+            if character == "hamster" {
+                Ellipse().fill(Color.white.opacity(0.75)).frame(width: 11, height: 8).offset(x: -9, y: 5)
+                Ellipse().fill(Color.white.opacity(0.75)).frame(width: 11, height: 8).offset(x: 9, y: 5)
+            }
             if character == "penguin" || character == "bird" {
                 Ellipse().fill(.white).frame(width: 16, height: 18).offset(y: 5)
             }
@@ -3881,6 +4242,25 @@ struct BearFigure: View {
             Image(systemName: "camera.macro").font(.system(size: 11)).foregroundStyle(.pink).offset(x: 12, y: -12)
         case "scarf":
             Capsule().fill(scarfColor).frame(width: 24, height: 6).offset(y: 13)
+        case "ribbon":
+            Image(systemName: "bowtie").font(.system(size: 15, weight: .bold)).foregroundStyle(.pink).offset(x: 9, y: -13)
+        case "starPin":
+            Image(systemName: "star.fill").font(.system(size: 11, weight: .bold)).foregroundStyle(.yellow).offset(x: 12, y: -10)
+        case "glasses":
+            HStack(spacing: 3) {
+                Circle().stroke(Color.brown, lineWidth: 1.6).frame(width: 10, height: 10)
+                Circle().stroke(Color.brown, lineWidth: 1.6).frame(width: 10, height: 10)
+            }
+            .offset(y: -3)
+        case "bag":
+            Image(systemName: "handbag.fill").font(.system(size: 14)).foregroundStyle(.purple).offset(x: 15, y: 17)
+        case "flowerCrown":
+            HStack(spacing: 0) {
+                ForEach(0..<5, id: \.self) { _ in
+                    Image(systemName: "camera.macro").font(.system(size: 8)).foregroundStyle(.pink)
+                }
+            }
+            .offset(y: -14)
         case "none":
             EmptyView()
         default:
@@ -4232,7 +4612,9 @@ struct LinkRow: View {
                     }
                 }
                 if !item.tagNames.isEmpty { TagNamesText(tags: item.tagNames, tagColors: tagColors) }
-                Text("確認: " + timingLabel).font(.caption2).foregroundStyle(.secondary)
+                if !isSimple {
+                    Text("確認: " + timingLabel).font(.caption2).foregroundStyle(.secondary)
+                }
             if let memo = item.memo, !memo.isEmpty {
                     Text(memo)
                         .font(.caption)
@@ -4243,6 +4625,10 @@ struct LinkRow: View {
                     Text(lastOpenedText(item.lastOpenedAt) + "・")
                     Text(lastCheckedText(item.lastCheckedAt))
                         .foregroundStyle(isStale(item.lastCheckedAt) ? .orange : .secondary)
+                    if isSimple {
+                        Text("・" + timingLabel)
+                            .lineLimit(1)
+                    }
                 }
                 .font(.caption)
                 .foregroundStyle(.secondary)
@@ -4400,6 +4786,7 @@ struct LinkEditView: View {
     @State private var urlString: String
     @State private var isPinned: Bool
     @State private var isOptional: Bool
+    @State private var isUpdateExcluded: Bool
     @State private var selectedTags: Set<String>
     @State private var checkTimingRaw: String
     @State private var newTag = ""
@@ -4416,6 +4803,7 @@ struct LinkEditView: View {
         _urlString = State(initialValue: item?.urlString ?? "")
         _isPinned = State(initialValue: item?.isPinned ?? false)
         _isOptional = State(initialValue: item?.isOptionalSite ?? false)
+        _isUpdateExcluded = State(initialValue: item?.isUpdateExcludedSite ?? false)
         _selectedTags = State(initialValue: Set(item?.tagNames ?? [categories.first ?? "勉強"]))
         _checkTimingRaw = State(initialValue: item?.checkTiming ?? "inherit")
     }
@@ -4458,6 +4846,10 @@ struct LinkEditView: View {
                     Toggle("上に固定", isOn: $isPinned)
                     Toggle("任意サイト", isOn: $isOptional)
                     Text("任意サイトはバッジ・完了判定・記録の対象に入りません。済みにするとボーナスになります。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Toggle("もう更新対象にしない", isOn: $isUpdateExcluded)
+                    Text("すべて最新確認・先読み・更新確認の対象から外れます。サイトを開くことや、手動の最新確認はできます。")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -4562,7 +4954,8 @@ struct LinkEditView: View {
                 isArchived: original?.isArchived,
                 doneAt: original?.doneAt,
                 skippedAt: original?.skippedAt,
-                isOptional: isOptional
+                isOptional: isOptional,
+                isUpdateExcluded: isUpdateExcluded
         ))
         dismiss()
     }
@@ -4981,7 +5374,7 @@ final class BrowserSession: ObservableObject {
             page.loadFromNetwork()
             return
         }
-        let timing = item.checkTiming.flatMap(CheckTiming.init(rawValue:)) ?? globalCheckTiming
+        let timing = item.isUpdateExcludedSite ? .manual : (item.checkTiming.flatMap(CheckTiming.init(rawValue:)) ?? globalCheckTiming)
         let page = WebPage(item: item, timing: timing, isWiFi: isWiFi, onChecked: { [weak self] id, date in
             onChecked(id, date)
             self?.checkingIDs.remove(id)
@@ -5007,7 +5400,7 @@ final class BrowserSession: ObservableObject {
     }
 
     func page(for item: LinkItem, globalCheckTiming: CheckTiming, globalPageZoom: Double = 1, onChecked: @escaping (UUID, Date) -> Void) -> WebPage {
-        let timing = item.checkTiming.flatMap(CheckTiming.init(rawValue:)) ?? globalCheckTiming
+        let timing = item.isUpdateExcludedSite ? .manual : (item.checkTiming.flatMap(CheckTiming.init(rawValue:)) ?? globalCheckTiming)
         if let page = pages[item.id], page.url == item.url, page.timing == timing {
             page.webView.pageZoom = item.pageZoom ?? globalPageZoom
             return page
