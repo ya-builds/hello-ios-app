@@ -101,7 +101,7 @@ jobs:
                    "name": "毎日ちょっとずつ",
                       "bundleIdentifier": "com.example.helloapp",
                       "developerName": "ya-builds",
-                      "subtitle": "リンクをポケットに",
+                      "subtitle": "毎日ちょっとずつでもやっていこう",
                       "localizedDescription": "公開サイトへのリンクを登録し、一覧とカードを切り替えながらアプリの中で開けます。",
                       "iconURL": icon_url,
                       "tintColor": "14B8A6",
