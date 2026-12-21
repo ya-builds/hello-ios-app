@@ -30,7 +30,7 @@ struct NovelSettings: Codable, Equatable {
     }
 
     var summary: String {
-        let autoLabel = autoMode == "page" ? "自動ページ送り\(autoSeconds)秒" : (autoMode == "time" ? "時間送り\(autoSeconds)秒" : "自動送りオフ")
+        let autoLabel = autoMode == "time" ? "時間送り" : "自動ページ送り"
         return "\(enabled ? "オン" : "オフ")・ドメイン\(domains.count)件・\(autoLabel)"
     }
 }
@@ -527,6 +527,7 @@ final class NovelBrowserController: ObservableObject {
     @Published private(set) var episodeURLs: [URL] = []
     @Published private(set) var currentEpisode: Int?
     @Published private(set) var currentURL: URL?
+    @Published private(set) var isAutoRunning = false
 
     var totalEpisodes: Int? { episodeURLs.count >= 2 ? episodeURLs.count : nil }
 
@@ -537,11 +538,12 @@ final class NovelBrowserController: ObservableObject {
     private var restoredURL: URL?
     private var countdown: Double?
     private var lastAutoSeconds: Int?
-    private var lastAutoMode: String?
     private var lastAdvanceAt = Date.distantPast
     private var lastSavedY: Double = -1
     private var lastSavedAt = Date.distantPast
     private var lastStyleSignature = ""
+    private var scrollToTopOnScan = false
+    private var didFetchTopEpisodeList = false
 
     func start(item: LinkItem, page: WebPage) {
         if self.item?.id == item.id, self.page === page, task != nil {
@@ -559,6 +561,9 @@ final class NovelBrowserController: ObservableObject {
         currentURL = nil
         currentEpisode = nil
         episodeURLs = NovelStore.shared.episodeList(for: item.id)
+        isAutoRunning = false
+        scrollToTopOnScan = false
+        didFetchTopEpisodeList = false
         lastSavedY = -1
         lastStyleSignature = ""
         task = Task { [weak self] in
@@ -573,6 +578,7 @@ final class NovelBrowserController: ObservableObject {
         if save { saveCurrentProgress(force: true) }
         task?.cancel()
         task = nil
+        isAutoRunning = false
         countdown = nil
         remainingSeconds = nil
     }
@@ -581,21 +587,17 @@ final class NovelBrowserController: ObservableObject {
     /// There is no pause state; auto advance is simply on or off.
     func handleInterruption() {
         saveCurrentProgress(force: true)
+        isAutoRunning = false
         countdown = nil
         remainingSeconds = nil
     }
 
+    /// Auto advance starts only when the bar button is tapped. The
+    /// settings screen chooses the mode; it never starts by itself.
     func toggleAuto() {
-        let store = NovelStore.shared
-        if store.settings.autoMode != "off" {
-            lastAutoMode = store.settings.autoMode
-            store.updateSettings { $0.autoMode = "off" }
-            countdown = nil
-            remainingSeconds = nil
-        } else {
-            let mode = lastAutoMode ?? "page"
-            store.updateSettings { $0.autoMode = mode }
-        }
+        isAutoRunning.toggle()
+        countdown = nil
+        remainingSeconds = nil
     }
 
     func setAutoSeconds(_ seconds: Int) {
@@ -604,7 +606,7 @@ final class NovelBrowserController: ObservableObject {
 
     func goNext() { navigate(to: links.next) }
     func goPrevious() { navigate(to: links.previous) }
-    func goTableOfContents() { navigate(to: links.tableOfContents) }
+    func goTop() { navigate(to: item?.url) }
 
     /// Jump to an episode number. Uses the remembered episode list first;
     /// for numeric URLs it rewrites the number; otherwise it reads the
@@ -623,8 +625,8 @@ final class NovelBrowserController: ObservableObject {
             navigate(to: target, force: true)
             return nil
         }
-        guard let contentsURL = links.tableOfContents ?? item?.url else {
-            return "目次が分からないため移動できません。"
+        guard let contentsURL = item?.url else {
+            return "TOPが分からないため移動できません。"
         }
         var request = URLRequest(url: contentsURL)
         request.cachePolicy = .returnCacheDataElseLoad
@@ -634,7 +636,7 @@ final class NovelBrowserController: ObservableObject {
             let html = String(decoding: data, as: UTF8.self)
             let episodes = NovelLinkDetector.episodeURLs(fromHTML: html, contentsURL: contentsURL)
             guard episodes.count >= 2 else {
-                return "目次から話一覧を取得できませんでした。"
+                return "TOPから話一覧を取得できませんでした。"
             }
             episodeURLs = episodes
             if let item { NovelStore.shared.saveEpisodeList(itemID: item.id, urls: episodes) }
@@ -645,7 +647,7 @@ final class NovelBrowserController: ObservableObject {
             navigate(to: episodes[number - 1], force: true)
             return nil
         } catch {
-            return "目次を取得できませんでした。"
+            return "TOPを取得できませんでした。"
         }
     }
 
@@ -671,6 +673,7 @@ final class NovelBrowserController: ObservableObject {
         scannedURL = nil
         countdown = nil
         remainingSeconds = nil
+        scrollToTopOnScan = true
         var request = URLRequest(url: url)
         request.cachePolicy = .useProtocolCachePolicy
         page.webView.load(request)
@@ -682,9 +685,6 @@ final class NovelBrowserController: ObservableObject {
         guard store.isNovel(item) else {
             stop(save: false)
             return
-        }
-        if store.settings.autoMode != "off" {
-            lastAutoMode = store.settings.autoMode
         }
         // Seconds changed: shift a running countdown by the difference
         // instead of stopping or restarting it.
@@ -725,6 +725,13 @@ final class NovelBrowserController: ObservableObject {
         scannedURL = url
         currentURL = url
         isDetermined = true
+        // The registered URL is the TOP. Showing it never overwrites the
+        // resume position, even if link detection sees a next link there.
+        if let topURL = item.url, NovelLinkDetector.samePath(url, topURL),
+           links.episodeURLs.count >= 2 {
+            links.isContentsPage = true
+            links.isEpisodePage = false
+        }
         if links.episodeURLs.count >= 2 {
             episodeURLs = links.episodeURLs
             store.saveEpisodeList(itemID: item.id, urls: links.episodeURLs)
@@ -732,17 +739,52 @@ final class NovelBrowserController: ObservableObject {
             episodeURLs = store.episodeList(for: item.id)
         }
         updateCurrentEpisode()
+        Task { await fetchTopEpisodeListIfNeeded(item: item, currentURL: url) }
         // Contents / work-top pages never overwrite the resume position
         // or the unread flag; only episode pages do.
         if links.isEpisodePage {
             store.updateHasNext(itemID: item.id, url: url, hasNext: links.next != nil)
         }
         await applyStyleIfNeeded(page: page, force: true)
-        if links.isEpisodePage {
+        if scrollToTopOnScan {
+            scrollToTopOnScan = false
+            await scrollToTop(page: page, currentURL: url)
+        } else if links.isEpisodePage {
             await restoreScrollIfNeeded(page: page, item: item, currentURL: url)
         }
         countdown = nil
         remainingSeconds = nil
+    }
+
+    /// Reads the registered TOP page once in the background (cache first)
+    /// to learn the episode list / total. No episode bodies are fetched
+    /// and the visible page never switches to the TOP.
+    private func fetchTopEpisodeListIfNeeded(item: LinkItem, currentURL url: URL) async {
+        guard !didFetchTopEpisodeList, let topURL = item.url,
+              !NovelLinkDetector.samePath(url, topURL) else { return }
+        didFetchTopEpisodeList = true
+        var request = URLRequest(url: topURL)
+        request.cachePolicy = .returnCacheDataElseLoad
+        request.timeoutInterval = 15
+        guard let (data, _) = try? await URLSession.shared.data(for: request) else { return }
+        let html = String(decoding: data, as: UTF8.self)
+        let episodes = NovelLinkDetector.episodeURLs(fromHTML: html, contentsURL: topURL)
+        guard episodes.count >= 2 else { return }
+        episodeURLs = episodes
+        NovelStore.shared.saveEpisodeList(itemID: item.id, urls: episodes)
+        updateCurrentEpisode()
+    }
+
+    private func scrollToTop(page: WebPage, currentURL: URL) async {
+        restoredURL = currentURL
+        _ = try? await page.webView.evaluateJavaScript("window.scrollTo(0, 0); true")
+        try? await Task.sleep(for: .milliseconds(500))
+        // Layout may settle lower; only re-apply if the user has not
+        // already scrolled down on purpose.
+        if page.webView.url == currentURL, page.webView.scrollView.contentOffset.y < 50 {
+            _ = try? await page.webView.evaluateJavaScript("window.scrollTo(0, 0); true")
+        }
+        lastSavedY = 0
     }
 
     private func updateCurrentEpisode() {
@@ -820,13 +862,13 @@ final class NovelBrowserController: ObservableObject {
     }
 
     private func updateAutoAdvance(page: WebPage, settings: NovelSettings) {
-        guard settings.autoMode != "off", isDetermined, links.isEpisodePage, links.next != nil else {
+        guard isAutoRunning, isDetermined, links.isEpisodePage, links.next != nil else {
             countdown = nil
             remainingSeconds = nil
             return
         }
         let metrics = scrollMetrics(page: page)
-        if settings.autoMode == "page" {
+        if settings.autoMode != "time" {
             if metrics.overscrolled {
                 goNext()
                 return
@@ -861,15 +903,15 @@ struct NovelBarView: View {
     @State private var jumpError: String?
     @State private var isJumping = false
 
-    private var autoOn: Bool { store.settings.autoMode != "off" }
+    private var autoOn: Bool { controller.isAutoRunning }
 
     var body: some View {
         HStack(spacing: 4) {
             barButton(title: "前へ", systemImage: "chevron.left", enabled: controller.links.previous != nil) {
                 controller.goPrevious()
             }
-            barButton(title: "目次", systemImage: "list.bullet", enabled: controller.links.tableOfContents != nil) {
-                controller.goTableOfContents()
+            barButton(title: "TOP", systemImage: "list.bullet", enabled: true) {
+                controller.goTop()
             }
             barButton(
                 title: autoOn ? "自動オン" : "自動オフ",
@@ -1049,25 +1091,14 @@ struct NovelSettingsSection: View {
                     Text("上").tag("top")
                 }
                 .tint(.primary)
-                Picker("自動送り", selection: binding(\.autoMode)) {
-                    Text("オフ").tag("off")
+                Picker("自動送りのモード", selection: Binding(
+                    get: { store.settings.autoMode == "time" ? "time" : "page" },
+                    set: { value in store.updateSettings { $0.autoMode = value } }
+                )) {
                     Text("自動ページ送り").tag("page")
                     Text("時間送り").tag("time")
                 }
                 .tint(.primary)
-                if store.settings.autoMode != "off" {
-                    HStack {
-                        Text("秒数")
-                        Spacer()
-                        TextField("秒数", value: binding(\.autoSeconds), format: .number)
-                            .keyboardType(.numberPad)
-                            .multilineTextAlignment(.trailing)
-                            .frame(width: 70)
-                        Text("秒")
-                        Stepper("", value: binding(\.autoSeconds), in: 1...999)
-                            .labelsHidden()
-                    }
-                }
                 Picker("文字サイズ", selection: binding(\.fontScale)) {
                     Text("変更しない").tag(0.0)
                     Text("小").tag(0.85)
@@ -1089,7 +1120,7 @@ struct NovelSettingsSection: View {
         } header: {
             Text("小説モード")
         } footer: {
-            Text("登録ドメインのサイトを開くと、前へ・目次・次へのバーと続き位置が使えます。次ページの判定はサイトによって当たらないことがあります。文字サイズと背景色を変えると、ページの配置が崩れることがあります。")
+            Text("登録ドメインのサイトを開くと、前へ・TOP・次へのバーと続き位置が使えます。自動送りはバーのボタンを押したときだけ始まり、秒数はバーで変えます。次ページの判定はサイトによって当たらないことがあります。文字サイズと背景色を変えると、ページの配置が崩れることがあります。")
         }
 
         if store.settings.enabled {

@@ -1051,11 +1051,6 @@ struct ContentView: View {
         }
         .alert("アプリ更新", isPresented: $showingAppUpdate) {
             Button("閉じる", role: .cancel) {}
-            if let latestAppDownloadURL {
-                Button("SideStoreで更新") {
-                    openSideStoreInstall(latestAppDownloadURL)
-                }
-            }
         } message: {
             Text(appUpdateMessage ?? "")
         }
@@ -2761,16 +2756,6 @@ struct ContentView: View {
         }
     }
 
-    private func openSideStoreInstall(_ downloadURL: URL) {
-        var components = URLComponents()
-        components.scheme = "sidestore"
-        components.host = "install"
-        components.queryItems = [URLQueryItem(name: "url", value: downloadURL.absoluteString)]
-        if let url = components.url {
-            UIApplication.shared.open(url)
-        }
-    }
-
     private func timingLabel(for item: LinkItem) -> String {
         if item.isUpdateExcludedSite { return "更新対象外" }
         return (item.checkTiming.flatMap(CheckTiming.init(rawValue:)) ?? globalCheckTiming).label
@@ -3485,6 +3470,7 @@ struct ShareSheet: UIViewControllerRepresentable {
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("6.6", ["小説モードの自動送りとTOP移動、ページ位置の復元を直しました。更新のお知らせからSideStoreを直接開くボタンはなくしました。"]),
         ("6.5", ["小説モードで目次や続き位置の不具合を直し、自動送りの切り替え、秒数変更、話数表示と話数指定に対応しました。文字サイズは変更しないを既定にしました。"]),
         ("6.3", ["小説モードを追加しました。続き位置、前へ・次へ、自動送り、文字サイズと背景色、未読の印に対応しました。"]),
         ("6.2", ["設定から署名更新ショートカットを実行できるようにしました。"]),
