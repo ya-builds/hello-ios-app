@@ -988,10 +988,12 @@ struct ContentView: View {
         }
         .sheet(isPresented: $showingAdd) {
             LinkEditView(item: nil, categories: store.categories, existingItems: store.items) { store.upsert($0) }
+                .id("add-link")
                 .preferredColorScheme(appearanceColorScheme)
         }
         .sheet(item: $editingItem) { item in
             LinkEditView(item: item, categories: store.categories, existingItems: store.items) { store.upsert($0) }
+                .id(item.id)
                 .preferredColorScheme(appearanceColorScheme)
         }
         .fullScreenCover(item: $browsingItem) { item in
@@ -3483,6 +3485,7 @@ struct ShareSheet: UIViewControllerRepresentable {
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("6.5", ["小説モードで目次や続き位置の不具合を直し、自動送りの切り替え、秒数変更、話数表示と話数指定に対応しました。文字サイズは変更しないを既定にしました。"]),
         ("6.3", ["小説モードを追加しました。続き位置、前へ・次へ、自動送り、文字サイズと背景色、未読の印に対応しました。"]),
         ("6.2", ["設定から署名更新ショートカットを実行できるようにしました。"]),
         ("6.1", ["勉強サイトのリンクを新しい住所へ移し、登録済みのリンクも自動で差し替えるようにしました。"]),
@@ -4723,6 +4726,36 @@ func lastOpenedText(_ date: Date?) -> String {
     return date.formatted(date: .abbreviated, time: .omitted) + "に開いた"
 }
 
+/// Draft state for the edit sheet, held in a reference type so parent
+/// re-renders (e.g. after fetching a title) cannot re-initialise the
+/// fields and resurrect cleared text.
+@MainActor
+final class LinkEditDraft: ObservableObject {
+    @Published var title: String
+    @Published var memo: String
+    @Published var urlString: String
+    @Published var isPinned: Bool
+    @Published var isOptional: Bool
+    @Published var isUpdateExcluded: Bool
+    @Published var selectedTags: Set<String>
+    @Published var checkTimingRaw: String
+    @Published var newTag = ""
+    @Published var isFetchingTitle = false
+    @Published var errorMessage: String?
+    @Published var novelCacheCleared = false
+
+    init(item: LinkItem?, categories: [String]) {
+        title = item?.title ?? ""
+        memo = item?.memo ?? ""
+        urlString = item?.urlString ?? ""
+        isPinned = item?.isPinned ?? false
+        isOptional = item?.isOptionalSite ?? false
+        isUpdateExcluded = item?.isUpdateExcludedSite ?? false
+        selectedTags = Set(item?.tagNames ?? [categories.first ?? "勉強"])
+        checkTimingRaw = item?.checkTiming ?? "inherit"
+    }
+}
+
 struct LinkEditView: View {
     @Environment(\.dismiss) private var dismiss
     let original: LinkItem?
@@ -4730,32 +4763,13 @@ struct LinkEditView: View {
     let existingItems: [LinkItem]
     let onSave: (LinkItem) -> Void
 
-    @State private var title: String
-    @State private var memo: String
-    @State private var urlString: String
-    @State private var isPinned: Bool
-    @State private var isOptional: Bool
-    @State private var isUpdateExcluded: Bool
-    @State private var selectedTags: Set<String>
-    @State private var checkTimingRaw: String
-    @State private var newTag = ""
-    @State private var isFetchingTitle = false
-    @State private var errorMessage: String?
-    @State private var novelCacheCleared = false
-
+    @StateObject private var draft: LinkEditDraft
     init(item: LinkItem?, categories: [String], existingItems: [LinkItem], onSave: @escaping (LinkItem) -> Void) {
         original = item
         self.categories = categories
         self.existingItems = existingItems
         self.onSave = onSave
-        _title = State(initialValue: item?.title ?? "")
-        _memo = State(initialValue: item?.memo ?? "")
-        _urlString = State(initialValue: item?.urlString ?? "")
-        _isPinned = State(initialValue: item?.isPinned ?? false)
-        _isOptional = State(initialValue: item?.isOptionalSite ?? false)
-        _isUpdateExcluded = State(initialValue: item?.isUpdateExcludedSite ?? false)
-        _selectedTags = State(initialValue: Set(item?.tagNames ?? [categories.first ?? "勉強"]))
-        _checkTimingRaw = State(initialValue: item?.checkTiming ?? "inherit")
+        _draft = StateObject(wrappedValue: LinkEditDraft(item: item, categories: categories))
     }
 
     var body: some View {
@@ -4765,63 +4779,63 @@ struct LinkEditView: View {
                 Section("タグ") {
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 8) {
-                            ForEach(Array(Set(categories).union(selectedTags)).sorted(), id: \.self) { value in
+                            ForEach(Array(Set(categories).union(draft.selectedTags)).sorted(), id: \.self) { value in
                                 Button {
-                                    if selectedTags.contains(value) { selectedTags.remove(value) } else { selectedTags.insert(value) }
+                                    if draft.selectedTags.contains(value) { draft.selectedTags.remove(value) } else { draft.selectedTags.insert(value) }
                                 } label: {
                                     HStack(spacing: 4) {
-                                        if selectedTags.contains(value) {
+                                        if draft.selectedTags.contains(value) {
                                             Image(systemName: "checkmark")
                                         }
                                         Text(value)
                                     }
                                 }
                                 .buttonStyle(.bordered)
-                                .tint(selectedTags.contains(value) ? .teal : .gray)
+                                .tint(draft.selectedTags.contains(value) ? .teal : .gray)
                             }
                         }
                         .padding(.vertical, 2)
                     }
                     HStack {
-                        TextField("新しいタグ", text: $newTag)
+                        TextField("新しいタグ", text: $draft.newTag)
                         Button("追加") {
-                            let value = newTag.trimmingCharacters(in: .whitespacesAndNewlines)
-                            if !value.isEmpty, value != "すべて" { selectedTags.insert(value) }
-                            newTag = ""
+                            let value = draft.newTag.trimmingCharacters(in: .whitespacesAndNewlines)
+                            if !value.isEmpty, value != "すべて" { draft.selectedTags.insert(value) }
+                            draft.newTag = ""
                         }
-                        .disabled(newTag.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        .disabled(draft.newTag.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                     }
                 }
                 Section {
-                    Toggle("上に固定", isOn: $isPinned)
-                    Toggle("任意サイト", isOn: $isOptional)
+                    Toggle("上に固定", isOn: $draft.isPinned)
+                    Toggle("任意サイト", isOn: $draft.isOptional)
                     Text("任意サイトはバッジ・完了判定・記録の対象に入りません。済みにするとボーナスになります。")
                         .font(.caption)
                         .foregroundStyle(.secondary)
-                    Toggle("もう更新対象にしない", isOn: $isUpdateExcluded)
+                    Toggle("もう更新対象にしない", isOn: $draft.isUpdateExcluded)
                     Text("すべて最新確認・先読み・更新確認の対象から外れます。サイトを開くことや、手動の最新確認はできます。")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
                 editTimingSection
-                if original != nil, NovelStore.shared.isNovelURLString(urlString) {
+                if original != nil, NovelStore.shared.isNovelURLString(draft.urlString) {
                     Section("小説モード") {
                         Button(role: .destructive) {
                             Task {
-                                await NovelStore.shared.clearCache(forURLString: urlString)
-                                novelCacheCleared = true
+                                await NovelStore.shared.clearCache(forURLString: draft.urlString)
+                                draft.novelCacheCleared = true
                             }
                         } label: {
                             Label("この作品のキャッシュを消す", systemImage: "trash")
                         }
-                        if novelCacheCleared {
+                        if draft.novelCacheCleared {
                             Text("キャッシュを消しました。続き位置は残っています。")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
                     }
                 }
-                if let errorMessage {
+                if let errorMessage = draft.errorMessage {
                     Section {
                         Text(errorMessage)
                             .foregroundStyle(.red)
@@ -4845,23 +4859,23 @@ struct LinkEditView: View {
     @ViewBuilder
     private var editLinkSection: some View {
         Section("リンク") {
-            TextField("名前", text: $title)
-            TextField("メモ", text: $memo)
-            TextField("URL", text: $urlString)
+            TextField("名前", text: $draft.title)
+            TextField("メモ", text: $draft.memo)
+            TextField("URL", text: $draft.urlString)
                 .keyboardType(.URL)
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
             HStack {
                 Button("コピーしたURLを貼る") {
                     if let copied = UIPasteboard.general.string {
-                        urlString = copied.trimmingCharacters(in: .whitespacesAndNewlines)
+                        draft.urlString = copied.trimmingCharacters(in: .whitespacesAndNewlines)
                     }
                 }
                 Spacer()
-                Button(isFetchingTitle ? "取得中…" : "名前を取得") {
+                Button(draft.isFetchingTitle ? "取得中…" : "名前を取得") {
                     Task { await fetchTitle() }
                 }
-                .disabled(isFetchingTitle || normalizedURL == nil)
+                .disabled(draft.isFetchingTitle || normalizedURL == nil)
             }
         }
     }
@@ -4869,7 +4883,7 @@ struct LinkEditView: View {
     @ViewBuilder
     private var editTimingSection: some View {
         Section("更新タイミング") {
-            Picker("更新タイミング", selection: $checkTimingRaw) {
+            Picker("更新タイミング", selection: $draft.checkTimingRaw) {
                 Text("全体設定に従う").tag("inherit")
                 Text("常時").tag("always")
                 Text("Wi-Fi時のみ").tag("wifiOnly")
@@ -4882,7 +4896,7 @@ struct LinkEditView: View {
     }
 
     private var normalizedURL: URL? {
-        var text = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
+        var text = draft.urlString.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return nil }
         if !text.contains("://") {
             text = "https://" + text
@@ -4895,56 +4909,56 @@ struct LinkEditView: View {
 
     private func save() {
         guard let url = normalizedURL else {
-            errorMessage = "URLを確認してください。"
+            draft.errorMessage = "URLを確認してください。"
             return
         }
         if url.absoluteString != original?.urlString,
            !NovelStore.shared.isNovelURLString(url.absoluteString),
            existingItems.contains(where: { $0.id != original?.id && $0.urlString == url.absoluteString }) {
-            errorMessage = "同じURLが既に登録されています。"
+            draft.errorMessage = "同じURLが既に登録されています。"
             return
         }
-        let finalTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let finalTitle = draft.title.trimmingCharacters(in: .whitespacesAndNewlines)
         onSave(LinkItem(
             id: original?.id ?? UUID(),
             title: finalTitle.isEmpty ? (url.host ?? "リンク") : finalTitle,
             urlString: url.absoluteString,
-            isPinned: isPinned,
+            isPinned: draft.isPinned,
             lastOpenedAt: original?.lastOpenedAt,
-            category: selectedTags.sorted().first,
-            tags: selectedTags.sorted(),
-            checkTiming: checkTimingRaw == "inherit" ? nil : checkTimingRaw,
+            category: draft.selectedTags.sorted().first,
+            tags: draft.selectedTags.sorted(),
+            checkTiming: draft.checkTimingRaw == "inherit" ? nil : draft.checkTimingRaw,
             lastCheckedAt: original?.lastCheckedAt,
                 pageZoom: original?.pageZoom,
-                memo: memo.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : memo.trimmingCharacters(in: .whitespacesAndNewlines),
+                memo: draft.memo.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : draft.memo.trimmingCharacters(in: .whitespacesAndNewlines),
                 isLinkBroken: original?.isLinkBroken,
                 createdAt: original?.createdAt ?? Date(),
                 isArchived: original?.isArchived,
                 doneAt: original?.doneAt,
                 skippedAt: original?.skippedAt,
-                isOptional: isOptional,
-                isUpdateExcluded: isUpdateExcluded
+                isOptional: draft.isOptional,
+                isUpdateExcluded: draft.isUpdateExcluded
         ))
         dismiss()
     }
 
     private func fetchTitle() async {
         guard let url = normalizedURL else { return }
-        isFetchingTitle = true
-        defer { isFetchingTitle = false }
+        draft.isFetchingTitle = true
+        defer { draft.isFetchingTitle = false }
         do {
             var request = URLRequest(url: url)
             request.timeoutInterval = 10
             let (data, _) = try await URLSession.shared.data(for: request)
             let html = String(decoding: data.prefix(200_000), as: UTF8.self)
             if let fetched = Self.extractTitle(from: html), !fetched.isEmpty {
-                title = fetched
-                errorMessage = nil
+                draft.title = fetched
+                draft.errorMessage = nil
             } else {
-                errorMessage = "名前を取得できませんでした。手で入力してください。"
+                draft.errorMessage = "名前を取得できませんでした。手で入力してください。"
             }
         } catch {
-            errorMessage = "名前を取得できませんでした。手で入力してください。"
+            draft.errorMessage = "名前を取得できませんでした。手で入力してください。"
         }
     }
 
@@ -5528,7 +5542,7 @@ struct BrowserView: View {
         NavigationStack {
             VStack(spacing: 0) {
                 if isNovel && novelStore.settings.barPosition == "top" {
-                    NovelBarView(controller: novelController, autoMode: novelStore.settings.autoMode, autoSeconds: novelStore.settings.autoSeconds)
+                    NovelBarView(controller: novelController)
                 }
                 ZStack(alignment: .top) {
                     if currentItem.url != nil {
@@ -5542,7 +5556,7 @@ struct BrowserView: View {
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 if isNovel && novelStore.settings.barPosition != "top" {
-                    NovelBarView(controller: novelController, autoMode: novelStore.settings.autoMode, autoSeconds: novelStore.settings.autoSeconds)
+                    NovelBarView(controller: novelController)
                 }
             }
             .onAppear {
@@ -5553,7 +5567,7 @@ struct BrowserView: View {
             }
             .onChange(of: scenePhase) { _, phase in
                 if phase != .active {
-                    novelController.pauseForInterruption()
+                    novelController.handleInterruption()
                 }
             }
             .onDisappear {
