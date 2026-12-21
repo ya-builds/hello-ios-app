@@ -11,7 +11,7 @@ private enum PocketLinkIntentData {
     }
 
     static var tags: [String] {
-        UserDefaults.standard.stringArray(forKey: "pocketLink.categories.v1") ?? ["勉強"]
+        UserDefaults.standard.stringArray(forKey: "pocketLink.categories.v1") ?? []
     }
 
     static func enqueue(action: String, value: String) {

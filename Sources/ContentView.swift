@@ -121,7 +121,7 @@ final class LinkStore: ObservableObject {
     @Published var items: [LinkItem] = [] {
         didSet { save() }
     }
-    @Published var categories: [String] = ["勉強"] {
+    @Published var categories: [String] = ["勉強", "ゲーム", "ナレッジ"] {
         didSet { saveCategories() }
     }
     @Published var tagColors: [String: String] = [:] {
@@ -130,10 +130,6 @@ final class LinkStore: ObservableObject {
 
     private let itemsKey = "pocketLink.items.v1"
     private let seededKey = "pocketLink.seeded.v1"
-    private let seededExtraSitesKey = "pocketLink.seededExtraSites.v1"
-    private let seededGameSitesKey = "pocketLink.seededGameSites.v1"
-    private let seededKnowledgeSitesKey = "pocketLink.seededKnowledgeSites.v1"
-    private let migratedLightDefaultTagsKey = "pocketLink.migratedLightDefaultTags.v1"
     private let categoriesKey = "pocketLink.categories.v1"
     private let tagColorsKey = "pocketLink.tagColors.v1"
 
@@ -152,118 +148,7 @@ final class LinkStore: ObservableObject {
             UserDefaults.standard.set(true, forKey: seededKey)
             save()
         }
-        // Migrate registered study sites from the former Muse public URLs
-        // to GitHub Pages. Exact-match only, so user-changed URLs and all
-        // other registration data are preserved; safe to run every launch.
-        var migratedStudySiteURLs = false
-        for index in items.indices {
-            if let newURL = Self.studySiteURLMigrations[items[index].urlString] {
-                items[index].urlString = newURL
-                migratedStudySiteURLs = true
-            }
-        }
-        if migratedStudySiteURLs { save() }
-        // Rename the former default tag, merging into ナレッジ if it exists.
-        if categories.contains("活用術ナレッジ") || items.contains(where: { $0.tagNames.contains("活用術ナレッジ") }) {
-            renameCategory("活用術ナレッジ", to: "ナレッジ")
-            save()
-            saveCategories()
-            UserDefaults.standard.set(tagColors, forKey: tagColorsKey)
-        }
-        // Rename the former default site title, but only when the user has
-        // not customized it (same URL and exact former title).
-        var renamedKnowledgeSite = false
-        for index in items.indices where items[index].urlString == Self.knowledgeDefaults[0].urlString && items[index].title == "朝刊の活用術ナレッジ" {
-            items[index].title = "活用術ナレッジ"
-            renamedKnowledgeSite = true
-        }
-        if renamedKnowledgeSite { save() }
-        // One-time migration: the two light default sites now use the study
-        // tag. Only migrate installs where their tags are still exactly the
-        // former default, so user-customized tags are preserved.
-        if !UserDefaults.standard.bool(forKey: migratedLightDefaultTagsKey) {
-            let targetURLs = Set(Self.extraDefaults.dropFirst().map(\.urlString))
-            var migratedLightDefaultTags = false
-            for index in items.indices where targetURLs.contains(items[index].urlString) && items[index].tagNames == ["気軽"] {
-                items[index].category = "勉強"
-                items[index].tags = ["勉強"]
-                migratedLightDefaultTags = true
-            }
-            if migratedLightDefaultTags {
-                if !categories.contains("勉強") { categories.append("勉強") }
-                save()
-                saveCategories()
-            }
-            UserDefaults.standard.set(true, forKey: migratedLightDefaultTagsKey)
-        }
-        // One-time migration: add the three newer default sites to existing
-        // installs only if the same URL is not registered. The flag prevents
-        // resurrecting them after the user deletes them.
-        if !UserDefaults.standard.bool(forKey: seededExtraSitesKey) {
-            let existingURLs = Set(items.map(\.urlString))
-            let additions = Self.extraDefaults.filter { !existingURLs.contains($0.urlString) }
-            if !additions.isEmpty {
-                items.append(contentsOf: additions)
-                for tag in additions.flatMap(\.tagNames) where !categories.contains(tag) {
-                    categories.append(tag)
-                }
-                save()
-                saveCategories()
-            }
-            UserDefaults.standard.set(true, forKey: seededExtraSitesKey)
-        }
-        // One-time migration: add the two game default sites to existing
-        // installs only if the same URL is not registered. The flag prevents
-        // resurrecting them after the user deletes them.
-        if !UserDefaults.standard.bool(forKey: seededGameSitesKey) {
-            let existingURLs = Set(items.map(\.urlString))
-            let additions = Self.gameDefaults.filter { !existingURLs.contains($0.urlString) }
-            if !additions.isEmpty {
-                items.append(contentsOf: additions)
-                for tag in additions.flatMap(\.tagNames) where !categories.contains(tag) {
-                    categories.append(tag)
-                }
-                save()
-                saveCategories()
-            }
-            for tag in Self.gameDefaults.flatMap(\.tagNames) where items.contains(where: { $0.tagNames.contains(tag) }) && !categories.contains(tag) {
-                categories.append(tag)
-                saveCategories()
-            }
-            UserDefaults.standard.set(true, forKey: seededGameSitesKey)
-        }
-        // One-time migration: add the knowledge default site to existing
-        // installs only if the same URL is not registered. The flag prevents
-        // resurrecting it after the user deletes it.
-        if !UserDefaults.standard.bool(forKey: seededKnowledgeSitesKey) {
-            let existingURLs = Set(items.map(\.urlString))
-            let additions = Self.knowledgeDefaults.filter { !existingURLs.contains($0.urlString) }
-            if !additions.isEmpty {
-                items.append(contentsOf: additions)
-                for tag in additions.flatMap(\.tagNames) where !categories.contains(tag) {
-                    categories.append(tag)
-                }
-                save()
-                saveCategories()
-            }
-            for tag in Self.knowledgeDefaults.flatMap(\.tagNames) where items.contains(where: { $0.tagNames.contains(tag) }) && !categories.contains(tag) {
-                categories.append(tag)
-                saveCategories()
-            }
-            UserDefaults.standard.set(true, forKey: seededKnowledgeSitesKey)
-        }
     }
-
-    static let studySiteURLMigrations: [String: String] = [
-        "https://muse.ai/s/ipaguo-qu-wen-db-pm-xnxv6xtb0yvxr63/IMl9ld2DcmHlQfmlK5xYA7dqdYmCarNwMjqCyEopaCM": "https://ya-builds.github.io/study-sites/ipa/",
-        "https://muse.ai/s/gong-tong-tesutoqing-bao-1ri-1wen-yt6xt9u7qxm84/xx_RfN9mDUz5Tseu47GXBUSI656j7QFwxxDGweEjQ9g": "https://ya-builds.github.io/study-sites/kyotsu/",
-        "https://muse.ai/s/an-ji-kado-pxh6xtysxuxnxxxxxv/zidCAMMK_hL-7ByG6H20G56vYpqBgBUPZR-CtSzIGmA": "https://ya-builds.github.io/study-sites/anki/",
-        "https://muse.ai/s/ying-zuo-wen-lian-xi-xzb6xtxat6velxr/Kb33hESXUIzt_TZvnzYhaRBVsovs8B9ch2XfN-XX9AU": "https://ya-builds.github.io/study-sites/eisakubun/",
-        "https://muse.ai/s/shi-shi-kuizu-ue6xuxt8xxsxrxks/akYs6Wv5ys5ZBe-ERg8vJTRmHfBZxABqE0w1A_MjOWo": "https://ya-builds.github.io/study-sites/jiji/",
-        "https://muse.ai/s/mei-ri-za-xue-cxg6xuxtexyxafsxk/sYgTQPF27hf09RysbMYMBPYekgL7jDfK4V0RWNJHj2U": "https://ya-builds.github.io/study-sites/zatsugaku/",
-        "https://muse.ai/s/kotowaza-si-zi-shou-yu-xaxt6xuxtgxz8oxb8/UHMnbzckFy7G5abUSP0OWslQGiYZeNv4c-AqkNZUIUs": "https://ya-builds.github.io/study-sites/kotowaza/",
-        "https://muse.ai/s/zhao-kan-nohuo-yong-shu-naretuzi-xap6xvixlfzxcyu/R9w-C6k_QIHtcrzohU2uQlyImpRGzCy4GZ_Qa3ea3yI": "https://ya-builds.github.io/study-sites/knowledge/",
-    ]
 
     static let defaults: [LinkItem] = [
         LinkItem(title: "IPA過去問 PM・DB", urlString: "https://ya-builds.github.io/study-sites/ipa/"),
@@ -814,10 +699,6 @@ struct ContentView: View {
             .dynamicTypeSize(fontStyleRaw == "large" ? .xLarge : .large)
             .onAppear {
                 migrateCharacterBackgroundLinkage()
-                if initialCategory == "活用術ナレッジ" { initialCategory = "ナレッジ" }
-                if badgeTarget == "活用術ナレッジ" { badgeTarget = "ナレッジ" }
-                renameWeekdayTarget("活用術ナレッジ", to: "ナレッジ")
-                renameBadgeWeekdayTag("活用術ナレッジ", to: "ナレッジ")
                 if doneDisplayModeRaw.isEmpty {
                     doneDisplayModeRaw = hideDoneToday ? "hide" : (moveDoneToBottom ? "bottom" : "stay")
                 }

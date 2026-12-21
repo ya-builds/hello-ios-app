@@ -5,7 +5,7 @@ import WebKit
 
 struct NovelSettings: Codable, Equatable {
     var enabled: Bool = true
-    var domains: [String] = ["kakuyomu.jp", "ncode.syosetu.com", "novel18.syosetu.com"]
+    var domains: [String] = ["kakuyomu.jp", "ncode.syosetu.com"]
     var barPosition: String = "bottom" // bottom / top
     var autoMode: String = "off" // off / page / time
     var autoSeconds: Int = 30
@@ -21,7 +21,7 @@ struct NovelSettings: Codable, Equatable {
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         enabled = try container.decodeIfPresent(Bool.self, forKey: .enabled) ?? true
-        domains = try container.decodeIfPresent([String].self, forKey: .domains) ?? ["kakuyomu.jp", "ncode.syosetu.com", "novel18.syosetu.com"]
+        domains = try container.decodeIfPresent([String].self, forKey: .domains) ?? ["kakuyomu.jp", "ncode.syosetu.com"]
         barPosition = try container.decodeIfPresent(String.self, forKey: .barPosition) ?? "bottom"
         autoMode = try container.decodeIfPresent(String.self, forKey: .autoMode) ?? "off"
         autoSeconds = min(999, max(1, try container.decodeIfPresent(Int.self, forKey: .autoSeconds) ?? 30))
