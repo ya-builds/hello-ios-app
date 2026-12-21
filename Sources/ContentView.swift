@@ -403,6 +403,9 @@ final class LinkStore: ObservableObject {
     func upsert(_ item: LinkItem) {
         item.tagNames.forEach(addCategory)
         if let index = items.firstIndex(where: { $0.id == item.id }) {
+            if items[index].urlString != item.urlString {
+                NovelStore.shared.clearProgress(for: item.id)
+            }
             items[index] = item
         } else {
             items.append(item)
@@ -488,7 +491,7 @@ final class LinkStore: ObservableObject {
         if merge {
             var seenURLs = Set(items.map(\.urlString))
             var additions: [LinkItem] = []
-            for item in decoded where !seenURLs.contains(item.urlString) {
+            for item in decoded where !seenURLs.contains(item.urlString) || NovelStore.shared.isNovelURLString(item.urlString) {
                 seenURLs.insert(item.urlString)
                 additions.append(item)
             }
@@ -561,6 +564,8 @@ struct SettingsBackup: Codable {
     var badgeCountMode: String?
     var tagDisplayOrder: [String]?
     var tagColors: [String: String]?
+    var novelSettings: NovelSettings?
+    var novelProgress: [String: NovelProgress]?
 }
 
 struct CombinedBackup: Codable {
@@ -573,6 +578,7 @@ struct ContentView: View {
     @StateObject private var store = LinkStore()
     @StateObject private var browserSession = BrowserSession()
     @StateObject private var reminderStore = ReminderStore()
+    @ObservedObject private var novelStore = NovelStore.shared
     @State private var showingReminders = false
     @AppStorage("pocketLink.displayMode") private var displayModeRaw = DisplayMode.list.rawValue
     @State private var searchText = ""
@@ -1581,6 +1587,7 @@ struct ContentView: View {
             Toggle("Wi-Fi先読み", isOn: $wifiPrefetch)
             Button { closeSettingsThen { showingReminders = true } } label: { Label("リマインダー", systemImage: "bell") }
         }
+        NovelSettingsSection()
         Section {
             Picker("標準のバッジ対象", selection: $badgeTarget) {
                 Text("すべて").tag("すべて")
@@ -2602,7 +2609,7 @@ struct ContentView: View {
                 Button {
                     open(item)
                 } label: {
-                    LinkRow(item: item, isChecking: browserSession.checkingIDs.contains(item.id), isSimple: displayMode == .simple, timingLabel: timingLabel(for: item), tagColors: store.tagColors) { requestCheck(item) }
+                    LinkRow(item: item, isChecking: browserSession.checkingIDs.contains(item.id), isSimple: displayMode == .simple, timingLabel: timingLabel(for: item), tagColors: store.tagColors, hasUnreadNovel: novelStore.hasUnread(item)) { requestCheck(item) }
                 }
                 .buttonStyle(.plain)
                 .listRowBackground(
@@ -2654,7 +2661,7 @@ struct ContentView: View {
                     Button {
                         open(item)
                     } label: {
-                        LinkCard(item: item, isChecking: browserSession.checkingIDs.contains(item.id), isSimple: false, timingLabel: timingLabel(for: item), tagColors: store.tagColors) { requestCheck(item) }
+                        LinkCard(item: item, isChecking: browserSession.checkingIDs.contains(item.id), isSimple: false, timingLabel: timingLabel(for: item), tagColors: store.tagColors, hasUnreadNovel: novelStore.hasUnread(item)) { requestCheck(item) }
                     }
                     .buttonStyle(.plain)
                     .offset(x: cardDragOffsets[item.id] ?? 0)
@@ -2943,7 +2950,7 @@ struct ContentView: View {
     }
 
     private func currentSettingsBackup() -> SettingsBackup {
-        SettingsBackup(displayMode: displayModeRaw, initialCategory: initialCategory, globalCheckTiming: globalCheckTimingRaw, sortMode: sortModeRaw, startupMode: startupModeRaw, reminders: reminderStore.items, signingEnabled: reminderStore.signingEnabled, signingHour: reminderStore.signingHour, signingMinute: reminderStore.signingMinute, shortcutName: reminderStore.shortcutName, categories: store.categories, globalPageZoom: globalPageZoom, badgeTarget: badgeTarget, badgeTargetsByWeekday: badgeTargetsByWeekday, swipeSwapped: swipeSwapped, badgeWeekdaysByTag: storedBadgeWeekdaysByTag, badgeCountMode: badgeCountModeRaw, tagDisplayOrder: tagDisplayOrder, tagColors: store.tagColors)
+        SettingsBackup(displayMode: displayModeRaw, initialCategory: initialCategory, globalCheckTiming: globalCheckTimingRaw, sortMode: sortModeRaw, startupMode: startupModeRaw, reminders: reminderStore.items, signingEnabled: reminderStore.signingEnabled, signingHour: reminderStore.signingHour, signingMinute: reminderStore.signingMinute, shortcutName: reminderStore.shortcutName, categories: store.categories, globalPageZoom: globalPageZoom, badgeTarget: badgeTarget, badgeTargetsByWeekday: badgeTargetsByWeekday, swipeSwapped: swipeSwapped, badgeWeekdaysByTag: storedBadgeWeekdaysByTag, badgeCountMode: badgeCountModeRaw, tagDisplayOrder: tagDisplayOrder, tagColors: store.tagColors, novelSettings: novelStore.settings, novelProgress: novelStore.progressByItem)
     }
 
     private func prepareSettingsExport() {
@@ -3018,6 +3025,9 @@ struct ContentView: View {
             if let mode = backup.badgeCountMode { badgeCountModeRaw = mode }
         }
         if selected.contains(10), let swapped = backup.swipeSwapped { swipeSwapped = swapped }
+        if selected.contains(11) {
+            novelStore.applyBackup(settings: backup.novelSettings, progress: backup.novelProgress)
+        }
         Task { await reminderStore.scheduleAll(requestPermission: false) }
         message = "設定を適用しました。"
     }
@@ -3520,7 +3530,7 @@ struct SettingsCompareView: View {
     let current: SettingsBackup
     let backup: SettingsBackup
     let onApply: (Set<Int>) -> Void
-    @State private var selected: Set<Int> = Set(0..<11)
+    @State private var selected: Set<Int> = Set(0..<12)
     private var rows: [(String, String, String)] {
         [
             ("表示方法", DisplayMode(rawValue: current.displayMode)?.label ?? current.displayMode, DisplayMode(rawValue: backup.displayMode)?.label ?? backup.displayMode),
@@ -3533,7 +3543,8 @@ struct SettingsCompareView: View {
             ("タグ一覧", current.categories.joined(separator: ", "), backup.categories.joined(separator: ", ")),
             ("全体の文字サイズ", zoomLabel(current.globalPageZoom), zoomLabel(backup.globalPageZoom)),
             ("バッジ対象・曜日", badgeLabel(current), badgeLabel(backup)),
-            ("スワイプ左右入替", (current.swipeSwapped ?? false) ? "オン" : "オフ", (backup.swipeSwapped ?? false) ? "オン" : "オフ")
+            ("スワイプ左右入替", (current.swipeSwapped ?? false) ? "オン" : "オフ", (backup.swipeSwapped ?? false) ? "オン" : "オフ"),
+            ("小説モード", current.novelSettings?.summary ?? "なし", backup.novelSettings?.summary ?? "なし（古いバックアップ）")
         ]
     }
     private func badgeLabel(_ backup: SettingsBackup) -> String {
@@ -3591,6 +3602,7 @@ struct ShareSheet: UIViewControllerRepresentable {
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("6.3", ["小説モードを追加しました。続き位置、前へ・次へ、自動送り、文字サイズと背景色、未読の印に対応しました。"]),
         ("6.2", ["設定から署名更新ショートカットを実行できるようにしました。"]),
         ("6.1", ["勉強サイトのリンクを新しい住所へ移し、登録済みのリンクも自動で差し替えるようにしました。"]),
         ("6.0", ["かわいいキャラクター・アイテム・アイコンを増やし、解放されたら設定アイコンに赤いポッチが出るようにしました。済みにした瞬間の演出、背景画像、下に引っ張って更新、更新対象から外す設定も追加しました。挨拶の時間帯やタグ欄の動きなども直しました。"]),
@@ -4615,6 +4627,7 @@ struct LinkRow: View {
     let isSimple: Bool
     let timingLabel: String
     let tagColors: [String: String]
+    var hasUnreadNovel: Bool = false
     let onCheck: () -> Void
 
     var body: some View {
@@ -4685,6 +4698,12 @@ struct LinkRow: View {
             .buttonStyle(.borderless)
             .fixedSize()
             .accessibilityLabel("最新確認")
+            if hasUnreadNovel {
+                Circle()
+                    .fill(Color.blue)
+                    .frame(width: 10, height: 10)
+                    .accessibilityLabel("未読あり")
+            }
             Image(systemName: "chevron.right")
                 .fixedSize()
                 .font(.caption.weight(.semibold))
@@ -4706,6 +4725,7 @@ struct LinkCard: View {
     let isSimple: Bool
     let timingLabel: String
     let tagColors: [String: String]
+    var hasUnreadNovel: Bool = false
     let onCheck: () -> Void
 
     var body: some View {
@@ -4741,6 +4761,12 @@ struct LinkCard: View {
                         .padding(.horizontal, 5)
                         .padding(.vertical, 1)
                         .background(Color.orange.opacity(0.15), in: Capsule())
+                }
+                if hasUnreadNovel {
+                    Circle()
+                        .fill(Color.blue)
+                        .frame(width: 10, height: 10)
+                        .accessibilityLabel("未読あり")
                 }
                 Image(systemName: "chevron.right")
                     .font(.caption.weight(.semibold))
@@ -4834,6 +4860,7 @@ struct LinkEditView: View {
     @State private var newTag = ""
     @State private var isFetchingTitle = false
     @State private var errorMessage: String?
+    @State private var novelCacheCleared = false
 
     init(item: LinkItem?, categories: [String], existingItems: [LinkItem], onSave: @escaping (LinkItem) -> Void) {
         original = item
@@ -4896,6 +4923,23 @@ struct LinkEditView: View {
                         .foregroundStyle(.secondary)
                 }
                 editTimingSection
+                if original != nil, NovelStore.shared.isNovelURLString(urlString) {
+                    Section("小説モード") {
+                        Button(role: .destructive) {
+                            Task {
+                                await NovelStore.shared.clearCache(forURLString: urlString)
+                                novelCacheCleared = true
+                            }
+                        } label: {
+                            Label("この作品のキャッシュを消す", systemImage: "trash")
+                        }
+                        if novelCacheCleared {
+                            Text("キャッシュを消しました。続き位置は残っています。")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                }
                 if let errorMessage {
                     Section {
                         Text(errorMessage)
@@ -4974,6 +5018,7 @@ struct LinkEditView: View {
             return
         }
         if url.absoluteString != original?.urlString,
+           !NovelStore.shared.isNovelURLString(url.absoluteString),
            existingItems.contains(where: { $0.id != original?.id && $0.urlString == url.absoluteString }) {
             errorMessage = "同じURLが既に登録されています。"
             return
@@ -5417,7 +5462,7 @@ final class BrowserSession: ObservableObject {
             return
         }
         let timing = item.isUpdateExcludedSite ? .manual : (item.checkTiming.flatMap(CheckTiming.init(rawValue:)) ?? globalCheckTiming)
-        let page = WebPage(item: item, timing: timing, isWiFi: isWiFi, onChecked: { [weak self] id, date in
+        let page = WebPage(item: item, timing: timing, isWiFi: isWiFi, initialURL: item.url, onChecked: { [weak self] id, date in
             onChecked(id, date)
             self?.checkingIDs.remove(id)
             self?.checkingPages[id] = nil
@@ -5447,7 +5492,7 @@ final class BrowserSession: ObservableObject {
             page.webView.pageZoom = item.pageZoom ?? globalPageZoom
             return page
         }
-        let page = WebPage(item: item, timing: timing, isWiFi: isWiFi, globalPageZoom: globalPageZoom, onChecked: { [weak self] id, date in
+        let page = WebPage(item: item, timing: timing, isWiFi: isWiFi, globalPageZoom: globalPageZoom, initialURL: NovelStore.shared.resumeURL(for: item) ?? item.url, onChecked: { [weak self] id, date in
             onChecked(id, date)
             self?.checkingIDs.remove(id)
         }, onCheckEnded: { [weak self] id in
@@ -5464,6 +5509,7 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
     let timing: CheckTiming
     @Published var isLoading = true
     @Published var needsAccessPrompt = false
+    @Published var loadFailed = false
     @Published var canGoBack = false
     @Published var canGoForward = false
     let webView: WKWebView
@@ -5472,7 +5518,7 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
     private let onCheckEnded: (UUID) -> Void
     private var pendingNetworkCheck: Bool
 
-    init(item: LinkItem, timing: CheckTiming, isWiFi: Bool, globalPageZoom: Double = 1, onChecked: @escaping (UUID, Date) -> Void, onCheckEnded: @escaping (UUID) -> Void = { _ in }) {
+    init(item: LinkItem, timing: CheckTiming, isWiFi: Bool, globalPageZoom: Double = 1, initialURL: URL? = nil, onChecked: @escaping (UUID, Date) -> Void, onCheckEnded: @escaping (UUID) -> Void = { _ in }) {
         itemID = item.id
         self.onChecked = onChecked
         self.onCheckEnded = onCheckEnded
@@ -5488,8 +5534,8 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
         webView.uiDelegate = self
         webView.allowsBackForwardNavigationGestures = true
         webView.pageZoom = item.pageZoom ?? globalPageZoom
-        if let url {
-            var request = URLRequest(url: url)
+        if let loadURL = initialURL ?? url {
+            var request = URLRequest(url: loadURL)
             switch timing {
             case .always:
                 request.cachePolicy = .useProtocolCachePolicy
@@ -5506,10 +5552,12 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
 
     func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
         isLoading = true
+        loadFailed = false
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         isLoading = false
+        loadFailed = false
         canGoBack = webView.canGoBack
         canGoForward = webView.canGoForward
         needsAccessPrompt = false
@@ -5520,16 +5568,18 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
     }
 
     func loadFromNetwork() {
-        guard let url else { return }
+        guard let targetURL = webView.url ?? url else { return }
         needsAccessPrompt = false
+        loadFailed = false
         pendingNetworkCheck = true
-        var request = URLRequest(url: url)
+        var request = URLRequest(url: targetURL)
         request.cachePolicy = .reloadRevalidatingCacheData
         webView.load(request)
     }
 
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
         isLoading = false
+        loadFailed = true
         if pendingNetworkCheck {
             pendingNetworkCheck = false
             onCheckEnded(itemID)
@@ -5538,6 +5588,7 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
 
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
         isLoading = false
+        loadFailed = true
         if pendingNetworkCheck {
             pendingNetworkCheck = false
             onCheckEnded(itemID)
@@ -5562,6 +5613,9 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
 
 struct BrowserView: View {
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.scenePhase) private var scenePhase
+    @ObservedObject private var novelStore = NovelStore.shared
+    @StateObject private var novelController = NovelBrowserController()
     let item: LinkItem
     @ObservedObject var session: BrowserSession
     let items: [LinkItem]
@@ -5578,18 +5632,51 @@ struct BrowserView: View {
         items.first(where: { $0.id == session.currentID }) ?? item
     }
 
+    private func startNovelControllerIfNeeded() {
+        if novelStore.isNovel(currentItem) {
+            let page = session.page(for: currentItem, globalCheckTiming: globalCheckTiming, globalPageZoom: globalPageZoom, onChecked: onChecked)
+            novelController.start(item: currentItem, page: page)
+        } else {
+            novelController.stop()
+        }
+    }
+
     var body: some View {
         let page = session.page(for: currentItem, globalCheckTiming: globalCheckTiming, globalPageZoom: globalPageZoom, onChecked: onChecked)
+        let isNovel = novelStore.isNovel(currentItem)
         NavigationStack {
-            ZStack(alignment: .top) {
-                if currentItem.url != nil {
-                    RetainedWebView(page: page)
-                        .id(currentItem.id)
-                } else {
-                    ContentUnavailableView("URLを開けません", systemImage: "link.badge.plus")
+            VStack(spacing: 0) {
+                if isNovel && novelStore.settings.barPosition == "top" {
+                    NovelBarView(controller: novelController, autoMode: novelStore.settings.autoMode, autoSeconds: novelStore.settings.autoSeconds)
                 }
-                LoadingIndicator(page: page)
-                    .id(currentItem.id)
+                ZStack(alignment: .top) {
+                    if currentItem.url != nil {
+                        RetainedWebView(page: page)
+                            .id(currentItem.id)
+                    } else {
+                        ContentUnavailableView("URLを開けません", systemImage: "link.badge.plus")
+                    }
+                    LoadingIndicator(page: page)
+                        .id(currentItem.id)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                if isNovel && novelStore.settings.barPosition != "top" {
+                    NovelBarView(controller: novelController, autoMode: novelStore.settings.autoMode, autoSeconds: novelStore.settings.autoSeconds)
+                }
+            }
+            .onAppear {
+                startNovelControllerIfNeeded()
+            }
+            .onChange(of: currentItem.id) { _, _ in
+                startNovelControllerIfNeeded()
+            }
+            .onChange(of: scenePhase) { _, phase in
+                if phase != .active {
+                    novelController.pauseForInterruption()
+                }
+            }
+            .onDisappear {
+                novelController.stop()
             }
             .navigationBarTitleDisplayMode(.inline)
             .safeAreaInset(edge: .top) {
