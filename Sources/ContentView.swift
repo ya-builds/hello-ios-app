@@ -675,7 +675,7 @@ struct ContentView: View {
                     )
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .contentShape(Rectangle())
-                    .simultaneousGesture(tagSwipeGesture)
+                    .highPriorityGesture(tagSwipeGesture)
                 } else if displayMode == .list || displayMode == .simple {
                     listView
                 } else {
@@ -2391,9 +2391,9 @@ struct ContentView: View {
     }
 
     private var tagSwipeGesture: some Gesture {
-        DragGesture(minimumDistance: 40)
+        DragGesture(minimumDistance: 30)
             .onEnded { value in
-                guard abs(value.translation.width) > 60,
+                guard abs(value.translation.width) > 45,
                       abs(value.translation.width) > abs(value.translation.height) * 1.5 else { return }
                 moveTagSelection(by: value.translation.width < 0 ? 1 : -1)
             }
@@ -2487,7 +2487,7 @@ struct ContentView: View {
                 Button {
                     open(item)
                 } label: {
-                    LinkRow(item: item, isChecking: browserSession.checkingIDs.contains(item.id), isSimple: displayMode == .simple, timingLabel: timingLabel(for: item), tagColors: store.tagColors, hasUnreadNovel: novelStore.hasUnread(item)) { requestCheck(item) }
+                    LinkRow(item: item, isChecking: browserSession.checkingIDs.contains(item.id), isSimple: displayMode == .simple, timingLabel: timingLabel(for: item), tagColors: store.tagColors, novelDifference: novelStore.unreadDifference(item)) { requestCheck(item) }
                 }
                 .buttonStyle(.plain)
                 .listRowBackground(
@@ -2519,7 +2519,7 @@ struct ContentView: View {
             Color.clear
                 .frame(height: 420)
                 .contentShape(Rectangle())
-                .simultaneousGesture(tagSwipeGesture)
+                .highPriorityGesture(tagSwipeGesture)
                 .listRowBackground(Color.clear)
                 .listRowSeparator(.hidden)
                 .listRowInsets(EdgeInsets())
@@ -2539,7 +2539,7 @@ struct ContentView: View {
                     Button {
                         open(item)
                     } label: {
-                        LinkCard(item: item, isChecking: browserSession.checkingIDs.contains(item.id), isSimple: false, timingLabel: timingLabel(for: item), tagColors: store.tagColors, hasUnreadNovel: novelStore.hasUnread(item)) { requestCheck(item) }
+                        LinkCard(item: item, isChecking: browserSession.checkingIDs.contains(item.id), isSimple: false, timingLabel: timingLabel(for: item), tagColors: store.tagColors, novelDifference: novelStore.unreadDifference(item)) { requestCheck(item) }
                     }
                     .buttonStyle(.plain)
                     .offset(x: cardDragOffsets[item.id] ?? 0)
@@ -2566,7 +2566,7 @@ struct ContentView: View {
             Color.clear
                 .frame(height: 420)
                 .contentShape(Rectangle())
-                .simultaneousGesture(tagSwipeGesture)
+                .highPriorityGesture(tagSwipeGesture)
                 .accessibilityHidden(true)
             }
         }
@@ -2995,6 +2995,9 @@ struct ContentView: View {
         }
         browserSession.check(item, globalCheckTiming: globalCheckTiming) { id, date in
             handleChecked(id, at: date)
+        }
+        if novelStore.isNovel(item) {
+            Task { await novelStore.checkNextEpisode(item) }
         }
     }
 
@@ -3470,6 +3473,7 @@ struct ShareSheet: UIViewControllerRepresentable {
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("6.7", ["タグ移動の不具合を直し、小説モードのTOP・戻る、話数表示、自動送りモード変更を改善しました。"]),
         ("6.6", ["小説モードの自動送りとTOP移動、ページ位置の復元を直しました。更新のお知らせからSideStoreを直接開くボタンはなくしました。"]),
         ("6.5", ["小説モードで目次や続き位置の不具合を直し、自動送りの切り替え、秒数変更、話数表示と話数指定に対応しました。文字サイズは変更しないを既定にしました。"]),
         ("6.3", ["小説モードを追加しました。続き位置、前へ・次へ、自動送り、文字サイズと背景色、未読の印に対応しました。"]),
@@ -4497,7 +4501,7 @@ struct LinkRow: View {
     let isSimple: Bool
     let timingLabel: String
     let tagColors: [String: String]
-    var hasUnreadNovel: Bool = false
+    var novelDifference: Int = 0
     let onCheck: () -> Void
 
     var body: some View {
@@ -4568,11 +4572,14 @@ struct LinkRow: View {
             .buttonStyle(.borderless)
             .fixedSize()
             .accessibilityLabel("最新確認")
-            if hasUnreadNovel {
-                Circle()
-                    .fill(Color.blue)
-                    .frame(width: 10, height: 10)
-                    .accessibilityLabel("未読あり")
+            if novelDifference >= 1 {
+                Text("\(novelDifference)")
+                    .font(.caption2.weight(.bold).monospacedDigit())
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(Color.blue, in: Capsule())
+                    .accessibilityLabel("進んだ先まであと\(novelDifference)話")
             }
             Image(systemName: "chevron.right")
                 .fixedSize()
@@ -4595,7 +4602,7 @@ struct LinkCard: View {
     let isSimple: Bool
     let timingLabel: String
     let tagColors: [String: String]
-    var hasUnreadNovel: Bool = false
+    var novelDifference: Int = 0
     let onCheck: () -> Void
 
     var body: some View {
@@ -4632,11 +4639,14 @@ struct LinkCard: View {
                         .padding(.vertical, 1)
                         .background(Color.orange.opacity(0.15), in: Capsule())
                 }
-                if hasUnreadNovel {
-                    Circle()
-                        .fill(Color.blue)
-                        .frame(width: 10, height: 10)
-                        .accessibilityLabel("未読あり")
+                if novelDifference >= 1 {
+                    Text("\(novelDifference)")
+                        .font(.caption2.weight(.bold).monospacedDigit())
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(Color.blue, in: Capsule())
+                        .accessibilityLabel("進んだ先まであと\(novelDifference)話")
                 }
                 Image(systemName: "chevron.right")
                     .font(.caption.weight(.semibold))

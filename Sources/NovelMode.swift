@@ -41,17 +41,24 @@ struct NovelProgress: Codable, Equatable {
     var scrollRatio: Double = 0
     var hasNext: Bool? = nil
     var updatedAt: Date? = nil
+    /// Episode number of the page last read (current position).
+    var currentEpisode: Int? = nil
+    /// Largest episode number reached so far. This is the total shown
+    /// in the bar / list, not the count from the table of contents.
+    var maxEpisode: Int? = nil
 
-    init(urlString: String, scrollY: Double = 0, scrollRatio: Double = 0, hasNext: Bool? = nil, updatedAt: Date? = nil) {
+    init(urlString: String, scrollY: Double = 0, scrollRatio: Double = 0, hasNext: Bool? = nil, updatedAt: Date? = nil, currentEpisode: Int? = nil, maxEpisode: Int? = nil) {
         self.urlString = urlString
         self.scrollY = scrollY
         self.scrollRatio = scrollRatio
         self.hasNext = hasNext
         self.updatedAt = updatedAt
+        self.currentEpisode = currentEpisode
+        self.maxEpisode = maxEpisode
     }
 
     enum CodingKeys: String, CodingKey {
-        case urlString, scrollY, scrollRatio, hasNext, updatedAt
+        case urlString, scrollY, scrollRatio, hasNext, updatedAt, currentEpisode, maxEpisode
     }
 
     init(from decoder: Decoder) throws {
@@ -61,6 +68,8 @@ struct NovelProgress: Codable, Equatable {
         scrollRatio = try container.decodeIfPresent(Double.self, forKey: .scrollRatio) ?? 0
         hasNext = try container.decodeIfPresent(Bool.self, forKey: .hasNext)
         updatedAt = try container.decodeIfPresent(Date.self, forKey: .updatedAt)
+        currentEpisode = try container.decodeIfPresent(Int.self, forKey: .currentEpisode)
+        maxEpisode = try container.decodeIfPresent(Int.self, forKey: .maxEpisode)
     }
 }
 
@@ -195,38 +204,144 @@ final class NovelStore: ObservableObject {
         return URL(string: progress.urlString)
     }
 
-    func hasUnread(_ item: LinkItem) -> Bool {
-        isNovel(item) && progress(for: item)?.hasNext == true
+    /// Episode number derived from a URL: position in the remembered
+    /// episode list, or a trailing number for numeric episode URLs
+    /// (kakuyomu episode IDs under /episodes/ are not episode numbers).
+    func derivedEpisode(itemID: UUID, url: URL) -> Int? {
+        let list = episodeList(for: itemID)
+        if let index = list.firstIndex(where: { NovelLinkDetector.samePath($0, url) }) {
+            return index + 1
+        }
+        let parts = url.pathComponents.filter { $0 != "/" }
+        if parts.count >= 2, let last = parts.last,
+           parts[parts.count - 2] != "episodes",
+           last.allSatisfy({ $0.isNumber }), let number = Int(last), number >= 1 {
+            return number
+        }
+        return nil
     }
 
-    func saveProgress(itemID: UUID, url: URL, scrollY: Double, scrollRatio: Double, hasNext: Bool?) {
+    func currentEpisode(for item: LinkItem) -> Int? {
+        guard let progress = progress(for: item) else { return nil }
+        if let current = progress.currentEpisode { return current }
+        guard let url = URL(string: progress.urlString) else { return nil }
+        return derivedEpisode(itemID: item.id, url: url)
+    }
+
+    /// Total = largest episode reached. If a next episode is known to
+    /// exist beyond the current one, the total may sit one past the
+    /// reached maximum; that drift is acceptable.
+    func totalEpisode(for item: LinkItem) -> Int? {
+        guard let progress = progress(for: item) else { return nil }
+        let current = currentEpisode(for: item)
+        var total = progress.maxEpisode ?? current
+        if progress.hasNext == true, let current {
+            total = max(total ?? current, current + 1)
+        }
+        return total
+    }
+
+    /// Difference shown in the list: total - current, only when >= 1.
+    func unreadDifference(_ item: LinkItem) -> Int {
+        guard isNovel(item),
+              let current = currentEpisode(for: item),
+              let total = totalEpisode(for: item) else { return 0 }
+        let difference = total - current
+        return difference >= 1 ? difference : 0
+    }
+
+    func saveProgress(itemID: UUID, url: URL, scrollY: Double, scrollRatio: Double, hasNext: Bool?, episode: Int? = nil) {
         let key = itemID.uuidString
         let old = progressByItem[key]
+        let current = episode ?? old?.currentEpisode
         let next = NovelProgress(
             urlString: url.absoluteString,
             scrollY: scrollY,
             scrollRatio: scrollRatio,
             hasNext: hasNext ?? old?.hasNext,
-            updatedAt: Date()
+            updatedAt: Date(),
+            currentEpisode: current,
+            maxEpisode: [old?.maxEpisode, current].compactMap { $0 }.max()
         )
         if old?.urlString == next.urlString,
            old?.hasNext == next.hasNext,
+           old?.currentEpisode == next.currentEpisode,
+           old?.maxEpisode == next.maxEpisode,
            abs((old?.scrollY ?? 0) - next.scrollY) < 1 {
             return
         }
         progressByItem[key] = next
     }
 
-    func updateHasNext(itemID: UUID, url: URL, hasNext: Bool) {
+    /// Records that an episode page was reached: current position moves,
+    /// the reached maximum only grows. Scroll position is preserved when
+    /// returning to the same episode (e.g. back from the TOP).
+    func recordEpisode(itemID: UUID, url: URL, episode: Int?, hasNext: Bool) {
         let key = itemID.uuidString
         var progress = progressByItem[key] ?? NovelProgress(urlString: url.absoluteString)
         if progress.urlString != url.absoluteString {
-            progress = NovelProgress(urlString: url.absoluteString, scrollY: 0, scrollRatio: 0, hasNext: hasNext, updatedAt: Date())
-        } else {
-            progress.hasNext = hasNext
-            progress.updatedAt = Date()
+            progress.urlString = url.absoluteString
+            progress.scrollY = 0
+            progress.scrollRatio = 0
         }
-        progressByItem[key] = progress
+        progress.hasNext = hasNext
+        if let episode {
+            progress.currentEpisode = episode
+            progress.maxEpisode = max(progress.maxEpisode ?? episode, episode)
+        }
+        progress.updatedAt = Date()
+        if progressByItem[key] != progress {
+            progressByItem[key] = progress
+        }
+    }
+
+    /// Update check for a novel: only whether an episode exists after
+    /// the current one. The next episode body is never fetched or
+    /// saved; at most a HEAD request to the candidate next URL, or
+    /// reading the current page's links when the next URL is unknown.
+    func checkNextEpisode(_ item: LinkItem) async {
+        guard isNovel(item), let progress = progress(for: item),
+              let currentURL = URL(string: progress.urlString),
+              let topURL = item.url,
+              !NovelLinkDetector.samePath(currentURL, topURL) else { return }
+        let list = episodeList(for: item.id)
+        var candidate: URL?
+        if let index = list.firstIndex(where: { NovelLinkDetector.samePath($0, currentURL) }),
+           index + 1 < list.count {
+            candidate = list[index + 1]
+        } else if let current = currentEpisode(for: item) {
+            candidate = NovelBrowserController.numericEpisodeURL(currentURL, number: current + 1)
+        }
+        var exists: Bool?
+        if let candidate {
+            var request = URLRequest(url: candidate)
+            request.httpMethod = "HEAD"
+            request.timeoutInterval = 10
+            if let (_, response) = try? await URLSession.shared.data(for: request),
+               let http = response as? HTTPURLResponse {
+                if (200..<400).contains(http.statusCode) {
+                    exists = true
+                } else if http.statusCode == 404 || http.statusCode == 410 {
+                    exists = false
+                }
+            }
+        } else {
+            var request = URLRequest(url: currentURL)
+            request.cachePolicy = .reloadRevalidatingCacheData
+            request.timeoutInterval = 15
+            if let (data, _) = try? await URLSession.shared.data(for: request) {
+                let html = String(decoding: data, as: UTF8.self)
+                exists = NovelLinkDetector.nextURL(fromHTML: html, currentURL: currentURL, store: self) != nil
+            }
+        }
+        guard let exists else { return }
+        var updated = progressByItem[item.id.uuidString] ?? progress
+        // The user may have moved on while checking; only apply to the
+        // same current episode.
+        guard updated.urlString == progress.urlString else { return }
+        updated.hasNext = exists
+        updated.updatedAt = Date()
+        progressByItem[item.id.uuidString] = updated
     }
 
     func clearProgress(for itemID: UUID) {
@@ -424,6 +539,34 @@ enum NovelLinkDetector {
         return episodeURLs(from: urls, prefix: contentsURL)
     }
 
+    /// Next-episode link from a page's HTML, used only to learn whether
+    /// a next episode exists. The linked page is not fetched.
+    @MainActor
+    static func nextURL(fromHTML html: String, currentURL: URL, store: NovelStore) -> URL? {
+        guard let regex = try? NSRegularExpression(
+            pattern: "<a\\b[^>]*href\\s*=\\s*['\"]([^'\"]+)['\"][^>]*>(.*?)</a>",
+            options: [.caseInsensitive, .dotMatchesLineSeparators]
+        ) else { return nil }
+        let range = NSRange(html.startIndex..., in: html)
+        var best: (score: Int, url: URL)?
+        for match in regex.matches(in: html, range: range) {
+            guard match.numberOfRanges > 2,
+                  let hrefRange = Range(match.range(at: 1), in: html),
+                  let textRange = Range(match.range(at: 2), in: html),
+                  let url = URL(string: String(html[hrefRange]), relativeTo: currentURL)?.absoluteURL,
+                  store.matchesDomain(url),
+                  !isSamePage(url, currentURL) else { continue }
+            let rawText = String(html[textRange])
+                .replacingOccurrences(of: "<[^>]+>", with: "", options: .regularExpression)
+            let text = normalize(rawText)
+            if let value = score(text: text, rel: "", kind: .next),
+               best == nil || value > best!.score {
+                best = (value, url)
+            }
+        }
+        return best?.url
+    }
+
     private enum Kind { case next, previous, contents }
 
     private static func normalize(_ text: String) -> String {
@@ -528,8 +671,24 @@ final class NovelBrowserController: ObservableObject {
     @Published private(set) var currentEpisode: Int?
     @Published private(set) var currentURL: URL?
     @Published private(set) var isAutoRunning = false
+    /// True while the TOP (contents) is shown after coming from an
+    /// episode page; the TOP button then acts as a back button.
+    @Published private(set) var canReturnFromTop = false
+    @Published private(set) var isAtTop = false
 
-    var totalEpisodes: Int? { episodeURLs.count >= 2 ? episodeURLs.count : nil }
+    /// Total is the largest episode reached (plus one when a next
+    /// episode is known to exist), never the contents count.
+    var totalEpisodes: Int? {
+        guard let item else { return nil }
+        var total = NovelStore.shared.totalEpisode(for: item)
+        if let currentEpisode {
+            total = max(total ?? currentEpisode, currentEpisode)
+            if links.isEpisodePage, links.next != nil {
+                total = max(total ?? currentEpisode, currentEpisode + 1)
+            }
+        }
+        return total
+    }
 
     private weak var page: WebPage?
     private var item: LinkItem?
@@ -543,7 +702,8 @@ final class NovelBrowserController: ObservableObject {
     private var lastSavedAt = Date.distantPast
     private var lastStyleSignature = ""
     private var scrollToTopOnScan = false
-    private var didFetchTopEpisodeList = false
+    private var returnTarget: (url: URL, scrollY: Double)?
+    private var pendingRestoreY: Double?
 
     func start(item: LinkItem, page: WebPage) {
         if self.item?.id == item.id, self.page === page, task != nil {
@@ -563,7 +723,10 @@ final class NovelBrowserController: ObservableObject {
         episodeURLs = NovelStore.shared.episodeList(for: item.id)
         isAutoRunning = false
         scrollToTopOnScan = false
-        didFetchTopEpisodeList = false
+        canReturnFromTop = false
+        isAtTop = false
+        returnTarget = nil
+        pendingRestoreY = nil
         lastSavedY = -1
         lastStyleSignature = ""
         task = Task { [weak self] in
@@ -604,9 +767,31 @@ final class NovelBrowserController: ObservableObject {
         NovelStore.shared.updateSettings { $0.autoSeconds = min(999, max(1, seconds)) }
     }
 
-    func goNext() { navigate(to: links.next) }
-    func goPrevious() { navigate(to: links.previous) }
-    func goTop() { navigate(to: item?.url) }
+    func goNext() { returnTarget = nil; navigate(to: links.next) }
+    func goPrevious() { returnTarget = nil; navigate(to: links.previous) }
+
+    /// TOP is the contents page. Coming from an episode page, remember
+    /// that page and its scroll position so the back button can return
+    /// to exactly where the user was reading.
+    func goTop() {
+        guard let item, let topURL = item.url else { return }
+        if let currentURL, NovelLinkDetector.samePath(currentURL, topURL) {
+            return
+        }
+        if links.isEpisodePage, let currentURL, let page {
+            returnTarget = (currentURL, Double(page.webView.scrollView.contentOffset.y))
+        } else {
+            returnTarget = nil
+        }
+        navigate(to: topURL)
+    }
+
+    func goBackFromTop() {
+        guard let target = returnTarget else { return }
+        returnTarget = nil
+        canReturnFromTop = false
+        navigate(to: target.url, force: true, restoreY: target.scrollY)
+    }
 
     /// Jump to an episode number. Uses the remembered episode list first;
     /// for numeric URLs it rewrites the number; otherwise it reads the
@@ -614,16 +799,26 @@ final class NovelBrowserController: ObservableObject {
     /// are never prefetched. Returns an error message, or nil on success.
     func goToEpisode(_ number: Int) async -> String? {
         guard number >= 1 else { return "話数は1以上で指定してください。" }
-        if episodeURLs.count >= 2 {
-            guard number <= episodeURLs.count else {
-                return "全\(episodeURLs.count)話までしかありません。"
-            }
+        returnTarget = nil
+        canReturnFromTop = false
+        // Known episode list first. This also covers jumping while the
+        // TOP is shown, where the list comes from the TOP page itself.
+        if !episodeURLs.isEmpty, number <= episodeURLs.count {
             navigate(to: episodeURLs[number - 1], force: true)
             return nil
         }
-        if links.isEpisodePage, let currentURL, let target = Self.numericEpisodeURL(currentURL, number: number) {
+        // Numeric episode URLs can be rewritten directly, including
+        // from the TOP by using the remembered reading position.
+        let template = (links.isEpisodePage ? currentURL : nil)
+            ?? item.flatMap { NovelStore.shared.progress(for: $0) }
+                .flatMap { URL(string: $0.urlString) }
+            ?? episodeURLs.first
+        if let template, let target = Self.numericEpisodeURL(template, number: number) {
             navigate(to: target, force: true)
             return nil
+        }
+        if !episodeURLs.isEmpty {
+            return "話一覧では\(episodeURLs.count)話までしか確認できません。"
         }
         guard let contentsURL = item?.url else {
             return "TOPが分からないため移動できません。"
@@ -635,14 +830,14 @@ final class NovelBrowserController: ObservableObject {
             let (data, _) = try await URLSession.shared.data(for: request)
             let html = String(decoding: data, as: UTF8.self)
             let episodes = NovelLinkDetector.episodeURLs(fromHTML: html, contentsURL: contentsURL)
-            guard episodes.count >= 2 else {
+            guard !episodes.isEmpty else {
                 return "TOPから話一覧を取得できませんでした。"
             }
             episodeURLs = episodes
             if let item { NovelStore.shared.saveEpisodeList(itemID: item.id, urls: episodes) }
             updateCurrentEpisode()
             guard number <= episodes.count else {
-                return "全\(episodes.count)話までしかありません。"
+                return "話一覧では\(episodes.count)話までしか確認できません。"
             }
             navigate(to: episodes[number - 1], force: true)
             return nil
@@ -651,9 +846,11 @@ final class NovelBrowserController: ObservableObject {
         }
     }
 
-    private static func numericEpisodeURL(_ url: URL, number: Int) -> URL? {
+    static func numericEpisodeURL(_ url: URL, number: Int) -> URL? {
         let parts = url.pathComponents.filter { $0 != "/" }
+        // /episodes/<id> IDs are not episode numbers; never rewrite them.
         guard parts.count >= 2, let last = parts.last,
+              parts[parts.count - 2] != "episodes",
               last.allSatisfy({ $0.isNumber }) else { return nil }
         var target = url
         target.deleteLastPathComponent()
@@ -661,7 +858,7 @@ final class NovelBrowserController: ObservableObject {
         return target
     }
 
-    private func navigate(to url: URL?, force: Bool = false) {
+    private func navigate(to url: URL?, force: Bool = false, restoreY: Double? = nil) {
         guard let url, let page, !page.isLoading else { return }
         if !force {
             guard Date().timeIntervalSince(lastAdvanceAt) > 1 else { return }
@@ -673,7 +870,8 @@ final class NovelBrowserController: ObservableObject {
         scannedURL = nil
         countdown = nil
         remainingSeconds = nil
-        scrollToTopOnScan = true
+        scrollToTopOnScan = restoreY == nil
+        pendingRestoreY = restoreY
         var request = URLRequest(url: url)
         request.cachePolicy = .useProtocolCachePolicy
         page.webView.load(request)
@@ -694,6 +892,7 @@ final class NovelBrowserController: ObservableObject {
         lastAutoSeconds = store.settings.autoSeconds
 
         if page.loadFailed {
+            pendingRestoreY = nil
             countdown = nil
             remainingSeconds = nil
             return
@@ -725,28 +924,44 @@ final class NovelBrowserController: ObservableObject {
         scannedURL = url
         currentURL = url
         isDetermined = true
-        // The registered URL is the TOP. Showing it never overwrites the
-        // resume position, even if link detection sees a next link there.
-        if let topURL = item.url, NovelLinkDetector.samePath(url, topURL),
-           links.episodeURLs.count >= 2 {
+        // The registered URL is the TOP (contents). Showing it never
+        // overwrites the resume position, regardless of how many
+        // episode links were detected on it.
+        let atRegisteredTop = item.url.map { NovelLinkDetector.samePath(url, $0) } ?? false
+        if atRegisteredTop {
             links.isContentsPage = true
             links.isEpisodePage = false
+        }
+        isAtTop = atRegisteredTop || links.isContentsPage
+        canReturnFromTop = isAtTop && returnTarget != nil
+        if !isAtTop {
+            // Arriving at an episode page (including by tapping a link
+            // on the TOP) ends the TOP/back state.
+            returnTarget = nil
+            canReturnFromTop = false
         }
         if links.episodeURLs.count >= 2 {
             episodeURLs = links.episodeURLs
             store.saveEpisodeList(itemID: item.id, urls: links.episodeURLs)
+        } else if isAtTop, !links.episodeURLs.isEmpty {
+            // Keep even a short list from the TOP so episode jumps
+            // work while the TOP is shown.
+            episodeURLs = links.episodeURLs
         } else if episodeURLs.isEmpty {
             episodeURLs = store.episodeList(for: item.id)
         }
         updateCurrentEpisode()
-        Task { await fetchTopEpisodeListIfNeeded(item: item, currentURL: url) }
-        // Contents / work-top pages never overwrite the resume position
-        // or the unread flag; only episode pages do.
+        // Contents / work-top pages never overwrite the resume
+        // position; only episode pages do.
         if links.isEpisodePage {
-            store.updateHasNext(itemID: item.id, url: url, hasNext: links.next != nil)
+            store.recordEpisode(itemID: item.id, url: url, episode: currentEpisode, hasNext: links.next != nil)
         }
         await applyStyleIfNeeded(page: page, force: true)
-        if scrollToTopOnScan {
+        if let restoreY = pendingRestoreY {
+            pendingRestoreY = nil
+            scrollToTopOnScan = false
+            await restoreScroll(page: page, currentURL: url, y: restoreY)
+        } else if scrollToTopOnScan {
             scrollToTopOnScan = false
             await scrollToTop(page: page, currentURL: url)
         } else if links.isEpisodePage {
@@ -754,25 +969,6 @@ final class NovelBrowserController: ObservableObject {
         }
         countdown = nil
         remainingSeconds = nil
-    }
-
-    /// Reads the registered TOP page once in the background (cache first)
-    /// to learn the episode list / total. No episode bodies are fetched
-    /// and the visible page never switches to the TOP.
-    private func fetchTopEpisodeListIfNeeded(item: LinkItem, currentURL url: URL) async {
-        guard !didFetchTopEpisodeList, let topURL = item.url,
-              !NovelLinkDetector.samePath(url, topURL) else { return }
-        didFetchTopEpisodeList = true
-        var request = URLRequest(url: topURL)
-        request.cachePolicy = .returnCacheDataElseLoad
-        request.timeoutInterval = 15
-        guard let (data, _) = try? await URLSession.shared.data(for: request) else { return }
-        let html = String(decoding: data, as: UTF8.self)
-        let episodes = NovelLinkDetector.episodeURLs(fromHTML: html, contentsURL: topURL)
-        guard episodes.count >= 2 else { return }
-        episodeURLs = episodes
-        NovelStore.shared.saveEpisodeList(itemID: item.id, urls: episodes)
-        updateCurrentEpisode()
     }
 
     private func scrollToTop(page: WebPage, currentURL: URL) async {
@@ -793,14 +989,8 @@ final class NovelBrowserController: ObservableObject {
             currentEpisode = index + 1
             return
         }
-        guard links.isEpisodePage else { currentEpisode = nil; return }
-        let parts = currentURL.pathComponents.filter { $0 != "/" }
-        if parts.count >= 2, let last = parts.last, last.allSatisfy({ $0.isNumber }),
-           let number = Int(last) {
-            currentEpisode = number
-            return
-        }
-        currentEpisode = nil
+        guard links.isEpisodePage, let item else { currentEpisode = nil; return }
+        currentEpisode = NovelStore.shared.derivedEpisode(itemID: item.id, url: currentURL)
     }
 
     private func applyStyleIfNeeded(page: WebPage, force: Bool = false) async {
@@ -809,6 +999,17 @@ final class NovelBrowserController: ObservableObject {
         guard force || signature != lastStyleSignature else { return }
         lastStyleSignature = signature
         _ = try? await page.webView.evaluateJavaScript(NovelLinkDetector.styleScript(settings: settings))
+    }
+
+    private func restoreScroll(page: WebPage, currentURL: URL, y: Double) async {
+        restoredURL = currentURL
+        let targetY = max(0, y)
+        _ = try? await page.webView.evaluateJavaScript("window.scrollTo(0, \(targetY)); true")
+        try? await Task.sleep(for: .milliseconds(700))
+        if page.webView.url == currentURL {
+            _ = try? await page.webView.evaluateJavaScript("window.scrollTo(0, \(targetY)); true")
+        }
+        lastSavedY = targetY
     }
 
     private func restoreScrollIfNeeded(page: WebPage, item: LinkItem, currentURL: URL) async {
@@ -857,7 +1058,8 @@ final class NovelBrowserController: ObservableObject {
             url: url,
             scrollY: metrics.y,
             scrollRatio: metrics.ratio,
-            hasNext: isDetermined ? links.next != nil : nil
+            hasNext: isDetermined ? links.next != nil : nil,
+            episode: currentEpisode
         )
     }
 
@@ -910,8 +1112,22 @@ struct NovelBarView: View {
             barButton(title: "前へ", systemImage: "chevron.left", enabled: controller.links.previous != nil) {
                 controller.goPrevious()
             }
-            barButton(title: "TOP", systemImage: "list.bullet", enabled: true) {
-                controller.goTop()
+            if controller.canReturnFromTop {
+                Button {
+                    controller.goBackFromTop()
+                } label: {
+                    Image(systemName: "arrow.uturn.backward")
+                        .font(.body.weight(.semibold))
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 3)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("読んでいた位置に戻る")
+            } else {
+                barButton(title: "TOP", systemImage: "list.bullet", enabled: true) {
+                    controller.goTop()
+                }
             }
             barButton(
                 title: autoOn ? "自動オン" : "自動オフ",
@@ -919,6 +1135,18 @@ struct NovelBarView: View {
                 enabled: true
             ) {
                 controller.toggleAuto()
+            }
+            .contextMenu {
+                Button {
+                    store.updateSettings { $0.autoMode = "page" }
+                } label: {
+                    Label("自動ページ送り", systemImage: store.settings.autoMode != "time" ? "checkmark" : "doc.text")
+                }
+                Button {
+                    store.updateSettings { $0.autoMode = "time" }
+                } label: {
+                    Label("時間送り", systemImage: store.settings.autoMode == "time" ? "checkmark" : "clock")
+                }
             }
             Button {
                 showingSeconds = true
@@ -973,7 +1201,7 @@ struct NovelBarView: View {
         switch (controller.currentEpisode, controller.totalEpisodes) {
         case let (current?, total?): return "\(current)/\(total)"
         case let (current?, nil): return "\(current)話"
-        case let (nil, total?): return "全\(total)話"
+        case let (nil, total?): return "最大\(total)話"
         case (nil, nil): return "不明"
         }
     }
@@ -1023,7 +1251,7 @@ struct NovelBarView: View {
                     Text("話")
                 }
                 if let total = controller.totalEpisodes {
-                    Text("全\(total)話").font(.caption).foregroundStyle(.secondary)
+                    Text("進んだ最大\(total)話").font(.caption).foregroundStyle(.secondary)
                 }
                 if let jumpError {
                     Text(jumpError).font(.caption).foregroundStyle(.red)
