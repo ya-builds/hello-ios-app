@@ -240,9 +240,9 @@ struct CustomBackgroundView: View {
                         .resizable()
                         .scaledToFill()
                         .frame(width: geo.size.width, height: geo.size.height)
-                        .scaleEffect(max(0.5, min(3, scale)))
-                        .offset(x: offsetX * geo.size.width * 0.35,
-                                y: offsetY * geo.size.height * 0.35)
+                        .scaleEffect(CGFloat(max(0.5, min(3, scale))))
+                        .offset(x: CGFloat(offsetX) * geo.size.width * 0.35,
+                                y: CGFloat(offsetY) * geo.size.height * 0.35)
                         .clipped()
                 } else {
                     Image(uiImage: image)

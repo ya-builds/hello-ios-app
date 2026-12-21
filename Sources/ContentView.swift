@@ -742,23 +742,7 @@ struct ContentView: View {
     private var mainView: some View {
         NavigationStack {
             ZStack {
-                if customBackgroundEnabled, let customImage = customBackgroundImage {
-                    CustomBackgroundView(image: customImage, mode: customBackgroundModeRaw, scale: customBackgroundScale, offsetX: customBackgroundOffsetX, offsetY: customBackgroundOffsetY)
-                        .ignoresSafeArea()
-                    if showsCharacterBackground {
-                        RoomBackground(themeColor: themeColor, room: headerRoomProgress, fullScreen: true)
-                            .opacity(roomBackgroundModeRaw == "light" ? 0.18 : 0.34)
-                            .ignoresSafeArea()
-                        backgroundCharacter
-                    }
-                } else if showsCharacterBackground {
-                    RoomBackground(themeColor: themeColor, room: headerRoomProgress, fullScreen: true)
-                        .ignoresSafeArea()
-                    if roomBackgroundModeRaw == "light" {
-                        Color(.systemBackground).opacity(0.38).ignoresSafeArea()
-                    }
-                    backgroundCharacter
-                }
+                mainBackground
                 VStack(spacing: 0) {
                 bearProgressBar
                 categoryBar
@@ -786,25 +770,7 @@ struct ContentView: View {
                 }
                 }
                 }
-                VStack {
-                    Spacer()
-                    HStack(alignment: .bottom) {
-                        TodayDecorationsView(count: todayDecorationCount)
-                        Spacer()
-                    }
-                    .padding(.leading, 14)
-                    .padding(.bottom, 74)
-                }
-                .allowsHitTesting(false)
-                if showsCharacterBackground {
-                    characterTapAndSpeechOverlay
-                }
-                if let rewardPhrase {
-                    RewardBurstView(phrase: rewardPhrase, decorationSymbol: rewardDecorationSymbol)
-                        .padding(.bottom, 120)
-                        .allowsHitTesting(false)
-                        .transition(.scale.combined(with: .opacity))
-                }
+                mainOverlays
             }
             .safeAreaInset(edge: .bottom) {
                 searchRow
@@ -914,6 +880,51 @@ struct ContentView: View {
         }
     }
 
+
+
+    @ViewBuilder
+    private var mainBackground: some View {
+        if customBackgroundEnabled, let customImage = customBackgroundImage {
+            CustomBackgroundView(image: customImage, mode: customBackgroundModeRaw, scale: customBackgroundScale, offsetX: customBackgroundOffsetX, offsetY: customBackgroundOffsetY)
+                .ignoresSafeArea()
+            if showsCharacterBackground {
+                RoomBackground(themeColor: themeColor, room: headerRoomProgress, fullScreen: true)
+                    .opacity(roomBackgroundModeRaw == "light" ? 0.18 : 0.34)
+                    .ignoresSafeArea()
+                backgroundCharacter
+            }
+        } else if showsCharacterBackground {
+            RoomBackground(themeColor: themeColor, room: headerRoomProgress, fullScreen: true)
+                .ignoresSafeArea()
+            if roomBackgroundModeRaw == "light" {
+                Color(.systemBackground).opacity(0.38).ignoresSafeArea()
+            }
+            backgroundCharacter
+        }
+    }
+
+    @ViewBuilder
+    private var mainOverlays: some View {
+        VStack {
+            Spacer()
+            HStack(alignment: .bottom) {
+                TodayDecorationsView(count: todayDecorationCount)
+                Spacer()
+            }
+            .padding(.leading, 14)
+            .padding(.bottom, 74)
+        }
+        .allowsHitTesting(false)
+        if showsCharacterBackground {
+            characterTapAndSpeechOverlay
+        }
+        if let rewardPhrase {
+            RewardBurstView(phrase: rewardPhrase, decorationSymbol: rewardDecorationSymbol)
+                .padding(.bottom, 120)
+                .allowsHitTesting(false)
+                .transition(.scale.combined(with: .opacity))
+        }
+    }
 
     @ToolbarContentBuilder
     private var mainToolbar: some ToolbarContent {
