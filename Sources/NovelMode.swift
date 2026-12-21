@@ -214,13 +214,21 @@ final class NovelStore: ObservableObject {
             WKWebsiteDataTypeOfflineWebApplicationCache
         ]
         let store = WKWebsiteDataStore.default()
-        let records = await store.fetchDataRecords(ofTypes: types)
+        let records: [WKWebsiteDataRecord] = await withCheckedContinuation { continuation in
+            store.fetchDataRecords(ofTypes: types) { records in
+                continuation.resume(returning: records)
+            }
+        }
         let matching = records.filter { record in
             let name = record.displayName.lowercased()
             return host == name || host.hasSuffix("." + name) || name.hasSuffix("." + host)
         }
         if !matching.isEmpty {
-            await store.removeData(ofTypes: types, for: matching)
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                store.removeData(ofTypes: types, for: matching) {
+                    continuation.resume()
+                }
+            }
         }
     }
 }
@@ -250,6 +258,7 @@ enum NovelLinkDetector {
         var href: String
     }
 
+    @MainActor
     static func classify(json: String, currentURL: URL, store: NovelStore) -> NovelLinkSet {
         guard let data = json.data(using: .utf8),
               let rawLinks = try? JSONDecoder().decode([RawLink].self, from: data) else {
