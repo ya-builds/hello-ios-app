@@ -2788,7 +2788,7 @@ struct ContentView: View {
                 Button {
                     open(item)
                 } label: {
-                    LinkRow(item: item, isChecking: browserSession.checkingIDs.contains(item.id), isSimple: displayMode == .simple, timingLabel: timingLabel(for: item), tagColors: store.tagColors, novelDifference: novelStore.unreadDifference(item)) { requestCheck(item) }
+                    LinkRow(item: item, isChecking: browserSession.checkingIDs.contains(item.id), isSimple: displayMode == .simple, timingLabel: timingLabel(for: item), tagColors: store.tagColors, novelDifference: novelStore.unreadDifference(item), novelProgressText: novelStore.episodeProgressText(item)) { requestCheck(item) }
                 }
                 .buttonStyle(.plain)
                 .background(cardFrameReporter)
@@ -2841,7 +2841,7 @@ struct ContentView: View {
                     Button {
                         open(item)
                     } label: {
-                        LinkCard(item: item, isChecking: browserSession.checkingIDs.contains(item.id), isSimple: false, timingLabel: timingLabel(for: item), tagColors: store.tagColors, novelDifference: novelStore.unreadDifference(item)) { requestCheck(item) }
+                        LinkCard(item: item, isChecking: browserSession.checkingIDs.contains(item.id), isSimple: false, timingLabel: timingLabel(for: item), tagColors: store.tagColors, novelDifference: novelStore.unreadDifference(item), novelProgressText: novelStore.episodeProgressText(item)) { requestCheck(item) }
                     }
                     .buttonStyle(.plain)
                     .background(cardFrameReporter)
@@ -3960,6 +3960,7 @@ struct ShareSheet: UIViewControllerRepresentable {
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("6.23", ["カードの表示内容を見直しました。"]),
         ("6.22", ["保存処理を見直しました。"]),
         ("6.21", ["一覧の表示を短くしました。"]),
         ("6.20", ["登録サイトと設定を、別々に初期状態に戻せるようにしました。"]),
@@ -5004,6 +5005,7 @@ struct LinkRow: View {
     let timingLabel: String
     let tagColors: [String: String]
     var novelDifference: Int = 0
+    var novelProgressText: String? = nil
     let onCheck: () -> Void
 
     var body: some View {
@@ -5054,11 +5056,20 @@ struct LinkRow: View {
                 }
                 HStack(spacing: 2) {
                     Text(lastOpenedText(item.lastOpenedAt) + "・")
+                        .lineLimit(1)
                     Text(lastCheckedText(item.lastCheckedAt))
                         .foregroundStyle(isStale(item.lastCheckedAt) ? .orange : .secondary)
+                        .lineLimit(1)
                     if isSimple {
                         Text("・" + timingLabel)
                             .lineLimit(1)
+                    }
+                    if let novelProgressText {
+                        Spacer(minLength: 6)
+                        Text(novelProgressText)
+                            .font(.caption.weight(.semibold).monospacedDigit())
+                            .fixedSize()
+                            .accessibilityLabel("ページ数 \(novelProgressText)")
                     }
                 }
                 .font(.caption)
@@ -5105,6 +5116,7 @@ struct LinkCard: View {
     let timingLabel: String
     let tagColors: [String: String]
     var novelDifference: Int = 0
+    var novelProgressText: String? = nil
     let onCheck: () -> Void
 
     var body: some View {
@@ -5168,8 +5180,17 @@ struct LinkCard: View {
             }
             HStack(spacing: 2) {
                 Text(lastOpenedText(item.lastOpenedAt) + "・")
+                    .lineLimit(1)
                 Text(lastCheckedText(item.lastCheckedAt))
                     .foregroundStyle(isStale(item.lastCheckedAt) ? .orange : .secondary)
+                    .lineLimit(1)
+                if let novelProgressText {
+                    Spacer(minLength: 6)
+                    Text(novelProgressText)
+                        .font(.caption.weight(.semibold).monospacedDigit())
+                        .fixedSize()
+                        .accessibilityLabel("ページ数 \(novelProgressText)")
+                }
             }
             .font(.caption)
             .foregroundStyle(.secondary)
@@ -5211,6 +5232,10 @@ func isStale(_ date: Date?) -> Bool {
 
 func lastCheckedText(_ date: Date?) -> String {
     guard let date else { return "最終確認 未確認" }
+    let calendar = Calendar.current
+    if calendar.component(.year, from: date) == calendar.component(.year, from: Date()) {
+        return "最終確認 " + date.formatted(.dateTime.month(.twoDigits).day(.twoDigits).hour(.twoDigits(amPM: .omitted)).minute(.twoDigits))
+    }
     return "最終確認 " + date.formatted(.dateTime.year(.twoDigits).month(.twoDigits).day(.twoDigits).hour(.twoDigits(amPM: .omitted)).minute(.twoDigits))
 }
 

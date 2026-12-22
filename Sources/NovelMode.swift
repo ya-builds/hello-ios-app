@@ -277,6 +277,14 @@ final class NovelStore: ObservableObject {
         return difference >= 1 ? difference : 0
     }
 
+    /// Current/total text shown beside the difference badge.
+    func episodeProgressText(_ item: LinkItem) -> String? {
+        guard isNovel(item),
+              let current = currentEpisode(for: item),
+              let total = totalEpisode(for: item) else { return nil }
+        return "\(current)/\(total)"
+    }
+
     func saveProgress(itemID: UUID, url: URL, scrollY: Double, scrollRatio: Double, hasNext: Bool?, episode: Int? = nil) {
         let key = itemID.uuidString
         let old = progressByItem[key]
