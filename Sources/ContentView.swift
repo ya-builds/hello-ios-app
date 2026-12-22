@@ -677,6 +677,7 @@ struct ContentView: View {
     @State private var websiteDataSizeText = "計算中"
     @State private var savedPageSizeText = "計算中"
     @State private var showingWebsiteDataClearConfirm = false
+    @State private var showingSavedPageClearConfirm = false
     @State private var showingBearName = false
     @State private var showingSettings = false
     @State private var settingsTab = 0
@@ -1915,10 +1916,8 @@ struct ContentView: View {
         Section("その他") {
             Button { browserSession.clearOpened() } label: { Label("開いたサイトを全部閉じる（\(browserSession.openedIDs.count)件）", systemImage: "xmark.circle") }
                 .disabled(browserSession.openedIDs.isEmpty)
-            Button { Task { await updateWebsiteDataSize() } } label: { Label("サイトの記録とログイン 約\(websiteDataSizeText)", systemImage: "internaldrive") }
-            Button(role: .destructive) { showingWebsiteDataClearConfirm = true } label: { Label("サイトの記録とログインを消す", systemImage: "trash") }
-            Button { Task { await updateWebsiteDataSize() } } label: { Label("保存したページ 約\(savedPageSizeText)", systemImage: "doc.richtext") }
-            Button(role: .destructive) { clearSavedPages() } label: { Label("保存したページを消す", systemImage: "trash") }
+            Button(role: .destructive) { showingWebsiteDataClearConfirm = true } label: { Label("サイトの記録とログイン 約\(websiteDataSizeText)", systemImage: "internaldrive") }
+            Button(role: .destructive) { showingSavedPageClearConfirm = true } label: { Label("保存したページ 約\(savedPageSizeText)", systemImage: "doc.richtext") }
             Button(role: .destructive) { clearWebCache() } label: { Label("キャッシュ掃除", systemImage: "trash") }
         }
     }
@@ -1928,6 +1927,13 @@ struct ContentView: View {
     } message: {
         Text("サイト内の記録やログイン状態も消える可能性があります。保存したページは消えません。")
     }
+    .alert("保存したページを消しますか？", isPresented: $showingSavedPageClearConfirm) {
+        Button("やめる", role: .cancel) {}
+        Button("消す", role: .destructive) { clearSavedPages() }
+    } message: {
+        Text("保存したページだけを消します。各サイトの記録は消えません。")
+    }
+    .onAppear { Task { await updateWebsiteDataSize() } }
     }
 
     private var settingsTabTitle: String {
@@ -2880,6 +2886,11 @@ struct ContentView: View {
         }
     }
 
+    private static func formatByteCount(_ bytes: Int64) -> String {
+        if bytes <= 0 { return "0 KB" }
+        return ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
+    }
+
     private func updateWebsiteDataSize() async {
         let bytes = await Task.detached(priority: .utility) { () -> Int64 in
             let fileManager = FileManager.default
@@ -2899,9 +2910,9 @@ struct ContentView: View {
             }
             return total
         }.value
-        websiteDataSizeText = ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
+        websiteDataSizeText = Self.formatByteCount(bytes)
         let savedBytes = await Task.detached(priority: .utility) { PageArchiveStore.totalBytes() }.value
-        savedPageSizeText = ByteCountFormatter.string(fromByteCount: savedBytes, countStyle: .file)
+        savedPageSizeText = Self.formatByteCount(savedBytes)
     }
 
     /// Deletes only the pages saved by the app. Website records
@@ -3048,6 +3059,7 @@ struct ContentView: View {
         checkBatchSuccessIDs = []
         checkBatchFreshIDs = []
         checkBatchCacheIDs = []
+        Task { await updateWebsiteDataSize() }
     }
 
     private func showCheckResult(_ text: String) {
@@ -3292,6 +3304,7 @@ struct ContentView: View {
             let cache = finishedIndividualIDs.filter { individualCheckKinds[$0] == .cache }.count
             let failed = max(0, finishedIndividualIDs.count - fresh - cache)
             showCheckResult("更新 対象\(finishedIndividualIDs.count)・新規取得\(fresh)・キャッシュ\(cache)・失敗\(failed)・見送り0")
+            Task { await updateWebsiteDataSize() }
         }
         for id in removed { individualCheckKinds[id] = nil }
         if !checkAllIDs.isEmpty && browserSession.checkingIDs.isDisjoint(with: checkAllIDs) {
@@ -3603,7 +3616,7 @@ struct ContentView: View {
     }
 
     private func clearWebCache() {
-        PageArchiveStore.removeAll()
+        // Saved pages are kept: only WebKit's cache is cleared.
         let types: Set<String> = [
             WKWebsiteDataTypeDiskCache,
             WKWebsiteDataTypeMemoryCache,
@@ -3766,6 +3779,7 @@ struct ShareSheet: UIViewControllerRepresentable {
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("6.16", ["更新が失敗になることがあるのを直し、設定の容量表示とキャッシュ削除の動きを直しました。"]),
         ("6.15", ["設定画面が勝手に閉じないようにしました。"]),
         ("6.14", ["ページの保存が正しく動いていなかったのを修正しました。"]),
         ("6.13", ["更新結果のキャッシュ判定を元に戻しました。個別更新でも結果を表示します。"]),
@@ -5602,6 +5616,9 @@ final class BrowserSession: ObservableObject {
     private var checkRetainCounts: [UUID: Int] = [:]
     private var pages: [UUID: WebPage] = [:]
     private var checkingPages: [UUID: WebPage] = [:]
+    /// Generation per item so a previous check's timeout cannot end a
+    /// newer check for the same item.
+    private var checkGenerations: [UUID: Int] = [:]
     private let maxOpened = 5
     private let pathMonitor = NWPathMonitor()
     private let wifiPathMonitor = NWPathMonitor(requiredInterfaceType: .wifi)
@@ -5690,21 +5707,29 @@ final class BrowserSession: ObservableObject {
 
     func check(_ item: LinkItem, globalCheckTiming: CheckTiming, onChecked: @escaping (UUID, Date, CheckFetchKind) -> Void) {
         checkingIDs.insert(item.id)
+        let generation = (checkGenerations[item.id] ?? 0) + 1
+        checkGenerations[item.id] = generation
         Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .seconds(30))
-            self?.finishChecking(item.id)
-            self?.checkingPages[item.id] = nil
+            try? await Task.sleep(for: .seconds(60))
+            guard let self, self.checkGenerations[item.id] == generation else { return }
+            self.finishChecking(item.id)
+            self.checkingPages[item.id] = nil
         }
         if let page = pages[item.id] {
             page.loadFromNetwork()
             return
         }
         let timing = item.isUpdateExcludedSite ? .manual : (item.checkTiming.flatMap(CheckTiming.init(rawValue:)) ?? globalCheckTiming)
-        let page = WebPage(item: item, timing: timing, isWiFi: isWiFi, initialURL: item.url, allowArchive: !NovelStore.shared.isNovel(item), onChecked: { [weak self] id, date, kind in
+        // Checking pages load only once, directly from the network:
+        // the initial load is deferred so there is no first load to
+        // cancel (its cancellation used to end the second load).
+        let page = WebPage(item: item, timing: timing, isWiFi: isWiFi, initialURL: item.url, allowArchive: !NovelStore.shared.isNovel(item), deferInitialLoad: true, onChecked: { [weak self] id, date, kind in
             onChecked(id, date, kind)
+            guard self?.checkGenerations[id] == generation else { return }
             self?.finishChecking(id)
             self?.checkingPages[id] = nil
         }, onCheckEnded: { [weak self] id in
+            guard self?.checkGenerations[id] == generation else { return }
             self?.finishChecking(id)
             self?.checkingPages[id] = nil
         })
@@ -5759,12 +5784,12 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
     private var loadedFromArchive = false
     private var mainFrameStatusCode: Int?
 
-    init(item: LinkItem, timing: CheckTiming, isWiFi: Bool, globalPageZoom: Double = 1, initialURL: URL? = nil, allowArchive: Bool = true, onChecked: @escaping (UUID, Date, CheckFetchKind) -> Void, onCheckEnded: @escaping (UUID) -> Void = { _ in }) {
+    init(item: LinkItem, timing: CheckTiming, isWiFi: Bool, globalPageZoom: Double = 1, initialURL: URL? = nil, allowArchive: Bool = true, deferInitialLoad: Bool = false, onChecked: @escaping (UUID, Date, CheckFetchKind) -> Void, onCheckEnded: @escaping (UUID) -> Void = { _ in }) {
         itemID = item.id
         self.allowArchive = allowArchive
         self.onChecked = onChecked
         self.onCheckEnded = onCheckEnded
-        pendingNetworkCheck = timing == .always || (timing == .wifiOnly && isWiFi)
+        pendingNetworkCheck = !deferInitialLoad && (timing == .always || (timing == .wifiOnly && isWiFi))
         url = item.url
         self.timing = timing
         let configuration = WKWebViewConfiguration()
@@ -5776,7 +5801,10 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
         webView.uiDelegate = self
         webView.allowsBackForwardNavigationGestures = true
         webView.pageZoom = item.pageZoom ?? globalPageZoom
-        if let loadURL = initialURL ?? url {
+        if deferInitialLoad {
+            // Checking page: loadFromNetwork() performs the single load.
+            isLoading = false
+        } else if let loadURL = initialURL ?? url {
             // Offline display uses the archive saved in the app's own
             // storage; WebKit's automatic cache alone was not reliable.
             // Nothing is fetched from the network in these cases.
@@ -5874,6 +5902,9 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
     }
 
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+        // A cancelled navigation was superseded by a newer load; it
+        // must not end the current check.
+        if (error as NSError).code == NSURLErrorCancelled { return }
         isLoading = false
         loadFailed = true
         if loadedFromArchive {
@@ -5887,6 +5918,7 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
     }
 
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+        if (error as NSError).code == NSURLErrorCancelled { return }
         isLoading = false
         loadFailed = true
         if pendingNetworkCheck {
