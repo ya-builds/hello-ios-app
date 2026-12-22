@@ -584,6 +584,49 @@ struct CombinedBackup: Codable {
     var dayRecords: [String: DayRecord]?
 }
 
+/// Frames of visible list/card rows in global coordinates.
+struct CardFramesPreferenceKey: PreferenceKey {
+    static var defaultValue: [CGRect] = []
+    static func reduce(value: inout [CGRect], nextValue: () -> [CGRect]) {
+        value.append(contentsOf: nextValue())
+    }
+}
+
+/// Character tap area that lets taps through to a list/card row
+/// underneath: it only receives the tap where no card is present,
+/// so card operations always win over the character speech bubble.
+struct CharacterTapArea: UIViewRepresentable {
+    var cardFrames: [CGRect]
+    var onTap: () -> Void
+
+    final class TapView: UIView {
+        var cardFrames: [CGRect] = []
+        var onTap: (() -> Void)?
+
+        override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
+            let globalPoint = convert(point, to: nil)
+            if cardFrames.contains(where: { $0.contains(globalPoint) }) {
+                return nil
+            }
+            return super.hitTest(point, with: event)
+        }
+
+        @objc func handleTap() { onTap?() }
+    }
+
+    func makeUIView(context: Context) -> TapView {
+        let view = TapView()
+        view.backgroundColor = .clear
+        view.addGestureRecognizer(UITapGestureRecognizer(target: view, action: #selector(TapView.handleTap)))
+        return view
+    }
+
+    func updateUIView(_ view: TapView, context: Context) {
+        view.cardFrames = cardFrames
+        view.onTap = onTap
+    }
+}
+
 struct ContentView: View {
     @StateObject private var store = LinkStore()
     @StateObject private var browserSession = BrowserSession()
@@ -717,6 +760,10 @@ struct ContentView: View {
     @State private var rewardToken = UUID()
     @State private var characterSpeech: String?
     @State private var characterSpeechToken = UUID()
+    /// Frames of the visible list/card rows, so the character tap
+    /// area can let taps through where a card is underneath.
+    @State private var cardFrames: [CGRect] = []
+    @State private var savedPageDeleteItem: LinkItem?
 
     private var displayMode: DisplayMode {
         DisplayMode(rawValue: displayModeRaw) ?? .list
@@ -828,6 +875,9 @@ struct ContentView: View {
                 }
                 }
                 mainOverlays
+            }
+            .onPreferenceChange(CardFramesPreferenceKey.self) { frames in
+                if frames != cardFrames { cardFrames = frames }
             }
             .safeAreaInset(edge: .bottom) {
                 searchRow
@@ -1231,6 +1281,22 @@ struct ContentView: View {
             Button("あとで", role: .cancel) { lastBackupPromptAt = Date().timeIntervalSince1970 }
             Button("全部書き出す") { prepareCombinedExport() }
         } message: { Text("最後の書き出しから30日以上たっています。リンクと設定を書き出しておきませんか？") }
+        .alert("保存ページを削除しますか？", isPresented: Binding(
+            get: { savedPageDeleteItem != nil },
+            set: { if !$0 { savedPageDeleteItem = nil } }
+        )) {
+            Button("キャンセル", role: .cancel) { savedPageDeleteItem = nil }
+            Button("削除", role: .destructive) {
+                if let item = savedPageDeleteItem {
+                    PageArchiveStore.remove(itemID: item.id)
+                    message = "「\(item.title)」の保存ページを削除しました。"
+                }
+                savedPageDeleteItem = nil
+                Task { await updateWebsiteDataSize() }
+            }
+        } message: {
+            Text("このサイトの保存ページだけを削除します。登録や記録は消えません。")
+        }
         .alert("毎日ちょっとずつ", isPresented: Binding(
             get: { message != nil && !showingSettings },
             set: { if !$0 { message = nil } }
@@ -2344,6 +2410,12 @@ struct ContentView: View {
         }
     }
 
+    private var cardFrameReporter: some View {
+        GeometryReader { proxy in
+            Color.clear.preference(key: CardFramesPreferenceKey.self, value: [proxy.frame(in: .global)])
+        }
+    }
+
     private var characterTapAndSpeechOverlay: some View {
         VStack {
             Spacer()
@@ -2354,11 +2426,12 @@ struct ContentView: View {
                         SpeechBubbleView(text: characterSpeech)
                             .padding(.trailing, 18)
                             .transition(.scale.combined(with: .opacity))
+                            .allowsHitTesting(false)
                     }
-                    Color.clear
+                    // Cards underneath win: this area only receives
+                    // taps where no list/card row is present.
+                    CharacterTapArea(cardFrames: cardFrames) { showCharacterSpeech() }
                         .frame(width: 170, height: 190)
-                        .contentShape(Rectangle())
-                        .onTapGesture { showCharacterSpeech() }
                         .accessibilityElement()
                         .accessibilityLabel("キャラクター")
                         .accessibilityHint("タップすると一言を言います")
@@ -2718,6 +2791,7 @@ struct ContentView: View {
                     LinkRow(item: item, isChecking: browserSession.checkingIDs.contains(item.id), isSimple: displayMode == .simple, timingLabel: timingLabel(for: item), tagColors: store.tagColors, novelDifference: novelStore.unreadDifference(item)) { requestCheck(item) }
                 }
                 .buttonStyle(.plain)
+                .background(cardFrameReporter)
                 .listRowBackground(
                     RoundedRectangle(cornerRadius: 14)
                         .fill((isDarkAppearance ? Color(red: 0.17, green: 0.16, blue: 0.21) : Color(red: 1.0, green: 0.98, blue: 0.93)).opacity(showsCharacterBackground ? (isDarkAppearance ? 0.86 : 0.82) : 0))
@@ -2770,6 +2844,7 @@ struct ContentView: View {
                         LinkCard(item: item, isChecking: browserSession.checkingIDs.contains(item.id), isSimple: false, timingLabel: timingLabel(for: item), tagColors: store.tagColors, novelDifference: novelStore.unreadDifference(item)) { requestCheck(item) }
                     }
                     .buttonStyle(.plain)
+                    .background(cardFrameReporter)
                     .offset(x: cardDragOffsets[item.id] ?? 0)
                     .simultaneousGesture(
                         DragGesture(minimumDistance: 40)
@@ -2866,16 +2941,6 @@ struct ContentView: View {
         } label: {
             Label("複製", systemImage: "plus.square.on.square")
         }
-        Button {
-            store.move(item, by: -1)
-        } label: {
-            Label("上へ", systemImage: "arrow.up")
-        }
-        Button {
-            store.move(item, by: 1)
-        } label: {
-            Label("下へ", systemImage: "arrow.down")
-        }
         if let url = item.url {
             ShareLink(item: url) {
                 Label("共有", systemImage: "square.and.arrow.up")
@@ -2890,6 +2955,11 @@ struct ContentView: View {
             } label: {
                 Label("Safariで開く", systemImage: "safari")
             }
+        }
+        Button(role: .destructive) {
+            savedPageDeleteItem = item
+        } label: {
+            Label("保存ページを削除", systemImage: "trash.slash")
         }
         Button {
             browserSession.close(item.id)
@@ -6053,6 +6123,18 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
             decisionHandler(.allow)
             return
         }
+        // Moving to another saved page of the same site (next /
+        // previous episode, TOP, episode jump) is served from
+        // storage instead of the network, so saved episodes can be
+        // read offline in order. Unsaved targets stay blocked.
+        if navigationAction.targetFrame?.isMainFrame == true,
+           PageArchiveStore.hasSavedPage(itemID: itemID, pageURL: targetURL) {
+            decisionHandler(.cancel)
+            Task { @MainActor [weak self] in
+                self?.loadSavedPage(url: targetURL)
+            }
+            return
+        }
         decisionHandler(.cancel)
     }
 
@@ -6168,6 +6250,24 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
         }
         return String(data: htmlData, encoding: encoding)
             ?? (encoding == .utf8 ? nil : String(data: htmlData, encoding: .utf8))
+    }
+
+    /// Shows the saved archive for a specific page of this site,
+    /// staying in offline archive mode.
+    func loadSavedPage(url: URL) {
+        guard let saved = PageArchiveStore.load(itemID: itemID, expectedURL: url) else { return }
+        loadedFromArchive = true
+        offlineArchiveMode = true
+        archiveFallback = saved
+        archivePageURL = saved.pageURL
+        archiveFallbackAttempted = false
+        allowNextLocalArchiveNavigation = true
+        pendingNetworkCheck = false
+        needsAccessPrompt = false
+        loadFailed = false
+        isLoading = true
+        PageDiagnostic.record("保存ページ移動 host=" + (saved.pageURL.host ?? "-"))
+        webView.load(saved.data, mimeType: "application/x-webarchive", characterEncodingName: "utf-8", baseURL: saved.pageURL)
     }
 
     func loadFromNetwork(saveArchive: Bool = true) {
