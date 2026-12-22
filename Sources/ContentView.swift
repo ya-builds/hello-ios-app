@@ -5829,7 +5829,7 @@ final class BrowserSession: ObservableObject {
     func open(_ item: LinkItem, globalCheckTiming: CheckTiming, onChecked: @escaping (UUID, Date, CheckFetchKind) -> Void) {
         if let existing = pages[item.id], existing.url == item.url {
             let timing: CheckTiming = item.isUpdateExcludedSite ? .manual : (item.checkTiming.flatMap(CheckTiming.init(rawValue:)) ?? globalCheckTiming)
-            PageDiagnostic.record("保持ページ再利用 host=\(item.url?.host ?? "-") Wi-Fi判定=\(isWiFi) 実効タイミング=\(timing.label)")
+            PageDiagnostic.record("保持ページ再利用 host=" + (item.url?.host ?? "-") + " Wi-Fi判定=" + String(isWiFi) + " 実効タイミング=" + timing.label)
         }
         if !openedIDs.contains(item.id) {
             openedIDs.append(item.id)
@@ -5987,7 +5987,12 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
             let offline = timing == .cache || (timing == .wifiOnly && !isWiFi)
             let savedPage = (offline && allowArchive)
                 ? PageArchiveStore.load(itemID: item.id, expectedURL: loadURL) : nil
-            PageDiagnostic.record("新規ページ host=\(loadURL.host ?? "-") Wi-Fi判定=\(isWiFi) 実効タイミング=\(timing.label) 保存ページ=\(savedPage != nil ? "読み込み開始" : (offline ? (allowArchive ? "なし" : "対象外") : "通常読み込み"))")
+            let archiveState: String
+            if savedPage != nil { archiveState = "読み込み開始" }
+            else if offline && allowArchive { archiveState = "なし" }
+            else if offline { archiveState = "対象外" }
+            else { archiveState = "通常読み込み" }
+            PageDiagnostic.record("新規ページ host=" + (loadURL.host ?? "-") + " Wi-Fi判定=" + String(isWiFi) + " 実効タイミング=" + timing.label + " 保存ページ=" + archiveState)
             if let saved = savedPage {
                 loadedFromArchive = true
                 offlineArchiveMode = true
@@ -6057,7 +6062,7 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
         let wasArchive = loadedFromArchive
         loadedFromArchive = false
         if wasArchive {
-            PageDiagnostic.record("保存ページ表示=完了 host=\(webView.url?.host ?? "-")")
+            PageDiagnostic.record("保存ページ表示=完了 host=" + (webView.url?.host ?? "-"))
             // Shown successfully; the archive bytes are no longer
             // needed. offlineArchiveMode stays on until an explicit
             // network load, so the page cannot be lost to a later
@@ -6112,14 +6117,14 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
     /// site's localStorage records remain visible.
     private func showArchiveHTMLFallback() -> Bool {
         guard !archiveFallbackAttempted, let saved = archiveFallback else {
-            PageDiagnostic.record("本文取り出し=不可（\(archiveFallbackAttempted ? "試行済み" : "保存データなし")）")
+            PageDiagnostic.record("本文取り出し=不可")
             return false
         }
         guard let html = Self.mainResourceHTML(from: saved.data) else {
             PageDiagnostic.record("本文取り出し=失敗")
             return false
         }
-        PageDiagnostic.record("本文取り出し=成功（\(html.count)文字）")
+        PageDiagnostic.record("本文取り出し=成功 " + String(html.count) + "文字")
         archiveFallbackAttempted = true
         loadedFromArchive = true
         offlineArchiveMode = true
@@ -6176,7 +6181,8 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
         // A cancelled navigation was superseded by a newer load; it
         // must not end the current check.
         if (error as NSError).code == NSURLErrorCancelled { return }
-        PageDiagnostic.record("表示失敗 error=\((error as NSError).domain) \((error as NSError).code) 保存ページ読み込み中=\(loadedFromArchive)")
+        let nsError = error as NSError
+        PageDiagnostic.record("表示失敗 error=" + nsError.domain + " " + String(nsError.code) + " 保存ページ読み込み中=" + String(loadedFromArchive))
         suppressNextArchiveSave = false
         isLoading = false
         loadFailed = true
@@ -6197,7 +6203,7 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
         let code = (error as NSError).code
         if code == NSURLErrorCancelled { return }
-        PageDiagnostic.record("読み込み失敗 error=\((error as NSError).domain) \(code) 保存ページ読み込み中=\(loadedFromArchive)")
+        PageDiagnostic.record("読み込み失敗 error=" + (error as NSError).domain + " " + String(code) + " 保存ページ読み込み中=" + String(loadedFromArchive))
         // A saved page that cannot load because there is no usable
         // network is shown from its main-resource HTML instead of
         // asking for access the user already declined by timing.
