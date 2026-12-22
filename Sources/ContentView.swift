@@ -5721,7 +5721,6 @@ struct ReminderEditView: View {
     }
 }
 
-@MainActor
 /// Diagnostic + reset sections of Settings -> Data, split out of
 /// ContentView to keep type checking fast.
 struct DataDiagnosticResetSectionsView: View {
@@ -5761,6 +5760,7 @@ enum PageDiagnostic {
     }
 }
 
+@MainActor
 final class BrowserSession: ObservableObject {
     @Published private(set) var openedIDs: [UUID] = [] { didSet { saveOpened() } }
     @Published var currentID: UUID? { didSet { saveOpened() } }
