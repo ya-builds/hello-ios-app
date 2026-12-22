@@ -4,8 +4,8 @@ import Foundation
 /// own storage. WKWebView's automatic HTTP cache is not guaranteed to
 /// survive (especially for pages loaded only for checking), so offline
 /// display must not rely on it. Only the newest archive per site is
-/// kept. Novel-mode sites are excluded by the caller: episode bodies
-/// are not stored.
+/// kept. The caller saves pages the user opened (including novel
+/// episodes) but not bodies fetched only for update checking.
 enum PageArchiveStore {
     private struct Metadata: Codable {
         var url: String

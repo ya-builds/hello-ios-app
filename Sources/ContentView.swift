@@ -3790,6 +3790,7 @@ struct ShareSheet: UIViewControllerRepresentable {
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("6.19", ["保存がうまくいかないのを調整しました。"]),
         ("6.18", ["通信できないときに、保存したページが表示されないのを直しました。"]),
         ("6.17", ["更新対象がないときに、ぐるぐるが消えないのを直しました。"]),
         ("6.16", ["更新が失敗になることがあるのを直し、設定の容量表示とキャッシュ削除の動きを直しました。"]),
@@ -5729,7 +5730,9 @@ final class BrowserSession: ObservableObject {
             self.checkingPages[item.id] = nil
         }
         if let page = pages[item.id] {
-            page.loadFromNetwork()
+            // A bulk/prefetch check must not store a novel episode
+            // body; only a page the user actually opened is saved.
+            page.loadFromNetwork(saveArchive: !NovelStore.shared.isNovel(item))
             return
         }
         let timing = item.isUpdateExcludedSite ? .manual : (item.checkTiming.flatMap(CheckTiming.init(rawValue:)) ?? globalCheckTiming)
@@ -5768,7 +5771,7 @@ final class BrowserSession: ObservableObject {
             page.webView.pageZoom = item.pageZoom ?? globalPageZoom
             return page
         }
-        let page = WebPage(item: item, timing: timing, isWiFi: isWiFi, globalPageZoom: globalPageZoom, initialURL: NovelStore.shared.resumeURL(for: item) ?? item.url, allowArchive: !NovelStore.shared.isNovel(item), onChecked: { [weak self] id, date, kind in
+        let page = WebPage(item: item, timing: timing, isWiFi: isWiFi, globalPageZoom: globalPageZoom, initialURL: NovelStore.shared.resumeURL(for: item) ?? item.url, allowArchive: true, onChecked: { [weak self] id, date, kind in
             onChecked(id, date, kind)
             self?.finishChecking(id)
         }, onCheckEnded: { [weak self] id in
@@ -5808,6 +5811,9 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
     /// (archive load, then possibly the HTML fallback) while offline
     /// archive mode blocks every other http/https navigation.
     private var allowNextLocalArchiveNavigation = false
+    /// Set when a check reloads an already-open novel page: that
+    /// reload is not a page the user opened, so it is not saved.
+    private var suppressNextArchiveSave = false
     private var mainFrameStatusCode: Int?
 
     init(item: LinkItem, timing: CheckTiming, isWiFi: Bool, globalPageZoom: Double = 1, initialURL: URL? = nil, allowArchive: Bool = true, deferInitialLoad: Bool = false, onChecked: @escaping (UUID, Date, CheckFetchKind) -> Void, onCheckEnded: @escaping (UUID) -> Void = { _ in }) {
@@ -5920,8 +5926,10 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
         // Save before reporting the check as done: checking pages are
         // discarded right after onChecked, so the archive must be in
         // storage by then. Archive-loaded pages are not re-saved.
+        let suppressSave = suppressNextArchiveSave
+        suppressNextArchiveSave = false
         Task { @MainActor in
-            if !wasArchive {
+            if !wasArchive && !suppressSave {
                 await saveArchiveIfNeeded(pageURL: targetURL, statusCode: statusCode)
             }
             if shouldCheck {
@@ -5992,8 +6000,9 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
             ?? (encoding == .utf8 ? nil : String(data: htmlData, encoding: .utf8))
     }
 
-    func loadFromNetwork() {
+    func loadFromNetwork(saveArchive: Bool = true) {
         guard let targetURL = webView.url ?? url else { return }
+        suppressNextArchiveSave = !saveArchive
         needsAccessPrompt = false
         loadFailed = false
         loadedFromArchive = false
@@ -6013,6 +6022,7 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
         // A cancelled navigation was superseded by a newer load; it
         // must not end the current check.
         if (error as NSError).code == NSURLErrorCancelled { return }
+        suppressNextArchiveSave = false
         isLoading = false
         loadFailed = true
         if loadedFromArchive {
@@ -6046,6 +6056,7 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
            showArchiveHTMLFallback() {
             return
         }
+        suppressNextArchiveSave = false
         isLoading = false
         loadFailed = true
         if loadedFromArchive {
