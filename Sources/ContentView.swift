@@ -3790,6 +3790,7 @@ struct ShareSheet: UIViewControllerRepresentable {
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("6.18", ["通信できないときに、保存したページが表示されないのを直しました。"]),
         ("6.17", ["更新対象がないときに、ぐるぐるが消えないのを直しました。"]),
         ("6.16", ["更新が失敗になることがあるのを直し、設定の容量表示とキャッシュ削除の動きを直しました。"]),
         ("6.15", ["設定画面が勝手に閉じないようにしました。"]),
@@ -5794,6 +5795,19 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
     private let onCheckEnded: (UUID) -> Void
     private var pendingNetworkCheck: Bool
     private var loadedFromArchive = false
+    /// Stays on while a saved page is shown offline, including after
+    /// it finishes loading, so later http/https navigations cannot
+    /// replace it with a network failure. loadFromNetwork() clears it.
+    private var offlineArchiveMode = false
+    /// The saved archive kept only so its main-resource HTML can be
+    /// shown if the archive load itself fails without connectivity.
+    private var archiveFallback: (data: Data, pageURL: URL)?
+    private var archivePageURL: URL?
+    private var archiveFallbackAttempted = false
+    /// Allows the one local navigation that delivers the saved page
+    /// (archive load, then possibly the HTML fallback) while offline
+    /// archive mode blocks every other http/https navigation.
+    private var allowNextLocalArchiveNavigation = false
     private var mainFrameStatusCode: Int?
 
     init(item: LinkItem, timing: CheckTiming, isWiFi: Bool, globalPageZoom: Double = 1, initialURL: URL? = nil, allowArchive: Bool = true, deferInitialLoad: Bool = false, onChecked: @escaping (UUID, Date, CheckFetchKind) -> Void, onCheckEnded: @escaping (UUID) -> Void = { _ in }) {
@@ -5824,6 +5838,10 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
             if offline, allowArchive,
                let saved = PageArchiveStore.load(itemID: item.id, expectedURL: loadURL) {
                 loadedFromArchive = true
+                offlineArchiveMode = true
+                archiveFallback = saved
+                archivePageURL = saved.pageURL
+                allowNextLocalArchiveNavigation = true
                 pendingNetworkCheck = false
                 webView.load(saved.data, mimeType: "application/x-webarchive", characterEncodingName: "utf-8", baseURL: saved.pageURL)
             } else {
@@ -5848,6 +5866,28 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
         loadFailed = false
     }
 
+    func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction, decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
+        guard offlineArchiveMode,
+              let targetURL = navigationAction.request.url,
+              targetURL.scheme == "http" || targetURL.scheme == "https" else {
+            decisionHandler(.allow)
+            return
+        }
+        // The saved page itself arrives as a local main-frame
+        // navigation to its original URL; let that one through.
+        // Links, redirects, script navigations and subframes must
+        // not fetch from the network while offline.
+        if allowNextLocalArchiveNavigation,
+           navigationAction.navigationType == .other,
+           navigationAction.targetFrame?.isMainFrame == true,
+           targetURL.host?.lowercased() == archivePageURL?.host?.lowercased() {
+            allowNextLocalArchiveNavigation = false
+            decisionHandler(.allow)
+            return
+        }
+        decisionHandler(.cancel)
+    }
+
     func webView(_ webView: WKWebView, decidePolicyFor navigationResponse: WKNavigationResponse, decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void) {
         if navigationResponse.isForMainFrame,
            let http = navigationResponse.response as? HTTPURLResponse {
@@ -5864,6 +5904,14 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
         needsAccessPrompt = false
         let wasArchive = loadedFromArchive
         loadedFromArchive = false
+        if wasArchive {
+            // Shown successfully; the archive bytes are no longer
+            // needed. offlineArchiveMode stays on until an explicit
+            // network load, so the page cannot be lost to a later
+            // navigation failure.
+            archiveFallback = nil
+            allowNextLocalArchiveNavigation = false
+        }
         let shouldCheck = pendingNetworkCheck
         pendingNetworkCheck = false
         let targetURL = webView.url ?? url
@@ -5901,11 +5949,59 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
         PageArchiveStore.save(itemID: itemID, pageURL: pageURL, data: data)
     }
 
+    /// The archive load itself can fail when the app has no network
+    /// access at all (for example mobile data disallowed), even
+    /// though the page is already saved on the device. In that case
+    /// take the main-resource HTML out of the archive and show it
+    /// directly. The base URL stays the original https URL so the
+    /// site's localStorage records remain visible.
+    private func showArchiveHTMLFallback() -> Bool {
+        guard !archiveFallbackAttempted, let saved = archiveFallback,
+              let html = Self.mainResourceHTML(from: saved.data) else { return false }
+        archiveFallbackAttempted = true
+        loadedFromArchive = true
+        offlineArchiveMode = true
+        allowNextLocalArchiveNavigation = true
+        isLoading = true
+        loadFailed = false
+        needsAccessPrompt = false
+        webView.loadHTMLString(html, baseURL: saved.pageURL)
+        return true
+    }
+
+    private static func mainResourceHTML(from archiveData: Data) -> String? {
+        guard let plist = try? PropertyListSerialization.propertyList(from: archiveData, options: [], format: nil),
+              let archive = plist as? [String: Any],
+              let mainResource = archive["WebMainResource"] as? [String: Any],
+              let mimeType = mainResource["WebResourceMIMEType"] as? String,
+              mimeType.lowercased() == "text/html",
+              let htmlData = mainResource["WebResourceData"] as? Data else { return nil }
+        let encodingName = (mainResource["WebResourceTextEncodingName"] as? String)?.lowercased()
+        let encoding: String.Encoding
+        switch encodingName {
+        case "utf-16": encoding = .utf16
+        case "shift_jis", "shift-jis", "x-sjis", "windows-31j": encoding = .shiftJIS
+        case "euc-jp": encoding = .japaneseEUC
+        case "iso-2022-jp": encoding = .iso2022JP
+        case "iso-8859-1": encoding = .isoLatin1
+        case "windows-1252": encoding = .windowsCP1252
+        case "us-ascii": encoding = .ascii
+        default: encoding = .utf8
+        }
+        return String(data: htmlData, encoding: encoding)
+            ?? (encoding == .utf8 ? nil : String(data: htmlData, encoding: .utf8))
+    }
+
     func loadFromNetwork() {
         guard let targetURL = webView.url ?? url else { return }
         needsAccessPrompt = false
         loadFailed = false
         loadedFromArchive = false
+        offlineArchiveMode = false
+        archiveFallback = nil
+        archivePageURL = nil
+        archiveFallbackAttempted = false
+        allowNextLocalArchiveNavigation = false
         mainFrameStatusCode = nil
         pendingNetworkCheck = true
         var request = URLRequest(url: targetURL)
@@ -5921,6 +6017,10 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
         loadFailed = true
         if loadedFromArchive {
             loadedFromArchive = false
+            offlineArchiveMode = false
+            archiveFallback = nil
+            archivePageURL = nil
+            allowNextLocalArchiveNavigation = false
             needsAccessPrompt = true
         }
         if pendingNetworkCheck {
@@ -5930,9 +6030,31 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
     }
 
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
-        if (error as NSError).code == NSURLErrorCancelled { return }
+        let code = (error as NSError).code
+        if code == NSURLErrorCancelled { return }
+        // A saved page that cannot load because there is no usable
+        // network is shown from its main-resource HTML instead of
+        // asking for access the user already declined by timing.
+        let connectivityCodes: Set<Int> = [
+            NSURLErrorTimedOut, NSURLErrorCannotFindHost,
+            NSURLErrorCannotConnectToHost, NSURLErrorNetworkConnectionLost,
+            NSURLErrorDNSLookupFailed, NSURLErrorNotConnectedToInternet,
+            NSURLErrorInternationalRoamingOff, NSURLErrorCallIsActive,
+            NSURLErrorDataNotAllowed
+        ]
+        if loadedFromArchive, connectivityCodes.contains(code),
+           showArchiveHTMLFallback() {
+            return
+        }
         isLoading = false
         loadFailed = true
+        if loadedFromArchive {
+            loadedFromArchive = false
+            offlineArchiveMode = false
+            archiveFallback = nil
+            archivePageURL = nil
+            allowNextLocalArchiveNavigation = false
+        }
         if pendingNetworkCheck {
             pendingNetworkCheck = false
             onCheckEnded(itemID)
@@ -5948,6 +6070,10 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
         for navigationAction: WKNavigationAction,
         windowFeatures: WKWindowFeatures
     ) -> WKWebView? {
+        if offlineArchiveMode {
+            // Saved-page display must not fetch from the network.
+            return nil
+        }
         if navigationAction.targetFrame == nil, let url = navigationAction.request.url {
             webView.load(URLRequest(url: url))
         }
