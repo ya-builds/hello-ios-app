@@ -164,7 +164,7 @@ enum CheckValidatorStore {
     private static func conditionalRequest(url: URL, method: String, validator: Record?, includeETag: Bool) async -> HTTPURLResponse? {
         var request = URLRequest(url: url, timeoutInterval: 10)
         request.httpMethod = method
-        request.cachePolicy = .reloadIgnoringLocalCacheData
+        request.cachePolicy = .reloadRevalidatingCacheData
         if includeETag, let etag = validator?.etag {
             request.setValue(etag, forHTTPHeaderField: "If-None-Match")
         }
@@ -626,6 +626,7 @@ struct ContentView: View {
     @Environment(\.colorScheme) private var systemColorScheme
     @Environment(\.scenePhase) private var scenePhase
     @State private var pendingIndividualCheckIDs: Set<UUID> = []
+    @State private var individualCheckKinds: [UUID: CheckFetchKind] = [:]
     @State private var successfulCheckIDs: Set<UUID> = []
     @State private var didRestoreStartup = false
     private var globalCheckTiming: CheckTiming { CheckTiming(rawValue: globalCheckTimingRaw) ?? .always }
@@ -3159,6 +3160,7 @@ struct ContentView: View {
     private func performCheck(_ item: LinkItem, individual: Bool = true) {
         if individual {
             pendingIndividualCheckIDs.insert(item.id)
+            individualCheckKinds[item.id] = nil
             successfulCheckIDs.remove(item.id)
         }
         let isNovel = novelStore.isNovel(item)
@@ -3182,6 +3184,9 @@ struct ContentView: View {
         if pendingIndividualCheckIDs.contains(id) || checkAllIDs.contains(id) {
             successfulCheckIDs.insert(id)
         }
+        if pendingIndividualCheckIDs.contains(id) {
+            individualCheckKinds[id] = kind
+        }
         if checkAllIDs.contains(id) {
             checkBatchSuccessIDs.insert(id)
             switch kind {
@@ -3194,11 +3199,19 @@ struct ContentView: View {
     private func handleCheckingFinished(removed: Set<UUID>) {
         guard !removed.isEmpty else { return }
         var shouldHaptic = false
+        let finishedIndividualIDs = removed.filter { pendingIndividualCheckIDs.contains($0) && !checkAllIDs.contains($0) }
         for id in removed where pendingIndividualCheckIDs.contains(id) {
             if successfulCheckIDs.contains(id) { shouldHaptic = true }
             pendingIndividualCheckIDs.remove(id)
             successfulCheckIDs.remove(id)
         }
+        if !finishedIndividualIDs.isEmpty {
+            let fresh = finishedIndividualIDs.filter { individualCheckKinds[$0] == .fresh }.count
+            let cache = finishedIndividualIDs.filter { individualCheckKinds[$0] == .cache }.count
+            let failed = max(0, finishedIndividualIDs.count - fresh - cache)
+            showCheckResult("更新 対象\(finishedIndividualIDs.count)・新規取得\(fresh)・キャッシュ\(cache)・失敗\(failed)・見送り0")
+        }
+        for id in removed { individualCheckKinds[id] = nil }
         if !checkAllIDs.isEmpty && browserSession.checkingIDs.isDisjoint(with: checkAllIDs) {
             if !checkBatchSuccessIDs.intersection(checkAllIDs).isEmpty { shouldHaptic = true }
             finishCheckBatch()
@@ -3670,6 +3683,7 @@ struct ShareSheet: UIViewControllerRepresentable {
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("6.12", ["更新結果のキャッシュ判定をさらに直し、個別更新でも結果を表示するようにしました。"]),
         ("6.11", ["更新結果のキャッシュ判定をさらに直しました。変わっていないことが確認できた場合だけ、キャッシュとして表示します。"]),
         ("6.10", ["更新結果のキャッシュ判定をさらに直しました。変わっていないことが確認できた場合だけ、キャッシュとして表示します。"]),
         ("6.9", ["更新結果のキャッシュ判定を直しました。変わっていないことが確認できた場合だけ、キャッシュとして表示します。"]),
