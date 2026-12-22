@@ -693,6 +693,7 @@ struct ContentView: View {
     @State private var showingSavedPageClearConfirm = false
     @State private var showingResetItemsConfirm = false
     @State private var showingResetSettingsConfirm = false
+    @State private var lastDiagnosticText = 
     @State private var showingBearName = false
     @State private var showingSettings = false
     @State private var settingsTab = 0
@@ -1935,6 +1936,12 @@ struct ContentView: View {
             Button(role: .destructive) { showingSavedPageClearConfirm = true } label: { Label("保存したページ 約\(savedPageSizeText)", systemImage: "doc.richtext") }
             Button(role: .destructive) { clearWebCache() } label: { Label("キャッシュ掃除", systemImage: "trash") }
         }
+        Section("診断") {
+            Text(lastDiagnosticText.isEmpty ? "まだありません。" : lastDiagnosticText)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .textSelection(.enabled)
+        }
         Section("初期化") {
             Button(role: .destructive) { showingResetItemsConfirm = true } label: { Label("登録サイトを初期に戻す", systemImage: "arrow.counterclockwise") }
             Button(role: .destructive) { showingResetSettingsConfirm = true } label: { Label("設定を初期に戻す", systemImage: "arrow.counterclockwise") }
@@ -1964,7 +1971,10 @@ struct ContentView: View {
     } message: {
         Text("表示や動作などの設定が初期値に戻ります。登録サイト、済み記録やスタンプ、各サイトの記録は消えません。")
     }
-    .onAppear { Task { await updateWebsiteDataSize() } }
+    .onAppear {
+        lastDiagnosticText = PageDiagnostic.text
+        Task { await updateWebsiteDataSize() }
+    }
     }
 
     private var settingsTabTitle: String {
@@ -5717,6 +5727,24 @@ struct ReminderEditView: View {
 }
 
 @MainActor
+/// Last page-load diagnostic, kept on-device only so a blank saved
+/// page can be explained from Settings -> Data. Newest last.
+enum PageDiagnostic {
+    private static let key = "pocketLink.lastPageDiagnostic"
+    static var text: String {
+        UserDefaults.standard.string(forKey: key) ?? "まだありません。"
+    }
+    static func record(_ line: String) {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "HH:mm:ss"
+        var lines = (UserDefaults.standard.string(forKey: key) ?? "")
+            .split(separator: "\n").map(String.init)
+        lines.append("\(formatter.string(from: Date())) \(line)")
+        if lines.count > 8 { lines.removeFirst(lines.count - 8) }
+        UserDefaults.standard.set(lines.joined(separator: "\n"), forKey: key)
+    }
+}
+
 final class BrowserSession: ObservableObject {
     @Published private(set) var openedIDs: [UUID] = [] { didSet { saveOpened() } }
     @Published var currentID: UUID? { didSet { saveOpened() } }
@@ -5783,6 +5811,10 @@ final class BrowserSession: ObservableObject {
     }
 
     func open(_ item: LinkItem, globalCheckTiming: CheckTiming, onChecked: @escaping (UUID, Date, CheckFetchKind) -> Void) {
+        if let existing = pages[item.id], existing.url == item.url {
+            let timing = item.isUpdateExcludedSite ? .manual : (item.checkTiming.flatMap(CheckTiming.init(rawValue:)) ?? globalCheckTiming)
+            PageDiagnostic.record("保持ページ再利用 host=\(item.url?.host ?? "-") Wi-Fi判定=\(isWiFi) 実効タイミング=\(timing.label)")
+        }
         if !openedIDs.contains(item.id) {
             openedIDs.append(item.id)
         }
@@ -5937,8 +5969,10 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
             // storage; WebKit's automatic cache alone was not reliable.
             // Nothing is fetched from the network in these cases.
             let offline = timing == .cache || (timing == .wifiOnly && !isWiFi)
-            if offline, allowArchive,
-               let saved = PageArchiveStore.load(itemID: item.id, expectedURL: loadURL) {
+            let savedPage = (offline && allowArchive)
+                ? PageArchiveStore.load(itemID: item.id, expectedURL: loadURL) : nil
+            PageDiagnostic.record("新規ページ host=\(loadURL.host ?? "-") Wi-Fi判定=\(isWiFi) 実効タイミング=\(timing.label) 保存ページ=\(savedPage != nil ? "読み込み開始" : (offline ? (allowArchive ? "なし" : "対象外") : "通常読み込み"))")
+            if let saved = savedPage {
                 loadedFromArchive = true
                 offlineArchiveMode = true
                 archiveFallback = saved
@@ -6007,6 +6041,7 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
         let wasArchive = loadedFromArchive
         loadedFromArchive = false
         if wasArchive {
+            PageDiagnostic.record("保存ページ表示=完了 host=\(webView.url?.host ?? "-")")
             // Shown successfully; the archive bytes are no longer
             // needed. offlineArchiveMode stays on until an explicit
             // network load, so the page cannot be lost to a later
@@ -6060,8 +6095,15 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
     /// directly. The base URL stays the original https URL so the
     /// site's localStorage records remain visible.
     private func showArchiveHTMLFallback() -> Bool {
-        guard !archiveFallbackAttempted, let saved = archiveFallback,
-              let html = Self.mainResourceHTML(from: saved.data) else { return false }
+        guard !archiveFallbackAttempted, let saved = archiveFallback else {
+            PageDiagnostic.record("本文取り出し=不可（\(archiveFallbackAttempted ? "試行済み" : "保存データなし")）")
+            return false
+        }
+        guard let html = Self.mainResourceHTML(from: saved.data) else {
+            PageDiagnostic.record("本文取り出し=失敗")
+            return false
+        }
+        PageDiagnostic.record("本文取り出し=成功（\(html.count)文字）")
         archiveFallbackAttempted = true
         loadedFromArchive = true
         offlineArchiveMode = true
@@ -6118,6 +6160,7 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
         // A cancelled navigation was superseded by a newer load; it
         // must not end the current check.
         if (error as NSError).code == NSURLErrorCancelled { return }
+        PageDiagnostic.record("表示失敗 error=\((error as NSError).domain) \((error as NSError).code) 保存ページ読み込み中=\(loadedFromArchive)")
         suppressNextArchiveSave = false
         isLoading = false
         loadFailed = true
@@ -6138,6 +6181,7 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
         let code = (error as NSError).code
         if code == NSURLErrorCancelled { return }
+        PageDiagnostic.record("読み込み失敗 error=\((error as NSError).domain) \(code) 保存ページ読み込み中=\(loadedFromArchive)")
         // A saved page that cannot load because there is no usable
         // network is shown from its main-resource HTML instead of
         // asking for access the user already declined by timing.
