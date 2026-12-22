@@ -3890,6 +3890,7 @@ struct ShareSheet: UIViewControllerRepresentable {
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("6.22", ["保存処理を見直しました。"]),
         ("6.21", ["一覧の表示を短くしました。"]),
         ("6.20", ["登録サイトと設定を、別々に初期状態に戻せるようにしました。"]),
         ("6.19", ["保存がうまくいかないのを調整しました。"]),
@@ -6052,6 +6053,18 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
             decisionHandler(.allow)
             return
         }
+        // Moving to another saved page of the same site (next /
+        // previous episode, TOP, episode jump) is served from
+        // storage instead of the network, so saved episodes can be
+        // read offline in order. Unsaved targets stay blocked.
+        if navigationAction.targetFrame?.isMainFrame == true,
+           PageArchiveStore.hasSavedPage(itemID: itemID, pageURL: targetURL) {
+            decisionHandler(.cancel)
+            Task { @MainActor [weak self] in
+                self?.loadSavedPage(url: targetURL)
+            }
+            return
+        }
         decisionHandler(.cancel)
     }
 
@@ -6167,6 +6180,24 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
         }
         return String(data: htmlData, encoding: encoding)
             ?? (encoding == .utf8 ? nil : String(data: htmlData, encoding: .utf8))
+    }
+
+    /// Shows the saved archive for a specific page of this site,
+    /// staying in offline archive mode.
+    func loadSavedPage(url: URL) {
+        guard let saved = PageArchiveStore.load(itemID: itemID, expectedURL: url) else { return }
+        loadedFromArchive = true
+        offlineArchiveMode = true
+        archiveFallback = saved
+        archivePageURL = saved.pageURL
+        archiveFallbackAttempted = false
+        allowNextLocalArchiveNavigation = true
+        pendingNetworkCheck = false
+        needsAccessPrompt = false
+        loadFailed = false
+        isLoading = true
+        PageDiagnostic.record("保存ページ移動 host=" + (saved.pageURL.host ?? "-"))
+        webView.load(saved.data, mimeType: "application/x-webarchive", characterEncodingName: "utf-8", baseURL: saved.pageURL)
     }
 
     func loadFromNetwork(saveArchive: Bool = true) {

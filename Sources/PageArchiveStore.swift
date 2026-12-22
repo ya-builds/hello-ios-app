@@ -1,15 +1,23 @@
+import CryptoKit
 import Foundation
 
-/// Saves the latest loaded page per site as a web archive in the app's
-/// own storage. WKWebView's automatic HTTP cache is not guaranteed to
-/// survive (especially for pages loaded only for checking), so offline
-/// display must not rely on it. Only the newest archive per site is
-/// kept. The caller saves pages the user opened (including novel
-/// episodes) but not bodies fetched only for update checking.
+/// Saves loaded pages as web archives in the app's own storage, one
+/// archive per page (episode), grouped by site. A novel has many
+/// pages; an ordinary site simply has one. Pages therefore never
+/// overwrite each other: the TOP and an episode, or two episodes,
+/// are separate saved pages, and a novel's total episode count is
+/// the number of saved episode pages.
+///
+/// WKWebView's automatic HTTP cache is not guaranteed to survive
+/// (especially for pages loaded only for checking), so offline
+/// display must not rely on it.
 enum PageArchiveStore {
     private struct Metadata: Codable {
         var url: String
         var savedAt: Date
+        /// When this page was first saved. Saved-page order (and so
+        /// episode numbers) follows this, not the latest refresh.
+        var firstSavedAt: Date?
     }
 
     private static let maxBytes = 20 * 1024 * 1024
@@ -20,26 +28,102 @@ enum PageArchiveStore {
         return base.appendingPathComponent("PageArchives", isDirectory: true)
     }
 
-    private static func archiveURL(for itemID: UUID) -> URL? {
+    private static func itemDirectory(for itemID: UUID) -> URL? {
+        directory?.appendingPathComponent(itemID.uuidString, isDirectory: true)
+    }
+
+    /// Identity of a page within a site: scheme/host/path/query,
+    /// without the fragment, and without a trailing slash, so the
+    /// registered URL and the final URL after a redirect still
+    /// match for ordinary sites.
+    static func normalizedPageKey(_ url: URL) -> String {
+        var components = URLComponents(url: url, resolvingAgainstBaseURL: false)
+        components?.fragment = nil
+        components?.scheme = components?.scheme?.lowercased()
+        components?.host = components?.host?.lowercased()
+        if var path = components?.path, path.count > 1, path.hasSuffix("/") {
+            path.removeLast()
+            components?.path = path
+        }
+        return components?.string ?? url.absoluteString
+    }
+
+    private static func pageFileName(for url: URL) -> String {
+        let digest = SHA256.hash(data: Data(normalizedPageKey(url).utf8))
+        return digest.map { String(format: "%02x", $0) }.joined()
+    }
+
+    private static func archiveURL(for itemID: UUID, pageURL: URL) -> URL? {
+        itemDirectory(for: itemID)?.appendingPathComponent("\(pageFileName(for: pageURL)).webarchive")
+    }
+
+    private static func metadataURL(for itemID: UUID, pageURL: URL) -> URL? {
+        itemDirectory(for: itemID)?.appendingPathComponent("\(pageFileName(for: pageURL)).json")
+    }
+
+    // MARK: - Legacy (one archive per site) migration
+
+    private static func legacyArchiveURL(for itemID: UUID) -> URL? {
         directory?.appendingPathComponent("\(itemID.uuidString).webarchive")
     }
 
-    private static func metadataURL(for itemID: UUID) -> URL? {
+    private static func legacyMetadataURL(for itemID: UUID) -> URL? {
         directory?.appendingPathComponent("\(itemID.uuidString).json")
     }
 
-    /// Writes the archive atomically, replacing the previous one.
-    /// Failures are ignored so display and records are never broken.
+    /// Moves a pre-6.22 single archive into the page-unit layout as
+    /// that page, keeping its saved date. Caller must hold the lock.
+    private static func migrateLegacyLocked(itemID: UUID) {
+        guard let legacyArchive = legacyArchiveURL(for: itemID),
+              let legacyMetadata = legacyMetadataURL(for: itemID),
+              FileManager.default.fileExists(atPath: legacyArchive.path),
+              let metadataData = try? Data(contentsOf: legacyMetadata),
+              let metadata = try? JSONDecoder().decode(Metadata.self, from: metadataData),
+              let pageURL = URL(string: metadata.url),
+              let itemDirectory = itemDirectory(for: itemID),
+              let archiveURL = archiveURL(for: itemID, pageURL: pageURL),
+              let metadataURL = metadataURL(for: itemID, pageURL: pageURL) else { return }
+        do {
+            try FileManager.default.createDirectory(at: itemDirectory, withIntermediateDirectories: true)
+            if !FileManager.default.fileExists(atPath: archiveURL.path) {
+                try FileManager.default.moveItem(at: legacyArchive, to: archiveURL)
+                var migrated = metadata
+                if migrated.firstSavedAt == nil { migrated.firstSavedAt = metadata.savedAt }
+                if let encoded = try? JSONEncoder().encode(migrated) {
+                    try? encoded.write(to: metadataURL, options: .atomic)
+                }
+            } else {
+                try? FileManager.default.removeItem(at: legacyArchive)
+            }
+            try? FileManager.default.removeItem(at: legacyMetadata)
+        } catch {
+            // Leave the legacy files in place; load() still finds them
+            // through this migration on the next attempt.
+        }
+    }
+
+    // MARK: - Save / load
+
+    /// Writes the archive for this page atomically, replacing only
+    /// the same page's previous archive. Failures are ignored so
+    /// display and records are never broken.
     static func save(itemID: UUID, pageURL: URL, data: Data) {
         guard !data.isEmpty, data.count <= maxBytes,
-              let directory = Self.directory, let archiveURL = archiveURL(for: itemID),
-              let metadataURL = metadataURL(for: itemID) else { return }
+              let itemDirectory = itemDirectory(for: itemID),
+              let archiveURL = archiveURL(for: itemID, pageURL: pageURL),
+              let metadataURL = metadataURL(for: itemID, pageURL: pageURL) else { return }
         lock.lock()
         defer { lock.unlock() }
+        migrateLegacyLocked(itemID: itemID)
         do {
-            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            try FileManager.default.createDirectory(at: itemDirectory, withIntermediateDirectories: true)
+            var firstSavedAt = Date()
+            if let existingData = try? Data(contentsOf: metadataURL),
+               let existing = try? JSONDecoder().decode(Metadata.self, from: existingData) {
+                firstSavedAt = existing.firstSavedAt ?? existing.savedAt
+            }
             try data.write(to: archiveURL, options: .atomic)
-            let metadata = Metadata(url: pageURL.absoluteString, savedAt: Date())
+            let metadata = Metadata(url: pageURL.absoluteString, savedAt: Date(), firstSavedAt: firstSavedAt)
             if let encoded = try? JSONEncoder().encode(metadata) {
                 try? encoded.write(to: metadataURL, options: .atomic)
             }
@@ -48,32 +132,75 @@ enum PageArchiveStore {
         }
     }
 
-    /// Returns the saved archive when it belongs to the same host as
-    /// the page being opened, so a changed registration never shows a
-    /// stale page from another site.
+    /// All saved pages of a site, in first-saved order, without
+    /// reading the archive bodies. Caller must hold the lock.
+    private static func savedPagesLocked(itemID: UUID) -> [(archiveURL: URL, pageURL: URL, firstSavedAt: Date)] {
+        migrateLegacyLocked(itemID: itemID)
+        guard let itemDirectory = itemDirectory(for: itemID),
+              let files = try? FileManager.default.contentsOfDirectory(at: itemDirectory, includingPropertiesForKeys: nil) else { return [] }
+        var pages: [(archiveURL: URL, pageURL: URL, firstSavedAt: Date)] = []
+        for file in files where file.pathExtension == "json" {
+            guard let metadataData = try? Data(contentsOf: file),
+                  let metadata = try? JSONDecoder().decode(Metadata.self, from: metadataData),
+                  let pageURL = URL(string: metadata.url) else { continue }
+            let archive = file.deletingPathExtension().appendingPathExtension("webarchive")
+            guard FileManager.default.fileExists(atPath: archive.path) else { continue }
+            pages.append((archive, pageURL, metadata.firstSavedAt ?? metadata.savedAt))
+        }
+        return pages.sorted {
+            if $0.firstSavedAt != $1.firstSavedAt { return $0.firstSavedAt < $1.firstSavedAt }
+            return $0.pageURL.absoluteString < $1.pageURL.absoluteString
+        }
+    }
+
+    /// Saved page URLs of a site, in first-saved order.
+    static func savedPageURLs(itemID: UUID) -> [URL] {
+        lock.lock()
+        defer { lock.unlock() }
+        return savedPagesLocked(itemID: itemID).map(\.pageURL)
+    }
+
+    /// Returns the saved archive for the page being opened. When the
+    /// exact page is not saved but the site has exactly one saved
+    /// page on the same host (an ordinary one-page site whose final
+    /// URL differs from the registered one), that page is used.
+    /// With several saved pages, a different page is never shown in
+    /// place of the requested one.
     static func load(itemID: UUID, expectedURL: URL) -> (data: Data, pageURL: URL)? {
-        guard let archiveURL = archiveURL(for: itemID),
-              let metadataURL = metadataURL(for: itemID),
-              let metadataData = try? Data(contentsOf: metadataURL),
-              let metadata = try? JSONDecoder().decode(Metadata.self, from: metadataData),
-              let pageURL = URL(string: metadata.url),
-              pageURL.host?.lowercased() == expectedURL.host?.lowercased(),
-              let data = try? Data(contentsOf: archiveURL), !data.isEmpty else { return nil }
-        return (data, pageURL)
+        lock.lock()
+        defer { lock.unlock() }
+        let pages = savedPagesLocked(itemID: itemID)
+        let expectedKey = normalizedPageKey(expectedURL)
+        let match = pages.first(where: { normalizedPageKey($0.pageURL) == expectedKey })
+            ?? (pages.count == 1 && pages.first?.pageURL.host?.lowercased() == expectedURL.host?.lowercased() ? pages.first : nil)
+        guard let match, let data = try? Data(contentsOf: match.archiveURL), !data.isEmpty else { return nil }
+        return (data, match.pageURL)
+    }
+
+    /// Whether this exact page is saved (no one-page fallback).
+    static func hasSavedPage(itemID: UUID, pageURL: URL) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        let key = normalizedPageKey(pageURL)
+        return savedPagesLocked(itemID: itemID).contains { normalizedPageKey($0.pageURL) == key }
     }
 
     static func remove(itemID: UUID) {
         lock.lock()
         defer { lock.unlock() }
-        if let archiveURL = archiveURL(for: itemID) {
-            try? FileManager.default.removeItem(at: archiveURL)
+        if let itemDirectory = itemDirectory(for: itemID) {
+            try? FileManager.default.removeItem(at: itemDirectory)
         }
-        if let metadataURL = metadataURL(for: itemID) {
-            try? FileManager.default.removeItem(at: metadataURL)
+        if let legacyArchive = legacyArchiveURL(for: itemID) {
+            try? FileManager.default.removeItem(at: legacyArchive)
+        }
+        if let legacyMetadata = legacyMetadataURL(for: itemID) {
+            try? FileManager.default.removeItem(at: legacyMetadata)
         }
     }
 
-    /// Total bytes of saved pages, shown separately from website data.
+    /// Total bytes of all saved pages, shown separately from
+    /// website data.
     static func totalBytes() -> Int64 {
         guard let directory = Self.directory,
               let enumerator = FileManager.default.enumerator(at: directory, includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey]) else { return 0 }
@@ -94,19 +221,23 @@ enum PageArchiveStore {
         }
     }
 
-    /// Drops archives whose site no longer exists (deleted or replaced
-    /// by an import), so storage cannot grow without bound.
+    /// Drops saved pages whose site no longer exists (deleted or
+    /// replaced by an import), so storage cannot grow without
+    /// bound. Legacy single archives of surviving sites are
+    /// migrated into the page-unit layout here.
     static func prune(validItemIDs: Set<UUID>) {
         guard let directory = Self.directory,
-              let files = try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil) else { return }
+              let files = try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: [.isDirectoryKey]) else { return }
         lock.lock()
         defer { lock.unlock() }
         for file in files {
             let name = file.deletingPathExtension().lastPathComponent
-            if let id = UUID(uuidString: name), !validItemIDs.contains(id) {
+            guard let id = UUID(uuidString: name) else { continue }
+            if validItemIDs.contains(id) {
+                migrateLegacyLocked(itemID: id)
+            } else {
                 try? FileManager.default.removeItem(at: file)
             }
         }
     }
 }
-
