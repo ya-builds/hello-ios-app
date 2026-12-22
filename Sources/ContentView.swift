@@ -2984,10 +2984,21 @@ struct ContentView: View {
 
     private func pullToRefresh() async {
         requestCheckAll()
-        // Keep the pull indicator until checks finish, but never hang forever.
-        for _ in 0..<200 {
-            if showingCheckAllAccessPrompt || browserSession.checkingIDs.isEmpty { break }
-            try? await Task.sleep(for: .milliseconds(300))
+        // Keep the pull indicator until the access prompt is answered and
+        // checks finish. Ending while the prompt is up can leave the
+        // indicator spinning when there turns out to be nothing to check.
+        // Time spent waiting for the prompt does not count toward the cap.
+        var waited = 0
+        while showingCheckAllAccessPrompt || !browserSession.checkingIDs.isEmpty {
+            if !showingCheckAllAccessPrompt {
+                waited += 1
+                if waited > 200 { break }
+            }
+            do {
+                try await Task.sleep(for: .milliseconds(300))
+            } catch {
+                break
+            }
         }
     }
 
@@ -3779,6 +3790,7 @@ struct ShareSheet: UIViewControllerRepresentable {
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("6.17", ["更新対象がないときに、ぐるぐるが消えないのを直しました。"]),
         ("6.16", ["更新が失敗になることがあるのを直し、設定の容量表示とキャッシュ削除の動きを直しました。"]),
         ("6.15", ["設定画面が勝手に閉じないようにしました。"]),
         ("6.14", ["ページの保存が正しく動いていなかったのを修正しました。"]),
