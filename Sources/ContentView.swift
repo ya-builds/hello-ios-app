@@ -5807,8 +5807,12 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
         guard allowArchive, let pageURL,
               pageURL.scheme == "http" || pageURL.scheme == "https" else { return }
         if let statusCode, statusCode >= 400 { return }
-        guard let data = try? await webView.createWebArchiveData(),
-              webView.url == pageURL else { return }
+        let data: Data? = await withCheckedContinuation { continuation in
+            webView.createWebArchiveData { result in
+                continuation.resume(returning: try? result.get())
+            }
+        }
+        guard let data, webView.url == pageURL else { return }
         PageArchiveStore.save(itemID: itemID, pageURL: pageURL, data: data)
     }
 
