@@ -584,6 +584,49 @@ struct CombinedBackup: Codable {
     var dayRecords: [String: DayRecord]?
 }
 
+/// Frames of visible list/card rows in global coordinates.
+struct CardFramesPreferenceKey: PreferenceKey {
+    static var defaultValue: [CGRect] = []
+    static func reduce(value: inout [CGRect], nextValue: () -> [CGRect]) {
+        value.append(contentsOf: nextValue())
+    }
+}
+
+/// Character tap area that lets taps through to a list/card row
+/// underneath: it only receives the tap where no card is present,
+/// so card operations always win over the character speech bubble.
+struct CharacterTapArea: UIViewRepresentable {
+    var cardFrames: [CGRect]
+    var onTap: () -> Void
+
+    final class TapView: UIView {
+        var cardFrames: [CGRect] = []
+        var onTap: (() -> Void)?
+
+        override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
+            let globalPoint = convert(point, to: nil)
+            if cardFrames.contains(where: { $0.contains(globalPoint) }) {
+                return nil
+            }
+            return super.hitTest(point, with: event)
+        }
+
+        @objc func handleTap() { onTap?() }
+    }
+
+    func makeUIView(context: Context) -> TapView {
+        let view = TapView()
+        view.backgroundColor = .clear
+        view.addGestureRecognizer(UITapGestureRecognizer(target: view, action: #selector(TapView.handleTap)))
+        return view
+    }
+
+    func updateUIView(_ view: TapView, context: Context) {
+        view.cardFrames = cardFrames
+        view.onTap = onTap
+    }
+}
+
 struct ContentView: View {
     @StateObject private var store = LinkStore()
     @StateObject private var browserSession = BrowserSession()
@@ -717,6 +760,9 @@ struct ContentView: View {
     @State private var rewardToken = UUID()
     @State private var characterSpeech: String?
     @State private var characterSpeechToken = UUID()
+    /// Frames of the visible list/card rows, so the character tap
+    /// area can let taps through where a card is underneath.
+    @State private var cardFrames: [CGRect] = []
 
     private var displayMode: DisplayMode {
         DisplayMode(rawValue: displayModeRaw) ?? .list
@@ -828,6 +874,9 @@ struct ContentView: View {
                 }
                 }
                 mainOverlays
+            }
+            .onPreferenceChange(CardFramesPreferenceKey.self) { frames in
+                if frames != cardFrames { cardFrames = frames }
             }
             .safeAreaInset(edge: .bottom) {
                 searchRow
@@ -2344,6 +2393,12 @@ struct ContentView: View {
         }
     }
 
+    private var cardFrameReporter: some View {
+        GeometryReader { proxy in
+            Color.clear.preference(key: CardFramesPreferenceKey.self, value: [proxy.frame(in: .global)])
+        }
+    }
+
     private var characterTapAndSpeechOverlay: some View {
         VStack {
             Spacer()
@@ -2354,11 +2409,12 @@ struct ContentView: View {
                         SpeechBubbleView(text: characterSpeech)
                             .padding(.trailing, 18)
                             .transition(.scale.combined(with: .opacity))
+                            .allowsHitTesting(false)
                     }
-                    Color.clear
+                    // Cards underneath win: this area only receives
+                    // taps where no list/card row is present.
+                    CharacterTapArea(cardFrames: cardFrames) { showCharacterSpeech() }
                         .frame(width: 170, height: 190)
-                        .contentShape(Rectangle())
-                        .onTapGesture { showCharacterSpeech() }
                         .accessibilityElement()
                         .accessibilityLabel("キャラクター")
                         .accessibilityHint("タップすると一言を言います")
@@ -2718,6 +2774,7 @@ struct ContentView: View {
                     LinkRow(item: item, isChecking: browserSession.checkingIDs.contains(item.id), isSimple: displayMode == .simple, timingLabel: timingLabel(for: item), tagColors: store.tagColors, novelDifference: novelStore.unreadDifference(item)) { requestCheck(item) }
                 }
                 .buttonStyle(.plain)
+                .background(cardFrameReporter)
                 .listRowBackground(
                     RoundedRectangle(cornerRadius: 14)
                         .fill((isDarkAppearance ? Color(red: 0.17, green: 0.16, blue: 0.21) : Color(red: 1.0, green: 0.98, blue: 0.93)).opacity(showsCharacterBackground ? (isDarkAppearance ? 0.86 : 0.82) : 0))
@@ -2770,6 +2827,7 @@ struct ContentView: View {
                         LinkCard(item: item, isChecking: browserSession.checkingIDs.contains(item.id), isSimple: false, timingLabel: timingLabel(for: item), tagColors: store.tagColors, novelDifference: novelStore.unreadDifference(item)) { requestCheck(item) }
                     }
                     .buttonStyle(.plain)
+                    .background(cardFrameReporter)
                     .offset(x: cardDragOffsets[item.id] ?? 0)
                     .simultaneousGesture(
                         DragGesture(minimumDistance: 40)

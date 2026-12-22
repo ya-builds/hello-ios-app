@@ -171,8 +171,11 @@ enum PageArchiveStore {
         defer { lock.unlock() }
         let pages = savedPagesLocked(itemID: itemID)
         let expectedKey = normalizedPageKey(expectedURL)
-        let match = pages.first(where: { normalizedPageKey($0.pageURL) == expectedKey })
-            ?? (pages.count == 1 && pages.first?.pageURL.host?.lowercased() == expectedURL.host?.lowercased() ? pages.first : nil)
+        var match = pages.first(where: { normalizedPageKey($0.pageURL) == expectedKey })
+        if match == nil, pages.count == 1, let only = pages.first,
+           only.pageURL.host?.lowercased() == expectedURL.host?.lowercased() {
+            match = only
+        }
         guard let match, let data = try? Data(contentsOf: match.archiveURL), !data.isEmpty else { return nil }
         return (data, match.pageURL)
     }
