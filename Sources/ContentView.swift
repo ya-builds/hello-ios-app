@@ -193,6 +193,103 @@ enum CheckValidatorStore {
     }
 }
 
+/// Saves the latest loaded page per site as a web archive in the app's
+/// own storage. WKWebView's automatic HTTP cache is not guaranteed to
+/// survive (especially for pages loaded only for checking), so offline
+/// display must not rely on it. Only the newest archive per site is
+/// kept. Novel-mode sites are excluded by the caller: episode bodies
+/// are not stored.
+enum PageArchiveStore {
+    private struct Metadata: Codable {
+        var url: String
+        var savedAt: Date
+    }
+
+    private static let maxBytes = 20 * 1024 * 1024
+    private static let lock = NSLock()
+
+    static var directory: URL? {
+        guard let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first else { return nil }
+        return base.appendingPathComponent("PageArchives", isDirectory: true)
+    }
+
+    private static func archiveURL(for itemID: UUID) -> URL? {
+        directory?.appendingPathComponent("\(itemID.uuidString).webarchive")
+    }
+
+    private static func metadataURL(for itemID: UUID) -> URL? {
+        directory?.appendingPathComponent("\(itemID.uuidString).json")
+    }
+
+    /// Writes the archive atomically, replacing the previous one.
+    /// Failures are ignored so display and records are never broken.
+    static func save(itemID: UUID, pageURL: URL, data: Data) {
+        guard !data.isEmpty, data.count <= maxBytes,
+              let directory, let archiveURL = archiveURL(for: itemID),
+              let metadataURL = metadataURL(for: itemID) else { return }
+        lock.lock()
+        defer { lock.unlock() }
+        do {
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            try data.write(to: archiveURL, options: .atomic)
+            let metadata = Metadata(url: pageURL.absoluteString, savedAt: Date())
+            if let encoded = try? JSONEncoder().encode(metadata) {
+                try? encoded.write(to: metadataURL, options: .atomic)
+            }
+        } catch {
+            // Keep the previous archive if the write failed midway.
+        }
+    }
+
+    /// Returns the saved archive when it belongs to the same host as
+    /// the page being opened, so a changed registration never shows a
+    /// stale page from another site.
+    static func load(itemID: UUID, expectedURL: URL) -> (data: Data, pageURL: URL)? {
+        guard let archiveURL = archiveURL(for: itemID),
+              let metadataURL = metadataURL(for: itemID),
+              let metadataData = try? Data(contentsOf: metadataURL),
+              let metadata = try? JSONDecoder().decode(Metadata.self, from: metadataData),
+              let pageURL = URL(string: metadata.url),
+              pageURL.host?.lowercased() == expectedURL.host?.lowercased(),
+              let data = try? Data(contentsOf: archiveURL), !data.isEmpty else { return nil }
+        return (data, pageURL)
+    }
+
+    static func remove(itemID: UUID) {
+        lock.lock()
+        defer { lock.unlock() }
+        if let archiveURL = archiveURL(for: itemID) {
+            try? FileManager.default.removeItem(at: archiveURL)
+        }
+        if let metadataURL = metadataURL(for: itemID) {
+            try? FileManager.default.removeItem(at: metadataURL)
+        }
+    }
+
+    static func removeAll() {
+        lock.lock()
+        defer { lock.unlock() }
+        if let directory {
+            try? FileManager.default.removeItem(at: directory)
+        }
+    }
+
+    /// Drops archives whose site no longer exists (deleted or replaced
+    /// by an import), so storage cannot grow without bound.
+    static func prune(validItemIDs: Set<UUID>) {
+        guard let directory,
+              let files = try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil) else { return }
+        lock.lock()
+        defer { lock.unlock() }
+        for file in files {
+            let name = file.deletingPathExtension().lastPathComponent
+            if let id = UUID(uuidString: name), !validItemIDs.contains(id) {
+                try? FileManager.default.removeItem(at: file)
+            }
+        }
+    }
+}
+
 enum TagColor: String, CaseIterable {
     case blue, green, orange, pink, purple, gray
     var label: String {
@@ -257,6 +354,7 @@ final class LinkStore: ObservableObject {
             UserDefaults.standard.set(true, forKey: seededKey)
             save()
         }
+        PageArchiveStore.prune(validItemIDs: Set(items.map(\.id)))
     }
 
     static let defaults: [LinkItem] = [
@@ -399,6 +497,7 @@ final class LinkStore: ObservableObject {
         if let index = items.firstIndex(where: { $0.id == item.id }) {
             if items[index].urlString != item.urlString {
                 NovelStore.shared.clearProgress(for: item.id)
+                PageArchiveStore.remove(itemID: item.id)
             }
             items[index] = item
         } else {
@@ -408,6 +507,7 @@ final class LinkStore: ObservableObject {
 
     func delete(_ item: LinkItem) {
         items.removeAll { $0.id == item.id }
+        PageArchiveStore.remove(itemID: item.id)
     }
 
     func restoreDeleted(_ item: LinkItem, at index: Int) {
@@ -2831,6 +2931,9 @@ struct ContentView: View {
                 roots.append(library.appendingPathComponent("WebKit", isDirectory: true))
                 roots.append(library.appendingPathComponent("Caches", isDirectory: true))
             }
+            if let archives = PageArchiveStore.directory {
+                roots.append(archives)
+            }
             for root in roots {
                 guard let enumerator = fileManager.enumerator(at: root, includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey]) else { continue }
                 for case let url as URL in enumerator {
@@ -3521,6 +3624,7 @@ struct ContentView: View {
     }
 
     private func clearWebCache() {
+        PageArchiveStore.removeAll()
         let types: Set<String> = [
             WKWebsiteDataTypeDiskCache,
             WKWebsiteDataTypeMemoryCache,
@@ -3683,6 +3787,7 @@ struct ShareSheet: UIViewControllerRepresentable {
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("6.14", ["ページの保存が正しく動いていなかったのを修正しました。"]),
         ("6.13", ["更新結果のキャッシュ判定を元に戻しました。個別更新でも結果を表示します。"]),
         ("6.12", ["更新結果のキャッシュ判定をさらに直し、個別更新でも結果を表示するようにしました。"]),
         ("6.11", ["更新結果のキャッシュ判定をさらに直しました。変わっていないことが確認できた場合だけ、キャッシュとして表示します。"]),
@@ -5615,7 +5720,7 @@ final class BrowserSession: ObservableObject {
             return
         }
         let timing = item.isUpdateExcludedSite ? .manual : (item.checkTiming.flatMap(CheckTiming.init(rawValue:)) ?? globalCheckTiming)
-        let page = WebPage(item: item, timing: timing, isWiFi: isWiFi, initialURL: item.url, onChecked: { [weak self] id, date, kind in
+        let page = WebPage(item: item, timing: timing, isWiFi: isWiFi, initialURL: item.url, allowArchive: !NovelStore.shared.isNovel(item), onChecked: { [weak self] id, date, kind in
             onChecked(id, date, kind)
             self?.finishChecking(id)
             self?.checkingPages[id] = nil
@@ -5645,7 +5750,7 @@ final class BrowserSession: ObservableObject {
             page.webView.pageZoom = item.pageZoom ?? globalPageZoom
             return page
         }
-        let page = WebPage(item: item, timing: timing, isWiFi: isWiFi, globalPageZoom: globalPageZoom, initialURL: NovelStore.shared.resumeURL(for: item) ?? item.url, onChecked: { [weak self] id, date, kind in
+        let page = WebPage(item: item, timing: timing, isWiFi: isWiFi, globalPageZoom: globalPageZoom, initialURL: NovelStore.shared.resumeURL(for: item) ?? item.url, allowArchive: !NovelStore.shared.isNovel(item), onChecked: { [weak self] id, date, kind in
             onChecked(id, date, kind)
             self?.finishChecking(id)
         }, onCheckEnded: { [weak self] id in
@@ -5667,12 +5772,16 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
     @Published var canGoForward = false
     let webView: WKWebView
     private let itemID: UUID
+    private let allowArchive: Bool
     private let onChecked: (UUID, Date, CheckFetchKind) -> Void
     private let onCheckEnded: (UUID) -> Void
     private var pendingNetworkCheck: Bool
+    private var loadedFromArchive = false
+    private var mainFrameStatusCode: Int?
 
-    init(item: LinkItem, timing: CheckTiming, isWiFi: Bool, globalPageZoom: Double = 1, initialURL: URL? = nil, onChecked: @escaping (UUID, Date, CheckFetchKind) -> Void, onCheckEnded: @escaping (UUID) -> Void = { _ in }) {
+    init(item: LinkItem, timing: CheckTiming, isWiFi: Bool, globalPageZoom: Double = 1, initialURL: URL? = nil, allowArchive: Bool = true, onChecked: @escaping (UUID, Date, CheckFetchKind) -> Void, onCheckEnded: @escaping (UUID) -> Void = { _ in }) {
         itemID = item.id
+        self.allowArchive = allowArchive
         self.onChecked = onChecked
         self.onCheckEnded = onCheckEnded
         pendingNetworkCheck = timing == .always || (timing == .wifiOnly && isWiFi)
@@ -5688,16 +5797,27 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
         webView.allowsBackForwardNavigationGestures = true
         webView.pageZoom = item.pageZoom ?? globalPageZoom
         if let loadURL = initialURL ?? url {
-            var request = URLRequest(url: loadURL)
-            switch timing {
-            case .always:
-                request.cachePolicy = .useProtocolCachePolicy
-            case .wifiOnly:
-                request.cachePolicy = isWiFi ? .useProtocolCachePolicy : .returnCacheDataDontLoad
-            case .cache, .manual:
-                request.cachePolicy = .returnCacheDataDontLoad
+            // Offline display uses the archive saved in the app's own
+            // storage; WebKit's automatic cache alone was not reliable.
+            // Nothing is fetched from the network in these cases.
+            let offline = timing == .cache || (timing == .wifiOnly && !isWiFi)
+            if offline, allowArchive,
+               let saved = PageArchiveStore.load(itemID: item.id, expectedURL: loadURL) {
+                loadedFromArchive = true
+                pendingNetworkCheck = false
+                webView.load(saved.data, mimeType: "application/x-webarchive", characterEncodingName: "utf-8", baseURL: saved.pageURL)
+            } else {
+                var request = URLRequest(url: loadURL)
+                switch timing {
+                case .always:
+                    request.cachePolicy = .useProtocolCachePolicy
+                case .wifiOnly:
+                    request.cachePolicy = isWiFi ? .useProtocolCachePolicy : .returnCacheDataDontLoad
+                case .cache, .manual:
+                    request.cachePolicy = .returnCacheDataDontLoad
+                }
+                webView.load(request)
             }
-            webView.load(request)
         } else {
             isLoading = false
         }
@@ -5708,16 +5828,35 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
         loadFailed = false
     }
 
+    func webView(_ webView: WKWebView, decidePolicyFor navigationResponse: WKNavigationResponse, decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void) {
+        if navigationResponse.isForMainFrame,
+           let http = navigationResponse.response as? HTTPURLResponse {
+            mainFrameStatusCode = http.statusCode
+        }
+        decisionHandler(.allow)
+    }
+
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         isLoading = false
         loadFailed = false
         canGoBack = webView.canGoBack
         canGoForward = webView.canGoForward
         needsAccessPrompt = false
-        if pendingNetworkCheck {
-            pendingNetworkCheck = false
-            let targetURL = webView.url ?? url
-            Task { @MainActor in
+        let wasArchive = loadedFromArchive
+        loadedFromArchive = false
+        let shouldCheck = pendingNetworkCheck
+        pendingNetworkCheck = false
+        let targetURL = webView.url ?? url
+        let statusCode = mainFrameStatusCode
+        mainFrameStatusCode = nil
+        // Save before reporting the check as done: checking pages are
+        // discarded right after onChecked, so the archive must be in
+        // storage by then. Archive-loaded pages are not re-saved.
+        Task { @MainActor in
+            if !wasArchive {
+                await saveArchiveIfNeeded(pageURL: targetURL, statusCode: statusCode)
+            }
+            if shouldCheck {
                 let kind: CheckFetchKind
                 if let targetURL {
                     kind = await CheckValidatorStore.check(itemID: itemID, url: targetURL)
@@ -5729,10 +5868,21 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
         }
     }
 
+    private func saveArchiveIfNeeded(pageURL: URL?, statusCode: Int?) async {
+        guard allowArchive, let pageURL,
+              pageURL.scheme == "http" || pageURL.scheme == "https" else { return }
+        if let statusCode, statusCode >= 400 { return }
+        guard let data = try? await webView.createWebArchiveData(),
+              webView.url == pageURL else { return }
+        PageArchiveStore.save(itemID: itemID, pageURL: pageURL, data: data)
+    }
+
     func loadFromNetwork() {
         guard let targetURL = webView.url ?? url else { return }
         needsAccessPrompt = false
         loadFailed = false
+        loadedFromArchive = false
+        mainFrameStatusCode = nil
         pendingNetworkCheck = true
         var request = URLRequest(url: targetURL)
         request.cachePolicy = .reloadRevalidatingCacheData
@@ -5742,6 +5892,10 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
         isLoading = false
         loadFailed = true
+        if loadedFromArchive {
+            loadedFromArchive = false
+            needsAccessPrompt = true
+        }
         if pendingNetworkCheck {
             pendingNetworkCheck = false
             onCheckEnded(itemID)
