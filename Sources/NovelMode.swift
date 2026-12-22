@@ -837,6 +837,12 @@ final class NovelBrowserController: ObservableObject {
     /// are never prefetched. Returns an error message, or nil on success.
     func goToEpisode(_ number: Int) async -> String? {
         guard number >= 1 else { return "話数は1以上で指定してください。" }
+        guard let total = totalEpisodes else {
+            return "総ページ数が分からないため指定できません。"
+        }
+        guard number <= total else {
+            return "総ページ数（\(total)話）を超える話数は指定できません。"
+        }
         returnTarget = nil
         canReturnFromTop = false
         // Saved episode pages first: episode numbers are their
@@ -1164,6 +1170,7 @@ struct NovelBarView: View {
     @State private var showingSeconds = false
     @State private var showingEpisodeJump = false
     @State private var episodeText = ""
+    @State private var episodeSliderValue = 1.0
     @State private var jumpError: String?
     @State private var isJumping = false
 
@@ -1225,7 +1232,15 @@ struct NovelBarView: View {
             .buttonStyle(.plain)
             .accessibilityLabel("自動送りの秒数 \(remainingText)")
             Button {
-                episodeText = controller.currentEpisode.map(String.init) ?? ""
+                if let total = controller.totalEpisodes {
+                    let current = controller.currentEpisode ?? 1
+                    let selected = min(max(current, 1), max(total, 1))
+                    episodeText = String(selected)
+                    episodeSliderValue = Double(selected)
+                } else {
+                    episodeText = controller.currentEpisode.map(String.init) ?? ""
+                    episodeSliderValue = 1
+                }
                 jumpError = nil
                 showingEpisodeJump = true
             } label: {
@@ -1310,9 +1325,38 @@ struct NovelBarView: View {
                         .keyboardType(.numberPad)
                         .multilineTextAlignment(.trailing)
                         .frame(width: 90)
+                        .onChange(of: episodeText) { _, newValue in
+                            guard let total = controller.totalEpisodes,
+                                  let number = Int(newValue.trimmingCharacters(in: .whitespaces)) else { return }
+                            episodeSliderValue = Double(min(max(number, 1), max(total, 1)))
+                        }
                     Text("話")
                 }
                 if let total = controller.totalEpisodes {
+                    VStack(spacing: 2) {
+                        Slider(
+                            value: Binding(
+                                get: { episodeSliderValue },
+                                set: { newValue in
+                                    let number = Int(newValue.rounded())
+                                    episodeSliderValue = Double(number)
+                                    episodeText = String(number)
+                                }
+                            ),
+                            in: 1...Double(max(total, 1)),
+                            step: 1
+                        )
+                        .disabled(total <= 1)
+                        .accessibilityLabel("移動する話数")
+                        .accessibilityValue("\(Int(episodeSliderValue.rounded()))話")
+                        HStack {
+                            Text("1話")
+                            Spacer()
+                            Text("\(total)話")
+                        }
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    }
                     Text("進んだ最大\(total)話").font(.caption).foregroundStyle(.secondary)
                 }
                 if let jumpError {
@@ -1346,7 +1390,7 @@ struct NovelBarView: View {
                 }
             }
         }
-        .presentationDetents([.height(220)])
+        .presentationDetents([.height(280)])
     }
 
     private func barButton(title: String, systemImage: String, enabled: Bool, action: @escaping () -> Void) -> some View {
