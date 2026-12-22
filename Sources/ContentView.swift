@@ -1936,16 +1936,11 @@ struct ContentView: View {
             Button(role: .destructive) { showingSavedPageClearConfirm = true } label: { Label("保存したページ 約\(savedPageSizeText)", systemImage: "doc.richtext") }
             Button(role: .destructive) { clearWebCache() } label: { Label("キャッシュ掃除", systemImage: "trash") }
         }
-        Section("診断") {
-            Text(lastDiagnosticText.isEmpty ? "まだありません。" : lastDiagnosticText)
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .textSelection(.enabled)
-        }
-        Section("初期化") {
-            Button(role: .destructive) { showingResetItemsConfirm = true } label: { Label("登録サイトを初期に戻す", systemImage: "arrow.counterclockwise") }
-            Button(role: .destructive) { showingResetSettingsConfirm = true } label: { Label("設定を初期に戻す", systemImage: "arrow.counterclockwise") }
-        }
+        DataDiagnosticResetSectionsView(
+            diagnosticText: lastDiagnosticText,
+            onResetItems: { showingResetItemsConfirm = true },
+            onResetSettings: { showingResetSettingsConfirm = true }
+        )
     }
     .alert("サイトの記録とログインを消しますか？", isPresented: $showingWebsiteDataClearConfirm) {
         Button("やめる", role: .cancel) {}
@@ -5727,6 +5722,27 @@ struct ReminderEditView: View {
 }
 
 @MainActor
+/// Diagnostic + reset sections of Settings -> Data, split out of
+/// ContentView to keep type checking fast.
+struct DataDiagnosticResetSectionsView: View {
+    let diagnosticText: String
+    let onResetItems: () -> Void
+    let onResetSettings: () -> Void
+
+    var body: some View {
+        Section("診断") {
+            Text(diagnosticText.isEmpty ? "まだありません。" : diagnosticText)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .textSelection(.enabled)
+        }
+        Section("初期化") {
+            Button(role: .destructive) { onResetItems() } label: { Label("登録サイトを初期に戻す", systemImage: "arrow.counterclockwise") }
+            Button(role: .destructive) { onResetSettings() } label: { Label("設定を初期に戻す", systemImage: "arrow.counterclockwise") }
+        }
+    }
+}
+
 /// Last page-load diagnostic, kept on-device only so a blank saved
 /// page can be explained from Settings -> Data. Newest last.
 enum PageDiagnostic {
@@ -5812,7 +5828,7 @@ final class BrowserSession: ObservableObject {
 
     func open(_ item: LinkItem, globalCheckTiming: CheckTiming, onChecked: @escaping (UUID, Date, CheckFetchKind) -> Void) {
         if let existing = pages[item.id], existing.url == item.url {
-            let timing = item.isUpdateExcludedSite ? .manual : (item.checkTiming.flatMap(CheckTiming.init(rawValue:)) ?? globalCheckTiming)
+            let timing: CheckTiming = item.isUpdateExcludedSite ? .manual : (item.checkTiming.flatMap(CheckTiming.init(rawValue:)) ?? globalCheckTiming)
             PageDiagnostic.record("保持ページ再利用 host=\(item.url?.host ?? "-") Wi-Fi判定=\(isWiFi) 実効タイミング=\(timing.label)")
         }
         if !openedIDs.contains(item.id) {
