@@ -5875,16 +5875,14 @@ final class BrowserSession: ObservableObject {
             self.checkingPages[item.id] = nil
         }
         if let page = pages[item.id] {
-            // A bulk/prefetch check must not store a novel episode
-            // body; only a page the user actually opened is saved.
-            page.loadFromNetwork(saveArchive: !NovelStore.shared.isNovel(item))
+            page.loadFromNetwork()
             return
         }
         let timing = item.isUpdateExcludedSite ? .manual : (item.checkTiming.flatMap(CheckTiming.init(rawValue:)) ?? globalCheckTiming)
         // Checking pages load only once, directly from the network:
         // the initial load is deferred so there is no first load to
         // cancel (its cancellation used to end the second load).
-        let page = WebPage(item: item, timing: timing, isWiFi: isWiFi, initialURL: item.url, allowArchive: !NovelStore.shared.isNovel(item), deferInitialLoad: true, onChecked: { [weak self] id, date, kind in
+        let page = WebPage(item: item, timing: timing, isWiFi: isWiFi, initialURL: item.url, allowArchive: true, deferInitialLoad: true, onChecked: { [weak self] id, date, kind in
             onChecked(id, date, kind)
             guard self?.checkGenerations[id] == generation else { return }
             self?.finishChecking(id)
