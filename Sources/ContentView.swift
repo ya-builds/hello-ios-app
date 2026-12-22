@@ -676,6 +676,7 @@ struct ContentView: View {
     @State private var undoToken = UUID()
     @State private var websiteDataSizeText = "計算中"
     @State private var savedPageSizeText = "計算中"
+    @State private var showingWebsiteDataClearConfirm = false
     @State private var showingBearName = false
     @State private var showingSettings = false
     @State private var settingsTab = 0
@@ -1887,10 +1888,17 @@ struct ContentView: View {
             Button { browserSession.clearOpened() } label: { Label("開いたサイトを全部閉じる（\(browserSession.openedIDs.count)件）", systemImage: "xmark.circle") }
                 .disabled(browserSession.openedIDs.isEmpty)
             Button { Task { await updateWebsiteDataSize() } } label: { Label("Webサイトデータ 約\(websiteDataSizeText)", systemImage: "internaldrive") }
+            Button(role: .destructive) { showingWebsiteDataClearConfirm = true } label: { Label("Webサイトデータを消す", systemImage: "trash") }
             Button { Task { await updateWebsiteDataSize() } } label: { Label("保存したページ 約\(savedPageSizeText)", systemImage: "doc.richtext") }
             Button(role: .destructive) { clearSavedPages() } label: { Label("保存したページを消す", systemImage: "trash") }
             Button(role: .destructive) { clearWebCache() } label: { Label("キャッシュ掃除", systemImage: "trash") }
         }
+    }
+    .alert("Webサイトデータを消しますか？", isPresented: $showingWebsiteDataClearConfirm) {
+        Button("やめる", role: .cancel) {}
+        Button("消す", role: .destructive) { clearWebsiteData() }
+    } message: {
+        Text("サイト内の記録やログイン状態も消える可能性があります。保存したページは消えません。")
     }
     }
 
@@ -2854,6 +2862,20 @@ struct ContentView: View {
 
     /// Deletes only the pages saved by the app. Website records
     /// (localStorage etc.) and WebKit's cache are left untouched.
+    /// Deletes all website data (cache, local storage, cookies, etc.)
+    /// after the warning confirmation. Saved pages are kept.
+    private func clearWebsiteData() {
+        WKWebsiteDataStore.default().removeData(
+            ofTypes: WKWebsiteDataStore.allWebsiteDataTypes(),
+            modifiedSince: .distantPast
+        ) {
+            Task { @MainActor in
+                message = "Webサイトデータを消しました。保存したページは消していません。"
+                Task { await updateWebsiteDataSize() }
+            }
+        }
+    }
+
     private func clearSavedPages() {
         PageArchiveStore.removeAll()
         message = "保存したページを消しました。各サイトの記録は消していません。"
