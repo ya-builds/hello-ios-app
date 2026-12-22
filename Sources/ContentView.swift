@@ -104,14 +104,23 @@ enum CheckValidatorStore {
     }
 
     private static let key = "pocketLink.checkValidators.v1"
+    // Serializes every read-modify-write of the stored validators so
+    // simultaneous checks cannot overwrite each other's records.
+    private static let lock = NSLock()
 
     private static func load() -> [String: Record] {
+        lock.lock()
+        defer { lock.unlock() }
+        return loadLocked()
+    }
+
+    private static func loadLocked() -> [String: Record] {
         guard let data = UserDefaults.standard.data(forKey: key),
               let decoded = try? JSONDecoder().decode([String: Record].self, from: data) else { return [:] }
         return decoded
     }
 
-    private static func save(_ records: [String: Record]) {
+    private static func saveLocked(_ records: [String: Record]) {
         if let data = try? JSONEncoder().encode(records) {
             UserDefaults.standard.set(data, forKey: key)
         }
@@ -169,16 +178,18 @@ enum CheckValidatorStore {
     private static func update(itemID: UUID, url: URL, http: HTTPURLResponse, keepExistingIfNoHeaders: Bool) {
         let etag = http.value(forHTTPHeaderField: "ETag")
         let lastModified = http.value(forHTTPHeaderField: "Last-Modified")
-        var records = load()
+        lock.lock()
+        defer { lock.unlock() }
+        var records = loadLocked()
         if etag == nil && lastModified == nil {
             if !keepExistingIfNoHeaders {
                 records[itemID.uuidString] = nil
-                save(records)
+                saveLocked(records)
             }
             return
         }
         records[itemID.uuidString] = Record(url: url.absoluteString, etag: etag, lastModified: lastModified)
-        save(records)
+        saveLocked(records)
     }
 }
 
@@ -3659,6 +3670,7 @@ struct ShareSheet: UIViewControllerRepresentable {
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("6.11", ["更新結果のキャッシュ判定をさらに直しました。変わっていないことが確認できた場合だけ、キャッシュとして表示します。"]),
         ("6.10", ["更新結果のキャッシュ判定をさらに直しました。変わっていないことが確認できた場合だけ、キャッシュとして表示します。"]),
         ("6.9", ["更新結果のキャッシュ判定を直しました。変わっていないことが確認できた場合だけ、キャッシュとして表示します。"]),
         ("6.8", ["更新結果で、新しく取得した数とキャッシュのままだった数を分けて表示するようにしました。"]),
