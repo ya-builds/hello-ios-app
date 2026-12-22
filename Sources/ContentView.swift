@@ -543,6 +543,12 @@ struct ContentView: View {
     @State private var pendingImportItems: [LinkItem]?
     @State private var exportFileURL: URL?
     @State private var checkAllIDs: Set<UUID> = []
+    @State private var checkBatchTargetCount = 0
+    @State private var checkBatchSkippedCount = 0
+    @State private var checkBatchSuccessIDs: Set<UUID> = []
+    @State private var checkResultText: String?
+    @State private var checkResultToken = UUID()
+    @State private var lastPrefetchSkippedNoticeDay = ""
     @State private var showingBulkTags = false
     @State private var pendingSettings: SettingsBackup?
     @State private var pendingCombinedSettings: SettingsBackup?
@@ -920,6 +926,16 @@ struct ContentView: View {
 
     private var bottomOverlay: some View {
                 VStack(spacing: 8) {
+                if let checkResultText {
+                    Text(checkResultText)
+                        .font(.caption.weight(.semibold))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.8)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 9)
+                        .background(.regularMaterial, in: Capsule())
+                        .shadow(radius: 6)
+                }
                 if showingCompletionToast {
                     Text("今日の分は終わり。おつかれさま")
                         .font(.subheadline.weight(.semibold))
@@ -2797,16 +2813,52 @@ struct ContentView: View {
     }
 
     private func performCheckAll(includeWiFiOnly: Bool) {
+        guard checkAllIDs.isEmpty else { return }
         let baseItems = pendingCheckAllIDs.map { ids in store.items.filter { ids.contains($0.id) } } ?? visibleItems
         pendingCheckAllIDs = nil
-        let targets = baseItems.filter { item in
-            guard !item.isUpdateExcludedSite else { return false }
+        let eligible = baseItems.filter { !$0.isUpdateExcludedSite }
+        let targets = eligible.filter { item in
             let timing = item.checkTiming.flatMap(CheckTiming.init(rawValue:)) ?? globalCheckTiming
             return includeWiFiOnly || timing != .wifiOnly
         }
+        let skipped = eligible.count - targets.count
+        beginCheckBatch(targets: targets, skippedCount: skipped)
+    }
+
+    private func beginCheckBatch(targets: [LinkItem], skippedCount: Int) {
         checkAllIDs = Set(targets.map(\.id))
+        checkBatchTargetCount = targets.count + skippedCount
+        checkBatchSkippedCount = skippedCount
+        checkBatchSuccessIDs = []
         successfulCheckIDs.subtract(checkAllIDs)
+        if targets.isEmpty {
+            finishCheckBatch()
+            return
+        }
         for item in targets { performCheck(item, individual: false) }
+    }
+
+    private func finishCheckBatch() {
+        let fetched = checkBatchSuccessIDs.intersection(checkAllIDs).count
+        let failed = max(0, checkAllIDs.count - fetched)
+        if checkBatchTargetCount > 0 {
+            showCheckResult("更新 対象\(checkBatchTargetCount)・取得\(fetched)・失敗\(failed)・Wi-Fi判定で見送り\(checkBatchSkippedCount)")
+        }
+        successfulCheckIDs.subtract(checkAllIDs)
+        checkAllIDs = []
+        checkBatchTargetCount = 0
+        checkBatchSkippedCount = 0
+        checkBatchSuccessIDs = []
+    }
+
+    private func showCheckResult(_ text: String) {
+        checkResultText = text
+        let token = UUID()
+        checkResultToken = token
+        Task {
+            try? await Task.sleep(for: .seconds(5))
+            if checkResultToken == token { checkResultText = nil }
+        }
     }
 
     private func openPendingLinkIfNeeded() {
@@ -3014,6 +3066,9 @@ struct ContentView: View {
         if pendingIndividualCheckIDs.contains(id) || checkAllIDs.contains(id) {
             successfulCheckIDs.insert(id)
         }
+        if checkAllIDs.contains(id) {
+            checkBatchSuccessIDs.insert(id)
+        }
     }
 
     private func handleCheckingFinished(removed: Set<UUID>) {
@@ -3025,9 +3080,8 @@ struct ContentView: View {
             successfulCheckIDs.remove(id)
         }
         if !checkAllIDs.isEmpty && browserSession.checkingIDs.isDisjoint(with: checkAllIDs) {
-            if !successfulCheckIDs.intersection(checkAllIDs).isEmpty { shouldHaptic = true }
-            successfulCheckIDs.subtract(checkAllIDs)
-            checkAllIDs = []
+            if !checkBatchSuccessIDs.intersection(checkAllIDs).isEmpty { shouldHaptic = true }
+            finishCheckBatch()
         }
         if shouldHaptic {
             UINotificationFeedbackGenerator().notificationOccurred(.success)
@@ -3203,22 +3257,37 @@ struct ContentView: View {
     }
 
     private func prefetchOnWiFi() async {
-        guard wifiPrefetch else { return }
+        guard wifiPrefetch, checkAllIDs.isEmpty else { return }
         // Let the path monitor settle so the initial assumed Wi-Fi state
         // does not trigger prefetch on mobile data.
         try? await Task.sleep(for: .seconds(1))
-        guard wifiPrefetch, browserSession.isWiFi else { return }
-        let now = Date()
-        for item in store.items {
+        guard wifiPrefetch, checkAllIDs.isEmpty else { return }
+        let eligible = store.items.filter { item in
             guard item.isArchived != true, !item.isUpdateExcludedSite,
-                  !(item.lastCheckedAt.map { Calendar.current.isDateInToday($0) } ?? false),
-                  !browserSession.checkingIDs.contains(item.id) else { continue }
+                  !(item.lastCheckedAt.map { Calendar.current.isDateInToday($0) } ?? false) else { return false }
             let timing = item.checkTiming.flatMap(CheckTiming.init(rawValue:)) ?? globalCheckTiming
-            guard timing == .always || timing == .wifiOnly else { continue }
-            if let last = lastPrefetchAttempts[item.id], now.timeIntervalSince(last) < 600 { continue }
-            lastPrefetchAttempts[item.id] = now
-            performCheck(item, individual: false)
+            return timing == .always || timing == .wifiOnly
         }
+        guard !eligible.isEmpty else { return }
+        guard browserSession.isWiFi else {
+            // Report a skipped prefetch once a day so a wrong Wi-Fi
+            // judgement is visible without nagging on every foreground.
+            let day = Self.dayKey(for: Date())
+            if lastPrefetchSkippedNoticeDay != day {
+                lastPrefetchSkippedNoticeDay = day
+                beginCheckBatch(targets: [], skippedCount: eligible.count)
+            }
+            return
+        }
+        let now = Date()
+        let targets = eligible.filter { item in
+            guard !browserSession.checkingIDs.contains(item.id) else { return false }
+            if let last = lastPrefetchAttempts[item.id], now.timeIntervalSince(last) < 600 { return false }
+            return true
+        }
+        guard !targets.isEmpty else { return }
+        for item in targets { lastPrefetchAttempts[item.id] = now }
+        beginCheckBatch(targets: targets, skippedCount: 0)
     }
 
     private func updateBadge() {
@@ -3481,7 +3550,7 @@ struct ShareSheet: UIViewControllerRepresentable {
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
-        ("6.7", ["タグ移動の不具合を直し、小説モードのTOP・戻る、話数表示、自動送りモード変更を改善しました。"]),
+        ("6.7", ["タグ移動の不具合を直し、小説モードのTOP・戻る、話数表示、自動送りモード変更を改善しました。VPN使用時のWi-Fi判定と、更新結果の表示も直しました。"]),
         ("6.6", ["小説モードの自動送りとTOP移動、ページ位置の復元を直しました。更新のお知らせからSideStoreを直接開くボタンはなくしました。"]),
         ("6.5", ["小説モードで目次や続き位置の不具合を直し、自動送りの切り替え、秒数変更、話数表示と話数指定に対応しました。文字サイズは変更しないを既定にしました。"]),
         ("6.3", ["小説モードを追加しました。続き位置、前へ・次へ、自動送り、文字サイズと背景色、未読の印に対応しました。"]),
@@ -5311,7 +5380,10 @@ final class BrowserSession: ObservableObject {
     private var checkingPages: [UUID: WebPage] = [:]
     private let maxOpened = 5
     private let pathMonitor = NWPathMonitor()
-    private(set) var isWiFi = true
+    private let wifiPathMonitor = NWPathMonitor(requiredInterfaceType: .wifi)
+    @Published private(set) var isWiFi = true
+    private var defaultPathUsesWiFi = true
+    private var wifiPathSatisfied = false
 
     init() {
         if let data = UserDefaults.standard.data(forKey: "pocketLink.openedIDs"),
@@ -5322,9 +5394,28 @@ final class BrowserSession: ObservableObject {
             currentID = UUID(uuidString: string)
         }
         pathMonitor.pathUpdateHandler = { [weak self] path in
-            Task { @MainActor in self?.isWiFi = path.usesInterfaceType(.wifi) }
+            // With a VPN (e.g. an ad-blocker) the default path uses the
+            // tunnel interface even on Wi-Fi, so also watch a path
+            // constrained to the Wi-Fi interface itself. That path is
+            // only satisfied when Wi-Fi is actually usable, so mobile
+            // data + VPN is not mistaken for Wi-Fi.
+            let usesWiFi = path.usesInterfaceType(.wifi)
+            Task { @MainActor in
+                guard let self else { return }
+                self.defaultPathUsesWiFi = usesWiFi
+                self.isWiFi = self.defaultPathUsesWiFi || self.wifiPathSatisfied
+            }
+        }
+        wifiPathMonitor.pathUpdateHandler = { [weak self] path in
+            let satisfied = path.status == .satisfied
+            Task { @MainActor in
+                guard let self else { return }
+                self.wifiPathSatisfied = satisfied
+                self.isWiFi = self.defaultPathUsesWiFi || self.wifiPathSatisfied
+            }
         }
         pathMonitor.start(queue: DispatchQueue(label: "pocketLink.pathMonitor"))
+        wifiPathMonitor.start(queue: DispatchQueue(label: "pocketLink.wifiPathMonitor"))
     }
 
     private func saveOpened() {
