@@ -164,7 +164,7 @@ enum CheckValidatorStore {
     private static func conditionalRequest(url: URL, method: String, validator: Record?, includeETag: Bool) async -> HTTPURLResponse? {
         var request = URLRequest(url: url, timeoutInterval: 10)
         request.httpMethod = method
-        request.cachePolicy = .reloadRevalidatingCacheData
+        request.cachePolicy = .reloadIgnoringLocalCacheData
         if includeETag, let etag = validator?.etag {
             request.setValue(etag, forHTTPHeaderField: "If-None-Match")
         }
@@ -3683,6 +3683,7 @@ struct ShareSheet: UIViewControllerRepresentable {
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("6.13", ["更新結果のキャッシュ判定を元に戻しました。個別更新でも結果を表示します。"]),
         ("6.12", ["更新結果のキャッシュ判定をさらに直し、個別更新でも結果を表示するようにしました。"]),
         ("6.11", ["更新結果のキャッシュ判定をさらに直しました。変わっていないことが確認できた場合だけ、キャッシュとして表示します。"]),
         ("6.10", ["更新結果のキャッシュ判定をさらに直しました。変わっていないことが確認できた場合だけ、キャッシュとして表示します。"]),
