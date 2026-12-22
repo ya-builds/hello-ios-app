@@ -141,10 +141,6 @@ final class NovelStore: ObservableObject {
 
     func saveEpisodeList(itemID: UUID, urls: [URL]) {
         guard urls.count >= 2 else { return }
-        // A short list scanned on an episode page (previous/next
-        // links only) must never replace the longer list from the
-        // TOP.
-        guard urls.count >= episodeList(for: itemID).count else { return }
         let strings = urls.map(\.absoluteString)
         if episodeListsByItem[itemID.uuidString] != strings {
             episodeListsByItem[itemID.uuidString] = strings
@@ -225,47 +221,24 @@ final class NovelStore: ObservableObject {
         return nil
     }
 
-    /// Saved episode pages of this work, in first-saved order. The
-    /// registered URL (TOP) is a saved page too, but it is not an
-    /// episode, so it is not counted.
-    func savedEpisodeURLs(for item: LinkItem) -> [URL] {
-        PageArchiveStore.savedPageURLs(itemID: item.id).filter { saved in
-            guard let top = item.url else { return true }
-            return !NovelLinkDetector.samePath(saved, top)
-        }
-    }
-
-    /// 1-based position of a page among the saved episode pages.
-    func savedEpisodeIndex(for item: LinkItem, url: URL) -> Int? {
-        let key = PageArchiveStore.normalizedPageKey(url)
-        guard let index = savedEpisodeURLs(for: item).firstIndex(where: {
-            PageArchiveStore.normalizedPageKey($0) == key
-        }) else { return nil }
-        return index + 1
-    }
-
     func currentEpisode(for item: LinkItem) -> Int? {
-        guard let progress = progress(for: item),
-              let url = URL(string: progress.urlString) else { return nil }
-        // Current position is the page's place among the saved
-        // episode pages. The remembered episode list is only a
-        // fallback for pages read before page-unit saving.
-        if let index = savedEpisodeIndex(for: item, url: url) { return index }
-        if savedEpisodeURLs(for: item).isEmpty {
-            return progress.currentEpisode ?? derivedEpisode(itemID: item.id, url: url)
-        }
-        return nil
+        guard let progress = progress(for: item) else { return nil }
+        if let current = progress.currentEpisode { return current }
+        guard let url = URL(string: progress.urlString) else { return nil }
+        return derivedEpisode(itemID: item.id, url: url)
     }
 
-    /// Total = number of saved episode pages. It does not depend on
-    /// the remembered episode list, so a short list can never stop
-    /// it. Before any episode page is saved, fall back to the
-    /// previously recorded maximum so old data does not regress.
+    /// Total = largest episode reached. If a next episode is known to
+    /// exist beyond the current one, the total may sit one past the
+    /// reached maximum; that drift is acceptable.
     func totalEpisode(for item: LinkItem) -> Int? {
-        let savedCount = savedEpisodeURLs(for: item).count
-        if savedCount > 0 { return savedCount }
         guard let progress = progress(for: item) else { return nil }
-        return progress.maxEpisode ?? progress.currentEpisode
+        let current = currentEpisode(for: item)
+        var total = progress.maxEpisode ?? current
+        if progress.hasNext == true, let current {
+            total = max(total ?? current, current + 1)
+        }
+        return total
     }
 
     /// Difference shown in the list: total - current, only when >= 1.
@@ -703,21 +676,18 @@ final class NovelBrowserController: ObservableObject {
     @Published private(set) var canReturnFromTop = false
     @Published private(set) var isAtTop = false
 
-    /// Total is the number of saved episode pages, never the
-    /// contents count and never the remembered episode list. The
-    /// page being read counts once it is saved; until then it is
-    /// the next saved page.
+    /// Total is the largest episode reached (plus one when a next
+    /// episode is known to exist), never the contents count.
     var totalEpisodes: Int? {
         guard let item else { return nil }
-        let savedCount = NovelStore.shared.savedEpisodeURLs(for: item).count
-        if savedCount > 0 {
-            if let currentURL, links.isEpisodePage,
-               NovelStore.shared.savedEpisodeIndex(for: item, url: currentURL) == nil {
-                return savedCount + 1
+        var total = NovelStore.shared.totalEpisode(for: item)
+        if let currentEpisode {
+            total = max(total ?? currentEpisode, currentEpisode)
+            if links.isEpisodePage, links.next != nil {
+                total = max(total ?? currentEpisode, currentEpisode + 1)
             }
-            return savedCount
         }
-        return NovelStore.shared.totalEpisode(for: item)
+        return total
     }
 
     private weak var page: WebPage?
@@ -831,16 +801,7 @@ final class NovelBrowserController: ObservableObject {
         guard number >= 1 else { return "話数は1以上で指定してください。" }
         returnTarget = nil
         canReturnFromTop = false
-        // Saved episode pages first: episode numbers are their
-        // first-saved order, and jumping to one also works offline.
-        if let item {
-            let saved = NovelStore.shared.savedEpisodeURLs(for: item)
-            if number <= saved.count {
-                navigate(to: saved[number - 1], force: true)
-                return nil
-            }
-        }
-        // Known episode list next. This also covers jumping while the
+        // Known episode list first. This also covers jumping while the
         // TOP is shown, where the list comes from the TOP page itself.
         if !episodeURLs.isEmpty, number <= episodeURLs.count {
             navigate(to: episodeURLs[number - 1], force: true)
@@ -979,7 +940,7 @@ final class NovelBrowserController: ObservableObject {
             returnTarget = nil
             canReturnFromTop = false
         }
-        if links.episodeURLs.count >= 2, links.episodeURLs.count >= episodeURLs.count {
+        if links.episodeURLs.count >= 2 {
             episodeURLs = links.episodeURLs
             store.saveEpisodeList(itemID: item.id, urls: links.episodeURLs)
         } else if isAtTop, !links.episodeURLs.isEmpty {
@@ -1023,27 +984,12 @@ final class NovelBrowserController: ObservableObject {
     }
 
     private func updateCurrentEpisode() {
-        guard let currentURL, links.isEpisodePage, let item else {
-            currentEpisode = nil
-            return
-        }
-        // Current episode is this page's place among the saved
-        // episode pages. A page not saved yet (just opened) is the
-        // next saved page, so the count never depends on how long
-        // the remembered episode list happens to be.
-        if let index = NovelStore.shared.savedEpisodeIndex(for: item, url: currentURL) {
-            currentEpisode = index
-            return
-        }
-        let savedCount = NovelStore.shared.savedEpisodeURLs(for: item).count
-        if savedCount > 0 {
-            currentEpisode = savedCount + 1
-            return
-        }
+        guard let currentURL else { currentEpisode = nil; return }
         if let index = episodeURLs.firstIndex(where: { NovelLinkDetector.samePath($0, currentURL) }) {
             currentEpisode = index + 1
             return
         }
+        guard links.isEpisodePage, let item else { currentEpisode = nil; return }
         currentEpisode = NovelStore.shared.derivedEpisode(itemID: item.id, url: currentURL)
     }
 
