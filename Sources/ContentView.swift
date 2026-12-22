@@ -120,27 +120,43 @@ enum CheckValidatorStore {
     static func check(itemID: UUID, url: URL) async -> CheckFetchKind {
         let stored = load()[itemID.uuidString]
         let validator = (stored?.url == url.absoluteString) ? stored : nil
-        var response = await conditionalRequest(url: url, method: "HEAD", validator: validator)
-        if response?.statusCode == 405 || response?.statusCode == 501 {
-            // Some servers refuse HEAD; fall back to a conditional GET.
-            response = await conditionalRequest(url: url, method: "GET", validator: validator)
-        }
-        guard let http = response else { return .fresh }
+        guard let http = await conditionalCheck(url: url, validator: validator, includeETag: true) else { return .fresh }
         if http.statusCode == 304 {
             // Explicitly unchanged. Refresh the stored validator if the
             // response carries newer header values.
             update(itemID: itemID, url: url, http: http, keepExistingIfNoHeaders: true)
             return .cache
         }
+        // Some servers (e.g. GitHub Pages) return an ETag that varies
+        // between edge copies, so If-None-Match can miss even when the
+        // page is unchanged. Retry once with Last-Modified only.
+        if validator?.etag != nil, validator?.lastModified != nil,
+           let retry = await conditionalCheck(url: url, validator: validator, includeETag: false) {
+            if retry.statusCode == 304 {
+                update(itemID: itemID, url: url, http: retry, keepExistingIfNoHeaders: true)
+                return .cache
+            }
+            update(itemID: itemID, url: url, http: retry, keepExistingIfNoHeaders: false)
+            return .fresh
+        }
         update(itemID: itemID, url: url, http: http, keepExistingIfNoHeaders: false)
         return .fresh
     }
 
-    private static func conditionalRequest(url: URL, method: String, validator: Record?) async -> HTTPURLResponse? {
+    private static func conditionalCheck(url: URL, validator: Record?, includeETag: Bool) async -> HTTPURLResponse? {
+        var response = await conditionalRequest(url: url, method: "HEAD", validator: validator, includeETag: includeETag)
+        if response?.statusCode == 405 || response?.statusCode == 501 {
+            // Some servers refuse HEAD; fall back to a conditional GET.
+            response = await conditionalRequest(url: url, method: "GET", validator: validator, includeETag: includeETag)
+        }
+        return response
+    }
+
+    private static func conditionalRequest(url: URL, method: String, validator: Record?, includeETag: Bool) async -> HTTPURLResponse? {
         var request = URLRequest(url: url, timeoutInterval: 10)
         request.httpMethod = method
         request.cachePolicy = .reloadIgnoringLocalCacheData
-        if let etag = validator?.etag {
+        if includeETag, let etag = validator?.etag {
             request.setValue(etag, forHTTPHeaderField: "If-None-Match")
         }
         if let lastModified = validator?.lastModified {
@@ -3643,6 +3659,7 @@ struct ShareSheet: UIViewControllerRepresentable {
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("6.10", ["更新結果のキャッシュ判定をさらに直しました。変わっていないことが確認できた場合だけ、キャッシュとして表示します。"]),
         ("6.9", ["更新結果のキャッシュ判定を直しました。変わっていないことが確認できた場合だけ、キャッシュとして表示します。"]),
         ("6.8", ["更新結果で、新しく取得した数とキャッシュのままだった数を分けて表示するようにしました。"]),
         ("6.7", ["タグ移動の不具合を直し、小説モードのTOP・戻る、話数表示、自動送りモード変更を改善しました。VPN使用時のWi-Fi判定と、更新結果の表示も直しました。"]),
