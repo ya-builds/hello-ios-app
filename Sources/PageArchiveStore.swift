@@ -73,6 +73,19 @@ enum PageArchiveStore {
         }
     }
 
+    /// Total bytes of saved pages, shown separately from website data.
+    static func totalBytes() -> Int64 {
+        guard let directory = Self.directory,
+              let enumerator = FileManager.default.enumerator(at: directory, includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey]) else { return 0 }
+        var total: Int64 = 0
+        for case let url as URL in enumerator {
+            if let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]), values.isRegularFile == true {
+                total += Int64(values.fileSize ?? 0)
+            }
+        }
+        return total
+    }
+
     static func removeAll() {
         lock.lock()
         defer { lock.unlock() }

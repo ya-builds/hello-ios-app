@@ -675,6 +675,7 @@ struct ContentView: View {
     @State private var deletedIndex = 0
     @State private var undoToken = UUID()
     @State private var websiteDataSizeText = "計算中"
+    @State private var savedPageSizeText = "計算中"
     @State private var showingBearName = false
     @State private var showingSettings = false
     @State private var settingsTab = 0
@@ -1886,6 +1887,8 @@ struct ContentView: View {
             Button { browserSession.clearOpened() } label: { Label("開いたサイトを全部閉じる（\(browserSession.openedIDs.count)件）", systemImage: "xmark.circle") }
                 .disabled(browserSession.openedIDs.isEmpty)
             Button { Task { await updateWebsiteDataSize() } } label: { Label("Webサイトデータ 約\(websiteDataSizeText)", systemImage: "internaldrive") }
+            Button { Task { await updateWebsiteDataSize() } } label: { Label("保存したページ 約\(savedPageSizeText)", systemImage: "doc.richtext") }
+            Button(role: .destructive) { clearSavedPages() } label: { Label("保存したページを消す", systemImage: "trash") }
             Button(role: .destructive) { clearWebCache() } label: { Label("キャッシュ掃除", systemImage: "trash") }
         }
     }
@@ -2834,9 +2837,6 @@ struct ContentView: View {
                 roots.append(library.appendingPathComponent("WebKit", isDirectory: true))
                 roots.append(library.appendingPathComponent("Caches", isDirectory: true))
             }
-            if let archives = PageArchiveStore.directory {
-                roots.append(archives)
-            }
             for root in roots {
                 guard let enumerator = fileManager.enumerator(at: root, includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey]) else { continue }
                 for case let url as URL in enumerator {
@@ -2848,6 +2848,16 @@ struct ContentView: View {
             return total
         }.value
         websiteDataSizeText = ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
+        let savedBytes = await Task.detached(priority: .utility) { PageArchiveStore.totalBytes() }.value
+        savedPageSizeText = ByteCountFormatter.string(fromByteCount: savedBytes, countStyle: .file)
+    }
+
+    /// Deletes only the pages saved by the app. Website records
+    /// (localStorage etc.) and WebKit's cache are left untouched.
+    private func clearSavedPages() {
+        PageArchiveStore.removeAll()
+        message = "保存したページを消しました。各サイトの記録は消していません。"
+        Task { await updateWebsiteDataSize() }
     }
 
     private func checkAppUpdate(showResult: Bool) async {
