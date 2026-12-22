@@ -419,6 +419,19 @@ final class LinkStore: ObservableObject {
         items.insert(item, at: min(max(index, 0), items.count))
     }
 
+    /// Restores the initial registered sites and tags. Day records,
+    /// stamps and website records are stored elsewhere and are kept.
+    func resetToDefaults() {
+        categories = ["勉強", "ゲーム", "ナレッジ"]
+        tagColors = [:]
+        items = Self.defaults.map { item in
+            var copy = item
+            copy.id = UUID()
+            return copy
+        }
+        UserDefaults.standard.set(true, forKey: seededKey)
+    }
+
     func setTagColor(_ tag: String, color: TagColor?) {
         if let color { tagColors[tag] = color.rawValue }
         else { tagColors.removeValue(forKey: tag) }
@@ -678,6 +691,8 @@ struct ContentView: View {
     @State private var savedPageSizeText = "計算中"
     @State private var showingWebsiteDataClearConfirm = false
     @State private var showingSavedPageClearConfirm = false
+    @State private var showingResetItemsConfirm = false
+    @State private var showingResetSettingsConfirm = false
     @State private var showingBearName = false
     @State private var showingSettings = false
     @State private var settingsTab = 0
@@ -1920,6 +1935,10 @@ struct ContentView: View {
             Button(role: .destructive) { showingSavedPageClearConfirm = true } label: { Label("保存したページ 約\(savedPageSizeText)", systemImage: "doc.richtext") }
             Button(role: .destructive) { clearWebCache() } label: { Label("キャッシュ掃除", systemImage: "trash") }
         }
+        Section("初期化") {
+            Button(role: .destructive) { showingResetItemsConfirm = true } label: { Label("登録サイトを初期に戻す", systemImage: "arrow.counterclockwise") }
+            Button(role: .destructive) { showingResetSettingsConfirm = true } label: { Label("設定を初期に戻す", systemImage: "arrow.counterclockwise") }
+        }
     }
     .alert("サイトの記録とログインを消しますか？", isPresented: $showingWebsiteDataClearConfirm) {
         Button("やめる", role: .cancel) {}
@@ -1932,6 +1951,18 @@ struct ContentView: View {
         Button("消す", role: .destructive) { clearSavedPages() }
     } message: {
         Text("保存したページだけを消します。各サイトの記録は消えません。")
+    }
+    .alert("登録サイトを初期に戻しますか？", isPresented: $showingResetItemsConfirm) {
+        Button("やめる", role: .cancel) {}
+        Button("初期に戻す", role: .destructive) { resetItemsToDefaults() }
+    } message: {
+        Text("登録したサイトとタグが初期状態に戻ります。済み記録やスタンプ、各サイトの記録は消えません。")
+    }
+    .alert("設定を初期に戻しますか？", isPresented: $showingResetSettingsConfirm) {
+        Button("やめる", role: .cancel) {}
+        Button("初期に戻す", role: .destructive) { resetSettingsToDefaults() }
+    } message: {
+        Text("表示や動作などの設定が初期値に戻ります。登録サイト、済み記録やスタンプ、各サイトの記録は消えません。")
     }
     .onAppear { Task { await updateWebsiteDataSize() } }
     }
@@ -2931,6 +2962,70 @@ struct ContentView: View {
         }
     }
 
+    private func resetItemsToDefaults() {
+        browserSession.clearOpened()
+        store.resetToDefaults()
+        PageArchiveStore.prune(validItemIDs: Set(store.items.map(\.id)))
+        selectedTags = []
+        showUntaggedOnly = false
+        searchText = ""
+        initialCategory = "すべて"
+        badgeTarget = "すべて"
+        badgeTargetsByWeekdayRaw = "{}"
+        badgeWeekdaysByTagRaw = ""
+        tagDisplayOrderRaw = ""
+        message = "登録サイトを初期状態に戻しました。済み記録やスタンプ、各サイトの記録は消していません。"
+        Task { await updateWebsiteDataSize() }
+    }
+
+    /// Restores display/behavior/character/novel settings to their
+    /// initial values. Registered sites, reminders, day records,
+    /// stamps and website records are kept.
+    private func resetSettingsToDefaults() {
+        displayModeRaw = DisplayMode.list.rawValue
+        initialCategory = "すべて"
+        globalCheckTimingRaw = CheckTiming.always.rawValue
+        sortModeRaw = "manual"
+        startupModeRaw = "restore"
+        globalPageZoom = 1.0
+        badgeTarget = "すべて"
+        badgeTargetsByWeekdayRaw = "{}"
+        badgeWeekdaysByTagRaw = ""
+        badgeCountModeRaw = "unopened"
+        siteSettingsSortRaw = "name"
+        siteTimingFilterRaw = "all"
+        swipeSwapped = false
+        moveDoneToBottom = true
+        hideDoneToday = false
+        doneDisplayModeRaw = ""
+        wifiPrefetch = true
+        bearName = "くま"
+        themeColorRaw = "teal"
+        bearAccessory = "season"
+        bearScarfColorRaw = "theme"
+        fontStyleRaw = "standard"
+        characterRaw = "bear"
+        characterNamesRaw = "{}"
+        characterDisplayModeRaw = "large"
+        roomBackgroundModeRaw = "strong"
+        appearanceModeRaw = "system"
+        showPhrase = true
+        showDoneProgress = true
+        showProgressBar = true
+        customBackgroundEnabled = false
+        customBackgroundModeRaw = "fill"
+        customBackgroundScale = 1.0
+        customBackgroundOffsetX = 0.0
+        customBackgroundOffsetY = 0.0
+        tagDisplayOrderRaw = ""
+        store.tagColors = [:]
+        novelStore.updateSettings { $0 = NovelSettings() }
+        if UIApplication.shared.supportsAlternateIcons, UIApplication.shared.alternateIconName != nil {
+            setAlternateIcon(nil)
+        }
+        message = "設定を初期値に戻しました。登録サイト、済み記録やスタンプ、各サイトの記録は消していません。"
+    }
+
     private func clearSavedPages() {
         PageArchiveStore.removeAll()
         message = "保存したページを消しました。各サイトの記録は消していません。"
@@ -3790,6 +3885,7 @@ struct ShareSheet: UIViewControllerRepresentable {
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("6.20", ["登録サイトと設定を、別々に初期状態に戻せるようにしました。"]),
         ("6.19", ["保存がうまくいかないのを調整しました。"]),
         ("6.18", ["通信できないときに、保存したページが表示されないのを直しました。"]),
         ("6.17", ["更新対象がないときに、ぐるぐるが消えないのを直しました。"]),
