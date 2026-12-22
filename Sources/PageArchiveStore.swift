@@ -36,15 +36,18 @@ enum PageArchiveStore {
     /// registered URL and the final URL after a redirect still
     /// match for ordinary sites.
     static func normalizedPageKey(_ url: URL) -> String {
-        var components = URLComponents(url: url, resolvingAgainstBaseURL: false)
-        components?.fragment = nil
-        components?.scheme = components?.scheme?.lowercased()
-        components?.host = components?.host?.lowercased()
-        if var path = components?.path, path.count > 1, path.hasSuffix("/") {
-            path.removeLast()
-            components?.path = path
+        guard var components = URLComponents(url: url, resolvingAgainstBaseURL: false) else {
+            return url.absoluteString
         }
-        return components?.string ?? url.absoluteString
+        components.fragment = nil
+        if let scheme = components.scheme { components.scheme = scheme.lowercased() }
+        if let host = components.host { components.host = host.lowercased() }
+        var path = components.path
+        if path.count > 1, path.hasSuffix("/") {
+            path.removeLast()
+            components.path = path
+        }
+        return components.string ?? url.absoluteString
     }
 
     private static func pageFileName(for url: URL) -> String {
@@ -88,11 +91,11 @@ enum PageArchiveStore {
               let metadataData = try? Data(contentsOf: legacyMetadata),
               let metadata = try? JSONDecoder().decode(Metadata.self, from: metadataData),
               let pageURL = URL(string: metadata.url),
-              let itemDirectory = itemDirectory(for: itemID),
+              let itemDir = itemDirectory(for: itemID),
               let archiveURL = archiveURL(for: itemID, pageURL: pageURL),
               let metadataURL = metadataURL(for: itemID, pageURL: pageURL) else { return }
         do {
-            try FileManager.default.createDirectory(at: itemDirectory, withIntermediateDirectories: true)
+            try FileManager.default.createDirectory(at: itemDir, withIntermediateDirectories: true)
             if !FileManager.default.fileExists(atPath: archiveURL.path) {
                 try FileManager.default.moveItem(at: legacyArchive, to: archiveURL)
                 var migrated = metadata
@@ -117,14 +120,14 @@ enum PageArchiveStore {
     /// display and records are never broken.
     static func save(itemID: UUID, pageURL: URL, data: Data) {
         guard !data.isEmpty, data.count <= maxBytes,
-              let itemDirectory = itemDirectory(for: itemID),
+              let itemDir = itemDirectory(for: itemID),
               let archiveURL = archiveURL(for: itemID, pageURL: pageURL),
               let metadataURL = metadataURL(for: itemID, pageURL: pageURL) else { return }
         lock.lock()
         defer { lock.unlock() }
         migrateLegacyLocked(itemID: itemID)
         do {
-            try FileManager.default.createDirectory(at: itemDirectory, withIntermediateDirectories: true)
+            try FileManager.default.createDirectory(at: itemDir, withIntermediateDirectories: true)
             var firstSavedAt = Date()
             if let existingData = try? Data(contentsOf: metadataURL),
                let existing = try? JSONDecoder().decode(Metadata.self, from: existingData) {
@@ -142,18 +145,24 @@ enum PageArchiveStore {
 
     /// All saved pages of a site, in first-saved order, without
     /// reading the archive bodies. Caller must hold the lock.
-    private static func savedPagesLocked(itemID: UUID) -> [(archiveURL: URL, pageURL: URL, firstSavedAt: Date)] {
+    private struct SavedPage {
+        var archiveURL: URL
+        var pageURL: URL
+        var firstSavedAt: Date
+    }
+
+    private static func savedPagesLocked(itemID: UUID) -> [SavedPage] {
         migrateLegacyLocked(itemID: itemID)
-        guard let itemDirectory = itemDirectory(for: itemID),
-              let files = try? FileManager.default.contentsOfDirectory(at: itemDirectory, includingPropertiesForKeys: nil) else { return [] }
-        var pages: [(archiveURL: URL, pageURL: URL, firstSavedAt: Date)] = []
+        guard let itemDir = itemDirectory(for: itemID),
+              let files = try? FileManager.default.contentsOfDirectory(at: itemDir, includingPropertiesForKeys: nil) else { return [] }
+        var pages: [SavedPage] = []
         for file in files where file.pathExtension == "json" {
             guard let metadataData = try? Data(contentsOf: file),
                   let metadata = try? JSONDecoder().decode(Metadata.self, from: metadataData),
                   let pageURL = URL(string: metadata.url) else { continue }
             let archive = file.deletingPathExtension().appendingPathExtension("webarchive")
             guard FileManager.default.fileExists(atPath: archive.path) else { continue }
-            pages.append((archive, pageURL, metadata.firstSavedAt ?? metadata.savedAt))
+            pages.append(SavedPage(archiveURL: archive, pageURL: pageURL, firstSavedAt: metadata.firstSavedAt ?? metadata.savedAt))
         }
         return pages.sorted {
             if $0.firstSavedAt != $1.firstSavedAt { return $0.firstSavedAt < $1.firstSavedAt }
@@ -199,8 +208,8 @@ enum PageArchiveStore {
     static func remove(itemID: UUID) {
         lock.lock()
         defer { lock.unlock() }
-        if let itemDirectory = itemDirectory(for: itemID) {
-            try? FileManager.default.removeItem(at: itemDirectory)
+        if let itemDir = itemDirectory(for: itemID) {
+            try? FileManager.default.removeItem(at: itemDir)
         }
         if let legacyArchive = legacyArchiveURL(for: itemID) {
             try? FileManager.default.removeItem(at: legacyArchive)
