@@ -680,6 +680,10 @@ struct ContentView: View {
     @State private var showingBearName = false
     @State private var showingSettings = false
     @State private var settingsTab = 0
+    /// When the signing shortcut was run from settings, so the settings
+    /// sheet can be brought back after returning from the Shortcuts app
+    /// (including when this app was relaunched meanwhile).
+    @AppStorage("pocketLink.restoreSettingsAfterShortcutAt") private var restoreSettingsAfterShortcutAt = 0.0
     @State private var showingChangelog = false
     @State private var showingPhrasePopup = false
     @State private var siteTimingFilterRaw = "all"
@@ -844,6 +848,7 @@ struct ContentView: View {
                     browsingItem = item
                 }
             }
+            restoreSettingsAfterShortcutIfNeeded()
         }
                 if !didApplyInitialCategory {
                     if initialCategory == "なし" {
@@ -868,6 +873,7 @@ struct ContentView: View {
                     updateBadge()
                     saveTodayRecord()
                     handlePendingIntentAction()
+                    restoreSettingsAfterShortcutIfNeeded()
                     Task { await prefetchOnWiFi() }
                 }
             }
@@ -1182,7 +1188,13 @@ struct ContentView: View {
         } message: {
             Text("Wi-Fi時のみ確認するサイトがあります。モバイル通信でどうしますか？")
         }
-        .alert("アプリ更新", isPresented: $showingAppUpdate) {
+        // While settings is open, these alerts are shown from inside the
+        // settings sheet instead. Presenting them from this underlying
+        // view would dismiss the settings sheet.
+        .alert("アプリ更新", isPresented: Binding(
+            get: { showingAppUpdate && !showingSettings },
+            set: { if !$0 { showingAppUpdate = false } }
+        )) {
             Button("閉じる", role: .cancel) {}
         } message: {
             Text(appUpdateMessage ?? "")
@@ -1203,7 +1215,7 @@ struct ContentView: View {
             Button("全部書き出す") { prepareCombinedExport() }
         } message: { Text("最後の書き出しから30日以上たっています。リンクと設定を書き出しておきませんか？") }
         .alert("毎日ちょっとずつ", isPresented: Binding(
-            get: { message != nil },
+            get: { message != nil && !showingSettings },
             set: { if !$0 { message = nil } }
         )) {
             Button("OK", role: .cancel) { message = nil }
@@ -1435,6 +1447,19 @@ struct ContentView: View {
 
     private func openSettingsFromNotification() {
         UserDefaults.standard.removeObject(forKey: "pocketLink.pendingOpenSettings")
+        settingsTab = 4
+        showingSettings = true
+    }
+
+    /// Brings the settings sheet back after returning from the signing
+    /// shortcut, if it is no longer showing. Only within 30 minutes of
+    /// running the shortcut, so a stale flag never reopens settings on
+    /// an unrelated later launch.
+    private func restoreSettingsAfterShortcutIfNeeded() {
+        guard restoreSettingsAfterShortcutAt > 0 else { return }
+        let age = Date().timeIntervalSince1970 - restoreSettingsAfterShortcutAt
+        restoreSettingsAfterShortcutAt = 0
+        guard age >= 0, age < 30 * 60, !showingSettings, browsingItem == nil else { return }
         settingsTab = 4
         showingSettings = true
     }
@@ -1880,7 +1905,10 @@ struct ContentView: View {
         Section("署名更新") {
             HStack {
                 TextField("ショートカット名", text: $reminderStore.shortcutName)
-                Button("実行") { reminderStore.runShortcut() }
+                Button("実行") {
+                    restoreSettingsAfterShortcutAt = Date().timeIntervalSince1970
+                    reminderStore.runShortcut()
+                }
                     .disabled(reminderStore.shortcutName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
         }
@@ -1938,6 +1966,22 @@ struct ContentView: View {
             .navigationTitle(settingsTabTitle)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .cancellationAction) { Button("閉じる") { showingSettings = false } } }
+        }
+        // Completion messages (cache clearing etc.) are presented from
+        // inside settings so the sheet is not dismissed by an alert
+        // attached to the underlying view.
+        .alert("毎日ちょっとずつ", isPresented: Binding(
+            get: { message != nil },
+            set: { if !$0 { message = nil } }
+        )) {
+            Button("OK", role: .cancel) { message = nil }
+        } message: {
+            Text(message ?? "")
+        }
+        .alert("アプリ更新", isPresented: $showingAppUpdate) {
+            Button("閉じる", role: .cancel) {}
+        } message: {
+            Text(appUpdateMessage ?? "")
         }
     }
 
@@ -3722,6 +3766,7 @@ struct ShareSheet: UIViewControllerRepresentable {
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("6.15", ["設定画面が勝手に閉じないようにしました。"]),
         ("6.14", ["ページの保存が正しく動いていなかったのを修正しました。"]),
         ("6.13", ["更新結果のキャッシュ判定を元に戻しました。個別更新でも結果を表示します。"]),
         ("6.12", ["更新結果のキャッシュ判定をさらに直し、個別更新でも結果を表示するようにしました。"]),
