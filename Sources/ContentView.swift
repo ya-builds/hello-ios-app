@@ -84,6 +84,14 @@ enum CheckTiming: String, Codable, CaseIterable, Identifiable {
     }
 }
 
+/// How the main-frame response of a network check was served, based only
+/// on its HTTP status: 200 = newly fetched, 304 = cache kept as-is.
+/// Anything else (other statuses, non-HTTP, no response seen) is unknown
+/// and is never counted as a fresh fetch or as cache.
+enum CheckFetchKind {
+    case fresh, cache, unknown
+}
+
 enum TagColor: String, CaseIterable {
     case blue, green, orange, pink, purple, gray
     var label: String {
@@ -546,6 +554,9 @@ struct ContentView: View {
     @State private var checkBatchTargetCount = 0
     @State private var checkBatchSkippedCount = 0
     @State private var checkBatchSuccessIDs: Set<UUID> = []
+    @State private var checkBatchFreshIDs: Set<UUID> = []
+    @State private var checkBatchCacheIDs: Set<UUID> = []
+    @State private var checkBatchUnknownIDs: Set<UUID> = []
     @State private var checkResultText: String?
     @State private var checkResultToken = UUID()
     @State private var lastPrefetchSkippedNoticeDay = ""
@@ -1013,7 +1024,7 @@ struct ContentView: View {
                 .preferredColorScheme(appearanceColorScheme)
         }
         .fullScreenCover(item: $browsingItem) { item in
-            BrowserView(item: item, session: browserSession, items: store.items, globalCheckTiming: globalCheckTiming, globalPageZoom: globalPageZoom, sequenceRemaining: sequenceQueue.count, onSequenceAction: sequenceQueue.isEmpty ? nil : { done in sequenceAdvance(done: done) }, onExitSequence: { sequenceQueue = [] }, onChecked: { id, date in handleChecked(id, at: date) }, onZoomChanged: { id, zoom in store.setZoom(id, zoom: zoom) })
+            BrowserView(item: item, session: browserSession, items: store.items, globalCheckTiming: globalCheckTiming, globalPageZoom: globalPageZoom, sequenceRemaining: sequenceQueue.count, onSequenceAction: sequenceQueue.isEmpty ? nil : { done in sequenceAdvance(done: done) }, onExitSequence: { sequenceQueue = [] }, onChecked: { id, date, kind in handleChecked(id, at: date, kind: kind) }, onZoomChanged: { id, zoom in store.setZoom(id, zoom: zoom) })
                 .preferredColorScheme(appearanceColorScheme)
         }
         .alert("タグを追加", isPresented: $showingAddCategory) {
@@ -2830,6 +2841,9 @@ struct ContentView: View {
         checkBatchTargetCount = targets.count + skippedCount
         checkBatchSkippedCount = skippedCount
         checkBatchSuccessIDs = []
+        checkBatchFreshIDs = []
+        checkBatchCacheIDs = []
+        checkBatchUnknownIDs = []
         successfulCheckIDs.subtract(checkAllIDs)
         if targets.isEmpty {
             finishCheckBatch()
@@ -2839,16 +2853,23 @@ struct ContentView: View {
     }
 
     private func finishCheckBatch() {
-        let fetched = checkBatchSuccessIDs.intersection(checkAllIDs).count
-        let failed = max(0, checkAllIDs.count - fetched)
+        let fresh = checkBatchFreshIDs.intersection(checkAllIDs).count
+        let cache = checkBatchCacheIDs.intersection(checkAllIDs).count
+        let unknown = checkBatchUnknownIDs.intersection(checkAllIDs).count
+        let failed = max(0, checkAllIDs.count - fresh - cache - unknown)
         if checkBatchTargetCount > 0 {
-            showCheckResult("更新 対象\(checkBatchTargetCount)・取得\(fetched)・失敗\(failed)・Wi-Fi判定で見送り\(checkBatchSkippedCount)")
+            var text = "更新 対象\(checkBatchTargetCount)・新規取得\(fresh)・キャッシュ\(cache)・失敗\(failed)・見送り\(checkBatchSkippedCount)"
+            if unknown > 0 { text += "・不明\(unknown)" }
+            showCheckResult(text)
         }
         successfulCheckIDs.subtract(checkAllIDs)
         checkAllIDs = []
         checkBatchTargetCount = 0
         checkBatchSkippedCount = 0
         checkBatchSuccessIDs = []
+        checkBatchFreshIDs = []
+        checkBatchCacheIDs = []
+        checkBatchUnknownIDs = []
     }
 
     private func showCheckResult(_ text: String) {
@@ -3050,8 +3071,8 @@ struct ContentView: View {
             // Keep the spinner going until the next-episode check ends.
             browserSession.retainChecking(item.id)
         }
-        browserSession.check(item, globalCheckTiming: globalCheckTiming) { id, date in
-            handleChecked(id, at: date)
+        browserSession.check(item, globalCheckTiming: globalCheckTiming) { id, date, kind in
+            handleChecked(id, at: date, kind: kind)
         }
         if isNovel {
             Task {
@@ -3061,13 +3082,18 @@ struct ContentView: View {
         }
     }
 
-    private func handleChecked(_ id: UUID, at date: Date) {
+    private func handleChecked(_ id: UUID, at date: Date, kind: CheckFetchKind) {
         store.markChecked(id, at: date)
         if pendingIndividualCheckIDs.contains(id) || checkAllIDs.contains(id) {
             successfulCheckIDs.insert(id)
         }
         if checkAllIDs.contains(id) {
             checkBatchSuccessIDs.insert(id)
+            switch kind {
+            case .fresh: checkBatchFreshIDs.insert(id)
+            case .cache: checkBatchCacheIDs.insert(id)
+            case .unknown: checkBatchUnknownIDs.insert(id)
+            }
         }
     }
 
@@ -3334,7 +3360,7 @@ struct ContentView: View {
 
     private func open(_ item: LinkItem) {
         store.markOpened(item)
-        browserSession.open(item, globalCheckTiming: globalCheckTiming) { id, date in handleChecked(id, at: date) }
+        browserSession.open(item, globalCheckTiming: globalCheckTiming) { id, date, kind in handleChecked(id, at: date, kind: kind) }
         browsingItem = item
     }
 
@@ -3372,7 +3398,7 @@ struct ContentView: View {
             if let next = store.items.first(where: { $0.id == nextID }),
                next.isArchived != true, !next.isDoneToday, !next.isSkippedToday {
                 store.markOpened(next)
-                browserSession.open(next, globalCheckTiming: globalCheckTiming) { id, date in handleChecked(id, at: date) }
+                browserSession.open(next, globalCheckTiming: globalCheckTiming) { id, date, kind in handleChecked(id, at: date, kind: kind) }
                 return
             }
             sequenceQueue.removeFirst()
@@ -3550,6 +3576,7 @@ struct ShareSheet: UIViewControllerRepresentable {
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("6.8", ["更新結果で、新しく取得した数とキャッシュのままだった数を分けて表示するようにしました。"]),
         ("6.7", ["タグ移動の不具合を直し、小説モードのTOP・戻る、話数表示、自動送りモード変更を改善しました。VPN使用時のWi-Fi判定と、更新結果の表示も直しました。"]),
         ("6.6", ["小説モードの自動送りとTOP移動、ページ位置の復元を直しました。更新のお知らせからSideStoreを直接開くボタンはなくしました。"]),
         ("6.5", ["小説モードで目次や続き位置の不具合を直し、自動送りの切り替え、秒数変更、話数表示と話数指定に対応しました。文字サイズは変更しないを既定にしました。"]),
@@ -5431,7 +5458,7 @@ final class BrowserSession: ObservableObject {
         pages.removeAll()
     }
 
-    func open(_ item: LinkItem, globalCheckTiming: CheckTiming, onChecked: @escaping (UUID, Date) -> Void) {
+    func open(_ item: LinkItem, globalCheckTiming: CheckTiming, onChecked: @escaping (UUID, Date, CheckFetchKind) -> Void) {
         if !openedIDs.contains(item.id) {
             openedIDs.append(item.id)
         }
@@ -5464,7 +5491,7 @@ final class BrowserSession: ObservableObject {
         }
     }
 
-    func check(_ item: LinkItem, globalCheckTiming: CheckTiming, onChecked: @escaping (UUID, Date) -> Void) {
+    func check(_ item: LinkItem, globalCheckTiming: CheckTiming, onChecked: @escaping (UUID, Date, CheckFetchKind) -> Void) {
         checkingIDs.insert(item.id)
         Task { @MainActor [weak self] in
             try? await Task.sleep(for: .seconds(30))
@@ -5476,8 +5503,8 @@ final class BrowserSession: ObservableObject {
             return
         }
         let timing = item.isUpdateExcludedSite ? .manual : (item.checkTiming.flatMap(CheckTiming.init(rawValue:)) ?? globalCheckTiming)
-        let page = WebPage(item: item, timing: timing, isWiFi: isWiFi, initialURL: item.url, onChecked: { [weak self] id, date in
-            onChecked(id, date)
+        let page = WebPage(item: item, timing: timing, isWiFi: isWiFi, initialURL: item.url, onChecked: { [weak self] id, date, kind in
+            onChecked(id, date, kind)
             self?.finishChecking(id)
             self?.checkingPages[id] = nil
         }, onCheckEnded: { [weak self] id in
@@ -5500,14 +5527,14 @@ final class BrowserSession: ObservableObject {
         self.currentID = openedIDs[next]
     }
 
-    func page(for item: LinkItem, globalCheckTiming: CheckTiming, globalPageZoom: Double = 1, onChecked: @escaping (UUID, Date) -> Void) -> WebPage {
+    func page(for item: LinkItem, globalCheckTiming: CheckTiming, globalPageZoom: Double = 1, onChecked: @escaping (UUID, Date, CheckFetchKind) -> Void) -> WebPage {
         let timing = item.isUpdateExcludedSite ? .manual : (item.checkTiming.flatMap(CheckTiming.init(rawValue:)) ?? globalCheckTiming)
         if let page = pages[item.id], page.url == item.url, page.timing == timing {
             page.webView.pageZoom = item.pageZoom ?? globalPageZoom
             return page
         }
-        let page = WebPage(item: item, timing: timing, isWiFi: isWiFi, globalPageZoom: globalPageZoom, initialURL: NovelStore.shared.resumeURL(for: item) ?? item.url, onChecked: { [weak self] id, date in
-            onChecked(id, date)
+        let page = WebPage(item: item, timing: timing, isWiFi: isWiFi, globalPageZoom: globalPageZoom, initialURL: NovelStore.shared.resumeURL(for: item) ?? item.url, onChecked: { [weak self] id, date, kind in
+            onChecked(id, date, kind)
             self?.finishChecking(id)
         }, onCheckEnded: { [weak self] id in
             self?.finishChecking(id)
@@ -5528,11 +5555,12 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
     @Published var canGoForward = false
     let webView: WKWebView
     private let itemID: UUID
-    private let onChecked: (UUID, Date) -> Void
+    private let onChecked: (UUID, Date, CheckFetchKind) -> Void
     private let onCheckEnded: (UUID) -> Void
     private var pendingNetworkCheck: Bool
+    private var mainFrameStatusCode: Int?
 
-    init(item: LinkItem, timing: CheckTiming, isWiFi: Bool, globalPageZoom: Double = 1, initialURL: URL? = nil, onChecked: @escaping (UUID, Date) -> Void, onCheckEnded: @escaping (UUID) -> Void = { _ in }) {
+    init(item: LinkItem, timing: CheckTiming, isWiFi: Bool, globalPageZoom: Double = 1, initialURL: URL? = nil, onChecked: @escaping (UUID, Date, CheckFetchKind) -> Void, onCheckEnded: @escaping (UUID) -> Void = { _ in }) {
         itemID = item.id
         self.onChecked = onChecked
         self.onCheckEnded = onCheckEnded
@@ -5567,6 +5595,21 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
     func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
         isLoading = true
         loadFailed = false
+        mainFrameStatusCode = nil
+    }
+
+    func webView(
+        _ webView: WKWebView,
+        decidePolicyFor navigationResponse: WKNavigationResponse,
+        decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void
+    ) {
+        // Only the page itself counts; subresources are not judged.
+        // Redirects overwrite this, so the final main-frame status wins.
+        if navigationResponse.isForMainFrame,
+           let http = navigationResponse.response as? HTTPURLResponse {
+            mainFrameStatusCode = http.statusCode
+        }
+        decisionHandler(.allow)
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
@@ -5577,7 +5620,13 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
         needsAccessPrompt = false
         if pendingNetworkCheck {
             pendingNetworkCheck = false
-            onChecked(itemID, Date())
+            let kind: CheckFetchKind
+            switch mainFrameStatusCode {
+            case 200: kind = .fresh
+            case 304: kind = .cache
+            default: kind = .unknown
+            }
+            onChecked(itemID, Date(), kind)
         }
     }
 
@@ -5586,6 +5635,7 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
         needsAccessPrompt = false
         loadFailed = false
         pendingNetworkCheck = true
+        mainFrameStatusCode = nil
         var request = URLRequest(url: targetURL)
         request.cachePolicy = .reloadRevalidatingCacheData
         webView.load(request)
@@ -5638,7 +5688,7 @@ struct BrowserView: View {
     var sequenceRemaining: Int = 0
     var onSequenceAction: ((Bool) -> Void)? = nil
     var onExitSequence: () -> Void = {}
-    let onChecked: (UUID, Date) -> Void
+    let onChecked: (UUID, Date, CheckFetchKind) -> Void
     let onZoomChanged: (UUID, Double?) -> Void
     @State private var showingReloadAccessPrompt = false
 
