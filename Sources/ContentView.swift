@@ -3890,6 +3890,7 @@ struct ShareSheet: UIViewControllerRepresentable {
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("6.21", ["一覧の表示を短くしました。"]),
         ("6.20", ["登録サイトと設定を、別々に初期状態に戻せるようにしました。"]),
         ("6.19", ["保存がうまくいかないのを調整しました。"]),
         ("6.18", ["通信できないときに、保存したページが表示されないのを直しました。"]),
@@ -5143,7 +5144,7 @@ func lastCheckedText(_ date: Date?) -> String {
 }
 
 func lastOpenedText(_ date: Date?) -> String {
-    guard let date else { return "まだ開いていません" }
+    guard let date else { return "未開封" }
     let calendar = Calendar.current
     if calendar.isDateInToday(date) { return "今日開いた" }
     if calendar.isDateInYesterday(date) { return "昨日開いた" }
