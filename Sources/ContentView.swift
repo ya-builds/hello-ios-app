@@ -84,12 +84,86 @@ enum CheckTiming: String, Codable, CaseIterable, Identifiable {
     }
 }
 
-/// How the main-frame response of a network check was served, based only
-/// on its HTTP status: 200 = newly fetched, 304 = cache kept as-is.
-/// Anything else (other statuses, non-HTTP, no response seen) is unknown
-/// and is never counted as a fresh fetch or as cache.
+/// How a network check is counted in the update result. Only an
+/// explicit 304 from a conditional request counts as cache; everything
+/// else (200, no stored validator, errors) counts as a fresh fetch.
 enum CheckFetchKind {
-    case fresh, cache, unknown
+    case fresh, cache
+}
+
+/// Stores each site's last ETag / Last-Modified on-device and asks the
+/// server with a small conditional request whether the page changed.
+/// WKWebView's own main-frame status always looked like 200 even when
+/// the cache was kept, so it is not used for this judgement.
+@MainActor
+enum CheckValidatorStore {
+    private struct Record: Codable {
+        var url: String
+        var etag: String?
+        var lastModified: String?
+    }
+
+    private static let key = "pocketLink.checkValidators.v1"
+
+    private static func load() -> [String: Record] {
+        guard let data = UserDefaults.standard.data(forKey: key),
+              let decoded = try? JSONDecoder().decode([String: Record].self, from: data) else { return [:] }
+        return decoded
+    }
+
+    private static func save(_ records: [String: Record]) {
+        if let data = try? JSONEncoder().encode(records) {
+            UserDefaults.standard.set(data, forKey: key)
+        }
+    }
+
+    static func check(itemID: UUID, url: URL) async -> CheckFetchKind {
+        let stored = load()[itemID.uuidString]
+        let validator = (stored?.url == url.absoluteString) ? stored : nil
+        var response = await conditionalRequest(url: url, method: "HEAD", validator: validator)
+        if response?.statusCode == 405 || response?.statusCode == 501 {
+            // Some servers refuse HEAD; fall back to a conditional GET.
+            response = await conditionalRequest(url: url, method: "GET", validator: validator)
+        }
+        guard let http = response else { return .fresh }
+        if http.statusCode == 304 {
+            // Explicitly unchanged. Refresh the stored validator if the
+            // response carries newer header values.
+            update(itemID: itemID, url: url, http: http, keepExistingIfNoHeaders: true)
+            return .cache
+        }
+        update(itemID: itemID, url: url, http: http, keepExistingIfNoHeaders: false)
+        return .fresh
+    }
+
+    private static func conditionalRequest(url: URL, method: String, validator: Record?) async -> HTTPURLResponse? {
+        var request = URLRequest(url: url, timeoutInterval: 10)
+        request.httpMethod = method
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        if let etag = validator?.etag {
+            request.setValue(etag, forHTTPHeaderField: "If-None-Match")
+        }
+        if let lastModified = validator?.lastModified {
+            request.setValue(lastModified, forHTTPHeaderField: "If-Modified-Since")
+        }
+        guard let (_, response) = try? await URLSession.shared.data(for: request) else { return nil }
+        return response as? HTTPURLResponse
+    }
+
+    private static func update(itemID: UUID, url: URL, http: HTTPURLResponse, keepExistingIfNoHeaders: Bool) {
+        let etag = http.value(forHTTPHeaderField: "ETag")
+        let lastModified = http.value(forHTTPHeaderField: "Last-Modified")
+        var records = load()
+        if etag == nil && lastModified == nil {
+            if !keepExistingIfNoHeaders {
+                records[itemID.uuidString] = nil
+                save(records)
+            }
+            return
+        }
+        records[itemID.uuidString] = Record(url: url.absoluteString, etag: etag, lastModified: lastModified)
+        save(records)
+    }
 }
 
 enum TagColor: String, CaseIterable {
@@ -556,7 +630,6 @@ struct ContentView: View {
     @State private var checkBatchSuccessIDs: Set<UUID> = []
     @State private var checkBatchFreshIDs: Set<UUID> = []
     @State private var checkBatchCacheIDs: Set<UUID> = []
-    @State private var checkBatchUnknownIDs: Set<UUID> = []
     @State private var checkResultText: String?
     @State private var checkResultToken = UUID()
     @State private var lastPrefetchSkippedNoticeDay = ""
@@ -2843,7 +2916,6 @@ struct ContentView: View {
         checkBatchSuccessIDs = []
         checkBatchFreshIDs = []
         checkBatchCacheIDs = []
-        checkBatchUnknownIDs = []
         successfulCheckIDs.subtract(checkAllIDs)
         if targets.isEmpty {
             finishCheckBatch()
@@ -2855,12 +2927,9 @@ struct ContentView: View {
     private func finishCheckBatch() {
         let fresh = checkBatchFreshIDs.intersection(checkAllIDs).count
         let cache = checkBatchCacheIDs.intersection(checkAllIDs).count
-        let unknown = checkBatchUnknownIDs.intersection(checkAllIDs).count
-        let failed = max(0, checkAllIDs.count - fresh - cache - unknown)
+        let failed = max(0, checkAllIDs.count - fresh - cache)
         if checkBatchTargetCount > 0 {
-            var text = "更新 対象\(checkBatchTargetCount)・新規取得\(fresh)・キャッシュ\(cache)・失敗\(failed)・見送り\(checkBatchSkippedCount)"
-            if unknown > 0 { text += "・不明\(unknown)" }
-            showCheckResult(text)
+            showCheckResult("更新 対象\(checkBatchTargetCount)・新規取得\(fresh)・キャッシュ\(cache)・失敗\(failed)・見送り\(checkBatchSkippedCount)")
         }
         successfulCheckIDs.subtract(checkAllIDs)
         checkAllIDs = []
@@ -2869,7 +2938,6 @@ struct ContentView: View {
         checkBatchSuccessIDs = []
         checkBatchFreshIDs = []
         checkBatchCacheIDs = []
-        checkBatchUnknownIDs = []
     }
 
     private func showCheckResult(_ text: String) {
@@ -3092,7 +3160,6 @@ struct ContentView: View {
             switch kind {
             case .fresh: checkBatchFreshIDs.insert(id)
             case .cache: checkBatchCacheIDs.insert(id)
-            case .unknown: checkBatchUnknownIDs.insert(id)
             }
         }
     }
@@ -3576,6 +3643,7 @@ struct ShareSheet: UIViewControllerRepresentable {
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("6.9", ["更新結果のキャッシュ判定を直しました。変わっていないことが確認できた場合だけ、キャッシュとして表示します。"]),
         ("6.8", ["更新結果で、新しく取得した数とキャッシュのままだった数を分けて表示するようにしました。"]),
         ("6.7", ["タグ移動の不具合を直し、小説モードのTOP・戻る、話数表示、自動送りモード変更を改善しました。VPN使用時のWi-Fi判定と、更新結果の表示も直しました。"]),
         ("6.6", ["小説モードの自動送りとTOP移動、ページ位置の復元を直しました。更新のお知らせからSideStoreを直接開くボタンはなくしました。"]),
@@ -5558,7 +5626,6 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
     private let onChecked: (UUID, Date, CheckFetchKind) -> Void
     private let onCheckEnded: (UUID) -> Void
     private var pendingNetworkCheck: Bool
-    private var mainFrameStatusCode: Int?
 
     init(item: LinkItem, timing: CheckTiming, isWiFi: Bool, globalPageZoom: Double = 1, initialURL: URL? = nil, onChecked: @escaping (UUID, Date, CheckFetchKind) -> Void, onCheckEnded: @escaping (UUID) -> Void = { _ in }) {
         itemID = item.id
@@ -5595,21 +5662,6 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
     func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
         isLoading = true
         loadFailed = false
-        mainFrameStatusCode = nil
-    }
-
-    func webView(
-        _ webView: WKWebView,
-        decidePolicyFor navigationResponse: WKNavigationResponse,
-        decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void
-    ) {
-        // Only the page itself counts; subresources are not judged.
-        // Redirects overwrite this, so the final main-frame status wins.
-        if navigationResponse.isForMainFrame,
-           let http = navigationResponse.response as? HTTPURLResponse {
-            mainFrameStatusCode = http.statusCode
-        }
-        decisionHandler(.allow)
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
@@ -5620,13 +5672,16 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
         needsAccessPrompt = false
         if pendingNetworkCheck {
             pendingNetworkCheck = false
-            let kind: CheckFetchKind
-            switch mainFrameStatusCode {
-            case 200: kind = .fresh
-            case 304: kind = .cache
-            default: kind = .unknown
+            let targetURL = webView.url ?? url
+            Task { @MainActor in
+                let kind: CheckFetchKind
+                if let targetURL {
+                    kind = await CheckValidatorStore.check(itemID: itemID, url: targetURL)
+                } else {
+                    kind = .fresh
+                }
+                onChecked(itemID, Date(), kind)
             }
-            onChecked(itemID, Date(), kind)
         }
     }
 
@@ -5635,7 +5690,6 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
         needsAccessPrompt = false
         loadFailed = false
         pendingNetworkCheck = true
-        mainFrameStatusCode = nil
         var request = URLRequest(url: targetURL)
         request.cachePolicy = .reloadRevalidatingCacheData
         webView.load(request)
