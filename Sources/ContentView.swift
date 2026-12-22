@@ -5728,13 +5728,24 @@ struct DataDiagnosticResetSectionsView: View {
     let diagnosticText: String
     let onResetItems: () -> Void
     let onResetSettings: () -> Void
+    @State private var diagnosticExpanded = false
 
     var body: some View {
         Section("診断") {
-            Text(diagnosticText.isEmpty ? "まだありません。" : diagnosticText)
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .textSelection(.enabled)
+            HStack(alignment: .top, spacing: 8) {
+                Text(diagnosticText.isEmpty ? "まだありません。" : diagnosticText)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(diagnosticExpanded ? nil : 1)
+                    .truncationMode(.tail)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                Image(systemName: diagnosticExpanded ? "chevron.up" : "chevron.down")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+            }
+            .contentShape(Rectangle())
+            .onTapGesture { withAnimation { diagnosticExpanded.toggle() } }
+            .accessibilityLabel(diagnosticExpanded ? "診断を閉じる" : "診断を広げる")
         }
         Section("初期化") {
             Button(role: .destructive) { onResetItems() } label: { Label("登録サイトを初期に戻す", systemImage: "arrow.counterclockwise") }
