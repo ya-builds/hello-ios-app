@@ -693,7 +693,7 @@ struct ContentView: View {
     @State private var showingSavedPageClearConfirm = false
     @State private var showingResetItemsConfirm = false
     @State private var showingResetSettingsConfirm = false
-    @State private var lastDiagnosticText = 
+    @State private var lastDiagnosticText = ""
     @State private var showingBearName = false
     @State private var showingSettings = false
     @State private var settingsTab = 0
