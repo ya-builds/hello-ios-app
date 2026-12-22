@@ -1,4 +1,3 @@
-import CryptoKit
 import Foundation
 
 /// Saves loaded pages as web archives in the app's own storage, one
@@ -49,8 +48,17 @@ enum PageArchiveStore {
     }
 
     private static func pageFileName(for url: URL) -> String {
-        let digest = SHA256.hash(data: Data(normalizedPageKey(url).utf8))
-        return digest.map { String(format: "%02x", $0) }.joined()
+        // FNV-1a over the normalized URL, plus its length. The
+        // metadata next to the archive records the exact URL, and
+        // load() matches on that, so a hash collision would only
+        // ever show the page whose metadata matches.
+        let key = normalizedPageKey(url)
+        var hash: UInt64 = 0xcbf29ce484222325
+        for byte in key.utf8 {
+            hash ^= UInt64(byte)
+            hash = hash &* 0x100000001b3
+        }
+        return String(hash, radix: 16) + "-" + String(key.utf8.count)
     }
 
     private static func archiveURL(for itemID: UUID, pageURL: URL) -> URL? {
