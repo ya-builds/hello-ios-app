@@ -136,7 +136,7 @@ struct PomodoroState: Codable, Equatable {
 }
 
 enum PomodoroStore {
-    static let appGroupID = "group.com.example.helloapp.RYC28XAYU4.widget"
+    static let appGroupID = "group.com.example.helloapp.widget"
     private static let settingsKey = "pomodoro.settings.v1"
     private static let stateKey = "pomodoro.state.v1"
 

@@ -2434,7 +2434,7 @@ struct ContentView: View {
     /// remaining notifications use the rest, and the existing scheduler is
     /// then capped to whatever capacity remains.
     private func refreshNotifications(requestPermission: Bool = false, firstLaunch: Bool = false) {
-        UserDefaults(suiteName: "group.com.example.helloapp.RYC28XAYU4.widget")?
+        UserDefaults(suiteName: "group.com.example.helloapp.widget")?
             .set(notificationStore.masterEnabled, forKey: "notification.enabled.v1")
         PomodoroStore.schedulePhaseEndNotification(for: PomodoroStore.loadEffectiveState())
         publishWatchSnapshot()
@@ -5829,6 +5829,7 @@ struct ShareSheet: UIViewControllerRepresentable {
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("6.38", ["インストール方法を見直しました。"]),
         ("6.37", ["通知の名前を見直しました。"]),
         ("6.36", ["ウィジェットの表示を見直しました。"]),
         ("6.35", ["開始ボタンとポモドーロタイマーを追加しました。"]),
