@@ -258,6 +258,7 @@ struct PhoneWidgetSettingsSection: View {
     @Binding var includeOptional: Bool
     @Binding var background: String
     @Binding var showCharacter: Bool
+    @Binding var showRowBackground: Bool
     @Binding var homeActionMode: String
     @Binding var lockActionMode: String
     let theme: SeasonalThemeDefinition
@@ -314,6 +315,7 @@ struct PhoneWidgetSettingsSection: View {
             }
             .tint(.primary)
             Toggle("キャラクターを表示", isOn: $showCharacter)
+            Toggle("行背景を表示", isOn: $showRowBackground)
             DisclosureGroup("ウィジェットの背景写真") {
                 SurfacePhotoSettingsView(
                     kind: .widget,
@@ -354,6 +356,7 @@ struct PhoneWidgetSettingsSection: View {
         .onChange(of: includeOptional) { _, _ in onChange() }
         .onChange(of: background) { _, _ in onChange() }
         .onChange(of: showCharacter) { _, _ in onChange() }
+        .onChange(of: showRowBackground) { _, _ in onChange() }
         .onChange(of: homeActionMode) { _, _ in onChange() }
         .onChange(of: lockActionMode) { _, _ in onChange() }
     }
@@ -382,7 +385,7 @@ struct PhoneWidgetSettingsSection: View {
             default:
                 SeasonalDecorationView(theme: theme, specialBackgroundID: specialBackgroundID, keepsPastelInDarkMode: true)
             }
-            VStack(alignment: .leading, spacing: 5) {
+            VStack(alignment: .leading, spacing: 4) {
                 if previewEntries.isEmpty {
                     HStack(spacing: 8) {
                         if showCharacter {
@@ -398,13 +401,13 @@ struct PhoneWidgetSettingsSection: View {
                     .frame(maxHeight: .infinity)
                 } else {
                     ForEach(Array(previewEntries.prefix(3)), id: \.id) { entry in
-                        HStack(spacing: 8) {
+                        HStack(spacing: 5) {
                             VStack(alignment: .leading, spacing: 1) {
                                 Text(entry.title).font(.headline.weight(.semibold)).lineLimit(1)
-                                    .foregroundStyle(Color(hex: theme.inkHex))
+                                    .foregroundStyle(previewRowTextColor)
                                 if !entry.memo.isEmpty {
                                     Text(entry.memo).font(.caption)
-                                        .foregroundStyle(Color(hex: theme.inkHex).opacity(0.65))
+                                        .foregroundStyle(previewRowTextColor.opacity(0.75))
                                         .lineLimit(1)
                                 }
                             }
@@ -437,15 +440,16 @@ struct PhoneWidgetSettingsSection: View {
                                 .accessibilityLabel("\(entry.title)を今日はやらない")
                             }
                         }
-                        .padding(.horizontal, 8)
+                        .padding(.horizontal, 6)
                         .padding(.vertical, 3)
                         // Match the medium widget's row height.
                         .frame(height: 42)
-                        .background(Color.white.opacity(0.88), in: RoundedRectangle(cornerRadius: 14))
+                        .background(showRowBackground ? Color.white.opacity(0.88) : Color.clear,
+                                    in: RoundedRectangle(cornerRadius: 14))
                     }
                 }
             }
-            .padding(12)
+            .padding(6)
 
             if showCharacter, !previewEntries.isEmpty {
                 // Match the medium widget: very small, bottom-right.
@@ -461,9 +465,16 @@ struct PhoneWidgetSettingsSection: View {
         }
         .frame(height: 168)
         .clipShape(RoundedRectangle(cornerRadius: 22))
-        .id("\(tag)|\(scope)|\(includeOptional)|\(background)|\(showCharacter)|\(homeActionMode)|\(lockActionMode)|\(widgetPhoto.version)|\(widgetPhoto.enabled)|\(widgetPhoto.mode)|\(widgetPhoto.scale)|\(widgetPhoto.offsetX)|\(widgetPhoto.offsetY)|\(previewEntries.map(\.id).joined(separator: ","))")
+        .id("\(tag)|\(scope)|\(includeOptional)|\(background)|\(showCharacter)|\(showRowBackground)|\(homeActionMode)|\(lockActionMode)|\(widgetPhoto.version)|\(widgetPhoto.enabled)|\(widgetPhoto.mode)|\(widgetPhoto.scale)|\(widgetPhoto.offsetX)|\(widgetPhoto.offsetY)|\(previewEntries.map(\.id).joined(separator: ","))")
         .accessibilityElement(children: .contain)
         .accessibilityLabel("ウィジェットの見本")
+    }
+
+    private var previewRowTextColor: Color {
+        if showRowBackground || background == "simple" {
+            return Color(hex: theme.inkHex)
+        }
+        return previewInkColor
     }
 
     private var previewInkColor: Color {

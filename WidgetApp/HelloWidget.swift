@@ -81,6 +81,16 @@ enum WidgetCharacterOption: String, AppEnum {
     ]
 }
 
+enum WidgetRowBackgroundOption: String, AppEnum {
+    case automatic, on, off
+    static var typeDisplayRepresentation = TypeDisplayRepresentation(name: "行背景")
+    static var caseDisplayRepresentations: [WidgetRowBackgroundOption: DisplayRepresentation] = [
+        .automatic: "自動（アプリの設定）",
+        .on: "あり",
+        .off: "なし"
+    ]
+}
+
 enum WidgetActionOption: String, AppEnum {
     case automatic, immediate, twoStep, displayOnly
     static var typeDisplayRepresentation = TypeDisplayRepresentation(name: "操作")
@@ -111,6 +121,9 @@ struct HelloWidgetConfigurationIntent: WidgetConfigurationIntent {
     @Parameter(title: "キャラクター", default: .automatic)
     var character: WidgetCharacterOption
 
+    @Parameter(title: "行背景", default: .automatic)
+    var rowBackground: WidgetRowBackgroundOption
+
     @Parameter(title: "操作", default: .automatic)
     var actionMode: WidgetActionOption
 
@@ -123,6 +136,7 @@ struct HelloWidgetConfigurationIntent: WidgetConfigurationIntent {
             \.$includeOptional
             \.$background
             \.$character
+            \.$rowBackground
             \.$actionMode
         }
     }
@@ -335,6 +349,7 @@ private struct ResolvedWidgetConfig {
     var includeOptional: Bool
     var background: String
     var showCharacter: Bool
+    var showRowBackground: Bool
     var actionMode: String
 }
 
@@ -355,6 +370,9 @@ private func resolveConfig(entry: HelloWidgetEntry, family: WidgetFamily) -> Res
         showCharacter: config.character == .automatic
             ? defaults.showCharacter
             : config.character == .on,
+        showRowBackground: config.rowBackground == .automatic
+            ? (defaults.showRowBackground ?? true)
+            : config.rowBackground == .on,
         actionMode: config.actionMode == .automatic
             ? (isLock ? defaults.lockActionMode : defaults.homeActionMode)
             : config.actionMode.rawValue
@@ -503,7 +521,7 @@ struct HelloWidgetView: View {
         let limit = family == .systemLarge ? 5 : 3
         let mediumCharacter = family != .systemLarge && config.showCharacter && !entries.isEmpty && !config.tagDeleted
         return ZStack(alignment: .bottomTrailing) {
-            VStack(alignment: .leading, spacing: family == .systemLarge ? 7 : 5) {
+            VStack(alignment: .leading, spacing: family == .systemLarge ? 6 : 4) {
                 if config.tagDeleted {
                     Spacer()
                 } else if entry.snapshot == nil {
@@ -535,7 +553,7 @@ struct HelloWidgetView: View {
                     }
                 }
             }
-            .padding(family == .systemLarge ? 14 : 10)
+            .padding(family == .systemLarge ? 8 : 6)
 
             if mediumCharacter {
                 // Very small, tucked into the bottom-right corner so
@@ -562,16 +580,16 @@ struct HelloWidgetView: View {
     }
 
     private func homeRow(item: PhoneWidgetEntry, day: PhoneWidgetDay?) -> some View {
-        HStack(spacing: family == .systemLarge ? 8 : 6) {
+        HStack(spacing: family == .systemLarge ? 7 : 5) {
             VStack(alignment: .leading, spacing: 1) {
                 Text(item.title)
                     .font(.headline.weight(.semibold))
-                    .foregroundStyle(Color(hex: theme.inkHex))
+                    .foregroundStyle(rowTextColor)
                     .lineLimit(1)
                 if !item.memo.isEmpty {
                     Text(item.memo)
                         .font(.caption)
-                        .foregroundStyle(Color(hex: theme.inkHex).opacity(0.65))
+                        .foregroundStyle(rowTextColor.opacity(0.75))
                         .lineLimit(1)
                 }
             }
@@ -594,12 +612,22 @@ struct HelloWidgetView: View {
                 actionButton(item: item, day: day, action: "skip")
             }
         }
-        .padding(.horizontal, family == .systemLarge ? 10 : 8)
+        .padding(.horizontal, family == .systemLarge ? 8 : 6)
         .padding(.vertical, family == .systemLarge ? 7 : 3)
         // Medium: give each of the three rows a little more height
         // while the smaller character sits clear of the buttons on the left.
         .frame(height: family == .systemLarge ? nil : 42)
-        .background(Color.white.opacity(0.88), in: RoundedRectangle(cornerRadius: 14))
+        .background(config.showRowBackground ? Color.white.opacity(0.88) : Color.clear,
+                    in: RoundedRectangle(cornerRadius: 14))
+    }
+
+    /// Without the white row background the title sits directly on
+    /// the widget background, so follow that background's text color.
+    private var rowTextColor: Color {
+        if config.showRowBackground || config.background == "simple" {
+            return Color(hex: theme.inkHex)
+        }
+        return Color(hex: theme.onBackgroundHex)
     }
 
     private func isStarted(item: PhoneWidgetEntry, day: PhoneWidgetDay?) -> Bool {

@@ -212,6 +212,9 @@ struct PhoneWidgetDefaults: Codable, Equatable {
     /// "tag", "seasonal", "app", "simple" or "photo".
     var background: String = "seasonal"
     var showCharacter: Bool = true
+    /// Optional so snapshots/backups saved by older versions decode;
+    /// nil means the row background is shown.
+    var showRowBackground: Bool? = nil
     /// "immediate", "twoStep" or "displayOnly".
     var homeActionMode: String = "immediate"
     var lockActionMode: String = "displayOnly"

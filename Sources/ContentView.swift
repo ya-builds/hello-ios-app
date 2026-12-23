@@ -958,6 +958,7 @@ struct ContentView: View {
     @AppStorage("pocketLink.widgetIncludeOptional") private var widgetIncludeOptional = true
     @AppStorage("pocketLink.widgetBackground") private var widgetBackgroundRaw = "seasonal"
     @AppStorage("pocketLink.widgetShowCharacter") private var widgetShowCharacter = true
+    @AppStorage("pocketLink.widgetShowRowBackground") private var widgetShowRowBackground = true
     @AppStorage("pocketLink.widgetHomeActionMode") private var widgetHomeActionModeRaw = "immediate"
     @AppStorage("pocketLink.widgetLockActionMode") private var widgetLockActionModeRaw = "displayOnly"
     @AppStorage("pocketLink.widgetPhotoSettings") private var widgetPhotoSettingsRaw = ""
@@ -2201,6 +2202,7 @@ struct ContentView: View {
                             includeOptional: widgetIncludeOptional,
                             background: widgetBackgroundRaw,
                             showCharacter: widgetShowCharacter,
+                            showRowBackground: widgetShowRowBackground,
                             homeActionMode: widgetHomeActionModeRaw,
                             lockActionMode: widgetLockActionModeRaw,
                             widgetPhoto: widgetPhotoSettings,
@@ -3092,6 +3094,7 @@ struct ContentView: View {
             includeOptional: $widgetIncludeOptional,
             background: $widgetBackgroundRaw,
             showCharacter: $widgetShowCharacter,
+            showRowBackground: $widgetShowRowBackground,
             homeActionMode: $widgetHomeActionModeRaw,
             lockActionMode: $widgetLockActionModeRaw,
             theme: rewardPoints.resolvedTheme,
@@ -4911,6 +4914,7 @@ struct ContentView: View {
         widgetIncludeOptional = true
         widgetBackgroundRaw = "seasonal"
         widgetShowCharacter = true
+        widgetShowRowBackground = true
         widgetHomeActionModeRaw = "immediate"
         widgetLockActionModeRaw = "displayOnly"
         // Like the app background photo, the images themselves are
@@ -5569,6 +5573,7 @@ struct ContentView: View {
                     widgetIncludeOptional = defaults.includeOptional
                     widgetBackgroundRaw = defaults.background
                     widgetShowCharacter = defaults.showCharacter
+                    widgetShowRowBackground = defaults.showRowBackground ?? true
                     widgetHomeActionModeRaw = defaults.homeActionMode
                     widgetLockActionModeRaw = defaults.lockActionMode
                 }
@@ -6336,6 +6341,7 @@ struct ShareSheet: UIViewControllerRepresentable {
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("6.57", ["ウィジェットの表示を見直しました。"]),
         ("6.56", ["ウィジェットの表示を見直しました。"]),
         ("6.55", ["ウィジェットの表示を見直しました。"]),
         ("6.54", ["ウィジェットとDynamic Islandの文字とボタンを大きくしました。"]),
