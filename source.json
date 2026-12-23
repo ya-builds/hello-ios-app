@@ -6,12 +6,12 @@
   "iconURL": "https://github.com/ya-builds/hello-ios-app/releases/download/v6.35/AppIcon-1024.png",
   "website": "https://github.com/ya-builds/hello-ios-app",
   "featuredApps": [
-    "com.example.helloapp.RYC28XAYU4"
+    "com.example.helloapp"
   ],
   "apps": [
     {
       "name": "毎日ちょっとずつ",
-      "bundleIdentifier": "com.example.helloapp.RYC28XAYU4",
+      "bundleIdentifier": "com.example.helloapp",
       "developerName": "ya-builds",
       "subtitle": "毎日ちょっとずつでもやっていこう",
       "localizedDescription": "公開サイトへのリンクを登録し、一覧とカードを切り替えながらアプリの中で開けます。",
@@ -19,19 +19,19 @@
       "tintColor": "14B8A6",
       "version": "6.35",
       "buildVersion": "132",
-      "versionDate": "2026-12-23T11:12:27Z",
+      "versionDate": "2026-12-23T11:20:36Z",
       "versionDescription": "毎日ちょっとずつ 6.35",
       "downloadURL": "https://github.com/ya-builds/hello-ios-app/releases/download/v6.35/HelloApp.ipa",
-      "size": 7705797,
+      "size": 7711572,
       "versions": [
         {
           "version": "6.35",
           "buildVersion": "132",
-          "date": "2026-12-23T11:12:27Z",
+          "date": "2026-12-23T11:20:36Z",
           "localizedDescription": "毎日ちょっとずつ 6.35",
           "downloadURL": "https://github.com/ya-builds/hello-ios-app/releases/download/v6.35/HelloApp.ipa",
-          "size": 7705797,
-          "sha256": "6a0bc521a259037be0f2d675ef0e1b49568e49762385daea85b23213525c8665",
+          "size": 7711572,
+          "sha256": "130e41ca43963b8981492ffaf65fd88eddebea3101a795274c5db5ad0a3b23c4",
           "minOSVersion": "17.0"
         }
       ],
