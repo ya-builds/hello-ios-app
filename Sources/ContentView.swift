@@ -4866,9 +4866,9 @@ struct ContentView: View {
                 exactReminderDuplicate($0, backupLinks: backup.links)
             }.count
             if settings.notifications == nil {
-                preview.notificationText = "リマインダー \(settings.reminders.count)件（重複 \(reminderDuplicates)件）・残り通知は含まれていません"
+                preview.notificationText = "リマインダー \(settings.reminders.count)件（重複 \(reminderDuplicates)件）・未完了通知は含まれていません"
             } else {
-                preview.notificationText = "残り通知 \(rules.count)件（重複 \(ruleDuplicates)件）・リマインダー \(settings.reminders.count)件（重複 \(reminderDuplicates)件）・置換後 残り通知 \(rules.count)件／リマインダー \(settings.reminders.count)件"
+                preview.notificationText = "未完了通知 \(rules.count)件（重複 \(ruleDuplicates)件）・リマインダー \(settings.reminders.count)件（重複 \(reminderDuplicates)件）・置換後 未完了通知 \(rules.count)件／リマインダー \(settings.reminders.count)件"
             }
             let progress = settings.novelProgress ?? [:]
             let episodes = settings.novelEpisodeLists ?? [:]
@@ -5829,6 +5829,7 @@ struct ShareSheet: UIViewControllerRepresentable {
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("6.37", ["通知の名前を見直しました。"]),
         ("6.36", ["ウィジェットの表示を見直しました。"]),
         ("6.35", ["開始ボタンとポモドーロタイマーを追加しました。"]),
         ("6.34", ["長押しメニューを追加しました。"]),
@@ -7817,7 +7818,7 @@ struct ReminderListView: View {
                         onNotificationsChanged(false)
                     }
                     Button { showingAddRule = true } label: {
-                        Label("残り通知を追加", systemImage: "plus")
+                        Label("未完了通知を追加", systemImage: "plus")
                     }
                     Picker("あとで知らせる", selection: Binding(
                         get: { notificationStore.snoozeMinutes },
@@ -7833,7 +7834,7 @@ struct ReminderListView: View {
                     }
                     .tint(.primary)
                 } header: {
-                    Text("残り通知")
+                    Text("未完了通知")
                 } footer: {
                     Text("残りがなくなると止まります。あとから追加した場合、今日の通知タイミングが残っていればその時刻に、残っていなければ追加した時点で通知します。")
                 }

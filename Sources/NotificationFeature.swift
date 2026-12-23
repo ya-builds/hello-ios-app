@@ -2334,7 +2334,7 @@ struct RemainingNotificationRuleEditView: View {
                     }
                 }
             }
-            .navigationTitle(original == nil ? "残り通知を追加" : "残り通知を編集")
+            .navigationTitle(original == nil ? "未完了通知を追加" : "未完了通知を編集")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
