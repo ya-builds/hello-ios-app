@@ -35,31 +35,111 @@ final class PomodoroViewModel: ObservableObject {
 
 struct PomodoroView: View {
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.colorScheme) private var colorScheme
     @StateObject private var model = PomodoroViewModel()
+    @StateObject private var rewardPoints = RewardPointsStore()
+    @AppStorage("pocketLink.themeColor") private var themeColorRaw = "teal"
+    @AppStorage("pocketLink.character") private var characterRaw = "bear"
+    @AppStorage("pocketLink.characterDisplayMode") private var characterDisplayModeRaw = "large"
+    @AppStorage("pocketLink.bearAccessory") private var bearAccessory = "season"
+    @AppStorage("pocketLink.bearScarfColor") private var bearScarfColorRaw = "theme"
     @State private var customFocusText = ""
+
+    private var seasonalTheme: SeasonalThemeDefinition { rewardPoints.resolvedTheme }
+    private var themeColor: Color {
+        switch themeColorRaw {
+        case "pink": return .pink
+        case "orange": return .orange
+        case "purple": return .purple
+        case "blue": return .blue
+        case "green": return .green
+        case "pastelPink": return Color(red: 0.96, green: 0.62, blue: 0.75)
+        case "mint": return Color(red: 0.45, green: 0.85, blue: 0.70)
+        case "lavender": return Color(red: 0.70, green: 0.62, blue: 0.95)
+        case "pastelYellow": return Color(red: 0.95, green: 0.80, blue: 0.35)
+        case "strawberry": return Color(red: 0.94, green: 0.38, blue: 0.52)
+        case "skySoda": return Color(red: 0.30, green: 0.72, blue: 0.92)
+        case "cocoa": return Color(red: 0.55, green: 0.36, blue: 0.24)
+        case "grapeSoda": return Color(red: 0.58, green: 0.42, blue: 0.88)
+        default: return .teal
+        }
+    }
+    private var scarfColor: Color {
+        switch bearScarfColorRaw {
+        case "red": return .red
+        case "pink": return .pink
+        case "blue": return .blue
+        case "yellow": return .yellow
+        case "lavender": return Color(red: 0.72, green: 0.62, blue: 0.95)
+        case "mint": return Color(red: 0.45, green: 0.85, blue: 0.70)
+        case "strawberry": return Color(red: 0.98, green: 0.62, blue: 0.72)
+        default: return themeColor
+        }
+    }
+    private var inkColor: Color {
+        colorScheme == .dark ? .white : Color(hex: seasonalTheme.inkHex)
+    }
+    private var cardColor: Color {
+        colorScheme == .dark
+            ? Color(red: 0.15, green: 0.14, blue: 0.20).opacity(0.94)
+            : Color.white.opacity(0.92)
+    }
+    private var actionColor: Color {
+        colorScheme == .dark ? Color(hex: seasonalTheme.accentHex) : Color(hex: seasonalTheme.inkHex)
+    }
+    private var showsCharacter: Bool { characterDisplayModeRaw != "hidden" }
 
     private let presets = [5, 10, 15, 25, 50]
 
     var body: some View {
         NavigationStack {
+            ZStack {
+                SeasonalDecorationView(theme: seasonalTheme,
+                                       specialBackgroundID: rewardPoints.specialBackgroundID)
+                    .ignoresSafeArea()
+                themeColor.opacity(colorScheme == .dark ? 0.10 : 0.07)
+                    .ignoresSafeArea()
             Form {
                 Section {
-                    VStack(spacing: 8) {
-                        Text(model.state.phase.label)
-                            .font(.headline)
-                        timerText
-                            .font(.system(size: 54, weight: .bold, design: .rounded))
-                            .monospacedDigit()
-                        if model.state.completedFocusCount > 0, model.state.phase != .idle {
-                            Text("\(model.state.completedFocusCount)回終わり")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
+                    HStack(spacing: 14) {
+                        if showsCharacter {
+                            CharacterPortrait(
+                                themeColor: themeColor,
+                                happy: model.state.phase == .awaitingBreak,
+                                accessory: bearAccessory,
+                                scarfColor: scarfColor,
+                                sleeping: model.state.phase.isBreak,
+                                character: characterRaw,
+                                size: characterDisplayModeRaw == "small" ? 76 : 96
+                            )
                         }
-                        actionButtons
+                        VStack(alignment: showsCharacter ? .leading : .center, spacing: 8) {
+                            Label(model.state.phase.label, systemImage: seasonalTheme.symbol)
+                                .font(.headline)
+                                .foregroundStyle(inkColor)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 5)
+                                .background(themeColor.opacity(0.20), in: Capsule())
+                                .overlay(Capsule().stroke(themeColor.opacity(0.45), lineWidth: 1))
+                            timerText
+                                .font(.system(size: 52, weight: .bold, design: .rounded))
+                                .monospacedDigit()
+                                .foregroundStyle(inkColor)
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.75)
+                            if model.state.completedFocusCount > 0, model.state.phase != .idle {
+                                Text("\(model.state.completedFocusCount)回終わり")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(inkColor.opacity(0.78))
+                            }
+                            actionButtons
+                        }
+                        .frame(maxWidth: .infinity, alignment: showsCharacter ? .leading : .center)
                     }
                     .frame(maxWidth: .infinity)
-                    .padding(.vertical, 8)
+                    .padding(.vertical, 10)
                 }
+                .listRowBackground(cardColor)
 
                 Section("集中時間") {
                     HStack(spacing: 6) {
@@ -72,7 +152,7 @@ struct PomodoroView: View {
                                     .fixedSize(horizontal: true, vertical: false)
                             }
                             .buttonStyle(.bordered)
-                            .tint(model.settings.focusMinutes == minutes ? .teal : .gray)
+                            .tint(model.settings.focusMinutes == minutes ? themeColor : .gray)
                         }
                     }
                     .frame(maxWidth: .infinity)
@@ -93,6 +173,7 @@ struct PomodoroView: View {
                         .disabled(Int(customFocusText).map { !(1...240).contains($0) } ?? true)
                     }
                 }
+                .listRowBackground(cardColor)
 
                 Section("休憩") {
                     Stepper("休憩 \(model.settings.breakMinutes)分",
@@ -102,6 +183,10 @@ struct PomodoroView: View {
                     Stepper("長い休憩 \(model.settings.longBreakMinutes)分",
                             value: binding(\.longBreakMinutes), in: 1...180)
                 }
+                .listRowBackground(cardColor)
+            }
+            .scrollContentBackground(.hidden)
+            .tint(themeColor)
             }
             .navigationTitle("ポモドーロ")
             .navigationBarTitleDisplayMode(.inline)
@@ -145,6 +230,7 @@ struct PomodoroView: View {
                 HStack(spacing: 6) { Image(systemName: "play.fill"); Text("始める") }
             }
             .buttonStyle(.borderedProminent)
+            .tint(actionColor)
         case .focus, .breakTime, .longBreak:
             HStack(spacing: 10) {
                 Button {
@@ -168,6 +254,7 @@ struct PomodoroView: View {
                     HStack(spacing: 6) { Image(systemName: "cup.and.saucer.fill"); Text("休憩する") }
                 }
                 .buttonStyle(.borderedProminent)
+                .tint(actionColor)
                 Button {
                     model.perform("end")
                 } label: {
@@ -183,6 +270,7 @@ struct PomodoroView: View {
                     HStack(spacing: 6) { Image(systemName: "play.fill"); Text("始める") }
                 }
                 .buttonStyle(.borderedProminent)
+                .tint(actionColor)
                 Button {
                     model.perform("end")
                 } label: {

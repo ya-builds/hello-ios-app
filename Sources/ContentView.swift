@@ -128,6 +128,10 @@ enum CheckTiming: String, Codable, CaseIterable, Identifiable {
 /// How a network check is counted in the update result. Only an
 /// explicit 304 from a conditional request counts as cache; everything
 /// else (200, no stored validator, errors) counts as a fresh fetch.
+enum SequenceAction {
+    case done, skipped, later, end
+}
+
 enum CheckFetchKind {
     case fresh, cache
 }
@@ -975,7 +979,13 @@ struct ContentView: View {
     @State private var checkResultToken = UUID()
     @State private var lastPrefetchSkippedNoticeDay = ""
     @State private var showingBulkTags = false
-    @State private var sequenceQueue: [UUID] = []
+    private enum SequenceScope { case sites, tasks, both }
+    private enum SequenceEntry: Equatable {
+        case site(UUID)
+        case task(UUID)
+    }
+    @State private var sequenceQueue: [SequenceEntry] = []
+    @State private var sequenceTaskCard: TaskCardData?
     @State private var cardDragOffsets: [UUID: CGFloat] = [:]
     @State private var showingBackupPrompt = false
     @State private var deletedItem: LinkItem?
@@ -1344,6 +1354,7 @@ struct ContentView: View {
                 publishWidgetSnapshot()
             }
             .onChange(of: characterRaw) { _, _ in publishWidgetSnapshot() }
+            .onChange(of: characterDisplayModeRaw) { _, _ in publishWidgetSnapshot() }
             .onChange(of: themeColorRaw) { _, _ in publishWidgetSnapshot() }
             .onChange(of: bearAccessory) { _, _ in publishWidgetSnapshot() }
             .onChange(of: taskStore.definitions) { _, _ in
@@ -1523,16 +1534,22 @@ struct ContentView: View {
                         Button { showingPomodoro = true } label: { Label("ポモドーロ", systemImage: "timer") }
                         Button { requestCheckAll() } label: { Label("すべて最新確認", systemImage: "arrow.clockwise") }
                             .disabled(!browserSession.checkingIDs.isEmpty)
-                        Picker("表示形式", selection: $displayModeRaw) {
-                            Text("一覧").tag("list")
-                            Text("カード").tag("card")
-                            Text("シンプル一覧").tag("simple")
+                        Menu {
+                            Picker("表示形式", selection: $displayModeRaw) {
+                                Text("一覧").tag("list")
+                                Text("カード").tag("card")
+                                Text("シンプル一覧").tag("simple")
+                            }
+                        } label: {
+                            Label("表示形式", systemImage: "list.bullet.rectangle")
                         }
-                        .tint(.primary)
-                        Picker("確認タイミング", selection: $globalCheckTimingRaw) {
-                            ForEach(CheckTiming.allCases) { timing in Text(timing.label).tag(timing.rawValue) }
+                        Menu {
+                            Picker("取得方法", selection: $globalCheckTimingRaw) {
+                                ForEach(CheckTiming.allCases) { timing in Text(timing.label).tag(timing.rawValue) }
+                            }
+                        } label: {
+                            Label("取得方法", systemImage: "arrow.down.circle")
                         }
-                        .tint(.primary)
                         Button { browserSession.clearOpened() } label: { Label("開いたサイトを全部閉じる（\(browserSession.openedIDs.count)件）", systemImage: "xmark.circle") }
                             .disabled(browserSession.openedIDs.isEmpty)
                     } label: {
@@ -1682,7 +1699,17 @@ struct ContentView: View {
             .preferredColorScheme(appearanceColorScheme)
         }
         .fullScreenCover(item: $browsingItem) { item in
-            BrowserView(item: item, session: browserSession, items: store.items, globalCheckTiming: globalCheckTiming, globalPageZoom: globalPageZoom, sequenceRemaining: sequenceQueue.count, onSequenceAction: sequenceQueue.isEmpty ? nil : { done in sequenceAdvance(done: done) }, onExitSequence: { sequenceQueue = [] }, onChecked: { id, date, kind in handleChecked(id, at: date, kind: kind) }, onZoomChanged: { id, zoom in store.setZoom(id, zoom: zoom) })
+            BrowserView(item: item, session: browserSession, items: store.items, globalCheckTiming: globalCheckTiming, globalPageZoom: globalPageZoom, sequenceRemaining: sequenceQueue.count, onSequenceAction: sequenceQueue.isEmpty ? nil : { action in sequenceAdvance(action) }, onExitSequence: { sequenceQueue = [] }, onChecked: { id, date, kind in handleChecked(id, at: date, kind: kind) }, onZoomChanged: { id, zoom in store.setZoom(id, zoom: zoom) })
+                .preferredColorScheme(appearanceColorScheme)
+        }
+        .fullScreenCover(item: $sequenceTaskCard) { card in
+            SequenceTaskView(card: card, remaining: sequenceQueue.count,
+                             onStart: {
+                                 startTask(card)
+                                 sequenceTaskCard = taskStore.visibleCards().first { $0.id == card.id } ?? card
+                             },
+                             onAction: { action in sequenceAdvance(action) })
+                .interactiveDismissDisabled(true)
                 .preferredColorScheme(appearanceColorScheme)
         }
         .alert("タグを追加", isPresented: $showingAddCategory) {
@@ -2286,7 +2313,8 @@ struct ContentView: View {
             characterID: characterRaw,
             accessoryID: bearAccessory,
             themeColorRaw: themeColorRaw,
-            pointsBalance: rewardPoints.balance
+            pointsBalance: rewardPoints.balance,
+            characterDisplayModeRaw: characterDisplayModeRaw
         )
     }
 
@@ -2551,16 +2579,43 @@ struct ContentView: View {
             }
         }
         displayBasicSection
-        SeasonalThemeSettingsSection(points: rewardPoints) { publishWidgetSnapshot() }
-        pointsShopSection
+        appearanceCategorySection
     }
     }
 
-    /// Points shop for existing stamp-locked cosmetics. Stamp unlocks
-    /// keep working; points are simply another way in.
-    private var pointsShopSection: some View {
+    /// Appearance choices grouped by kind. Each kind folds away, and
+    /// point unlocking happens inside the kind it belongs to.
+    private var appearanceCategorySection: some View {
         Section {
-            ForEach(pointShopItems) { item in
+            HStack {
+                Label("ポイント", systemImage: "star.circle.fill")
+                    .foregroundStyle(.orange)
+                Spacer()
+                Text("\(rewardPoints.balance)")
+                    .font(.headline)
+                Text("済み1件で1、全部済みで追加2")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            SeasonalThemeSettingsSection(points: rewardPoints) { publishWidgetSnapshot() }
+                .seasonalDisclosure
+            SeasonalThemeSettingsSection(points: rewardPoints) { publishWidgetSnapshot() }
+                .specialBackgroundDisclosure
+            DisclosureGroup("アイコン") { iconMenuRow }
+            DisclosureGroup("テーマカラー") { themeColorMenuRow }
+            DisclosureGroup("フォント") { fontMenuRow }
+            pointCategoryDisclosure(title: "キャラクター", prefix: "character:")
+            pointCategoryDisclosure(title: "小物", prefix: "accessory:")
+            pointCategoryDisclosure(title: "マフラー色", prefix: "scarf:")
+        } header: {
+            Text("テーマ・アイコン・キャラクター")
+        } footer: {
+            Text("自動の季節テーマは季節とイベント期間に合わせて変わります。スタンプで解放されるものは今までどおりで、ポイントを使うと欲しいものから先に解放できます。")
+        }
+    }
+
+    private func pointCategoryDisclosure(title: String, prefix: String) -> some View {
+        DisclosureGroup(title) {
+            ForEach(pointShopItems.filter { $0.id.hasPrefix(prefix) }) { item in
                 PointShopRow(item: item, stampProgress: headerRoomProgress,
                              balance: rewardPoints.balance,
                              isPointUnlocked: rewardPoints.isPointUnlocked(item.id),
@@ -2573,10 +2628,6 @@ struct ContentView: View {
                                  }
                              })
             }
-        } header: {
-            Text("ポイントで解放")
-        } footer: {
-            Text("スタンプで解放されるものは今までどおりです。ポイントを使うと、欲しいものから先に解放できます。今のポイントは\(rewardPoints.balance)です。")
         }
     }
 
@@ -2678,9 +2729,6 @@ struct ContentView: View {
             }
             .tint(.primary)
             .pickerStyle(.menu)
-            themeColorMenuRow
-            fontMenuRow
-            iconMenuRow
             Toggle("一言を表示", isOn: $showPhrase)
             Toggle("済みの進捗を表示", isOn: $showDoneProgress)
             Toggle("バーを表示", isOn: $showProgressBar)
@@ -3628,6 +3676,19 @@ struct ContentView: View {
         .animation(.spring(response: 0.35, dampingFraction: 0.65), value: characterSpeech)
     }
 
+    @ViewBuilder
+    private func sequenceScopeMenu(shuffled: Bool) -> some View {
+        Button { startSequence(shuffled: shuffled, scope: .sites) } label: {
+            Label("サイトだけ", systemImage: "globe")
+        }
+        Button { startSequence(shuffled: shuffled, scope: .tasks) } label: {
+            Label("タスクだけ", systemImage: "checklist")
+        }
+        Button { startSequence(shuffled: shuffled, scope: .both) } label: {
+            Label("サイトとタスク両方", systemImage: "square.grid.2x2")
+        }
+    }
+
     private var sequenceButtons: some View {
         HStack(spacing: 6) {
             Button { startSequence(shuffled: false) } label: {
@@ -3640,9 +3701,11 @@ struct ContentView: View {
                 .background(Color.pink.opacity(0.85), in: Circle())
                 .overlay(Circle().stroke(Color.white.opacity(isDarkAppearance ? 0.35 : 0.9), lineWidth: 2))
             }
-            .disabled(sequenceTargets.isEmpty)
-            .opacity(sequenceTargets.isEmpty ? 0.4 : 1)
+            .contextMenu { sequenceScopeMenu(shuffled: false) }
+            .disabled(sequenceTargets.isEmpty && sequenceTaskTargets.isEmpty)
+            .opacity(sequenceTargets.isEmpty && sequenceTaskTargets.isEmpty ? 0.4 : 1)
             .accessibilityLabel("順番にやる")
+            .accessibilityHint("長押しでサイトだけ、タスクだけ、両方を選べます")
             Button { startSequence(shuffled: true) } label: {
                 ZStack(alignment: .bottomTrailing) {
                     Image(systemName: "shuffle").font(.system(size: 13, weight: .bold))
@@ -3653,9 +3716,11 @@ struct ContentView: View {
                 .background(themeColor.opacity(0.9), in: Circle())
                 .overlay(Circle().stroke(Color.white.opacity(isDarkAppearance ? 0.35 : 0.9), lineWidth: 2))
             }
-            .disabled(sequenceTargets.isEmpty)
-            .opacity(sequenceTargets.isEmpty ? 0.4 : 1)
+            .contextMenu { sequenceScopeMenu(shuffled: true) }
+            .disabled(sequenceTargets.isEmpty && sequenceTaskTargets.isEmpty)
+            .opacity(sequenceTargets.isEmpty && sequenceTaskTargets.isEmpty ? 0.4 : 1)
             .accessibilityLabel("シャッフルで順番にやる")
+            .accessibilityHint("長押しでサイトだけ、タスクだけ、両方を選べます")
         }
     }
 
@@ -3981,31 +4046,31 @@ struct ContentView: View {
                         Button {
                             open(item)
                         } label: {
-                            LinkRow(item: item, isChecking: browserSession.checkingIDs.contains(item.id), isSimple: displayMode == .simple, timingLabel: timingLabel(for: item), tagColors: store.tagColors, novelDifference: novelStore.unreadDifference(item), novelProgressText: novelStore.episodeProgressText(item), onStart: startAction(for: item)) { requestCheck(item) }
+                            LinkRow(item: item, isChecking: browserSession.checkingIDs.contains(item.id), isSimple: displayMode == .simple, timingLabel: timingLabel(for: item), tagColors: store.tagColors, novelDifference: novelStore.unreadDifference(item), novelProgressText: novelStore.episodeProgressText(item), onStart: startAction(for: item), onComplete: completeAction(for: item)) { requestCheck(item) }
                         }
                         .contextMenu { itemMenu(item) }
-                        .swipeActions(edge: .leading, allowsFullSwipe: true) {
-                            swipeButton(item, rightward: true)
-                        }
-                        .swipeActions(edge: .trailing, allowsFullSwipe: true) {
-                            swipeButton(item, rightward: false)
-                        }
                     case .task(let card):
                         Button {
                             editingTaskOccurrence = card
                         } label: {
-                            TaskRow(card: card, isSimple: displayMode == .simple, tagColors: store.tagColors, onStart: { startTask(card) })
+                            TaskRow(card: card, isSimple: displayMode == .simple, tagColors: store.tagColors, onStart: { startTask(card) }, onComplete: { taskStore.complete(card) })
                         }
                         .contextMenu { taskMenu(card) }
-                        .swipeActions(edge: .leading, allowsFullSwipe: true) {
-                            taskSwipeButton(card, rightward: true)
-                        }
-                        .swipeActions(edge: .trailing, allowsFullSwipe: true) {
-                            taskSwipeButton(card, rightward: false)
-                        }
                     }
                 }
                 .buttonStyle(.plain)
+                .swipeActions(edge: .leading, allowsFullSwipe: true) {
+                    switch entry {
+                    case .site(let item): swipeButton(item, rightward: true)
+                    case .task(let card): taskSwipeButton(card, rightward: true)
+                    }
+                }
+                .swipeActions(edge: .trailing, allowsFullSwipe: true) {
+                    switch entry {
+                    case .site(let item): swipeButton(item, rightward: false)
+                    case .task(let card): taskSwipeButton(card, rightward: false)
+                    }
+                }
                 .background(cardFrameReporter)
                 .listRowBackground(
                     RoundedRectangle(cornerRadius: 14)
@@ -4086,7 +4151,7 @@ struct ContentView: View {
                             Button {
                                 open(item)
                             } label: {
-                                LinkCard(item: item, isChecking: browserSession.checkingIDs.contains(item.id), isSimple: false, timingLabel: timingLabel(for: item), tagColors: store.tagColors, novelDifference: novelStore.unreadDifference(item), novelProgressText: novelStore.episodeProgressText(item), onStart: startAction(for: item)) { requestCheck(item) }
+                                LinkCard(item: item, isChecking: browserSession.checkingIDs.contains(item.id), isSimple: false, timingLabel: timingLabel(for: item), tagColors: store.tagColors, novelDifference: novelStore.unreadDifference(item), novelProgressText: novelStore.episodeProgressText(item), onStart: startAction(for: item), onComplete: completeAction(for: item)) { requestCheck(item) }
                             }
                             .offset(x: cardDragOffsets[item.id] ?? 0)
                             .simultaneousGesture(
@@ -4108,7 +4173,7 @@ struct ContentView: View {
                             Button {
                                 editingTaskOccurrence = card
                             } label: {
-                                TaskCard(card: card, tagColors: store.tagColors, onStart: { startTask(card) })
+                                TaskCard(card: card, tagColors: store.tagColors, onStart: { startTask(card) }, onComplete: { taskStore.complete(card) })
                             }
                             .offset(x: cardDragOffsets[card.id] ?? 0)
                             .simultaneousGesture(
@@ -4182,6 +4247,11 @@ struct ContentView: View {
     private func startSite(_ item: LinkItem) {
         store.startToday(item)
         refreshNotifications(requestPermission: true)
+    }
+
+    private func completeAction(for item: LinkItem) -> (() -> Void)? {
+        guard item.isStartedToday, !item.isDoneToday, !item.isSkippedToday else { return nil }
+        return { store.setDoneToday(item, true) }
     }
 
     private func startTask(_ card: TaskCardData) {
@@ -5553,44 +5623,84 @@ struct ContentView: View {
     }
 
     /// Sequence mode targets the currently displayed tag/search condition.
+    /// A tap keeps the old site-only behaviour; long-press chooses scope.
     private var sequenceTargets: [LinkItem] {
         visibleItems.filter { !$0.isDoneToday && !$0.isSkippedToday }
     }
 
-    private func startSequence(shuffled: Bool) {
-        let targets = sequenceTargets
-        guard let first = targets.first else {
-            message = "順番にやる対象のサイトはありません。"
-            return
-        }
-        sequenceQueue = (shuffled ? targets.shuffled() : targets).map(\.id)
-        if let firstID = sequenceQueue.first,
-           let firstItem = store.items.first(where: { $0.id == firstID }) {
-            open(firstItem)
-        } else {
-            open(first)
-        }
+    private var sequenceTaskTargets: [TaskCardData] {
+        visibleTaskCards.filter(\.isPending)
     }
 
-    private func sequenceAdvance(done: Bool) {
-        guard let currentID = sequenceQueue.first,
-              let current = store.items.first(where: { $0.id == currentID }) else {
-            sequenceQueue = []
-            browsingItem = nil
+    private func startSequence(shuffled: Bool, scope: SequenceScope = .sites) {
+        var entries: [SequenceEntry]
+        switch scope {
+        case .sites:
+            entries = sequenceTargets.map { .site($0.id) }
+        case .tasks:
+            entries = sequenceTaskTargets.map { .task($0.id) }
+        case .both:
+            entries = visibleEntries.compactMap { entry in
+                switch entry {
+                case .site(let item):
+                    return (!item.isDoneToday && !item.isSkippedToday) ? .site(item.id) : nil
+                case .task(let card):
+                    return card.isPending ? .task(card.id) : nil
+                }
+            }
+        }
+        guard !entries.isEmpty else {
+            message = scope == .tasks ? "順番にやる対象のタスクはありません。" : (scope == .sites ? "順番にやる対象のサイトはありません。タスクは長押しで選べます。" : "順番にやる対象はありません。")
             return
         }
-        if done { store.setDoneToday(current, true) }
-        else { store.setSkippedToday(current, true) }
-        sequenceQueue.removeFirst()
-        while let nextID = sequenceQueue.first {
-            if let next = store.items.first(where: { $0.id == nextID }),
-               next.isArchived != true, !next.isDoneToday, !next.isSkippedToday {
-                store.markOpened(next)
-                browserSession.open(next, globalCheckTiming: globalCheckTiming) { id, date, kind in handleChecked(id, at: date, kind: kind) }
+        if shuffled { entries.shuffle() }
+        sequenceQueue = entries
+        presentSequenceEntry()
+    }
+
+    private func presentSequenceEntry() {
+        while let entry = sequenceQueue.first {
+            switch entry {
+            case .site(let id):
+                guard let item = store.items.first(where: { $0.id == id }),
+                      item.isArchived != true, !item.isDoneToday, !item.isSkippedToday else {
+                    sequenceQueue.removeFirst()
+                    continue
+                }
+                if sequenceTaskCard != nil {
+                    sequenceTaskCard = nil
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+                        guard sequenceQueue.first == entry, sequenceTaskCard == nil else { return }
+                        open(item)
+                    }
+                } else if browsingItem != nil {
+                    store.markOpened(item)
+                    browserSession.open(item, globalCheckTiming: globalCheckTiming) { id, date, kind in
+                        handleChecked(id, at: date, kind: kind)
+                    }
+                } else {
+                    open(item)
+                }
+                return
+            case .task(let id):
+                guard let card = taskStore.visibleCards().first(where: { $0.id == id }),
+                      card.isPending else {
+                    sequenceQueue.removeFirst()
+                    continue
+                }
+                if browsingItem != nil {
+                    browsingItem = nil
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+                        guard sequenceQueue.first == entry, browsingItem == nil else { return }
+                        sequenceTaskCard = card
+                    }
+                } else {
+                    sequenceTaskCard = card
+                }
                 return
             }
-            sequenceQueue.removeFirst()
         }
+        sequenceTaskCard = nil
         browsingItem = nil
         showingCompletionToast = true
         let token = UUID()
@@ -5599,6 +5709,40 @@ struct ContentView: View {
             try? await Task.sleep(for: .seconds(3))
             if completionToastToken == token { showingCompletionToast = false }
         }
+    }
+
+    private func sequenceAdvance(_ action: SequenceAction) {
+        guard let entry = sequenceQueue.first else {
+            sequenceTaskCard = nil
+            browsingItem = nil
+            return
+        }
+        switch action {
+        case .end:
+            sequenceQueue = []
+            sequenceTaskCard = nil
+            browsingItem = nil
+            return
+        case .later:
+            guard sequenceQueue.count > 1 else { return }
+            sequenceQueue.removeFirst()
+            sequenceQueue.append(entry)
+        case .done, .skipped:
+            switch entry {
+            case .site(let id):
+                if let item = store.items.first(where: { $0.id == id }) {
+                    if action == .done { store.setDoneToday(item, true) }
+                    else { store.setSkippedToday(item, true) }
+                }
+            case .task(let id):
+                if let card = taskStore.visibleCards().first(where: { $0.id == id }) {
+                    if action == .done { taskStore.complete(card) }
+                    else { taskStore.skip(card) }
+                }
+            }
+            sequenceQueue.removeFirst()
+        }
+        presentSequenceEntry()
     }
 
     private func clearWebCache() {
@@ -5829,6 +5973,7 @@ struct ShareSheet: UIViewControllerRepresentable {
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("6.40", ["一覧と再生を見直しました。"]),
         ("6.39", ["インストール方法を見直しました。"]),
         ("6.38", ["インストール方法を見直しました。"]),
         ("6.37", ["通知の名前を見直しました。"]),
@@ -6998,6 +7143,7 @@ struct LinkRow: View {
     var novelDifference: Int = 0
     var novelProgressText: String? = nil
     var onStart: (() -> Void)? = nil
+    var onComplete: (() -> Void)? = nil
     let onCheck: () -> Void
 
     var body: some View {
@@ -7084,6 +7230,15 @@ struct LinkRow: View {
                 .buttonStyle(.borderless)
                 .fixedSize()
                 .accessibilityLabel("\(item.title)を開始")
+            } else if let onComplete {
+                Button { onComplete() } label: {
+                    Image(systemName: "checkmark.circle.fill")
+                        .font(.title3)
+                        .foregroundStyle(.green)
+                }
+                .buttonStyle(.borderless)
+                .fixedSize()
+                .accessibilityLabel("\(item.title)を済みにする")
             }
             Button {
                 onCheck()
@@ -7123,6 +7278,7 @@ struct LinkCard: View {
     var novelDifference: Int = 0
     var novelProgressText: String? = nil
     var onStart: (() -> Void)? = nil
+    var onComplete: (() -> Void)? = nil
     let onCheck: () -> Void
 
     var body: some View {
@@ -7139,6 +7295,13 @@ struct LinkCard: View {
                     }
                     .buttonStyle(.borderless)
                     .accessibilityLabel("\(item.title)を開始")
+                } else if let onComplete {
+                    Button { onComplete() } label: {
+                        Image(systemName: "checkmark.circle.fill")
+                            .foregroundStyle(.green)
+                    }
+                    .buttonStyle(.borderless)
+                    .accessibilityLabel("\(item.title)を済みにする")
                 }
                 Button {
                     onCheck()
@@ -8740,6 +8903,93 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
     }
 }
 
+struct SequenceTaskView: View {
+    let card: TaskCardData
+    let remaining: Int
+    var onStart: () -> Void
+    var onAction: (SequenceAction) -> Void
+
+    var body: some View {
+        NavigationStack {
+            VStack(alignment: .leading, spacing: 18) {
+                Text("あと\(remaining)件")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                HStack(spacing: 10) {
+                    Image(systemName: "checklist")
+                        .font(.title2)
+                        .foregroundStyle(.teal)
+                    Text(card.definition.text)
+                        .font(.title2.weight(.bold))
+                }
+                if !card.displayMemo.isEmpty {
+                    Text(card.displayMemo)
+                        .font(.body)
+                        .foregroundStyle(.secondary)
+                }
+                VStack(alignment: .leading, spacing: 8) {
+                    Label(card.definition.tag, systemImage: "tag")
+                    Label("開始時刻 \(card.definition.timeText)", systemImage: "clock")
+                    if let estimate = card.definition.estimateMinutes {
+                        Label("目安時間 \(estimate)分", systemImage: "timer")
+                    }
+                    if let startedAt = card.occurrence.startedAt {
+                        Label("開始中 " + startedAt.formatted(.dateTime.hour(.twoDigits(amPM: .omitted)).minute(.twoDigits)),
+                              systemImage: "play.circle.fill")
+                            .foregroundStyle(.teal)
+                    }
+                }
+                .font(.subheadline)
+                Spacer()
+                HStack(spacing: 10) {
+                    Button {
+                        onStart()
+                    } label: {
+                        Label(card.occurrence.startedAt == nil ? "開始" : "開始中", systemImage: "play.fill")
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.bordered)
+                    .disabled(card.occurrence.startedAt != nil)
+                    Button {
+                        onAction(.done)
+                    } label: {
+                        Label("完了", systemImage: "checkmark.circle.fill")
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.borderedProminent)
+                }
+                HStack(spacing: 10) {
+                    Button {
+                        onAction(.skipped)
+                    } label: {
+                        Label("今日はやらない", systemImage: "moon.fill")
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.bordered)
+                    Button {
+                        onAction(.later)
+                    } label: {
+                        Label("あとで", systemImage: "clock.arrow.circlepath")
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.bordered)
+                    .disabled(remaining <= 1)
+                }
+                Button(role: .destructive) {
+                    onAction(.end)
+                } label: {
+                    Label("終了", systemImage: "stop.circle")
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.bordered)
+            }
+            .padding(20)
+            .navigationTitle("タスク")
+            .navigationBarTitleDisplayMode(.inline)
+        }
+    }
+}
+
 struct BrowserView: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var scenePhase
@@ -8751,7 +9001,7 @@ struct BrowserView: View {
     let globalCheckTiming: CheckTiming
     let globalPageZoom: Double
     var sequenceRemaining: Int = 0
-    var onSequenceAction: ((Bool) -> Void)? = nil
+    var onSequenceAction: ((SequenceAction) -> Void)? = nil
     var onExitSequence: () -> Void = {}
     let onChecked: (UUID, Date, CheckFetchKind) -> Void
     let onZoomChanged: (UUID, Double?) -> Void
@@ -8816,10 +9066,17 @@ struct BrowserView: View {
                         Text("あと\(sequenceRemaining)件")
                             .font(.subheadline.weight(.semibold))
                         Spacer()
-                        Button("済み") { onSequenceAction(true) }
+                        Button("済み") { onSequenceAction(.done) }
                             .buttonStyle(.borderedProminent)
                             .controlSize(.small)
-                        Button("やらない") { onSequenceAction(false) }
+                        Button("やらない") { onSequenceAction(.skipped) }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                        Button("あとで") { onSequenceAction(.later) }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                            .disabled(sequenceRemaining <= 1)
+                        Button("終了") { onSequenceAction(.end) }
                             .buttonStyle(.bordered)
                             .controlSize(.small)
                     }

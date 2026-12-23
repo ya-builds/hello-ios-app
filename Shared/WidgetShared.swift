@@ -167,6 +167,8 @@ struct PhoneWidgetSnapshot: Codable, Equatable {
     var accessoryID: String
     var themeColorRaw: String
     var pointsBalance: Int
+    /// Optional so snapshots saved by older versions still decode.
+    var characterDisplayModeRaw: String? = nil
 
     func day(for date: Date) -> PhoneWidgetDay? {
         days.last { $0.validFrom <= date } ?? days.first

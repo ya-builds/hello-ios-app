@@ -756,6 +756,7 @@ struct PomodoroWidgetEntry: TimelineEntry {
     var date: Date
     var settings: PomodoroSettings
     var state: PomodoroState
+    var snapshot: PhoneWidgetSnapshot? = nil
 }
 
 struct PomodoroWidgetProvider: TimelineProvider {
@@ -780,7 +781,8 @@ struct PomodoroWidgetProvider: TimelineProvider {
     private func makeEntry(at date: Date) -> PomodoroWidgetEntry {
         let settings = PomodoroStore.loadSettings()
         let state = PomodoroStore.loadEffectiveState(at: date)
-        return PomodoroWidgetEntry(date: date, settings: settings, state: state)
+        return PomodoroWidgetEntry(date: date, settings: settings, state: state,
+                                   snapshot: PhoneWidgetStore.loadSnapshot())
     }
 }
 
@@ -789,6 +791,48 @@ struct PomodoroWidgetView: View {
     var entry: PomodoroWidgetEntry
 
     private var state: PomodoroState { entry.state.effective(at: entry.date) }
+
+    private var theme: SeasonalThemeDefinition {
+        guard let snapshot = entry.snapshot else { return SeasonalThemeCatalog.spring }
+        if snapshot.themeMode == "manual" {
+            return SeasonalThemeCatalog.definition(id: snapshot.selectedThemeID)
+        }
+        if let event = SeasonalThemeCatalog.eventInPeriod(on: entry.date) {
+            return event
+        }
+        let season = SeasonalThemeCatalog.seasonID(for: entry.date)
+        let available = season == snapshot.initialFreeThemeID
+            || snapshot.unlockedThemeIDs.contains("theme:\(season)")
+        return SeasonalThemeCatalog.definition(id: available ? season : snapshot.initialFreeThemeID)
+    }
+
+    private var appColor: Color {
+        switch entry.snapshot?.themeColorRaw ?? "teal" {
+        case "pink": return .pink
+        case "orange": return .orange
+        case "purple": return .purple
+        case "blue": return .blue
+        case "green": return .green
+        case "pastelPink": return Color(red: 0.96, green: 0.62, blue: 0.75)
+        case "mint": return Color(red: 0.45, green: 0.85, blue: 0.70)
+        case "lavender": return Color(red: 0.70, green: 0.62, blue: 0.95)
+        case "pastelYellow": return Color(red: 0.95, green: 0.80, blue: 0.35)
+        case "strawberry": return Color(red: 0.94, green: 0.38, blue: 0.52)
+        case "skySoda": return Color(red: 0.30, green: 0.72, blue: 0.92)
+        case "cocoa": return Color(red: 0.55, green: 0.36, blue: 0.24)
+        case "grapeSoda": return Color(red: 0.58, green: 0.42, blue: 0.88)
+        default: return .teal
+        }
+    }
+
+    private var inkColor: Color { Color(hex: theme.inkHex) }
+    private var isAccessory: Bool {
+        family == .accessoryCircular || family == .accessoryRectangular || family == .accessoryInline
+    }
+    private var showsCharacter: Bool {
+        (entry.snapshot?.defaults.showCharacter ?? true)
+            && entry.snapshot?.characterDisplayModeRaw != "hidden"
+    }
 
     var body: some View {
         Group {
@@ -819,29 +863,54 @@ struct PomodoroWidgetView: View {
                     actionButtons(compact: true)
                 }
             default:
-                VStack(alignment: .leading, spacing: 8) {
-                    HStack {
-                        Label(state.phase.label, systemImage: "timer")
-                            .font(.headline)
-                        Spacer()
-                        if state.completedFocusCount > 0 {
-                            Text("\(state.completedFocusCount)回")
-                                .font(.caption.weight(.bold))
-                                .foregroundStyle(.secondary)
-                        }
+                HStack(spacing: family == .systemSmall ? 6 : 10) {
+                    if showsCharacter {
+                        WidgetCharacterFace(
+                            characterID: entry.snapshot?.characterID ?? "bear",
+                            sleeping: state.phase.isBreak,
+                            size: family == .systemSmall ? 46 : 64,
+                            accent: appColor
+                        )
                     }
-                    remainingView
-                    actionButtons(compact: family == .systemSmall)
+                    VStack(alignment: .leading, spacing: family == .systemSmall ? 5 : 8) {
+                        HStack(spacing: 5) {
+                            Image(systemName: theme.symbol)
+                                .foregroundStyle(appColor)
+                            Text(state.phase.label)
+                                .font(.headline)
+                                .lineLimit(1)
+                            Spacer(minLength: 2)
+                            if state.completedFocusCount > 0 {
+                                Text("\(state.completedFocusCount)回")
+                                    .font(.caption.weight(.bold))
+                                    .foregroundStyle(inkColor.opacity(0.72))
+                            }
+                        }
+                        remainingView
+                        actionButtons(compact: family == .systemSmall)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 }
+                .padding(family == .systemSmall ? 8 : 10)
+                .background(Color.white.opacity(0.88), in: RoundedRectangle(cornerRadius: 18))
+                .overlay(RoundedRectangle(cornerRadius: 18).stroke(appColor.opacity(0.45), lineWidth: 1.5))
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
             }
         }
-        .foregroundStyle(Color(red: 0.18, green: 0.16, blue: 0.14))
+        .foregroundStyle(isAccessory ? Color.primary : inkColor)
         .widgetURL(URL(string: "mainichi-chotto://pomodoro"))
         .containerBackground(for: .widget) {
-            LinearGradient(colors: [Color(red: 0.94, green: 0.98, blue: 1.0),
-                                    Color(red: 1.0, green: 0.96, blue: 0.92)],
-                           startPoint: .topLeading, endPoint: .bottomTrailing)
+            if isAccessory {
+                AccessoryWidgetBackground()
+            } else {
+                ZStack {
+                    WidgetSeasonalBackground(
+                        theme: theme,
+                        specialBackgroundID: entry.snapshot?.specialBackgroundID ?? "standard"
+                    )
+                    appColor.opacity(0.10)
+                }
+            }
         }
     }
 
@@ -850,13 +919,13 @@ struct PomodoroWidgetView: View {
         if let endsAt = state.endsAt, state.pausedRemainingSeconds == nil,
            state.phase == .focus || state.phase == .breakTime || state.phase == .longBreak {
             Text(timerInterval: entry.date...max(entry.date, endsAt), countsDown: true)
-                .font(.system(size: family == .systemSmall ? 34 : 42,
+                .font(.system(size: family == .systemSmall ? 30 : 40,
                               weight: .bold, design: .rounded).monospacedDigit())
                 .lineLimit(1)
                 .minimumScaleFactor(0.7)
         } else {
             Text(remainingText)
-                .font(.system(size: family == .systemSmall ? 34 : 42,
+                .font(.system(size: family == .systemSmall ? 30 : 40,
                               weight: .bold, design: .rounded).monospacedDigit())
                 .lineLimit(1)
                 .minimumScaleFactor(0.7)
@@ -903,6 +972,7 @@ struct PomodoroWidgetView: View {
             }
         }
         .buttonStyle(.borderedProminent)
+        .tint(inkColor)
         .accessibilityLabel(title)
     }
 }

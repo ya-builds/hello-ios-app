@@ -301,17 +301,8 @@ struct SeasonalThemeSettingsSection: View {
     @ObservedObject var points: RewardPointsStore
     var onChange: () -> Void = {}
 
-    var body: some View {
-        Section {
-            HStack {
-                Label("ポイント", systemImage: "star.circle.fill")
-                    .foregroundStyle(.orange)
-                Spacer()
-                Text("\(points.balance)")
-                    .font(.headline)
-                Text("済み1件で1、全部済みで追加2")
-                    .font(.caption).foregroundStyle(.secondary)
-            }
+    var seasonalDisclosure: some View {
+        DisclosureGroup("季節テーマ") {
             Picker("季節テーマ", selection: Binding(
                 get: { points.themeMode },
                 set: { value in
@@ -327,13 +318,21 @@ struct SeasonalThemeSettingsSection: View {
             ForEach(SeasonalThemeCatalog.all) { theme in
                 themeRow(theme)
             }
+        }
+    }
+
+    var specialBackgroundDisclosure: some View {
+        DisclosureGroup("特別背景") {
             ForEach(RewardPointsStore.specialBackgrounds, id: \.id) { background in
                 specialBackgroundRow(background)
             }
-        } header: {
-            Text("季節テーマとポイント")
-        } footer: {
-            Text("自動では季節とイベント期間に合わせて変わります。イベントテーマは期間中は誰でも使えて、選んだままなら期間が終わってもそのままです。他の季節テーマは\(PointPrices.theme)ポイントで解放できます。")
+        }
+    }
+
+    var body: some View {
+        Section {
+            seasonalDisclosure
+            specialBackgroundDisclosure
         }
     }
 

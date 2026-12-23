@@ -903,6 +903,7 @@ struct TaskRow: View {
     var isSimple: Bool = false
     var tagColors: [String: String] = [:]
     var onStart: (() -> Void)? = nil
+    var onComplete: (() -> Void)? = nil
 
     var body: some View {
         HStack(spacing: 12) {
@@ -953,6 +954,14 @@ struct TaskRow: View {
                 }
                 .buttonStyle(.borderless)
                 .accessibilityLabel("\(card.definition.text)を開始")
+            } else if card.isPending, card.occurrence.startedAt != nil, let onComplete {
+                Button { onComplete() } label: {
+                    Image(systemName: "checkmark.circle.fill")
+                        .font(.title3)
+                        .foregroundStyle(.green)
+                }
+                .buttonStyle(.borderless)
+                .accessibilityLabel("\(card.definition.text)を完了")
             }
             Image(systemName: "chevron.right")
                 .font(.caption.weight(.semibold))
@@ -969,6 +978,7 @@ struct TaskCard: View {
     let card: TaskCardData
     var tagColors: [String: String] = [:]
     var onStart: (() -> Void)? = nil
+    var onComplete: (() -> Void)? = nil
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -984,6 +994,13 @@ struct TaskCard: View {
                     }
                     .buttonStyle(.borderless)
                     .accessibilityLabel("\(card.definition.text)を開始")
+                } else if card.isPending, card.occurrence.startedAt != nil, let onComplete {
+                    Button { onComplete() } label: {
+                        Image(systemName: "checkmark.circle.fill")
+                            .foregroundStyle(.green)
+                    }
+                    .buttonStyle(.borderless)
+                    .accessibilityLabel("\(card.definition.text)を完了")
                 }
                 TaskStatusMark(card: card)
                     .font(.caption)
