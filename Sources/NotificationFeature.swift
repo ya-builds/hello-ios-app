@@ -22,6 +22,19 @@ enum RemainingNotificationScope: String, Codable, CaseIterable, Identifiable {
     }
 }
 
+enum RemainingNotificationIntervalMode: String, Codable, CaseIterable, Identifiable {
+    case fixed
+    case additive
+
+    var id: String { rawValue }
+    var label: String {
+        switch self {
+        case .fixed: return "等間隔"
+        case .additive: return "加算式"
+        }
+    }
+}
+
 enum RemainingNotificationStopMode: String, Codable, CaseIterable, Identifiable {
     case sameDay
     case untilStoppedOrCompleted
@@ -48,6 +61,9 @@ struct RemainingNotificationRule: Identifiable, Codable, Equatable {
     /// Nil means notify once for each chain. Otherwise this is the repeat
     /// interval in minutes (5...1440).
     var intervalMinutes: Int?
+    /// How the repeat interval grows. Optional so rules saved by older
+    /// versions (and older backups) decode as fixed-interval.
+    var intervalMode: RemainingNotificationIntervalMode? = nil
     /// Includes the first notification. Nil means no count limit.
     var maxCount: Int?
     /// End time for same-day rules, stored as minutes after midnight.
@@ -74,9 +90,12 @@ struct RemainingNotificationRule: Identifiable, Codable, Equatable {
         var parts: [String] = isTask ? [] : [timeText, scope.label]
         if !isTask, includeOptional { parts.append("任意サイト含む") }
         if let intervalMinutes {
-            parts.append(intervalMinutes >= 60 && intervalMinutes % 60 == 0
+            let intervalText = intervalMinutes >= 60 && intervalMinutes % 60 == 0
                 ? "\(intervalMinutes / 60)時間おき"
-                : "\(intervalMinutes)分おき")
+                : "\(intervalMinutes)分おき"
+            parts.append(effectiveIntervalMode == .additive
+                ? "\(intervalText)・加算式"
+                : intervalText)
         } else {
             parts.append("繰り返しなし")
         }
@@ -89,6 +108,85 @@ struct RemainingNotificationRule: Identifiable, Codable, Equatable {
             parts.append(endDate.formatted(.dateTime.month(.twoDigits).day(.twoDigits).hour(.twoDigits(amPM: .omitted)).minute(.twoDigits)) + "まで")
         }
         return parts.joined(separator: "・")
+    }
+
+    var effectiveIntervalMode: RemainingNotificationIntervalMode {
+        intervalMode ?? .fixed
+    }
+
+    /// The configured repeat interval in seconds, clamped to the
+    /// supported 5 minutes...24 hours range.
+    var repeatInterval: TimeInterval? {
+        intervalMinutes.map { TimeInterval(max(5, min(1440, $0)) * 60) }
+    }
+
+    /// Date of the checkpoint with the given zero-based index in a
+    /// chain whose first notification is at `start`. Fixed mode keeps
+    /// every gap at the configured interval; additive mode grows the
+    /// gaps by one interval each time (5 minutes, then 10, then 15,
+    /// ...), so checkpoint offsets are 0, 5, 15, 30, ... minutes.
+    func checkpointDate(start: Date, index: Int) -> Date? {
+        guard let interval = repeatInterval, index >= 0 else { return nil }
+        let offset: TimeInterval
+        switch effectiveIntervalMode {
+        case .fixed:
+            offset = interval * TimeInterval(index)
+        case .additive:
+            offset = interval * TimeInterval(index) * TimeInterval(index + 1) / 2
+        }
+        return start.addingTimeInterval(offset)
+    }
+
+    /// Gap between the checkpoint with the given zero-based index and
+    /// the next checkpoint.
+    func gapAfterCheckpoint(index: Int) -> TimeInterval? {
+        guard let interval = repeatInterval, index >= 0 else { return nil }
+        switch effectiveIntervalMode {
+        case .fixed:
+            return interval
+        case .additive:
+            return interval * TimeInterval(index + 1)
+        }
+    }
+
+    /// Number of checkpoints at or before `date` in a chain starting
+    /// at `start`. Zero when the chain has not started yet.
+    func checkpointCount(start: Date, through date: Date) -> Int {
+        guard start <= date else { return 0 }
+        guard let interval = repeatInterval else { return 1 }
+        let elapsed = date.timeIntervalSince(start)
+        var lastIndex: Int
+        switch effectiveIntervalMode {
+        case .fixed:
+            lastIndex = Int(elapsed / interval)
+        case .additive:
+            // Solve index * (index + 1) / 2 <= elapsed / interval.
+            lastIndex = Int(((-1 + (1 + 8 * elapsed / interval).squareRoot()) / 2).rounded(.down))
+        }
+        // Correct any floating-point error at exact boundaries.
+        while let next = checkpointDate(start: start, index: lastIndex + 1), next <= date {
+            lastIndex += 1
+        }
+        while lastIndex > 0, let current = checkpointDate(start: start, index: lastIndex), current > date {
+            lastIndex -= 1
+        }
+        return lastIndex + 1
+    }
+
+    static func == (lhs: RemainingNotificationRule, rhs: RemainingNotificationRule) -> Bool {
+        lhs.id == rhs.id
+            && lhs.tag == rhs.tag
+            && lhs.isEnabled == rhs.isEnabled
+            && lhs.hour == rhs.hour
+            && lhs.minute == rhs.minute
+            && lhs.scope == rhs.scope
+            && lhs.includeOptional == rhs.includeOptional
+            && lhs.intervalMinutes == rhs.intervalMinutes
+            && lhs.effectiveIntervalMode == rhs.effectiveIntervalMode
+            && lhs.maxCount == rhs.maxCount
+            && lhs.endTimeMinutes == rhs.endTimeMinutes
+            && lhs.endDate == rhs.endDate
+            && lhs.stopMode == rhs.stopMode
     }
 }
 
@@ -790,23 +888,20 @@ final class RemainingNotificationStore: ObservableObject {
                                 now: Date) -> (pastCount: Int, lastPast: Date?, next: Date?) {
         let maxCount = rule.maxCount ?? Int.max
         guard maxCount > 0, chainStart <= boundary else { return (0, nil, nil) }
-        guard let intervalMinutes = rule.intervalMinutes else {
+        guard rule.intervalMinutes != nil else {
             return chainStart <= now ? (1, chainStart, nil) : (0, nil, chainStart)
         }
-        let interval = TimeInterval(max(5, min(1440, intervalMinutes)) * 60)
         if chainStart > now {
             return (0, nil, chainStart)
         }
-        let elapsedSteps = Int(now.timeIntervalSince(chainStart) / interval)
-        var pastCount = elapsedSteps + 1
-        if pastCount > maxCount { pastCount = maxCount }
-        let lastPast = chainStart.addingTimeInterval(TimeInterval(max(0, pastCount - 1)) * interval)
+        let actualPastCount = rule.checkpointCount(start: chainStart, through: now)
+        let pastCount = min(actualPastCount, maxCount)
+        let lastPast = rule.checkpointDate(start: chainStart, index: max(0, pastCount - 1))
         var next: Date?
-        if pastCount < maxCount {
-            let candidate = chainStart.addingTimeInterval(TimeInterval(elapsedSteps + 1) * interval)
-            if candidate <= boundary {
-                next = candidate
-            }
+        if actualPastCount < maxCount,
+           let candidate = rule.checkpointDate(start: chainStart, index: actualPastCount),
+           candidate <= boundary {
+            next = candidate
         }
         return (pastCount, lastPast, next)
     }
@@ -1462,7 +1557,7 @@ final class RemainingNotificationStore: ObservableObject {
         scheduledDay: Date?,
         into result: inout [Candidate]
     ) {
-        let interval = rule.intervalMinutes.map { TimeInterval(max(5, min(1440, $0)) * 60) }
+        let interval = rule.repeatInterval
         let firstDate: Date?
         if let estimateMinutes {
             firstDate = startedAt.addingTimeInterval(TimeInterval(max(1, estimateMinutes) * 60))
@@ -1498,24 +1593,30 @@ final class RemainingNotificationStore: ObservableObject {
         if firstDate > now.addingTimeInterval(1) {
             var date = firstDate
             var count = 0
+            var index = 0
             while date <= boundary, count < maxCount, generated < limit {
                 result.append(makeCandidate(date: date, isFirst: generated == 0))
                 generated += 1
                 count += 1
-                guard let interval else { break }
-                date = date.addingTimeInterval(interval)
+                guard let gap = rule.gapAfterCheckpoint(index: index) else { break }
+                date = date.addingTimeInterval(gap)
+                index += 1
             }
             return
         }
 
-        // First check already past.
+        // First check already past (or due within a second, in which
+        // case the immediate check below stands in for it).
         var pastCount = 1
+        var nextIndex = 1
         var nextDate: Date?
-        if let interval {
-            pastCount = Int(now.timeIntervalSince(firstDate) / interval) + 1
-            if pastCount > maxCount { pastCount = maxCount }
-            let candidate = firstDate.addingTimeInterval(TimeInterval(pastCount) * interval)
-            if pastCount < maxCount, candidate <= boundary {
+        if interval != nil {
+            let actualPastCount = rule.checkpointCount(start: firstDate, through: now)
+            pastCount = min(max(actualPastCount, 1), maxCount)
+            nextIndex = max(actualPastCount, 1)
+            if nextIndex < maxCount,
+               let candidate = rule.checkpointDate(start: firstDate, index: nextIndex),
+               candidate <= boundary {
                 nextDate = candidate
             }
         }
@@ -1526,13 +1627,16 @@ final class RemainingNotificationStore: ObservableObject {
                 date: now.addingTimeInterval(2), isFirst: true, immediateKey: immediateKey))
             generated += 1
         }
-        if let interval, var date = nextDate {
+        if var date = nextDate {
             var count = pastCount
+            var index = nextIndex
             while date <= boundary, count < maxCount, generated < limit {
                 result.append(makeCandidate(date: date, isFirst: generated == 0))
                 generated += 1
                 count += 1
-                date = date.addingTimeInterval(interval)
+                guard let gap = rule.gapAfterCheckpoint(index: index) else { break }
+                date = date.addingTimeInterval(gap)
+                index += 1
             }
         }
     }
@@ -1569,7 +1673,14 @@ final class RemainingNotificationStore: ObservableObject {
         for cluster in mergedClusters {
             guard let first = cluster.first else { continue }
             var rule = first.rule
-            rule.intervalMinutes = cluster.compactMap(\.rule.intervalMinutes).min()
+            if let shortest = cluster.filter({ $0.rule.intervalMinutes != nil })
+                .min(by: { ($0.rule.intervalMinutes ?? .max) < ($1.rule.intervalMinutes ?? .max) }) {
+                rule.intervalMinutes = shortest.rule.intervalMinutes
+                rule.intervalMode = shortest.rule.intervalMode
+            } else {
+                rule.intervalMinutes = nil
+                rule.intervalMode = nil
+            }
             aggregates.append(Candidate(
                 rule: rule,
                 chainStart: cluster.map(\.chainStart).min() ?? first.chainStart,
@@ -1649,7 +1760,7 @@ final class RemainingNotificationStore: ObservableObject {
             // repeats and the maximum count are measured from here.
             var count = 0
             var date = immediateDate
-            let interval = rule.intervalMinutes.map { TimeInterval(max(5, min(1440, $0)) * 60) }
+            var index = 0
             var generated = 0
             while date <= boundary, count < maxCount, generated < perChainLimit {
                 result.append(Candidate(
@@ -1669,25 +1780,31 @@ final class RemainingNotificationStore: ObservableObject {
                 ))
                 generated += 1
                 count += 1
-                guard let interval else { break }
-                date = date.addingTimeInterval(interval)
+                guard let gap = rule.gapAfterCheckpoint(index: index) else { break }
+                date = date.addingTimeInterval(gap)
+                index += 1
             }
             return
         }
-        if let intervalMinutes = rule.intervalMinutes {
-            let interval = TimeInterval(max(5, min(1440, intervalMinutes)) * 60)
-            var date = scheduleStart ?? chainStart
+        if rule.intervalMinutes != nil {
+            let start = scheduleStart ?? chainStart
+            var date = start
             var count = initialCount ?? 0
+            var index = 0
             if date <= threshold {
                 // Skip repetitions that are already in the past. When the
                 // caller supplies initialCount, it has already decided how
                 // many of those checkpoints count: checkpoints that passed
-                // while nothing remained do not consume the maximum.
-                let steps = Int((threshold.timeIntervalSince(date) / interval).rounded(.down)) + 1
+                // while nothing remained do not consume the maximum. The
+                // checkpoint index still follows the schedule from the
+                // chain start, so additive gaps keep growing.
+                let steps = rule.checkpointCount(start: start, through: threshold)
                 if initialCount == nil {
                     count += steps
                 }
-                date = date.addingTimeInterval(TimeInterval(steps) * interval)
+                index = steps
+                guard let nextDate = rule.checkpointDate(start: start, index: index) else { return }
+                date = nextDate
             }
             var generated = 0
             while date <= boundary, count < maxCount, generated < perChainLimit {
@@ -1708,7 +1825,9 @@ final class RemainingNotificationStore: ObservableObject {
                 ))
                 generated += 1
                 count += 1
-                date = date.addingTimeInterval(interval)
+                guard let gap = rule.gapAfterCheckpoint(index: index) else { break }
+                date = date.addingTimeInterval(gap)
+                index += 1
             }
         } else if (initialCount ?? 0) < maxCount, (scheduleStart ?? chainStart) > threshold, (scheduleStart ?? chainStart) <= boundary {
             result.append(Candidate(
@@ -2299,6 +2418,7 @@ struct RemainingNotificationRuleEditView: View {
     @State private var repeats: Bool
     @State private var intervalPreset: Int
     @State private var customIntervalText: String
+    @State private var intervalMode: RemainingNotificationIntervalMode
     @State private var stopMode: RemainingNotificationStopMode
     @State private var hasMaxCount: Bool
     @State private var maxCountText: String
@@ -2331,6 +2451,7 @@ struct RemainingNotificationRuleEditView: View {
         let interval = rule?.intervalMinutes ?? 30
         _intervalPreset = State(initialValue: [15, 30, 60, 120].contains(interval) ? interval : 0)
         _customIntervalText = State(initialValue: String(interval))
+        _intervalMode = State(initialValue: rule?.effectiveIntervalMode ?? .fixed)
         _stopMode = State(initialValue: rule?.stopMode ?? .sameDay)
         _hasMaxCount = State(initialValue: rule?.maxCount != nil)
         _maxCountText = State(initialValue: String(rule?.maxCount ?? 3))
@@ -2395,6 +2516,17 @@ struct RemainingNotificationRuleEditView: View {
                                 Text("分")
                                     .foregroundStyle(.secondary)
                             }
+                        }
+                        Picker("間隔の方式", selection: $intervalMode) {
+                            ForEach(RemainingNotificationIntervalMode.allCases) { value in
+                                Text(value.label).tag(value)
+                            }
+                        }
+                        .tint(.primary)
+                        if intervalMode == .additive {
+                            Text("間隔が少しずつ伸びます。5分なら、5分後、次は10分後、その次は15分後…と通知します。")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
                         }
                     }
                     Picker("止め方", selection: $stopMode) {
@@ -2513,6 +2645,7 @@ struct RemainingNotificationRuleEditView: View {
         rule.scope = scope
         rule.includeOptional = includeOptional
         rule.intervalMinutes = interval
+        rule.intervalMode = interval == nil ? nil : intervalMode
         rule.maxCount = maxCount
         rule.stopMode = stopMode
         if stopMode == .sameDay {
