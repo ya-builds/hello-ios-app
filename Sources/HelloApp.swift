@@ -8,7 +8,29 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
         WatchSyncManager.shared.activate()
         RemainingNotificationActionHandler.registerCategories()
         UNUserNotificationCenter.current().delegate = self
+        application.shortcutItems = [
+            UIApplicationShortcutItem(type: "todayRemaining", localizedTitle: "今日の残り", localizedSubtitle: nil, icon: UIApplicationShortcutIcon(systemImageName: "pawprint.fill")),
+            UIApplicationShortcutItem(type: "addTask", localizedTitle: "タスクを追加", localizedSubtitle: nil, icon: UIApplicationShortcutIcon(systemImageName: "checklist")),
+            UIApplicationShortcutItem(type: "addSite", localizedTitle: "サイトを追加", localizedSubtitle: nil, icon: UIApplicationShortcutIcon(systemImageName: "link")),
+            UIApplicationShortcutItem(type: "refreshAll", localizedTitle: "全更新", localizedSubtitle: nil, icon: UIApplicationShortcutIcon(systemImageName: "arrow.clockwise"))
+        ]
+        if let shortcutItem = launchOptions?[.shortcutItem] as? UIApplicationShortcutItem {
+            handleShortcut(shortcutItem)
+            return false
+        }
         return true
+    }
+
+    func application(_ application: UIApplication, performActionFor shortcutItem: UIApplicationShortcutItem, completionHandler: @escaping (Bool) -> Void) {
+        handleShortcut(shortcutItem)
+        completionHandler(true)
+    }
+
+    private func handleShortcut(_ shortcutItem: UIApplicationShortcutItem) {
+        let defaults = UserDefaults.standard
+        defaults.set(shortcutItem.type, forKey: "pocketLink.pendingIntentAction")
+        defaults.set("", forKey: "pocketLink.pendingIntentValue")
+        NotificationCenter.default.post(name: Notification.Name("pocketLink.pendingIntentAction"), object: nil)
     }
 
     func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent notification: UNNotification) async -> UNNotificationPresentationOptions {

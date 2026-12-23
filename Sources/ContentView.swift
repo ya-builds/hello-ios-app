@@ -895,6 +895,7 @@ struct ContentView: View {
     /// area can let taps through where a card is underneath.
     @State private var cardFrames: [CGRect] = []
     @State private var savedPageDeleteItem: LinkItem?
+    @State private var showingTodayRemainingOnly = false
 
     private var displayMode: DisplayMode {
         DisplayMode(rawValue: displayModeRaw) ?? .list
@@ -935,6 +936,10 @@ struct ContentView: View {
         default:
             sorted = filtered
         }
+        if showingTodayRemainingOnly {
+            let targetIDs = Set(badgeTargetItems.map(\.id))
+            return sorted.filter { targetIDs.contains($0.id) && !$0.isDoneToday && !$0.isSkippedToday }
+        }
         if hideDoneToday && !showHiddenToday {
             return sorted.filter { !$0.isDoneToday && !$0.isSkippedToday }
         }
@@ -944,7 +949,10 @@ struct ContentView: View {
 
     private var visibleTaskCards: [TaskCardData] {
         let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let targetIDs = showingTodayRemainingOnly ? Set(badgeTargetTaskCards.map(\.id)) : nil
         return taskStore.visibleCards().filter { card in
+            (targetIDs?.contains(card.id) ?? true) &&
+            (!showingTodayRemainingOnly || card.isPending) &&
             !showUntaggedOnly &&
             selectedTags.isSubset(of: [card.definition.tag]) &&
             (query.isEmpty ||
@@ -1031,6 +1039,21 @@ struct ContentView: View {
                 VStack(spacing: 0) {
                 bearProgressBar
                 categoryBar
+                if showingTodayRemainingOnly {
+                    Button {
+                        showingTodayRemainingOnly = false
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "pawprint.fill")
+                            Text("今日の残りだけ表示中")
+                            Image(systemName: "xmark.circle.fill")
+                        }
+                        .font(.caption.weight(.semibold))
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .padding(.vertical, 2)
+                }
                 hiddenTodayChip
                 if !checkAllIDs.isEmpty && !browserSession.checkingIDs.isDisjoint(with: checkAllIDs) {
                     Text("確認中 \(checkAllIDs.count - browserSession.checkingIDs.intersection(checkAllIDs).count)/\(checkAllIDs.count)")
@@ -5178,11 +5201,24 @@ struct ContentView: View {
             browsingItem = nil
             searchText = ""
             selectedTags = value.isEmpty || value == "すべて" ? [] : [value]
-        case "refresh":
+        case "refresh", "refreshAll":
             browsingItem = nil
             searchText = ""
             selectedTags = value.isEmpty || value == "すべて" ? [] : [value]
+            showingTodayRemainingOnly = false
             requestCheckAll()
+        case "todayRemaining":
+            browsingItem = nil
+            searchText = ""
+            selectedTags = []
+            showUntaggedOnly = false
+            showingTodayRemainingOnly = true
+        case "addTask":
+            browsingItem = nil
+            showingAddTask = true
+        case "addSite":
+            browsingItem = nil
+            showingAdd = true
         default:
             break
         }
@@ -5472,6 +5508,7 @@ struct ShareSheet: UIViewControllerRepresentable {
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("6.34", ["長押しメニューを追加しました。"]),
         ("6.33", ["ウィジェットと季節テーマを追加しました。"]),
         ("6.32", ["設定の書き出しファイル名を見直しました。"]),
         ("6.31", ["週の報告と書き出し・読み込みを見直しました。"]),
