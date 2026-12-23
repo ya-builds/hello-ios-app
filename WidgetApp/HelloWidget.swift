@@ -183,6 +183,33 @@ struct HelloWidgetActionIntent: AppIntent {
     }
 }
 
+// MARK: - Inline date
+
+/// "12/24(水)" for the lock-screen inline widget, which sits where
+/// iOS normally shows the date, so the date stays visible.
+private func inlineDateText(for date: Date) -> String {
+    let formatter = DateFormatter()
+    formatter.locale = Locale(identifier: "ja_JP")
+    formatter.dateFormat = "M/d"
+    let weekdays = ["日", "月", "火", "水", "木", "金", "土"]
+    let weekday = Calendar.current.component(.weekday, from: date)
+    return "\(formatter.string(from: date))(\(weekdays[weekday - 1]))"
+}
+
+/// Midnights up to `limit`, so an inline widget's date rolls over at
+/// midnight even when the logical day starts later (e.g. 5:00).
+private func midnights(after now: Date, upTo limit: Date) -> [Date] {
+    var result: [Date] = []
+    var day = Calendar.current.startOfDay(for: now)
+    while result.count < 8 {
+        guard let next = Calendar.current.date(byAdding: .day, value: 1, to: day) else { break }
+        if next > limit { break }
+        result.append(next)
+        day = next
+    }
+    return result
+}
+
 // MARK: - Timeline
 
 struct HelloWidgetEntry: TimelineEntry {
@@ -211,12 +238,13 @@ struct HelloWidgetProvider: AppIntentTimelineProvider {
             // even if the app is not opened in between.
             dates += snapshot.days.map(\.validFrom).filter { $0 > now }
         }
-        let entries = dates.sorted().map {
-            HelloWidgetEntry(date: $0, snapshot: snapshot, configuration: configuration)
-        }
         let refresh = snapshot?.days.last.map {
             Calendar.current.date(byAdding: .day, value: 1, to: $0.validFrom) ?? now.addingTimeInterval(3600)
         } ?? now.addingTimeInterval(3600)
+        dates += midnights(after: now, upTo: refresh)
+        let entries = Array(Set(dates)).sorted().map {
+            HelloWidgetEntry(date: $0, snapshot: snapshot, configuration: configuration)
+        }
         return Timeline(entries: entries, policy: .after(max(refresh, now.addingTimeInterval(900))))
     }
 }
@@ -403,7 +431,9 @@ struct HelloWidgetView: View {
                 if config.tagDeleted {
                     Spacer()
                 } else if entry.snapshot == nil {
-                    Text("アプリを開いてください")
+                    Text(PhoneWidgetStore.isAppGroupAvailable
+                         ? "アプリを開いてください"
+                         : "共有設定が使えません")
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(Color(hex: theme.inkHex))
                     Spacer()
@@ -446,11 +476,12 @@ struct HelloWidgetView: View {
             VStack(alignment: .leading, spacing: 1) {
                 Text(item.title)
                     .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(Color(hex: theme.inkHex))
                     .lineLimit(1)
                 if !item.memo.isEmpty {
                     Text(item.memo)
                         .font(.caption2)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(Color(hex: theme.inkHex).opacity(0.65))
                         .lineLimit(1)
                 }
             }
@@ -590,9 +621,12 @@ struct HelloWidgetView: View {
     }
 
     private func inlineView(count: Int) -> some View {
-        Label(config.tagDeleted ? "毎日ちょっとずつ" : "\(config.tag) あと\(count)件",
-              systemImage: "pawprint.fill")
-            .accessibilityLabel("\(config.tag)の残り\(count)件")
+        let dateText = inlineDateText(for: entry.date)
+        return Label(config.tagDeleted ? dateText : "\(dateText) \(config.tag) あと\(count)件",
+                     systemImage: "pawprint.fill")
+            .accessibilityLabel(config.tagDeleted
+                                ? dateText
+                                : "\(dateText)、\(config.tag)の残り\(count)件")
     }
 }
 
@@ -601,15 +635,12 @@ struct HelloWidgetView: View {
 struct WidgetSeasonalBackground: View {
     let theme: SeasonalThemeDefinition
     var specialBackgroundID: String = "standard"
-    @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
         GeometryReader { geo in
             ZStack {
                 LinearGradient(
-                    colors: theme.backgroundHex.map {
-                        Color(hex: $0).opacity(colorScheme == .dark ? 0.45 : 1)
-                    },
+                    colors: theme.backgroundHex.map { Color(hex: $0) },
                     startPoint: .topLeading, endPoint: .bottomTrailing
                 )
                 ForEach(0..<(specialBackgroundID == "standard" ? 12 : 24), id: \.self) { index in
@@ -703,7 +734,7 @@ struct WidgetCharacterFace: View {
                 .frame(width: size * 0.18, height: size * 0.13)
                 .offset(x: size * 0.32, y: size * 0.14)
         }
-        .frame(width: size, height: size)
+        .frame(width: size * 1.12, height: size * 1.08)
         .accessibilityHidden(true)
     }
 }
@@ -765,6 +796,7 @@ struct PomodoroWidgetEntry: TimelineEntry {
     var settings: PomodoroSettings
     var state: PomodoroState
     var snapshot: PhoneWidgetSnapshot? = nil
+    var isAppGroupAvailable: Bool = true
 }
 
 struct PomodoroWidgetProvider: TimelineProvider {
@@ -783,14 +815,25 @@ struct PomodoroWidgetProvider: TimelineProvider {
         if let endsAt = state.endsAt, state.pausedRemainingSeconds == nil, endsAt > now {
             entries.append(makeEntry(at: endsAt))
         }
-        completion(Timeline(entries: entries, policy: .never))
+        // Roll the inline date over at midnight.
+        let midnight = Calendar.current.date(
+            byAdding: .day, value: 1,
+            to: Calendar.current.startOfDay(for: now)) ?? now.addingTimeInterval(3600)
+        if entries.last.map({ $0.date < midnight }) ?? true {
+            entries.append(makeEntry(at: midnight))
+        }
+        completion(Timeline(entries: entries, policy: .after(midnight)))
     }
 
     private func makeEntry(at date: Date) -> PomodoroWidgetEntry {
         let settings = PomodoroStore.loadSettings()
-        let state = PomodoroStore.loadEffectiveState(at: date)
+        // Do not persist here: entries are also built for future dates
+        // (phase end, midnight), and persisting their effective state
+        // would finish the timer early in the app.
+        let state = PomodoroStore.loadState().effective(at: date)
         return PomodoroWidgetEntry(date: date, settings: settings, state: state,
-                                   snapshot: PhoneWidgetStore.loadSnapshot())
+                                   snapshot: PhoneWidgetStore.loadSnapshot(),
+                                   isAppGroupAvailable: PomodoroStore.isAppGroupAvailable)
     }
 }
 
@@ -844,9 +887,17 @@ struct PomodoroWidgetView: View {
 
     var body: some View {
         Group {
+            if !entry.isAppGroupAvailable {
+                Text(family == .accessoryInline || family == .accessoryCircular
+                     ? "共有不可"
+                     : "共有設定が使えません")
+                    .font(.caption.weight(.bold))
+                    .multilineTextAlignment(.center)
+                    .padding(8)
+            } else {
             switch family {
             case .accessoryInline:
-                Text("ポモドーロ \(state.phase.label) \(remainingText)")
+                Text("\(inlineDateText(for: entry.date)) \(state.phase.label) \(remainingText)")
             case .accessoryCircular:
                 ZStack {
                     AccessoryWidgetBackground()
@@ -867,42 +918,78 @@ struct PomodoroWidgetView: View {
                         Text(remainingText)
                             .font(.title3.monospacedDigit().weight(.bold))
                     }
-                    Spacer()
+                    Spacer(minLength: 4)
                     actionButtons(compact: true)
+                        .frame(width: 92)
                 }
             default:
-                HStack(spacing: family == .systemSmall ? 6 : 10) {
-                    if showsCharacter {
-                        WidgetCharacterFace(
-                            characterID: entry.snapshot?.characterID ?? "bear",
-                            sleeping: state.phase.isBreak,
-                            size: family == .systemSmall ? 46 : 64,
-                            accent: appColor
-                        )
-                    }
-                    VStack(alignment: .leading, spacing: family == .systemSmall ? 5 : 8) {
-                        HStack(spacing: 5) {
-                            Image(systemName: theme.symbol)
-                                .foregroundStyle(appColor)
-                            Text(state.phase.label)
-                                .font(.headline)
-                                .lineLimit(1)
-                            Spacer(minLength: 2)
-                            if state.completedFocusCount > 0 {
-                                Text("\(state.completedFocusCount)回")
-                                    .font(.caption.weight(.bold))
-                                    .foregroundStyle(inkColor.opacity(0.72))
+                Group {
+                    if family == .systemSmall {
+                        VStack(alignment: .leading, spacing: 6) {
+                            HStack(spacing: 6) {
+                                if showsCharacter {
+                                    WidgetCharacterFace(
+                                        characterID: entry.snapshot?.characterID ?? "bear",
+                                        sleeping: state.phase.isBreak,
+                                        size: 38,
+                                        accent: appColor
+                                    )
+                                }
+                                VStack(alignment: .leading, spacing: 1) {
+                                    HStack(spacing: 4) {
+                                        Image(systemName: theme.symbol)
+                                            .foregroundStyle(appColor)
+                                        Text(state.phase.label)
+                                            .font(.subheadline.weight(.bold))
+                                            .lineLimit(1)
+                                        if state.completedFocusCount > 0 {
+                                            Text("\(state.completedFocusCount)回")
+                                                .font(.caption2.weight(.bold))
+                                                .foregroundStyle(inkColor.opacity(0.72))
+                                        }
+                                    }
+                                    remainingView
+                                }
+                                .frame(maxWidth: .infinity, alignment: .leading)
                             }
+                            actionButtons(compact: true)
                         }
-                        remainingView
-                        actionButtons(compact: family == .systemSmall)
+                    } else {
+                        HStack(spacing: 10) {
+                            if showsCharacter {
+                                WidgetCharacterFace(
+                                    characterID: entry.snapshot?.characterID ?? "bear",
+                                    sleeping: state.phase.isBreak,
+                                    size: 64,
+                                    accent: appColor
+                                )
+                            }
+                            VStack(alignment: .leading, spacing: 8) {
+                                HStack(spacing: 5) {
+                                    Image(systemName: theme.symbol)
+                                        .foregroundStyle(appColor)
+                                    Text(state.phase.label)
+                                        .font(.headline)
+                                        .lineLimit(1)
+                                    Spacer(minLength: 2)
+                                    if state.completedFocusCount > 0 {
+                                        Text("\(state.completedFocusCount)回")
+                                            .font(.caption.weight(.bold))
+                                            .foregroundStyle(inkColor.opacity(0.72))
+                                    }
+                                }
+                                remainingView
+                                actionButtons(compact: false)
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        }
                     }
-                    .frame(maxWidth: .infinity, alignment: .leading)
                 }
-                .padding(family == .systemSmall ? 8 : 10)
+                .padding(family == .systemSmall ? 10 : 12)
                 .background(Color.white.opacity(0.88), in: RoundedRectangle(cornerRadius: 18))
                 .overlay(RoundedRectangle(cornerRadius: 18).stroke(appColor.opacity(0.45), lineWidth: 1.5))
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+            }
             }
         }
         .foregroundStyle(isAccessory ? Color.primary : inkColor)
@@ -968,19 +1055,21 @@ struct PomodoroWidgetView: View {
 
     private func intentButton(action: String, title: String, icon: String, compact: Bool) -> some View {
         Button(intent: PomodoroWidgetIntent(action: action)) {
-            if compact {
+            HStack(spacing: 4) {
                 Image(systemName: icon)
                     .font(.caption.weight(.bold))
-                    .frame(width: 34, height: 30)
-            } else {
-                Label(title, systemImage: icon)
-                    .font(.subheadline.weight(.bold))
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 7)
+                Text(title)
+                    .font(compact ? .caption.weight(.bold) : .subheadline.weight(.bold))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
             }
+            .foregroundStyle(Color.white)
+            .frame(maxWidth: .infinity)
+            .frame(height: compact ? 32 : 36)
+            .background(inkColor, in: Capsule())
+            .contentShape(Capsule())
         }
-        .buttonStyle(.borderedProminent)
-        .tint(inkColor)
+        .buttonStyle(.plain)
         .accessibilityLabel(title)
     }
 }

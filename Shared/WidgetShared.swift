@@ -192,9 +192,39 @@ struct PhoneWidgetConfirmation: Codable, Equatable {
     var createdAt: Date
 }
 
+/// The one App Group shared by the iPhone app and its widget
+/// extension. Availability is checked through the group container:
+/// `UserDefaults(suiteName:)` alone can return an object even when
+/// the signed profile does not actually grant the group (for example
+/// SideStore's "Use Main Profile"), and writing to it would silently
+/// land in a container the other process cannot see. When the group
+/// is unavailable every store below reads empty and writes nothing,
+/// so the failure is visible instead of splitting the data.
+enum PhoneWidgetAppGroup {
+    static let id = "group.com.example.helloapp.widget"
+
+    static var isAvailable: Bool {
+        FileManager.default.containerURL(
+            forSecurityApplicationGroupIdentifier: id) != nil
+            && UserDefaults(suiteName: id) != nil
+    }
+
+    static var defaults: UserDefaults? {
+        guard isAvailable else { return nil }
+        return UserDefaults(suiteName: id)
+    }
+
+    static var diagnosticText: String {
+        isAvailable
+            ? "ウィジェット共有: 使用できます（\(id)）"
+            : "ウィジェット共有: 使用できません（\(id)）。署名プロファイルにApp Groupが含まれていない可能性があります。"
+    }
+}
+
 /// Storage shared between the iPhone app and its widget extension.
 enum PhoneWidgetStore {
-    static let appGroupID = "group.com.example.helloapp.widget"
+    static let appGroupID = PhoneWidgetAppGroup.id
+    static var isAppGroupAvailable: Bool { PhoneWidgetAppGroup.isAvailable }
 
     private static let snapshotKey = "phoneWidget.snapshot.v1"
     private static let pendingActionsKey = "phoneWidget.pendingActions.v1"
@@ -203,29 +233,35 @@ enum PhoneWidgetStore {
     private static let confirmationKey = "phoneWidget.confirmation.v1"
     private static let processedActionIDsKey = "phoneWidget.processedActionIDs.v1"
 
-    private static var defaults: UserDefaults {
-        UserDefaults(suiteName: appGroupID) ?? .standard
+    private static var defaults: UserDefaults? {
+        PhoneWidgetAppGroup.defaults
     }
 
     // Snapshot
 
     static func loadSnapshot() -> PhoneWidgetSnapshot? {
-        guard let data = defaults.data(forKey: snapshotKey) else { return nil }
+        guard let data = defaults?.data(forKey: snapshotKey) else { return nil }
         return try? JSONDecoder().decode(PhoneWidgetSnapshot.self, from: data)
     }
 
     static func saveSnapshot(_ snapshot: PhoneWidgetSnapshot) {
+        // Never let an older snapshot overwrite a newer one.
+        if let existing = loadSnapshot(),
+           existing.generatedAt > snapshot.generatedAt {
+            return
+        }
         if let data = try? JSONEncoder().encode(snapshot) {
-            defaults.set(data, forKey: snapshotKey)
+            defaults?.set(data, forKey: snapshotKey)
         }
         pruneActedEntries(for: snapshot)
         pruneStartedEntries(for: snapshot)
+        defaults?.synchronize()
     }
 
     // Pending actions (widget -> app)
 
     static func loadPendingActions() -> [PhoneWidgetAction] {
-        guard let data = defaults.data(forKey: pendingActionsKey),
+        guard let data = defaults?.data(forKey: pendingActionsKey),
               let decoded = try? JSONDecoder().decode([PhoneWidgetAction].self, from: data) else {
             return []
         }
@@ -237,7 +273,8 @@ enum PhoneWidgetStore {
         guard !pending.contains(where: { $0.id == action.id }) else { return }
         pending.append(action)
         if let data = try? JSONEncoder().encode(pending) {
-            defaults.set(data, forKey: pendingActionsKey)
+            defaults?.set(data, forKey: pendingActionsKey)
+            defaults?.synchronize()
         }
         if action.action == "start" {
             markStarted(entryID: action.entryID, logicalDay: action.logicalDay, at: action.createdAt)
@@ -251,8 +288,8 @@ enum PhoneWidgetStore {
     static func drainPendingActions() -> [PhoneWidgetAction] {
         let pending = loadPendingActions()
         guard !pending.isEmpty else { return [] }
-        defaults.removeObject(forKey: pendingActionsKey)
-        var processed = defaults.stringArray(forKey: processedActionIDsKey) ?? []
+        defaults?.removeObject(forKey: pendingActionsKey)
+        var processed = defaults?.stringArray(forKey: processedActionIDsKey) ?? []
         var fresh: [PhoneWidgetAction] = []
         for action in pending where !processed.contains(action.id.uuidString) {
             processed.append(action.id.uuidString)
@@ -261,7 +298,7 @@ enum PhoneWidgetStore {
         if processed.count > 200 {
             processed.removeFirst(processed.count - 200)
         }
-        defaults.set(processed, forKey: processedActionIDsKey)
+        defaults?.set(processed, forKey: processedActionIDsKey)
         return fresh
     }
 
@@ -272,7 +309,7 @@ enum PhoneWidgetStore {
     }
 
     static func loadActedEntries() -> [String: Date] {
-        guard let data = defaults.data(forKey: actedKey),
+        guard let data = defaults?.data(forKey: actedKey),
               let decoded = try? JSONDecoder().decode([String: Date].self, from: data) else {
             return [:]
         }
@@ -281,7 +318,7 @@ enum PhoneWidgetStore {
 
     private static func saveActedEntries(_ acted: [String: Date]) {
         if let data = try? JSONEncoder().encode(acted) {
-            defaults.set(data, forKey: actedKey)
+            defaults?.set(data, forKey: actedKey)
         }
     }
 
@@ -306,7 +343,7 @@ enum PhoneWidgetStore {
     // Optimistically started entries (kept visible, unlike done/skip)
 
     static func loadStartedEntries() -> [String: Date] {
-        guard let data = defaults.data(forKey: startedKey),
+        guard let data = defaults?.data(forKey: startedKey),
               let decoded = try? JSONDecoder().decode([String: Date].self, from: data) else {
             return [:]
         }
@@ -315,7 +352,7 @@ enum PhoneWidgetStore {
 
     private static func saveStartedEntries(_ started: [String: Date]) {
         if let data = try? JSONEncoder().encode(started) {
-            defaults.set(data, forKey: startedKey)
+            defaults?.set(data, forKey: startedKey)
         }
     }
 
@@ -370,7 +407,7 @@ enum PhoneWidgetStore {
     // Two-step confirmation state
 
     static func loadConfirmation() -> PhoneWidgetConfirmation? {
-        guard let data = defaults.data(forKey: confirmationKey),
+        guard let data = defaults?.data(forKey: confirmationKey),
               let decoded = try? JSONDecoder().decode(PhoneWidgetConfirmation.self, from: data) else {
             return nil
         }
@@ -381,9 +418,9 @@ enum PhoneWidgetStore {
 
     static func saveConfirmation(_ confirmation: PhoneWidgetConfirmation?) {
         if let confirmation, let data = try? JSONEncoder().encode(confirmation) {
-            defaults.set(data, forKey: confirmationKey)
+            defaults?.set(data, forKey: confirmationKey)
         } else {
-            defaults.removeObject(forKey: confirmationKey)
+            defaults?.removeObject(forKey: confirmationKey)
         }
     }
 }

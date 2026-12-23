@@ -1220,7 +1220,7 @@ struct TaskCard: View {
         .padding(14)
         .background((colorScheme == .dark
                         ? Color(red: 0.17, green: 0.16, blue: 0.21)
-                        : Color(red: 1.0, green: 0.98, blue: 0.93)).opacity(colorScheme == .dark ? 0.88 : 0.86),
+                        : Color(red: 1.0, green: 0.98, blue: 0.93)).opacity(colorScheme == .dark ? 0.94 : 0.92),
                     in: RoundedRectangle(cornerRadius: 18))
         .shadow(color: Color.brown.opacity(0.15), radius: 4, y: 2)
         .opacity(card.isPending ? 1 : 0.5)

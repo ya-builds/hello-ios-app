@@ -2477,7 +2477,7 @@ struct ContentView: View {
     /// remaining notifications use the rest, and the existing scheduler is
     /// then capped to whatever capacity remains.
     private func refreshNotifications(requestPermission: Bool = false, firstLaunch: Bool = false) {
-        UserDefaults(suiteName: "group.com.example.helloapp.widget")?
+        PhoneWidgetAppGroup.defaults?
             .set(notificationStore.masterEnabled, forKey: "notification.enabled.v1")
         PomodoroStore.schedulePhaseEndNotification(for: PomodoroStore.loadEffectiveState())
         publishWatchSnapshot()
@@ -2775,7 +2775,6 @@ struct ContentView: View {
             }
         } label: {
             HStack(spacing: 8) {
-                Text("テーマカラー").foregroundStyle(.primary)
                 Spacer()
                 Circle().fill(themeColor).frame(width: 16, height: 16)
                 Text(shortOptionTitle(Self.themeColorOptions.first { $0.id == themeColorRaw }?.title ?? "ティール"))
@@ -2806,7 +2805,6 @@ struct ContentView: View {
             }
         } label: {
             HStack(spacing: 8) {
-                Text("フォント").foregroundStyle(.primary)
                 Spacer()
                 Text(shortOptionTitle(Self.fontOptions.first { $0.id == fontStyleRaw }?.title ?? "標準"))
                     .foregroundStyle(.secondary)
@@ -2843,7 +2841,6 @@ struct ContentView: View {
             }
         } label: {
             HStack(spacing: 8) {
-                Text("アイコン").foregroundStyle(.primary)
                 Spacer()
                 IconPreviewView(iconName: current.iconName, size: 28, locked: false)
                 Text(current.title).foregroundStyle(.secondary)
@@ -4090,11 +4087,11 @@ struct ContentView: View {
                 .background(cardFrameReporter)
                 .listRowBackground(
                     RoundedRectangle(cornerRadius: 14)
-                        .fill((isDarkAppearance ? Color(red: 0.17, green: 0.16, blue: 0.21) : Color(red: 1.0, green: 0.98, blue: 0.93)).opacity(showsCharacterBackground ? (isDarkAppearance ? 0.86 : 0.82) : 0))
+                        .fill((isDarkAppearance ? Color(red: 0.17, green: 0.16, blue: 0.21) : Color(red: 1.0, green: 0.98, blue: 0.93)).opacity(isDarkAppearance ? 0.92 : 0.90))
                         .padding(.horizontal, 6)
                         .padding(.vertical, 3)
                 )
-                .listRowSeparator(showsCharacterBackground ? .hidden : .automatic)
+                .listRowSeparator(.hidden)
                 .listRowInsets(EdgeInsets(top: 3, leading: 14, bottom: 3, trailing: 14))
             }
             .onMove { offsets, destination in
@@ -4139,7 +4136,13 @@ struct ContentView: View {
                         }
                     }
                 }
-                .listRowBackground(Color.clear)
+                .listRowBackground(
+                    RoundedRectangle(cornerRadius: 14)
+                        .fill((isDarkAppearance ? Color(red: 0.17, green: 0.16, blue: 0.21) : Color(red: 1.0, green: 0.98, blue: 0.93)).opacity(isDarkAppearance ? 0.92 : 0.90))
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 3)
+                )
+                .listRowSeparator(.hidden)
             }
             Color.clear
                 .frame(height: 420)
@@ -6000,6 +6003,7 @@ struct ShareSheet: UIViewControllerRepresentable {
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("6.42", ["表示とウィジェットを見直しました。"]),
         ("6.41", ["タスクの一時停止を追加しました。"]),
         ("6.40", ["一覧と再生を見直しました。"]),
         ("6.39", ["インストール方法を見直しました。"]),
@@ -7405,7 +7409,7 @@ struct LinkCard: View {
         }
         .frame(maxWidth: .infinity, minHeight: isSimple ? 92 : 132, alignment: .leading)
         .padding(14)
-        .background((colorScheme == .dark ? Color(red: 0.17, green: 0.16, blue: 0.21) : Color(red: 1.0, green: 0.98, blue: 0.93)).opacity(colorScheme == .dark ? 0.88 : 0.86), in: RoundedRectangle(cornerRadius: 18))
+        .background((colorScheme == .dark ? Color(red: 0.17, green: 0.16, blue: 0.21) : Color(red: 1.0, green: 0.98, blue: 0.93)).opacity(colorScheme == .dark ? 0.94 : 0.92), in: RoundedRectangle(cornerRadius: 18))
         .shadow(color: Color.brown.opacity(0.15), radius: 4, y: 2)
         .opacity(isChecking ? 0.55 : ((item.isDoneToday || item.isSkippedToday) ? 0.5 : 1))
         .overlay {

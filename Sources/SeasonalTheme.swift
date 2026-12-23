@@ -182,12 +182,20 @@ final class RewardPointsStore: ObservableObject {
 
 extension Color {
     init(hex: String) {
+        self.init(hex: hex, brightness: 1)
+    }
+
+    /// Hex colour scaled toward black. Used to turn the pale seasonal
+    /// pastels into an opaque dark background in dark mode, instead of
+    /// drawing them translucent over a light backdrop (which looked
+    /// like a whitish haze).
+    init(hex: String, brightness: Double) {
         var value: UInt64 = 0
         Scanner(string: hex).scanHexInt64(&value)
         self.init(
-            red: Double((value >> 16) & 0xFF) / 255,
-            green: Double((value >> 8) & 0xFF) / 255,
-            blue: Double(value & 0xFF) / 255
+            red: Double((value >> 16) & 0xFF) / 255 * brightness,
+            green: Double((value >> 8) & 0xFF) / 255 * brightness,
+            blue: Double(value & 0xFF) / 255 * brightness
         )
     }
 }
@@ -199,6 +207,9 @@ struct SeasonalDecorationView: View {
     let theme: SeasonalThemeDefinition
     var specialBackgroundID: String = "standard"
     var showsGradient: Bool = true
+    /// Widget previews draw dark ink text on the pastel, so they keep
+    /// the pastel in dark mode instead of the darkened background.
+    var keepsPastelInDarkMode: Bool = false
     @Environment(\.colorScheme) private var colorScheme
 
     private var dark: Bool { colorScheme == .dark }
@@ -209,7 +220,7 @@ struct SeasonalDecorationView: View {
             ZStack {
                 if showsGradient {
                     LinearGradient(
-                        colors: theme.backgroundHex.map { Color(hex: $0).opacity(dark ? 0.35 : 0.72) },
+                        colors: theme.backgroundHex.map { Color(hex: $0, brightness: dark && !keepsPastelInDarkMode ? 0.30 : 1) },
                         startPoint: .topLeading, endPoint: .bottomTrailing
                     )
                 }
@@ -265,6 +276,19 @@ struct PointShopRow: View {
         stampProgress >= item.requiredStamps || isPointUnlocked || isSelected
     }
 
+    /// Value only: the category is already the pull-down title, so
+    /// strip prefixes like "マフラー色：" or wrappers like "キャラクター「…」".
+    private var displayTitle: String {
+        var title = item.title
+        if let range = title.range(of: "：") {
+            title = String(title[range.upperBound...])
+        }
+        if title.hasSuffix("」"), let open = title.firstIndex(of: "「") {
+            title = String(title[title.index(after: open)..<title.index(before: title.endIndex)])
+        }
+        return title
+    }
+
     var body: some View {
         Button {
             if unlocked { onSelect() } else { onBuy() }
@@ -274,7 +298,7 @@ struct PointShopRow: View {
                     .foregroundStyle(unlocked ? Color.pink : Color.secondary)
                     .frame(width: 24)
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(item.title).foregroundStyle(unlocked ? Color.primary : Color.secondary)
+                    Text(displayTitle).foregroundStyle(unlocked ? Color.primary : Color.secondary)
                     if !unlocked {
                         Text("\(item.price)ポイントで解放（今\(balance)）・スタンプ\(item.requiredStamps)個でも解放")
                             .font(.caption).foregroundStyle(.secondary)
@@ -314,6 +338,7 @@ struct SeasonalThemeSettingsSection: View {
                 Text("自動").tag("auto")
                 Text("自分で選ぶ").tag("manual")
             }
+            .labelsHidden()
             .tint(.primary)
             ForEach(SeasonalThemeCatalog.all) { theme in
                 themeRow(theme)
@@ -354,10 +379,12 @@ struct SeasonalThemeSettingsSection: View {
                     .frame(width: 24)
                 VStack(alignment: .leading, spacing: 2) {
                     Text(theme.title).foregroundStyle(available ? Color.primary : Color.secondary)
-                    Text(theme.isEvent
-                         ? (inPeriod ? "イベント期間中" : "イベントテーマ")
-                         : (theme.id == points.initialFreeThemeID ? "最初から選べます" : "季節テーマ"))
-                        .font(.caption).foregroundStyle(.secondary)
+                    if theme.isEvent || theme.id == points.initialFreeThemeID {
+                        Text(theme.isEvent
+                             ? (inPeriod ? "イベント期間中" : "イベントテーマ")
+                             : "最初から選べます")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
                 }
                 Spacer()
                 if selected {

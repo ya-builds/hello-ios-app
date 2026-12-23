@@ -100,6 +100,15 @@ struct PomodoroView: View {
                 themeColor.opacity(colorScheme == .dark ? 0.10 : 0.07)
                     .ignoresSafeArea()
             Form {
+                if !PomodoroStore.isAppGroupAvailable {
+                    Section {
+                        Label("ウィジェット共有が使えないため、ポモドーロはウィジェットと連動しません。",
+                              systemImage: "exclamationmark.triangle.fill")
+                            .font(.caption)
+                            .foregroundStyle(.orange)
+                    }
+                    .listRowBackground(cardColor)
+                }
                 Section {
                     HStack(spacing: 14) {
                         if showsCharacter {

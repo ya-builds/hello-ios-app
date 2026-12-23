@@ -136,16 +136,17 @@ struct PomodoroState: Codable, Equatable {
 }
 
 enum PomodoroStore {
-    static let appGroupID = "group.com.example.helloapp.widget"
+    static let appGroupID = PhoneWidgetAppGroup.id
+    static var isAppGroupAvailable: Bool { PhoneWidgetAppGroup.isAvailable }
     private static let settingsKey = "pomodoro.settings.v1"
     private static let stateKey = "pomodoro.state.v1"
 
-    private static var defaults: UserDefaults {
-        UserDefaults(suiteName: appGroupID) ?? .standard
+    private static var defaults: UserDefaults? {
+        PhoneWidgetAppGroup.defaults
     }
 
     static func loadSettings() -> PomodoroSettings {
-        guard let data = defaults.data(forKey: settingsKey),
+        guard let data = defaults?.data(forKey: settingsKey),
               let decoded = try? JSONDecoder().decode(PomodoroSettings.self, from: data) else {
             return PomodoroSettings()
         }
@@ -154,21 +155,32 @@ enum PomodoroStore {
 
     static func saveSettings(_ settings: PomodoroSettings) {
         if let data = try? JSONEncoder().encode(settings.normalized) {
-            defaults.set(data, forKey: settingsKey)
+            defaults?.set(data, forKey: settingsKey)
+            defaults?.synchronize()
         }
     }
 
-    static func loadState() -> PomodoroState {
-        guard let data = defaults.data(forKey: stateKey),
+    static func loadStoredState() -> PomodoroState? {
+        guard let data = defaults?.data(forKey: stateKey),
               let decoded = try? JSONDecoder().decode(PomodoroState.self, from: data) else {
-            return PomodoroState()
+            return nil
         }
         return decoded
     }
 
+    static func loadState() -> PomodoroState {
+        loadStoredState() ?? PomodoroState()
+    }
+
     static func saveState(_ state: PomodoroState) {
+        // Never let an older state overwrite a newer one. In
+        // particular, persisting a finished phase (whose updatedAt is
+        // the phase end) must not clobber a focus session the widget
+        // started after that moment.
+        if let stored = loadStoredState(), stored.updatedAt > state.updatedAt { return }
         if let data = try? JSONEncoder().encode(state) {
-            defaults.set(data, forKey: stateKey)
+            defaults?.set(data, forKey: stateKey)
+            defaults?.synchronize()
         }
     }
 
@@ -180,6 +192,12 @@ enum PomodoroStore {
         let effective = stored.effective(at: date)
         if effective != stored {
             saveState(effective)
+            // If a newer state (for example a widget start) won the
+            // race, show that instead of the finished phase.
+            if let current = loadStoredState(),
+               current.updatedAt > effective.updatedAt {
+                return current
+            }
         }
         return effective
     }
@@ -214,8 +232,10 @@ enum PomodoroStore {
             break
         }
         saveState(state)
-        schedulePhaseEndNotification(for: state)
-        return state
+        let saved = loadStoredState()
+        let result = (saved?.updatedAt ?? .distantPast) > state.updatedAt ? saved! : state
+        schedulePhaseEndNotification(for: result)
+        return result
     }
 
     static func formatRemaining(_ seconds: Int) -> String {
@@ -229,8 +249,8 @@ enum PomodoroStore {
     static func schedulePhaseEndNotification(for state: PomodoroState) {
         #if os(iOS)
         let center = UNUserNotificationCenter.current()
-        if defaults.object(forKey: "notification.enabled.v1") != nil,
-           defaults.bool(forKey: "notification.enabled.v1") != true {
+        if defaults?.object(forKey: "notification.enabled.v1") != nil,
+           defaults?.bool(forKey: "notification.enabled.v1") != true {
             center.removePendingNotificationRequests(withIdentifiers: ["pomodoro.phaseEnd"])
             return
         }

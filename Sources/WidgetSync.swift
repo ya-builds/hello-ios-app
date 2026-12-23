@@ -37,6 +37,22 @@ struct PhoneWidgetSettingsSection: View {
 
     var body: some View {
         Section {
+            if !PhoneWidgetAppGroup.isAvailable {
+                Label("ウィジェット共有が使えません。署名プロファイルにApp Groupが含まれていないため、一覧とポモドーロはアプリと連動しません。",
+                      systemImage: "exclamationmark.triangle.fill")
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+            } else if let snapshot = PhoneWidgetStore.loadSnapshot() {
+                Label("共有できています（\(snapshot.days.first?.entries.count ?? 0)件・\(snapshot.generatedAt.formatted(date: .omitted, time: .shortened))更新）",
+                      systemImage: "checkmark.circle.fill")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            } else {
+                Label("共有先は使えますが、まだ一覧が公開されていません。",
+                      systemImage: "clock")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
             preview
                 .listRowInsets(EdgeInsets(top: 8, leading: 12, bottom: 8, trailing: 12))
             Picker("表示するタグ", selection: $tag) {
@@ -87,7 +103,7 @@ struct PhoneWidgetSettingsSection: View {
 
     private var preview: some View {
         ZStack(alignment: .bottomTrailing) {
-            SeasonalDecorationView(theme: theme, specialBackgroundID: specialBackgroundID)
+            SeasonalDecorationView(theme: theme, specialBackgroundID: specialBackgroundID, keepsPastelInDarkMode: true)
             VStack(alignment: .leading, spacing: 7) {
                 HStack(spacing: 5) {
                     Image(systemName: theme.symbol)
