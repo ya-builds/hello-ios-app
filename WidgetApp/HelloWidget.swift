@@ -199,7 +199,7 @@ struct HelloWidgetActionIntent: AppIntent {
                         startedAt: entry.startedAt ?? now,
                         estimateMinutes: entry.estimateMinutes
                     ),
-                    enabled: PomodoroStore.loadSettings().liveActivityEnabled
+                    enabled: PomodoroStore.loadSettings().startedEntryLiveActivityEnabled
                 )
             }
         } else if action == "done" || action == "skip" || action == "pause" {
@@ -223,11 +223,35 @@ struct HelloWidgetActionIntent: AppIntent {
             let pausedTasks = day.entries.filter {
                 $0.kind == "task" && pausedTaskIDs.contains($0.id)
             }
+            let remainingCount = remaining.count + pausedTasks.count
+            // Keep the snapshot order so a paused task stays in its
+            // original place among the next three names.
+            let orderedRemaining = day.entries.filter {
+                $0.kind == "task"
+                    && (!PhoneWidgetStore.isActed(entryID: $0.id, logicalDay: day.logicalDay)
+                        || pausedTaskIDs.contains($0.id))
+            }
             await RemainingLiveActivityManager.syncAndWait(
-                remainingCount: remaining.count + pausedTasks.count,
-                nextTitle: remaining.first?.title ?? pausedTasks.first?.title ?? "",
-                nextTag: remaining.first?.tags.first ?? pausedTasks.first?.tags.first ?? "",
-                enabled: PomodoroStore.loadSettings().remainingLiveActivityEnabled,
+                remainingCount: remainingCount,
+                nextTitle: orderedRemaining.first?.title ?? "",
+                nextTitles: orderedRemaining.prefix(3).map(\.title),
+                nextTasks: orderedRemaining.prefix(3).map { entry in
+                    RemainingLiveActivityTask(
+                        id: entry.id,
+                        title: entry.title,
+                        tag: entry.tags.first ?? "",
+                        startedAt: pausedTaskIDs.contains(entry.id)
+                            ? nil
+                            : entry.startedAt
+                                ?? PhoneWidgetStore.startedAt(
+                                    entryID: entry.id,
+                                    logicalDay: day.logicalDay
+                                )
+                    )
+                },
+                nextTag: orderedRemaining.first?.tags.first ?? "",
+                enabled: PomodoroStore.loadSettings()
+                    .showsRemainingLiveActivity(remainingCount: remainingCount),
                 staleDate: snapshot.days.first { $0.validFrom > now }?.validFrom
             )
         }
@@ -477,7 +501,16 @@ struct HelloWidgetView: View {
 
     private func homeView(day: PhoneWidgetDay?, entries: [PhoneWidgetEntry]) -> some View {
         let limit = family == .systemLarge ? 5 : 3
+        let mediumCharacter = family != .systemLarge && config.showCharacter && !entries.isEmpty && !config.tagDeleted
         return ZStack(alignment: .bottomTrailing) {
+          HStack(alignment: .bottom, spacing: mediumCharacter ? 6 : 0) {
+            if mediumCharacter {
+                WidgetCharacterFace(characterID: entry.snapshot?.characterID ?? "bear",
+                                    sleeping: false, size: 38,
+                                    accent: Color(hex: theme.accentHex))
+                    .opacity(0.95)
+                    .allowsHitTesting(false)
+            }
             VStack(alignment: .leading, spacing: family == .systemLarge ? 7 : 5) {
                 if config.tagDeleted {
                     Spacer()
@@ -510,17 +543,12 @@ struct HelloWidgetView: View {
                     }
                 }
             }
+          }
             .padding(family == .systemLarge ? 14 : 10)
-            // Medium shows three full rows, so reserve a strip on the
-            // trailing side for the character instead of overlaying it
-            // on the third row's buttons.
-            .padding(.trailing,
-                     family != .systemLarge && config.showCharacter && !entries.isEmpty && !config.tagDeleted
-                     ? 48 : 0)
 
-            if config.showCharacter, !entries.isEmpty, !config.tagDeleted {
+            if family == .systemLarge, config.showCharacter, !entries.isEmpty, !config.tagDeleted {
                 WidgetCharacterFace(characterID: entry.snapshot?.characterID ?? "bear",
-                                    sleeping: false, size: family == .systemLarge ? 66 : 52,
+                                    sleeping: false, size: 66,
                                     accent: Color(hex: theme.accentHex))
                     .padding(.trailing, 2)
                     .opacity(0.95)
@@ -563,7 +591,7 @@ struct HelloWidgetView: View {
         .padding(.horizontal, family == .systemLarge ? 10 : 8)
         .padding(.vertical, family == .systemLarge ? 7 : 3)
         // Medium: give each of the three rows a little more height
-        // while keeping the character strip clear of the buttons.
+        // while the smaller character sits clear of the buttons on the left.
         .frame(height: family == .systemLarge ? nil : 42)
         .background(Color.white.opacity(0.88), in: RoundedRectangle(cornerRadius: 14))
     }
@@ -626,36 +654,50 @@ struct HelloWidgetView: View {
     }
 
     private func rectangularView(day: PhoneWidgetDay?, entries: [PhoneWidgetEntry]) -> some View {
-        HStack(spacing: 8) {
-            VStack(alignment: .leading, spacing: 2) {
-                HStack(spacing: 4) {
-                    Image(systemName: "pawprint.fill")
-                    Text(config.tagDeleted ? "" : config.tag)
-                        .font(.caption.weight(.bold))
-                        .lineLimit(1)
-                }
-                if entries.isEmpty {
-                    Text(config.tagDeleted ? "" : "今日はおしまい")
-                        .font(.caption)
-                } else {
-                    Text(entries[0].title)
-                        .font(.caption.weight(.semibold))
-                        .lineLimit(1)
+        // The accessory frame itself is fixed by iOS, so use its full
+        // width for the title and give the actions their own bottom row.
+        // Each button then gets a much wider tap target than the old
+        // 30pt circles squeezed beside the text.
+        VStack(alignment: .leading, spacing: 2) {
+            HStack(spacing: 4) {
+                Image(systemName: "pawprint.fill")
+                    .font(.caption2.weight(.bold))
+                Text(config.tagDeleted ? "" : config.tag)
+                    .font(.caption.weight(.bold))
+                    .lineLimit(1)
+                Spacer(minLength: 4)
+                if !entries.isEmpty {
                     Text("残り\(entries.count)件")
-                        .font(.caption2)
+                        .font(.caption2.weight(.semibold))
+                        .lineLimit(1)
                 }
             }
-            Spacer(minLength: 2)
-            if config.actionMode != "displayOnly", let day, let first = entries.first {
-                if !isStarted(item: first, day: day) {
-                    lockActionButton(item: first, day: day, action: "start")
-                } else if first.kind == "task" {
-                    lockActionButton(item: first, day: day, action: "pause")
+            if entries.isEmpty {
+                Text(config.tagDeleted ? "" : "今日はおしまい")
+                    .font(.footnote.weight(.semibold))
+                    .lineLimit(1)
+                Spacer(minLength: 0)
+            } else {
+                Text(entries[0].title)
+                    .font(.footnote.weight(.semibold))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
+                if config.actionMode != "displayOnly", let day, let first = entries.first {
+                    HStack(spacing: 6) {
+                        if !isStarted(item: first, day: day) {
+                            lockActionButton(item: first, day: day, action: "start")
+                        } else if first.kind == "task" {
+                            lockActionButton(item: first, day: day, action: "pause")
+                        }
+                        lockActionButton(item: first, day: day, action: "done")
+                        lockActionButton(item: first, day: day, action: "skip")
+                    }
+                } else {
+                    Spacer(minLength: 0)
                 }
-                lockActionButton(item: first, day: day, action: "done")
-                lockActionButton(item: first, day: day, action: "skip")
             }
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .accessibilityElement(children: .contain)
     }
 
@@ -672,13 +714,25 @@ struct HelloWidgetView: View {
                                                       logicalDay: day.logicalDay,
                                                       mode: config.actionMode)) {
             Image(systemName: confirming ? "checkmark" : (isStart ? "play.fill" : (isPause ? "pause.fill" : (isDone ? "pawprint.fill" : "shoeprints.fill"))))
-                .font(.system(size: 15, weight: .bold))
-                .frame(width: 30, height: 30)
+                .font(.system(size: 18, weight: .bold))
+                .frame(maxWidth: .infinity)
+                .frame(height: 32)
+                .background(confirming ? Color.orange.opacity(0.85) : Color.white.opacity(0.18),
+                            in: Capsule())
+                .overlay {
+                    Capsule()
+                        .stroke(confirming ? Color.orange : Color.white.opacity(0.35),
+                                lineWidth: confirming ? 2 : 1)
+                }
+                .contentShape(Capsule())
         }
         .buttonStyle(.plain)
         .accessibilityLabel(confirming
                             ? "\(item.title)を\(isPause ? "一時停止" : (isDone ? "済み" : "今日はやらない"))で確定する"
                             : "\(item.title)を\(isStart ? "開始する" : (isPause ? "一時停止する" : (isDone ? "済みにする" : "今日はやらない")))")
+        .accessibilityHint(config.actionMode == "twoStep" && !confirming && !isStart && !isPause
+                           ? "もう一度押すと確定します"
+                           : "")
     }
 
     private func inlineView(count: Int) -> some View {
@@ -1665,48 +1719,36 @@ struct RemainingLiveActivity: Widget {
     var body: some WidgetConfiguration {
         ActivityConfiguration(for: RemainingLiveActivityAttributes.self) { context in
             VStack(spacing: 8) {
-            HStack(spacing: 10) {
-                if context.state.showsCharacter {
-                    WidgetCharacterFace(
-                        characterID: context.state.characterID,
-                        sleeping: context.state.remainingCount == 0,
-                        size: 42,
-                        accent: Color(hex: context.state.accentHex)
-                    )
-                } else {
-                    Image(systemName: "pawprint.fill")
-                        .font(.title3.weight(.bold))
-                        .foregroundStyle(Color(hex: context.state.accentHex))
-                }
-                VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 10) {
+                    if context.state.showsCharacter {
+                        WidgetCharacterFace(
+                            characterID: context.state.characterID,
+                            sleeping: context.state.remainingCount == 0,
+                            size: 42,
+                            accent: Color(hex: context.state.accentHex)
+                        )
+                    } else {
+                        Image(systemName: "pawprint.fill")
+                            .font(.title3.weight(.bold))
+                            .foregroundStyle(Color(hex: context.state.accentHex))
+                    }
                     Text(context.state.remainingCount == 0
                          ? "タスクはおしまい"
                          : "未完了タスク \(context.state.remainingCount)件")
                         .font(.headline)
                         .lineLimit(1)
-                    if !context.state.nextTitle.isEmpty {
-                        Text("次: \(context.state.nextTitle)")
-                            .font(.caption.weight(.semibold))
-                            .opacity(0.88)
-                            .lineLimit(1)
-                    }
+                    Spacer(minLength: 4)
+                    Text("\(context.state.remainingCount)")
+                        .font(.system(size: 30, weight: .bold, design: .rounded).monospacedDigit())
                 }
-                Spacer(minLength: 4)
-                Text("\(context.state.remainingCount)")
-                    .font(.system(size: 30, weight: .bold, design: .rounded).monospacedDigit())
-            }
-            Button(intent: PomodoroLiveActivityIntent(action: "startFocus")) {
-                Label("ポモドーロ開始", systemImage: "play.fill")
-                    .font(.subheadline.weight(.bold))
-                    .lineLimit(1)
-                    .frame(maxWidth: .infinity)
-                    .frame(height: 34)
-            }
-            .buttonStyle(.plain)
-            .foregroundStyle(Color.white)
-            .background(Color(hex: context.state.inkHex), in: Capsule())
-            .overlay(Capsule().stroke(Color.white.opacity(0.45), lineWidth: 1))
-            .accessibilityLabel("ポモドーロを開始")
+                RemainingLiveActivityTaskRows(
+                    context: context,
+                    skipForeground: liveActivityForeground(
+                        backgroundHex: context.state.backgroundHex,
+                        photo: context.state.photo
+                    )
+                )
+                RemainingLiveActivityPomodoroButton(context: context)
             }
             .padding(.horizontal, 14)
             .padding(.vertical, 10)
@@ -1714,7 +1756,7 @@ struct RemainingLiveActivity: Widget {
                                                     photo: context.state.photo))
             .background { LiveActivitySeasonalDecorations(backgroundHex: context.state.backgroundHex) }
             .liveActivityPhotoBackground(context.state.photo)
-        .activityBackgroundTint(Color(hex: context.state.backgroundHex.last ?? "FFFFFF"))
+            .activityBackgroundTint(Color(hex: context.state.backgroundHex.last ?? "FFFFFF"))
             .activitySystemActionForegroundColor(liveActivityForeground(backgroundHex: context.state.backgroundHex,
                                                                          photo: context.state.photo))
             .widgetURL(URL(string: "mainichi-chotto://tag/%E3%81%99%E3%81%B9%E3%81%A6"))
@@ -1734,37 +1776,21 @@ struct RemainingLiveActivity: Widget {
                     }
                 }
                 DynamicIslandExpandedRegion(.center) {
-                    VStack(spacing: 2) {
-                        Text(context.state.remainingCount == 0
-                             ? "タスクはおしまい"
-                             : "未完了タスク \(context.state.remainingCount)件")
-                            .font(.headline)
-                            .lineLimit(1)
-                        if !context.state.nextTitle.isEmpty {
-                            Text("次: \(context.state.nextTitle)")
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
-                        }
-                    }
+                    Text(context.state.remainingCount == 0
+                         ? "タスクはおしまい"
+                         : "未完了タスク \(context.state.remainingCount)件")
+                        .font(.headline)
+                        .lineLimit(1)
                 }
                 DynamicIslandExpandedRegion(.trailing) {
                     Text("\(context.state.remainingCount)")
                         .font(.title3.monospacedDigit().weight(.bold))
                 }
                 DynamicIslandExpandedRegion(.bottom) {
-                    Button(intent: PomodoroLiveActivityIntent(action: "startFocus")) {
-                        Label("ポモドーロ開始", systemImage: "play.fill")
-                            .font(.subheadline.weight(.bold))
-                            .lineLimit(1)
-                            .frame(maxWidth: .infinity)
-                            .frame(height: 34)
+                    VStack(spacing: 8) {
+                        RemainingLiveActivityTaskRows(context: context, skipForeground: .white)
+                        RemainingLiveActivityPomodoroButton(context: context)
                     }
-                    .buttonStyle(.plain)
-                    .foregroundStyle(Color.white)
-                    .background(Color(hex: context.state.inkHex), in: Capsule())
-                    .overlay(Capsule().stroke(Color.white.opacity(0.45), lineWidth: 1))
-                    .accessibilityLabel("ポモドーロを開始")
                 }
             } compactLeading: {
                 Image(systemName: "pawprint.fill")
@@ -1779,5 +1805,105 @@ struct RemainingLiveActivity: Widget {
             }
             .keylineTint(Color(hex: context.state.accentHex))
         }
+    }
+}
+
+/// The next three incomplete tasks, each with start/pause, done
+/// (paw) and skip-today (footprints) buttons. Buttons are 42x38pt
+/// so they stay easy to tap on the Lock Screen; the title takes
+/// the remaining width and truncates to one line. Rows from an
+/// activity started by an older version have no task id and show the
+/// title only, until the app syncs the activity again.
+private struct RemainingLiveActivityTaskRows: View {
+    var context: ActivityViewContext<RemainingLiveActivityAttributes>
+    /// Foreground for the skip button, whose background is a faint
+    /// ink capsule: the computed Lock Screen foreground there, and
+    /// white in Dynamic Island.
+    var skipForeground: Color
+
+    var body: some View {
+        if !context.state.displayTasks.isEmpty {
+            VStack(spacing: 6) {
+                ForEach(context.state.displayTasks) { task in
+                    HStack(spacing: 6) {
+                        Text(task.title)
+                            .font(.subheadline.weight(.semibold))
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                        Spacer(minLength: 4)
+                        if task.id.hasPrefix("task-"),
+                           !task.id.hasPrefix("task-future-") {
+                            actionButton(
+                                task: task,
+                                action: task.startedAt == nil ? "start" : "pause"
+                            )
+                            actionButton(task: task, action: "done")
+                            actionButton(task: task, action: "skip")
+                        }
+                    }
+                    .frame(height: 38)
+                }
+            }
+        }
+    }
+
+    private func actionButton(task: RemainingLiveActivityTask, action: String) -> some View {
+        let isSkip = action == "skip"
+        let icon: String
+        let label: String
+        switch action {
+        case "start":
+            icon = "play.fill"
+            label = "\(task.title)を開始する"
+        case "pause":
+            icon = "pause.fill"
+            label = "\(task.title)を一時停止する"
+        case "done":
+            icon = "pawprint.fill"
+            label = "\(task.title)を済みにする"
+        default:
+            icon = "shoeprints.fill"
+            label = "\(task.title)を今日はやらない"
+        }
+        return Button(intent: RemainingTaskLiveActivityIntent(
+            entryID: task.id,
+            action: action
+        )) {
+            Image(systemName: icon)
+                .font(.system(size: 17, weight: .bold))
+                .frame(width: 42, height: 38)
+                .background(
+                    isSkip
+                        ? Color(hex: context.state.inkHex).opacity(0.16)
+                        : Color(hex: context.state.accentHex),
+                    in: Capsule()
+                )
+                .overlay {
+                    Capsule().stroke(Color.white.opacity(0.35), lineWidth: 1)
+                }
+                .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .foregroundStyle(isSkip ? skipForeground : Color.white)
+        .accessibilityLabel(label)
+    }
+}
+
+private struct RemainingLiveActivityPomodoroButton: View {
+    var context: ActivityViewContext<RemainingLiveActivityAttributes>
+
+    var body: some View {
+        Button(intent: PomodoroLiveActivityIntent(action: "startFocus")) {
+            Label("ポモドーロ開始", systemImage: "play.fill")
+                .font(.subheadline.weight(.bold))
+                .lineLimit(1)
+                .frame(maxWidth: .infinity)
+                .frame(height: 34)
+        }
+        .buttonStyle(.plain)
+        .foregroundStyle(Color.white)
+        .background(Color(hex: context.state.inkHex), in: Capsule())
+        .overlay(Capsule().stroke(Color.white.opacity(0.45), lineWidth: 1))
+        .accessibilityLabel("ポモドーロを開始")
     }
 }

@@ -11,10 +11,16 @@ struct PomodoroSettings: Codable, Equatable {
     var breakMinutes: Int = 5
     var longBreakEvery: Int = 4
     var longBreakMinutes: Int = 15
-    /// Show the running timer on the Lock Screen and Dynamic Island.
-    var liveActivityEnabled: Bool = true
-    /// Keep today's remaining count on the Lock Screen.
+    /// Show the running Pomodoro timer on the Lock Screen and
+    /// Dynamic Island.
+    var pomodoroLiveActivityEnabled: Bool = true
+    /// Show each started site/task on the Lock Screen and Dynamic
+    /// Island.
+    var startedEntryLiveActivityEnabled: Bool = true
+    /// Show all incomplete tasks on the Lock Screen.
     var remainingLiveActivityEnabled: Bool = true
+    /// Keep the incomplete-task activity visible even at zero.
+    var remainingLiveActivityKeepWhenZeroEnabled: Bool = true
     /// Used only to reconcile the local and App Group copies when
     /// sharing becomes available again. Optional for older backups.
     var updatedAt: Date? = nil
@@ -24,16 +30,21 @@ struct PomodoroSettings: Codable, Equatable {
         breakMinutes: Int = 5,
         longBreakEvery: Int = 4,
         longBreakMinutes: Int = 15,
-        liveActivityEnabled: Bool = true,
+        pomodoroLiveActivityEnabled: Bool = true,
+        startedEntryLiveActivityEnabled: Bool = true,
         remainingLiveActivityEnabled: Bool = true,
+        remainingLiveActivityKeepWhenZeroEnabled: Bool = true,
         updatedAt: Date? = nil
     ) {
         self.focusMinutes = focusMinutes
         self.breakMinutes = breakMinutes
         self.longBreakEvery = longBreakEvery
         self.longBreakMinutes = longBreakMinutes
-        self.liveActivityEnabled = liveActivityEnabled
+        self.pomodoroLiveActivityEnabled = pomodoroLiveActivityEnabled
+        self.startedEntryLiveActivityEnabled = startedEntryLiveActivityEnabled
         self.remainingLiveActivityEnabled = remainingLiveActivityEnabled
+        self.remainingLiveActivityKeepWhenZeroEnabled =
+            remainingLiveActivityKeepWhenZeroEnabled
         self.updatedAt = updatedAt
     }
 
@@ -42,8 +53,15 @@ struct PomodoroSettings: Codable, Equatable {
         case breakMinutes
         case longBreakEvery
         case longBreakMinutes
+        case pomodoroLiveActivityEnabled
+        case startedEntryLiveActivityEnabled
+        /// Legacy combined Pomodoro + started-entry switch. Decoded
+        /// for settings/backups saved before the switches were split,
+        /// and still written so an older version reading a newer
+        /// backup keeps an approximate value instead of defaulting on.
         case liveActivityEnabled
         case remainingLiveActivityEnabled
+        case remainingLiveActivityKeepWhenZeroEnabled
         case updatedAt
     }
 
@@ -54,14 +72,68 @@ struct PomodoroSettings: Codable, Equatable {
         longBreakEvery = try container.decodeIfPresent(Int.self, forKey: .longBreakEvery) ?? 4
         longBreakMinutes = try container.decodeIfPresent(Int.self, forKey: .longBreakMinutes) ?? 15
         // Settings and backups saved before Live Activities existed
-        // have no value here; the feature defaults to on.
-        liveActivityEnabled = try container.decodeIfPresent(
+        // have no value here; the feature defaults to on. The legacy
+        // combined switch controlled both Pomodoro and started
+        // entries, so both inherit it when their own key is absent.
+        let legacyLiveActivityEnabled = try container.decodeIfPresent(
             Bool.self, forKey: .liveActivityEnabled
         ) ?? true
+        pomodoroLiveActivityEnabled = try container.decodeIfPresent(
+            Bool.self, forKey: .pomodoroLiveActivityEnabled
+        ) ?? legacyLiveActivityEnabled
+        startedEntryLiveActivityEnabled = try container.decodeIfPresent(
+            Bool.self, forKey: .startedEntryLiveActivityEnabled
+        ) ?? legacyLiveActivityEnabled
+        // The legacy remaining switch both enabled the activity and
+        // kept it at zero, so the keep-at-zero switch inherits it.
         remainingLiveActivityEnabled = try container.decodeIfPresent(
             Bool.self, forKey: .remainingLiveActivityEnabled
         ) ?? true
+        remainingLiveActivityKeepWhenZeroEnabled =
+            try container.decodeIfPresent(
+                Bool.self,
+                forKey: .remainingLiveActivityKeepWhenZeroEnabled
+            ) ?? remainingLiveActivityEnabled
         updatedAt = try container.decodeIfPresent(Date.self, forKey: .updatedAt)
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(focusMinutes, forKey: .focusMinutes)
+        try container.encode(breakMinutes, forKey: .breakMinutes)
+        try container.encode(longBreakEvery, forKey: .longBreakEvery)
+        try container.encode(longBreakMinutes, forKey: .longBreakMinutes)
+        try container.encode(
+            pomodoroLiveActivityEnabled,
+            forKey: .pomodoroLiveActivityEnabled
+        )
+        try container.encode(
+            startedEntryLiveActivityEnabled,
+            forKey: .startedEntryLiveActivityEnabled
+        )
+        // Approximate legacy value for older versions: the combined
+        // switch is on only when both kinds it controlled are on.
+        try container.encode(
+            pomodoroLiveActivityEnabled && startedEntryLiveActivityEnabled,
+            forKey: .liveActivityEnabled
+        )
+        try container.encode(
+            remainingLiveActivityEnabled,
+            forKey: .remainingLiveActivityEnabled
+        )
+        try container.encode(
+            remainingLiveActivityKeepWhenZeroEnabled,
+            forKey: .remainingLiveActivityKeepWhenZeroEnabled
+        )
+        try container.encodeIfPresent(updatedAt, forKey: .updatedAt)
+    }
+
+    /// Whether the incomplete-task activity should be shown for this
+    /// count, honouring the separate keep-at-zero switch.
+    func showsRemainingLiveActivity(remainingCount: Int) -> Bool {
+        remainingLiveActivityEnabled
+            && (remainingCount > 0
+                || remainingLiveActivityKeepWhenZeroEnabled)
     }
 
     var normalized: PomodoroSettings {
@@ -70,8 +142,11 @@ struct PomodoroSettings: Codable, Equatable {
             breakMinutes: min(max(breakMinutes, 1), 120),
             longBreakEvery: min(max(longBreakEvery, 1), 20),
             longBreakMinutes: min(max(longBreakMinutes, 1), 180),
-            liveActivityEnabled: liveActivityEnabled,
+            pomodoroLiveActivityEnabled: pomodoroLiveActivityEnabled,
+            startedEntryLiveActivityEnabled: startedEntryLiveActivityEnabled,
             remainingLiveActivityEnabled: remainingLiveActivityEnabled,
+            remainingLiveActivityKeepWhenZeroEnabled:
+                remainingLiveActivityKeepWhenZeroEnabled,
             updatedAt: updatedAt
         )
     }

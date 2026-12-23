@@ -109,9 +109,15 @@ struct LiveActivitySettingsRows: View {
             Divider()
             Text("Live Activity")
                 .font(.headline)
-            Toggle("Live Activityを表示", isOn: liveActivityBinding)
-            Toggle("未完了タスクを表示し続ける", isOn: remainingLiveActivityBinding)
-            Text("ポモドーロと開始中のタスク・サイトを、ロック画面とDynamic Islandに表示します。未完了タスクはタグにかかわらず全件表示し、サイトは含みません。")
+            Toggle("ポモドーロを表示", isOn: pomodoroLiveActivityBinding)
+            Toggle("開始中のサイト／タスクを表示",
+                   isOn: startedEntryLiveActivityBinding)
+            Toggle("未完了タスクを表示", isOn: remainingLiveActivityBinding)
+            Toggle("0件でも表示し続ける",
+                   isOn: remainingKeepWhenZeroBinding)
+                .padding(.leading, 16)
+                .disabled(!pomodoroSettings.remainingLiveActivityEnabled)
+            Text("ロック画面とDynamic Islandに表示します。未完了タスクはタグにかかわらず全件表示し、サイトは含みません。")
                 .font(.caption)
                 .foregroundStyle(.secondary)
             DisclosureGroup("Live Activityの背景写真") {
@@ -130,20 +136,29 @@ struct LiveActivitySettingsRows: View {
         }
     }
 
-    private var liveActivityBinding: Binding<Bool> {
-        Binding(
-            get: { pomodoroSettings.liveActivityEnabled },
-            set: { enabled in
-                updatePomodoroSettings { $0.liveActivityEnabled = enabled }
-            }
-        )
+    private var pomodoroLiveActivityBinding: Binding<Bool> {
+        binding(\.pomodoroLiveActivityEnabled)
+    }
+
+    private var startedEntryLiveActivityBinding: Binding<Bool> {
+        binding(\.startedEntryLiveActivityEnabled)
     }
 
     private var remainingLiveActivityBinding: Binding<Bool> {
+        binding(\.remainingLiveActivityEnabled)
+    }
+
+    private var remainingKeepWhenZeroBinding: Binding<Bool> {
+        binding(\.remainingLiveActivityKeepWhenZeroEnabled)
+    }
+
+    private func binding(
+        _ keyPath: WritableKeyPath<PomodoroSettings, Bool>
+    ) -> Binding<Bool> {
         Binding(
-            get: { pomodoroSettings.remainingLiveActivityEnabled },
+            get: { pomodoroSettings[keyPath: keyPath] },
             set: { enabled in
-                updatePomodoroSettings { $0.remainingLiveActivityEnabled = enabled }
+                updatePomodoroSettings { $0[keyPath: keyPath] = enabled }
             }
         )
     }
@@ -299,6 +314,14 @@ struct PhoneWidgetSettingsSection: View {
             default:
                 SeasonalDecorationView(theme: theme, specialBackgroundID: specialBackgroundID, keepsPastelInDarkMode: true)
             }
+          HStack(alignment: .bottom, spacing: showCharacter && !previewEntries.isEmpty ? 6 : 0) {
+            if showCharacter, !previewEntries.isEmpty {
+                CharacterPortrait(themeColor: Color(hex: theme.accentHex), happy: true,
+                                  accessory: "season", sleeping: false,
+                                  character: characterID, size: 38)
+                    .opacity(0.95)
+                    .allowsHitTesting(false)
+            }
             VStack(alignment: .leading, spacing: 5) {
                 if previewEntries.isEmpty {
                     HStack(spacing: 8) {
@@ -349,18 +372,8 @@ struct PhoneWidgetSettingsSection: View {
                     }
                 }
             }
+          }
             .padding(12)
-            // Match the medium widget: keep a strip on the trailing side
-            // for the character so it never covers the third row.
-            .padding(.trailing, showCharacter && !previewEntries.isEmpty ? 48 : 0)
-            if showCharacter, !previewEntries.isEmpty {
-                CharacterPortrait(themeColor: Color(hex: theme.accentHex), happy: true,
-                                  accessory: "season", sleeping: false,
-                                  character: characterID, size: 52)
-                    .padding(.trailing, 4)
-                    .opacity(0.95)
-                    .allowsHitTesting(false)
-            }
         }
         .frame(height: 168)
         .clipShape(RoundedRectangle(cornerRadius: 22))

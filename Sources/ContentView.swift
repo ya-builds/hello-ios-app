@@ -2546,7 +2546,7 @@ struct ContentView: View {
                 linkStore: store,
                 taskStore: taskStore
             ),
-            enabled: PomodoroStore.loadSettings().liveActivityEnabled,
+            enabled: PomodoroStore.loadSettings().startedEntryLiveActivityEnabled,
             displayContext: liveActivityContext
         )
         let remaining = StartedEntryLiveActivityActionHandler.remainingSummary(
@@ -2555,8 +2555,10 @@ struct ContentView: View {
         RemainingLiveActivityManager.sync(
             remainingCount: remaining.count,
             nextTitle: remaining.nextTitle,
+            nextTitles: remaining.nextTitles,
+            nextTasks: remaining.nextTasks,
             nextTag: remaining.nextTag,
-            enabled: PomodoroStore.loadSettings().remainingLiveActivityEnabled,
+            enabled: PomodoroStore.loadSettings().showsRemainingLiveActivity(remainingCount: remaining.count),
             staleDate: DayBoundary(minutes: taskStore.dayBoundaryMinutes).actualStart(
                 ofLogicalDay: Calendar.current.date(
                     byAdding: .day, value: 1,
@@ -6334,6 +6336,7 @@ struct ShareSheet: UIViewControllerRepresentable {
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("6.52", ["ウィジェットとLive Activityを見直しました。"]),
         ("6.51", ["設定画面を見直しました。"]),
         ("6.50", ["テーマを追加しました。"]),
         ("6.49", ["ウィジェットを見直しました。"]),

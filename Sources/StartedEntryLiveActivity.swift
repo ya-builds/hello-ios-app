@@ -38,6 +38,13 @@ enum StartedEntryLiveActivityActionHandler {
             await syncCurrentStoredAndWait()
             return
         }
+        let logicalDay = PhoneWidgetStore.loadSnapshot()?.day(for: date)?.logicalDay
+            ?? Calendar.current.startOfDay(for: date)
+        if action == "start" {
+            PhoneWidgetStore.markStarted(entryID: entryID, logicalDay: logicalDay, at: date)
+        } else {
+            PhoneWidgetStore.markActed(entryID: entryID, logicalDay: logicalDay, at: date)
+        }
         NotificationCenter.default.post(
             name: Notification.Name("pocketLink.notificationsChanged"),
             object: nil
@@ -64,7 +71,7 @@ enum StartedEntryLiveActivityActionHandler {
         let settings = PomodoroStore.loadSettings()
         await StartedEntryLiveActivityManager.syncAndWait(
             items: startedItems(linkStore: linkStore, taskStore: taskStore),
-            enabled: settings.liveActivityEnabled,
+            enabled: settings.startedEntryLiveActivityEnabled,
             displayContext: displayContext
         )
         let remaining = remainingSummary(taskStore: taskStore)
@@ -76,8 +83,10 @@ enum StartedEntryLiveActivityActionHandler {
         await RemainingLiveActivityManager.syncAndWait(
             remainingCount: remaining.count,
             nextTitle: remaining.nextTitle,
+            nextTitles: remaining.nextTitles,
+            nextTasks: remaining.nextTasks,
             nextTag: remaining.nextTag,
-            enabled: settings.remainingLiveActivityEnabled,
+            enabled: settings.showsRemainingLiveActivity(remainingCount: remaining.count),
             staleDate: boundary.actualStart(ofLogicalDay: nextLogicalDay),
             displayContext: displayContext
         )
@@ -88,12 +97,26 @@ enum StartedEntryLiveActivityActionHandler {
     /// are not due yet are not in `visibleCards()` and stay excluded.
     static func remainingSummary(
         taskStore: TaskStore
-    ) -> (count: Int, nextTitle: String, nextTag: String) {
+    ) -> (count: Int, nextTitle: String, nextTitles: [String],
+          nextTasks: [RemainingLiveActivityTask], nextTag: String) {
         let pendingTasks = taskStore.visibleCards().filter(\.isPending)
         guard let next = pendingTasks.first else {
-            return (0, "", "")
+            return (0, "", [], [], "")
         }
-        return (pendingTasks.count, next.definition.text, next.definition.tag)
+        return (
+            pendingTasks.count,
+            next.definition.text,
+            pendingTasks.prefix(3).map(\.definition.text),
+            pendingTasks.prefix(3).map { card in
+                RemainingLiveActivityTask(
+                    id: "task-\(card.id.uuidString)",
+                    title: card.definition.text,
+                    tag: card.definition.tag,
+                    startedAt: card.occurrence.startedAt
+                )
+            },
+            next.definition.tag
+        )
     }
 
     static func startedItems(
