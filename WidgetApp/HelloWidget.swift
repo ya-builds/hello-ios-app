@@ -695,13 +695,14 @@ struct HelloWidgetView: View {
 }
 
 /// User-chosen background photo for a widget / Live Activity,
-/// read from the App Group container. A pale veil sits over the
-/// photo so the dark ink text and white cards stay readable; the
+/// read from the App Group container. A veil sits over the
+/// photo so the foreground text and white cards stay readable; the
 /// character is drawn by the foreground views as before.
 struct SurfacePhotoBackgroundView: View {
     let kind: SurfacePhotoKind
     let settings: SurfacePhotoSettings
     var veilOpacity: Double = 0.45
+    var veilColor: Color = .white
 
     var body: some View {
         GeometryReader { geo in
@@ -712,7 +713,7 @@ struct SurfacePhotoBackgroundView: View {
                    let image = UIImage(data: data) {
                     photoImage(image, size: geo.size)
                 }
-                Color.white.opacity(veilOpacity)
+                veilColor.opacity(veilOpacity)
             }
             .frame(width: geo.size.width, height: geo.size.height)
             .clipped()
@@ -757,7 +758,8 @@ extension View {
                 SurfacePhotoBackgroundView(
                     kind: .liveActivity,
                     settings: settings,
-                    veilOpacity: 0.55
+                    veilOpacity: 0.45,
+                    veilColor: .black
                 )
             }
         }
@@ -1399,8 +1401,10 @@ private struct PomodoroLiveActivityButtons: View {
                 .frame(maxWidth: .infinity)
                 .frame(height: 34)
         }
-        .buttonStyle(.borderedProminent)
-        .tint(Color(hex: context.state.accentHex))
+        .buttonStyle(.plain)
+        .foregroundStyle(Color.white)
+        .background(Color(hex: context.state.inkHex), in: Capsule())
+        .overlay(Capsule().stroke(Color.white.opacity(0.45), lineWidth: 1))
         .accessibilityLabel(title)
     }
 }
@@ -1420,12 +1424,12 @@ private struct PomodoroLiveActivityLockView: View {
                     if context.state.completedFocusCount > 0 {
                         Text("\(context.state.completedFocusCount)回終わり")
                             .font(.caption.weight(.semibold))
-                            .opacity(0.75)
+                            .opacity(0.88)
                     }
                     if context.state.isPaused {
                         Text("一時停止中")
                             .font(.caption.weight(.semibold))
-                            .opacity(0.75)
+                            .opacity(0.88)
                     }
                 }
                 Spacer(minLength: 8)
@@ -1451,11 +1455,11 @@ private struct PomodoroLiveActivityLockView: View {
             PomodoroLiveActivityButtons(context: context)
         }
         .padding(14)
-        .foregroundStyle(Color(hex: context.state.inkHex))
+        .foregroundStyle(Color.white)
         .background { LiveActivitySeasonalDecorations(backgroundHex: context.state.backgroundHex) }
         .liveActivityPhotoBackground(context.state.photo)
         .activityBackgroundTint(Color(hex: context.state.backgroundHex.last ?? "FFFFFF"))
-        .activitySystemActionForegroundColor(Color(hex: context.state.inkHex))
+        .activitySystemActionForegroundColor(Color.white)
         .widgetURL(URL(string: "mainichi-chotto://pomodoro"))
     }
 }
@@ -1571,8 +1575,10 @@ private struct StartedEntryLiveActivityButtons: View {
                 .frame(maxWidth: .infinity)
                 .frame(height: 34)
         }
-        .buttonStyle(.borderedProminent)
-        .tint(Color(hex: context.state.accentHex))
+        .buttonStyle(.plain)
+        .foregroundStyle(Color.white)
+        .background(Color(hex: context.state.inkHex), in: Capsule())
+        .overlay(Capsule().stroke(Color.white.opacity(0.45), lineWidth: 1))
         .accessibilityLabel("\(context.state.title)を\(title)")
     }
 }
@@ -1603,12 +1609,12 @@ private struct StartedEntryLiveActivityLockView: View {
                         }
                     }
                     .font(.caption.weight(.semibold))
-                    .opacity(0.75)
+                    .opacity(0.88)
                     .lineLimit(1)
                     if !context.state.memo.isEmpty {
                         Text(context.state.memo)
                             .font(.caption)
-                            .opacity(0.75)
+                            .opacity(0.88)
                             .lineLimit(1)
                     }
                 }
@@ -1619,17 +1625,17 @@ private struct StartedEntryLiveActivityLockView: View {
                     Text(context.state.estimateEndsAt != nil && !context.isStale
                          ? "目安まで" : "経過")
                         .font(.caption2.weight(.semibold))
-                        .opacity(0.75)
+                        .opacity(0.88)
                 }
             }
             StartedEntryLiveActivityButtons(context: context)
         }
         .padding(14)
-        .foregroundStyle(Color(hex: context.state.inkHex))
+        .foregroundStyle(Color.white)
         .background { LiveActivitySeasonalDecorations(backgroundHex: context.state.backgroundHex) }
         .liveActivityPhotoBackground(context.state.photo)
         .activityBackgroundTint(Color(hex: context.state.backgroundHex.last ?? "FFFFFF"))
-        .activitySystemActionForegroundColor(Color(hex: context.state.inkHex))
+        .activitySystemActionForegroundColor(Color.white)
     }
 }
 
@@ -1638,6 +1644,7 @@ private struct StartedEntryLiveActivityLockView: View {
 struct RemainingLiveActivity: Widget {
     var body: some WidgetConfiguration {
         ActivityConfiguration(for: RemainingLiveActivityAttributes.self) { context in
+            VStack(spacing: 8) {
             HStack(spacing: 10) {
                 if context.state.showsCharacter {
                     WidgetCharacterFace(
@@ -1660,7 +1667,7 @@ struct RemainingLiveActivity: Widget {
                     if !context.state.nextTitle.isEmpty {
                         Text("次: \(context.state.nextTitle)")
                             .font(.caption.weight(.semibold))
-                            .opacity(0.75)
+                            .opacity(0.88)
                             .lineLimit(1)
                     }
                 }
@@ -1668,13 +1675,26 @@ struct RemainingLiveActivity: Widget {
                 Text("\(context.state.remainingCount)")
                     .font(.system(size: 30, weight: .bold, design: .rounded).monospacedDigit())
             }
+            Button(intent: PomodoroLiveActivityIntent(action: "startFocus")) {
+                Label("ポモドーロ開始", systemImage: "play.fill")
+                    .font(.subheadline.weight(.bold))
+                    .lineLimit(1)
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 34)
+            }
+            .buttonStyle(.plain)
+            .foregroundStyle(Color.white)
+            .background(Color(hex: context.state.inkHex), in: Capsule())
+            .overlay(Capsule().stroke(Color.white.opacity(0.45), lineWidth: 1))
+            .accessibilityLabel("ポモドーロを開始")
+            }
             .padding(.horizontal, 14)
             .padding(.vertical, 10)
-            .foregroundStyle(Color(hex: context.state.inkHex))
+            .foregroundStyle(Color.white)
             .background { LiveActivitySeasonalDecorations(backgroundHex: context.state.backgroundHex) }
             .liveActivityPhotoBackground(context.state.photo)
         .activityBackgroundTint(Color(hex: context.state.backgroundHex.last ?? "FFFFFF"))
-            .activitySystemActionForegroundColor(Color(hex: context.state.inkHex))
+            .activitySystemActionForegroundColor(Color.white)
             .widgetURL(URL(string: "mainichi-chotto://tag/%E3%81%99%E3%81%B9%E3%81%A6"))
         } dynamicIsland: { context in
             DynamicIsland {
@@ -1709,6 +1729,20 @@ struct RemainingLiveActivity: Widget {
                 DynamicIslandExpandedRegion(.trailing) {
                     Text("\(context.state.remainingCount)")
                         .font(.title3.monospacedDigit().weight(.bold))
+                }
+                DynamicIslandExpandedRegion(.bottom) {
+                    Button(intent: PomodoroLiveActivityIntent(action: "startFocus")) {
+                        Label("ポモドーロ開始", systemImage: "play.fill")
+                            .font(.subheadline.weight(.bold))
+                            .lineLimit(1)
+                            .frame(maxWidth: .infinity)
+                            .frame(height: 34)
+                    }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(Color.white)
+                    .background(Color(hex: context.state.inkHex), in: Capsule())
+                    .overlay(Capsule().stroke(Color.white.opacity(0.45), lineWidth: 1))
+                    .accessibilityLabel("ポモドーロを開始")
                 }
             } compactLeading: {
                 Image(systemName: "pawprint.fill")

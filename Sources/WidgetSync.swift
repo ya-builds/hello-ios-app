@@ -110,6 +110,8 @@ struct PhoneWidgetSettingsSection: View {
     let theme: SeasonalThemeDefinition
     let specialBackgroundID: String
     let characterID: String
+    let tagColorRaw: String
+    let themeColorRaw: String
     let previewEntries: [PhoneWidgetEntry]
     @Binding var widgetPhoto: SurfacePhotoSettings
     @Binding var liveActivityPhoto: SurfacePhotoSettings
@@ -117,6 +119,11 @@ struct PhoneWidgetSettingsSection: View {
     /// Photo chosen/removed/adjusted: republish and refresh Live
     /// Activities so the new placement shows straight away.
     var onPhotoChange: () -> Void = {}
+    /// Live Activity switches live with the other lock-screen
+    /// surfaces here, not on the Pomodoro screen. They are stored in
+    /// the existing Pomodoro settings so defaults and export/import
+    /// keep working unchanged.
+    @State private var pomodoroSettings = PomodoroStore.loadSettings()
 
     var body: some View {
         Section {
@@ -136,6 +143,11 @@ struct PhoneWidgetSettingsSection: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
+            Toggle("Live Activityを表示", isOn: liveActivityBinding)
+            Toggle("未完了タスクを表示し続ける", isOn: remainingLiveActivityBinding)
+            Text("ポモドーロと開始中のタスク・サイトを、ロック画面とDynamic Islandに表示します。未完了タスクはタグにかかわらず全件表示し、サイトは含みません。")
+                .font(.caption)
+                .foregroundStyle(.secondary)
             preview
                 .listRowInsets(EdgeInsets(top: 8, leading: 12, bottom: 8, trailing: 12))
             Picker("表示するタグ", selection: $tag) {
@@ -184,13 +196,13 @@ struct PhoneWidgetSettingsSection: View {
             Picker("ホーム画面の操作", selection: $homeActionMode) {
                 Text("即時").tag("immediate")
                 Text("二段階").tag("twoStep")
-                Text("変更なし（表示だけ）").tag("displayOnly")
+                Text("表示のみ").tag("displayOnly")
             }
             .tint(.primary)
             Picker("ロック画面の操作", selection: $lockActionMode) {
                 Text("即時").tag("immediate")
                 Text("二段階").tag("twoStep")
-                Text("変更なし（表示だけ）").tag("displayOnly")
+                Text("表示のみ").tag("displayOnly")
             }
             .tint(.primary)
         } header: {
@@ -205,18 +217,69 @@ struct PhoneWidgetSettingsSection: View {
         .onChange(of: showCharacter) { _, _ in onChange() }
         .onChange(of: homeActionMode) { _, _ in onChange() }
         .onChange(of: lockActionMode) { _, _ in onChange() }
+        .onAppear {
+            // Pick up values restored by import or changed elsewhere
+            // while this settings screen was not shown.
+            pomodoroSettings = PomodoroStore.loadSettings()
+        }
+    }
+
+    private var liveActivityBinding: Binding<Bool> {
+        Binding(
+            get: { pomodoroSettings.liveActivityEnabled },
+            set: { enabled in
+                updatePomodoroSettings { $0.liveActivityEnabled = enabled }
+            }
+        )
+    }
+
+    private var remainingLiveActivityBinding: Binding<Bool> {
+        Binding(
+            get: { pomodoroSettings.remainingLiveActivityEnabled },
+            set: { enabled in
+                updatePomodoroSettings { $0.remainingLiveActivityEnabled = enabled }
+            }
+        )
+    }
+
+    private func updatePomodoroSettings(
+        _ mutate: (inout PomodoroSettings) -> Void
+    ) {
+        var settings = PomodoroStore.loadSettings()
+        mutate(&settings)
+        settings = settings.normalized
+        pomodoroSettings = settings
+        PomodoroStore.saveSettings(settings)
+        PomodoroLiveActivityManager.sync(
+            state: PomodoroStore.loadEffectiveState(),
+            settings: settings
+        )
+        StartedEntryLiveActivityActionHandler.syncCurrentStored()
+        WidgetCenter.shared.reloadAllTimelines()
     }
 
     private var preview: some View {
         ZStack(alignment: .bottomTrailing) {
-            if background == "photo", widgetPhoto.enabled,
-               let photo = SurfacePhotoLocalStore.loadImage(.widget) {
-                CustomBackgroundView(image: photo, mode: widgetPhoto.mode,
-                                     scale: widgetPhoto.scale,
-                                     offsetX: widgetPhoto.offsetX,
-                                     offsetY: widgetPhoto.offsetY)
-                Color.white.opacity(0.45)
-            } else {
+            switch background {
+            case "photo" where widgetPhoto.enabled:
+                if let photo = SurfacePhotoLocalStore.loadImage(.widget) {
+                    CustomBackgroundView(image: photo, mode: widgetPhoto.mode,
+                                         scale: widgetPhoto.scale,
+                                         offsetX: widgetPhoto.offsetX,
+                                         offsetY: widgetPhoto.offsetY)
+                    Color.white.opacity(0.45)
+                } else {
+                    SeasonalDecorationView(theme: theme, specialBackgroundID: specialBackgroundID, keepsPastelInDarkMode: true)
+                }
+            case "simple":
+                Color(.systemBackground)
+            case "tag":
+                LinearGradient(colors: [previewTagColor, previewTagColor.opacity(0.82)],
+                               startPoint: .topLeading, endPoint: .bottomTrailing)
+            case "app":
+                LinearGradient(colors: [previewAppColor, previewAppColor.opacity(0.82)],
+                               startPoint: .topLeading, endPoint: .bottomTrailing)
+            default:
                 SeasonalDecorationView(theme: theme, specialBackgroundID: specialBackgroundID, keepsPastelInDarkMode: true)
             }
             VStack(alignment: .leading, spacing: 7) {
@@ -226,7 +289,10 @@ struct PhoneWidgetSettingsSection: View {
                     Spacer()
                     Text("残り\(previewEntries.count)件").font(.caption2.weight(.semibold))
                 }
-                .foregroundStyle(Color(hex: theme.inkHex))
+                .foregroundStyle(previewInkColor)
+                Text("\(scope == "today" ? "今日の対象だけ" : "残り全部")・任意サイト\(includeOptional ? "含める" : "含めない")・\(actionModeLabel)")
+                    .font(.caption2)
+                    .foregroundStyle(previewInkColor.opacity(0.75))
                 if previewEntries.isEmpty {
                     HStack(spacing: 8) {
                         if showCharacter {
@@ -236,7 +302,7 @@ struct PhoneWidgetSettingsSection: View {
                         }
                         Text("今日はおしまい")
                             .font(.subheadline.weight(.bold))
-                            .foregroundStyle(Color(hex: theme.inkHex))
+                            .foregroundStyle(previewInkColor)
                         Spacer()
                     }
                     .frame(maxHeight: .infinity)
@@ -253,6 +319,7 @@ struct PhoneWidgetSettingsSection: View {
                                 }
                             }
                             Spacer(minLength: 4)
+                            if homeActionMode != "displayOnly" {
                             Image(systemName: "pawprint.fill")
                                 .font(.system(size: 17, weight: .bold))
                                 .foregroundStyle(.white)
@@ -265,6 +332,7 @@ struct PhoneWidgetSettingsSection: View {
                                 .frame(width: 38, height: 38)
                                 .background(Color.white.opacity(0.85), in: Circle())
                                 .accessibilityLabel("\(entry.title)を今日はやらない")
+                            }
                         }
                         .padding(.horizontal, 10)
                         .padding(.vertical, 6)
@@ -281,10 +349,57 @@ struct PhoneWidgetSettingsSection: View {
                     .opacity(0.95)
             }
         }
-        .frame(height: 150)
+        .frame(height: 168)
         .clipShape(RoundedRectangle(cornerRadius: 22))
+        .id("\(tag)|\(scope)|\(includeOptional)|\(background)|\(showCharacter)|\(homeActionMode)|\(lockActionMode)|\(widgetPhoto.version)|\(widgetPhoto.enabled)|\(widgetPhoto.mode)|\(widgetPhoto.scale)|\(widgetPhoto.offsetX)|\(widgetPhoto.offsetY)|\(previewEntries.map(\.id).joined(separator: ","))")
         .accessibilityElement(children: .contain)
         .accessibilityLabel("ウィジェットの見本")
+    }
+
+    private var actionModeLabel: String {
+        switch homeActionMode {
+        case "twoStep": return "操作は二段階"
+        case "displayOnly": return "表示のみ"
+        default: return "操作は即時"
+        }
+    }
+
+    private var previewInkColor: Color {
+        switch background {
+        case "tag", "app": return .white
+        case "simple": return .primary
+        default: return Color(hex: theme.inkHex)
+        }
+    }
+
+    private var previewTagColor: Color {
+        switch tagColorRaw {
+        case "blue": return .blue
+        case "green": return .green
+        case "orange": return .orange
+        case "pink": return .pink
+        case "purple": return .purple
+        case "gray": return .gray
+        default: return Color(hex: theme.accentHex)
+        }
+    }
+
+    private var previewAppColor: Color {
+        switch themeColorRaw {
+        case "pink": return .pink
+        case "orange": return .orange
+        case "purple": return .purple
+        case "blue": return .blue
+        case "green": return .green
+        case "pastelPink": return Color(red: 0.96, green: 0.62, blue: 0.75)
+        case "mint": return Color(red: 0.45, green: 0.85, blue: 0.70)
+        case "lavender": return Color(red: 0.70, green: 0.62, blue: 0.95)
+        case "pastelYellow": return Color(red: 0.95, green: 0.80, blue: 0.35)
+        case "strawberry": return Color(red: 0.94, green: 0.38, blue: 0.52)
+        case "skySoda": return Color(red: 0.30, green: 0.72, blue: 0.92)
+        case "cocoa": return Color(red: 0.55, green: 0.36, blue: 0.24)
+        default: return .teal
+        }
     }
 }
 

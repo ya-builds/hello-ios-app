@@ -210,15 +210,6 @@ struct PomodoroView: View {
                             value: binding(\.longBreakMinutes), in: 1...180)
                 }
                 .listRowBackground(cardColor)
-
-                Section("ロック画面") {
-                    Toggle("Live Activityを表示", isOn: liveActivityBinding)
-                    Toggle("未完了タスクを表示し続ける", isOn: remainingLiveActivityBinding)
-                    Text("ポモドーロと開始中のタスク・サイトを、ロック画面とDynamic Islandに表示します。未完了タスクはタグにかかわらず全件表示し、サイトは含みません。")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-                .listRowBackground(cardColor)
             }
             .scrollContentBackground(.hidden)
             .tint(themeColor)
@@ -252,20 +243,6 @@ struct PomodoroView: View {
             state: model.state,
             settings: model.settings,
             displayContext: liveActivityDisplayContext
-        )
-    }
-
-    private var liveActivityBinding: Binding<Bool> {
-        Binding(
-            get: { model.settings.liveActivityEnabled },
-            set: { enabled in update { $0.liveActivityEnabled = enabled } }
-        )
-    }
-
-    private var remainingLiveActivityBinding: Binding<Bool> {
-        Binding(
-            get: { model.settings.remainingLiveActivityEnabled },
-            set: { enabled in update { $0.remainingLiveActivityEnabled = enabled } }
         )
     }
 

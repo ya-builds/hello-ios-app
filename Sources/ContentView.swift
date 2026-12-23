@@ -3028,30 +3028,6 @@ struct ContentView: View {
             Button { closeSettingsThen { showingReminders = true } } label: { Label("通知設定", systemImage: "bell") }
             Button { closeSettingsThen { showingPomodoro = true } } label: { Label("ポモドーロ", systemImage: "timer") }
         }
-        Section("Apple Watch") {
-            Picker("表示範囲", selection: $watchScopeRaw) {
-                Text("残り全部").tag("all")
-                Text("今日の対象だけ").tag("today")
-            }
-            .tint(.primary)
-            Toggle("任意サイトを含める", isOn: $watchIncludeOptional)
-        }
-        PhoneWidgetSettingsSection(
-            tags: store.categories,
-            tag: $widgetTag, scope: $widgetScopeRaw,
-            includeOptional: $widgetIncludeOptional,
-            background: $widgetBackgroundRaw,
-            showCharacter: $widgetShowCharacter,
-            homeActionMode: $widgetHomeActionModeRaw,
-            lockActionMode: $widgetLockActionModeRaw,
-            theme: rewardPoints.resolvedTheme,
-            specialBackgroundID: rewardPoints.specialBackgroundID,
-            characterID: characterRaw,
-            previewEntries: widgetPreviewEntries,
-            widgetPhoto: widgetPhotoBinding,
-            liveActivityPhoto: liveActivityPhotoBinding
-        ) { publishWidgetSnapshot() } onPhotoChange: { refreshNotifications() }
-        NovelSettingsSection()
         Section {
             Picker("標準のバッジ対象", selection: $badgeTarget) {
                 Text("すべて").tag("すべて")
@@ -3074,6 +3050,32 @@ struct ContentView: View {
                  ? "バッジ件数と「今日は済み」の対象です。任意サイトは入りません。曜日ごとの対象はタグタブで設定できます。"
                  : "タグタブで曜日ごとの対象を設定しているため、そちらが優先されます。標準に戻すにはタグタブで曜日設定をやめてください。")
         }
+        Section("Apple Watch") {
+            Picker("表示範囲", selection: $watchScopeRaw) {
+                Text("残り全部").tag("all")
+                Text("今日の対象だけ").tag("today")
+            }
+            .tint(.primary)
+            Toggle("任意サイトを含める", isOn: $watchIncludeOptional)
+        }
+        PhoneWidgetSettingsSection(
+            tags: store.categories,
+            tag: $widgetTag, scope: $widgetScopeRaw,
+            includeOptional: $widgetIncludeOptional,
+            background: $widgetBackgroundRaw,
+            showCharacter: $widgetShowCharacter,
+            homeActionMode: $widgetHomeActionModeRaw,
+            lockActionMode: $widgetLockActionModeRaw,
+            theme: rewardPoints.resolvedTheme,
+            specialBackgroundID: rewardPoints.specialBackgroundID,
+            characterID: characterRaw,
+            tagColorRaw: store.tagColors[widgetTag] ?? "",
+            themeColorRaw: themeColorRaw,
+            previewEntries: widgetPreviewEntries,
+            widgetPhoto: widgetPhotoBinding,
+            liveActivityPhoto: liveActivityPhotoBinding
+        ) { publishWidgetSnapshot() } onPhotoChange: { refreshNotifications() }
+        NovelSettingsSection()
     }
     }
 
@@ -6213,6 +6215,7 @@ struct ShareSheet: UIViewControllerRepresentable {
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("6.45", ["設定画面を見直しました。"]),
         ("6.44", ["背景写真を設定できるようにしました。"]),
         ("6.43", ["ロック画面表示を追加しました。"]),
         ("6.42", ["表示とウィジェットを見直しました。"]),
