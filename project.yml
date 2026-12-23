@@ -44,13 +44,6 @@ targets:
             sips -z 180 180 "$DEST/$name-1024.png" --out "$DEST/${name}60x60@3x.png" >/dev/null
             rm -f "$DEST/$name-1024.png"
           done
-      - name: Remove Watch app for SideStore build
-        basedOnDependencyAnalysis: false
-        script: |
-          set -e
-          if [ "$GITHUB_ACTIONS" = "true" ]; then
-            rm -rf "$TARGET_BUILD_DIR/$FULL_PRODUCT_NAME/Watch"
-          fi
     resources:
       - path: Sources/Assets.xcassets
     info:
@@ -156,6 +149,9 @@ targets:
         ASSETCATALOG_COMPILER_ALTERNATE_APPICON_NAMES: "WhiteBear PawIcon BookStarIcon CheckIcon MaiIcon HeartPawIcon RibbonStarIcon PuddingIcon ProgressCheckIcon CalendarBookmarkIcon FlatCalendarBookmarkIcon GreenCalendarBookmarkIcon WideBookmarkCheckIcon"
         ASSETCATALOG_COMPILER_INCLUDE_ALL_APPICON_ASSETS: "YES"
         ENABLE_USER_SCRIPT_SANDBOXING: "NO"
+      configs:
+        Release:
+          EXCLUDED_SOURCE_FILE_NAMES: "HelloWatch.app"
   HelloWatch:
     type: application
     platform: watchOS
