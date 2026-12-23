@@ -186,7 +186,7 @@ struct TaskDefinition: Identifiable, Codable, Equatable {
          memo: String = "",
          hour: Int = 9,
          minute: Int = 0,
-         repeatKind: TaskRepeatKind = .daily,
+         repeatKind: TaskRepeatKind = .once,
          weekdays: [Int] = [],
          monthDay: Int = 1,
          intervalValue: Int = 1,
@@ -1293,7 +1293,7 @@ struct TaskDefinitionEditView: View {
                                                   minute: definition?.minute ?? 0,
                                                   second: 0,
                                                   of: Date()) ?? Date())
-        _repeatKind = State(initialValue: definition?.repeatKind ?? .daily)
+        _repeatKind = State(initialValue: definition?.repeatKind ?? .once)
         _weekdays = State(initialValue: Set(definition?.weekdays
             ?? [calendar.component(.weekday, from: logicalToday)]))
         _monthDay = State(initialValue: definition?.monthDay

@@ -6350,6 +6350,7 @@ struct ShareSheet: UIViewControllerRepresentable {
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("6.62", ["タスクの初期値を見直しました。"]),
         ("6.61", ["今日の飾りを表示するかどうか選べるようにしました。"]),
         ("6.60", ["通知の間隔に加算式を追加しました。"]),
         ("6.59", ["ウィジェットの表示を見直しました。"]),
