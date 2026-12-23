@@ -178,7 +178,7 @@ struct PhoneWidgetSnapshot: Codable, Equatable {
 struct PhoneWidgetAction: Codable, Equatable, Identifiable {
     var id: UUID
     var entryID: String
-    /// "start", "done" or "skip".
+    /// "start", "pause", "done" or "skip".
     var action: String
     /// Start of day of the logical day the widget was showing.
     var logicalDay: Date

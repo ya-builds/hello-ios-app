@@ -256,6 +256,16 @@ struct WatchEntryDetailView: View {
                     }
                     .buttonStyle(.borderedProminent)
                     .tint(.teal)
+                } else if entry.kind == "task" {
+                    Button {
+                        store.send(action: "pause", for: entry)
+                        dismiss()
+                    } label: {
+                        Label("一時停止", systemImage: "pause.fill")
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.bordered)
+                    .tint(.orange)
                 }
                 Button {
                     store.send(action: "done", for: entry)

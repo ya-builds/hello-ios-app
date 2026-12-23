@@ -129,7 +129,7 @@ enum CheckTiming: String, Codable, CaseIterable, Identifiable {
 /// explicit 304 from a conditional request counts as cache; everything
 /// else (200, no stored validator, errors) counts as a fresh fetch.
 enum SequenceAction {
-    case done, skipped, later, end
+    case done, skipped, later, end, paused
 }
 
 enum CheckFetchKind {
@@ -1690,6 +1690,8 @@ struct ContentView: View {
         .sheet(item: $editingTaskOccurrence) { card in
             TaskOccurrenceEditView(card: card, onSaveMemo: { memo in
                 taskStore.setExtraMemo(memo, for: card)
+            }, onPause: {
+                pauseTask(card)
             }, onEditDefinition: {
                 editingTaskOccurrence = nil
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
@@ -2128,7 +2130,7 @@ struct ContentView: View {
     private func applyPendingWatchActions() {
         let actions = WatchSyncManager.shared.drainPendingActions()
         guard !actions.isEmpty else { return }
-        for action in actions {
+        for action in actions.sorted(by: { $0.createdAt < $1.createdAt }) {
             if action.entryID.hasPrefix("site-"),
                let id = UUID(uuidString: String(action.entryID.dropFirst(5))),
                let item = store.items.first(where: { $0.id == id }) {
@@ -2143,6 +2145,8 @@ struct ContentView: View {
                       let id = UUID(uuidString: String(action.entryID.dropFirst(5))) {
                 if action.action == "start" {
                     taskStore.start(occurrenceID: id, at: action.createdAt)
+                } else if action.action == "pause" {
+                    taskStore.pause(occurrenceID: id, at: action.createdAt)
                 } else if action.action == "done" {
                     taskStore.complete(occurrenceID: id, at: action.createdAt)
                 } else if action.action == "skip" {
@@ -2260,6 +2264,15 @@ struct ContentView: View {
                             startedAt: existing.startedAt,
                             estimateMinutes: definition.estimateMinutes,
                             startTimeText: definition.timeText))
+                    } else if (definition.skippedScheduledDays ?? []).contains(where: {
+                                  Calendar.current.startOfDay(for: $0) == logicalDay
+                              }) {
+                        continue
+                    } else if definition.skipsNextIfPendingExists,
+                              taskStore.hasPendingOccurrence(forRepeatOriginID: definition.id) {
+                        // A pending occurrence remains, so this scheduled
+                        // day will be skipped instead of created.
+                        continue
                     } else {
                         entries.append(PhoneWidgetEntry(
                             id: "task-future-\(definition.id.uuidString)-\(Int(logicalDay.timeIntervalSince1970))",
@@ -2346,7 +2359,7 @@ struct ContentView: View {
         let boundary = DayBoundary(minutes: taskStore.dayBoundaryMinutes)
         let logicalToday = boundary.logicalDate(for: Date())
         for action in actions.sorted(by: { $0.createdAt < $1.createdAt }) {
-            let awardable = action.action == "done"
+            let awardable = (action.action == "done" || action.action == "pause")
                 && action.createdAt >= rewardPoints.activatedAt
                 && action.logicalDay <= logicalToday
             if action.entryID.hasPrefix("site-"),
@@ -2396,10 +2409,12 @@ struct ContentView: View {
     }
 
     private func applyWidgetTaskAction(occurrenceID: UUID, action: PhoneWidgetAction, awardable: Bool) {
+        var applied = true
         if action.action == "start" { taskStore.start(occurrenceID: occurrenceID, at: action.createdAt) }
+        else if action.action == "pause" { applied = taskStore.pause(occurrenceID: occurrenceID, at: action.createdAt) }
         else if action.action == "done" { taskStore.complete(occurrenceID: occurrenceID, at: action.createdAt) }
         else if action.action == "skip" { taskStore.skip(occurrenceID: occurrenceID, at: action.createdAt) }
-        if awardable {
+        if awardable, applied {
             // Occurrence-scoped key: the same occurrence can only be
             // completed once, whenever the app applies the action.
             rewardPoints.award(key: "task-\(occurrenceID.uuidString)|done", points: 1)
@@ -2473,6 +2488,7 @@ struct ContentView: View {
             badgeWeekdaysByTag: badgeWeekdaysByTag,
             taskCards: taskStore.visibleCards(),
             taskDefinitions: taskStore.definitions,
+            taskOccurrences: taskStore.occurrences,
             taskTags: Set(taskCategories),
             tagOrder: tagDisplayOrder,
             dayBoundaryMinutes: taskStore.dayBoundaryMinutes
@@ -4053,7 +4069,7 @@ struct ContentView: View {
                         Button {
                             editingTaskOccurrence = card
                         } label: {
-                            TaskRow(card: card, isSimple: displayMode == .simple, tagColors: store.tagColors, onStart: { startTask(card) }, onComplete: { taskStore.complete(card) })
+                            TaskRow(card: card, isSimple: displayMode == .simple, tagColors: store.tagColors, onStart: { startTask(card) }, onComplete: { taskStore.complete(card) }, onPause: { pauseTask(card) })
                         }
                         .contextMenu { taskMenu(card) }
                     }
@@ -4173,7 +4189,7 @@ struct ContentView: View {
                             Button {
                                 editingTaskOccurrence = card
                             } label: {
-                                TaskCard(card: card, tagColors: store.tagColors, onStart: { startTask(card) }, onComplete: { taskStore.complete(card) })
+                                TaskCard(card: card, tagColors: store.tagColors, onStart: { startTask(card) }, onComplete: { taskStore.complete(card) }, onPause: { pauseTask(card) })
                             }
                             .offset(x: cardDragOffsets[card.id] ?? 0)
                             .simultaneousGesture(
@@ -4257,6 +4273,11 @@ struct ContentView: View {
     private func startTask(_ card: TaskCardData) {
         taskStore.start(card)
         refreshNotifications(requestPermission: true)
+    }
+
+    private func pauseTask(_ card: TaskCardData) {
+        taskStore.pause(card)
+        refreshNotifications()
     }
 
     @ViewBuilder
@@ -4351,6 +4372,11 @@ struct ContentView: View {
         if card.isPending, card.occurrence.startedAt == nil {
             Button { startTask(card) } label: {
                 Label("開始", systemImage: "play.circle")
+            }
+        }
+        if card.isPending, card.occurrence.startedAt != nil {
+            Button { pauseTask(card) } label: {
+                Label("一時停止", systemImage: "pause.circle")
             }
         }
         Button {
@@ -5727,17 +5753,18 @@ struct ContentView: View {
             guard sequenceQueue.count > 1 else { return }
             sequenceQueue.removeFirst()
             sequenceQueue.append(entry)
-        case .done, .skipped:
+        case .done, .skipped, .paused:
             switch entry {
             case .site(let id):
                 if let item = store.items.first(where: { $0.id == id }) {
                     if action == .done { store.setDoneToday(item, true) }
-                    else { store.setSkippedToday(item, true) }
+                    else if action == .skipped { store.setSkippedToday(item, true) }
                 }
             case .task(let id):
                 if let card = taskStore.visibleCards().first(where: { $0.id == id }) {
                     if action == .done { taskStore.complete(card) }
-                    else { taskStore.skip(card) }
+                    else if action == .skipped { taskStore.skip(card) }
+                    else if action == .paused { pauseTask(card) }
                 }
             }
             sequenceQueue.removeFirst()
@@ -5973,6 +6000,7 @@ struct ShareSheet: UIViewControllerRepresentable {
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("6.41", ["タスクの一時停止を追加しました。"]),
         ("6.40", ["一覧と再生を見直しました。"]),
         ("6.39", ["インストール方法を見直しました。"]),
         ("6.38", ["インストール方法を見直しました。"]),
@@ -8942,14 +8970,23 @@ struct SequenceTaskView: View {
                 .font(.subheadline)
                 Spacer()
                 HStack(spacing: 10) {
-                    Button {
-                        onStart()
-                    } label: {
-                        Label(card.occurrence.startedAt == nil ? "開始" : "開始中", systemImage: "play.fill")
-                            .frame(maxWidth: .infinity)
+                    if card.occurrence.startedAt == nil {
+                        Button {
+                            onStart()
+                        } label: {
+                            Label("開始", systemImage: "play.fill")
+                                .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.bordered)
+                    } else {
+                        Button {
+                            onAction(.paused)
+                        } label: {
+                            Label("一時停止", systemImage: "pause.fill")
+                                .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.bordered)
                     }
-                    .buttonStyle(.bordered)
-                    .disabled(card.occurrence.startedAt != nil)
                     Button {
                         onAction(.done)
                     } label: {

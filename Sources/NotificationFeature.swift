@@ -201,6 +201,9 @@ struct RemainingNotificationContext {
     /// All task definitions, used to assume future occurrences when
     /// reserving notifications ahead of time.
     var taskDefinitions: [TaskDefinition] = []
+    /// All task occurrences, including future pending ones moved ahead,
+    /// used to skip creating/reserving the next repeat occurrence.
+    var taskOccurrences: [TaskOccurrence] = []
     /// Tags whose kind is `.task`. A rule for one of these tags is a task
     /// notification rule instead of a remaining-item rule.
     var taskTags: Set<String> = []
@@ -477,6 +480,10 @@ final class RemainingNotificationStore: ObservableObject {
                 content.categoryIdentifier = candidate.rule.intervalMinutes == nil
                     ? RemainingNotificationActionHandler.startOnceCategoryID
                     : RemainingNotificationActionHandler.startRepeatCategoryID
+            } else if candidate.phase == "completion" && !isTask {
+                content.categoryIdentifier = candidate.rule.intervalMinutes == nil
+                    ? RemainingNotificationActionHandler.siteCompletionOnceCategoryID
+                    : RemainingNotificationActionHandler.siteCompletionRepeatCategoryID
             } else if candidate.phase == "completion" || isTask {
                 content.categoryIdentifier = candidate.rule.intervalMinutes == nil
                     ? RemainingNotificationActionHandler.taskOnceCategoryID
@@ -579,6 +586,16 @@ final class RemainingNotificationStore: ObservableObject {
         return context.taskTags.contains(tag)
     }
 
+    private func hasPendingTask(forRepeatOriginID originID: UUID,
+                                context: RemainingNotificationContext) -> Bool {
+        let definitionsByID = Dictionary(context.taskDefinitions.map { ($0.id, $0) },
+                                         uniquingKeysWith: { first, _ in first })
+        return context.taskOccurrences.contains { occurrence in
+            occurrence.status == .pending
+                && definitionsByID[occurrence.definitionID]?.repeatOriginID == originID
+        }
+    }
+
     /// Whether a pending "あとで知らせる" reservation should survive a
     /// reschedule. Remaining snoozes survive while the rule still has
     /// remaining items/tasks; task snoozes survive only while that exact
@@ -629,6 +646,21 @@ final class RemainingNotificationStore: ObservableObject {
                   let definition = context.taskDefinitions.first(where: {
                       $0.id == definitionID && $0.tag == tag && $0.isEnabled
                   }) else { return false }
+            let exactPending = context.taskOccurrences.contains {
+                $0.definitionID == definitionID
+                    && $0.status == .pending
+                    && calendar.startOfDay(for: $0.scheduledDay) == scheduledDay
+            }
+            if exactPending { return true }
+            if definition.skipsNextIfPendingExists,
+               hasPendingTask(forRepeatOriginID: definition.id, context: context) {
+                return false
+            }
+            if (definition.skippedScheduledDays ?? []).contains(where: {
+                calendar.startOfDay(for: $0) == scheduledDay
+            }) {
+                return false
+            }
             return !TaskStore.occurrenceDates(for: definition, from: scheduledDay, through: scheduledDay).isEmpty
         }
 
@@ -1110,12 +1142,44 @@ final class RemainingNotificationStore: ObservableObject {
             )
             existingKeys.insert("\(card.definition.id.uuidString)|\(scheduledDay.timeIntervalSince1970)")
         }
+        // Future pending occurrences (for example moved to a later day)
+        // get their own chain on their scheduled day.
+        let definitionsByID = Dictionary(context.taskDefinitions.map { ($0.id, $0) },
+                                         uniquingKeysWith: { first, _ in first })
+        for occurrence in context.taskOccurrences where occurrence.status == .pending {
+            guard let definition = definitionsByID[occurrence.definitionID],
+                  definition.tag == tag else { continue }
+            let scheduledDay = calendar.startOfDay(for: occurrence.scheduledDay)
+            guard scheduledDay > logicalToday else { continue }
+            let key = "\(definition.id.uuidString)|\(scheduledDay.timeIntervalSince1970)"
+            guard !existingKeys.contains(key) else { continue }
+            existingKeys.insert(key)
+            chainsByDefinition[definition.id, default: []].append(
+                Chain(definition: definition, scheduledDay: scheduledDay,
+                      occurrenceID: occurrence.id,
+                      start: boundary.notificationStart(
+                          scheduledDay: scheduledDay,
+                          hour: definition.hour,
+                          minute: definition.minute
+                      ),
+                      startedAt: occurrence.startedAt)
+            )
+        }
         if let tomorrow = calendar.date(byAdding: .day, value: 1, to: logicalToday),
            let horizon = calendar.date(byAdding: .day, value: 400, to: logicalToday) {
             for definition in context.taskDefinitions where definition.tag == tag && definition.isEnabled {
                 for scheduledDay in TaskStore.occurrenceDates(for: definition, from: tomorrow, through: horizon) {
                     let key = "\(definition.id.uuidString)|\(scheduledDay.timeIntervalSince1970)"
                     guard !existingKeys.contains(key) else { continue }
+                    if (definition.skippedScheduledDays ?? []).contains(where: {
+                        calendar.startOfDay(for: $0) == scheduledDay
+                    }) {
+                        continue
+                    }
+                    if definition.skipsNextIfPendingExists,
+                       hasPendingTask(forRepeatOriginID: definition.id, context: context) {
+                        continue
+                    }
                     let start = boundary.notificationStart(
                         scheduledDay: scheduledDay,
                         hour: definition.hour,
@@ -1844,6 +1908,28 @@ final class RemainingNotificationStore: ObservableObject {
             if !scopedPendingTasks(rule: rule, logicalDay: logicalDay, context: context, through: logicalDay).isEmpty {
                 return true
             }
+            // A pending occurrence moved to a future day is not in the
+            // visible cards yet, but it still counts as remaining then.
+            let definitionsByID = Dictionary(context.taskDefinitions.map { ($0.id, $0) },
+                                             uniquingKeysWith: { first, _ in first })
+            let futureBadgeTags = Set(context.badgeWeekdaysByTag.filter {
+                $0.value.contains(Calendar.current.component(.weekday, from: logicalDay))
+            }.keys)
+            if rule.tag == nil,
+               context.taskOccurrences.contains(where: { occurrence in
+                   guard occurrence.status == .pending,
+                         Calendar.current.startOfDay(for: occurrence.scheduledDay) <= logicalDay,
+                         let definition = definitionsByID[occurrence.definitionID] else {
+                       return false
+                   }
+                   if rule.scope == .todayTarget {
+                       return futureBadgeTags.contains("すべて")
+                           || futureBadgeTags.contains(definition.tag)
+                   }
+                   return true
+               }) {
+                return true
+            }
             let weekday = Calendar.current.component(.weekday, from: logicalDay)
             let badgeTags = Set(context.badgeWeekdaysByTag.filter { $0.value.contains(weekday) }.keys)
             guard rule.tag == nil else { return false }
@@ -1854,6 +1940,15 @@ final class RemainingNotificationStore: ObservableObject {
             return context.taskDefinitions.contains { definition in
                 guard definition.isEnabled,
                       !tagsWithEnabledRule.contains(definition.tag) else { return false }
+                if (definition.skippedScheduledDays ?? []).contains(where: {
+                    Calendar.current.startOfDay(for: $0) == logicalDay
+                }) {
+                    return false
+                }
+                if definition.skipsNextIfPendingExists,
+                   hasPendingTask(forRepeatOriginID: definition.id, context: context) {
+                    return false
+                }
                 if rule.scope == .todayTarget,
                    !badgeTags.contains("すべて"),
                    !badgeTags.contains(definition.tag) {
@@ -1893,12 +1988,15 @@ enum RemainingNotificationActionHandler {
     static let taskOnceCategoryID = "task.once"
     static let startRepeatCategoryID = "timing.start.repeat"
     static let startOnceCategoryID = "timing.start.once"
+    static let siteCompletionRepeatCategoryID = "timing.siteCompletion.repeat"
+    static let siteCompletionOnceCategoryID = "timing.siteCompletion.once"
     static let aggregateRepeatCategoryID = "timing.aggregate.repeat"
     static let aggregateOnceCategoryID = "timing.aggregate.once"
     static let pomodoroCategoryID = "pomodoro.phaseEnd"
     static let stopActionID = "remaining.stop"
     static let snoozeActionID = "remaining.snooze"
     static let startActionID = "timing.start"
+    static let pauseActionID = "task.pause"
     static let completeActionID = "task.complete"
     static let skipActionID = "task.skip"
 
@@ -1908,6 +2006,7 @@ enum RemainingNotificationActionHandler {
         let complete = UNNotificationAction(identifier: completeActionID, title: "完了", options: [])
         let skip = UNNotificationAction(identifier: skipActionID, title: "今日はやらない", options: [])
         let start = UNNotificationAction(identifier: startActionID, title: "開始", options: [])
+        let pause = UNNotificationAction(identifier: pauseActionID, title: "一時停止", options: [])
         let repeatCategory = UNNotificationCategory(
             identifier: repeatCategoryID,
             actions: [stop],
@@ -1922,13 +2021,13 @@ enum RemainingNotificationActionHandler {
         )
         let taskRepeatCategory = UNNotificationCategory(
             identifier: taskRepeatCategoryID,
-            actions: [complete, skip, stop],
+            actions: [pause, complete, skip, stop],
             intentIdentifiers: [],
             options: []
         )
         let taskOnceCategory = UNNotificationCategory(
             identifier: taskOnceCategoryID,
-            actions: [complete, skip, stop, snooze],
+            actions: [pause, complete, skip, stop, snooze],
             intentIdentifiers: [],
             options: []
         )
@@ -1941,6 +2040,18 @@ enum RemainingNotificationActionHandler {
         let startOnceCategory = UNNotificationCategory(
             identifier: startOnceCategoryID,
             actions: [start, skip, stop, snooze],
+            intentIdentifiers: [],
+            options: []
+        )
+        let siteCompletionRepeatCategory = UNNotificationCategory(
+            identifier: siteCompletionRepeatCategoryID,
+            actions: [complete, skip, stop],
+            intentIdentifiers: [],
+            options: []
+        )
+        let siteCompletionOnceCategory = UNNotificationCategory(
+            identifier: siteCompletionOnceCategoryID,
+            actions: [complete, skip, stop, snooze],
             intentIdentifiers: [],
             options: []
         )
@@ -1967,6 +2078,7 @@ enum RemainingNotificationActionHandler {
         UNUserNotificationCenter.current().setNotificationCategories([
             repeatCategory, onceCategory, taskRepeatCategory, taskOnceCategory,
             startRepeatCategory, startOnceCategory,
+            siteCompletionRepeatCategory, siteCompletionOnceCategory,
             aggregateRepeatCategory, aggregateOnceCategory, pomodoroCategory
         ])
     }
@@ -2113,8 +2225,9 @@ enum RemainingNotificationActionHandler {
         } else if userInfo["phase"] as? String == "start" {
             snoozed.categoryIdentifier = startOnceCategoryID
         } else {
-            snoozed.categoryIdentifier = (isTask || kind == "siteTiming")
-                ? taskOnceCategoryID : onceCategoryID
+            snoozed.categoryIdentifier = isTask
+                ? taskOnceCategoryID
+                : (kind == "siteTiming" ? siteCompletionOnceCategoryID : onceCategoryID)
         }
         snoozed.userInfo = userInfo
         let trigger = UNTimeIntervalNotificationTrigger(

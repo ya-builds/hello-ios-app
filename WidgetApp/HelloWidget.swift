@@ -456,9 +456,13 @@ struct HelloWidgetView: View {
             }
             Spacer(minLength: 4)
             if isStarted(item: item, day: day) {
-                Text("開始中")
-                    .font(.caption2.weight(.bold))
-                    .foregroundStyle(.teal)
+                if item.kind == "task", config.actionMode != "displayOnly", let day {
+                    actionButton(item: item, day: day, action: "pause")
+                } else {
+                    Text("開始中")
+                        .font(.caption2.weight(.bold))
+                        .foregroundStyle(.teal)
+                }
             } else if config.actionMode != "displayOnly", let day {
                 actionButton(item: item, day: day, action: "start")
             }
@@ -486,6 +490,7 @@ struct HelloWidgetView: View {
             && confirmation?.logicalDay == day.logicalDay
         let isDone = action == "done"
         let isStart = action == "start"
+        let isPause = action == "pause"
         return Button(intent: HelloWidgetActionIntent(entryID: item.id, action: action,
                                                       logicalDay: day.logicalDay,
                                                       mode: config.actionMode)) {
@@ -493,10 +498,10 @@ struct HelloWidgetView: View {
                 Circle()
                     .fill(confirming
                           ? Color.orange
-                          : (isDone || isStart ? Color(hex: theme.accentHex) : Color.white.opacity(0.9)))
-                Image(systemName: confirming ? "checkmark" : (isStart ? "play.fill" : (isDone ? "pawprint.fill" : "shoeprints.fill")))
+                          : (isDone || isStart || isPause ? Color(hex: theme.accentHex) : Color.white.opacity(0.9)))
+                Image(systemName: confirming ? "checkmark" : (isStart ? "play.fill" : (isPause ? "pause.fill" : (isDone ? "pawprint.fill" : "shoeprints.fill"))))
                     .font(.system(size: isDone ? 16 : 14, weight: .bold))
-                    .foregroundStyle(isDone || isStart || confirming
+                    .foregroundStyle(isDone || isStart || isPause || confirming
                                      ? Color.white
                                      : Color(hex: theme.inkHex).opacity(0.65))
             }
@@ -509,9 +514,9 @@ struct HelloWidgetView: View {
         }
         .buttonStyle(.plain)
         .accessibilityLabel(confirming
-                            ? "\(item.title)を\(isDone ? "済み" : "今日はやらない")で確定する"
-                            : "\(item.title)を\(isStart ? "開始する" : (isDone ? "済みにする" : "今日はやらない"))")
-        .accessibilityHint(config.actionMode == "twoStep" && !confirming && !isStart
+                            ? "\(item.title)を\(isPause ? "一時停止" : (isDone ? "済み" : "今日はやらない"))で確定する"
+                            : "\(item.title)を\(isStart ? "開始する" : (isPause ? "一時停止する" : (isDone ? "済みにする" : "今日はやらない")))")
+        .accessibilityHint(config.actionMode == "twoStep" && !confirming && !isStart && !isPause
                            ? "もう一度押すと確定します"
                            : "")
     }
@@ -552,6 +557,8 @@ struct HelloWidgetView: View {
             if config.actionMode != "displayOnly", let day, let first = entries.first {
                 if !isStarted(item: first, day: day) {
                     lockActionButton(item: first, day: day, action: "start")
+                } else if first.kind == "task" {
+                    lockActionButton(item: first, day: day, action: "pause")
                 }
                 lockActionButton(item: first, day: day, action: "done")
                 lockActionButton(item: first, day: day, action: "skip")
@@ -568,17 +575,18 @@ struct HelloWidgetView: View {
             && confirmation?.logicalDay == day.logicalDay
         let isDone = action == "done"
         let isStart = action == "start"
+        let isPause = action == "pause"
         return Button(intent: HelloWidgetActionIntent(entryID: item.id, action: action,
                                                       logicalDay: day.logicalDay,
                                                       mode: config.actionMode)) {
-            Image(systemName: confirming ? "checkmark" : (isStart ? "play.fill" : (isDone ? "pawprint.fill" : "shoeprints.fill")))
+            Image(systemName: confirming ? "checkmark" : (isStart ? "play.fill" : (isPause ? "pause.fill" : (isDone ? "pawprint.fill" : "shoeprints.fill"))))
                 .font(.system(size: 15, weight: .bold))
                 .frame(width: 30, height: 30)
         }
         .buttonStyle(.plain)
         .accessibilityLabel(confirming
-                            ? "\(item.title)を\(isDone ? "済み" : "今日はやらない")で確定する"
-                            : "\(item.title)を\(isStart ? "開始する" : (isDone ? "済みにする" : "今日はやらない"))")
+                            ? "\(item.title)を\(isPause ? "一時停止" : (isDone ? "済み" : "今日はやらない"))で確定する"
+                            : "\(item.title)を\(isStart ? "開始する" : (isPause ? "一時停止する" : (isDone ? "済みにする" : "今日はやらない")))")
     }
 
     private func inlineView(count: Int) -> some View {

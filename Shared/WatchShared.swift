@@ -28,7 +28,7 @@ struct WatchSnapshot: Codable, Equatable {
 struct WatchAction: Codable, Identifiable, Equatable {
     var id: UUID
     var entryID: String
-    /// "start", "done" or "skip".
+    /// "start", "pause", "done" or "skip".
     var action: String
     var createdAt: Date
 }

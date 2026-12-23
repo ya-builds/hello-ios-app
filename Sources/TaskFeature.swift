@@ -168,6 +168,17 @@ struct TaskDefinition: Identifiable, Codable, Equatable {
     var estimateMinutes: Int?
     /// Previous actual duration in seconds. Never changes the estimate.
     var lastActualSeconds: Int?
+    /// When true (the default, including definitions saved before this
+    /// setting existed), a scheduled occurrence is not created while an
+    /// earlier occurrence from the same repeat definition is still pending.
+    var skipNextIfPendingExists: Bool?
+    /// For a one-off remaining task created by pausing, the repeat
+    /// definition it came from. Nil for ordinary definitions.
+    var originDefinitionID: UUID?
+    /// Scheduled days whose occurrence creation was skipped because a
+    /// pending occurrence remained. Kept so skipped days are not
+    /// backfilled after that pending occurrence is finished.
+    var skippedScheduledDays: [Date]?
 
     init(id: UUID = UUID(),
          tag: String,
@@ -184,7 +195,10 @@ struct TaskDefinition: Identifiable, Codable, Equatable {
          isEnabled: Bool = true,
          createdAt: Date = Date(),
          estimateMinutes: Int? = nil,
-         lastActualSeconds: Int? = nil) {
+         lastActualSeconds: Int? = nil,
+         skipNextIfPendingExists: Bool? = true,
+         originDefinitionID: UUID? = nil,
+         skippedScheduledDays: [Date]? = nil) {
         self.id = id
         self.tag = tag
         self.text = text
@@ -199,9 +213,21 @@ struct TaskDefinition: Identifiable, Codable, Equatable {
         self.endDay = endDay.map { Calendar.current.startOfDay(for: $0) }
         self.isEnabled = isEnabled
         self.createdAt = createdAt
-        self.estimateMinutes = estimateMinutes.map { min(max($0, 1), 1440) }
+        self.estimateMinutes = estimateMinutes.map { min(max($0, 0), 1440) }
         self.lastActualSeconds = lastActualSeconds
+        self.skipNextIfPendingExists = skipNextIfPendingExists
+        self.originDefinitionID = originDefinitionID
+        self.skippedScheduledDays = skippedScheduledDays?.map {
+            Calendar.current.startOfDay(for: $0)
+        }
     }
+
+    /// Existing definitions without the stored setting default to on.
+    var skipsNextIfPendingExists: Bool { skipNextIfPendingExists ?? true }
+
+    /// The repeat definition this task belongs to: itself, or the origin
+    /// for a remaining task created by pausing.
+    var repeatOriginID: UUID { originDefinitionID ?? id }
 
     var timeText: String { String(format: "%d:%02d", hour, minute) }
 
@@ -374,7 +400,7 @@ final class TaskStore: ObservableObject {
     }
 
     /// Applies a notification action directly to the stored state, without
-    /// needing a live store. `action` is "start", "complete" or "skip".
+    /// needing a live store. `action` is "start", "pause", "complete" or "skip".
     nonisolated static func applyNotificationAction(occurrenceID: UUID, action: String, at date: Date = Date()) -> Bool {
         var state = loadState()
         guard let index = state.occurrences.firstIndex(where: { $0.id == occurrenceID }),
@@ -382,6 +408,10 @@ final class TaskStore: ObservableObject {
             return false
         }
         switch action.lowercased() {
+        case "pause":
+            guard state.occurrences[index].status == .pending,
+                  state.occurrences[index].startedAt != nil else { return false }
+            return pauseInState(&state, occurrenceID: occurrenceID, at: date)
         case "start":
             guard state.occurrences[index].status == .pending else { return false }
             if let existing = state.occurrences[index].startedAt, existing <= date {
@@ -445,6 +475,13 @@ final class TaskStore: ObservableObject {
                 var copy = definition
                 copy.id = UUID()
                 definitionIDMap[definition.id] = copy.id
+            }
+            for definition in backup.definitions {
+                var copy = definition
+                copy.id = definitionIDMap[definition.id] ?? UUID()
+                copy.originDefinitionID = definition.originDefinitionID.map {
+                    definitionIDMap[$0] ?? $0
+                }
                 definitions.append(copy)
                 if !copy.tag.isEmpty {
                     tagKinds[copy.tag] = .task
@@ -522,8 +559,17 @@ final class TaskStore: ObservableObject {
         definition.intervalValue = max(definition.intervalValue, 1)
         definition.hour = min(max(definition.hour, 0), 23)
         definition.minute = min(max(definition.minute, 0), 59)
-        definition.estimateMinutes = definition.estimateMinutes.map { min(max($0, 1), 1440) }
+        definition.estimateMinutes = definition.estimateMinutes.map { min(max($0, 0), 1440) }
         if let index = definitions.firstIndex(where: { $0.id == definition.id }) {
+            let old = definitions[index]
+            if old.repeatKind != definition.repeatKind
+                || old.weekdays != definition.weekdays
+                || old.monthDay != definition.monthDay
+                || old.intervalValue != definition.intervalValue
+                || old.startDay != definition.startDay
+                || old.endDay != definition.endDay {
+                definition.skippedScheduledDays = nil
+            }
             definitions[index] = definition
         } else {
             definitions.append(definition)
@@ -645,6 +691,8 @@ final class TaskStore: ObservableObject {
 
         for definition in definitions where definition.isEnabled {
             // Remove future pending occurrences outside the edited schedule.
+            // A remaining task from pausing is a one-off definition of its
+            // own, so it is not removed by the origin definition's schedule.
             let beforeRemoval = occurrences.count
             occurrences.removeAll { occurrence in
                 occurrence.definitionID == definition.id
@@ -659,10 +707,39 @@ final class TaskStore: ObservableObject {
                     .filter { $0.definitionID == definition.id }
                     .map { calendar.startOfDay(for: $0.scheduledDay) }
             )
+            let skippedDays = Set(
+                (definition.skippedScheduledDays ?? []).map {
+                    calendar.startOfDay(for: $0)
+                }
+            )
             let dueDays = Self.occurrenceDates(for: definition,
                                                from: definition.startDay,
                                                through: logicalToday)
-            for day in dueDays where !existingDays.contains(day) {
+            let missingDays = dueDays.filter {
+                !existingDays.contains($0) && !skippedDays.contains($0)
+            }
+            guard !missingDays.isEmpty else { continue }
+
+            // Create missing days in order. With skipping on, the first
+            // created occurrence is itself pending, so later missing days
+            // in the same catch-up pass are skipped rather than created
+            // all at once. A pending occurrence moved to a future day, or
+            // a remaining task from pausing, also blocks creation.
+            // Skipped days are remembered so they are not backfilled after
+            // the pending occurrence is finished.
+            for day in missingDays {
+                if definition.skipsNextIfPendingExists,
+                   hasPendingOccurrence(forRepeatOriginID: definition.repeatOriginID) {
+                    if let index = definitions.firstIndex(where: { $0.id == definition.id }) {
+                        var days = definitions[index].skippedScheduledDays ?? []
+                        if !days.contains(where: { calendar.startOfDay(for: $0) == day }) {
+                            days.append(day)
+                            definitions[index].skippedScheduledDays = days
+                            changed = true
+                        }
+                    }
+                    continue
+                }
                 occurrences.append(TaskOccurrence(definitionID: definition.id, scheduledDay: day))
                 changed = true
             }
@@ -797,6 +874,90 @@ final class TaskStore: ObservableObject {
         }
     }
 
+    /// Whether any pending occurrence belongs to the repeat definition
+    /// `originID`, including a remaining task created by pausing.
+    func hasPendingOccurrence(forRepeatOriginID originID: UUID) -> Bool {
+        let definitionsByID = Dictionary(definitions.map { ($0.id, $0) },
+                                         uniquingKeysWith: { first, _ in first })
+        return occurrences.contains { occurrence in
+            occurrence.status == .pending
+                && definitionsByID[occurrence.definitionID]?.repeatOriginID == originID
+        }
+    }
+
+    @discardableResult
+    func pause(_ card: TaskCardData, at date: Date = Date()) -> Bool {
+        pause(occurrenceID: card.id, at: date)
+    }
+
+    /// Pauses a started task in the Taskuma style: the current occurrence
+    /// is completed with its actual duration, and one new pending
+    /// one-off task is created for the remaining estimate. Remaining time
+    /// is clamped at zero, and a zero-minute remaining task is still
+    /// created. The remaining task keeps the origin repeat definition ID
+    /// so it can be recognised as belonging to that repeat, but it is not
+    /// itself a repeat definition.
+    @discardableResult
+    func pause(occurrenceID: UUID, at date: Date = Date()) -> Bool {
+        var state = State(tagKinds: tagKinds, definitions: definitions, occurrences: occurrences)
+        guard Self.pauseInState(&state, occurrenceID: occurrenceID, at: date) else { return false }
+        definitions = state.definitions
+        occurrences = state.occurrences
+        save()
+        return true
+    }
+
+    private nonisolated static func pauseInState(_ state: inout State,
+                                                 occurrenceID: UUID,
+                                                 at date: Date) -> Bool {
+        guard let occurrenceIndex = state.occurrences.firstIndex(where: { $0.id == occurrenceID }),
+              state.occurrences[occurrenceIndex].status == .pending,
+              let startedAt = state.occurrences[occurrenceIndex].startedAt,
+              date >= startedAt,
+              let definitionIndex = state.definitions.firstIndex(where: {
+                  $0.id == state.occurrences[occurrenceIndex].definitionID
+              }) else {
+            return false
+        }
+        let definition = state.definitions[definitionIndex]
+        let occurrence = state.occurrences[occurrenceIndex]
+        let actual = Int(date.timeIntervalSince(startedAt))
+        let estimateSeconds = (definition.estimateMinutes ?? 0) * 60
+        let remainingSeconds = max(0, estimateSeconds - actual)
+        let remainingMinutes = (remainingSeconds + 59) / 60
+
+        state.occurrences[occurrenceIndex].actualSeconds = actual
+        state.occurrences[occurrenceIndex].status = .completed
+        state.occurrences[occurrenceIndex].completedAt = date
+        state.occurrences[occurrenceIndex].skippedAt = nil
+        state.occurrences[occurrenceIndex].startedAt = nil
+        state.definitions[definitionIndex].lastActualSeconds = actual
+
+        let memo = [definition.memo, occurrence.extraMemo]
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+            .joined(separator: "\n")
+        let remainingDefinition = TaskDefinition(
+            tag: definition.tag,
+            text: definition.text,
+            memo: memo,
+            hour: definition.hour,
+            minute: definition.minute,
+            repeatKind: .once,
+            startDay: DayBoundary.current.logicalDate(for: date),
+            isEnabled: true,
+            estimateMinutes: remainingMinutes,
+            skipNextIfPendingExists: true,
+            originDefinitionID: definition.repeatOriginID
+        )
+        state.definitions.append(remainingDefinition)
+        state.occurrences.append(TaskOccurrence(
+            definitionID: remainingDefinition.id,
+            scheduledDay: remainingDefinition.startDay
+        ))
+        return true
+    }
+
     func skip(_ card: TaskCardData, at date: Date = Date()) { skip(occurrenceID: card.id, at: date) }
     func skip(_ occurrence: TaskOccurrence, at date: Date = Date()) { skip(occurrenceID: occurrence.id, at: date) }
     func skip(occurrenceID: UUID, at date: Date = Date()) {
@@ -904,6 +1065,7 @@ struct TaskRow: View {
     var tagColors: [String: String] = [:]
     var onStart: (() -> Void)? = nil
     var onComplete: (() -> Void)? = nil
+    var onPause: (() -> Void)? = nil
 
     var body: some View {
         HStack(spacing: 12) {
@@ -954,14 +1116,25 @@ struct TaskRow: View {
                 }
                 .buttonStyle(.borderless)
                 .accessibilityLabel("\(card.definition.text)を開始")
-            } else if card.isPending, card.occurrence.startedAt != nil, let onComplete {
-                Button { onComplete() } label: {
-                    Image(systemName: "checkmark.circle.fill")
-                        .font(.title3)
-                        .foregroundStyle(.green)
+            } else if card.isPending, card.occurrence.startedAt != nil {
+                if let onPause {
+                    Button { onPause() } label: {
+                        Image(systemName: "pause.circle.fill")
+                            .font(.title3)
+                            .foregroundStyle(.orange)
+                    }
+                    .buttonStyle(.borderless)
+                    .accessibilityLabel("\(card.definition.text)を一時停止")
                 }
-                .buttonStyle(.borderless)
-                .accessibilityLabel("\(card.definition.text)を完了")
+                if let onComplete {
+                    Button { onComplete() } label: {
+                        Image(systemName: "checkmark.circle.fill")
+                            .font(.title3)
+                            .foregroundStyle(.green)
+                    }
+                    .buttonStyle(.borderless)
+                    .accessibilityLabel("\(card.definition.text)を完了")
+                }
             }
             Image(systemName: "chevron.right")
                 .font(.caption.weight(.semibold))
@@ -979,6 +1152,7 @@ struct TaskCard: View {
     var tagColors: [String: String] = [:]
     var onStart: (() -> Void)? = nil
     var onComplete: (() -> Void)? = nil
+    var onPause: (() -> Void)? = nil
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -994,13 +1168,23 @@ struct TaskCard: View {
                     }
                     .buttonStyle(.borderless)
                     .accessibilityLabel("\(card.definition.text)を開始")
-                } else if card.isPending, card.occurrence.startedAt != nil, let onComplete {
-                    Button { onComplete() } label: {
-                        Image(systemName: "checkmark.circle.fill")
-                            .foregroundStyle(.green)
+                } else if card.isPending, card.occurrence.startedAt != nil {
+                    if let onPause {
+                        Button { onPause() } label: {
+                            Image(systemName: "pause.circle.fill")
+                                .foregroundStyle(.orange)
+                        }
+                        .buttonStyle(.borderless)
+                        .accessibilityLabel("\(card.definition.text)を一時停止")
                     }
-                    .buttonStyle(.borderless)
-                    .accessibilityLabel("\(card.definition.text)を完了")
+                    if let onComplete {
+                        Button { onComplete() } label: {
+                            Image(systemName: "checkmark.circle.fill")
+                                .foregroundStyle(.green)
+                        }
+                        .buttonStyle(.borderless)
+                        .accessibilityLabel("\(card.definition.text)を完了")
+                    }
                 }
                 TaskStatusMark(card: card)
                     .font(.caption)
@@ -1068,6 +1252,7 @@ struct TaskDefinitionEditView: View {
     @State private var hasEndDay: Bool
     @State private var endDay: Date
     @State private var isEnabled: Bool
+    @State private var skipNextIfPendingExists: Bool
     @State private var hasEstimate: Bool
     @State private var estimateText: String
     @State private var scheduledDateTime: Date
@@ -1114,6 +1299,9 @@ struct TaskDefinitionEditView: View {
         _hasEndDay = State(initialValue: definition?.endDay != nil)
         _endDay = State(initialValue: definition?.endDay ?? start)
         _isEnabled = State(initialValue: definition?.isEnabled ?? true)
+        _skipNextIfPendingExists = State(
+            initialValue: definition?.skipsNextIfPendingExists ?? true
+        )
         _hasEstimate = State(initialValue: definition?.estimateMinutes != nil)
         _estimateText = State(initialValue: String(definition?.estimateMinutes ?? 10))
         _scheduledDateTime = State(initialValue: DayBoundary.current.notificationStart(
@@ -1144,8 +1332,8 @@ struct TaskDefinitionEditView: View {
         }
         if hasEstimate {
             guard let estimate = Int(estimateText.trimmingCharacters(in: .whitespacesAndNewlines)),
-                  (1...1440).contains(estimate) else {
-                return "目安時間は1分から1440分で入力してください。"
+                  (0...1440).contains(estimate) else {
+                return "目安時間は0分から1440分で入力してください。"
             }
         }
         return nil
@@ -1223,6 +1411,10 @@ struct TaskDefinitionEditView: View {
                         DatePicker("終了日", selection: $endDay, displayedComponents: .date)
                     }
                     Toggle("繰り返し有効", isOn: $isEnabled)
+                    if repeatKind != .once {
+                        Toggle("未完了が残っていたら次回分を作らない",
+                               isOn: $skipNextIfPendingExists)
+                    }
                 }
                 if let validationMessage {
                     Section {
@@ -1312,7 +1504,10 @@ struct TaskDefinitionEditView: View {
             estimateMinutes: hasEstimate
                 ? Int(estimateText.trimmingCharacters(in: .whitespacesAndNewlines))
                 : nil,
-            lastActualSeconds: definition?.lastActualSeconds
+            lastActualSeconds: definition?.lastActualSeconds,
+            skipNextIfPendingExists: skipNextIfPendingExists,
+            originDefinitionID: definition?.originDefinitionID,
+            skippedScheduledDays: definition?.skippedScheduledDays
         )
         onSave(saved)
         dismiss()
@@ -1326,15 +1521,18 @@ struct TaskOccurrenceEditView: View {
 
     let card: TaskCardData
     let onSaveMemo: (String) -> Void
+    var onPause: (() -> Void)? = nil
     let onEditDefinition: () -> Void
 
     @State private var extraMemo: String
 
     init(card: TaskCardData,
          onSaveMemo: @escaping (String) -> Void,
+         onPause: (() -> Void)? = nil,
          onEditDefinition: @escaping () -> Void) {
         self.card = card
         self.onSaveMemo = onSaveMemo
+        self.onPause = onPause
         self.onEditDefinition = onEditDefinition
         _extraMemo = State(initialValue: card.occurrence.extraMemo)
     }
@@ -1370,6 +1568,16 @@ struct TaskOccurrenceEditView: View {
                 Section("今回分の追記メモ") {
                     TextEditor(text: $extraMemo)
                         .frame(minHeight: 80)
+                }
+                if card.isPending, card.occurrence.startedAt != nil, let onPause {
+                    Section {
+                        Button {
+                            onPause()
+                            dismiss()
+                        } label: {
+                            Label("一時停止", systemImage: "pause.circle.fill")
+                        }
+                    }
                 }
                 Section {
                     Button {

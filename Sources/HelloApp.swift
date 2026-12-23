@@ -84,6 +84,8 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
             switch response.actionIdentifier {
             case RemainingNotificationActionHandler.startActionID:
                 await handleTaskNotificationAction(userInfo: userInfo, action: "start")
+            case RemainingNotificationActionHandler.pauseActionID:
+                await handleTaskNotificationAction(userInfo: userInfo, action: "pause")
             case RemainingNotificationActionHandler.completeActionID:
                 await handleTaskNotificationAction(userInfo: userInfo, action: "complete")
             case RemainingNotificationActionHandler.skipActionID:
