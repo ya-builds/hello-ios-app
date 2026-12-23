@@ -95,96 +95,25 @@ enum SurfacePhotoLocalStore {
     }
 }
 
-/// In-app widget settings. These are the defaults a newly added
-/// widget starts from; each widget's own long-press configuration
-/// ("automatic" there means these values) wins for that widget.
-struct PhoneWidgetSettingsSection: View {
-    let tags: [String]
-    @Binding var tag: String
-    @Binding var scope: String
-    @Binding var includeOptional: Bool
-    @Binding var background: String
-    @Binding var showCharacter: Bool
-    @Binding var homeActionMode: String
-    @Binding var lockActionMode: String
-    let theme: SeasonalThemeDefinition
-    let specialBackgroundID: String
-    let characterID: String
-    let tagColorRaw: String
-    let themeColorRaw: String
-    let previewEntries: [PhoneWidgetEntry]
-    @Binding var widgetPhoto: SurfacePhotoSettings
+/// Live Activity settings, shown at the bottom of the combined
+/// widget / Live Activity category. Stored in the existing
+/// Pomodoro settings so defaults and export/import keep working
+/// unchanged.
+struct LiveActivitySettingsRows: View {
     @Binding var liveActivityPhoto: SurfacePhotoSettings
-    var onChange: () -> Void = {}
-    /// Photo chosen/removed/adjusted: republish and refresh Live
-    /// Activities so the new placement shows straight away.
     var onPhotoChange: () -> Void = {}
-    /// Live Activity switches live with the other lock-screen
-    /// surfaces here, not on the Pomodoro screen. They are stored in
-    /// the existing Pomodoro settings so defaults and export/import
-    /// keep working unchanged.
     @State private var pomodoroSettings = PomodoroStore.loadSettings()
 
     var body: some View {
-        Section {
-            if !PhoneWidgetAppGroup.isAvailable {
-                Label("ウィジェット共有が使えません。署名プロファイルにApp Groupが含まれていないため、一覧とポモドーロはアプリと連動しません。",
-                      systemImage: "exclamationmark.triangle.fill")
-                    .font(.caption)
-                    .foregroundStyle(.orange)
-            } else if let snapshot = PhoneWidgetStore.loadSnapshot() {
-                Label("共有できています（\(snapshot.days.first?.entries.count ?? 0)件・\(snapshot.generatedAt.formatted(date: .omitted, time: .shortened))更新）",
-                      systemImage: "checkmark.circle.fill")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            } else {
-                Label("共有先は使えますが、まだ一覧が公開されていません。",
-                      systemImage: "clock")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
+        Group {
+            Divider()
+            Text("Live Activity")
+                .font(.headline)
             Toggle("Live Activityを表示", isOn: liveActivityBinding)
             Toggle("未完了タスクを表示し続ける", isOn: remainingLiveActivityBinding)
             Text("ポモドーロと開始中のタスク・サイトを、ロック画面とDynamic Islandに表示します。未完了タスクはタグにかかわらず全件表示し、サイトは含みません。")
                 .font(.caption)
                 .foregroundStyle(.secondary)
-            preview
-                .listRowInsets(EdgeInsets(top: 8, leading: 12, bottom: 8, trailing: 12))
-            Picker("表示するタグ", selection: $tag) {
-                Text("すべて").tag("すべて")
-                ForEach(tags, id: \.self) { name in Text(name).tag(name) }
-                Text("なし").tag("なし")
-            }
-            .tint(.primary)
-            Picker("表示範囲", selection: $scope) {
-                Text("残り全部").tag("all")
-                Text("今日の対象だけ").tag("today")
-            }
-            .tint(.primary)
-            Toggle("任意サイトを含める", isOn: $includeOptional)
-            Picker("背景", selection: $background) {
-                Text("季節テーマ").tag("seasonal")
-                Text("タグ色").tag("tag")
-                Text("アプリと合わせる").tag("app")
-                Text("写真").tag("photo")
-                Text("シンプル").tag("simple")
-            }
-            .tint(.primary)
-            Toggle("キャラクターを表示", isOn: $showCharacter)
-            DisclosureGroup("ウィジェットの背景写真") {
-                SurfacePhotoSettingsView(
-                    kind: .widget,
-                    title: "ウィジェット用",
-                    aspectRatio: 2.1,
-                    settings: $widgetPhoto
-                ) {
-                    // Choosing a widget photo also selects it as the
-                    // widget background, so it shows without hunting
-                    // for the background picker.
-                    if widgetPhoto.enabled { background = "photo" }
-                    onPhotoChange()
-                }
-            }
             DisclosureGroup("Live Activityの背景写真") {
                 SurfacePhotoSettingsView(
                     kind: .liveActivity,
@@ -193,30 +122,7 @@ struct PhoneWidgetSettingsSection: View {
                     settings: $liveActivityPhoto
                 ) { onPhotoChange() }
             }
-            Picker("ホーム画面の操作", selection: $homeActionMode) {
-                Text("即時").tag("immediate")
-                Text("二段階").tag("twoStep")
-                Text("表示のみ").tag("displayOnly")
-            }
-            .tint(.primary)
-            Picker("ロック画面の操作", selection: $lockActionMode) {
-                Text("即時").tag("immediate")
-                Text("二段階").tag("twoStep")
-                Text("表示のみ").tag("displayOnly")
-            }
-            .tint(.primary)
-        } header: {
-            Text("ウィジェット")
-        } footer: {
-            Text("ここは新しいウィジェットの初期値です。置いたウィジェットは長押しの「ウィジェットを編集」で、タグ・背景・操作などを個別に変えられます。肉球が済み、足跡が今日はやらないです。")
         }
-        .onChange(of: tag) { _, _ in onChange() }
-        .onChange(of: scope) { _, _ in onChange() }
-        .onChange(of: includeOptional) { _, _ in onChange() }
-        .onChange(of: background) { _, _ in onChange() }
-        .onChange(of: showCharacter) { _, _ in onChange() }
-        .onChange(of: homeActionMode) { _, _ in onChange() }
-        .onChange(of: lockActionMode) { _, _ in onChange() }
         .onAppear {
             // Pick up values restored by import or changed elsewhere
             // while this settings screen was not shown.
@@ -256,6 +162,117 @@ struct PhoneWidgetSettingsSection: View {
         )
         StartedEntryLiveActivityActionHandler.syncCurrentStored()
         WidgetCenter.shared.reloadAllTimelines()
+    }
+}
+
+/// In-app widget settings. These are the defaults a newly added
+/// widget starts from; each widget's own long-press configuration
+/// ("automatic" there means these values) wins for that widget.
+struct PhoneWidgetSettingsSection: View {
+    let tags: [String]
+    @Binding var tag: String
+    @Binding var scope: String
+    @Binding var includeOptional: Bool
+    @Binding var background: String
+    @Binding var showCharacter: Bool
+    @Binding var homeActionMode: String
+    @Binding var lockActionMode: String
+    let theme: SeasonalThemeDefinition
+    let specialBackgroundID: String
+    let characterID: String
+    let tagColorRaw: String
+    let themeColorRaw: String
+    let previewEntries: [PhoneWidgetEntry]
+    @Binding var widgetPhoto: SurfacePhotoSettings
+    @Binding var liveActivityPhoto: SurfacePhotoSettings
+    var onChange: () -> Void = {}
+    /// Photo chosen/removed/adjusted: republish and refresh Live
+    /// Activities so the new placement shows straight away.
+    var onPhotoChange: () -> Void = {}
+
+    var body: some View {
+        Section {
+            if !PhoneWidgetAppGroup.isAvailable {
+                Label("ウィジェット共有が使えません。署名プロファイルにApp Groupが含まれていないため、一覧とポモドーロはアプリと連動しません。",
+                      systemImage: "exclamationmark.triangle.fill")
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+            } else if let snapshot = PhoneWidgetStore.loadSnapshot() {
+                Label("共有できています（\(snapshot.days.first?.entries.count ?? 0)件・\(snapshot.generatedAt.formatted(date: .omitted, time: .shortened))更新）",
+                      systemImage: "checkmark.circle.fill")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            } else {
+                Label("共有先は使えますが、まだ一覧が公開されていません。",
+                      systemImage: "clock")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            preview
+                .listRowInsets(EdgeInsets(top: 8, leading: 12, bottom: 8, trailing: 12))
+            Picker("表示するタグ", selection: $tag) {
+                Text("すべて").tag("すべて")
+                ForEach(tags, id: \.self) { name in Text(name).tag(name) }
+                Text("なし").tag("なし")
+            }
+            .tint(.primary)
+            Picker("表示範囲", selection: $scope) {
+                Text("残り全部").tag("all")
+                Text("今日の対象だけ").tag("today")
+            }
+            .tint(.primary)
+            Toggle("任意サイトを含める", isOn: $includeOptional)
+            Picker("背景", selection: $background) {
+                Text("季節テーマ").tag("seasonal")
+                Text("タグ色").tag("tag")
+                Text("アプリと合わせる").tag("app")
+                Text("写真").tag("photo")
+                Text("シンプル").tag("simple")
+            }
+            .tint(.primary)
+            Toggle("キャラクターを表示", isOn: $showCharacter)
+            DisclosureGroup("ウィジェットの背景写真") {
+                SurfacePhotoSettingsView(
+                    kind: .widget,
+                    title: "ウィジェット用",
+                    aspectRatio: 2.1,
+                    settings: $widgetPhoto
+                ) {
+                    // Choosing a widget photo also selects it as the
+                    // widget background, so it shows without hunting
+                    // for the background picker.
+                    if widgetPhoto.enabled { background = "photo" }
+                    onPhotoChange()
+                }
+            }
+            Picker("ホーム画面の操作", selection: $homeActionMode) {
+                Text("即時").tag("immediate")
+                Text("二段階").tag("twoStep")
+                Text("表示のみ").tag("displayOnly")
+            }
+            .tint(.primary)
+            Picker("ロック画面の操作", selection: $lockActionMode) {
+                Text("即時").tag("immediate")
+                Text("二段階").tag("twoStep")
+                Text("表示のみ").tag("displayOnly")
+            }
+            .tint(.primary)
+            Text("ここは新しいウィジェットの初期値です。置いたウィジェットは長押しの「ウィジェットを編集」で、タグ・背景・操作などを個別に変えられます。肉球が済み、足跡が今日はやらないです。")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            LiveActivitySettingsRows(
+                liveActivityPhoto: $liveActivityPhoto
+            ) { onPhotoChange() }
+        } header: {
+            Text("ウィジェット/Live Activity")
+        }
+        .onChange(of: tag) { _, _ in onChange() }
+        .onChange(of: scope) { _, _ in onChange() }
+        .onChange(of: includeOptional) { _, _ in onChange() }
+        .onChange(of: background) { _, _ in onChange() }
+        .onChange(of: showCharacter) { _, _ in onChange() }
+        .onChange(of: homeActionMode) { _, _ in onChange() }
+        .onChange(of: lockActionMode) { _, _ in onChange() }
     }
 
     private var preview: some View {
