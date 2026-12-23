@@ -275,7 +275,7 @@ final class LinkStore: ObservableObject {
     @Published var items: [LinkItem] = [] {
         didSet { save() }
     }
-    @Published var categories: [String] = ["勉強", "ゲーム", "ナレッジ"] {
+    @Published var categories: [String] = ["勉強", "ゲーム", "ナレッジ", "タスク"] {
         didSet { saveCategories() }
     }
     @Published var tagColors: [String: String] = [:] {
@@ -583,7 +583,7 @@ final class LinkStore: ObservableObject {
     /// Restores the initial registered sites and tags. Day records,
     /// stamps and website records are stored elsewhere and are kept.
     func resetToDefaults() {
-        categories = ["勉強", "ゲーム", "ナレッジ"]
+        categories = ["勉強", "ゲーム", "ナレッジ", "タスク"]
         tagColors = [:]
         items = Self.defaults.map { item in
             var copy = item
@@ -1007,6 +1007,7 @@ struct ContentView: View {
     @State private var appUpdateMessage: String?
     @State private var newCategory = ""
     @State private var renamingCategory: String?
+    @State private var pendingTagKindChange: String?
     @State private var renameCategoryText = ""
     @State private var showingArchive = false
     @State private var showingRecords = false
@@ -1057,6 +1058,7 @@ struct ContentView: View {
     @State private var showingPhrasePopup = false
     @State private var siteTimingFilterRaw = "all"
     @AppStorage("pocketLink.tagDisplayOrder") private var tagDisplayOrderRaw = ""
+    @AppStorage("pocketLink.defaultTaskTagEnsured") private var defaultTaskTagEnsured = false
     @State private var pendingCheckAllIDs: Set<UUID>?
     @State private var showingCharacter = false
     @State private var bearNameText = ""
@@ -1296,6 +1298,7 @@ struct ContentView: View {
                     doneDisplayModeRaw = hideDoneToday ? "hide" : (moveDoneToBottom ? "bottom" : "stay")
                 }
                 taskStore.reloadFromDefaults()
+                ensureDefaultTaskTag()
                 taskStore.generateOccurrences()
                 lastLogicalDay = DayBoundary.logicalDay(for: Date())
                 loadDayRecords()
@@ -1680,37 +1683,14 @@ struct ContentView: View {
             .preferredColorScheme(appearanceColorScheme)
         }
         .sheet(isPresented: $showingSettings) { settingsSheet.preferredColorScheme(appearanceColorScheme) }
-        .sheet(isPresented: $showingPomodoro) { PomodoroView().preferredColorScheme(appearanceColorScheme) }
-        .sheet(isPresented: $showingChangelog) { ChangelogView().preferredColorScheme(appearanceColorScheme) }
+        .sheet(isPresented: presentedBinding($showingPomodoro, fromSettings: false)) { PomodoroView().preferredColorScheme(appearanceColorScheme) }
+        .sheet(isPresented: presentedBinding($showingChangelog, fromSettings: false)) { ChangelogView().preferredColorScheme(appearanceColorScheme) }
         .sheet(isPresented: $showingCharacter) { characterSheet.preferredColorScheme(appearanceColorScheme) }
-        .sheet(isPresented: $showingArchive) {
-            ArchiveListView(items: store.items.filter { $0.isArchived == true }, onRestore: { store.setArchived($0, false) }, onDelete: { showingArchive = false; deleteWithUndo($0) })
-                .preferredColorScheme(appearanceColorScheme)
-        }
-        .sheet(item: $exportFileURL) { url in ShareSheet(items: [url]) }
-        .sheet(isPresented: $showingReminders) {
-            ReminderListView(
-                store: reminderStore,
-                notificationStore: notificationStore,
-                links: store.items.filter { $0.isArchived != true },
-                categories: store.categories,
-                taskTags: Set(taskCategories),
-                onNotificationsChanged: { requestPermission in
-                    refreshNotifications(requestPermission: requestPermission)
-                }
-            )
-                .preferredColorScheme(appearanceColorScheme)
-        }
-        .sheet(isPresented: $showingBulkTags) {
-            BulkTagView(items: store.items.filter { $0.isArchived != true }, categories: normalCategories) { ids, tags in store.applyTags(tags, to: ids) }
-                .preferredColorScheme(appearanceColorScheme)
-        }
-        .sheet(item: $pendingBackup) { backup in
-            ImportBackupView(backup: backup, preview: importPreview(for: backup)) { options in
-                finishImport(backup, options: options)
-            }
-            .preferredColorScheme(appearanceColorScheme)
-        }
+        .sheet(isPresented: presentedBinding($showingArchive, fromSettings: false)) { archiveSheetView }
+        .sheet(item: presentedItemBinding($exportFileURL, fromSettings: false)) { url in ShareSheet(items: [url]) }
+        .sheet(isPresented: presentedBinding($showingReminders, fromSettings: false)) { remindersSheetView }
+        .sheet(isPresented: presentedBinding($showingBulkTags, fromSettings: false)) { bulkTagsSheetView }
+        .sheet(item: presentedItemBinding($pendingBackup, fromSettings: false)) { backup in importBackupSheetView(backup) }
         .sheet(isPresented: $showingAdd) {
             LinkEditView(item: nil, categories: normalCategories, existingItems: store.items) { store.upsert($0) }
                 .id("add-link")
@@ -1762,48 +1742,15 @@ struct ContentView: View {
                 .interactiveDismissDisabled(true)
                 .preferredColorScheme(appearanceColorScheme)
         }
-        .alert("タグを追加", isPresented: $showingAddCategory) {
+        .alert("タグを追加", isPresented: presentedBinding($showingAddCategory, fromSettings: false)) {
             TextField("タグ名", text: $newCategory)
             Picker("種類", selection: $newCategoryKind) {
                 Text("通常タグ").tag(TagKind.normal)
                 Text("タスクタグ").tag(TagKind.task)
             }
             Button("キャンセル", role: .cancel) { newCategory = "" }
-            Button("追加") {
-                let name = newCategory.trimmingCharacters(in: .whitespacesAndNewlines)
-                let existed = store.categories.contains(name)
-                store.addCategory(name)
-                if !existed && store.categories.contains(name) {
-                    taskStore.setKind(newCategoryKind, for: name)
-                }
-                selectedTags = [name]
-                showUntaggedOnly = false
-                newCategory = ""
-                newCategoryKind = .normal
-            }
+            Button("追加") { addCategoryFromAlert() }
         }
-        .alert("タグ名を変更", isPresented: Binding(get: { renamingCategory != nil }, set: { if !$0 { renamingCategory = nil } })) {
-            TextField("タグ名", text: $renameCategoryText)
-            Button("キャンセル", role: .cancel) { renamingCategory = nil }
-            Button("変更") {
-                if let old = renamingCategory {
-                    let new = renameCategoryText.trimmingCharacters(in: .whitespacesAndNewlines)
-                    if store.categories.contains(new), taskStore.kind(for: old) != taskStore.kind(for: new) {
-                        message = "通常タグとタスクタグは統合できません。"
-                        renamingCategory = nil
-                        return
-                    }
-                    store.renameCategory(old, to: new)
-                    if !new.isEmpty && new != "すべて" && new != "なし" { taskStore.renameTag(old, to: new) }
-                    if !new.isEmpty && new != "すべて" && new != "なし" { renameTagDisplayOrder(old, to: new) }
-                    if selectedTags.contains(old) { selectedTags.remove(old); if !new.isEmpty && new != "すべて" && new != "なし" { selectedTags.insert(new) } }
-                    if initialCategory == old && !new.isEmpty && new != "すべて" && new != "なし" { initialCategory = new }
-                    if badgeTarget == old && !new.isEmpty && new != "すべて" && new != "なし" { badgeTarget = new }
-                    if !new.isEmpty && new != "すべて" && new != "なし" { renameWeekdayTarget(old, to: new); renameBadgeWeekdayTag(old, to: new); notificationStore.renameTag(old, to: new) }
-                }
-                renamingCategory = nil
-            }
-        } message: { Text("既にあるタグ名にすると統合されます。") }
         .alert("アクセスしますか？", isPresented: Binding(
             get: { pendingCheckItem != nil },
             set: { if !$0 { pendingCheckItem = nil } }
@@ -1816,7 +1763,7 @@ struct ContentView: View {
         } message: {
             Text("Wi-Fi時のみ確認する設定です。モバイル通信で最新確認しますか？")
         }
-        .alert("アクセスしますか？", isPresented: $showingCheckAllAccessPrompt) {
+        .alert("アクセスしますか？", isPresented: presentedBinding($showingCheckAllAccessPrompt, fromSettings: false)) {
             Button("やめる", role: .cancel) {}
             Button("Wi-Fi対象を除いて更新") { performCheckAll(includeWiFiOnly: false) }
             Button("すべてアクセスする") { performCheckAll(includeWiFiOnly: true) }
@@ -1834,7 +1781,7 @@ struct ContentView: View {
         } message: {
             Text(appUpdateMessage ?? "")
         }
-        .fileImporter(isPresented: $showingImporter, allowedContentTypes: [.json]) { result in
+        .fileImporter(isPresented: presentedBinding($showingImporter, fromSettings: false), allowedContentTypes: [.json]) { result in
             importFile(result)
         }
         .alert("キャラクターの名前", isPresented: $showingBearName) {
@@ -2718,9 +2665,97 @@ struct ContentView: View {
         showingSettings = true
     }
 
-    private func closeSettingsThen(_ action: @escaping () -> Void) {
-        showingSettings = false
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { action() }
+    /// Sheets/alerts that can be opened both from the main view and from
+    /// inside settings are attached in both places, gated by whether
+    /// settings is showing. Presenting them only from the underlying view
+    /// would dismiss the settings sheet first.
+    private func presentedBinding(_ isPresented: Binding<Bool>, fromSettings: Bool) -> Binding<Bool> {
+        Binding(
+            get: { isPresented.wrappedValue && showingSettings == fromSettings },
+            set: { if !$0 { isPresented.wrappedValue = false } }
+        )
+    }
+
+    private func presentedItemBinding<T>(_ item: Binding<T?>, fromSettings: Bool) -> Binding<T?> {
+        Binding(
+            get: { showingSettings == fromSettings ? item.wrappedValue : nil },
+            set: { if $0 == nil { item.wrappedValue = nil } }
+        )
+    }
+
+    private var remindersSheetView: some View {
+        ReminderListView(
+            store: reminderStore,
+            notificationStore: notificationStore,
+            links: store.items.filter { $0.isArchived != true },
+            categories: store.categories,
+            taskTags: Set(taskCategories),
+            onNotificationsChanged: { requestPermission in
+                refreshNotifications(requestPermission: requestPermission)
+            }
+        )
+        .preferredColorScheme(appearanceColorScheme)
+    }
+
+    private var archiveSheetView: some View {
+        ArchiveListView(items: store.items.filter { $0.isArchived == true }, onRestore: { store.setArchived($0, false) }, onDelete: { item in
+            // From settings, keep the archive (and settings) open; the
+            // undo bar is shown inside settings instead.
+            if !showingSettings { showingArchive = false }
+            deleteWithUndo(item)
+        })
+        .preferredColorScheme(appearanceColorScheme)
+    }
+
+    private var bulkTagsSheetView: some View {
+        BulkTagView(items: store.items.filter { $0.isArchived != true }, categories: normalCategories) { ids, tags in store.applyTags(tags, to: ids) }
+            .preferredColorScheme(appearanceColorScheme)
+    }
+
+    private func importBackupSheetView(_ backup: PendingBackup) -> some View {
+        ImportBackupView(backup: backup, preview: importPreview(for: backup)) { options in
+            finishImport(backup, options: options)
+        }
+        .preferredColorScheme(appearanceColorScheme)
+    }
+
+    /// Gives new users a task tag from the start, and adds one once for
+    /// existing users who have none. If the user later deletes it, the
+    /// flag keeps it from coming back. An existing normal tag named
+    /// 「タスク」 is never converted behind the user's back; a differently
+    /// named task tag is added instead.
+    private func ensureDefaultTaskTag() {
+        guard !defaultTaskTagEnsured else { return }
+        defaultTaskTagEnsured = true
+        guard taskCategories.isEmpty else { return }
+        var name = "タスク"
+        if store.categories.contains(name) { name = "やること" }
+        var suffix = 2
+        while store.categories.contains(name) {
+            name = "タスク\(suffix)"
+            suffix += 1
+        }
+        store.addCategory(name)
+        taskStore.setKind(.task, for: name)
+        // Put the default task tag right after 「すべて」.
+        var order = tagDisplayOrder
+        order.removeAll { $0 == name }
+        let insertIndex = (order.firstIndex(of: "すべて") ?? -1) + 1
+        order.insert(name, at: min(insertIndex, order.count))
+        saveTagDisplayOrder(order)
+    }
+
+    private func addCategoryFromAlert() {
+        let name = newCategory.trimmingCharacters(in: .whitespacesAndNewlines)
+        let existed = store.categories.contains(name)
+        store.addCategory(name)
+        if !existed && store.categories.contains(name) {
+            taskStore.setKind(newCategoryKind, for: name)
+        }
+        selectedTags = [name]
+        showUntaggedOnly = false
+        newCategory = ""
+        newCategoryKind = .normal
     }
 
     private var displaySettingsForm: some View {
@@ -3024,8 +3059,8 @@ struct ContentView: View {
                     taskStore.setDayBoundaryMinutes((parts.hour ?? 0) * 60 + (parts.minute ?? 0))
                 }
             ), displayedComponents: .hourAndMinute)
-            Button { closeSettingsThen { showingReminders = true } } label: { Label("通知設定", systemImage: "bell") }
-            Button { closeSettingsThen { showingPomodoro = true } } label: { Label("ポモドーロ", systemImage: "timer") }
+            Button { showingReminders = true } label: { Label("通知設定", systemImage: "bell") }
+            Button { showingPomodoro = true } label: { Label("ポモドーロ", systemImage: "timer") }
         }
         Section {
             Picker("標準のバッジ対象", selection: $badgeTarget) {
@@ -3089,7 +3124,7 @@ struct ContentView: View {
                 order.move(fromOffsets: offsets, toOffset: destination)
                 saveTagDisplayOrder(order)
             }
-            Button { closeSettingsThen { showingAddCategory = true } } label: { Label("タグを追加", systemImage: "plus") }
+            Button { showingAddCategory = true } label: { Label("タグを追加", systemImage: "plus") }
             if storedBadgeWeekdaysByTag != nil {
                 Button(role: .destructive) { badgeWeekdaysByTagRaw = "" } label: {
                     Label("曜日設定をやめて標準に戻す", systemImage: "arrow.uturn.backward")
@@ -3098,7 +3133,7 @@ struct ContentView: View {
         } header: {
             Text("タグとバッジ対象")
         } footer: {
-            Text("ドラッグで並び替えられます。順番はタグバーに反映されます。下の曜日で、バッジと「今日は済み」の対象にする曜日を選べます。ここで設定すると、標準のバッジ対象より曜日ごとの設定が優先されます。任意サイトは入りません。「すべて」と「なし」は色と順序だけ変えられます。右の…からバッジ対象（毎日・すべてに合わせる）、名前変更・統合、色、削除、書き出し、最初に表示ができます。")
+            Text("ドラッグで並び替えられます。順番はタグバーに反映されます。下の曜日で、バッジと「今日は済み」の対象にする曜日を選べます。ここで設定すると、標準のバッジ対象より曜日ごとの設定が優先されます。任意サイトは入りません。「すべて」と「なし」は色と順序だけ変えられます。右の…からバッジ対象（毎日・すべてに合わせる）、名前変更・統合、通常／タスクの種類変更、色、削除、書き出し、最初に表示ができます。")
         }
     }
     .environment(\.editMode, .constant(.active))
@@ -3111,10 +3146,8 @@ struct ContentView: View {
         if category == "なし" {
             return untaggedCount
         }
-        if taskStore.isTaskTag(category) {
-            return taskStore.visibleCards().filter { $0.definition.tag == category }.count
-        }
         return store.items.filter { $0.isArchived != true && $0.tagNames.contains(category) }.count
+            + taskStore.visibleCards().filter { $0.definition.tag == category }.count
     }
 
     @ViewBuilder
@@ -3159,18 +3192,20 @@ struct ContentView: View {
                     } label: { Label("最初に表示する", systemImage: "star") }
                     if !isPseudo {
                         Button {
-                            closeSettingsThen {
-                                renamingCategory = category
-                                renameCategoryText = category
-                            }
+                            renamingCategory = category
+                            renameCategoryText = category
                         } label: { Label("タグ名を変更・統合", systemImage: "pencil") }
-                        if tagCount(category) == 0 && !taskStore.definitions.contains(where: { $0.tag == category }) {
-                            Button {
+                        Button {
+                            let hasCards = store.items.contains { $0.tagNames.contains(category) }
+                                || taskStore.definitions.contains { $0.tag == category }
+                            if hasCards {
+                                pendingTagKindChange = category
+                            } else {
                                 taskStore.setKind(taskStore.isTaskTag(category) ? .normal : .task, for: category)
                                 refreshNotifications()
-                            } label: {
-                                Label(taskStore.isTaskTag(category) ? "通常タグにする" : "タスクタグにする", systemImage: "arrow.left.arrow.right")
                             }
+                        } label: {
+                            Label(taskStore.isTaskTag(category) ? "通常タグにする" : "タスクタグにする", systemImage: "arrow.left.arrow.right")
                         }
                     }
                     Menu {
@@ -3182,7 +3217,7 @@ struct ContentView: View {
                         }
                         Button { store.setTagColor(category, color: nil) } label: { Label("標準に戻す", systemImage: "circle") }
                     } label: { Label("色", systemImage: "paintpalette") }
-                    Button { closeSettingsThen { prepareTagExport(category) } } label: { Label("このタグを書き出す", systemImage: "square.and.arrow.up") }
+                    Button { prepareTagExport(category) } label: { Label("このタグを書き出す", systemImage: "square.and.arrow.up") }
                     if !isPseudo {
                         Button(role: .destructive) {
                             store.deleteCategory(category)
@@ -3265,8 +3300,8 @@ struct ContentView: View {
     private var siteSettingsForm: some View {
     Form {
         Section {
-            Button { closeSettingsThen { showingArchive = true } } label: { Label("アーカイブ", systemImage: "archivebox") }
-            Button { closeSettingsThen { showingBulkTags = true } } label: { Label("一括タグ付け", systemImage: "tag") }
+            Button { showingArchive = true } label: { Label("アーカイブ", systemImage: "archivebox") }
+            Button { showingBulkTags = true } label: { Label("一括タグ付け", systemImage: "tag") }
             Button { requestCheckUncheckedToday() } label: {
                 Label("今日未確認をまとめて最新確認（\(uncheckedTodayItems.count)件）", systemImage: "arrow.clockwise")
             }
@@ -3332,11 +3367,11 @@ struct ContentView: View {
     Form {
         Section("書き出し・読み込み") {
             Menu {
-                Button { closeSettingsThen { prepareExport() } } label: { Label("リンクだけ", systemImage: "link") }
-                Button { closeSettingsThen { prepareSettingsExport() } } label: { Label("設定だけ", systemImage: "gearshape") }
-                Button { closeSettingsThen { prepareCombinedExport() } } label: { Label("全部", systemImage: "square.and.arrow.up.on.square") }
+                Button { prepareExport() } label: { Label("リンクだけ", systemImage: "link") }
+                Button { prepareSettingsExport() } label: { Label("設定だけ", systemImage: "gearshape") }
+                Button { prepareCombinedExport() } label: { Label("全部", systemImage: "square.and.arrow.up.on.square") }
             } label: { Label("書き出し", systemImage: "square.and.arrow.up") }
-            Button { closeSettingsThen { showingImporter = true } } label: { Label("読み込み", systemImage: "square.and.arrow.down") }
+            Button { showingImporter = true } label: { Label("読み込み", systemImage: "square.and.arrow.down") }
         }
         Section("アプリ") {
             HStack {
@@ -3347,7 +3382,7 @@ struct ContentView: View {
             Button { Task { await checkAppUpdate(showResult: true) } } label: {
                 Label(latestAppVersion == nil ? "更新確認" : "更新あり \(latestAppVersion!)", systemImage: "arrow.down.circle")
             }
-            Button { closeSettingsThen { showingChangelog = true } } label: { Label("更新内容", systemImage: "list.bullet.rectangle") }
+            Button { showingChangelog = true } label: { Label("更新内容", systemImage: "list.bullet.rectangle") }
             Link(destination: URL(string: "https://github.com/ya-builds/hello-ios-app")!) {
                 Label("マニュアル", systemImage: "book")
             }
@@ -3457,6 +3492,89 @@ struct ContentView: View {
             Button("閉じる", role: .cancel) {}
         } message: {
             Text(appUpdateMessage ?? "")
+        }
+        .sheet(isPresented: presentedBinding($showingReminders, fromSettings: true)) { remindersSheetView }
+        .sheet(isPresented: presentedBinding($showingPomodoro, fromSettings: true)) { PomodoroView().preferredColorScheme(appearanceColorScheme) }
+        .sheet(isPresented: presentedBinding($showingChangelog, fromSettings: true)) { ChangelogView().preferredColorScheme(appearanceColorScheme) }
+        .sheet(isPresented: presentedBinding($showingArchive, fromSettings: true)) { archiveSheetView }
+        .sheet(isPresented: presentedBinding($showingBulkTags, fromSettings: true)) { bulkTagsSheetView }
+        .sheet(item: presentedItemBinding($exportFileURL, fromSettings: true)) { url in ShareSheet(items: [url]) }
+        .sheet(item: presentedItemBinding($pendingBackup, fromSettings: true)) { backup in importBackupSheetView(backup) }
+        .fileImporter(isPresented: presentedBinding($showingImporter, fromSettings: true), allowedContentTypes: [.json]) { result in
+            importFile(result)
+        }
+        .alert("タグを追加", isPresented: presentedBinding($showingAddCategory, fromSettings: true)) {
+            TextField("タグ名", text: $newCategory)
+            Picker("種類", selection: $newCategoryKind) {
+                Text("通常タグ").tag(TagKind.normal)
+                Text("タスクタグ").tag(TagKind.task)
+            }
+            Button("キャンセル", role: .cancel) { newCategory = "" }
+            Button("追加") { addCategoryFromAlert() }
+        }
+        .alert("タグ名を変更", isPresented: Binding(get: { renamingCategory != nil }, set: { if !$0 { renamingCategory = nil } })) {
+            TextField("タグ名", text: $renameCategoryText)
+            Button("キャンセル", role: .cancel) { renamingCategory = nil }
+            Button("変更") {
+                if let old = renamingCategory {
+                    let new = renameCategoryText.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if store.categories.contains(new), taskStore.kind(for: old) != taskStore.kind(for: new) {
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { message = "通常タグとタスクタグは統合できません。" }
+                        renamingCategory = nil
+                        return
+                    }
+                    store.renameCategory(old, to: new)
+                    if !new.isEmpty && new != "すべて" && new != "なし" { taskStore.renameTag(old, to: new) }
+                    if !new.isEmpty && new != "すべて" && new != "なし" { renameTagDisplayOrder(old, to: new) }
+                    if selectedTags.contains(old) { selectedTags.remove(old); if !new.isEmpty && new != "すべて" && new != "なし" { selectedTags.insert(new) } }
+                    if initialCategory == old && !new.isEmpty && new != "すべて" && new != "なし" { initialCategory = new }
+                    if badgeTarget == old && !new.isEmpty && new != "すべて" && new != "なし" { badgeTarget = new }
+                    if !new.isEmpty && new != "すべて" && new != "なし" { renameWeekdayTarget(old, to: new); renameBadgeWeekdayTag(old, to: new); notificationStore.renameTag(old, to: new) }
+                }
+                renamingCategory = nil
+            }
+        } message: { Text("既にあるタグ名にすると統合されます。") }
+        .alert("種類を変更", isPresented: Binding(get: { pendingTagKindChange != nil }, set: { if !$0 { pendingTagKindChange = nil } })) {
+            Button("キャンセル", role: .cancel) { pendingTagKindChange = nil }
+            Button("変更する") {
+                if let category = pendingTagKindChange {
+                    taskStore.setKind(taskStore.isTaskTag(category) ? .normal : .task, for: category)
+                    refreshNotifications()
+                }
+                pendingTagKindChange = nil
+            }
+        } message: {
+            if let category = pendingTagKindChange {
+                let siteCount = store.items.filter { $0.tagNames.contains(category) }.count
+                let taskCount = taskStore.definitions.filter { $0.tag == category }.count
+                Text("「\(category)」を\(taskStore.isTaskTag(category) ? "通常タグ" : "タスクタグ")にします。登録済みのサイト\(siteCount)件とタスク\(taskCount)件は消えず、そのまま残ります。これから追加するカードの種類が変わります。")
+            }
+        }
+        .alert("アクセスしますか？", isPresented: presentedBinding($showingCheckAllAccessPrompt, fromSettings: true)) {
+            Button("やめる", role: .cancel) {}
+            Button("Wi-Fi対象を除いて更新") { performCheckAll(includeWiFiOnly: false) }
+            Button("すべてアクセスする") { performCheckAll(includeWiFiOnly: true) }
+        } message: {
+            Text("Wi-Fi時のみ確認するサイトがあります。モバイル通信でどうしますか？")
+        }
+        .overlay(alignment: .bottom) {
+            if let deletedItem {
+                HStack(spacing: 16) {
+                    Text("「\(deletedItem.title)」を削除しました").lineLimit(1)
+                    Button("元に戻す") {
+                        store.restoreDeleted(deletedItem, at: deletedIndex)
+                        self.deletedItem = nil
+                    }
+                    .fontWeight(.semibold)
+                }
+                .font(.subheadline)
+                .padding(.horizontal, 16)
+                .padding(.vertical, 12)
+                .background(.regularMaterial, in: Capsule())
+                .shadow(radius: 6)
+                .padding(.horizontal)
+                .padding(.bottom, 12)
+            }
         }
     }
 
@@ -4731,6 +4849,8 @@ struct ContentView: View {
         browserSession.clearOpened()
         for tag in taskCategories { taskStore.deleteTag(tag) }
         store.resetToDefaults()
+        defaultTaskTagEnsured = false
+        ensureDefaultTaskTag()
         PageArchiveStore.prune(validItemIDs: Set(store.items.map(\.id)))
         selectedTags = []
         showUntaggedOnly = false
@@ -4901,7 +5021,7 @@ struct ContentView: View {
             ($0.checkTiming.flatMap(CheckTiming.init(rawValue:)) ?? globalCheckTiming) == .wifiOnly
         }
         if hasWiFiOnly && !browserSession.isWiFi {
-            closeSettingsThen { showingCheckAllAccessPrompt = true }
+            showingCheckAllAccessPrompt = true
         } else {
             performCheckAll(includeWiFiOnly: true)
         }
@@ -6214,6 +6334,7 @@ struct ShareSheet: UIViewControllerRepresentable {
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("6.51", ["設定画面を見直しました。"]),
         ("6.50", ["テーマを追加しました。"]),
         ("6.49", ["ウィジェットを見直しました。"]),
         ("6.48", ["共有を見直しました。"]),
