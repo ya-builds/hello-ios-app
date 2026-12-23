@@ -49,7 +49,8 @@ targets:
     info:
       path: Sources/Info.plist
       properties:
-        CFBundleDisplayName: 毎日ちょっとずつ
+        CFBundleDisplayName: Mainichi Chotto
+        CFBundleName: MainichiChotto
         CFBundleShortVersionString: "6.35"
         CFBundleVersion: "132"
         UILaunchStoryboardName: ""
@@ -167,7 +168,8 @@ targets:
     info:
       path: WatchApp/Info.plist
       properties:
-        CFBundleDisplayName: 毎日ちょっとずつ
+        CFBundleDisplayName: Mainichi Chotto
+        CFBundleName: MainichiChotto
         CFBundleShortVersionString: "6.35"
         CFBundleVersion: "132"
         CFBundleIconName: AppIcon
@@ -198,7 +200,8 @@ targets:
     info:
       path: WatchWidget/Info.plist
       properties:
-        CFBundleDisplayName: 残り件数
+        CFBundleDisplayName: Remaining Count
+        CFBundleName: RemainingCount
         CFBundleShortVersionString: "6.35"
         CFBundleVersion: "132"
         NSExtension:
@@ -226,7 +229,8 @@ targets:
     info:
       path: WidgetApp/Info.plist
       properties:
-        CFBundleDisplayName: 毎日ちょっとずつ
+        CFBundleDisplayName: Mainichi Chotto
+        CFBundleName: MainichiChotto
         CFBundleShortVersionString: "6.35"
         CFBundleVersion: "132"
         NSExtension:
