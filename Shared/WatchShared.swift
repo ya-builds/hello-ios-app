@@ -37,7 +37,7 @@ struct WatchAction: Codable, Identifiable, Equatable {
 /// App Group, so the complication count matches the Watch list even
 /// before an action has synced back to the iPhone.
 enum WatchSharedStore {
-    static let appGroupID = "group.com.example.helloapp.watch"
+    static let appGroupID = "group.com.ya-builds.mainichi-chotto.watch"
 
     private static let snapshotKey = "watch.snapshot.v1"
     private static let actedKey = "watch.actedEntries.v1"

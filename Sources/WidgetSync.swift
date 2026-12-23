@@ -282,17 +282,7 @@ struct PhoneWidgetSettingsSection: View {
             default:
                 SeasonalDecorationView(theme: theme, specialBackgroundID: specialBackgroundID, keepsPastelInDarkMode: true)
             }
-            VStack(alignment: .leading, spacing: 7) {
-                HStack(spacing: 5) {
-                    Image(systemName: theme.symbol)
-                    Text(tag).font(.caption.weight(.bold))
-                    Spacer()
-                    Text("残り\(previewEntries.count)件").font(.caption2.weight(.semibold))
-                }
-                .foregroundStyle(previewInkColor)
-                Text("\(scope == "today" ? "今日の対象だけ" : "残り全部")・任意サイト\(includeOptional ? "含める" : "含めない")・\(actionModeLabel)")
-                    .font(.caption2)
-                    .foregroundStyle(previewInkColor.opacity(0.75))
+            VStack(alignment: .leading, spacing: 5) {
                 if previewEntries.isEmpty {
                     HStack(spacing: 8) {
                         if showCharacter {
@@ -307,7 +297,7 @@ struct PhoneWidgetSettingsSection: View {
                     }
                     .frame(maxHeight: .infinity)
                 } else {
-                    ForEach(Array(previewEntries.prefix(2))) { entry in
+                    ForEach(Array(previewEntries.prefix(3))) { entry in
                         HStack(spacing: 8) {
                             VStack(alignment: .leading, spacing: 1) {
                                 Text(entry.title).font(.subheadline.weight(.semibold)).lineLimit(1)
@@ -323,19 +313,19 @@ struct PhoneWidgetSettingsSection: View {
                             Image(systemName: "pawprint.fill")
                                 .font(.system(size: 17, weight: .bold))
                                 .foregroundStyle(.white)
-                                .frame(width: 38, height: 38)
+                                .frame(width: 30, height: 30)
                                 .background(Color(hex: theme.accentHex), in: Circle())
                                 .accessibilityLabel("\(entry.title)を済みにする")
                             Image(systemName: "shoeprints.fill")
                                 .font(.system(size: 15, weight: .bold))
                                 .foregroundStyle(Color(hex: theme.inkHex).opacity(0.65))
-                                .frame(width: 38, height: 38)
+                                .frame(width: 30, height: 30)
                                 .background(Color.white.opacity(0.85), in: Circle())
                                 .accessibilityLabel("\(entry.title)を今日はやらない")
                             }
                         }
                         .padding(.horizontal, 10)
-                        .padding(.vertical, 6)
+                        .padding(.vertical, 3)
                         .background(Color.white.opacity(0.88), in: RoundedRectangle(cornerRadius: 14))
                     }
                 }
@@ -344,7 +334,7 @@ struct PhoneWidgetSettingsSection: View {
             if showCharacter, !previewEntries.isEmpty {
                 CharacterPortrait(themeColor: Color(hex: theme.accentHex), happy: true,
                                   accessory: "season", sleeping: false,
-                                  character: characterID, size: 54)
+                                  character: characterID, size: 40)
                     .padding(.trailing, 4)
                     .opacity(0.95)
             }
@@ -354,14 +344,6 @@ struct PhoneWidgetSettingsSection: View {
         .id("\(tag)|\(scope)|\(includeOptional)|\(background)|\(showCharacter)|\(homeActionMode)|\(lockActionMode)|\(widgetPhoto.version)|\(widgetPhoto.enabled)|\(widgetPhoto.mode)|\(widgetPhoto.scale)|\(widgetPhoto.offsetX)|\(widgetPhoto.offsetY)|\(previewEntries.map(\.id).joined(separator: ","))")
         .accessibilityElement(children: .contain)
         .accessibilityLabel("ウィジェットの見本")
-    }
-
-    private var actionModeLabel: String {
-        switch homeActionMode {
-        case "twoStep": return "操作は二段階"
-        case "displayOnly": return "表示のみ"
-        default: return "操作は即時"
-        }
     }
 
     private var previewInkColor: Color {

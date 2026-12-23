@@ -269,7 +269,7 @@ struct PhoneWidgetConfirmation: Codable, Equatable {
 /// is unavailable every store below reads empty and writes nothing,
 /// so the failure is visible instead of splitting the data.
 enum PhoneWidgetAppGroup {
-    private static let fallbackID = "group.com.example.helloapp.widget"
+    private static let fallbackID = "group.com.ya-builds.mainichi-chotto.widget"
 
     /// SideStore/AltStore rewrites the `ALTAppGroups` Info.plist entry
     /// to the signing team's actual App Group when re-signing, so the

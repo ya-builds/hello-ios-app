@@ -133,6 +133,7 @@ actor PomodoroLiveActivityManager {
 
     private var lastAppliedContent: PomodoroLiveActivityAttributes.ContentState?
     private var lastAppliedEnabled: Bool?
+    private var lastAppliedStateUpdatedAt: Date?
 
     private init() {}
 
@@ -184,6 +185,13 @@ actor PomodoroLiveActivityManager {
         settings: PomodoroSettings,
         displayContext: PomodoroLiveActivityDisplayContext?
     ) async {
+        // Fire-and-forget sync tasks can be scheduled out of order.
+        // Never let an older idle/ended state end a newer session.
+        if let lastAppliedStateUpdatedAt,
+           state.updatedAt < lastAppliedStateUpdatedAt {
+            return
+        }
+        lastAppliedStateUpdatedAt = state.updatedAt
         let activities = Activity<PomodoroLiveActivityAttributes>.activities
 
         guard settings.liveActivityEnabled, state.phase != .idle else {

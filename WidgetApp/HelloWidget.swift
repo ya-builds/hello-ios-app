@@ -476,22 +476,9 @@ struct HelloWidgetView: View {
     // Home screen
 
     private func homeView(day: PhoneWidgetDay?, entries: [PhoneWidgetEntry]) -> some View {
-        let limit = family == .systemLarge ? 5 : 2
+        let limit = family == .systemLarge ? 5 : 3
         return ZStack(alignment: .bottomTrailing) {
-            VStack(alignment: .leading, spacing: family == .systemLarge ? 7 : 6) {
-                HStack(spacing: 5) {
-                    Image(systemName: theme.symbol)
-                    Text(config.tagDeleted ? "" : config.tag)
-                        .font(.caption.weight(.bold))
-                        .lineLimit(1)
-                    Spacer()
-                    if !config.tagDeleted {
-                        Text("残り\(entries.count)件")
-                            .font(.caption2.weight(.semibold))
-                    }
-                }
-                .foregroundStyle(Color(hex: theme.inkHex))
-
+            VStack(alignment: .leading, spacing: family == .systemLarge ? 7 : 5) {
                 if config.tagDeleted {
                     Spacer()
                 } else if entry.snapshot == nil {
@@ -523,11 +510,11 @@ struct HelloWidgetView: View {
                     }
                 }
             }
-            .padding(family == .systemLarge ? 14 : 12)
+            .padding(family == .systemLarge ? 14 : 10)
 
             if config.showCharacter, !entries.isEmpty, !config.tagDeleted {
                 WidgetCharacterFace(characterID: entry.snapshot?.characterID ?? "bear",
-                                    sleeping: false, size: family == .systemLarge ? 66 : 52,
+                                    sleeping: false, size: family == .systemLarge ? 66 : 40,
                                     accent: Color(hex: theme.accentHex))
                     .padding(.trailing, 2)
                     .opacity(0.95)
@@ -567,7 +554,7 @@ struct HelloWidgetView: View {
             }
         }
         .padding(.horizontal, 10)
-        .padding(.vertical, family == .systemLarge ? 7 : 6)
+        .padding(.vertical, family == .systemLarge ? 7 : 3)
         .background(Color.white.opacity(0.88), in: RoundedRectangle(cornerRadius: 14))
     }
 
@@ -600,7 +587,7 @@ struct HelloWidgetView: View {
                                      ? Color.white
                                      : Color(hex: theme.inkHex).opacity(0.65))
             }
-            .frame(width: 36, height: 36)
+            .frame(width: family == .systemLarge ? 36 : 30, height: family == .systemLarge ? 36 : 30)
             .overlay {
                 if confirming {
                     Circle().stroke(Color.orange, lineWidth: 2.5)

@@ -15,6 +15,9 @@ struct PomodoroSettings: Codable, Equatable {
     var liveActivityEnabled: Bool = true
     /// Keep today's remaining count on the Lock Screen.
     var remainingLiveActivityEnabled: Bool = true
+    /// Used only to reconcile the local and App Group copies when
+    /// sharing becomes available again. Optional for older backups.
+    var updatedAt: Date? = nil
 
     init(
         focusMinutes: Int = 25,
@@ -22,7 +25,8 @@ struct PomodoroSettings: Codable, Equatable {
         longBreakEvery: Int = 4,
         longBreakMinutes: Int = 15,
         liveActivityEnabled: Bool = true,
-        remainingLiveActivityEnabled: Bool = true
+        remainingLiveActivityEnabled: Bool = true,
+        updatedAt: Date? = nil
     ) {
         self.focusMinutes = focusMinutes
         self.breakMinutes = breakMinutes
@@ -30,6 +34,7 @@ struct PomodoroSettings: Codable, Equatable {
         self.longBreakMinutes = longBreakMinutes
         self.liveActivityEnabled = liveActivityEnabled
         self.remainingLiveActivityEnabled = remainingLiveActivityEnabled
+        self.updatedAt = updatedAt
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -39,6 +44,7 @@ struct PomodoroSettings: Codable, Equatable {
         case longBreakMinutes
         case liveActivityEnabled
         case remainingLiveActivityEnabled
+        case updatedAt
     }
 
     init(from decoder: Decoder) throws {
@@ -55,6 +61,7 @@ struct PomodoroSettings: Codable, Equatable {
         remainingLiveActivityEnabled = try container.decodeIfPresent(
             Bool.self, forKey: .remainingLiveActivityEnabled
         ) ?? true
+        updatedAt = try container.decodeIfPresent(Date.self, forKey: .updatedAt)
     }
 
     var normalized: PomodoroSettings {
@@ -64,7 +71,8 @@ struct PomodoroSettings: Codable, Equatable {
             longBreakEvery: min(max(longBreakEvery, 1), 20),
             longBreakMinutes: min(max(longBreakMinutes, 1), 180),
             liveActivityEnabled: liveActivityEnabled,
-            remainingLiveActivityEnabled: remainingLiveActivityEnabled
+            remainingLiveActivityEnabled: remainingLiveActivityEnabled,
+            updatedAt: updatedAt
         )
     }
 }
@@ -188,31 +196,119 @@ enum PomodoroStore {
     private static let settingsKey = "pomodoro.settings.v1"
     private static let stateKey = "pomodoro.state.v1"
 
-    private static var defaults: UserDefaults? {
+    /// Shared storage when the App Group is actually granted.
+    private static var sharedDefaults: UserDefaults? {
         PhoneWidgetAppGroup.defaults
     }
 
+    /// Process-local storage. This is essential when SideStore signs
+    /// the app without the App Group: the widget cannot link, but the
+    /// in-app timer must still keep running instead of resetting to
+    /// idle on the next one-second refresh. Values are mirrored to
+    /// the shared store whenever it is available, and reconciled by
+    /// `updatedAt` when sharing becomes available again.
+    private static var localDefaults: UserDefaults? {
+        // A widget extension's standard defaults are a third, app-
+        // invisible container. Extensions use only the App Group;
+        // the app process (including Live Activity intents) uses its
+        // local copy as the fallback.
+        Bundle.main.bundleURL.pathExtension == "appex" ? nil : .standard
+    }
+
+    private static func decodeSettings(from defaults: UserDefaults?) -> PomodoroSettings? {
+        guard let data = defaults?.data(forKey: settingsKey) else { return nil }
+        return try? JSONDecoder().decode(PomodoroSettings.self, from: data)
+    }
+
+    private static func writeSettings(_ settings: PomodoroSettings,
+                                      to defaults: UserDefaults?) {
+        guard let defaults,
+              let data = try? JSONEncoder().encode(settings.normalized) else { return }
+        defaults.set(data, forKey: settingsKey)
+        defaults.synchronize()
+    }
+
     static func loadSettings() -> PomodoroSettings {
-        guard let data = defaults?.data(forKey: settingsKey),
-              let decoded = try? JSONDecoder().decode(PomodoroSettings.self, from: data) else {
-            return PomodoroSettings()
+        let shared = decodeSettings(from: sharedDefaults)?.normalized
+        let local = decodeSettings(from: localDefaults)?.normalized
+        let winner: PomodoroSettings?
+        switch (shared, local) {
+        case let (shared?, local?):
+            winner = (local.updatedAt ?? .distantPast)
+                > (shared.updatedAt ?? .distantPast) ? local : shared
+        case let (shared?, nil):
+            winner = shared
+        case let (nil, local?):
+            winner = local
+        case (nil, nil):
+            winner = nil
         }
-        return decoded.normalized
+        guard let winner else { return PomodoroSettings() }
+        if local != winner {
+            writeSettings(winner, to: localDefaults)
+        }
+        if sharedDefaults != nil, shared != winner {
+            writeSettings(winner, to: sharedDefaults)
+        }
+        return winner
     }
 
     static func saveSettings(_ settings: PomodoroSettings) {
-        if let data = try? JSONEncoder().encode(settings.normalized) {
-            defaults?.set(data, forKey: settingsKey)
-            defaults?.synchronize()
+        var stamped = settings.normalized
+        stamped.updatedAt = Date()
+        writeSettings(stamped, to: localDefaults)
+        writeSettings(stamped, to: sharedDefaults)
+    }
+
+    /// Mirrors the master notification switch locally as well as in
+    /// the App Group, so phase-end notifications still respect it
+    /// when sharing is unavailable.
+    static func saveNotificationEnabled(_ enabled: Bool) {
+        localDefaults?.set(enabled, forKey: "notification.enabled.v1")
+        sharedDefaults?.set(enabled, forKey: "notification.enabled.v1")
+    }
+
+    private static func decodeState(from defaults: UserDefaults?) -> PomodoroState? {
+        guard let data = defaults?.data(forKey: stateKey) else { return nil }
+        return try? JSONDecoder().decode(PomodoroState.self, from: data)
+    }
+
+    private static func writeState(_ state: PomodoroState,
+                                   to defaults: UserDefaults?) {
+        guard let defaults,
+              let data = try? JSONEncoder().encode(state) else { return }
+        defaults.set(data, forKey: stateKey)
+        defaults.synchronize()
+    }
+
+    private static func newestStoredState() -> PomodoroState? {
+        let shared = decodeState(from: sharedDefaults)
+        let local = decodeState(from: localDefaults)
+        switch (shared, local) {
+        case let (shared?, local?):
+            return shared.updatedAt >= local.updatedAt ? shared : local
+        case let (shared?, nil):
+            return shared
+        case let (nil, local?):
+            return local
+        case (nil, nil):
+            return nil
         }
     }
 
     static func loadStoredState() -> PomodoroState? {
-        guard let data = defaults?.data(forKey: stateKey),
-              let decoded = try? JSONDecoder().decode(PomodoroState.self, from: data) else {
-            return nil
+        guard let state = newestStoredState() else { return nil }
+        // Keep both copies aligned with the newest state. In
+        // particular, a session started in the app while sharing was
+        // unavailable is copied to the App Group once it is granted,
+        // and a widget-started session is mirrored back locally.
+        if decodeState(from: localDefaults) != state {
+            writeState(state, to: localDefaults)
         }
-        return decoded
+        if sharedDefaults != nil, decodeState(from: sharedDefaults) != state {
+            writeState(state, to: sharedDefaults)
+        }
+        return state
     }
 
     static func loadState() -> PomodoroState {
@@ -224,11 +320,9 @@ enum PomodoroStore {
         // particular, persisting a finished phase (whose updatedAt is
         // the phase end) must not clobber a focus session the widget
         // started after that moment.
-        if let stored = loadStoredState(), stored.updatedAt > state.updatedAt { return }
-        if let data = try? JSONEncoder().encode(state) {
-            defaults?.set(data, forKey: stateKey)
-            defaults?.synchronize()
-        }
+        if let stored = newestStoredState(), stored.updatedAt > state.updatedAt { return }
+        writeState(state, to: localDefaults)
+        writeState(state, to: sharedDefaults)
     }
 
     /// Loads the state and persists a finished phase as awaiting the
@@ -299,8 +393,11 @@ enum PomodoroStore {
     static func schedulePhaseEndNotification(for state: PomodoroState) {
         #if os(iOS)
         let center = UNUserNotificationCenter.current()
-        if defaults?.object(forKey: "notification.enabled.v1") != nil,
-           defaults?.bool(forKey: "notification.enabled.v1") != true {
+        let notificationEnabled = sharedDefaults?.object(forKey: "notification.enabled.v1") != nil
+            ? sharedDefaults?.bool(forKey: "notification.enabled.v1")
+            : (localDefaults?.object(forKey: "notification.enabled.v1") != nil
+                ? localDefaults?.bool(forKey: "notification.enabled.v1") : nil)
+        if notificationEnabled == false {
             center.removePendingNotificationRequests(withIdentifiers: ["pomodoro.phaseEnd"])
             return
         }
