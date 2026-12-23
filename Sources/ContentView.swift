@@ -2647,12 +2647,17 @@ struct ContentView: View {
     ]
     static let iconOptions: [(iconName: String?, title: String, requiredStamps: Int)] = [
         (nil, "ちゃくま", 0),
+        ("CalendarBookmarkIcon", "カレンダー、しおり、チェック", 0),
+        ("WideBookmarkCheckIcon", "横幅いっぱいのしおりとチェック", 0),
         ("PawIcon", "足跡だけ", 3),
+        ("ProgressCheckIcon", "進み具合の輪とチェック", 5),
         ("BookStarIcon", "本と星", 7),
         ("CheckIcon", "チェックマーク", 10),
         ("WhiteBear", "しろくま", 10),
+        ("FlatCalendarBookmarkIcon", "平らなカレンダー、しおり、チェック", 12),
         ("MaiIcon", "「毎」の文字", 14),
         ("HeartPawIcon", "ハート肉球", 17),
+        ("GreenCalendarBookmarkIcon", "深緑のカレンダーとオレンジのしおり", 21),
         ("RibbonStarIcon", "リボン星", 24),
         ("PuddingIcon", "プリン", 35)
     ]
@@ -4472,6 +4477,7 @@ struct ShareSheet: UIViewControllerRepresentable {
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("6.30", ["アプリアイコンを追加しました。"]),
         ("6.29", ["Apple Watchに対応しました。"]),
         ("6.28", ["タスクを追加できるようにしました。"]),
         ("6.27", ["通知設定を追加しました。"]),

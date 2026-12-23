@@ -21,7 +21,7 @@ targets:
         basedOnDependencyAnalysis: false
         script: |
           set -e
-          for name in WhiteBear PawIcon BookStarIcon CheckIcon MaiIcon HeartPawIcon RibbonStarIcon PuddingIcon; do
+          for name in WhiteBear PawIcon BookStarIcon CheckIcon MaiIcon HeartPawIcon RibbonStarIcon PuddingIcon ProgressCheckIcon CalendarBookmarkIcon FlatCalendarBookmarkIcon GreenCalendarBookmarkIcon WideBookmarkCheckIcon; do
             DIR="Sources/Assets.xcassets/$name.appiconset"
             python3 -c "import base64,pathlib,sys; name=sys.argv[1]; pathlib.Path(f'Sources/Assets.xcassets/{name}.appiconset/{name}-1024.png').write_bytes(base64.b64decode(pathlib.Path(f'icon/{name}-1024.png.b64').read_text()))" "$name"
             for spec in "40 20@2x" "60 20@3x" "58 29@2x" "87 29@3x" "80 40@2x" "120 40@3x" "120 60@2x" "180 60@3x"; do
@@ -36,7 +36,7 @@ targets:
           set -e
           export DEST="$TARGET_BUILD_DIR/$UNLOCALIZED_RESOURCES_FOLDER_PATH"
           mkdir -p "$DEST"
-          for name in WhiteBear PawIcon BookStarIcon CheckIcon MaiIcon HeartPawIcon RibbonStarIcon PuddingIcon; do
+          for name in WhiteBear PawIcon BookStarIcon CheckIcon MaiIcon HeartPawIcon RibbonStarIcon PuddingIcon ProgressCheckIcon CalendarBookmarkIcon FlatCalendarBookmarkIcon GreenCalendarBookmarkIcon WideBookmarkCheckIcon; do
             python3 -c "import base64,pathlib,os,sys; name=sys.argv[1]; pathlib.Path(os.environ['DEST'],f'{name}-1024.png').write_bytes(base64.b64decode(pathlib.Path(f'icon/{name}-1024.png.b64').read_text()))" "$name"
             sips -z 120 120 "$DEST/$name-1024.png" --out "$DEST/${name}60x60@2x.png" >/dev/null
             sips -z 180 180 "$DEST/$name-1024.png" --out "$DEST/${name}60x60@3x.png" >/dev/null
@@ -48,8 +48,8 @@ targets:
       path: Sources/Info.plist
       properties:
         CFBundleDisplayName: 毎日ちょっとずつ
-        CFBundleShortVersionString: "6.29"
-        CFBundleVersion: "126"
+        CFBundleShortVersionString: "6.30"
+        CFBundleVersion: "127"
         UILaunchStoryboardName: ""
         UIApplicationSceneManifest:
           UIApplicationSupportsMultipleScenes: false
@@ -101,15 +101,40 @@ targets:
                 - PuddingIcon60x60
               CFBundleIconName: PuddingIcon
               UIPrerenderedIcon: false
+            ProgressCheckIcon:
+              CFBundleIconFiles:
+                - ProgressCheckIcon60x60
+              CFBundleIconName: ProgressCheckIcon
+              UIPrerenderedIcon: false
+            CalendarBookmarkIcon:
+              CFBundleIconFiles:
+                - CalendarBookmarkIcon60x60
+              CFBundleIconName: CalendarBookmarkIcon
+              UIPrerenderedIcon: false
+            FlatCalendarBookmarkIcon:
+              CFBundleIconFiles:
+                - FlatCalendarBookmarkIcon60x60
+              CFBundleIconName: FlatCalendarBookmarkIcon
+              UIPrerenderedIcon: false
+            GreenCalendarBookmarkIcon:
+              CFBundleIconFiles:
+                - GreenCalendarBookmarkIcon60x60
+              CFBundleIconName: GreenCalendarBookmarkIcon
+              UIPrerenderedIcon: false
+            WideBookmarkCheckIcon:
+              CFBundleIconFiles:
+                - WideBookmarkCheckIcon60x60
+              CFBundleIconName: WideBookmarkCheckIcon
+              UIPrerenderedIcon: false
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.example.helloapp
         TARGETED_DEVICE_FAMILY: "1,2"
         SWIFT_VERSION: "5.0"
-        MARKETING_VERSION: "6.29"
-        CURRENT_PROJECT_VERSION: "126"
+        MARKETING_VERSION: "6.30"
+        CURRENT_PROJECT_VERSION: "127"
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
-        ASSETCATALOG_COMPILER_ALTERNATE_APPICON_NAMES: "WhiteBear PawIcon BookStarIcon CheckIcon MaiIcon HeartPawIcon RibbonStarIcon PuddingIcon"
+        ASSETCATALOG_COMPILER_ALTERNATE_APPICON_NAMES: "WhiteBear PawIcon BookStarIcon CheckIcon MaiIcon HeartPawIcon RibbonStarIcon PuddingIcon ProgressCheckIcon CalendarBookmarkIcon FlatCalendarBookmarkIcon GreenCalendarBookmarkIcon WideBookmarkCheckIcon"
         ASSETCATALOG_COMPILER_INCLUDE_ALL_APPICON_ASSETS: "YES"
         ENABLE_USER_SCRIPT_SANDBOXING: "NO"
   HelloWatch:
@@ -132,8 +157,8 @@ targets:
       path: WatchApp/Info.plist
       properties:
         CFBundleDisplayName: 毎日ちょっとずつ
-        CFBundleShortVersionString: "6.29"
-        CFBundleVersion: "126"
+        CFBundleShortVersionString: "6.30"
+        CFBundleVersion: "127"
         CFBundleIconName: AppIcon
         WKApplication: true
         WKCompanionAppBundleIdentifier: com.example.helloapp
@@ -147,8 +172,8 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: com.example.helloapp.watchkitapp
         TARGETED_DEVICE_FAMILY: "4"
         SWIFT_VERSION: "5.0"
-        MARKETING_VERSION: "6.29"
-        CURRENT_PROJECT_VERSION: "126"
+        MARKETING_VERSION: "6.30"
+        CURRENT_PROJECT_VERSION: "127"
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         SKIP_INSTALL: "YES"
         ENABLE_USER_SCRIPT_SANDBOXING: "NO"
@@ -163,8 +188,8 @@ targets:
       path: WatchWidget/Info.plist
       properties:
         CFBundleDisplayName: 残り件数
-        CFBundleShortVersionString: "6.29"
-        CFBundleVersion: "126"
+        CFBundleShortVersionString: "6.30"
+        CFBundleVersion: "127"
         NSExtension:
           NSExtensionPointIdentifier: com.apple.widgetkit-extension
     entitlements:
@@ -177,6 +202,6 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: com.example.helloapp.watchkitapp.widget
         TARGETED_DEVICE_FAMILY: "4"
         SWIFT_VERSION: "5.0"
-        MARKETING_VERSION: "6.29"
-        CURRENT_PROJECT_VERSION: "126"
+        MARKETING_VERSION: "6.30"
+        CURRENT_PROJECT_VERSION: "127"
         SKIP_INSTALL: "YES"
