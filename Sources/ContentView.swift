@@ -3960,6 +3960,7 @@ struct ShareSheet: UIViewControllerRepresentable {
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("6.25", ["未読表示を見直しました。"]),
         ("6.24", ["話数指定を見直しました。"]),
         ("6.23", ["カードの表示内容を見直しました。"]),
         ("6.22", ["保存処理を見直しました。"]),
@@ -5087,12 +5088,9 @@ struct LinkRow: View {
             .fixedSize()
             .accessibilityLabel("最新確認")
             if novelDifference >= 1 {
-                Text("\(novelDifference)")
-                    .font(.caption2.weight(.bold).monospacedDigit())
-                    .foregroundStyle(.white)
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 2)
-                    .background(Color.blue, in: Capsule())
+                Circle()
+                    .fill(Color.blue)
+                    .frame(width: 8, height: 8)
                     .accessibilityLabel("進んだ先まであと\(novelDifference)話")
             }
             Image(systemName: "chevron.right")
@@ -5155,12 +5153,9 @@ struct LinkCard: View {
                         .background(Color.orange.opacity(0.15), in: Capsule())
                 }
                 if novelDifference >= 1 {
-                    Text("\(novelDifference)")
-                        .font(.caption2.weight(.bold).monospacedDigit())
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
-                        .background(Color.blue, in: Capsule())
+                    Circle()
+                        .fill(Color.blue)
+                        .frame(width: 8, height: 8)
                         .accessibilityLabel("進んだ先まであと\(novelDifference)話")
                 }
                 Image(systemName: "chevron.right")
