@@ -382,14 +382,6 @@ struct PhoneWidgetSettingsSection: View {
             default:
                 SeasonalDecorationView(theme: theme, specialBackgroundID: specialBackgroundID, keepsPastelInDarkMode: true)
             }
-          HStack(alignment: .bottom, spacing: showCharacter && !previewEntries.isEmpty ? 6 : 0) {
-            if showCharacter, !previewEntries.isEmpty {
-                CharacterPortrait(themeColor: Color(hex: theme.accentHex), happy: true,
-                                  accessory: "season", sleeping: false,
-                                  character: characterID, size: 38)
-                    .opacity(0.95)
-                    .allowsHitTesting(false)
-            }
             VStack(alignment: .leading, spacing: 5) {
                 if previewEntries.isEmpty {
                     HStack(spacing: 8) {
@@ -405,7 +397,7 @@ struct PhoneWidgetSettingsSection: View {
                     }
                     .frame(maxHeight: .infinity)
                 } else {
-                    ForEach(Array(previewEntries.prefix(3))) { entry in
+                    ForEach(Array(previewEntries.prefix(3).enumerated()), id: \.element.id) { index, entry in
                         HStack(spacing: 8) {
                             VStack(alignment: .leading, spacing: 1) {
                                 Text(entry.title).font(.headline.weight(.semibold)).lineLimit(1)
@@ -418,6 +410,19 @@ struct PhoneWidgetSettingsSection: View {
                             }
                             Spacer(minLength: 4)
                             if homeActionMode != "displayOnly" {
+                            if entry.startedAt != nil || entry.kind == "task" {
+                                // Match the widget: tasks get a start
+                                // button, started entries a pause
+                                // button, and sites neither.
+                                Image(systemName: entry.startedAt != nil ? "pause.fill" : "play.fill")
+                                    .font(.system(size: 16, weight: .bold))
+                                    .foregroundStyle(.white)
+                                    .frame(width: 34, height: 34)
+                                    .background(Color(hex: theme.accentHex), in: Circle())
+                                    .accessibilityLabel(entry.startedAt != nil
+                                                        ? "\(entry.title)を一時停止する"
+                                                        : "\(entry.title)を開始する")
+                            }
                             Image(systemName: "pawprint.fill")
                                 .font(.system(size: 18, weight: .bold))
                                 .foregroundStyle(.white)
@@ -437,11 +442,23 @@ struct PhoneWidgetSettingsSection: View {
                         // Match the medium widget's row height.
                         .frame(height: 42)
                         .background(Color.white.opacity(0.88), in: RoundedRectangle(cornerRadius: 14))
+                        // Only the bottom row shares space with the
+                        // character; rows above use the full width.
+                        .padding(.leading, showCharacter && index == 2 ? 44 : 0)
                     }
                 }
             }
-          }
             .padding(12)
+
+            if showCharacter, !previewEntries.isEmpty {
+                CharacterPortrait(themeColor: Color(hex: theme.accentHex), happy: true,
+                                  accessory: "season", sleeping: false,
+                                  character: characterID, size: 38)
+                    .opacity(0.95)
+                    .allowsHitTesting(false)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomLeading)
+                    .padding(12)
+            }
         }
         .frame(height: 168)
         .clipShape(RoundedRectangle(cornerRadius: 22))

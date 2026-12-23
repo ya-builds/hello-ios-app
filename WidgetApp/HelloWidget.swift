@@ -503,14 +503,6 @@ struct HelloWidgetView: View {
         let limit = family == .systemLarge ? 5 : 3
         let mediumCharacter = family != .systemLarge && config.showCharacter && !entries.isEmpty && !config.tagDeleted
         return ZStack(alignment: .bottomTrailing) {
-          HStack(alignment: .bottom, spacing: mediumCharacter ? 6 : 0) {
-            if mediumCharacter {
-                WidgetCharacterFace(characterID: entry.snapshot?.characterID ?? "bear",
-                                    sleeping: false, size: 38,
-                                    accent: Color(hex: theme.accentHex))
-                    .opacity(0.95)
-                    .allowsHitTesting(false)
-            }
             VStack(alignment: .leading, spacing: family == .systemLarge ? 7 : 5) {
                 if config.tagDeleted {
                     Spacer()
@@ -535,16 +527,28 @@ struct HelloWidgetView: View {
                     }
                     .frame(maxHeight: .infinity)
                 } else {
-                    ForEach(Array(entries.prefix(limit))) { item in
+                    ForEach(Array(entries.prefix(limit).enumerated()), id: \.element.id) { index, item in
                         homeRow(item: item, day: day)
+                            // Only the bottom row shares space with the
+                            // character; rows above use the full width.
+                            .padding(.leading, mediumCharacter && index == 2 ? 44 : 0)
                     }
                     if family == .systemLarge {
                         Spacer(minLength: 0)
                     }
                 }
             }
-          }
             .padding(family == .systemLarge ? 14 : 10)
+
+            if mediumCharacter {
+                WidgetCharacterFace(characterID: entry.snapshot?.characterID ?? "bear",
+                                    sleeping: false, size: 38,
+                                    accent: Color(hex: theme.accentHex))
+                    .opacity(0.95)
+                    .allowsHitTesting(false)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomLeading)
+                    .padding(10)
+            }
 
             if family == .systemLarge, config.showCharacter, !entries.isEmpty, !config.tagDeleted {
                 WidgetCharacterFace(characterID: entry.snapshot?.characterID ?? "bear",
@@ -573,14 +577,16 @@ struct HelloWidgetView: View {
             }
             Spacer(minLength: 4)
             if isStarted(item: item, day: day) {
-                if item.kind == "task", config.actionMode != "displayOnly", let day {
+                if config.actionMode != "displayOnly", let day {
                     actionButton(item: item, day: day, action: "pause")
                 } else {
                     Text("開始中")
                         .font(.caption.weight(.bold))
                         .foregroundStyle(.teal)
                 }
-            } else if config.actionMode != "displayOnly", let day {
+            } else if item.kind == "task", config.actionMode != "displayOnly", let day {
+                // Sites open from the row tap, so only tasks need a
+                // start button; the freed space goes to the title.
                 actionButton(item: item, day: day, action: "start")
             }
             if config.actionMode != "displayOnly", let day {
@@ -689,10 +695,12 @@ struct HelloWidgetView: View {
                 }
                 if config.actionMode != "displayOnly", let day, let first = entries.first {
                     HStack(spacing: 6) {
-                        if !isStarted(item: first, day: day) {
-                            lockActionButton(item: first, day: day, action: "start")
-                        } else if first.kind == "task" {
+                        if isStarted(item: first, day: day) {
                             lockActionButton(item: first, day: day, action: "pause")
+                        } else if first.kind == "task" {
+                            // Sites open from the row tap, so only
+                            // tasks need a start button here.
+                            lockActionButton(item: first, day: day, action: "start")
                         }
                         lockActionButton(item: first, day: day, action: "done")
                         lockActionButton(item: first, day: day, action: "skip")
