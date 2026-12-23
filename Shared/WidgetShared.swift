@@ -192,7 +192,7 @@ struct PhoneWidgetConfirmation: Codable, Equatable {
 
 /// Storage shared between the iPhone app and its widget extension.
 enum PhoneWidgetStore {
-    static let appGroupID = "group.com.example.helloapp.widget"
+    static let appGroupID = "group.com.example.helloapp.RYC28XAYU4.widget"
 
     private static let snapshotKey = "phoneWidget.snapshot.v1"
     private static let pendingActionsKey = "phoneWidget.pendingActions.v1"

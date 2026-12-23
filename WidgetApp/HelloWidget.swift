@@ -836,6 +836,7 @@ struct PomodoroWidgetView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
             }
         }
+        .foregroundStyle(Color(red: 0.18, green: 0.16, blue: 0.14))
         .widgetURL(URL(string: "mainichi-chotto://pomodoro"))
         .containerBackground(for: .widget) {
             LinearGradient(colors: [Color(red: 0.94, green: 0.98, blue: 1.0),
