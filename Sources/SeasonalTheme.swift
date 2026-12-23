@@ -244,7 +244,7 @@ struct SeasonalDecorationView: View {
                 : theme.decorationSymbols)
         return Image(systemName: symbols[index % symbols.count])
             .font(.system(size: 13 + CGFloat(index % 4) * 5, weight: .semibold))
-            .foregroundStyle(Color(hex: theme.accentHex).opacity(dark ? 0.5 : 0.42))
+            .foregroundStyle(Color(hex: theme.inkHex).opacity(dark ? 0.45 : 0.32))
             .rotationEffect(.degrees(Double(index % 7) * 18 - 40))
             .position(x: size.width * (0.04 + 0.92 * seed),
                       y: size.height * (0.03 + 0.94 * seedY))

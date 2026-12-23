@@ -434,6 +434,12 @@ final class LinkStore: ObservableObject {
     /// day wins, so a late widget/Watch action cannot move it later.
     func startToday(_ item: LinkItem, at date: Date = Date()) {
         guard let index = items.firstIndex(where: { $0.id == item.id }) else { return }
+        // A queued start from before a Live Activity completion must
+        // not reopen the site when the app later applies it.
+        if let doneAt = items[index].doneAt, doneAt >= date,
+           DayBoundary.isSameLogicalDay(doneAt, date) { return }
+        if let skippedAt = items[index].skippedAt, skippedAt >= date,
+           DayBoundary.isSameLogicalDay(skippedAt, date) { return }
         if let existing = items[index].startedAt,
            DayBoundary.isSameLogicalDay(existing, date), existing <= date {
             return
@@ -458,6 +464,23 @@ final class LinkStore: ObservableObject {
         }
     }
 
+    /// Pauses a started site: timing stops and the actual duration is
+    /// recorded, but the site stays pending for today (unlike a task,
+    /// no remaining entry is created). Starting again begins a new
+    /// timing period.
+    @discardableResult
+    func pauseToday(_ item: LinkItem, at date: Date = Date()) -> Bool {
+        guard let index = items.firstIndex(where: { $0.id == item.id }),
+              let startedAt = items[index].startedAt,
+              DayBoundary.isSameLogicalDay(startedAt, date),
+              date >= startedAt else {
+            return false
+        }
+        items[index].lastActualSeconds = Int(date.timeIntervalSince(startedAt))
+        items[index].startedAt = nil
+        return true
+    }
+
     func setSkippedToday(_ item: LinkItem, _ skipped: Bool, at date: Date = Date()) {
         guard let index = items.firstIndex(where: { $0.id == item.id }) else { return }
         if skipped {
@@ -480,6 +503,10 @@ final class LinkStore: ObservableObject {
         }
         switch action {
         case "start":
+            if let doneAt = items[index].doneAt, doneAt >= date,
+               DayBoundary.isSameLogicalDay(doneAt, date) { return true }
+            if let skippedAt = items[index].skippedAt, skippedAt >= date,
+               DayBoundary.isSameLogicalDay(skippedAt, date) { return true }
             if let existing = items[index].startedAt,
                DayBoundary.isSameLogicalDay(existing, date), existing <= date {
                 return true
@@ -488,6 +515,8 @@ final class LinkStore: ObservableObject {
             items[index].doneAt = nil
             items[index].skippedAt = nil
         case "complete":
+            if let skippedAt = items[index].skippedAt,
+               DayBoundary.isSameLogicalDay(skippedAt, date) { return false }
             if let startedAt = items[index].startedAt,
                DayBoundary.isSameLogicalDay(startedAt, date), date >= startedAt {
                 items[index].lastActualSeconds = Int(date.timeIntervalSince(startedAt))
@@ -496,8 +525,18 @@ final class LinkStore: ObservableObject {
             items[index].skippedAt = nil
             items[index].startedAt = nil
         case "skip":
+            if let doneAt = items[index].doneAt,
+               DayBoundary.isSameLogicalDay(doneAt, date) { return false }
             items[index].skippedAt = date
             items[index].doneAt = nil
+            items[index].startedAt = nil
+        case "pause":
+            guard let startedAt = items[index].startedAt,
+                  DayBoundary.isSameLogicalDay(startedAt, date),
+                  date >= startedAt else {
+                return false
+            }
+            items[index].lastActualSeconds = Int(date.timeIntervalSince(startedAt))
             items[index].startedAt = nil
         default:
             return false
@@ -1353,10 +1392,10 @@ struct ContentView: View {
             .onChange(of: store.tagColors) { _, _ in
                 publishWidgetSnapshot()
             }
-            .onChange(of: characterRaw) { _, _ in publishWidgetSnapshot() }
-            .onChange(of: characterDisplayModeRaw) { _, _ in publishWidgetSnapshot() }
-            .onChange(of: themeColorRaw) { _, _ in publishWidgetSnapshot() }
-            .onChange(of: bearAccessory) { _, _ in publishWidgetSnapshot() }
+            .onChange(of: characterRaw) { _, _ in publishWidgetSnapshot(); refreshNotifications() }
+            .onChange(of: characterDisplayModeRaw) { _, _ in publishWidgetSnapshot(); refreshNotifications() }
+            .onChange(of: themeColorRaw) { _, _ in publishWidgetSnapshot(); refreshNotifications() }
+            .onChange(of: bearAccessory) { _, _ in publishWidgetSnapshot(); refreshNotifications() }
             .onChange(of: taskStore.definitions) { _, _ in
                 updateBadge()
                 saveTodayRecord()
@@ -2359,7 +2398,8 @@ struct ContentView: View {
         let boundary = DayBoundary(minutes: taskStore.dayBoundaryMinutes)
         let logicalToday = boundary.logicalDate(for: Date())
         for action in actions.sorted(by: { $0.createdAt < $1.createdAt }) {
-            let awardable = (action.action == "done" || action.action == "pause")
+            let awardable = (action.action == "done"
+                             || (action.action == "pause" && action.entryID.hasPrefix("task-")))
                 && action.createdAt >= rewardPoints.activatedAt
                 && action.logicalDay <= logicalToday
             if action.entryID.hasPrefix("site-"),
@@ -2372,6 +2412,7 @@ struct ContentView: View {
                 } else if action.logicalDay == logicalToday {
                     if action.action == "done" { store.setDoneToday(item, true, at: action.createdAt) }
                     else if action.action == "skip" { store.setSkippedToday(item, true, at: action.createdAt) }
+                    else if action.action == "pause" { _ = store.pauseToday(item, at: action.createdAt) }
                 }
                 if awardable {
                     rewardPoints.award(key: "\(Self.dayKey(for: action.logicalDay))|site-\(id.uuidString)|done",
@@ -2482,6 +2523,44 @@ struct ContentView: View {
         PomodoroStore.schedulePhaseEndNotification(for: PomodoroStore.loadEffectiveState())
         publishWatchSnapshot()
         publishWidgetSnapshot()
+        // Reconcile Live Activities with the current started entries
+        // and Pomodoro state. This runs on launch, foreground return,
+        // start/complete/pause/skip and widget/Watch action applying;
+        // unchanged activities are not updated again.
+        let liveActivityContext = PomodoroLiveActivityDisplayContext(
+            characterID: characterRaw,
+            showsCharacter: widgetShowCharacter && characterDisplayModeRaw != "hidden",
+            themeSymbol: rewardPoints.resolvedTheme.symbol,
+            accentHex: PomodoroLiveActivityDisplayContext.themeColorHex(for: themeColorRaw)
+                ?? rewardPoints.resolvedTheme.accentHex,
+            inkHex: rewardPoints.resolvedTheme.inkHex,
+            backgroundHex: rewardPoints.resolvedTheme.backgroundHex
+        )
+        PomodoroLiveActivityManager.syncCurrent(displayContext: liveActivityContext)
+        StartedEntryLiveActivityManager.sync(
+            items: StartedEntryLiveActivityActionHandler.startedItems(
+                linkStore: store,
+                taskStore: taskStore
+            ),
+            enabled: PomodoroStore.loadSettings().liveActivityEnabled,
+            displayContext: liveActivityContext
+        )
+        let remaining = StartedEntryLiveActivityActionHandler.remainingSummary(
+            taskStore: taskStore
+        )
+        RemainingLiveActivityManager.sync(
+            remainingCount: remaining.count,
+            nextTitle: remaining.nextTitle,
+            nextTag: remaining.nextTag,
+            enabled: PomodoroStore.loadSettings().remainingLiveActivityEnabled,
+            staleDate: DayBoundary(minutes: taskStore.dayBoundaryMinutes).actualStart(
+                ofLogicalDay: Calendar.current.date(
+                    byAdding: .day, value: 1,
+                    to: DayBoundary(minutes: taskStore.dayBoundaryMinutes).logicalDate(for: Date())
+                ) ?? Date()
+            ),
+            displayContext: liveActivityContext
+        )
         notificationRefreshTask?.cancel()
         let context = RemainingNotificationContext(
             items: store.items,
@@ -6003,6 +6082,7 @@ struct ShareSheet: UIViewControllerRepresentable {
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("6.43", ["ロック画面表示を追加しました。"]),
         ("6.42", ["表示とウィジェットを見直しました。"]),
         ("6.41", ["タスクの一時停止を追加しました。"]),
         ("6.40", ["一覧と再生を見直しました。"]),
@@ -7279,13 +7359,18 @@ struct LinkRow: View {
             }
             .buttonStyle(.borderless)
             .fixedSize()
-            .accessibilityLabel("最新確認")
-            if novelDifference >= 1 {
-                Circle()
-                    .fill(Color.blue)
-                    .frame(width: 8, height: 8)
-                    .accessibilityLabel("進んだ先まであと\(novelDifference)話")
+            .overlay(alignment: .topTrailing) {
+                if novelDifference >= 1 {
+                    Circle()
+                        .fill(Color.blue)
+                        .frame(width: 8, height: 8)
+                        .overlay(Circle().stroke(Color(.systemBackground), lineWidth: 1))
+                        .offset(x: 3, y: -3)
+                        .allowsHitTesting(false)
+                        .accessibilityLabel("進んだ先まであと\(novelDifference)話")
+                }
             }
+            .accessibilityLabel("最新確認")
             Image(systemName: "chevron.right")
                 .fixedSize()
                 .font(.caption.weight(.semibold))
@@ -7341,6 +7426,17 @@ struct LinkCard: View {
                     Image(systemName: "arrow.clockwise")
                 }
                 .buttonStyle(.borderless)
+                .overlay(alignment: .topTrailing) {
+                    if novelDifference >= 1 {
+                        Circle()
+                            .fill(Color.blue)
+                            .frame(width: 8, height: 8)
+                            .overlay(Circle().stroke(Color(.systemBackground), lineWidth: 1))
+                            .offset(x: 3, y: -3)
+                            .allowsHitTesting(false)
+                            .accessibilityLabel("進んだ先まであと\(novelDifference)話")
+                    }
+                }
                 .accessibilityLabel("最新確認")
                 if item.isDoneToday {
                     Image(systemName: "checkmark.circle.fill")
@@ -7361,12 +7457,6 @@ struct LinkCard: View {
                         .padding(.horizontal, 5)
                         .padding(.vertical, 1)
                         .background(Color.orange.opacity(0.15), in: Capsule())
-                }
-                if novelDifference >= 1 {
-                    Circle()
-                        .fill(Color.blue)
-                        .frame(width: 8, height: 8)
-                        .accessibilityLabel("進んだ先まであと\(novelDifference)話")
                 }
                 Image(systemName: "chevron.right")
                     .font(.caption.weight(.semibold))

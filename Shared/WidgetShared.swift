@@ -31,42 +31,42 @@ struct SeasonalThemeDefinition: Codable, Equatable, Identifiable {
 enum SeasonalThemeCatalog {
     static let spring = SeasonalThemeDefinition(
         id: "spring", title: "春・さくら", symbol: "camera.macro", isEvent: false,
-        backgroundHex: ["FFF3F6", "FFDCE8"], accentHex: "F2789F", inkHex: "6B3A2A",
+        backgroundHex: ["F8BBD0", "F48FB1"], accentHex: "F2789F", inkHex: "6B3A2A",
         decorationSymbols: ["camera.macro", "heart.fill", "sparkles", "leaf.fill"],
         eventStart: nil, eventEnd: nil)
     static let summer = SeasonalThemeDefinition(
         id: "summer", title: "夏・ひまわりと海", symbol: "sun.max.fill", isEvent: false,
-        backgroundHex: ["EFFBFA", "CDEFF2"], accentHex: "1FA8B8", inkHex: "14505C",
+        backgroundHex: ["A7E8E0", "6FD3D8"], accentHex: "1FA8B8", inkHex: "14505C",
         decorationSymbols: ["sun.max.fill", "drop.fill", "leaf.fill", "sparkles"],
         eventStart: nil, eventEnd: nil)
     static let autumn = SeasonalThemeDefinition(
         id: "autumn", title: "秋・紅葉とどんぐり", symbol: "leaf.fill", isEvent: false,
-        backgroundHex: ["FFF6E9", "F6DFC2"], accentHex: "D97742", inkHex: "5C3A21",
+        backgroundHex: ["F5C98B", "EFA35C"], accentHex: "D97742", inkHex: "5C3A21",
         decorationSymbols: ["leaf.fill", "circle.fill", "sparkles", "heart.fill"],
         eventStart: nil, eventEnd: nil)
     static let winter = SeasonalThemeDefinition(
         id: "winter", title: "冬・雪と星", symbol: "snowflake", isEvent: false,
-        backgroundHex: ["F2F8FF", "D9EAFB"], accentHex: "5B93D6", inkHex: "24425E",
+        backgroundHex: ["A9CDF2", "7FB2E5"], accentHex: "5B93D6", inkHex: "24425E",
         decorationSymbols: ["snowflake", "star.fill", "moon.fill", "sparkles"],
         eventStart: nil, eventEnd: nil)
     static let newYear = SeasonalThemeDefinition(
         id: "newYear", title: "お正月", symbol: "sunrise.fill", isEvent: true,
-        backgroundHex: ["FFF8EC", "FFE3D3"], accentHex: "D94F4F", inkHex: "5C3221",
+        backgroundHex: ["F7C8A0", "F2A65A"], accentHex: "D94F4F", inkHex: "5C3221",
         decorationSymbols: ["sunrise.fill", "sparkles", "star.fill", "heart.fill"],
         eventStart: 1228, eventEnd: 107)
     static let tanabata = SeasonalThemeDefinition(
         id: "tanabata", title: "七夕", symbol: "star.fill", isEvent: true,
-        backgroundHex: ["EEF2FF", "D8E4FF"], accentHex: "5B6FD6", inkHex: "2C3560",
+        backgroundHex: ["AEBDF5", "8496E8"], accentHex: "5B6FD6", inkHex: "2C3560",
         decorationSymbols: ["star.fill", "sparkles", "moon.fill", "heart.fill"],
         eventStart: 701, eventEnd: 707)
     static let halloween = SeasonalThemeDefinition(
         id: "halloween", title: "ハロウィン", symbol: "moon.fill", isEvent: true,
-        backgroundHex: ["FFF3E4", "F3D9C8"], accentHex: "8A5BA6", inkHex: "46304F",
+        backgroundHex: ["E3B8E8", "B98BD6"], accentHex: "8A5BA6", inkHex: "46304F",
         decorationSymbols: ["moon.fill", "star.fill", "sparkles", "leaf.fill"],
         eventStart: 1024, eventEnd: 1031)
     static let christmas = SeasonalThemeDefinition(
         id: "christmas", title: "クリスマス", symbol: "gift.fill", isEvent: true,
-        backgroundHex: ["F1FAF2", "DCEFE0"], accentHex: "C94F5E", inkHex: "274435",
+        backgroundHex: ["A8D8B9", "6FBF8A"], accentHex: "C94F5E", inkHex: "274435",
         decorationSymbols: ["gift.fill", "snowflake", "star.fill", "sparkles"],
         eventStart: 1218, eventEnd: 1225)
 
@@ -201,7 +201,19 @@ struct PhoneWidgetConfirmation: Codable, Equatable {
 /// is unavailable every store below reads empty and writes nothing,
 /// so the failure is visible instead of splitting the data.
 enum PhoneWidgetAppGroup {
-    static let id = "group.com.example.helloapp.widget"
+    private static let fallbackID = "group.com.example.helloapp.widget"
+
+    /// SideStore/AltStore rewrites the `ALTAppGroups` Info.plist entry
+    /// to the signing team's actual App Group when re-signing, so the
+    /// value in the bundle wins over the fixed fallback. The app, the
+    /// widget extension and Pomodoro all resolve through here.
+    static var id: String {
+        if let groups = Bundle.main.object(forInfoDictionaryKey: "ALTAppGroups") as? [String],
+           let first = groups.first(where: { !$0.isEmpty }) {
+            return first
+        }
+        return fallbackID
+    }
 
     static var isAvailable: Bool {
         FileManager.default.containerURL(
@@ -223,7 +235,7 @@ enum PhoneWidgetAppGroup {
 
 /// Storage shared between the iPhone app and its widget extension.
 enum PhoneWidgetStore {
-    static let appGroupID = PhoneWidgetAppGroup.id
+    static var appGroupID: String { PhoneWidgetAppGroup.id }
     static var isAppGroupAvailable: Bool { PhoneWidgetAppGroup.isAvailable }
 
     private static let snapshotKey = "phoneWidget.snapshot.v1"

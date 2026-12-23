@@ -11,13 +11,60 @@ struct PomodoroSettings: Codable, Equatable {
     var breakMinutes: Int = 5
     var longBreakEvery: Int = 4
     var longBreakMinutes: Int = 15
+    /// Show the running timer on the Lock Screen and Dynamic Island.
+    var liveActivityEnabled: Bool = true
+    /// Keep today's remaining count on the Lock Screen.
+    var remainingLiveActivityEnabled: Bool = true
+
+    init(
+        focusMinutes: Int = 25,
+        breakMinutes: Int = 5,
+        longBreakEvery: Int = 4,
+        longBreakMinutes: Int = 15,
+        liveActivityEnabled: Bool = true,
+        remainingLiveActivityEnabled: Bool = true
+    ) {
+        self.focusMinutes = focusMinutes
+        self.breakMinutes = breakMinutes
+        self.longBreakEvery = longBreakEvery
+        self.longBreakMinutes = longBreakMinutes
+        self.liveActivityEnabled = liveActivityEnabled
+        self.remainingLiveActivityEnabled = remainingLiveActivityEnabled
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case focusMinutes
+        case breakMinutes
+        case longBreakEvery
+        case longBreakMinutes
+        case liveActivityEnabled
+        case remainingLiveActivityEnabled
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        focusMinutes = try container.decodeIfPresent(Int.self, forKey: .focusMinutes) ?? 25
+        breakMinutes = try container.decodeIfPresent(Int.self, forKey: .breakMinutes) ?? 5
+        longBreakEvery = try container.decodeIfPresent(Int.self, forKey: .longBreakEvery) ?? 4
+        longBreakMinutes = try container.decodeIfPresent(Int.self, forKey: .longBreakMinutes) ?? 15
+        // Settings and backups saved before Live Activities existed
+        // have no value here; the feature defaults to on.
+        liveActivityEnabled = try container.decodeIfPresent(
+            Bool.self, forKey: .liveActivityEnabled
+        ) ?? true
+        remainingLiveActivityEnabled = try container.decodeIfPresent(
+            Bool.self, forKey: .remainingLiveActivityEnabled
+        ) ?? true
+    }
 
     var normalized: PomodoroSettings {
         PomodoroSettings(
             focusMinutes: min(max(focusMinutes, 1), 240),
             breakMinutes: min(max(breakMinutes, 1), 120),
             longBreakEvery: min(max(longBreakEvery, 1), 20),
-            longBreakMinutes: min(max(longBreakMinutes, 1), 180)
+            longBreakMinutes: min(max(longBreakMinutes, 1), 180),
+            liveActivityEnabled: liveActivityEnabled,
+            remainingLiveActivityEnabled: remainingLiveActivityEnabled
         )
     }
 }
@@ -136,7 +183,7 @@ struct PomodoroState: Codable, Equatable {
 }
 
 enum PomodoroStore {
-    static let appGroupID = PhoneWidgetAppGroup.id
+    static var appGroupID: String { PhoneWidgetAppGroup.id }
     static var isAppGroupAvailable: Bool { PhoneWidgetAppGroup.isAvailable }
     private static let settingsKey = "pomodoro.settings.v1"
     private static let stateKey = "pomodoro.state.v1"
@@ -235,6 +282,9 @@ enum PomodoroStore {
         let saved = loadStoredState()
         let result = (saved?.updatedAt ?? .distantPast) > state.updatedAt ? saved! : state
         schedulePhaseEndNotification(for: result)
+        #if os(iOS)
+        PomodoroLiveActivityManager.sync(state: result, settings: settings)
+        #endif
         return result
     }
 

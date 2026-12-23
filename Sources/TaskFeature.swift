@@ -411,7 +411,9 @@ final class TaskStore: ObservableObject {
         case "pause":
             guard state.occurrences[index].status == .pending,
                   state.occurrences[index].startedAt != nil else { return false }
-            return pauseInState(&state, occurrenceID: occurrenceID, at: date)
+            let paused = pauseInState(&state, occurrenceID: occurrenceID, at: date)
+            if paused { saveState(state) }
+            return paused
         case "start":
             guard state.occurrences[index].status == .pending else { return false }
             if let existing = state.occurrences[index].startedAt, existing <= date {
@@ -419,6 +421,7 @@ final class TaskStore: ObservableObject {
             }
             state.occurrences[index].startedAt = date
         case "complete", "completed", "done":
+            guard state.occurrences[index].status == .pending else { return false }
             if let startedAt = state.occurrences[index].startedAt, date >= startedAt {
                 let actual = Int(date.timeIntervalSince(startedAt))
                 state.occurrences[index].actualSeconds = actual
@@ -433,6 +436,7 @@ final class TaskStore: ObservableObject {
             state.occurrences[index].skippedAt = nil
             state.occurrences[index].startedAt = nil
         case "skip", "skipped":
+            guard state.occurrences[index].status == .pending else { return false }
             state.occurrences[index].status = .skipped
             state.occurrences[index].skippedAt = date
             state.occurrences[index].completedAt = nil

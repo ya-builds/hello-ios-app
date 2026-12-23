@@ -38,6 +38,10 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
     }
 
     func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse) async {
+        // Notification taps/actions reattach any Live Activity that
+        // iOS dismissed while the app was away.
+        await PomodoroLiveActivityManager.syncCurrentAndWait()
+        await StartedEntryLiveActivityActionHandler.syncCurrentStoredAndWait()
         let userInfo = response.notification.request.content.userInfo
         if userInfo["kind"] as? String == "pomodoro" {
             UserDefaults.standard.set(true, forKey: "pocketLink.pendingOpenPomodoro")
@@ -174,6 +178,7 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
                 name: Notification.Name("pocketLink.notificationsChanged"),
                 object: nil
             )
+            StartedEntryLiveActivityActionHandler.syncCurrentStored()
         }
     }
 
@@ -190,6 +195,9 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
             name: Notification.Name("pocketLink.notificationsChanged"),
             object: nil
         )
+        Task { @MainActor in
+            StartedEntryLiveActivityActionHandler.syncCurrentStored()
+        }
     }
 }
 

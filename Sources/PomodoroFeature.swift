@@ -24,6 +24,8 @@ final class PomodoroViewModel: ObservableObject {
     func updateSettings(_ newSettings: PomodoroSettings) {
         settings = newSettings.normalized
         PomodoroStore.saveSettings(settings)
+        PomodoroLiveActivityManager.sync(state: state, settings: settings)
+        StartedEntryLiveActivityActionHandler.syncCurrentStored()
         WidgetCenter.shared.reloadAllTimelines()
     }
 
@@ -41,6 +43,7 @@ struct PomodoroView: View {
     @AppStorage("pocketLink.themeColor") private var themeColorRaw = "teal"
     @AppStorage("pocketLink.character") private var characterRaw = "bear"
     @AppStorage("pocketLink.characterDisplayMode") private var characterDisplayModeRaw = "large"
+    @AppStorage("pocketLink.widgetShowCharacter") private var widgetShowCharacter = true
     @AppStorage("pocketLink.bearAccessory") private var bearAccessory = "season"
     @AppStorage("pocketLink.bearScarfColor") private var bearScarfColorRaw = "theme"
     @State private var customFocusText = ""
@@ -88,6 +91,17 @@ struct PomodoroView: View {
         colorScheme == .dark ? Color(hex: seasonalTheme.accentHex) : Color(hex: seasonalTheme.inkHex)
     }
     private var showsCharacter: Bool { characterDisplayModeRaw != "hidden" }
+    private var liveActivityDisplayContext: PomodoroLiveActivityDisplayContext {
+        PomodoroLiveActivityDisplayContext(
+            characterID: characterRaw,
+            showsCharacter: showsCharacter && widgetShowCharacter,
+            themeSymbol: seasonalTheme.symbol,
+            accentHex: PomodoroLiveActivityDisplayContext.themeColorHex(for: themeColorRaw)
+                ?? seasonalTheme.accentHex,
+            inkHex: seasonalTheme.inkHex,
+            backgroundHex: seasonalTheme.backgroundHex
+        )
+    }
 
     private let presets = [5, 10, 15, 25, 50]
 
@@ -193,6 +207,15 @@ struct PomodoroView: View {
                             value: binding(\.longBreakMinutes), in: 1...180)
                 }
                 .listRowBackground(cardColor)
+
+                Section("ロック画面") {
+                    Toggle("Live Activityを表示", isOn: liveActivityBinding)
+                    Toggle("未完了タスクを表示し続ける", isOn: remainingLiveActivityBinding)
+                    Text("ポモドーロと開始中のタスク・サイトを、ロック画面とDynamic Islandに表示します。未完了タスクはタグにかかわらず全件表示し、サイトは含みません。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                .listRowBackground(cardColor)
             }
             .scrollContentBackground(.hidden)
             .tint(themeColor)
@@ -207,12 +230,40 @@ struct PomodoroView: View {
             .onAppear {
                 customFocusText = String(model.settings.focusMinutes)
                 model.refresh()
+                syncLiveActivity()
             }
             .onReceive(Timer.publish(every: 1, on: .main, in: .common).autoconnect()) { _ in
                 // Pick up widget actions and finished phases while open.
+                // The Live Activity manager ignores unchanged content,
+                // so this does not send an update every second.
                 model.refresh()
+                syncLiveActivity()
             }
+            .onChange(of: model.state) { _, _ in syncLiveActivity() }
+            .onChange(of: model.settings) { _, _ in syncLiveActivity() }
         }
+    }
+
+    private func syncLiveActivity() {
+        PomodoroLiveActivityManager.sync(
+            state: model.state,
+            settings: model.settings,
+            displayContext: liveActivityDisplayContext
+        )
+    }
+
+    private var liveActivityBinding: Binding<Bool> {
+        Binding(
+            get: { model.settings.liveActivityEnabled },
+            set: { enabled in update { $0.liveActivityEnabled = enabled } }
+        )
+    }
+
+    private var remainingLiveActivityBinding: Binding<Bool> {
+        Binding(
+            get: { model.settings.remainingLiveActivityEnabled },
+            set: { enabled in update { $0.remainingLiveActivityEnabled = enabled } }
+        )
     }
 
     @ViewBuilder

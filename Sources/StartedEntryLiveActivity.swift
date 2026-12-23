@@ -1,0 +1,149 @@
+import Foundation
+import WidgetKit
+
+/// App-side handling for started site/task Live Activities.
+///
+/// The activity buttons run in the app process and apply the same
+/// store operations as the list, notifications and widget: actual
+/// duration recording, remaining-task creation on pause, points, and
+/// a notification refresh request. ContentView also reconciles the
+/// activities whenever it refreshes notifications, so entries started
+/// in the app, widget, Watch or a notification all end up shown.
+@MainActor
+enum StartedEntryLiveActivityActionHandler {
+    static func handle(entryID: String, action: String, at date: Date = Date()) async {
+        var applied = false
+        if entryID.hasPrefix("task-"),
+           let occurrenceID = UUID(uuidString: String(entryID.dropFirst(5))) {
+            applied = TaskStore.applyNotificationAction(
+                occurrenceID: occurrenceID,
+                action: action,
+                at: date
+            )
+            if applied, action == "complete" || action == "pause" {
+                award(key: "task-\(occurrenceID.uuidString)|done", at: date)
+            }
+        } else if entryID.hasPrefix("site-"),
+                  let itemID = UUID(uuidString: String(entryID.dropFirst(5))) {
+            applied = LinkStore.applyTimingNotificationAction(
+                itemID: itemID,
+                action: action,
+                at: date
+            )
+            if applied, action == "complete" {
+                award(key: "\(dayKey(for: date))|site-\(itemID.uuidString)|done", at: date)
+            }
+        }
+        guard applied else {
+            await syncCurrentStoredAndWait()
+            return
+        }
+        NotificationCenter.default.post(
+            name: Notification.Name("pocketLink.notificationsChanged"),
+            object: nil
+        )
+        WidgetCenter.shared.reloadAllTimelines()
+        await syncCurrentStoredAndWait()
+    }
+
+    /// Reconciles activities with the persisted started entries. Used
+    /// after notification/Live Activity actions and on app foreground.
+    static func syncCurrentStored(
+        displayContext: PomodoroLiveActivityDisplayContext? = nil
+    ) {
+        Task { @MainActor in
+            await syncCurrentStoredAndWait(displayContext: displayContext)
+        }
+    }
+
+    static func syncCurrentStoredAndWait(
+        displayContext: PomodoroLiveActivityDisplayContext? = nil
+    ) async {
+        let linkStore = LinkStore()
+        let taskStore = TaskStore()
+        let settings = PomodoroStore.loadSettings()
+        await StartedEntryLiveActivityManager.syncAndWait(
+            items: startedItems(linkStore: linkStore, taskStore: taskStore),
+            enabled: settings.liveActivityEnabled,
+            displayContext: displayContext
+        )
+        let remaining = remainingSummary(taskStore: taskStore)
+        let boundary = DayBoundary.current
+        let nextLogicalDay = Calendar.current.date(
+            byAdding: .day, value: 1,
+            to: boundary.logicalDate(for: Date())
+        ) ?? Date()
+        await RemainingLiveActivityManager.syncAndWait(
+            remainingCount: remaining.count,
+            nextTitle: remaining.nextTitle,
+            nextTag: remaining.nextTag,
+            enabled: settings.remainingLiveActivityEnabled,
+            staleDate: boundary.actualStart(ofLogicalDay: nextLogicalDay),
+            displayContext: displayContext
+        )
+    }
+
+    /// All currently incomplete tasks, regardless of tag or badge
+    /// target. Sites are deliberately excluded. Future tasks that
+    /// are not due yet are not in `visibleCards()` and stay excluded.
+    static func remainingSummary(
+        taskStore: TaskStore
+    ) -> (count: Int, nextTitle: String, nextTag: String) {
+        let pendingTasks = taskStore.visibleCards().filter(\.isPending)
+        guard let next = pendingTasks.first else {
+            return (0, "", "")
+        }
+        return (pendingTasks.count, next.definition.text, next.definition.tag)
+    }
+
+    static func startedItems(
+        linkStore: LinkStore,
+        taskStore: TaskStore
+    ) -> [StartedEntryLiveActivityItem] {
+        let taskItems = taskStore.visibleCards()
+            .filter { $0.isPending && $0.occurrence.startedAt != nil }
+            .map { card in
+                StartedEntryLiveActivityItem(
+                    entryID: "task-\(card.id.uuidString)",
+                    kind: "task",
+                    title: card.definition.text,
+                    memo: card.displayMemo,
+                    tag: card.definition.tag,
+                    startedAt: card.occurrence.startedAt ?? Date(),
+                    estimateMinutes: card.definition.estimateMinutes
+                )
+            }
+        let siteItems = linkStore.items
+            .filter {
+                $0.isArchived != true
+                    && $0.isStartedToday
+                    && !$0.isDoneToday
+                    && !$0.isSkippedToday
+            }
+            .map { item in
+                StartedEntryLiveActivityItem(
+                    entryID: "site-\(item.id.uuidString)",
+                    kind: "site",
+                    title: item.title,
+                    memo: item.memo ?? "",
+                    tag: item.tagNames.first ?? "",
+                    startedAt: item.startedAt ?? Date(),
+                    estimateMinutes: item.estimateMinutes
+                )
+            }
+        return (taskItems + siteItems).sorted { $0.startedAt < $1.startedAt }
+    }
+
+    private static func award(key: String, at date: Date) {
+        let points = RewardPointsStore()
+        guard date >= points.activatedAt else { return }
+        points.award(key: key, points: 1)
+    }
+
+    private static func dayKey(for date: Date) -> String {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "yyyy-MM-dd"
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        return formatter.string(from: DayBoundary.logicalDate(for: date))
+    }
+}
