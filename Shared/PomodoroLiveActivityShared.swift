@@ -21,6 +21,8 @@ struct PomodoroLiveActivityAttributes: ActivityAttributes {
         var accentHex: String
         var inkHex: String
         var backgroundHex: [String]
+        /// Optional so activities started by an older version decode.
+        var photo: SurfacePhotoSettings? = nil
 
         var phase: PomodoroPhase {
             PomodoroPhase(rawValue: phaseRaw) ?? .idle
@@ -67,6 +69,7 @@ struct PomodoroLiveActivityDisplayContext: Equatable {
     var accentHex: String = SeasonalThemeCatalog.spring.accentHex
     var inkHex: String = SeasonalThemeCatalog.spring.inkHex
     var backgroundHex: [String] = SeasonalThemeCatalog.spring.backgroundHex
+    var photo: SurfacePhotoSettings = SurfacePhotoSettings()
 
     static func fromSnapshot(at date: Date = Date()) -> PomodoroLiveActivityDisplayContext {
         guard let snapshot = PhoneWidgetStore.loadSnapshot() else {
@@ -92,7 +95,8 @@ struct PomodoroLiveActivityDisplayContext: Equatable {
             themeSymbol: theme.symbol,
             accentHex: themeColorHex(for: snapshot.themeColorRaw) ?? theme.accentHex,
             inkHex: theme.inkHex,
-            backgroundHex: theme.backgroundHex
+            backgroundHex: theme.backgroundHex,
+            photo: snapshot.defaults.liveActivityPhoto ?? SurfacePhotoSettings()
         )
     }
 
@@ -207,7 +211,8 @@ actor PomodoroLiveActivityManager {
             themeSymbol: context.themeSymbol,
             accentHex: context.accentHex,
             inkHex: context.inkHex,
-            backgroundHex: context.backgroundHex
+            backgroundHex: context.backgroundHex,
+            photo: context.photo
         )
         let staleDate = state.phase.isRunningPhase && !state.isPaused
             ? state.endsAt

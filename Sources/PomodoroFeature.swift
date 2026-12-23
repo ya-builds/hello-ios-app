@@ -99,7 +99,10 @@ struct PomodoroView: View {
             accentHex: PomodoroLiveActivityDisplayContext.themeColorHex(for: themeColorRaw)
                 ?? seasonalTheme.accentHex,
             inkHex: seasonalTheme.inkHex,
-            backgroundHex: seasonalTheme.backgroundHex
+            backgroundHex: seasonalTheme.backgroundHex,
+            photo: SurfacePhotoStore.loadSettings(.liveActivity)
+                ?? PhoneWidgetStore.loadSnapshot()?.defaults.liveActivityPhoto
+                ?? SurfacePhotoSettings()
         )
     }
 

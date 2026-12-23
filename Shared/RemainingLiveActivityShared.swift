@@ -17,6 +17,8 @@ struct RemainingLiveActivityAttributes: ActivityAttributes {
         var accentHex: String
         var inkHex: String
         var backgroundHex: [String]
+        /// Optional so activities started by an older version decode.
+        var photo: SurfacePhotoSettings? = nil
     }
 }
 
@@ -91,7 +93,8 @@ actor RemainingLiveActivityManager {
             themeSymbol: context.themeSymbol,
             accentHex: context.accentHex,
             inkHex: context.inkHex,
-            backgroundHex: context.backgroundHex
+            backgroundHex: context.backgroundHex,
+            photo: context.photo
         )
         let activityContent = ActivityContent(
             state: content,

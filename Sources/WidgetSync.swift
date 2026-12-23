@@ -1,4 +1,6 @@
+import PhotosUI
 import SwiftUI
+import UIKit
 import WidgetKit
 
 /// iPhone side of the home/lock-screen widget sync. The app publishes
@@ -14,6 +16,82 @@ enum PhoneWidgetSync {
 
     static func drainPendingActions() -> [PhoneWidgetAction] {
         PhoneWidgetStore.drainPendingActions()
+    }
+}
+
+/// App-local copies of the widget / Live Activity background
+/// photos. The app keeps its own copy (so choosing and adjusting a
+/// photo still works, and export can include it, when App Group
+/// sharing is unavailable) and mirrors a small JPEG plus the
+/// placement settings into the App Group for the extension.
+enum SurfacePhotoLocalStore {
+    private static func fileURL(_ kind: SurfacePhotoKind) -> URL {
+        FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent(kind.fileName)
+    }
+
+    static func loadImage(_ kind: SurfacePhotoKind) -> UIImage? {
+        guard let data = loadData(kind) else { return nil }
+        return UIImage(data: data)
+    }
+
+    static func loadData(_ kind: SurfacePhotoKind) -> Data? {
+        try? Data(contentsOf: fileURL(kind))
+    }
+
+    /// Resizes to a surface-appropriate size before saving: widgets
+    /// and Live Activities have tight memory limits, so the original
+    /// photo is never shared as-is.
+    @discardableResult
+    static func save(_ image: UIImage, for kind: SurfacePhotoKind) -> Bool {
+        let maxSide: CGFloat = kind == .widget ? 900 : 1200
+        let scale = min(1, maxSide / max(image.size.width, image.size.height))
+        let target = CGSize(width: max(1, image.size.width * scale),
+                            height: max(1, image.size.height * scale))
+        let renderer = UIGraphicsImageRenderer(size: target)
+        let resized = renderer.image { _ in
+            image.draw(in: CGRect(origin: .zero, size: target))
+        }
+        guard let data = resized.jpegData(compressionQuality: 0.78) else { return false }
+        return saveData(data, for: kind)
+    }
+
+    @discardableResult
+    static func saveData(_ data: Data, for kind: SurfacePhotoKind) -> Bool {
+        guard let image = UIImage(data: data) else { return false }
+        // Re-encode through save() so imported data is also shrunk.
+        let maxSide: CGFloat = kind == .widget ? 900 : 1200
+        if max(image.size.width, image.size.height) > maxSide {
+            return save(image, for: kind)
+        }
+        do {
+            try data.write(to: fileURL(kind), options: .atomic)
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    static func remove(_ kind: SurfacePhotoKind) {
+        try? FileManager.default.removeItem(at: fileURL(kind))
+    }
+
+    /// Mirrors both photos and their placement into the App Group.
+    /// Returns false when sharing is unavailable; the local copies
+    /// stay, and the next publish retries.
+    @discardableResult
+    static func syncToAppGroup(widget: SurfacePhotoSettings,
+                               liveActivity: SurfacePhotoSettings) -> Bool {
+        guard SurfacePhotoStore.isAvailable else { return false }
+        let pairs: [(SurfacePhotoKind, SurfacePhotoSettings)] = [
+            (.widget, widget), (.liveActivity, liveActivity)
+        ]
+        var ok = true
+        for (kind, settings) in pairs {
+            ok = SurfacePhotoStore.saveSettings(settings, for: kind) && ok
+            ok = SurfacePhotoStore.saveImageData(loadData(kind), for: kind) && ok
+        }
+        return ok
     }
 }
 
@@ -33,7 +111,12 @@ struct PhoneWidgetSettingsSection: View {
     let specialBackgroundID: String
     let characterID: String
     let previewEntries: [PhoneWidgetEntry]
+    @Binding var widgetPhoto: SurfacePhotoSettings
+    @Binding var liveActivityPhoto: SurfacePhotoSettings
     var onChange: () -> Void = {}
+    /// Photo chosen/removed/adjusted: republish and refresh Live
+    /// Activities so the new placement shows straight away.
+    var onPhotoChange: () -> Void = {}
 
     var body: some View {
         Section {
@@ -71,10 +154,33 @@ struct PhoneWidgetSettingsSection: View {
                 Text("季節テーマ").tag("seasonal")
                 Text("タグ色").tag("tag")
                 Text("アプリと合わせる").tag("app")
+                Text("写真").tag("photo")
                 Text("シンプル").tag("simple")
             }
             .tint(.primary)
             Toggle("キャラクターを表示", isOn: $showCharacter)
+            DisclosureGroup("ウィジェットの背景写真") {
+                SurfacePhotoSettingsView(
+                    kind: .widget,
+                    title: "ウィジェット用",
+                    aspectRatio: 2.1,
+                    settings: $widgetPhoto
+                ) {
+                    // Choosing a widget photo also selects it as the
+                    // widget background, so it shows without hunting
+                    // for the background picker.
+                    if widgetPhoto.enabled { background = "photo" }
+                    onPhotoChange()
+                }
+            }
+            DisclosureGroup("Live Activityの背景写真") {
+                SurfacePhotoSettingsView(
+                    kind: .liveActivity,
+                    title: "Live Activity用",
+                    aspectRatio: 3.4,
+                    settings: $liveActivityPhoto
+                ) { onPhotoChange() }
+            }
             Picker("ホーム画面の操作", selection: $homeActionMode) {
                 Text("即時").tag("immediate")
                 Text("二段階").tag("twoStep")
@@ -103,7 +209,16 @@ struct PhoneWidgetSettingsSection: View {
 
     private var preview: some View {
         ZStack(alignment: .bottomTrailing) {
-            SeasonalDecorationView(theme: theme, specialBackgroundID: specialBackgroundID, keepsPastelInDarkMode: true)
+            if background == "photo", widgetPhoto.enabled,
+               let photo = SurfacePhotoLocalStore.loadImage(.widget) {
+                CustomBackgroundView(image: photo, mode: widgetPhoto.mode,
+                                     scale: widgetPhoto.scale,
+                                     offsetX: widgetPhoto.offsetX,
+                                     offsetY: widgetPhoto.offsetY)
+                Color.white.opacity(0.45)
+            } else {
+                SeasonalDecorationView(theme: theme, specialBackgroundID: specialBackgroundID, keepsPastelInDarkMode: true)
+            }
             VStack(alignment: .leading, spacing: 7) {
                 HStack(spacing: 5) {
                     Image(systemName: theme.symbol)
@@ -130,8 +245,11 @@ struct PhoneWidgetSettingsSection: View {
                         HStack(spacing: 8) {
                             VStack(alignment: .leading, spacing: 1) {
                                 Text(entry.title).font(.subheadline.weight(.semibold)).lineLimit(1)
+                                    .foregroundStyle(Color(hex: theme.inkHex))
                                 if !entry.memo.isEmpty {
-                                    Text(entry.memo).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+                                    Text(entry.memo).font(.caption2)
+                                        .foregroundStyle(Color(hex: theme.inkHex).opacity(0.65))
+                                        .lineLimit(1)
                                 }
                             }
                             Spacer(minLength: 4)
@@ -167,5 +285,162 @@ struct PhoneWidgetSettingsSection: View {
         .clipShape(RoundedRectangle(cornerRadius: 22))
         .accessibilityElement(children: .contain)
         .accessibilityLabel("ウィジェットの見本")
+    }
+}
+
+
+/// Photo picker + placement editor for one surface, shown inside
+/// the widget settings section. Widget and Live Activity photos are
+/// edited separately because their shapes differ.
+struct SurfacePhotoSettingsView: View {
+    let kind: SurfacePhotoKind
+    let title: String
+    let aspectRatio: CGFloat
+    @Binding var settings: SurfacePhotoSettings
+    var onChange: () -> Void = {}
+
+    @State private var pickerItem: PhotosPickerItem?
+    @State private var message: String?
+    @GestureState private var dragTranslation: CGSize = .zero
+    @GestureState private var magnification: CGFloat = 1
+
+    private var image: UIImage? {
+        _ = settings.version
+        return SurfacePhotoLocalStore.loadImage(kind)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Toggle("\(title)の写真を背景にする", isOn: $settings.enabled)
+                .disabled(image == nil && !settings.enabled)
+                .onChange(of: settings.enabled) { _, _ in onChange() }
+
+            if !PhoneWidgetAppGroup.isAvailable {
+                Label("ウィジェット共有が使えないため、写真はこのアプリ内にだけ保存され、ウィジェットとLive Activityには表示されません。",
+                      systemImage: "exclamationmark.triangle.fill")
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+            }
+
+            if let image {
+                GeometryReader { geo in
+                    ZStack {
+                        CustomBackgroundView(
+                            image: image,
+                            mode: settings.mode,
+                            scale: settings.scale * Double(magnification),
+                            offsetX: settings.offsetX + Double(dragTranslation.width / max(geo.size.width, 1)),
+                            offsetY: settings.offsetY + Double(dragTranslation.height / max(geo.size.height, 1))
+                        )
+                        Color.white.opacity(0.35)
+                    }
+                }
+                .aspectRatio(aspectRatio, contentMode: .fit)
+                .clipShape(RoundedRectangle(cornerRadius: 16))
+                .overlay(RoundedRectangle(cornerRadius: 16).stroke(Color.secondary.opacity(0.35), lineWidth: 1))
+                .gesture(
+                    DragGesture()
+                        .updating($dragTranslation) { value, state, _ in
+                            if settings.mode == "adjust" { state = value.translation }
+                        }
+                        .onEnded { value in
+                            guard settings.mode == "adjust" else { return }
+                            settings.offsetX = max(-1, min(1, settings.offsetX + Double(value.translation.width / 260)))
+                            settings.offsetY = max(-1, min(1, settings.offsetY + Double(value.translation.height / 160)))
+                            onChange()
+                        }
+                )
+                .simultaneousGesture(
+                    MagnificationGesture()
+                        .updating($magnification) { value, state, _ in
+                            if settings.mode == "adjust" { state = value }
+                        }
+                        .onEnded { value in
+                            guard settings.mode == "adjust" else { return }
+                            settings.scale = max(0.5, min(3, settings.scale * Double(value)))
+                            onChange()
+                        }
+                )
+            } else {
+                Text("まだ写真が選ばれていません。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            PhotosPicker(selection: $pickerItem, matching: .images) {
+                Label(image == nil ? "写真を選ぶ" : "写真を変える", systemImage: "photo")
+            }
+            .onChange(of: pickerItem) { _, item in
+                guard let item else { return }
+                Task {
+                    if let data = try? await item.loadTransferable(type: Data.self),
+                       let selected = UIImage(data: data),
+                       SurfacePhotoLocalStore.save(selected, for: kind) {
+                        settings.version += 1
+                        settings.enabled = true
+                        message = nil
+                        onChange()
+                    } else {
+                        message = "写真を保存できませんでした。"
+                    }
+                    pickerItem = nil
+                }
+            }
+
+            Picker("表示範囲", selection: $settings.mode) {
+                Text("全体表示").tag("fit")
+                Text("いっぱい").tag("fill")
+                Text("位置と拡大率").tag("adjust")
+            }
+            .pickerStyle(.segmented)
+            .onChange(of: settings.mode) { _, _ in onChange() }
+
+            if settings.mode == "adjust" {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("プレビューをドラッグ・ピンチしても調整できます。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    sliderRow(title: "拡大率", value: $settings.scale, range: 0.5...3)
+                    sliderRow(title: "左右", value: $settings.offsetX, range: -1...1)
+                    sliderRow(title: "上下", value: $settings.offsetY, range: -1...1)
+                    Button("位置と拡大率を戻す") {
+                        settings.scale = 1
+                        settings.offsetX = 0
+                        settings.offsetY = 0
+                        onChange()
+                    }
+                    .font(.caption.weight(.semibold))
+                }
+            }
+
+            if image != nil {
+                Button(role: .destructive) {
+                    SurfacePhotoLocalStore.remove(kind)
+                    settings.version += 1
+                    settings.enabled = false
+                    onChange()
+                } label: {
+                    Label("\(title)の写真を削除", systemImage: "trash")
+                }
+            }
+
+            if let message {
+                Text(message)
+                    .font(.caption)
+                    .foregroundStyle(.red)
+            }
+        }
+        .padding(.vertical, 4)
+    }
+
+    private func sliderRow(title: String, value: Binding<Double>, range: ClosedRange<Double>) -> some View {
+        HStack(spacing: 10) {
+            Text(title)
+                .font(.caption.weight(.semibold))
+                .frame(width: 52, alignment: .leading)
+            Slider(value: value, in: range) { editing in
+                if !editing { onChange() }
+            }
+        }
     }
 }

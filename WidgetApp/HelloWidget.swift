@@ -1,6 +1,7 @@
 import ActivityKit
 import AppIntents
 import SwiftUI
+import UIKit
 import WidgetKit
 
 // MARK: - Configuration
@@ -58,13 +59,14 @@ enum WidgetIncludeOptionalOption: String, AppEnum {
 }
 
 enum WidgetBackgroundOption: String, AppEnum {
-    case automatic, seasonal, tag, app, simple
+    case automatic, seasonal, tag, app, photo, simple
     static var typeDisplayRepresentation = TypeDisplayRepresentation(name: "背景")
     static var caseDisplayRepresentations: [WidgetBackgroundOption: DisplayRepresentation] = [
         .automatic: "アプリの設定に従う",
         .seasonal: "季節テーマ",
         .tag: "タグ色",
         .app: "アプリと合わせる",
+        .photo: "写真",
         .simple: "シンプル"
     ]
 }
@@ -421,6 +423,17 @@ struct HelloWidgetView: View {
             case "app":
                 LinearGradient(colors: [appColor, appColor.opacity(0.82)],
                                startPoint: .topLeading, endPoint: .bottomTrailing)
+            case "photo":
+                if let photo = entry.snapshot?.defaults.widgetPhoto, photo.enabled,
+                   SurfacePhotoStore.loadImageData(.widget) != nil {
+                    ZStack {
+                        SurfacePhotoBackgroundView(kind: .widget, settings: photo, veilOpacity: 0.45)
+                        LiveActivitySeasonalDecorations(theme: theme)
+                    }
+                } else {
+                    WidgetSeasonalBackground(theme: theme,
+                                             specialBackgroundID: entry.snapshot?.specialBackgroundID ?? "standard")
+                }
             default:
                 WidgetSeasonalBackground(theme: theme,
                                          specialBackgroundID: entry.snapshot?.specialBackgroundID ?? "standard")
@@ -681,6 +694,76 @@ struct HelloWidgetView: View {
     }
 }
 
+/// User-chosen background photo for a widget / Live Activity,
+/// read from the App Group container. A pale veil sits over the
+/// photo so the dark ink text and white cards stay readable; the
+/// character is drawn by the foreground views as before.
+struct SurfacePhotoBackgroundView: View {
+    let kind: SurfacePhotoKind
+    let settings: SurfacePhotoSettings
+    var veilOpacity: Double = 0.45
+
+    var body: some View {
+        GeometryReader { geo in
+            ZStack {
+                Color.white
+                if settings.enabled,
+                   let data = SurfacePhotoStore.loadImageData(kind),
+                   let image = UIImage(data: data) {
+                    photoImage(image, size: geo.size)
+                }
+                Color.white.opacity(veilOpacity)
+            }
+            .frame(width: geo.size.width, height: geo.size.height)
+            .clipped()
+        }
+        .accessibilityHidden(true)
+    }
+
+    @ViewBuilder
+    private func photoImage(_ image: UIImage, size: CGSize) -> some View {
+        switch settings.mode {
+        case "fit":
+            Image(uiImage: image)
+                .resizable()
+                .scaledToFit()
+                .frame(width: size.width, height: size.height)
+        case "adjust":
+            Image(uiImage: image)
+                .resizable()
+                .scaledToFill()
+                .frame(width: size.width, height: size.height)
+                .scaleEffect(CGFloat(max(0.5, min(3, settings.scale))))
+                .offset(x: CGFloat(settings.offsetX) * size.width * 0.35,
+                        y: CGFloat(settings.offsetY) * size.height * 0.35)
+                .clipped()
+        default:
+            Image(uiImage: image)
+                .resizable()
+                .scaledToFill()
+                .frame(width: size.width, height: size.height)
+                .clipped()
+        }
+    }
+}
+
+extension View {
+    /// Live Activity lock-screen photo background. Falls back to
+    /// the activity background tint when no photo is enabled.
+    func liveActivityPhotoBackground(_ settings: SurfacePhotoSettings?) -> some View {
+        background {
+            if let settings, settings.enabled,
+               SurfacePhotoStore.loadImageData(.liveActivity) != nil {
+                SurfacePhotoBackgroundView(
+                    kind: .liveActivity,
+                    settings: settings,
+                    veilOpacity: 0.55
+                )
+            }
+        }
+    }
+}
+
 /// Seasonal gradient and decorations for the widget, drawn with
 /// shapes and symbols (no sample screenshots).
 struct WidgetSeasonalBackground: View {
@@ -694,19 +777,56 @@ struct WidgetSeasonalBackground: View {
                     colors: theme.backgroundHex.map { Color(hex: $0) },
                     startPoint: .topLeading, endPoint: .bottomTrailing
                 )
-                ForEach(0..<(specialBackgroundID == "standard" ? 12 : 24), id: \.self) { index in
+                ForEach(0..<(specialBackgroundID == "standard" ? 18 : 28), id: \.self) { index in
                     let symbols = specialBackgroundID == "starry"
                         ? ["star.fill", "sparkles", "moon.fill"]
                         : (specialBackgroundID == "petalSnow"
                             ? ["camera.macro", "snowflake", "heart.fill", "sparkles"]
                             : theme.decorationSymbols)
                     Image(systemName: symbols[index % symbols.count])
-                        .font(.system(size: 11 + CGFloat(index % 4) * 4, weight: .semibold))
-                        .foregroundStyle(Color(hex: theme.inkHex).opacity(0.35))
+                        .font(.system(size: 15 + CGFloat(index % 4) * 5, weight: .bold))
+                        .foregroundStyle(Color(hex: theme.decorationHexes[index % theme.decorationHexes.count]).opacity(0.92))
+                        .shadow(color: Color.white.opacity(0.55), radius: 2, x: 0, y: 1)
                         .rotationEffect(.degrees(Double(index % 7) * 18 - 40))
                         .position(x: geo.size.width * (0.05 + 0.9 * Double((index * 73 + 19) % 97) / 97),
                                   y: geo.size.height * (0.05 + 0.9 * Double((index * 41 + 7) % 89) / 89))
                 }
+            }
+        }
+        .accessibilityHidden(true)
+    }
+}
+
+/// Seasonal decorations around the edge of a Live Activity lock
+/// screen view. The activity background tint alone showed no theme
+/// at all, so scatter the theme symbols along the perimeter where
+/// they do not sit under the text or buttons.
+struct LiveActivitySeasonalDecorations: View {
+    let theme: SeasonalThemeDefinition
+
+    init(backgroundHex: [String]) {
+        theme = SeasonalThemeCatalog.definition(backgroundHex: backgroundHex)
+    }
+
+    init(theme: SeasonalThemeDefinition) {
+        self.theme = theme
+    }
+
+    var body: some View {
+        GeometryReader { geo in
+            let spots: [(CGFloat, CGFloat)] = [
+                (0.03, 0.10), (0.10, 0.92), (0.24, 0.04), (0.42, 0.96),
+                (0.60, 0.04), (0.78, 0.94), (0.93, 0.08), (0.97, 0.55),
+                (0.03, 0.52), (0.88, 0.96), (0.16, 0.06), (0.70, 0.05),
+            ]
+            ForEach(0..<spots.count, id: \.self) { index in
+                Image(systemName: theme.decorationSymbols[index % theme.decorationSymbols.count])
+                    .font(.system(size: 15 + CGFloat(index % 3) * 5, weight: .bold))
+                    .foregroundStyle(Color(hex: theme.decorationHexes[index % theme.decorationHexes.count]).opacity(0.85))
+                    .shadow(color: Color.white.opacity(0.5), radius: 2, x: 0, y: 1)
+                    .rotationEffect(.degrees(Double(index % 7) * 18 - 40))
+                    .position(x: geo.size.width * spots[index].0,
+                              y: geo.size.height * spots[index].1)
             }
         }
         .accessibilityHidden(true)
@@ -1051,6 +1171,12 @@ struct PomodoroWidgetView: View {
         .containerBackground(for: .widget) {
             if isAccessory {
                 AccessoryWidgetBackground()
+            } else if let photo = entry.snapshot?.defaults.widgetPhoto, photo.enabled,
+                      SurfacePhotoStore.loadImageData(.widget) != nil {
+                ZStack {
+                    SurfacePhotoBackgroundView(kind: .widget, settings: photo, veilOpacity: 0.30)
+                    LiveActivitySeasonalDecorations(theme: theme)
+                }
             } else {
                 ZStack {
                     WidgetSeasonalBackground(
@@ -1326,6 +1452,8 @@ private struct PomodoroLiveActivityLockView: View {
         }
         .padding(14)
         .foregroundStyle(Color(hex: context.state.inkHex))
+        .background { LiveActivitySeasonalDecorations(backgroundHex: context.state.backgroundHex) }
+        .liveActivityPhotoBackground(context.state.photo)
         .activityBackgroundTint(Color(hex: context.state.backgroundHex.last ?? "FFFFFF"))
         .activitySystemActionForegroundColor(Color(hex: context.state.inkHex))
         .widgetURL(URL(string: "mainichi-chotto://pomodoro"))
@@ -1498,6 +1626,8 @@ private struct StartedEntryLiveActivityLockView: View {
         }
         .padding(14)
         .foregroundStyle(Color(hex: context.state.inkHex))
+        .background { LiveActivitySeasonalDecorations(backgroundHex: context.state.backgroundHex) }
+        .liveActivityPhotoBackground(context.state.photo)
         .activityBackgroundTint(Color(hex: context.state.backgroundHex.last ?? "FFFFFF"))
         .activitySystemActionForegroundColor(Color(hex: context.state.inkHex))
     }
@@ -1541,7 +1671,9 @@ struct RemainingLiveActivity: Widget {
             .padding(.horizontal, 14)
             .padding(.vertical, 10)
             .foregroundStyle(Color(hex: context.state.inkHex))
-            .activityBackgroundTint(Color(hex: context.state.backgroundHex.last ?? "FFFFFF"))
+            .background { LiveActivitySeasonalDecorations(backgroundHex: context.state.backgroundHex) }
+            .liveActivityPhotoBackground(context.state.photo)
+        .activityBackgroundTint(Color(hex: context.state.backgroundHex.last ?? "FFFFFF"))
             .activitySystemActionForegroundColor(Color(hex: context.state.inkHex))
             .widgetURL(URL(string: "mainichi-chotto://tag/%E3%81%99%E3%81%B9%E3%81%A6"))
         } dynamicIsland: { context in

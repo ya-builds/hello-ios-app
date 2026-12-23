@@ -26,6 +26,8 @@ struct StartedEntryLiveActivityAttributes: ActivityAttributes {
         var accentHex: String
         var inkHex: String
         var backgroundHex: [String]
+        /// Optional so activities started by an older version decode.
+        var photo: SurfacePhotoSettings? = nil
 
         var estimateEndsAt: Date? {
             guard let estimateMinutes, estimateMinutes > 0 else { return nil }
@@ -212,7 +214,8 @@ actor StartedEntryLiveActivityManager {
             themeSymbol: context.themeSymbol,
             accentHex: context.accentHex,
             inkHex: context.inkHex,
-            backgroundHex: context.backgroundHex
+            backgroundHex: context.backgroundHex,
+            photo: context.photo
         )
         let activityContent = ActivityContent(
             state: content,

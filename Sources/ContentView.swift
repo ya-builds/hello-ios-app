@@ -744,6 +744,13 @@ struct AppearanceBackup: Codable {
     /// backup files still decode.
     var points: PointsBackupState?
     var widgetDefaults: PhoneWidgetDefaults?
+    /// Widget / Live Activity background photos. Optional so older
+    /// backup files still decode; like the app background photo,
+    /// the image data itself is included.
+    var widgetPhoto: SurfacePhotoSettings?
+    var widgetPhotoData: Data?
+    var liveActivityPhoto: SurfacePhotoSettings?
+    var liveActivityPhotoData: Data?
 }
 
 struct BehaviorBackup: Codable {
@@ -953,6 +960,8 @@ struct ContentView: View {
     @AppStorage("pocketLink.widgetShowCharacter") private var widgetShowCharacter = true
     @AppStorage("pocketLink.widgetHomeActionMode") private var widgetHomeActionModeRaw = "immediate"
     @AppStorage("pocketLink.widgetLockActionMode") private var widgetLockActionModeRaw = "displayOnly"
+    @AppStorage("pocketLink.widgetPhotoSettings") private var widgetPhotoSettingsRaw = ""
+    @AppStorage("pocketLink.liveActivityPhotoSettings") private var liveActivityPhotoSettingsRaw = ""
     @AppStorage("pocketLink.moveDoneToBottom") private var moveDoneToBottom = true
     @AppStorage("pocketLink.hideDoneToday") private var hideDoneToday = false
     @AppStorage("pocketLink.doneDisplayMode") private var doneDisplayModeRaw = ""
@@ -1483,13 +1492,13 @@ struct ContentView: View {
         } else if showsCharacterBackground {
             RoomBackground(themeColor: themeColor, room: headerRoomProgress, fullScreen: true)
                 .ignoresSafeArea()
+            if roomBackgroundModeRaw == "light" {
+                Color(.systemBackground).opacity(0.38).ignoresSafeArea()
+            }
             SeasonalDecorationView(theme: rewardPoints.resolvedTheme,
                                    specialBackgroundID: rewardPoints.specialBackgroundID,
                                    showsGradient: false)
                 .ignoresSafeArea()
-            if roomBackgroundModeRaw == "light" {
-                Color(.systemBackground).opacity(0.38).ignoresSafeArea()
-            }
             backgroundCharacter
         } else {
             SeasonalDecorationView(theme: rewardPoints.resolvedTheme,
@@ -2202,13 +2211,53 @@ struct ContentView: View {
 
     // MARK: - iPhone widget sync and points
 
+    private var widgetPhotoSettings: SurfacePhotoSettings {
+        get {
+            guard let data = widgetPhotoSettingsRaw.data(using: .utf8),
+                  let decoded = try? JSONDecoder().decode(SurfacePhotoSettings.self, from: data) else {
+                return SurfacePhotoSettings()
+            }
+            return decoded.normalized
+        }
+        nonmutating set {
+            if let data = try? JSONEncoder().encode(newValue.normalized) {
+                widgetPhotoSettingsRaw = String(data: data, encoding: .utf8) ?? ""
+            }
+        }
+    }
+
+    private var liveActivityPhotoSettings: SurfacePhotoSettings {
+        get {
+            guard let data = liveActivityPhotoSettingsRaw.data(using: .utf8),
+                  let decoded = try? JSONDecoder().decode(SurfacePhotoSettings.self, from: data) else {
+                return SurfacePhotoSettings()
+            }
+            return decoded.normalized
+        }
+        nonmutating set {
+            if let data = try? JSONEncoder().encode(newValue.normalized) {
+                liveActivityPhotoSettingsRaw = String(data: data, encoding: .utf8) ?? ""
+            }
+        }
+    }
+
+    private var widgetPhotoBinding: Binding<SurfacePhotoSettings> {
+        Binding(get: { widgetPhotoSettings }, set: { widgetPhotoSettings = $0 })
+    }
+
+    private var liveActivityPhotoBinding: Binding<SurfacePhotoSettings> {
+        Binding(get: { liveActivityPhotoSettings }, set: { liveActivityPhotoSettings = $0 })
+    }
+
     private var widgetDefaults: PhoneWidgetDefaults {
         PhoneWidgetDefaults(tag: widgetTag, scope: widgetScopeRaw,
                             includeOptional: widgetIncludeOptional,
                             background: widgetBackgroundRaw,
                             showCharacter: widgetShowCharacter,
                             homeActionMode: widgetHomeActionModeRaw,
-                            lockActionMode: widgetLockActionModeRaw)
+                            lockActionMode: widgetLockActionModeRaw,
+                            widgetPhoto: widgetPhotoSettings,
+                            liveActivityPhoto: liveActivityPhotoSettings)
     }
 
     private func widgetSortedSites(_ pool: [LinkItem]) -> [LinkItem] {
@@ -2371,6 +2420,14 @@ struct ContentView: View {
     }
 
     private func publishWidgetSnapshot() {
+        // Mirror the surface photos into the App Group first, so a
+        // snapshot that enables them never points at a missing file.
+        // If sharing was unavailable when the photo was chosen, this
+        // is also the retry that eventually shares it.
+        SurfacePhotoLocalStore.syncToAppGroup(
+            widget: widgetPhotoSettings,
+            liveActivity: liveActivityPhotoSettings
+        )
         PhoneWidgetSync.publish(phoneWidgetSnapshot)
     }
 
@@ -2534,7 +2591,8 @@ struct ContentView: View {
             accentHex: PomodoroLiveActivityDisplayContext.themeColorHex(for: themeColorRaw)
                 ?? rewardPoints.resolvedTheme.accentHex,
             inkHex: rewardPoints.resolvedTheme.inkHex,
-            backgroundHex: rewardPoints.resolvedTheme.backgroundHex
+            backgroundHex: rewardPoints.resolvedTheme.backgroundHex,
+            photo: liveActivityPhotoSettings
         )
         PomodoroLiveActivityManager.syncCurrent(displayContext: liveActivityContext)
         StartedEntryLiveActivityManager.sync(
@@ -2698,9 +2756,9 @@ struct ContentView: View {
             DisclosureGroup("アイコン") { iconMenuRow }
             DisclosureGroup("テーマカラー") { themeColorMenuRow }
             DisclosureGroup("フォント") { fontMenuRow }
-            pointCategoryDisclosure(title: "キャラクター", prefix: "character:")
-            pointCategoryDisclosure(title: "小物", prefix: "accessory:")
-            pointCategoryDisclosure(title: "マフラー色", prefix: "scarf:")
+            pointCategoryDisclosure(title: "キャラクター", prefix: "character:", currentValue: Self.characterOptions.first { $0.id == characterRaw }?.name ?? characterName)
+            pointCategoryDisclosure(title: "小物", prefix: "accessory:", currentValue: shortOptionTitle(Self.accessoryOptions.first { $0.id == bearAccessory }?.title ?? ""))
+            pointCategoryDisclosure(title: "マフラー色", prefix: "scarf:", currentValue: shortOptionTitle(Self.scarfColorOptions.first { $0.id == bearScarfColorRaw }?.title ?? ""))
         } header: {
             Text("テーマ・アイコン・キャラクター")
         } footer: {
@@ -2708,8 +2766,9 @@ struct ContentView: View {
         }
     }
 
-    private func pointCategoryDisclosure(title: String, prefix: String) -> some View {
-        DisclosureGroup(title) {
+    private func pointCategoryDisclosure(title: String, prefix: String, currentValue: String) -> some View {
+        DisclosureGroup {
+
             ForEach(pointShopItems.filter { $0.id.hasPrefix(prefix) }) { item in
                 PointShopRow(item: item, stampProgress: headerRoomProgress,
                              balance: rewardPoints.balance,
@@ -2722,6 +2781,12 @@ struct ContentView: View {
                                      publishWidgetSnapshot()
                                  }
                              })
+            }
+        } label: {
+            HStack {
+                Text(title)
+                Spacer()
+                Text(currentValue).foregroundStyle(.secondary)
             }
         }
     }
@@ -2982,8 +3047,10 @@ struct ContentView: View {
             theme: rewardPoints.resolvedTheme,
             specialBackgroundID: rewardPoints.specialBackgroundID,
             characterID: characterRaw,
-            previewEntries: widgetPreviewEntries
-        ) { publishWidgetSnapshot() }
+            previewEntries: widgetPreviewEntries,
+            widgetPhoto: widgetPhotoBinding,
+            liveActivityPhoto: liveActivityPhotoBinding
+        ) { publishWidgetSnapshot() } onPhotoChange: { refreshNotifications() }
         NovelSettingsSection()
         Section {
             Picker("標準のバッジ対象", selection: $badgeTarget) {
@@ -3452,17 +3519,26 @@ struct ContentView: View {
                         UnlockNoticeView(unseenIDs: unseenUnlockIDs) { confirmUnlockNotice() }
                     }
                 }
-                Section("背景画像") {
-                    CustomBackgroundSettingsView(
+                Section {
+                    DisclosureGroup {
+                        CustomBackgroundSettingsView(
                         enabled: $customBackgroundEnabled,
                         mode: $customBackgroundModeRaw,
                         scale: $customBackgroundScale,
                         offsetX: $customBackgroundOffsetX,
                         offsetY: $customBackgroundOffsetY,
-                        version: $customBackgroundVersion
-                    )
+                            version: $customBackgroundVersion
+                        )
+                    } label: {
+                        HStack {
+                            Text("背景画像")
+                            Spacer()
+                            Text(customBackgroundEnabled ? "表示する" : "表示しない").foregroundStyle(.secondary)
+                        }
+                    }
                 }
                 Section {
+                    DisclosureGroup {
                     HStack(spacing: 8) {
                         TextField("名前", text: $bearNameText)
                         Button("保存") {
@@ -3503,18 +3579,37 @@ struct ContentView: View {
                         }
                         .disabled(!unlocked && rewardPoints.balance < PointPrices.character)
                     }
-                }
-                Section("着せ替え・小物") {
-                    ForEach(Self.accessoryOptions, id: \.id) { option in
-                        unlockRow(id: "accessory:\(option.id)", title: option.title, requiredStamps: option.requiredStamps, isSelected: bearAccessory == option.id) {
-                            bearAccessory = option.id
+                    } label: {
+                        HStack {
+                            Text("キャラクター")
+                            Spacer()
+                            Text(Self.characterOptions.first { $0.id == characterRaw }?.name ?? characterName).foregroundStyle(.secondary)
                         }
                     }
-                }
-                Section("着せ替え・マフラー色") {
-                    ForEach(Self.scarfColorOptions, id: \.id) { option in
-                        unlockRow(id: "scarf:\(option.id)", title: option.title, requiredStamps: option.requiredStamps, isSelected: bearScarfColorRaw == option.id) {
-                            bearScarfColorRaw = option.id
+                    DisclosureGroup {
+                        ForEach(Self.accessoryOptions, id: \.id) { option in
+                            unlockRow(id: "accessory:\(option.id)", title: shortOptionTitle(option.title), requiredStamps: option.requiredStamps, isSelected: bearAccessory == option.id) {
+                                bearAccessory = option.id
+                            }
+                        }
+                    } label: {
+                        HStack {
+                            Text("小物")
+                            Spacer()
+                            Text(shortOptionTitle(Self.accessoryOptions.first { $0.id == bearAccessory }?.title ?? "")).foregroundStyle(.secondary)
+                        }
+                    }
+                    DisclosureGroup {
+                        ForEach(Self.scarfColorOptions, id: \.id) { option in
+                            unlockRow(id: "scarf:\(option.id)", title: shortOptionTitle(option.title), requiredStamps: option.requiredStamps, isSelected: bearScarfColorRaw == option.id) {
+                                bearScarfColorRaw = option.id
+                            }
+                        }
+                    } label: {
+                        HStack {
+                            Text("マフラー色")
+                            Spacer()
+                            Text(shortOptionTitle(Self.scarfColorOptions.first { $0.id == bearScarfColorRaw }?.title ?? "")).foregroundStyle(.secondary)
                         }
                     }
                 }
@@ -4695,6 +4790,14 @@ struct ContentView: View {
         widgetShowCharacter = true
         widgetHomeActionModeRaw = "immediate"
         widgetLockActionModeRaw = "displayOnly"
+        // Like the app background photo, the images themselves are
+        // kept; only the placement/enabled state returns to default.
+        var resetWidgetPhoto = SurfacePhotoSettings()
+        resetWidgetPhoto.version = widgetPhotoSettings.version + 1
+        widgetPhotoSettings = resetWidgetPhoto
+        var resetLiveActivityPhoto = SurfacePhotoSettings()
+        resetLiveActivityPhoto.version = liveActivityPhotoSettings.version + 1
+        liveActivityPhotoSettings = resetLiveActivityPhoto
         taskStore.setDayBoundaryMinutes(0)
         store.tagColors = [:]
         novelStore.updateSettings { $0 = NovelSettings() }
@@ -4915,7 +5018,11 @@ struct ContentView: View {
                 customBackgroundData: CustomBackgroundStore.loadData(),
                 alternateIconName: UIApplication.shared.alternateIconName ?? "",
                 points: rewardPoints.exportState(),
-                widgetDefaults: widgetDefaults
+                widgetDefaults: widgetDefaults,
+                widgetPhoto: widgetPhotoSettings,
+                widgetPhotoData: SurfacePhotoLocalStore.loadData(.widget),
+                liveActivityPhoto: liveActivityPhotoSettings,
+                liveActivityPhotoData: SurfacePhotoLocalStore.loadData(.liveActivity)
             ),
             behavior: BehaviorBackup(
                 siteSettingsSort: siteSettingsSortRaw,
@@ -5341,6 +5448,30 @@ struct ContentView: View {
                     widgetShowCharacter = defaults.showCharacter
                     widgetHomeActionModeRaw = defaults.homeActionMode
                     widgetLockActionModeRaw = defaults.lockActionMode
+                }
+                if appearance.widgetPhoto != nil || appearance.widgetPhotoData != nil {
+                    var settings = appearance.widgetPhoto ?? SurfacePhotoSettings()
+                    if let data = appearance.widgetPhotoData,
+                       SurfacePhotoLocalStore.saveData(data, for: .widget) {
+                        settings.version += 1
+                    } else {
+                        SurfacePhotoLocalStore.remove(.widget)
+                        settings.enabled = false
+                        settings.version += 1
+                    }
+                    widgetPhotoSettings = settings
+                }
+                if appearance.liveActivityPhoto != nil || appearance.liveActivityPhotoData != nil {
+                    var settings = appearance.liveActivityPhoto ?? SurfacePhotoSettings()
+                    if let data = appearance.liveActivityPhotoData,
+                       SurfacePhotoLocalStore.saveData(data, for: .liveActivity) {
+                        settings.version += 1
+                    } else {
+                        SurfacePhotoLocalStore.remove(.liveActivity)
+                        settings.enabled = false
+                        settings.version += 1
+                    }
+                    liveActivityPhotoSettings = settings
                 }
                 // Respect the backed-up icon selection even if the stamp
                 // threshold has not been reached on this device.
@@ -6082,6 +6213,7 @@ struct ShareSheet: UIViewControllerRepresentable {
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("6.44", ["背景写真を設定できるようにしました。"]),
         ("6.43", ["ロック画面表示を追加しました。"]),
         ("6.42", ["表示とウィジェットを見直しました。"]),
         ("6.41", ["タスクの一時停止を追加しました。"]),

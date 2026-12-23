@@ -213,7 +213,7 @@ struct SeasonalDecorationView: View {
     @Environment(\.colorScheme) private var colorScheme
 
     private var dark: Bool { colorScheme == .dark }
-    private var count: Int { specialBackgroundID == "standard" ? 14 : 30 }
+    private var count: Int { specialBackgroundID == "standard" ? 24 : 38 }
 
     var body: some View {
         GeometryReader { geo in
@@ -242,9 +242,12 @@ struct SeasonalDecorationView: View {
             : (specialBackgroundID == "petalSnow"
                 ? ["camera.macro", "snowflake", "heart.fill", "sparkles"]
                 : theme.decorationSymbols)
+        let colors = theme.decorationHexes
         return Image(systemName: symbols[index % symbols.count])
-            .font(.system(size: 13 + CGFloat(index % 4) * 5, weight: .semibold))
-            .foregroundStyle(Color(hex: theme.inkHex).opacity(dark ? 0.45 : 0.32))
+            .font(.system(size: 18 + CGFloat(index % 4) * 6, weight: .bold))
+            .foregroundStyle(Color(hex: colors[index % colors.count]).opacity(0.92))
+            .shadow(color: (dark ? Color.black : Color.white).opacity(0.55),
+                    radius: 2, x: 0, y: 1)
             .rotationEffect(.degrees(Double(index % 7) * 18 - 40))
             .position(x: size.width * (0.04 + 0.92 * seed),
                       y: size.height * (0.03 + 0.94 * seedY))

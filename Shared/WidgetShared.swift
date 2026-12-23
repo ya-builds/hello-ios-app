@@ -19,6 +19,24 @@ struct SeasonalThemeDefinition: Codable, Equatable, Identifiable {
     var eventStart: Int?
     var eventEnd: Int?
 
+    /// Vivid decoration colours. The ink colour alone disappeared
+    /// into the darkened seasonal background, so decorations use
+    /// saturated / white / gold colours that stay visible on both
+    /// the pastel gradient and its dark-mode version.
+    var decorationHexes: [String] {
+        switch id {
+        case "spring": return ["FFFFFF", "E75480", "3E9B4F", "FFC93C"]
+        case "summer": return ["FFFFFF", "FFB800", "0B6FA4", "1E9E6A"]
+        case "autumn": return ["C0392B", "FFC93C", "7A3B12", "FFFFFF"]
+        case "winter": return ["FFFFFF", "FFC93C", "D6EEFF", "FF8FB2"]
+        case "newYear": return ["D92B2B", "FFFFFF", "E8A812", "2E7D4F"]
+        case "tanabata": return ["FFFFFF", "FFC93C", "FF8FB2", "9BE7FF"]
+        case "halloween": return ["FF7A00", "FFC93C", "FFFFFF", "5B2A86"]
+        case "christmas": return ["D92B2B", "FFFFFF", "FFC93C", "14532D"]
+        default: return ["FFFFFF", accentHex, "FFC93C"]
+        }
+    }
+
     func isInEventPeriod(on date: Date) -> Bool {
         guard isEvent, let start = eventStart, let end = eventEnd else { return false }
         let parts = Calendar.current.dateComponents([.month, .day], from: date)
@@ -76,6 +94,14 @@ enum SeasonalThemeCatalog {
 
     static func definition(id: String) -> SeasonalThemeDefinition {
         all.first { $0.id == id } ?? spring
+    }
+
+    /// Live Activity content states carry the theme's background
+    /// colours but not its id; recover the theme from those colours
+    /// so existing activities gain decorations without a state
+    /// format change.
+    static func definition(backgroundHex: [String]) -> SeasonalThemeDefinition {
+        all.first { $0.backgroundHex == backgroundHex } ?? spring
     }
 
     static func seasonID(for date: Date) -> String {
@@ -139,12 +165,54 @@ struct PhoneWidgetDefaults: Codable, Equatable {
     /// "all" or "today".
     var scope: String = "all"
     var includeOptional: Bool = true
-    /// "tag", "seasonal", "app" or "simple".
+    /// "tag", "seasonal", "app", "simple" or "photo".
     var background: String = "seasonal"
     var showCharacter: Bool = true
     /// "immediate", "twoStep" or "displayOnly".
     var homeActionMode: String = "immediate"
     var lockActionMode: String = "displayOnly"
+    /// Optional so snapshots/backups saved by older versions decode.
+    var widgetPhoto: SurfacePhotoSettings? = nil
+    var liveActivityPhoto: SurfacePhotoSettings? = nil
+}
+
+/// Background-photo placement for one surface. Widget and Live
+/// Activity photos are deliberately separate because their aspect
+/// ratios differ; each keeps its own crop/position.
+struct SurfacePhotoSettings: Codable, Equatable, Hashable {
+    var enabled: Bool = false
+    /// "fit", "fill" or "adjust" (same vocabulary as the app photo).
+    var mode: String = "fill"
+    var scale: Double = 1
+    var offsetX: Double = 0
+    var offsetY: Double = 0
+    /// Bumped when the image file changes so renderers refresh.
+    var version: Int = 0
+
+    var normalized: SurfacePhotoSettings {
+        SurfacePhotoSettings(
+            enabled: enabled,
+            mode: ["fit", "fill", "adjust"].contains(mode) ? mode : "fill",
+            scale: min(max(scale, 0.5), 3),
+            offsetX: min(max(offsetX, -1), 1),
+            offsetY: min(max(offsetY, -1), 1),
+            version: version
+        )
+    }
+}
+
+enum SurfacePhotoKind: String, Codable, CaseIterable {
+    case widget
+    case liveActivity
+
+    var fileName: String {
+        switch self {
+        case .widget: return "surface-widget-photo.jpg"
+        case .liveActivity: return "surface-live-activity-photo.jpg"
+        }
+    }
+
+    var settingsKey: String { "surfacePhoto.\(rawValue).settings.v1" }
 }
 
 struct PhoneWidgetSnapshot: Codable, Equatable {
@@ -224,6 +292,12 @@ enum PhoneWidgetAppGroup {
     static var defaults: UserDefaults? {
         guard isAvailable else { return nil }
         return UserDefaults(suiteName: id)
+    }
+
+    static var containerURL: URL? {
+        guard isAvailable else { return nil }
+        return FileManager.default.containerURL(
+            forSecurityApplicationGroupIdentifier: id)
     }
 
     static var diagnosticText: String {
@@ -433,6 +507,59 @@ enum PhoneWidgetStore {
             defaults?.set(data, forKey: confirmationKey)
         } else {
             defaults?.removeObject(forKey: confirmationKey)
+        }
+    }
+}
+
+
+/// Widget / Live Activity background photos in the App Group
+/// container. Images are stored as small JPEG files (not in the
+/// snapshot) so timelines and activities stay light. When the group
+/// is unavailable nothing is written and reads return nil, matching
+/// the snapshot store's visible-failure behaviour.
+enum SurfacePhotoStore {
+    static var isAvailable: Bool { PhoneWidgetAppGroup.isAvailable }
+
+    static func loadSettings(_ kind: SurfacePhotoKind) -> SurfacePhotoSettings? {
+        guard let data = PhoneWidgetAppGroup.defaults?.data(forKey: kind.settingsKey),
+              let decoded = try? JSONDecoder().decode(SurfacePhotoSettings.self, from: data) else {
+            return nil
+        }
+        return decoded.normalized
+    }
+
+    @discardableResult
+    static func saveSettings(_ settings: SurfacePhotoSettings, for kind: SurfacePhotoKind) -> Bool {
+        guard let defaults = PhoneWidgetAppGroup.defaults,
+              let data = try? JSONEncoder().encode(settings.normalized) else {
+            return false
+        }
+        defaults.set(data, forKey: kind.settingsKey)
+        defaults.synchronize()
+        return true
+    }
+
+    private static func fileURL(_ kind: SurfacePhotoKind) -> URL? {
+        PhoneWidgetAppGroup.containerURL?.appendingPathComponent(kind.fileName)
+    }
+
+    static func loadImageData(_ kind: SurfacePhotoKind) -> Data? {
+        guard let url = fileURL(kind) else { return nil }
+        return try? Data(contentsOf: url)
+    }
+
+    @discardableResult
+    static func saveImageData(_ data: Data?, for kind: SurfacePhotoKind) -> Bool {
+        guard let url = fileURL(kind) else { return false }
+        do {
+            if let data {
+                try data.write(to: url, options: .atomic)
+            } else if FileManager.default.fileExists(atPath: url.path) {
+                try FileManager.default.removeItem(at: url)
+            }
+            return true
+        } catch {
+            return false
         }
     }
 }
