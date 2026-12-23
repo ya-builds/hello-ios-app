@@ -553,7 +553,11 @@ struct HelloWidgetView: View {
                     }
                 }
             }
-            .padding(family == .systemLarge ? 8 : 6)
+            // Content margins are disabled below, so keep only a
+            // hairline inset: rows run almost edge to edge while
+            // their rounded corners and buttons stay unclipped.
+            .padding(.horizontal, family == .systemLarge ? 3 : 2)
+            .padding(.vertical, family == .systemLarge ? 8 : 6)
 
             if mediumCharacter {
                 // Very small, tucked into the bottom-right corner so
@@ -564,8 +568,8 @@ struct HelloWidgetView: View {
                     .opacity(0.95)
                     .allowsHitTesting(false)
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
-                    .padding(.trailing, 3)
-                    .padding(.bottom, 3)
+                    .padding(.trailing, 2)
+                    .padding(.bottom, 2)
             }
 
             if family == .systemLarge, config.showCharacter, !entries.isEmpty, !config.tagDeleted {
@@ -580,7 +584,7 @@ struct HelloWidgetView: View {
     }
 
     private func homeRow(item: PhoneWidgetEntry, day: PhoneWidgetDay?) -> some View {
-        HStack(spacing: family == .systemLarge ? 7 : 5) {
+        HStack(spacing: family == .systemLarge ? 4 : 3) {
             VStack(alignment: .leading, spacing: 1) {
                 Text(item.title)
                     .font(.headline.weight(.semibold))
@@ -593,7 +597,7 @@ struct HelloWidgetView: View {
                         .lineLimit(1)
                 }
             }
-            Spacer(minLength: 4)
+            Spacer(minLength: 2)
             if isStarted(item: item, day: day) {
                 if config.actionMode != "displayOnly", let day {
                     actionButton(item: item, day: day, action: "pause")
@@ -612,10 +616,10 @@ struct HelloWidgetView: View {
                 actionButton(item: item, day: day, action: "skip")
             }
         }
-        .padding(.horizontal, family == .systemLarge ? 8 : 6)
+        .padding(.horizontal, family == .systemLarge ? 4 : 3)
         .padding(.vertical, family == .systemLarge ? 7 : 3)
-        // Medium: give each of the three rows a little more height
-        // while the smaller character sits clear of the buttons on the left.
+        // Medium: each of the three rows keeps its height while
+        // the title gets nearly the full widget width.
         .frame(height: family == .systemLarge ? nil : 42)
         .background(config.showRowBackground ? Color.white.opacity(0.88) : Color.clear,
                     in: RoundedRectangle(cornerRadius: 14))
@@ -738,6 +742,8 @@ struct HelloWidgetView: View {
                 }
             }
         }
+        .padding(.horizontal, 2)
+        .padding(.vertical, 1)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .accessibilityElement(children: .contain)
     }
@@ -1046,6 +1052,9 @@ struct HelloWidget: Widget {
         .description("指定したタグの残りを表示して、肉球で済み、足跡で今日はやらないにできます。")
         .supportedFamilies([.systemMedium, .systemLarge,
                             .accessoryCircular, .accessoryRectangular, .accessoryInline])
+        // The home list manages its own hairline insets so titles
+        // can use nearly the full width.
+        .contentMarginsDisabled()
     }
 }
 
