@@ -729,6 +729,8 @@ struct AppearanceBackup: Codable {
     var showPhrase: Bool
     var showDoneProgress: Bool
     var showProgressBar: Bool
+    /// Optional so older backup files still decode; missing means show.
+    var showTodayDecorations: Bool?
     var seenUnlockIDs: String
     var unseenUnlockIDs: String
     var customBackgroundEnabled: Bool
@@ -981,6 +983,7 @@ struct ContentView: View {
     @AppStorage("pocketLink.showPhrase") private var showPhrase = true
     @AppStorage("pocketLink.showDoneProgress") private var showDoneProgress = true
     @AppStorage("pocketLink.showProgressBar") private var showProgressBar = true
+    @AppStorage("pocketLink.showTodayDecorations") private var showTodayDecorations = true
     @AppStorage("pocketLink.seenUnlockIDs") private var seenUnlockIDsRaw = ""
     @AppStorage("pocketLink.unseenUnlockIDs") private var unseenUnlockIDsRaw = ""
     @AppStorage("pocketLink.customBackgroundEnabled") private var customBackgroundEnabled = false
@@ -1514,16 +1517,18 @@ struct ContentView: View {
 
     @ViewBuilder
     private var mainOverlays: some View {
-        VStack {
-            Spacer()
-            HStack(alignment: .bottom) {
-                TodayDecorationsView(count: todayDecorationCount)
+        if showTodayDecorations {
+            VStack {
                 Spacer()
+                HStack(alignment: .bottom) {
+                    TodayDecorationsView(count: todayDecorationCount)
+                    Spacer()
+                }
+                .padding(.leading, 14)
+                .padding(.bottom, 74)
             }
-            .padding(.leading, 14)
-            .padding(.bottom, 74)
+            .allowsHitTesting(false)
         }
-        .allowsHitTesting(false)
         if showsCharacterBackground {
             characterTapAndSpeechOverlay
         }
@@ -2930,6 +2935,7 @@ struct ContentView: View {
             Toggle("一言を表示", isOn: $showPhrase)
             Toggle("済みの進捗を表示", isOn: $showDoneProgress)
             Toggle("バーを表示", isOn: $showProgressBar)
+            Toggle("今日の飾りを表示", isOn: $showTodayDecorations)
         }
     }
 
@@ -4903,6 +4909,7 @@ struct ContentView: View {
         showPhrase = true
         showDoneProgress = true
         showProgressBar = true
+        showTodayDecorations = true
         customBackgroundEnabled = false
         customBackgroundModeRaw = "fill"
         customBackgroundScale = 1.0
@@ -5135,6 +5142,7 @@ struct ContentView: View {
                 showPhrase: showPhrase,
                 showDoneProgress: showDoneProgress,
                 showProgressBar: showProgressBar,
+                showTodayDecorations: showTodayDecorations,
                 seenUnlockIDs: seenUnlockIDsRaw,
                 unseenUnlockIDs: unseenUnlockIDsRaw,
                 customBackgroundEnabled: customBackgroundEnabled,
@@ -5546,6 +5554,7 @@ struct ContentView: View {
                 showPhrase = appearance.showPhrase
                 showDoneProgress = appearance.showDoneProgress
                 showProgressBar = appearance.showProgressBar
+                showTodayDecorations = appearance.showTodayDecorations ?? true
                 seenUnlockIDsRaw = appearance.seenUnlockIDs
                 unseenUnlockIDsRaw = appearance.unseenUnlockIDs
                 customBackgroundModeRaw = appearance.customBackgroundMode
@@ -6341,6 +6350,7 @@ struct ShareSheet: UIViewControllerRepresentable {
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("6.61", ["今日の飾りを表示するかどうか選べるようにしました。"]),
         ("6.60", ["通知の間隔に加算式を追加しました。"]),
         ("6.59", ["ウィジェットの表示を見直しました。"]),
         ("6.58", ["ウィジェットの表示を見直しました。"]),
