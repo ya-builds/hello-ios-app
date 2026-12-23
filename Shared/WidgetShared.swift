@@ -23,7 +23,16 @@ struct SeasonalThemeDefinition: Codable, Equatable, Identifiable {
     /// into the darkened seasonal background, so decorations use
     /// saturated / white / gold colours that stay visible on both
     /// the pastel gradient and its dark-mode version.
+    /// Plain themes (no theme / solid colours) carry no decoration
+    /// symbols, so every surface can skip decorations for them.
+    var isPlain: Bool { decorationSymbols.isEmpty }
+    var isDarkPlain: Bool { ["plainBlack", "plainNavy", "plainDeepGreen"].contains(id) }
+    /// Text colour on the theme background itself. `inkHex` stays
+    /// dark for the white cards drawn on top of the background.
+    var onBackgroundHex: String { isDarkPlain ? "FFFFFF" : inkHex }
+
     var decorationHexes: [String] {
+        if isPlain { return [] }
         switch id {
         case "spring": return ["FFFFFF", "E75480", "3E9B4F", "FFC93C"]
         case "summer": return ["FFFFFF", "FFB800", "0B6FA4", "1E9E6A"]
@@ -47,6 +56,40 @@ struct SeasonalThemeDefinition: Codable, Equatable, Identifiable {
 }
 
 enum SeasonalThemeCatalog {
+    // Plain options, selectable from the start without points.
+    // Background pairs are unique so Live Activities can recover
+    // the theme (and its lack of decorations) from the colours.
+    static let none = SeasonalThemeDefinition(
+        id: "none", title: "テーマなし", symbol: "circle.slash", isEvent: false,
+        backgroundHex: ["F2F2F7", "F2F2F7"], accentHex: "636366", inkHex: "1C1C1E",
+        decorationSymbols: [],
+        eventStart: nil, eventEnd: nil)
+    static let plainWhite = SeasonalThemeDefinition(
+        id: "plainWhite", title: "白", symbol: "square.fill", isEvent: false,
+        backgroundHex: ["FFFFFF", "FFFFFF"], accentHex: "48484A", inkHex: "1C1C1E",
+        decorationSymbols: [],
+        eventStart: nil, eventEnd: nil)
+    static let plainBlack = SeasonalThemeDefinition(
+        id: "plainBlack", title: "黒", symbol: "square.fill", isEvent: false,
+        backgroundHex: ["111111", "111111"], accentHex: "AEAEB2", inkHex: "1C1C1E",
+        decorationSymbols: [],
+        eventStart: nil, eventEnd: nil)
+    static let plainGray = SeasonalThemeDefinition(
+        id: "plainGray", title: "グレー", symbol: "square.fill", isEvent: false,
+        backgroundHex: ["8E8E93", "8E8E93"], accentHex: "48484A", inkHex: "1C1C1E",
+        decorationSymbols: [],
+        eventStart: nil, eventEnd: nil)
+    static let plainNavy = SeasonalThemeDefinition(
+        id: "plainNavy", title: "紺", symbol: "square.fill", isEvent: false,
+        backgroundHex: ["1F3A5F", "1F3A5F"], accentHex: "7FB2E5", inkHex: "1C1C1E",
+        decorationSymbols: [],
+        eventStart: nil, eventEnd: nil)
+    static let plainDeepGreen = SeasonalThemeDefinition(
+        id: "plainDeepGreen", title: "深緑", symbol: "square.fill", isEvent: false,
+        backgroundHex: ["14532D", "14532D"], accentHex: "6FBF8A", inkHex: "1C1C1E",
+        decorationSymbols: [],
+        eventStart: nil, eventEnd: nil)
+
     static let spring = SeasonalThemeDefinition(
         id: "spring", title: "春・さくら", symbol: "camera.macro", isEvent: false,
         backgroundHex: ["F8BBD0", "F48FB1"], accentHex: "F2789F", inkHex: "6B3A2A",
@@ -88,9 +131,10 @@ enum SeasonalThemeCatalog {
         decorationSymbols: ["gift.fill", "snowflake", "star.fill", "sparkles"],
         eventStart: 1218, eventEnd: 1225)
 
+    static let plains: [SeasonalThemeDefinition] = [none, plainWhite, plainBlack, plainGray, plainNavy, plainDeepGreen]
     static let seasons: [SeasonalThemeDefinition] = [spring, summer, autumn, winter]
     static let events: [SeasonalThemeDefinition] = [newYear, tanabata, halloween, christmas]
-    static let all: [SeasonalThemeDefinition] = seasons + events
+    static let all: [SeasonalThemeDefinition] = plains + seasons + events
 
     static func definition(id: String) -> SeasonalThemeDefinition {
         all.first { $0.id == id } ?? spring

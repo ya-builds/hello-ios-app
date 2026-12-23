@@ -122,6 +122,8 @@ final class RewardPointsStore: ObservableObject {
     // MARK: Themes
 
     func isThemeAvailable(_ id: String, on date: Date = Date()) -> Bool {
+        // Plain themes are always selectable without points.
+        if SeasonalThemeCatalog.definition(id: id).isPlain { return true }
         if id == initialFreeThemeID { return true }
         if unlockedIDs.contains("theme:\(id)") { return true }
         // A theme selected during its event period stays selected
@@ -213,16 +215,27 @@ struct SeasonalDecorationView: View {
     @Environment(\.colorScheme) private var colorScheme
 
     private var dark: Bool { colorScheme == .dark }
-    private var count: Int { specialBackgroundID == "standard" ? 24 : 38 }
+    private var count: Int {
+        // Plain themes never show decorations, even with a special
+        // background selected.
+        if theme.isPlain { return 0 }
+        return specialBackgroundID == "standard" ? 24 : 38
+    }
 
     var body: some View {
         GeometryReader { geo in
             ZStack {
                 if showsGradient {
-                    LinearGradient(
-                        colors: theme.backgroundHex.map { Color(hex: $0, brightness: dark && !keepsPastelInDarkMode ? 0.30 : 1) },
-                        startPoint: .topLeading, endPoint: .bottomTrailing
-                    )
+                    if theme.id == SeasonalThemeCatalog.none.id {
+                        Color(.systemBackground)
+                    } else {
+                        LinearGradient(
+                            colors: theme.backgroundHex.map {
+                                Color(hex: $0, brightness: dark && !keepsPastelInDarkMode && !theme.isPlain ? 0.30 : 1)
+                            },
+                            startPoint: .topLeading, endPoint: .bottomTrailing
+                        )
+                    }
                 }
                 ForEach(0..<count, id: \.self) { index in
                     decoration(index: index, size: geo.size)
@@ -329,8 +342,8 @@ struct SeasonalThemeSettingsSection: View {
     var onChange: () -> Void = {}
 
     var seasonalDisclosure: some View {
-        DisclosureGroup("季節テーマ") {
-            Picker("季節テーマ", selection: Binding(
+        DisclosureGroup("テーマ") {
+            Picker("テーマ", selection: Binding(
                 get: { points.themeMode },
                 set: { value in
                     if value == "auto" { points.setThemeAuto() }
@@ -382,7 +395,7 @@ struct SeasonalThemeSettingsSection: View {
                     .frame(width: 24)
                 VStack(alignment: .leading, spacing: 2) {
                     Text(theme.title).foregroundStyle(available ? Color.primary : Color.secondary)
-                    if theme.isEvent || theme.id == points.initialFreeThemeID {
+                    if theme.isPlain || theme.isEvent || theme.id == points.initialFreeThemeID {
                         Text(theme.isEvent
                              ? (inPeriod ? "イベント期間中" : "イベントテーマ")
                              : "最初から選べます")

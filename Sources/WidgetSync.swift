@@ -373,7 +373,7 @@ struct PhoneWidgetSettingsSection: View {
         switch background {
         case "tag", "app": return .white
         case "simple": return .primary
-        default: return Color(hex: theme.inkHex)
+        default: return Color(hex: theme.onBackgroundHex)
         }
     }
 

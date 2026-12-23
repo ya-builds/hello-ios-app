@@ -486,7 +486,7 @@ struct HelloWidgetView: View {
                          ? "アプリを開いてください"
                          : "共有設定が使えません")
                         .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(Color(hex: theme.inkHex))
+                        .foregroundStyle(Color(hex: theme.onBackgroundHex))
                     Spacer()
                 } else if entries.isEmpty {
                     HStack(spacing: 10) {
@@ -497,7 +497,7 @@ struct HelloWidgetView: View {
                         }
                         Text("今日はおしまい")
                             .font(.headline.weight(.bold))
-                            .foregroundStyle(Color(hex: theme.inkHex))
+                            .foregroundStyle(Color(hex: theme.onBackgroundHex))
                         Spacer()
                     }
                     .frame(maxHeight: .infinity)
@@ -772,11 +772,15 @@ struct WidgetSeasonalBackground: View {
     var body: some View {
         GeometryReader { geo in
             ZStack {
-                LinearGradient(
-                    colors: theme.backgroundHex.map { Color(hex: $0) },
-                    startPoint: .topLeading, endPoint: .bottomTrailing
-                )
-                ForEach(0..<(specialBackgroundID == "standard" ? 18 : 28), id: \.self) { index in
+                if theme.id == SeasonalThemeCatalog.none.id {
+                    Color(.systemBackground)
+                } else {
+                    LinearGradient(
+                        colors: theme.backgroundHex.map { Color(hex: $0) },
+                        startPoint: .topLeading, endPoint: .bottomTrailing
+                    )
+                }
+                ForEach(0..<(theme.isPlain ? 0 : (specialBackgroundID == "standard" ? 18 : 28)), id: \.self) { index in
                     let symbols = specialBackgroundID == "starry"
                         ? ["star.fill", "sparkles", "moon.fill"]
                         : (specialBackgroundID == "petalSnow"
@@ -811,7 +815,11 @@ struct LiveActivitySeasonalDecorations: View {
         self.theme = theme
     }
 
+    @ViewBuilder
     var body: some View {
+        if theme.isPlain {
+            EmptyView()
+        } else {
         GeometryReader { geo in
             let spots: [(CGFloat, CGFloat)] = [
                 (0.03, 0.10), (0.10, 0.92), (0.24, 0.04), (0.42, 0.96),
@@ -829,7 +837,18 @@ struct LiveActivitySeasonalDecorations: View {
             }
         }
         .accessibilityHidden(true)
+        }
     }
+}
+
+/// Lock-screen Live Activity text colour. Seasonal themes keep the
+/// white text; plain light themes need dark text, and a photo
+/// background (dark veil) always keeps white.
+private func liveActivityForeground(backgroundHex: [String],
+                                    photo: SurfacePhotoSettings?) -> Color {
+    if photo?.enabled == true { return .white }
+    let theme = SeasonalThemeCatalog.definition(backgroundHex: backgroundHex)
+    return theme.isPlain ? Color(hex: theme.onBackgroundHex) : .white
 }
 
 /// Small drawn character face for the widget.
@@ -1452,11 +1471,13 @@ private struct PomodoroLiveActivityLockView: View {
             PomodoroLiveActivityButtons(context: context)
         }
         .padding(14)
-        .foregroundStyle(Color.white)
+        .foregroundStyle(liveActivityForeground(backgroundHex: context.state.backgroundHex,
+                                                photo: context.state.photo))
         .background { LiveActivitySeasonalDecorations(backgroundHex: context.state.backgroundHex) }
         .liveActivityPhotoBackground(context.state.photo)
         .activityBackgroundTint(Color(hex: context.state.backgroundHex.last ?? "FFFFFF"))
-        .activitySystemActionForegroundColor(Color.white)
+        .activitySystemActionForegroundColor(liveActivityForeground(backgroundHex: context.state.backgroundHex,
+                                                                     photo: context.state.photo))
         .widgetURL(URL(string: "mainichi-chotto://pomodoro"))
     }
 }
@@ -1628,11 +1649,13 @@ private struct StartedEntryLiveActivityLockView: View {
             StartedEntryLiveActivityButtons(context: context)
         }
         .padding(14)
-        .foregroundStyle(Color.white)
+        .foregroundStyle(liveActivityForeground(backgroundHex: context.state.backgroundHex,
+                                                photo: context.state.photo))
         .background { LiveActivitySeasonalDecorations(backgroundHex: context.state.backgroundHex) }
         .liveActivityPhotoBackground(context.state.photo)
         .activityBackgroundTint(Color(hex: context.state.backgroundHex.last ?? "FFFFFF"))
-        .activitySystemActionForegroundColor(Color.white)
+        .activitySystemActionForegroundColor(liveActivityForeground(backgroundHex: context.state.backgroundHex,
+                                                                     photo: context.state.photo))
     }
 }
 
@@ -1687,11 +1710,13 @@ struct RemainingLiveActivity: Widget {
             }
             .padding(.horizontal, 14)
             .padding(.vertical, 10)
-            .foregroundStyle(Color.white)
+            .foregroundStyle(liveActivityForeground(backgroundHex: context.state.backgroundHex,
+                                                    photo: context.state.photo))
             .background { LiveActivitySeasonalDecorations(backgroundHex: context.state.backgroundHex) }
             .liveActivityPhotoBackground(context.state.photo)
         .activityBackgroundTint(Color(hex: context.state.backgroundHex.last ?? "FFFFFF"))
-            .activitySystemActionForegroundColor(Color.white)
+            .activitySystemActionForegroundColor(liveActivityForeground(backgroundHex: context.state.backgroundHex,
+                                                                         photo: context.state.photo))
             .widgetURL(URL(string: "mainichi-chotto://tag/%E3%81%99%E3%81%B9%E3%81%A6"))
         } dynamicIsland: { context in
             DynamicIsland {
