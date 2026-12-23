@@ -57,8 +57,8 @@ struct LinkItem: Identifiable, Codable, Equatable {
     }
 
     var categoryName: String { tagNames.first ?? "未分類" }
-    var isDoneToday: Bool { doneAt.map { Calendar.current.isDateInToday($0) } ?? false }
-    var isSkippedToday: Bool { skippedAt.map { Calendar.current.isDateInToday($0) } ?? false }
+    var isDoneToday: Bool { doneAt.map { DayBoundary.isSameLogicalDay($0, Date()) } ?? false }
+    var isSkippedToday: Bool { skippedAt.map { DayBoundary.isSameLogicalDay($0, Date()) } ?? false }
     var isOptionalSite: Bool { isOptional == true }
     var isUpdateExcludedSite: Bool { isUpdateExcluded == true }
 
@@ -632,6 +632,7 @@ struct ContentView: View {
     @StateObject private var browserSession = BrowserSession()
     @StateObject private var reminderStore = ReminderStore()
     @StateObject private var notificationStore = RemainingNotificationStore()
+    @StateObject private var taskStore = TaskStore()
     @State private var notificationRefreshTask: Task<Void, Never>?
     @ObservedObject private var novelStore = NovelStore.shared
     @State private var showingReminders = false
@@ -640,6 +641,11 @@ struct ContentView: View {
     @FocusState private var searchFocused: Bool
     @State private var editingItem: LinkItem?
     @State private var showingAdd = false
+    @State private var showingAddTask = false
+    @State private var editingTaskDefinition: TaskDefinition?
+    @State private var editingTaskOccurrence: TaskCardData?
+    @State private var newCategoryKind: TagKind = .normal
+    @State private var lastLogicalDay = DayBoundary.logicalDay(for: Date())
     @State private var browsingItem: LinkItem?
     @State private var showingImporter = false
     @State private var message: String?
@@ -813,15 +819,61 @@ struct ContentView: View {
         return sorted.filter { !$0.isDoneToday && !$0.isSkippedToday } + sorted.filter { $0.isDoneToday || $0.isSkippedToday }
     }
 
+    private var visibleTaskCards: [TaskCardData] {
+        let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        return taskStore.visibleCards().filter { card in
+            !showUntaggedOnly &&
+            selectedTags.isSubset(of: [card.definition.tag]) &&
+            (query.isEmpty ||
+             card.definition.text.localizedCaseInsensitiveContains(query) ||
+             card.definition.memo.localizedCaseInsensitiveContains(query) ||
+             card.occurrence.extraMemo.localizedCaseInsensitiveContains(query) ||
+             card.definition.tag.localizedCaseInsensitiveContains(query))
+        }
+    }
+
+    private enum VisibleEntry: Identifiable {
+        case site(LinkItem)
+        case task(TaskCardData)
+        var id: String {
+            switch self {
+            case .site(let item): return "site-\(item.id.uuidString)"
+            case .task(let card): return "task-\(card.id.uuidString)"
+            }
+        }
+        var isDone: Bool {
+            switch self {
+            case .site(let item): return item.isDoneToday
+            case .task(let card): return card.isCompleted
+            }
+        }
+        var isSkipped: Bool {
+            switch self {
+            case .site(let item): return item.isSkippedToday
+            case .task(let card): return card.isSkipped
+            }
+        }
+    }
+
+    private var visibleEntries: [VisibleEntry] {
+        var entries = visibleTaskCards.map(VisibleEntry.task) + visibleItems.map(VisibleEntry.site)
+        if hideDoneToday && !showHiddenToday {
+            entries = entries.filter { !$0.isDone && !$0.isSkipped }
+        } else if moveDoneToBottom {
+            entries = entries.filter { !$0.isDone && !$0.isSkipped } + entries.filter { $0.isDone || $0.isSkipped }
+        }
+        return entries
+    }
+
     @ViewBuilder
     private var hiddenTodayChip: some View {
-        if hideDoneToday && !hiddenTodayItems.isEmpty {
+        if hideDoneToday && hiddenTodayCount > 0 {
             Button {
                 showHiddenToday.toggle()
             } label: {
                 HStack(spacing: 4) {
                     Image(systemName: showHiddenToday ? "eye.slash" : "eye")
-                    Text(showHiddenToday ? "今日消した\(hiddenTodayItems.count)件を隠す" : "今日消した\(hiddenTodayItems.count)件を表示")
+                    Text(showHiddenToday ? "今日消した\(hiddenTodayCount)件を隠す" : "今日消した\(hiddenTodayCount)件を表示")
                 }
                 .font(.caption.weight(.semibold))
             }
@@ -833,6 +885,10 @@ struct ContentView: View {
 
     private var hiddenTodayItems: [LinkItem] {
         store.items.filter { $0.isArchived != true && ($0.isDoneToday || $0.isSkippedToday) }
+    }
+
+    private var hiddenTodayCount: Int {
+        hiddenTodayItems.count + taskStore.visibleCards().filter { $0.isCompleted || $0.isSkipped }.count
     }
 
     private func applyDoneDisplayMode(_ value: String) {
@@ -860,11 +916,11 @@ struct ContentView: View {
                         .padding(.vertical, 4)
                 }
                 Group {
-                if visibleItems.isEmpty {
+                if visibleEntries.isEmpty {
                     ContentUnavailableView(
-                        searchText.isEmpty ? "リンクがありません" : "見つかりません",
+                        searchText.isEmpty ? "カードがありません" : "見つかりません",
                         systemImage: "link",
-                        description: Text(hideDoneToday && !hiddenTodayItems.isEmpty && searchText.isEmpty ? "今日の分は消してあります。上のボタンや記録画面から戻せます。" : (searchText.isEmpty ? "検索バー横の＋から追加できます。" : "検索語を変えてみてください。"))
+                        description: Text(hideDoneToday && hiddenTodayCount > 0 && searchText.isEmpty ? "今日の分は消してあります。上のボタンや記録画面から戻せます。" : (searchText.isEmpty ? "検索バー横の＋から追加できます。" : "検索語を変えてみてください。"))
                     )
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .contentShape(Rectangle())
@@ -898,6 +954,9 @@ struct ContentView: View {
                 if doneDisplayModeRaw.isEmpty {
                     doneDisplayModeRaw = hideDoneToday ? "hide" : (moveDoneToBottom ? "bottom" : "stay")
                 }
+                taskStore.reloadFromDefaults()
+                taskStore.generateOccurrences()
+                lastLogicalDay = DayBoundary.logicalDay(for: Date())
                 loadDayRecords()
                 saveTodayRecord()
                 refreshUnlockNotice()
@@ -936,6 +995,19 @@ struct ContentView: View {
             .onReceive(NotificationCenter.default.publisher(for: Notification.Name("pocketLink.openRemainingList"))) { _ in openPendingRemainingListIfNeeded() }
             .onReceive(NotificationCenter.default.publisher(for: Notification.Name("pocketLink.notificationsChanged"))) { _ in
                 notificationStore.reloadFromDefaults()
+                taskStore.reloadFromDefaults()
+                updateBadge()
+                saveTodayRecord()
+                refreshNotifications()
+            }
+            .onReceive(Timer.publish(every: 60, on: .main, in: .common).autoconnect()) { _ in
+                let day = DayBoundary.logicalDay(for: Date())
+                guard day != lastLogicalDay else { return }
+                lastLogicalDay = day
+                taskStore.generateOccurrences()
+                updateBadge()
+                saveTodayRecord()
+                wasAllDone = isAllBadgeTargetsDone
                 refreshNotifications()
             }
             .onReceive(NotificationCenter.default.publisher(for: Notification.Name("pocketLink.pendingIntentAction"))) { _ in handlePendingIntentAction() }
@@ -945,6 +1017,9 @@ struct ContentView: View {
             }
             .onChange(of: scenePhase) { _, phase in
                 if phase == .active {
+                    taskStore.reloadFromDefaults()
+                    taskStore.generateOccurrences()
+                    lastLogicalDay = DayBoundary.logicalDay(for: Date())
                     updateBadge()
                     saveTodayRecord()
                     handlePendingIntentAction()
@@ -963,6 +1038,25 @@ struct ContentView: View {
                 refreshNotifications()
             }
             .onChange(of: store.categories) { _, _ in
+                refreshNotifications()
+            }
+            .onChange(of: taskStore.definitions) { _, _ in
+                updateBadge()
+                saveTodayRecord()
+                checkCompletionToast()
+                refreshNotifications()
+            }
+            .onChange(of: taskStore.occurrences) { _, _ in
+                updateBadge()
+                saveTodayRecord()
+                checkCompletionToast()
+                refreshNotifications()
+            }
+            .onChange(of: taskStore.dayBoundaryMinutes) { _, _ in
+                lastLogicalDay = DayBoundary.logicalDay(for: Date())
+                updateBadge()
+                saveTodayRecord()
+                wasAllDone = isAllBadgeTargetsDone
                 refreshNotifications()
             }
             .onChange(of: headerRoomProgress) { _, _ in
@@ -1203,6 +1297,7 @@ struct ContentView: View {
                 notificationStore: notificationStore,
                 links: store.items.filter { $0.isArchived != true },
                 categories: store.categories,
+                taskTags: Set(taskCategories),
                 onNotificationsChanged: { requestPermission in
                     refreshNotifications(requestPermission: requestPermission)
                 }
@@ -1210,7 +1305,7 @@ struct ContentView: View {
                 .preferredColorScheme(appearanceColorScheme)
         }
         .sheet(isPresented: $showingBulkTags) {
-            BulkTagView(items: store.items.filter { $0.isArchived != true }, categories: store.categories) { ids, tags in store.applyTags(tags, to: ids) }
+            BulkTagView(items: store.items.filter { $0.isArchived != true }, categories: normalCategories) { ids, tags in store.applyTags(tags, to: ids) }
                 .preferredColorScheme(appearanceColorScheme)
         }
         .sheet(item: Binding(get: { pendingSettings.map { SettingsBackupBox(backup: $0) } }, set: { if $0 == nil { pendingSettings = nil } })) { box in
@@ -1218,14 +1313,39 @@ struct ContentView: View {
                 .preferredColorScheme(appearanceColorScheme)
         }
         .sheet(isPresented: $showingAdd) {
-            LinkEditView(item: nil, categories: store.categories, existingItems: store.items) { store.upsert($0) }
+            LinkEditView(item: nil, categories: normalCategories, existingItems: store.items) { store.upsert($0) }
                 .id("add-link")
                 .preferredColorScheme(appearanceColorScheme)
         }
         .sheet(item: $editingItem) { item in
-            LinkEditView(item: item, categories: store.categories, existingItems: store.items) { store.upsert($0) }
+            LinkEditView(item: item, categories: normalCategories, existingItems: store.items) { store.upsert($0) }
                 .id(item.id)
                 .preferredColorScheme(appearanceColorScheme)
+        }
+        .sheet(isPresented: $showingAddTask) {
+            TaskDefinitionEditView(definition: nil, taskTags: taskCategories, initialTag: selectedTaskTag) { definition in
+                saveTaskDefinition(definition)
+            }
+            .preferredColorScheme(appearanceColorScheme)
+        }
+        .sheet(item: $editingTaskDefinition) { definition in
+            TaskDefinitionEditView(definition: definition, taskTags: taskCategories, initialTag: definition.tag, onSave: { updated in
+                saveTaskDefinition(updated)
+            }, onDelete: {
+                taskStore.deleteDefinition(definition)
+            })
+            .preferredColorScheme(appearanceColorScheme)
+        }
+        .sheet(item: $editingTaskOccurrence) { card in
+            TaskOccurrenceEditView(card: card, onSaveMemo: { memo in
+                taskStore.setExtraMemo(memo, for: card)
+            }, onEditDefinition: {
+                editingTaskOccurrence = nil
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
+                    editingTaskDefinition = card.definition
+                }
+            })
+            .preferredColorScheme(appearanceColorScheme)
         }
         .fullScreenCover(item: $browsingItem) { item in
             BrowserView(item: item, session: browserSession, items: store.items, globalCheckTiming: globalCheckTiming, globalPageZoom: globalPageZoom, sequenceRemaining: sequenceQueue.count, onSequenceAction: sequenceQueue.isEmpty ? nil : { done in sequenceAdvance(done: done) }, onExitSequence: { sequenceQueue = [] }, onChecked: { id, date, kind in handleChecked(id, at: date, kind: kind) }, onZoomChanged: { id, zoom in store.setZoom(id, zoom: zoom) })
@@ -1233,11 +1353,22 @@ struct ContentView: View {
         }
         .alert("タグを追加", isPresented: $showingAddCategory) {
             TextField("タグ名", text: $newCategory)
+            Picker("種類", selection: $newCategoryKind) {
+                Text("通常タグ").tag(TagKind.normal)
+                Text("タスクタグ").tag(TagKind.task)
+            }
             Button("キャンセル", role: .cancel) { newCategory = "" }
             Button("追加") {
-                store.addCategory(newCategory)
-                selectedTags = [newCategory.trimmingCharacters(in: .whitespacesAndNewlines)]
+                let name = newCategory.trimmingCharacters(in: .whitespacesAndNewlines)
+                let existed = store.categories.contains(name)
+                store.addCategory(name)
+                if !existed && store.categories.contains(name) {
+                    taskStore.setKind(newCategoryKind, for: name)
+                }
+                selectedTags = [name]
+                showUntaggedOnly = false
                 newCategory = ""
+                newCategoryKind = .normal
             }
         }
         .alert("タグ名を変更", isPresented: Binding(get: { renamingCategory != nil }, set: { if !$0 { renamingCategory = nil } })) {
@@ -1246,7 +1377,13 @@ struct ContentView: View {
             Button("変更") {
                 if let old = renamingCategory {
                     let new = renameCategoryText.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if store.categories.contains(new), taskStore.kind(for: old) != taskStore.kind(for: new) {
+                        message = "通常タグとタスクタグは統合できません。"
+                        renamingCategory = nil
+                        return
+                    }
                     store.renameCategory(old, to: new)
+                    if !new.isEmpty && new != "すべて" && new != "なし" { taskStore.renameTag(old, to: new) }
                     if !new.isEmpty && new != "すべて" && new != "なし" { renameTagDisplayOrder(old, to: new) }
                     if selectedTags.contains(old) { selectedTags.remove(old); if !new.isEmpty && new != "すべて" && new != "なし" { selectedTags.insert(new) } }
                     if initialCategory == old && !new.isEmpty && new != "すべて" && new != "なし" { initialCategory = new }
@@ -1520,9 +1657,11 @@ struct ContentView: View {
 
     private var todayDoneState: Int {
         let targets = badgeTargetItems
-        if targets.isEmpty { return 0 }
-        let done = targets.filter(\.isDoneToday).count
-        if done == targets.count { return 2 }
+        let taskTargets = badgeTargetTaskCards
+        let total = targets.count + taskTargets.count
+        if total == 0 { return 0 }
+        let done = targets.filter(\.isDoneToday).count + taskTargets.filter(\.isCompleted).count
+        if done == total { return 2 }
         return done > 0 ? 1 : 0
     }
     private var todayRecordIcon: String {
@@ -1561,7 +1700,11 @@ struct ContentView: View {
         notificationRefreshTask?.cancel()
         let context = RemainingNotificationContext(
             items: store.items,
-            badgeWeekdaysByTag: badgeWeekdaysByTag
+            badgeWeekdaysByTag: badgeWeekdaysByTag,
+            taskCards: taskStore.visibleCards(),
+            taskDefinitions: taskStore.definitions,
+            taskTags: Set(taskCategories),
+            dayBoundaryMinutes: taskStore.dayBoundaryMinutes
         )
         notificationRefreshTask = Task {
             if firstLaunch {
@@ -1582,6 +1725,27 @@ struct ContentView: View {
             await reminderStore.scheduleAll(requestPermission: requestPermission && notificationStore.masterEnabled)
             await notificationStore.refreshAuthorization()
         }
+    }
+
+    private var normalCategories: [String] {
+        store.categories.filter { !taskStore.isTaskTag($0) }
+    }
+
+    private var taskCategories: [String] {
+        store.categories.filter { taskStore.isTaskTag($0) }
+    }
+
+    private var selectedTaskTag: String? {
+        selectedTags.first { taskStore.isTaskTag($0) }
+    }
+
+    private func saveTaskDefinition(_ definition: TaskDefinition) {
+        store.addCategory(definition.tag)
+        taskStore.setKind(.task, for: definition.tag)
+        taskStore.upsertDefinition(definition)
+        updateBadge()
+        saveTodayRecord()
+        refreshNotifications(requestPermission: true)
     }
 
     private func openPendingRemainingListIfNeeded() {
@@ -1779,6 +1943,15 @@ struct ContentView: View {
             }
             .tint(.primary)
             Toggle("Wi-Fi先読み", isOn: $wifiPrefetch)
+            DatePicker("日替わり時刻", selection: Binding(
+                get: {
+                    Calendar.current.date(bySettingHour: taskStore.dayBoundaryMinutes / 60, minute: taskStore.dayBoundaryMinutes % 60, second: 0, of: Date()) ?? Date()
+                },
+                set: { date in
+                    let parts = Calendar.current.dateComponents([.hour, .minute], from: date)
+                    taskStore.setDayBoundaryMinutes((parts.hour ?? 0) * 60 + (parts.minute ?? 0))
+                }
+            ), displayedComponents: .hourAndMinute)
             Button { closeSettingsThen { showingReminders = true } } label: { Label("通知設定", systemImage: "bell") }
         }
         NovelSettingsSection()
@@ -1835,10 +2008,13 @@ struct ContentView: View {
 
     private func tagCount(_ category: String) -> Int {
         if category == "すべて" {
-            return store.items.filter { $0.isArchived != true }.count
+            return store.items.filter { $0.isArchived != true }.count + taskStore.visibleCards().count
         }
         if category == "なし" {
             return untaggedCount
+        }
+        if taskStore.isTaskTag(category) {
+            return taskStore.visibleCards().filter { $0.definition.tag == category }.count
         }
         return store.items.filter { $0.isArchived != true && $0.tagNames.contains(category) }.count
     }
@@ -1850,6 +2026,14 @@ struct ContentView: View {
             HStack(spacing: 8) {
                 Circle().fill(tagTint(category, selected: true)).frame(width: 12, height: 12)
                 Text(category)
+                if !isPseudo {
+                    Text(taskStore.isTaskTag(category) ? "タスク" : "通常")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1)
+                        .background(Color.secondary.opacity(0.15), in: Capsule())
+                }
                 if initialCategory == category {
                     Image(systemName: "star.fill").foregroundStyle(.yellow).font(.caption)
                 }
@@ -1882,6 +2066,14 @@ struct ContentView: View {
                                 renameCategoryText = category
                             }
                         } label: { Label("タグ名を変更・統合", systemImage: "pencil") }
+                        if tagCount(category) == 0 && !taskStore.definitions.contains(where: { $0.tag == category }) {
+                            Button {
+                                taskStore.setKind(taskStore.isTaskTag(category) ? .normal : .task, for: category)
+                                refreshNotifications()
+                            } label: {
+                                Label(taskStore.isTaskTag(category) ? "通常タグにする" : "タスクタグにする", systemImage: "arrow.left.arrow.right")
+                            }
+                        }
                     }
                     Menu {
                         ForEach(TagColor.allCases, id: \.rawValue) { color in
@@ -1896,6 +2088,7 @@ struct ContentView: View {
                     if !isPseudo {
                         Button(role: .destructive) {
                             store.deleteCategory(category)
+                            taskStore.deleteTag(category)
                             notificationStore.deleteTag(category)
                             selectedTags.remove(category)
                             if initialCategory == category { initialCategory = "すべて" }
@@ -2388,7 +2581,7 @@ struct ContentView: View {
     }
 
     private var todayDecorationCount: Int {
-        badgeTargetItems.filter(\.isDoneToday).count + optionalTargetItems.filter(\.isDoneToday).count
+        badgeTargetItems.filter(\.isDoneToday).count + optionalTargetItems.filter(\.isDoneToday).count + badgeTargetTaskCards.filter(\.isCompleted).count
     }
 
     private func decodeUnlockIDs(_ raw: String) -> [String] {
@@ -2554,8 +2747,9 @@ struct ContentView: View {
     /// Large character in the room background (not in the top header).
     private var backgroundCharacter: some View {
         let targets = badgeTargetItems
-        let allDone = !targets.isEmpty && targets.allSatisfy(\.isDoneToday)
-        let sleeping = allDone || (!targets.isEmpty && targets.allSatisfy(\.isSkippedToday))
+        let taskTargets = badgeTargetTaskCards
+        let allDone = isAllBadgeTargetsDone
+        let sleeping = allDone || ((!targets.isEmpty || !taskTargets.isEmpty) && targets.allSatisfy(\.isSkippedToday) && taskTargets.allSatisfy(\.isSkipped))
         return VStack {
             Spacer()
             HStack {
@@ -2575,10 +2769,12 @@ struct ContentView: View {
 
     private var bearProgressBar: some View {
         let targets = badgeTargetItems
-        let done = targets.filter(\.isDoneToday).count
+        let taskTargets = badgeTargetTaskCards
+        let targetCount = targets.count + taskTargets.count
+        let done = targets.filter(\.isDoneToday).count + taskTargets.filter(\.isCompleted).count
         let bonusDone = optionalTargetItems.filter(\.isDoneToday).count
-        let progress = targets.isEmpty ? 0 : Double(done) / Double(targets.count)
-        let allDone = !targets.isEmpty && done == targets.count
+        let progress = targetCount == 0 ? 0 : Double(done) / Double(targetCount)
+        let allDone = targetCount > 0 && done == targetCount
         let ink = isDarkAppearance ? Color(red: 0.96, green: 0.90, blue: 0.80) : Color(red: 0.30, green: 0.20, blue: 0.12)
         let bubble = isDarkAppearance ? Color.black.opacity(0.62) : Color.white.opacity(0.97)
         return VStack(alignment: .leading, spacing: 5) {
@@ -2610,7 +2806,7 @@ struct ContentView: View {
                 }
                 Spacer(minLength: 0)
                 if showDoneProgress {
-                Text(targets.isEmpty ? "今日の対象なし" : "\(done)/\(targets.count) 済み")
+                Text(targetCount == 0 ? "今日の対象なし" : "\(done)/\(targetCount) 済み")
                     .font(.caption.weight(.bold))
                     .foregroundStyle(ink)
                     .padding(.horizontal, 7)
@@ -2722,13 +2918,16 @@ struct ContentView: View {
                     .background(Color.secondary.opacity(0.20), in: Circle())
             }
             .accessibilityLabel("並び替え")
-            Button { showingAdd = true } label: {
+            Menu {
+                Button { showingAdd = true } label: { Label("サイトを追加", systemImage: "link") }
+                Button { showingAddTask = true } label: { Label("タスクを追加", systemImage: "checklist") }
+            } label: {
                 Image(systemName: "plus")
                     .font(.system(size: 16, weight: .semibold))
                     .frame(width: 34, height: 34)
                     .background(themeColor.opacity(0.28), in: Circle())
             }
-            .accessibilityLabel("リンクを追加")
+            .accessibilityLabel("追加")
             }
         }
         .padding(.horizontal)
@@ -2860,11 +3059,36 @@ struct ContentView: View {
 
     private var listView: some View {
         List {
-            ForEach(visibleItems) { item in
-                Button {
-                    open(item)
-                } label: {
-                    LinkRow(item: item, isChecking: browserSession.checkingIDs.contains(item.id), isSimple: displayMode == .simple, timingLabel: timingLabel(for: item), tagColors: store.tagColors, novelDifference: novelStore.unreadDifference(item), novelProgressText: novelStore.episodeProgressText(item)) { requestCheck(item) }
+            ForEach(visibleEntries) { entry in
+                Group {
+                    switch entry {
+                    case .site(let item):
+                        Button {
+                            open(item)
+                        } label: {
+                            LinkRow(item: item, isChecking: browserSession.checkingIDs.contains(item.id), isSimple: displayMode == .simple, timingLabel: timingLabel(for: item), tagColors: store.tagColors, novelDifference: novelStore.unreadDifference(item), novelProgressText: novelStore.episodeProgressText(item)) { requestCheck(item) }
+                        }
+                        .contextMenu { itemMenu(item) }
+                        .swipeActions(edge: .leading, allowsFullSwipe: true) {
+                            swipeButton(item, rightward: true)
+                        }
+                        .swipeActions(edge: .trailing, allowsFullSwipe: true) {
+                            swipeButton(item, rightward: false)
+                        }
+                    case .task(let card):
+                        Button {
+                            editingTaskOccurrence = card
+                        } label: {
+                            TaskRow(card: card, isSimple: displayMode == .simple, tagColors: store.tagColors)
+                        }
+                        .contextMenu { taskMenu(card) }
+                        .swipeActions(edge: .leading, allowsFullSwipe: true) {
+                            taskSwipeButton(card, rightward: true)
+                        }
+                        .swipeActions(edge: .trailing, allowsFullSwipe: true) {
+                            taskSwipeButton(card, rightward: false)
+                        }
+                    }
                 }
                 .buttonStyle(.plain)
                 .background(cardFrameReporter)
@@ -2875,17 +3099,14 @@ struct ContentView: View {
                         .padding(.vertical, 3)
                 )
                 .listRowSeparator(showsCharacterBackground ? .hidden : .automatic)
-                .listRowInsets(EdgeInsets(top: 3, leading: 14, bottom: 3, trailing: 14))
-                .contextMenu { itemMenu(item) }
-                .swipeActions(edge: .leading, allowsFullSwipe: true) {
-                    swipeButton(item, rightward: true)
-                }
-                .swipeActions(edge: .trailing, allowsFullSwipe: true) {
-                    swipeButton(item, rightward: false)
-                }
+                .listRowInsets(EdgeInsets(top: 3, leading: 14, trailing: 14))
             }
             .onMove { offsets, destination in
                 guard searchText.isEmpty else { return }
+                guard visibleTaskCards.isEmpty else {
+                    message = "タスクが表示されている間は並び替えできません。"
+                    return
+                }
                 // Pinned items are displayed first, so direct moving is only
                 // unambiguous when nothing is pinned.
                 guard !store.items.contains(where: \.isPinned) else {
@@ -2913,30 +3134,57 @@ struct ContentView: View {
         ScrollView {
             VStack(spacing: 0) {
             LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 12) {
-                ForEach(visibleItems) { item in
-                    Button {
-                        open(item)
-                    } label: {
-                        LinkCard(item: item, isChecking: browserSession.checkingIDs.contains(item.id), isSimple: false, timingLabel: timingLabel(for: item), tagColors: store.tagColors, novelDifference: novelStore.unreadDifference(item), novelProgressText: novelStore.episodeProgressText(item)) { requestCheck(item) }
+                ForEach(visibleEntries) { entry in
+                    Group {
+                        switch entry {
+                        case .site(let item):
+                            Button {
+                                open(item)
+                            } label: {
+                                LinkCard(item: item, isChecking: browserSession.checkingIDs.contains(item.id), isSimple: false, timingLabel: timingLabel(for: item), tagColors: store.tagColors, novelDifference: novelStore.unreadDifference(item), novelProgressText: novelStore.episodeProgressText(item)) { requestCheck(item) }
+                            }
+                            .offset(x: cardDragOffsets[item.id] ?? 0)
+                            .simultaneousGesture(
+                                DragGesture(minimumDistance: 40)
+                                    .onChanged { value in
+                                        if abs(value.translation.width) > abs(value.translation.height) {
+                                            cardDragOffsets[item.id] = max(-90, min(90, value.translation.width))
+                                        }
+                                    }
+                                    .onEnded { value in
+                                        cardDragOffsets[item.id] = nil
+                                        guard abs(value.translation.width) > 70,
+                                              abs(value.translation.width) > abs(value.translation.height) else { return }
+                                        performSwipe(item, rightward: value.translation.width > 0)
+                                    }
+                            )
+                            .contextMenu { itemMenu(item) }
+                        case .task(let card):
+                            Button {
+                                editingTaskOccurrence = card
+                            } label: {
+                                TaskCard(card: card, tagColors: store.tagColors)
+                            }
+                            .offset(x: cardDragOffsets[card.id] ?? 0)
+                            .simultaneousGesture(
+                                DragGesture(minimumDistance: 40)
+                                    .onChanged { value in
+                                        if abs(value.translation.width) > abs(value.translation.height) {
+                                            cardDragOffsets[card.id] = max(-90, min(90, value.translation.width))
+                                        }
+                                    }
+                                    .onEnded { value in
+                                        cardDragOffsets[card.id] = nil
+                                        guard abs(value.translation.width) > 70,
+                                              abs(value.translation.width) > abs(value.translation.height) else { return }
+                                        performTaskSwipe(card, rightward: value.translation.width > 0)
+                                    }
+                            )
+                            .contextMenu { taskMenu(card) }
+                        }
                     }
                     .buttonStyle(.plain)
                     .background(cardFrameReporter)
-                    .offset(x: cardDragOffsets[item.id] ?? 0)
-                    .simultaneousGesture(
-                        DragGesture(minimumDistance: 40)
-                            .onChanged { value in
-                                if abs(value.translation.width) > abs(value.translation.height) {
-                                    cardDragOffsets[item.id] = max(-90, min(90, value.translation.width))
-                                }
-                            }
-                            .onEnded { value in
-                                cardDragOffsets[item.id] = nil
-                                guard abs(value.translation.width) > 70,
-                                      abs(value.translation.width) > abs(value.translation.height) else { return }
-                                performSwipe(item, rightward: value.translation.width > 0)
-                            }
-                    )
-                    .contextMenu { itemMenu(item) }
                 }
             }
             .padding(.horizontal)
@@ -2972,6 +3220,58 @@ struct ContentView: View {
             store.setDoneToday(item, !item.isDoneToday)
         } else {
             store.setSkippedToday(item, !item.isSkippedToday)
+        }
+    }
+
+    @ViewBuilder
+    private func taskSwipeButton(_ card: TaskCardData, rightward: Bool) -> some View {
+        let isDoneAction = rightward != swipeSwapped
+        Button {
+            performTaskSwipe(card, rightward: rightward)
+        } label: {
+            if isDoneAction {
+                Label(card.isCompleted ? "完了解除" : "完了", systemImage: card.isCompleted ? "arrow.uturn.backward" : "checkmark.circle")
+            } else {
+                Label(card.isSkipped ? "やらない解除" : "今日はやらない", systemImage: card.isSkipped ? "arrow.uturn.backward" : "moon.fill")
+            }
+        }
+        .tint(isDoneAction ? (card.isCompleted ? .gray : .green) : .indigo)
+    }
+
+    private func performTaskSwipe(_ card: TaskCardData, rightward: Bool) {
+        if rightward != swipeSwapped {
+            if card.isCompleted { taskStore.reopen(card) } else { taskStore.complete(card) }
+        } else {
+            if card.isSkipped { taskStore.reopen(card) } else { taskStore.skip(card) }
+        }
+    }
+
+    @ViewBuilder
+    private func taskMenu(_ card: TaskCardData) -> some View {
+        Button {
+            if card.isCompleted { taskStore.reopen(card) } else { taskStore.complete(card) }
+        } label: {
+            Label(card.isCompleted ? "完了解除" : "完了", systemImage: card.isCompleted ? "arrow.uturn.backward" : "checkmark.circle")
+        }
+        Button {
+            if card.isSkipped { taskStore.reopen(card) } else { taskStore.skip(card) }
+        } label: {
+            Label(card.isSkipped ? "やらない解除" : "今日はやらない", systemImage: card.isSkipped ? "arrow.uturn.backward" : "moon.fill")
+        }
+        Button {
+            editingTaskOccurrence = card
+        } label: {
+            Label("今回のメモ", systemImage: "note.text")
+        }
+        Button {
+            editingTaskDefinition = card.definition
+        } label: {
+            Label("繰り返し設定", systemImage: "repeat")
+        }
+        Button(role: .destructive) {
+            taskStore.deleteOccurrence(card)
+        } label: {
+            Label("この回を削除", systemImage: "trash")
         }
     }
 
@@ -3115,6 +3415,7 @@ struct ContentView: View {
 
     private func resetItemsToDefaults() {
         browserSession.clearOpened()
+        for tag in taskCategories { taskStore.deleteTag(tag) }
         store.resetToDefaults()
         PageArchiveStore.prune(validItemIDs: Set(store.items.map(\.id)))
         selectedTags = []
@@ -3169,6 +3470,7 @@ struct ContentView: View {
         customBackgroundOffsetX = 0.0
         customBackgroundOffsetY = 0.0
         tagDisplayOrderRaw = ""
+        taskStore.setDayBoundaryMinutes(0)
         store.tagColors = [:]
         novelStore.updateSettings { $0 = NovelSettings() }
         if UIApplication.shared.supportsAlternateIcons, UIApplication.shared.alternateIconName != nil {
@@ -3671,7 +3973,7 @@ struct ContentView: View {
     }
 
     private var todayBadgeTags: Set<String> {
-        let weekday = Calendar.current.component(.weekday, from: Date())
+        let weekday = DayBoundary.weekday(for: Date())
         return Set(badgeWeekdaysByTag.filter { $0.value.contains(weekday) }.keys)
     }
 
@@ -3690,6 +3992,13 @@ struct ContentView: View {
 
     /// Optional sites in today's target scope: excluded from badge/completion/record
     /// targets, but finishing one counts as a bonus.
+    private var badgeTargetTaskCards: [TaskCardData] {
+        let tags = todayBadgeTags
+        return taskStore.targetCards().filter { card in
+            tags.contains("すべて") || tags.contains(card.definition.tag)
+        }
+    }
+
     private var optionalTargetItems: [LinkItem] {
         store.items.filter { item in
             item.isArchived != true && item.isOptionalSite && isInTodayBadgeScope(item)
@@ -3697,7 +4006,11 @@ struct ContentView: View {
     }
 
     private var isAllBadgeTargetsDone: Bool {
-        !badgeTargetItems.isEmpty && badgeTargetItems.allSatisfy(\.isDoneToday)
+        let targets = badgeTargetItems
+        let taskTargets = badgeTargetTaskCards
+        return (!targets.isEmpty || !taskTargets.isEmpty)
+            && targets.allSatisfy(\.isDoneToday)
+            && taskTargets.allSatisfy(\.isCompleted)
     }
 
     private func checkCompletionToast() {
@@ -3717,7 +4030,7 @@ struct ContentView: View {
         let formatter = DateFormatter()
         formatter.dateFormat = "yyyy-MM-dd"
         formatter.locale = Locale(identifier: "en_US_POSIX")
-        return formatter.string(from: date)
+        return formatter.string(from: DayBoundary.logicalDate(for: date))
     }
 
     private func loadDayRecords() {
@@ -3730,11 +4043,12 @@ struct ContentView: View {
     private func saveTodayRecord() {
         loadDayRecords()
         let targets = badgeTargetItems
+        let taskTargets = badgeTargetTaskCards
         let key = Self.dayKey(for: Date())
         let record = DayRecord(
-            doneCount: targets.filter(\.isDoneToday).count,
-            targetCount: targets.count,
-            hasSkipped: targets.contains(where: \.isSkippedToday),
+            doneCount: targets.filter(\.isDoneToday).count + taskTargets.filter(\.isCompleted).count,
+            targetCount: targets.count + taskTargets.count,
+            hasSkipped: targets.contains(where: \.isSkippedToday) || taskTargets.contains(where: \.isSkipped),
             memo: dayRecords[key]?.memo,
             bonusCount: optionalTargetItems.filter(\.isDoneToday).count
         )
@@ -3781,11 +4095,13 @@ struct ContentView: View {
     }
 
     private func updateBadge() {
-        let count = badgeCountModeRaw == "none" ? 0 : badgeTargetItems.filter { item in
+        let siteCount = badgeCountModeRaw == "none" ? 0 : badgeTargetItems.filter { item in
             guard !item.isDoneToday && !item.isSkippedToday else { return false }
             if badgeCountModeRaw == "incomplete" { return true }
-            return !(item.lastOpenedAt.map { Calendar.current.isDateInToday($0) } ?? false)
+            return !(item.lastOpenedAt.map { DayBoundary.isSameLogicalDay($0, Date()) } ?? false)
         }.count
+        let taskCount = badgeCountModeRaw == "none" ? 0 : badgeTargetTaskCards.filter(\.isPending).count
+        let count = siteCount + taskCount
         Task {
             // Permission is requested on a fresh install's first launch or
             // when the user enables a notification feature. Existing users
@@ -4040,6 +4356,7 @@ struct ShareSheet: UIViewControllerRepresentable {
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("6.28", ["タスクを追加できるようにしました。"]),
         ("6.27", ["通知設定を追加しました。"]),
         ("6.26", ["通信判定と保存ページ表示を見直しました。"]),
         ("6.25", ["未読表示を見直しました。"]),
@@ -5798,6 +6115,7 @@ struct ReminderListView: View {
     @ObservedObject var notificationStore: RemainingNotificationStore
     let links: [LinkItem]
     let categories: [String]
+    var taskTags: Set<String> = []
     let onNotificationsChanged: (Bool) -> Void
     @State private var editingItem: ReminderItem?
     @State private var showingAdd = false
@@ -5930,13 +6248,13 @@ struct ReminderListView: View {
                 }
             }
             .sheet(isPresented: $showingAddRule) {
-                RemainingNotificationRuleEditView(rule: nil, categories: categories) { rule in
+                RemainingNotificationRuleEditView(rule: nil, categories: categories, taskTags: taskTags) { rule in
                     notificationStore.upsertRule(rule)
                     onNotificationsChanged(rule.isEnabled)
                 }
             }
             .sheet(item: $editingRule) { rule in
-                RemainingNotificationRuleEditView(rule: rule, categories: categories, onSave: { updated in
+                RemainingNotificationRuleEditView(rule: rule, categories: categories, taskTags: taskTags, onSave: { updated in
                     notificationStore.upsertRule(updated)
                     onNotificationsChanged(updated.isEnabled)
                 }, onDelete: {

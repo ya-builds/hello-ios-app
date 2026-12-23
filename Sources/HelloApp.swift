@@ -16,6 +16,25 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
 
     func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse) async {
         let userInfo = response.notification.request.content.userInfo
+        if userInfo["kind"] as? String == "task" {
+            switch response.actionIdentifier {
+            case RemainingNotificationActionHandler.completeActionID:
+                await handleTaskNotificationAction(userInfo: userInfo, action: "complete")
+            case RemainingNotificationActionHandler.skipActionID:
+                await handleTaskNotificationAction(userInfo: userInfo, action: "skip")
+            case RemainingNotificationActionHandler.stopActionID:
+                RemainingNotificationActionHandler.handleStop(userInfo: userInfo)
+            case RemainingNotificationActionHandler.snoozeActionID:
+                await RemainingNotificationActionHandler.handleSnooze(
+                    content: response.notification.request.content,
+                    userInfo: userInfo
+                )
+            default:
+                UserDefaults.standard.set(userInfo["tag"] as? String ?? "すべて", forKey: "pocketLink.pendingRemainingTag")
+                NotificationCenter.default.post(name: Notification.Name("pocketLink.openRemainingList"), object: nil)
+            }
+            return
+        }
         if userInfo["kind"] as? String == "remaining" {
             switch response.actionIdentifier {
             case RemainingNotificationActionHandler.stopActionID:
@@ -45,6 +64,47 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
         }
         UserDefaults.standard.set(true, forKey: "pocketLink.pendingOpenSettings")
         NotificationCenter.default.post(name: Notification.Name("pocketLink.openSettings"), object: nil)
+    }
+
+    /// Applies a task notification's 完了 / 今日はやらない action, then asks
+    /// the app to reschedule notifications.
+    private func handleTaskNotificationAction(userInfo: [AnyHashable: Any], action: String) async {
+        if let occurrenceIDText = userInfo["occurrenceID"] as? String,
+           let occurrenceID = UUID(uuidString: occurrenceIDText) {
+            var applied = TaskStore.applyNotificationAction(occurrenceID: occurrenceID, action: action)
+            if !applied,
+               let definitionIDText = userInfo["definitionID"] as? String,
+               let definitionID = UUID(uuidString: definitionIDText),
+               let scheduledDayText = userInfo["scheduledDay"] as? String,
+               let scheduledDayEpoch = Double(scheduledDayText) {
+                // The reservation was made before this occurrence existed,
+                // so its ID is a placeholder. Generating due occurrences
+                // and resolving by definition + scheduled day finds the
+                // real occurrence to complete or skip.
+                let scheduledDay = Calendar.current.startOfDay(
+                    for: Date(timeIntervalSince1970: scheduledDayEpoch)
+                )
+                let resolvedID = await MainActor.run { () -> UUID? in
+                    let store = TaskStore()
+                    return store.occurrences.first {
+                        $0.definitionID == definitionID
+                            && Calendar.current.startOfDay(for: $0.scheduledDay) == scheduledDay
+                            && $0.status == .pending
+                    }?.id
+                }
+                if let resolvedID {
+                    applied = TaskStore.applyNotificationAction(occurrenceID: resolvedID, action: action)
+                }
+            }
+            _ = applied
+        }
+        RemainingNotificationActionHandler.removePendingTaskNotifications(userInfo: userInfo)
+        await MainActor.run {
+            NotificationCenter.default.post(
+                name: Notification.Name("pocketLink.notificationsChanged"),
+                object: nil
+            )
+        }
     }
 }
 
