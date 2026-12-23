@@ -62,15 +62,20 @@ struct PomodoroView: View {
                 }
 
                 Section("集中時間") {
-                    HStack(spacing: 8) {
+                    HStack(spacing: 6) {
                         ForEach(presets, id: \.self) { minutes in
-                            Button("\(minutes)分") {
+                            Button {
                                 update { $0.focusMinutes = minutes }
+                            } label: {
+                                Text("\(minutes)分")
+                                    .lineLimit(1)
+                                    .fixedSize(horizontal: true, vertical: false)
                             }
                             .buttonStyle(.bordered)
                             .tint(model.settings.focusMinutes == minutes ? .teal : .gray)
                         }
                     }
+                    .frame(maxWidth: .infinity)
                     HStack {
                         Text("自由入力")
                         Spacer()
@@ -137,7 +142,7 @@ struct PomodoroView: View {
             Button {
                 model.perform("startFocus")
             } label: {
-                Label("始める", systemImage: "play.fill")
+                HStack(spacing: 6) { Image(systemName: "play.fill"); Text("始める") }
             }
             .buttonStyle(.borderedProminent)
         case .focus, .breakTime, .longBreak:
@@ -145,14 +150,13 @@ struct PomodoroView: View {
                 Button {
                     model.perform("togglePause")
                 } label: {
-                    Label(model.state.isPaused ? "再開" : "一時停止",
-                          systemImage: model.state.isPaused ? "play.fill" : "pause.fill")
+                    HStack(spacing: 6) { Image(systemName: model.state.isPaused ? "play.fill" : "pause.fill"); Text(model.state.isPaused ? "再開" : "一時停止") }
                 }
                 .buttonStyle(.bordered)
                 Button(role: .destructive) {
                     model.perform("end")
                 } label: {
-                    Label("終わる", systemImage: "stop.fill")
+                    HStack(spacing: 6) { Image(systemName: "stop.fill"); Text("終わる") }
                 }
                 .buttonStyle(.bordered)
             }
@@ -161,13 +165,13 @@ struct PomodoroView: View {
                 Button {
                     model.perform("startBreak")
                 } label: {
-                    Label("休憩する", systemImage: "cup.and.saucer.fill")
+                    HStack(spacing: 6) { Image(systemName: "cup.and.saucer.fill"); Text("休憩する") }
                 }
                 .buttonStyle(.borderedProminent)
                 Button {
                     model.perform("end")
                 } label: {
-                    Label("終わる", systemImage: "stop.fill")
+                    HStack(spacing: 6) { Image(systemName: "stop.fill"); Text("終わる") }
                 }
                 .buttonStyle(.bordered)
             }
@@ -176,13 +180,13 @@ struct PomodoroView: View {
                 Button {
                     model.perform("startFocus")
                 } label: {
-                    Label("始める", systemImage: "play.fill")
+                    HStack(spacing: 6) { Image(systemName: "play.fill"); Text("始める") }
                 }
                 .buttonStyle(.borderedProminent)
                 Button {
                     model.perform("end")
                 } label: {
-                    Label("終わる", systemImage: "stop.fill")
+                    HStack(spacing: 6) { Image(systemName: "stop.fill"); Text("終わる") }
                 }
                 .buttonStyle(.bordered)
             }
