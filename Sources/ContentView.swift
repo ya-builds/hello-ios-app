@@ -912,6 +912,7 @@ struct ContentView: View {
                 if startupModeRaw == "list" {
                     browserSession.clearOpened()
                 } else if startupModeRaw == "last", let id = browserSession.currentID, let item = store.items.first(where: { $0.id == id }) {
+                    browserSession.refreshWiFiJudgement()
                     browsingItem = item
                 }
             }
@@ -3173,6 +3174,7 @@ struct ContentView: View {
     }
 
     private func requestCheckAll() {
+        browserSession.refreshWiFiJudgement()
         pendingCheckAllIDs = nil
         let hasWiFiOnly = visibleItems.contains {
             !$0.isUpdateExcludedSite && ($0.checkTiming.flatMap(CheckTiming.init(rawValue:)) ?? globalCheckTiming) == .wifiOnly
@@ -3185,6 +3187,7 @@ struct ContentView: View {
     }
 
     private func requestCheckUncheckedToday() {
+        browserSession.refreshWiFiJudgement()
         let targets = uncheckedTodayItems
         guard !targets.isEmpty else { return }
         pendingCheckAllIDs = Set(targets.map(\.id))
@@ -3407,6 +3410,7 @@ struct ContentView: View {
     }
 
     private func checkLinkStatuses() async {
+        browserSession.refreshWiFiJudgement()
         guard browserSession.isWiFi else { return }
         for item in store.items {
             guard !item.isUpdateExcludedSite, let url = item.url else { continue }
@@ -3424,6 +3428,7 @@ struct ContentView: View {
     }
 
     private func requestCheck(_ item: LinkItem) {
+        browserSession.refreshWiFiJudgement()
         let timing = item.checkTiming.flatMap(CheckTiming.init(rawValue:)) ?? globalCheckTiming
         if timing == .wifiOnly && !browserSession.isWiFi {
             pendingCheckItem = item
@@ -3667,10 +3672,11 @@ struct ContentView: View {
 
     private func prefetchOnWiFi() async {
         guard wifiPrefetch, checkAllIDs.isEmpty else { return }
-        // Let the path monitor settle so the initial assumed Wi-Fi state
-        // does not trigger prefetch on mobile data.
+        // Let the path monitor settle, then read its current paths
+        // instead of trusting a judgement cached before foregrounding.
         try? await Task.sleep(for: .seconds(1))
         guard wifiPrefetch, checkAllIDs.isEmpty else { return }
+        browserSession.refreshWiFiJudgement()
         let eligible = store.items.filter { item in
             guard item.isArchived != true, !item.isUpdateExcludedSite,
                   !(item.lastCheckedAt.map { Calendar.current.isDateInToday($0) } ?? false) else { return false }
@@ -3960,6 +3966,7 @@ struct ShareSheet: UIViewControllerRepresentable {
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("6.26", ["通信判定と保存ページ表示を見直しました。"]),
         ("6.25", ["未読表示を見直しました。"]),
         ("6.24", ["話数指定を見直しました。"]),
         ("6.23", ["カードの表示内容を見直しました。"]),
@@ -5821,23 +5828,45 @@ struct DataDiagnosticResetSectionsView: View {
     let onResetItems: () -> Void
     let onResetSettings: () -> Void
     @State private var diagnosticExpanded = false
+    @State private var diagnosticCopied = false
+    @State private var diagnosticCopyToken = UUID()
 
     var body: some View {
         Section("診断") {
             HStack(alignment: .top, spacing: 8) {
-                Text(diagnosticText.isEmpty ? "まだありません。" : diagnosticText)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(diagnosticExpanded ? nil : 1)
-                    .truncationMode(.tail)
-                    .frame(maxWidth: .infinity, alignment: .leading)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(diagnosticText.isEmpty ? "まだありません。" : diagnosticText)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(diagnosticExpanded ? nil : 1)
+                        .truncationMode(.tail)
+                    if diagnosticCopied {
+                        Label("コピーしました", systemImage: "checkmark.circle.fill")
+                            .font(.caption2)
+                            .foregroundStyle(.green)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
                 Image(systemName: diagnosticExpanded ? "chevron.up" : "chevron.down")
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(.secondary)
             }
             .contentShape(Rectangle())
             .onTapGesture { withAnimation { diagnosticExpanded.toggle() } }
+            .onLongPressGesture(minimumDuration: 0.5) {
+                UIPasteboard.general.string = diagnosticText.isEmpty ? "まだありません。" : diagnosticText
+                diagnosticCopied = true
+                let token = UUID()
+                diagnosticCopyToken = token
+                Task {
+                    try? await Task.sleep(for: .seconds(2))
+                    if diagnosticCopyToken == token {
+                        diagnosticCopied = false
+                    }
+                }
+            }
             .accessibilityLabel(diagnosticExpanded ? "診断を閉じる" : "診断を広げる")
+            .accessibilityHint("長押しで診断をコピー")
         }
         Section("初期化") {
             Button(role: .destructive) { onResetItems() } label: { Label("登録サイトを初期に戻す", systemImage: "arrow.counterclockwise") }
@@ -5859,7 +5888,7 @@ enum PageDiagnostic {
         var lines = (UserDefaults.standard.string(forKey: key) ?? "")
             .split(separator: "\n").map(String.init)
         lines.append("\(formatter.string(from: Date())) \(line)")
-        if lines.count > 8 { lines.removeFirst(lines.count - 8) }
+        if lines.count > 20 { lines.removeFirst(lines.count - 20) }
         UserDefaults.standard.set(lines.joined(separator: "\n"), forKey: key)
     }
 }
@@ -5880,8 +5909,8 @@ final class BrowserSession: ObservableObject {
     private let maxOpened = 5
     private let pathMonitor = NWPathMonitor()
     private let wifiPathMonitor = NWPathMonitor(requiredInterfaceType: .wifi)
-    @Published private(set) var isWiFi = true
-    private var defaultPathUsesWiFi = true
+    @Published private(set) var isWiFi = false
+    private var defaultPathUsesWiFi = false
     private var wifiPathSatisfied = false
 
     init() {
@@ -5901,20 +5930,45 @@ final class BrowserSession: ObservableObject {
             let usesWiFi = path.usesInterfaceType(.wifi)
             Task { @MainActor in
                 guard let self else { return }
-                self.defaultPathUsesWiFi = usesWiFi
-                self.isWiFi = self.defaultPathUsesWiFi || self.wifiPathSatisfied
+                self.applyWiFiJudgement(defaultPathUsesWiFi: usesWiFi, wifiPathSatisfied: self.wifiPathSatisfied)
             }
         }
         wifiPathMonitor.pathUpdateHandler = { [weak self] path in
             let satisfied = path.status == .satisfied
             Task { @MainActor in
                 guard let self else { return }
-                self.wifiPathSatisfied = satisfied
-                self.isWiFi = self.defaultPathUsesWiFi || self.wifiPathSatisfied
+                self.applyWiFiJudgement(defaultPathUsesWiFi: self.defaultPathUsesWiFi, wifiPathSatisfied: satisfied)
             }
         }
         pathMonitor.start(queue: DispatchQueue(label: "pocketLink.pathMonitor"))
         wifiPathMonitor.start(queue: DispatchQueue(label: "pocketLink.wifiPathMonitor"))
+    }
+
+    private func applyWiFiJudgement(defaultPathUsesWiFi: Bool, wifiPathSatisfied: Bool) {
+        let changed = self.defaultPathUsesWiFi != defaultPathUsesWiFi
+            || self.wifiPathSatisfied != wifiPathSatisfied
+        self.defaultPathUsesWiFi = defaultPathUsesWiFi
+        self.wifiPathSatisfied = wifiPathSatisfied
+        isWiFi = defaultPathUsesWiFi || wifiPathSatisfied
+        if changed {
+            PageDiagnostic.record(
+                "Wi-Fi判定変化 通常経路Wi-Fi=" + String(defaultPathUsesWiFi)
+                    + " Wi-Fi専用経路=" + String(wifiPathSatisfied)
+                    + " 判定=" + String(isWiFi)
+            )
+        }
+    }
+
+    /// Re-read both monitors' current paths before a decision that
+    /// depends on Wi-Fi. The cached judgement can be stale when a
+    /// path update was delayed or arrived out of order.
+    @discardableResult
+    func refreshWiFiJudgement() -> Bool {
+        applyWiFiJudgement(
+            defaultPathUsesWiFi: pathMonitor.currentPath.usesInterfaceType(.wifi),
+            wifiPathSatisfied: wifiPathMonitor.currentPath.status == .satisfied
+        )
+        return isWiFi
     }
 
     private func saveOpened() {
@@ -5931,9 +5985,15 @@ final class BrowserSession: ObservableObject {
     }
 
     func open(_ item: LinkItem, globalCheckTiming: CheckTiming, onChecked: @escaping (UUID, Date, CheckFetchKind) -> Void) {
+        refreshWiFiJudgement()
         if let existing = pages[item.id], existing.url == item.url {
             let timing: CheckTiming = item.isUpdateExcludedSite ? .manual : (item.checkTiming.flatMap(CheckTiming.init(rawValue:)) ?? globalCheckTiming)
-            PageDiagnostic.record("保持ページ再利用 host=" + (item.url?.host ?? "-") + " Wi-Fi判定=" + String(isWiFi) + " 実効タイミング=" + timing.label)
+            if existing.loadFailed || existing.needsAccessPrompt {
+                pages[item.id] = nil
+                PageDiagnostic.record("失敗した保持ページを破棄 host=" + (item.url?.host ?? "-") + " Wi-Fi判定=" + String(isWiFi) + " 実効タイミング=" + timing.label)
+            } else {
+                PageDiagnostic.record("保持ページ再利用 host=" + (item.url?.host ?? "-") + " Wi-Fi判定=" + String(isWiFi) + " 実効タイミング=" + timing.label)
+            }
         }
         if !openedIDs.contains(item.id) {
             openedIDs.append(item.id)
@@ -5968,6 +6028,7 @@ final class BrowserSession: ObservableObject {
     }
 
     func check(_ item: LinkItem, globalCheckTiming: CheckTiming, onChecked: @escaping (UUID, Date, CheckFetchKind) -> Void) {
+        refreshWiFiJudgement()
         checkingIDs.insert(item.id)
         let generation = (checkGenerations[item.id] ?? 0) + 1
         checkGenerations[item.id] = generation
@@ -6007,8 +6068,14 @@ final class BrowserSession: ObservableObject {
 
     func move(by offset: Int) {
         guard let currentID, let index = openedIDs.firstIndex(of: currentID), !openedIDs.isEmpty else { return }
+        refreshWiFiJudgement()
         let next = (index + offset + openedIDs.count) % openedIDs.count
-        self.currentID = openedIDs[next]
+        let nextID = openedIDs[next]
+        if let existing = pages[nextID], existing.loadFailed || existing.needsAccessPrompt {
+            pages[nextID] = nil
+            PageDiagnostic.record("失敗した保持ページを破棄 host=" + (existing.url?.host ?? "-") + " Wi-Fi判定=" + String(isWiFi))
+        }
+        self.currentID = nextID
     }
 
     func page(for item: LinkItem, globalCheckTiming: CheckTiming, globalPageZoom: Double = 1, onChecked: @escaping (UUID, Date, CheckFetchKind) -> Void) -> WebPage {
@@ -6035,6 +6102,7 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
     @Published var isLoading = true
     @Published var needsAccessPrompt = false
     @Published var loadFailed = false
+    @Published var savedPageFallbackMessage: String?
     @Published var canGoBack = false
     @Published var canGoForward = false
     let webView: WKWebView
@@ -6061,10 +6129,17 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
     /// reload is not a page the user opened, so it is not saved.
     private var suppressNextArchiveSave = false
     private var mainFrameStatusCode: Int?
+    /// Checking-only pages must report a failed check as failed;
+    /// only a page shown to the user falls back to its saved copy.
+    private let allowsSavedPageFallback: Bool
+    private var lastNetworkURL: URL?
+    private var savedPageFallbackAttempted = false
+    private var savedPageFallbackMessageToken = UUID()
 
     init(item: LinkItem, timing: CheckTiming, isWiFi: Bool, globalPageZoom: Double = 1, initialURL: URL? = nil, allowArchive: Bool = true, deferInitialLoad: Bool = false, onChecked: @escaping (UUID, Date, CheckFetchKind) -> Void, onCheckEnded: @escaping (UUID) -> Void = { _ in }) {
         itemID = item.id
         self.allowArchive = allowArchive
+        allowsSavedPageFallback = !deferInitialLoad
         self.onChecked = onChecked
         self.onCheckEnded = onCheckEnded
         pendingNetworkCheck = !deferInitialLoad && (timing == .always || (timing == .wifiOnly && isWiFi))
@@ -6104,6 +6179,7 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
                 pendingNetworkCheck = false
                 webView.load(saved.data, mimeType: "application/x-webarchive", characterEncodingName: "utf-8", baseURL: saved.pageURL)
             } else {
+                lastNetworkURL = loadURL
                 var request = URLRequest(url: loadURL)
                 switch timing {
                 case .always:
@@ -6126,6 +6202,13 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
     }
 
     func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction, decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
+        if !offlineArchiveMode,
+           navigationAction.targetFrame?.isMainFrame == true,
+           let targetURL = navigationAction.request.url,
+           targetURL.scheme == "http" || targetURL.scheme == "https" {
+            lastNetworkURL = targetURL
+            savedPageFallbackAttempted = false
+        }
         guard offlineArchiveMode,
               let targetURL = navigationAction.request.url,
               targetURL.scheme == "http" || targetURL.scheme == "https" else {
@@ -6286,14 +6369,61 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
         pendingNetworkCheck = false
         needsAccessPrompt = false
         loadFailed = false
+        savedPageFallbackMessage = nil
         isLoading = true
         PageDiagnostic.record("保存ページ移動 host=" + (saved.pageURL.host ?? "-"))
         webView.load(saved.data, mimeType: "application/x-webarchive", characterEncodingName: "utf-8", baseURL: saved.pageURL)
     }
 
+    /// A visible page whose network load failed for connectivity
+    /// reasons is replaced by its saved copy instead of asking
+    /// whether to access the server that just proved unreachable.
+    /// A pending update check still ends as a failure.
+    private func showSavedPageAfterNetworkFailure(errorCode: Int) -> Bool {
+        guard allowsSavedPageFallback, allowArchive, !loadedFromArchive,
+              !savedPageFallbackAttempted,
+              let targetURL = lastNetworkURL ?? webView.url ?? url,
+              let saved = PageArchiveStore.load(itemID: itemID, expectedURL: targetURL) else {
+            return false
+        }
+        savedPageFallbackAttempted = true
+        suppressNextArchiveSave = false
+        mainFrameStatusCode = nil
+        loadedFromArchive = true
+        offlineArchiveMode = true
+        archiveFallback = saved
+        archivePageURL = saved.pageURL
+        archiveFallbackAttempted = false
+        allowNextLocalArchiveNavigation = true
+        needsAccessPrompt = false
+        loadFailed = false
+        isLoading = true
+        if pendingNetworkCheck {
+            pendingNetworkCheck = false
+            onCheckEnded(itemID)
+        }
+        PageDiagnostic.record(
+            "通信失敗から保存ページへ切替 host=" + (saved.pageURL.host ?? "-")
+                + " error=" + String(errorCode)
+        )
+        savedPageFallbackMessage = "通信できなかったため保存ページを表示しています"
+        let token = UUID()
+        savedPageFallbackMessageToken = token
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(5))
+            guard let self, self.savedPageFallbackMessageToken == token else { return }
+            self.savedPageFallbackMessage = nil
+        }
+        webView.load(saved.data, mimeType: "application/x-webarchive", characterEncodingName: "utf-8", baseURL: saved.pageURL)
+        return true
+    }
+
     func loadFromNetwork(saveArchive: Bool = true) {
         guard let targetURL = webView.url ?? url else { return }
         suppressNextArchiveSave = !saveArchive
+        lastNetworkURL = targetURL
+        savedPageFallbackAttempted = false
+        savedPageFallbackMessage = nil
         needsAccessPrompt = false
         loadFailed = false
         loadedFromArchive = false
@@ -6309,12 +6439,26 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
         webView.load(request)
     }
 
+    private static func isConnectivityError(_ code: Int) -> Bool {
+        [
+            NSURLErrorTimedOut, NSURLErrorCannotFindHost,
+            NSURLErrorCannotConnectToHost, NSURLErrorNetworkConnectionLost,
+            NSURLErrorDNSLookupFailed, NSURLErrorNotConnectedToInternet,
+            NSURLErrorInternationalRoamingOff, NSURLErrorCallIsActive,
+            NSURLErrorDataNotAllowed
+        ].contains(code)
+    }
+
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
         // A cancelled navigation was superseded by a newer load; it
         // must not end the current check.
         if (error as NSError).code == NSURLErrorCancelled { return }
         let nsError = error as NSError
         PageDiagnostic.record("表示失敗 error=" + nsError.domain + " " + String(nsError.code) + " 保存ページ読み込み中=" + String(loadedFromArchive))
+        if Self.isConnectivityError(nsError.code),
+           showSavedPageAfterNetworkFailure(errorCode: nsError.code) {
+            return
+        }
         suppressNextArchiveSave = false
         isLoading = false
         loadFailed = true
@@ -6339,15 +6483,12 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
         // A saved page that cannot load because there is no usable
         // network is shown from its main-resource HTML instead of
         // asking for access the user already declined by timing.
-        let connectivityCodes: Set<Int> = [
-            NSURLErrorTimedOut, NSURLErrorCannotFindHost,
-            NSURLErrorCannotConnectToHost, NSURLErrorNetworkConnectionLost,
-            NSURLErrorDNSLookupFailed, NSURLErrorNotConnectedToInternet,
-            NSURLErrorInternationalRoamingOff, NSURLErrorCallIsActive,
-            NSURLErrorDataNotAllowed
-        ]
-        if loadedFromArchive, connectivityCodes.contains(code),
+        if loadedFromArchive, Self.isConnectivityError(code),
            showArchiveHTMLFallback() {
+            return
+        }
+        if Self.isConnectivityError(code),
+           showSavedPageAfterNetworkFailure(errorCode: code) {
             return
         }
         suppressNextArchiveSave = false
@@ -6433,6 +6574,8 @@ struct BrowserView: View {
                     }
                     LoadingIndicator(page: page)
                         .id(currentItem.id)
+                    SavedPageFallbackBanner(page: page)
+                        .id(currentItem.id)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 if isNovel && novelStore.settings.barPosition != "top" {
@@ -6506,6 +6649,7 @@ struct BrowserView: View {
                 }
                 ToolbarItemGroup(placement: .topBarTrailing) {
                     Button {
+                        session.refreshWiFiJudgement()
                         let timing = currentItem.checkTiming.flatMap(CheckTiming.init(rawValue:)) ?? globalCheckTiming
                         if timing == .wifiOnly && !session.isWiFi {
                             showingReloadAccessPrompt = true
@@ -6592,6 +6736,25 @@ struct RetainedWebView: UIViewRepresentable {
     func updateUIView(_ webView: WKWebView, context: Context) {}
 }
 
+
+struct SavedPageFallbackBanner: View {
+    @ObservedObject var page: WebPage
+
+    var body: some View {
+        if let message = page.savedPageFallbackMessage {
+            Text(message)
+                .font(.caption.weight(.semibold))
+                .multilineTextAlignment(.center)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 7)
+                .background(.regularMaterial, in: Capsule())
+                .shadow(radius: 3)
+                .padding(.top, 8)
+                .padding(.horizontal, 16)
+                .accessibilityLabel(message)
+        }
+    }
+}
 
 struct LoadingIndicator: View {
     @ObservedObject var page: WebPage
