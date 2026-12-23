@@ -117,7 +117,64 @@ struct LiveActivitySettingsRows: View {
                    isOn: remainingKeepWhenZeroBinding)
                 .padding(.leading, 16)
                 .disabled(!pomodoroSettings.remainingLiveActivityEnabled)
-            Text("ロック画面とDynamic Islandに表示します。未完了タスクはタグにかかわらず全件表示し、サイトは含みません。")
+            Text("Dynamic Islandの小さい表示")
+                .font(.subheadline.weight(.semibold))
+            Picker("前に出すもの",
+                   selection: dynamicIslandBinding(
+                       \.dynamicIslandPriorityMode
+                   )) {
+                Text("自動（状況で切り替え）")
+                    .tag(DynamicIslandPriorityMode.automatic)
+                Text("ポモドーロを優先")
+                    .tag(DynamicIslandPriorityMode.pomodoro)
+                Text("開始中を優先")
+                    .tag(DynamicIslandPriorityMode.startedEntry)
+                Text("未完了タスクを優先")
+                    .tag(DynamicIslandPriorityMode.remainingTasks)
+            }
+            .tint(.primary)
+            Toggle("タスク名を表示",
+                   isOn: binding(\.liveActivityShowsTaskNames))
+            Picker("ポモドーロ",
+                   selection: dynamicIslandBinding(
+                       \.pomodoroDynamicIslandDisplay
+                   )) {
+                Text("キャラクター＋残り時間")
+                    .tag(PomodoroDynamicIslandDisplay.characterAndTime)
+                Text("残り時間だけ")
+                    .tag(PomodoroDynamicIslandDisplay.timeOnly)
+                Text("集中・休憩＋残り時間")
+                    .tag(PomodoroDynamicIslandDisplay.phaseAndTime)
+            }
+            .tint(.primary)
+            .disabled(!pomodoroSettings.pomodoroLiveActivityEnabled)
+            Picker("開始中のサイト／タスク",
+                   selection: dynamicIslandBinding(
+                       \.startedEntryDynamicIslandDisplay
+                   )) {
+                Text("名前＋時間")
+                    .tag(StartedEntryDynamicIslandDisplay.titleAndTime)
+                Text("時間だけ")
+                    .tag(StartedEntryDynamicIslandDisplay.timeOnly)
+                Text("キャラクター＋時間")
+                    .tag(StartedEntryDynamicIslandDisplay.characterAndTime)
+            }
+            .tint(.primary)
+            .disabled(!pomodoroSettings.startedEntryLiveActivityEnabled)
+            Picker("未完了タスク",
+                   selection: dynamicIslandBinding(
+                       \.remainingDynamicIslandDisplay
+                   )) {
+                Text("直近タスク＋件数")
+                    .tag(RemainingDynamicIslandDisplay.nextTaskAndCount)
+                Text("件数だけ")
+                    .tag(RemainingDynamicIslandDisplay.countOnly)
+                Text("キャラクター＋件数")
+                    .tag(RemainingDynamicIslandDisplay.characterAndCount)
+            }
+            .tint(.primary)
+            .disabled(!pomodoroSettings.remainingLiveActivityEnabled)
+            Text("ロック画面とDynamic Islandに表示します。未完了タスクはタグにかかわらず全件表示し、サイトは含みません。タスク名を隠すと「タスク1」のような表示になりますが、ボタンはそのまま使えます。")
                 .font(.caption)
                 .foregroundStyle(.secondary)
             DisclosureGroup("Live Activityの背景写真") {
@@ -150,6 +207,17 @@ struct LiveActivitySettingsRows: View {
 
     private var remainingKeepWhenZeroBinding: Binding<Bool> {
         binding(\.remainingLiveActivityKeepWhenZeroEnabled)
+    }
+
+    private func dynamicIslandBinding<Value>(
+        _ keyPath: WritableKeyPath<PomodoroSettings, Value>
+    ) -> Binding<Value> {
+        Binding(
+            get: { pomodoroSettings[keyPath: keyPath] },
+            set: { value in
+                updatePomodoroSettings { $0[keyPath: keyPath] = value }
+            }
+        )
     }
 
     private func binding(

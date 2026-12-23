@@ -15,10 +15,10 @@ struct RemainingLiveActivityTask: Codable, Hashable, Identifiable {
 }
 
 /// Always-on (while enabled) Live Activity for all incomplete
-/// tasks. Sites are not included. It is deliberately low-relevance
-/// so Pomodoro and started-entry activities stay prominent in
-/// Dynamic Island; on the Lock Screen it lists the next three
-/// tasks with their action buttons under them.
+/// tasks. Sites are not included. In Dynamic Island it normally
+/// sits behind Pomodoro and started entries, unless remaining
+/// tasks are prioritised in settings; on the Lock Screen it lists
+/// the next three tasks with their action buttons under them.
 struct RemainingLiveActivityAttributes: ActivityAttributes {
     struct ContentState: Codable, Hashable {
         var remainingCount: Int
@@ -39,6 +39,18 @@ struct RemainingLiveActivityAttributes: ActivityAttributes {
         var backgroundHex: [String]
         /// Optional so activities started by an older version decode.
         var photo: SurfacePhotoSettings? = nil
+        /// Optional so activities started by an older version decode;
+        /// absent means the default compact Dynamic Island display.
+        var dynamicIslandDisplayRaw: String? = nil
+        /// Optional so activities started by an older version decode;
+        /// absent means names are shown.
+        var showsTaskNames: Bool? = nil
+
+        var dynamicIslandDisplay: RemainingDynamicIslandDisplay {
+            RemainingDynamicIslandDisplay(
+                rawValue: dynamicIslandDisplayRaw ?? ""
+            ) ?? .nextTaskAndCount
+        }
 
         /// Up to three upcoming tasks. Activities started by an older
         /// version only carry names; those become title-only rows
@@ -67,6 +79,11 @@ struct RemainingLiveActivityAttributes: ActivityAttributes {
 
 actor RemainingLiveActivityManager {
     static let shared = RemainingLiveActivityManager()
+
+    /// Last relevance applied, so a priority-mode change
+    /// re-asserts the existing activity even when its content is
+    /// unchanged, while repeated unchanged syncs stay quiet.
+    private var lastAppliedRelevanceScore: Double?
 
     private init() {}
 
@@ -126,6 +143,30 @@ actor RemainingLiveActivityManager {
         staleDate: Date?,
         displayContext: PomodoroLiveActivityDisplayContext?
     ) async {
+        await LiveActivitySyncGate.shared.acquire()
+        await syncNowWhileLocked(
+            remainingCount: remainingCount,
+            nextTitle: nextTitle,
+            nextTitles: nextTitles,
+            nextTasks: nextTasks,
+            nextTag: nextTag,
+            enabled: enabled,
+            staleDate: staleDate,
+            displayContext: displayContext
+        )
+        await LiveActivitySyncGate.shared.release()
+    }
+
+    private func syncNowWhileLocked(
+        remainingCount: Int,
+        nextTitle: String,
+        nextTitles: [String],
+        nextTasks: [RemainingLiveActivityTask],
+        nextTag: String,
+        enabled: Bool,
+        staleDate: Date?,
+        displayContext: PomodoroLiveActivityDisplayContext?
+    ) async {
         let activities = Activity<RemainingLiveActivityAttributes>.activities
         guard enabled else {
             for activity in activities {
@@ -133,6 +174,10 @@ actor RemainingLiveActivityManager {
                     ActivityContent(state: activity.content.state, staleDate: nil),
                     dismissalPolicy: .immediate
                 )
+            }
+            lastAppliedRelevanceScore = nil
+            if !activities.isEmpty {
+                await LiveActivityDynamicIslandPriority.refreshAllWhileLocked()
             }
             return
         }
@@ -156,6 +201,7 @@ actor RemainingLiveActivityManager {
                     .prefix(3)
             ).map { String($0.prefix(160)) }
             : normalizedTasks.map(\.title)
+        let settings = PomodoroStore.loadSettings()
         let content = RemainingLiveActivityAttributes.ContentState(
             remainingCount: max(0, remainingCount),
             nextTitle: normalizedTitles.first ?? String(nextTitle.prefix(160)),
@@ -168,12 +214,16 @@ actor RemainingLiveActivityManager {
             accentHex: context.accentHex,
             inkHex: context.inkHex,
             backgroundHex: context.backgroundHex,
-            photo: context.photo
+            photo: context.photo,
+            dynamicIslandDisplayRaw: settings.remainingDynamicIslandDisplay.rawValue,
+            showsTaskNames: settings.liveActivityShowsTaskNames
         )
+        let relevanceScore = LiveActivityDynamicIslandPriority
+            .remainingScore(mode: settings.dynamicIslandPriorityMode)
         let activityContent = ActivityContent(
             state: content,
             staleDate: staleDate,
-            relevanceScore: 10
+            relevanceScore: relevanceScore
         )
         if let activity = activities.first {
             for duplicate in activities.dropFirst() {
@@ -182,22 +232,33 @@ actor RemainingLiveActivityManager {
                     dismissalPolicy: .immediate
                 )
             }
-            if activity.content.state != content {
-                await activity.update(activityContent)
+            guard activity.content.state != content
+                    || lastAppliedRelevanceScore != relevanceScore else {
+                return
             }
+            await activity.update(activityContent)
+            lastAppliedRelevanceScore = relevanceScore
+            await LiveActivityDynamicIslandPriority.refreshAllWhileLocked()
             return
         }
-        guard ActivityAuthorizationInfo().areActivitiesEnabled else { return }
+        guard ActivityAuthorizationInfo().areActivitiesEnabled else {
+            lastAppliedRelevanceScore = nil
+            await LiveActivityDynamicIslandPriority.refreshAllWhileLocked()
+            return
+        }
         do {
             _ = try Activity.request(
                 attributes: RemainingLiveActivityAttributes(),
                 content: activityContent,
                 pushType: nil
             )
+            lastAppliedRelevanceScore = relevanceScore
         } catch {
             // Reattached on the next app launch/foreground/notification
             // tap sync if starting is rejected here.
+            lastAppliedRelevanceScore = nil
         }
+        await LiveActivityDynamicIslandPriority.refreshAllWhileLocked()
     }
 }
 

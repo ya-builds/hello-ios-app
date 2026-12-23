@@ -1370,7 +1370,18 @@ struct PomodoroLiveActivity: Widget {
                     PomodoroLiveActivityButtons(context: context)
                 }
             } compactLeading: {
-                PomodoroLiveActivityCharacter(context: context, size: 24)
+                switch context.state.dynamicIslandDisplay {
+                case .characterAndTime:
+                    PomodoroLiveActivityCharacter(context: context, size: 24)
+                case .timeOnly:
+                    EmptyView()
+                case .phaseAndTime:
+                    Text(context.state
+                        .effectivePhase(isStale: context.isStale).label)
+                        .font(.caption.weight(.semibold))
+                        .lineLimit(1)
+                        .frame(width: 56, alignment: .leading)
+                }
             } compactTrailing: {
                 PomodoroLiveActivityTimer(context: context)
                     .font(.caption.monospacedDigit().weight(.bold))
@@ -1549,7 +1560,7 @@ struct StartedEntryLiveActivity: Widget {
                 }
                 DynamicIslandExpandedRegion(.center) {
                     VStack(spacing: 2) {
-                        Text(context.state.title)
+                        Text(startedDisplayTitle(context))
                             .font(.headline)
                             .lineLimit(2)
                         if !context.state.tag.isEmpty {
@@ -1568,7 +1579,19 @@ struct StartedEntryLiveActivity: Widget {
                     StartedEntryLiveActivityButtons(context: context)
                 }
             } compactLeading: {
-                StartedEntryLiveActivityCharacter(context: context, size: 24)
+                switch context.state.dynamicIslandDisplay {
+                case .titleAndTime:
+                    Text(startedDisplayTitle(context))
+                        .font(.caption.weight(.semibold))
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                        .frame(width: 96, alignment: .leading)
+                        .accessibilityLabel(startedDisplayTitle(context))
+                case .timeOnly:
+                    EmptyView()
+                case .characterAndTime:
+                    StartedEntryLiveActivityCharacter(context: context, size: 24)
+                }
             } compactTrailing: {
                 StartedEntryLiveActivityTimer(context: context)
                     .font(.caption.monospacedDigit().weight(.bold))
@@ -1581,6 +1604,17 @@ struct StartedEntryLiveActivity: Widget {
             .keylineTint(Color(hex: context.state.accentHex))
         }
     }
+}
+
+/// Title honouring the hide-names setting: a started entry reads
+/// タスク or サイト instead of its real name.
+private func startedDisplayTitle(
+    _ context: ActivityViewContext<StartedEntryLiveActivityAttributes>
+) -> String {
+    if context.state.showsTaskNames ?? true {
+        return context.state.title
+    }
+    return context.attributes.kind == "task" ? "タスク" : "サイト"
 }
 
 private struct StartedEntryLiveActivityCharacter: View {
@@ -1651,7 +1685,7 @@ private struct StartedEntryLiveActivityButtons: View {
         .foregroundStyle(Color.white)
         .background(Color(hex: context.state.inkHex), in: Capsule())
         .overlay(Capsule().stroke(Color.white.opacity(0.45), lineWidth: 1))
-        .accessibilityLabel("\(context.state.title)を\(title)")
+        .accessibilityLabel("\(startedDisplayTitle(context))を\(title)")
     }
 }
 
@@ -1669,7 +1703,7 @@ private struct StartedEntryLiveActivityLockView: View {
             HStack(spacing: 12) {
                 StartedEntryLiveActivityCharacter(context: context, size: 54)
                 VStack(alignment: .leading, spacing: 3) {
-                    Text(context.state.title)
+                    Text(startedDisplayTitle(context))
                         .font(.headline)
                         .lineLimit(2)
                     HStack(spacing: 6) {
@@ -1683,7 +1717,8 @@ private struct StartedEntryLiveActivityLockView: View {
                     .font(.caption.weight(.semibold))
                     .opacity(0.88)
                     .lineLimit(1)
-                    if !context.state.memo.isEmpty {
+                    if (context.state.showsTaskNames ?? true),
+                       !context.state.memo.isEmpty {
                         Text(context.state.memo)
                             .font(.caption)
                             .opacity(0.88)
@@ -1793,8 +1828,38 @@ struct RemainingLiveActivity: Widget {
                     }
                 }
             } compactLeading: {
-                Image(systemName: "pawprint.fill")
-                    .foregroundStyle(Color(hex: context.state.accentHex))
+                switch context.state.dynamicIslandDisplay {
+                case .nextTaskAndCount:
+                    HStack(spacing: 4) {
+                        Image(systemName: "pawprint.fill")
+                            .font(.caption.weight(.bold))
+                            .foregroundStyle(Color(hex: context.state.accentHex))
+                        Text(compactLeadingTitle(context.state))
+                            .font(.caption.weight(.semibold))
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                    }
+                    .frame(width: 96, alignment: .leading)
+                    .accessibilityLabel(context.state.remainingCount == 0
+                                        ? "タスクはおしまい"
+                                        : "次のタスク、\(compactLeadingTitle(context.state))")
+                case .countOnly:
+                    EmptyView()
+                case .characterAndCount:
+                    if context.state.showsCharacter {
+                        WidgetCharacterFace(
+                            characterID: context.state.characterID,
+                            sleeping: context.state.remainingCount == 0,
+                            size: 24,
+                            accent: Color(hex: context.state.accentHex)
+                        )
+                    } else {
+                        Image(systemName: "pawprint.fill")
+                            .font(.caption.weight(.bold))
+                            .foregroundStyle(Color(hex: context.state.accentHex))
+                            .frame(width: 24, height: 24)
+                    }
+                }
             } compactTrailing: {
                 Text("\(context.state.remainingCount)件")
                     .font(.caption.monospacedDigit().weight(.bold))
@@ -1805,6 +1870,19 @@ struct RemainingLiveActivity: Widget {
             }
             .keylineTint(Color(hex: context.state.accentHex))
         }
+    }
+
+    private func compactLeadingTitle(
+        _ state: RemainingLiveActivityAttributes.ContentState
+    ) -> String {
+        if state.remainingCount == 0 {
+            return "おしまい"
+        }
+        if !(state.showsTaskNames ?? true) {
+            return "タスク1"
+        }
+        let title = state.displayTasks.first?.title ?? state.nextTitle
+        return title.isEmpty ? "タスク" : title
     }
 }
 
@@ -1824,9 +1902,12 @@ private struct RemainingLiveActivityTaskRows: View {
     var body: some View {
         if !context.state.displayTasks.isEmpty {
             VStack(spacing: 6) {
-                ForEach(context.state.displayTasks) { task in
+                ForEach(
+                    Array(context.state.displayTasks.enumerated()),
+                    id: \.element.id
+                ) { index, task in
                     HStack(spacing: 6) {
-                        Text(task.title)
+                        Text(displayTitle(task: task, index: index))
                             .font(.subheadline.weight(.semibold))
                             .lineLimit(1)
                             .truncationMode(.tail)
@@ -1835,10 +1916,19 @@ private struct RemainingLiveActivityTaskRows: View {
                            !task.id.hasPrefix("task-future-") {
                             actionButton(
                                 task: task,
+                                displayTitle: displayTitle(task: task, index: index),
                                 action: task.startedAt == nil ? "start" : "pause"
                             )
-                            actionButton(task: task, action: "done")
-                            actionButton(task: task, action: "skip")
+                            actionButton(
+                                task: task,
+                                displayTitle: displayTitle(task: task, index: index),
+                                action: "done"
+                            )
+                            actionButton(
+                                task: task,
+                                displayTitle: displayTitle(task: task, index: index),
+                                action: "skip"
+                            )
                         }
                     }
                     .frame(height: 38)
@@ -1847,23 +1937,34 @@ private struct RemainingLiveActivityTaskRows: View {
         }
     }
 
-    private func actionButton(task: RemainingLiveActivityTask, action: String) -> some View {
+    /// Row title honouring the hide-names setting.
+    private func displayTitle(task: RemainingLiveActivityTask, index: Int) -> String {
+        (context.state.showsTaskNames ?? true)
+            ? task.title
+            : "タスク\(index + 1)"
+    }
+
+    private func actionButton(
+        task: RemainingLiveActivityTask,
+        displayTitle: String,
+        action: String
+    ) -> some View {
         let isSkip = action == "skip"
         let icon: String
         let label: String
         switch action {
         case "start":
             icon = "play.fill"
-            label = "\(task.title)を開始する"
+            label = "\(displayTitle)を開始する"
         case "pause":
             icon = "pause.fill"
-            label = "\(task.title)を一時停止する"
+            label = "\(displayTitle)を一時停止する"
         case "done":
             icon = "pawprint.fill"
-            label = "\(task.title)を済みにする"
+            label = "\(displayTitle)を済みにする"
         default:
             icon = "shoeprints.fill"
-            label = "\(task.title)を今日はやらない"
+            label = "\(displayTitle)を今日はやらない"
         }
         return Button(intent: RemainingTaskLiveActivityIntent(
             entryID: task.id,

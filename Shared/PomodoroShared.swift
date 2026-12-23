@@ -6,6 +6,39 @@ import UserNotifications
 /// Independent Pomodoro timer state shared by the iPhone app and its
 /// widget extension through the existing widget App Group. It is not a
 /// task and is deliberately not attached to a site/task card.
+/// What the compact Dynamic Island shows for each Live Activity
+/// kind. The Lock Screen and expanded (long-press) presentations
+/// are unaffected.
+enum RemainingDynamicIslandDisplay: String, Codable, Equatable, CaseIterable {
+    case nextTaskAndCount
+    case countOnly
+    case characterAndCount
+}
+
+enum PomodoroDynamicIslandDisplay: String, Codable, Equatable, CaseIterable {
+    case characterAndTime
+    case timeOnly
+    case phaseAndTime
+}
+
+enum StartedEntryDynamicIslandDisplay: String, Codable, Equatable, CaseIterable {
+    case titleAndTime
+    case timeOnly
+    case characterAndTime
+}
+
+/// Which kind of Live Activity is prominent in the compact
+/// Dynamic Island. `automatic` follows the situation (Pomodoro,
+/// then started entries, then remaining tasks). A prioritised kind
+/// moves to the front while it is active; when it is not active,
+/// the automatic order decides among the kinds that are.
+enum DynamicIslandPriorityMode: String, Codable, Equatable, CaseIterable {
+    case automatic
+    case pomodoro
+    case startedEntry
+    case remainingTasks
+}
+
 struct PomodoroSettings: Codable, Equatable {
     var focusMinutes: Int = 25
     var breakMinutes: Int = 5
@@ -21,6 +54,17 @@ struct PomodoroSettings: Codable, Equatable {
     var remainingLiveActivityEnabled: Bool = true
     /// Keep the incomplete-task activity visible even at zero.
     var remainingLiveActivityKeepWhenZeroEnabled: Bool = true
+    var remainingDynamicIslandDisplay: RemainingDynamicIslandDisplay =
+        .nextTaskAndCount
+    var pomodoroDynamicIslandDisplay: PomodoroDynamicIslandDisplay =
+        .characterAndTime
+    var startedEntryDynamicIslandDisplay: StartedEntryDynamicIslandDisplay =
+        .characterAndTime
+    var dynamicIslandPriorityMode: DynamicIslandPriorityMode = .automatic
+    /// Show task/site names in Live Activities. When off, the
+    /// remaining-task rows read タスク1, タスク2, ... and a started
+    /// entry reads タスク or サイト, while the buttons still work.
+    var liveActivityShowsTaskNames: Bool = true
     /// Used only to reconcile the local and App Group copies when
     /// sharing becomes available again. Optional for older backups.
     var updatedAt: Date? = nil
@@ -34,6 +78,14 @@ struct PomodoroSettings: Codable, Equatable {
         startedEntryLiveActivityEnabled: Bool = true,
         remainingLiveActivityEnabled: Bool = true,
         remainingLiveActivityKeepWhenZeroEnabled: Bool = true,
+        remainingDynamicIslandDisplay: RemainingDynamicIslandDisplay =
+            .nextTaskAndCount,
+        pomodoroDynamicIslandDisplay: PomodoroDynamicIslandDisplay =
+            .characterAndTime,
+        startedEntryDynamicIslandDisplay: StartedEntryDynamicIslandDisplay =
+            .characterAndTime,
+        dynamicIslandPriorityMode: DynamicIslandPriorityMode = .automatic,
+        liveActivityShowsTaskNames: Bool = true,
         updatedAt: Date? = nil
     ) {
         self.focusMinutes = focusMinutes
@@ -45,6 +97,12 @@ struct PomodoroSettings: Codable, Equatable {
         self.remainingLiveActivityEnabled = remainingLiveActivityEnabled
         self.remainingLiveActivityKeepWhenZeroEnabled =
             remainingLiveActivityKeepWhenZeroEnabled
+        self.remainingDynamicIslandDisplay = remainingDynamicIslandDisplay
+        self.pomodoroDynamicIslandDisplay = pomodoroDynamicIslandDisplay
+        self.startedEntryDynamicIslandDisplay =
+            startedEntryDynamicIslandDisplay
+        self.dynamicIslandPriorityMode = dynamicIslandPriorityMode
+        self.liveActivityShowsTaskNames = liveActivityShowsTaskNames
         self.updatedAt = updatedAt
     }
 
@@ -62,6 +120,11 @@ struct PomodoroSettings: Codable, Equatable {
         case liveActivityEnabled
         case remainingLiveActivityEnabled
         case remainingLiveActivityKeepWhenZeroEnabled
+        case remainingDynamicIslandDisplay
+        case pomodoroDynamicIslandDisplay
+        case startedEntryDynamicIslandDisplay
+        case dynamicIslandPriorityMode
+        case liveActivityShowsTaskNames
         case updatedAt
     }
 
@@ -94,6 +157,28 @@ struct PomodoroSettings: Codable, Equatable {
                 Bool.self,
                 forKey: .remainingLiveActivityKeepWhenZeroEnabled
             ) ?? remainingLiveActivityEnabled
+        // Absent in older settings/backups, and decoded through the
+        // raw string so an unknown future value falls back to the
+        // default instead of failing the whole settings decode.
+        remainingDynamicIslandDisplay = try container.decodeIfPresent(
+            String.self, forKey: .remainingDynamicIslandDisplay
+        ).flatMap(RemainingDynamicIslandDisplay.init(rawValue:))
+            ?? .nextTaskAndCount
+        pomodoroDynamicIslandDisplay = try container.decodeIfPresent(
+            String.self, forKey: .pomodoroDynamicIslandDisplay
+        ).flatMap(PomodoroDynamicIslandDisplay.init(rawValue:))
+            ?? .characterAndTime
+        startedEntryDynamicIslandDisplay = try container.decodeIfPresent(
+            String.self, forKey: .startedEntryDynamicIslandDisplay
+        ).flatMap(StartedEntryDynamicIslandDisplay.init(rawValue:))
+            ?? .characterAndTime
+        dynamicIslandPriorityMode = try container.decodeIfPresent(
+            String.self, forKey: .dynamicIslandPriorityMode
+        ).flatMap(DynamicIslandPriorityMode.init(rawValue:))
+            ?? .automatic
+        liveActivityShowsTaskNames = try container.decodeIfPresent(
+            Bool.self, forKey: .liveActivityShowsTaskNames
+        ) ?? true
         updatedAt = try container.decodeIfPresent(Date.self, forKey: .updatedAt)
     }
 
@@ -125,6 +210,26 @@ struct PomodoroSettings: Codable, Equatable {
             remainingLiveActivityKeepWhenZeroEnabled,
             forKey: .remainingLiveActivityKeepWhenZeroEnabled
         )
+        try container.encode(
+            remainingDynamicIslandDisplay,
+            forKey: .remainingDynamicIslandDisplay
+        )
+        try container.encode(
+            pomodoroDynamicIslandDisplay,
+            forKey: .pomodoroDynamicIslandDisplay
+        )
+        try container.encode(
+            startedEntryDynamicIslandDisplay,
+            forKey: .startedEntryDynamicIslandDisplay
+        )
+        try container.encode(
+            dynamicIslandPriorityMode,
+            forKey: .dynamicIslandPriorityMode
+        )
+        try container.encode(
+            liveActivityShowsTaskNames,
+            forKey: .liveActivityShowsTaskNames
+        )
         try container.encodeIfPresent(updatedAt, forKey: .updatedAt)
     }
 
@@ -147,6 +252,12 @@ struct PomodoroSettings: Codable, Equatable {
             remainingLiveActivityEnabled: remainingLiveActivityEnabled,
             remainingLiveActivityKeepWhenZeroEnabled:
                 remainingLiveActivityKeepWhenZeroEnabled,
+            remainingDynamicIslandDisplay: remainingDynamicIslandDisplay,
+            pomodoroDynamicIslandDisplay: pomodoroDynamicIslandDisplay,
+            startedEntryDynamicIslandDisplay:
+                startedEntryDynamicIslandDisplay,
+            dynamicIslandPriorityMode: dynamicIslandPriorityMode,
+            liveActivityShowsTaskNames: liveActivityShowsTaskNames,
             updatedAt: updatedAt
         )
     }

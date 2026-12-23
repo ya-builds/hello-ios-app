@@ -7,7 +7,10 @@ import WidgetKit
 /// One started site/task shown as its own Live Activity. Several
 /// entries can be started at once; each gets a separate activity so
 /// its title, elapsed time and buttons stay attached to that entry.
-/// iOS decides which one is prominent in Dynamic Island.
+/// Dynamic Island prominence follows
+/// `LiveActivityDynamicIslandPriority`: the newest started entry
+/// leads its kind, behind an active Pomodoro unless started
+/// entries are prioritised in settings.
 struct StartedEntryLiveActivityAttributes: ActivityAttributes {
     /// "site-<uuid>" or "task-<uuid>".
     var entryID: String
@@ -28,6 +31,18 @@ struct StartedEntryLiveActivityAttributes: ActivityAttributes {
         var backgroundHex: [String]
         /// Optional so activities started by an older version decode.
         var photo: SurfacePhotoSettings? = nil
+        /// Optional so activities started by an older version decode;
+        /// absent means the default compact Dynamic Island display.
+        var dynamicIslandDisplayRaw: String? = nil
+        /// Optional so activities started by an older version decode;
+        /// absent means names are shown.
+        var showsTaskNames: Bool? = nil
+
+        var dynamicIslandDisplay: StartedEntryDynamicIslandDisplay {
+            StartedEntryDynamicIslandDisplay(
+                rawValue: dynamicIslandDisplayRaw ?? ""
+            ) ?? .characterAndTime
+        }
 
         var estimateEndsAt: Date? {
             guard let estimateMinutes, estimateMinutes > 0 else { return nil }
@@ -106,6 +121,11 @@ struct StartedEntryLiveActivityIntent: LiveActivityIntent {
 actor StartedEntryLiveActivityManager {
     static let shared = StartedEntryLiveActivityManager()
 
+    /// Last relevance applied per entry, so a priority-mode change
+    /// re-asserts existing activities even when their content is
+    /// unchanged, while repeated unchanged syncs stay quiet.
+    private var lastAppliedRelevanceByEntryID: [String: Double] = [:]
+
     private init() {}
 
     static func sync(
@@ -156,16 +176,41 @@ actor StartedEntryLiveActivityManager {
     }
 
     func end(entryID: String) async {
-        for activity in Activity<StartedEntryLiveActivityAttributes>.activities
-        where activity.attributes.entryID == entryID {
+        await LiveActivitySyncGate.shared.acquire()
+        await endWhileLocked(entryID: entryID)
+        await LiveActivitySyncGate.shared.release()
+    }
+
+    private func endWhileLocked(entryID: String) async {
+        let matching = Activity<StartedEntryLiveActivityAttributes>.activities
+            .filter { $0.attributes.entryID == entryID }
+        for activity in matching {
             await activity.end(
                 ActivityContent(state: activity.content.state, staleDate: nil),
                 dismissalPolicy: .immediate
             )
         }
+        lastAppliedRelevanceByEntryID[entryID] = nil
+        if !matching.isEmpty {
+            await LiveActivityDynamicIslandPriority.refreshAllWhileLocked()
+        }
     }
 
     private func syncNow(
+        items: [StartedEntryLiveActivityItem],
+        enabled: Bool,
+        displayContext: PomodoroLiveActivityDisplayContext?
+    ) async {
+        await LiveActivitySyncGate.shared.acquire()
+        await syncNowWhileLocked(
+            items: items,
+            enabled: enabled,
+            displayContext: displayContext
+        )
+        await LiveActivitySyncGate.shared.release()
+    }
+
+    private func syncNowWhileLocked(
         items: [StartedEntryLiveActivityItem],
         enabled: Bool,
         displayContext: PomodoroLiveActivityDisplayContext?
@@ -178,18 +223,44 @@ actor StartedEntryLiveActivityManager {
                     dismissalPolicy: .immediate
                 )
             }
+            lastAppliedRelevanceByEntryID = [:]
+            if !activities.isEmpty {
+                await LiveActivityDynamicIslandPriority.refreshAllWhileLocked()
+            }
             return
         }
 
+        var changed = false
         let wantedIDs = Set(items.map(\.entryID))
         for activity in activities where !wantedIDs.contains(activity.attributes.entryID) {
             await activity.end(
                 ActivityContent(state: activity.content.state, staleDate: nil),
                 dismissalPolicy: .immediate
             )
+            lastAppliedRelevanceByEntryID[activity.attributes.entryID] = nil
+            changed = true
         }
-        for item in items {
-            await upsertNow(item: item, enabled: true, displayContext: displayContext)
+        // Newest first, so the most recently started entry leads
+        // this kind in Dynamic Island.
+        let ordered = items.sorted {
+            if $0.startedAt != $1.startedAt {
+                return $0.startedAt > $1.startedAt
+            }
+            return $0.entryID < $1.entryID
+        }
+        let mode = PomodoroStore.loadSettings().dynamicIslandPriorityMode
+        for (rank, item) in ordered.enumerated() {
+            let itemChanged = await upsertWhileLocked(
+                item: item,
+                enabled: true,
+                displayContext: displayContext,
+                relevanceScore: LiveActivityDynamicIslandPriority
+                    .startedScore(mode: mode, rank: rank)
+            )
+            changed = changed || itemChanged
+        }
+        if changed {
+            await LiveActivityDynamicIslandPriority.refreshAllWhileLocked()
         }
     }
 
@@ -198,11 +269,46 @@ actor StartedEntryLiveActivityManager {
         enabled: Bool,
         displayContext: PomodoroLiveActivityDisplayContext?
     ) async {
+        await LiveActivitySyncGate.shared.acquire()
+        // Rank against the entries already shown, so a widget
+        // start lands in the right place before the app reconciles
+        // the full started list.
+        let mode = PomodoroStore.loadSettings().dynamicIslandPriorityMode
+        let others = Activity<StartedEntryLiveActivityAttributes>.activities
+            .filter { $0.attributes.entryID != item.entryID }
+        let rank = others.filter {
+            $0.content.state.startedAt > item.startedAt
+                || ($0.content.state.startedAt == item.startedAt
+                    && $0.attributes.entryID < item.entryID)
+        }.count
+        let changed = await upsertWhileLocked(
+            item: item,
+            enabled: enabled,
+            displayContext: displayContext,
+            relevanceScore: LiveActivityDynamicIslandPriority
+                .startedScore(mode: mode, rank: rank)
+        )
+        if changed {
+            await LiveActivityDynamicIslandPriority.refreshAllWhileLocked()
+        }
+        await LiveActivitySyncGate.shared.release()
+    }
+
+    /// Returns whether an activity was created, updated or ended.
+    private func upsertWhileLocked(
+        item: StartedEntryLiveActivityItem,
+        enabled: Bool,
+        displayContext: PomodoroLiveActivityDisplayContext?,
+        relevanceScore: Double
+    ) async -> Bool {
         guard enabled else {
-            await end(entryID: item.entryID)
-            return
+            let existed = Activity<StartedEntryLiveActivityAttributes>.activities
+                .contains { $0.attributes.entryID == item.entryID }
+            await endWhileLocked(entryID: item.entryID)
+            return existed
         }
         let context = displayContext ?? .fromSnapshot()
+        let settings = PomodoroStore.loadSettings()
         let content = StartedEntryLiveActivityAttributes.ContentState(
             title: String(item.title.prefix(160)),
             memo: String(item.memo.prefix(160)),
@@ -215,12 +321,15 @@ actor StartedEntryLiveActivityManager {
             accentHex: context.accentHex,
             inkHex: context.inkHex,
             backgroundHex: context.backgroundHex,
-            photo: context.photo
+            photo: context.photo,
+            dynamicIslandDisplayRaw: settings
+                .startedEntryDynamicIslandDisplay.rawValue,
+            showsTaskNames: settings.liveActivityShowsTaskNames
         )
         let activityContent = ActivityContent(
             state: content,
             staleDate: content.estimateEndsAt,
-            relevanceScore: 80
+            relevanceScore: relevanceScore
         )
         let existing = Activity<StartedEntryLiveActivityAttributes>.activities
             .filter { $0.attributes.entryID == item.entryID }
@@ -231,12 +340,18 @@ actor StartedEntryLiveActivityManager {
                     dismissalPolicy: .immediate
                 )
             }
-            if activity.content.state != content {
-                await activity.update(activityContent)
+            guard activity.content.state != content
+                    || lastAppliedRelevanceByEntryID[item.entryID]
+                        != relevanceScore else {
+                return false
             }
-            return
+            await activity.update(activityContent)
+            lastAppliedRelevanceByEntryID[item.entryID] = relevanceScore
+            return true
         }
-        guard ActivityAuthorizationInfo().areActivitiesEnabled else { return }
+        guard ActivityAuthorizationInfo().areActivitiesEnabled else {
+            return false
+        }
         do {
             _ = try Activity.request(
                 attributes: StartedEntryLiveActivityAttributes(
@@ -246,9 +361,13 @@ actor StartedEntryLiveActivityManager {
                 content: activityContent,
                 pushType: nil
             )
+            lastAppliedRelevanceByEntryID[item.entryID] = relevanceScore
+            return true
         } catch {
             // Starting from a widget extension may be rejected. The
             // app reconciles on launch/foreground and starts it then.
+            lastAppliedRelevanceByEntryID[item.entryID] = nil
+            return false
         }
     }
 }

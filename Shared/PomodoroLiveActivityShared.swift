@@ -23,6 +23,15 @@ struct PomodoroLiveActivityAttributes: ActivityAttributes {
         var backgroundHex: [String]
         /// Optional so activities started by an older version decode.
         var photo: SurfacePhotoSettings? = nil
+        /// Optional so activities started by an older version decode;
+        /// absent means the default compact Dynamic Island display.
+        var dynamicIslandDisplayRaw: String? = nil
+
+        var dynamicIslandDisplay: PomodoroDynamicIslandDisplay {
+            PomodoroDynamicIslandDisplay(
+                rawValue: dynamicIslandDisplayRaw ?? ""
+            ) ?? .characterAndTime
+        }
 
         var phase: PomodoroPhase {
             PomodoroPhase(rawValue: phaseRaw) ?? .idle
@@ -121,6 +130,152 @@ struct PomodoroLiveActivityDisplayContext: Equatable {
     }
 }
 
+
+/// Dynamic Island prominence. By default the kind in front
+/// follows the situation automatically: an active Pomodoro
+/// session, then the most recently started site/task, then the
+/// remaining-task list. The user can instead prioritise one kind;
+/// while that kind is not active, the automatic order decides
+/// among the kinds that are. All activities stay on the Lock
+/// Screen; relevance only decides the compact Dynamic Island
+/// presentation. The content choices (task name, character, time
+/// only, ...) are separate settings and are not changed here.
+enum LiveActivityDynamicIslandPriority {
+    private enum Kind {
+        case pomodoro
+        case startedEntry
+        case remainingTasks
+    }
+
+    /// Front-to-back kind order for a mode. A prioritised kind
+    /// moves to the front and the rest keep the automatic order,
+    /// so an inactive prioritised kind simply never appears and
+    /// the next kind in this list is shown.
+    private static func order(
+        for mode: DynamicIslandPriorityMode
+    ) -> [Kind] {
+        switch mode {
+        case .automatic, .pomodoro:
+            return [.pomodoro, .startedEntry, .remainingTasks]
+        case .startedEntry:
+            return [.startedEntry, .pomodoro, .remainingTasks]
+        case .remainingTasks:
+            return [.remainingTasks, .pomodoro, .startedEntry]
+        }
+    }
+
+    /// Score band for a kind: front, middle or back. Bands are far
+    /// enough apart that the within-kind adjustments below (paused
+    /// Pomodoro, older started entries) never cross into the next
+    /// kind's band.
+    private static func band(
+        for kind: Kind,
+        mode: DynamicIslandPriorityMode
+    ) -> Double {
+        switch order(for: mode).firstIndex(of: kind) {
+        case 0: return 100
+        case 1: return 70
+        default: return 30
+        }
+    }
+
+    static func pomodoroScore(
+        mode: DynamicIslandPriorityMode,
+        phase: PomodoroPhase,
+        isPaused: Bool
+    ) -> Double {
+        // Paused / awaiting the next phase is still an active
+        // session, only slightly less prominent than running.
+        band(for: .pomodoro, mode: mode)
+            - (phase.isRunningPhase && !isPaused ? 0 : 5)
+    }
+
+    /// Newest started entry first; older ones step down within
+    /// their band.
+    static func startedScore(
+        mode: DynamicIslandPriorityMode,
+        rank: Int
+    ) -> Double {
+        band(for: .startedEntry, mode: mode) - Double(min(rank, 19))
+    }
+
+    static func remainingScore(
+        mode: DynamicIslandPriorityMode
+    ) -> Double {
+        band(for: .remainingTasks, mode: mode)
+    }
+
+    /// Re-asserts every existing activity's relevance after one of
+    /// them starts, ends or changes, so iOS re-picks the compact
+    /// presentation instead of keeping whichever activity happened
+    /// to be updated last. Callers must hold `LiveActivitySyncGate`.
+    static func refreshAllWhileLocked() async {
+        let mode = PomodoroStore.loadSettings().dynamicIslandPriorityMode
+        for activity in Activity<PomodoroLiveActivityAttributes>.activities {
+            let state = activity.content.state
+            await activity.update(ActivityContent(
+                state: state,
+                staleDate: activity.content.staleDate,
+                relevanceScore: pomodoroScore(
+                    mode: mode,
+                    phase: state.phase,
+                    isPaused: state.isPaused
+                )
+            ))
+        }
+        let started = Activity<StartedEntryLiveActivityAttributes>.activities
+            .sorted {
+                if $0.content.state.startedAt != $1.content.state.startedAt {
+                    return $0.content.state.startedAt > $1.content.state.startedAt
+                }
+                return $0.attributes.entryID < $1.attributes.entryID
+            }
+        for (rank, activity) in started.enumerated() {
+            await activity.update(ActivityContent(
+                state: activity.content.state,
+                staleDate: activity.content.staleDate,
+                relevanceScore: startedScore(mode: mode, rank: rank)
+            ))
+        }
+        for activity in Activity<RemainingLiveActivityAttributes>.activities {
+            await activity.update(ActivityContent(
+                state: activity.content.state,
+                staleDate: activity.content.staleDate,
+                relevanceScore: remainingScore(mode: mode)
+            ))
+        }
+    }
+}
+
+/// Serialises Live Activity reconciliation across the three
+/// managers in this process, so a start/end transition and the
+/// relevance refresh that follows it cannot interleave with
+/// another manager's update and resurrect stale content.
+actor LiveActivitySyncGate {
+    static let shared = LiveActivitySyncGate()
+
+    private var isLocked = false
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+
+    private init() {}
+
+    func acquire() async {
+        if !isLocked {
+            isLocked = true
+            return
+        }
+        await withCheckedContinuation { waiters.append($0) }
+    }
+
+    func release() {
+        if waiters.isEmpty {
+            isLocked = false
+        } else {
+            waiters.removeFirst().resume()
+        }
+    }
+}
+
 /// Starts, updates and ends the single Pomodoro Live Activity.
 ///
 /// The countdown itself is rendered by iOS from `endsAt`, so this
@@ -133,6 +288,7 @@ actor PomodoroLiveActivityManager {
 
     private var lastAppliedContent: PomodoroLiveActivityAttributes.ContentState?
     private var lastAppliedEnabled: Bool?
+    private var lastAppliedRelevanceScore: Double?
     private var lastAppliedStateUpdatedAt: Date?
 
     private init() {}
@@ -185,6 +341,20 @@ actor PomodoroLiveActivityManager {
         settings: PomodoroSettings,
         displayContext: PomodoroLiveActivityDisplayContext?
     ) async {
+        await LiveActivitySyncGate.shared.acquire()
+        await syncNowWhileLocked(
+            state: state,
+            settings: settings,
+            displayContext: displayContext
+        )
+        await LiveActivitySyncGate.shared.release()
+    }
+
+    private func syncNowWhileLocked(
+        state: PomodoroState,
+        settings: PomodoroSettings,
+        displayContext: PomodoroLiveActivityDisplayContext?
+    ) async {
         // Fire-and-forget sync tasks can be scheduled out of order.
         // Never let an older idle/ended state end a newer session.
         if let lastAppliedStateUpdatedAt,
@@ -197,11 +367,17 @@ actor PomodoroLiveActivityManager {
         guard settings.pomodoroLiveActivityEnabled, state.phase != .idle else {
             lastAppliedContent = nil
             lastAppliedEnabled = settings.pomodoroLiveActivityEnabled
+            lastAppliedRelevanceScore = nil
             for activity in activities {
                 await activity.end(
                     ActivityContent(state: activity.content.state, staleDate: nil),
                     dismissalPolicy: .immediate
                 )
+            }
+            if !activities.isEmpty {
+                // Pomodoro ended: the next kind in the current
+                // priority order moves to the front automatically.
+                await LiveActivityDynamicIslandPriority.refreshAllWhileLocked()
             }
             return
         }
@@ -220,15 +396,22 @@ actor PomodoroLiveActivityManager {
             accentHex: context.accentHex,
             inkHex: context.inkHex,
             backgroundHex: context.backgroundHex,
-            photo: context.photo
+            photo: context.photo,
+            dynamicIslandDisplayRaw:
+                settings.pomodoroDynamicIslandDisplay.rawValue
         )
         let staleDate = state.phase.isRunningPhase && !state.isPaused
             ? state.endsAt
             : nil
+        let relevanceScore = LiveActivityDynamicIslandPriority.pomodoroScore(
+            mode: settings.dynamicIslandPriorityMode,
+            phase: state.phase,
+            isPaused: state.isPaused
+        )
         let activityContent = ActivityContent(
             state: content,
             staleDate: staleDate,
-            relevanceScore: state.phase.isRunningPhase && !state.isPaused ? 100 : 50
+            relevanceScore: relevanceScore
         )
 
         if let activity = activities.first {
@@ -241,18 +424,23 @@ actor PomodoroLiveActivityManager {
             }
             guard lastAppliedEnabled != true
                     || lastAppliedContent != content
+                    || lastAppliedRelevanceScore != relevanceScore
                     || activity.content.state != content else {
                 return
             }
             await activity.update(activityContent)
             lastAppliedContent = content
             lastAppliedEnabled = true
+            lastAppliedRelevanceScore = relevanceScore
+            await LiveActivityDynamicIslandPriority.refreshAllWhileLocked()
             return
         }
 
         guard ActivityAuthorizationInfo().areActivitiesEnabled else {
             lastAppliedContent = nil
             lastAppliedEnabled = true
+            lastAppliedRelevanceScore = nil
+            await LiveActivityDynamicIslandPriority.refreshAllWhileLocked()
             return
         }
 
@@ -264,13 +452,16 @@ actor PomodoroLiveActivityManager {
             )
             lastAppliedContent = content
             lastAppliedEnabled = true
+            lastAppliedRelevanceScore = relevanceScore
         } catch {
             // A widget extension may not be allowed to start the
             // activity. Leave lastAppliedContent unset so opening the
             // app retries with the same Pomodoro state.
             lastAppliedContent = nil
             lastAppliedEnabled = true
+            lastAppliedRelevanceScore = nil
         }
+        await LiveActivityDynamicIslandPriority.refreshAllWhileLocked()
     }
 }
 #endif
