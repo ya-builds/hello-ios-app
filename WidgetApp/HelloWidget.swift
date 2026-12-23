@@ -511,19 +511,26 @@ struct HelloWidgetView: View {
                 }
             }
             .padding(family == .systemLarge ? 14 : 10)
+            // Medium shows three full rows, so reserve a strip on the
+            // trailing side for the character instead of overlaying it
+            // on the third row's buttons.
+            .padding(.trailing,
+                     family != .systemLarge && config.showCharacter && !entries.isEmpty && !config.tagDeleted
+                     ? 48 : 0)
 
             if config.showCharacter, !entries.isEmpty, !config.tagDeleted {
                 WidgetCharacterFace(characterID: entry.snapshot?.characterID ?? "bear",
-                                    sleeping: false, size: family == .systemLarge ? 66 : 40,
+                                    sleeping: false, size: family == .systemLarge ? 66 : 52,
                                     accent: Color(hex: theme.accentHex))
                     .padding(.trailing, 2)
                     .opacity(0.95)
+                    .allowsHitTesting(false)
             }
         }
     }
 
     private func homeRow(item: PhoneWidgetEntry, day: PhoneWidgetDay?) -> some View {
-        HStack(spacing: 8) {
+        HStack(spacing: family == .systemLarge ? 8 : 6) {
             VStack(alignment: .leading, spacing: 1) {
                 Text(item.title)
                     .font(.subheadline.weight(.semibold))
@@ -553,8 +560,11 @@ struct HelloWidgetView: View {
                 actionButton(item: item, day: day, action: "skip")
             }
         }
-        .padding(.horizontal, 10)
+        .padding(.horizontal, family == .systemLarge ? 10 : 8)
         .padding(.vertical, family == .systemLarge ? 7 : 3)
+        // Medium: give each of the three rows a little more height
+        // while keeping the character strip clear of the buttons.
+        .frame(height: family == .systemLarge ? nil : 42)
         .background(Color.white.opacity(0.88), in: RoundedRectangle(cornerRadius: 14))
     }
 

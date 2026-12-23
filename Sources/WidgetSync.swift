@@ -343,17 +343,23 @@ struct PhoneWidgetSettingsSection: View {
                         }
                         .padding(.horizontal, 10)
                         .padding(.vertical, 3)
+                        // Match the medium widget's row height.
+                        .frame(height: 42)
                         .background(Color.white.opacity(0.88), in: RoundedRectangle(cornerRadius: 14))
                     }
                 }
             }
             .padding(12)
+            // Match the medium widget: keep a strip on the trailing side
+            // for the character so it never covers the third row.
+            .padding(.trailing, showCharacter && !previewEntries.isEmpty ? 48 : 0)
             if showCharacter, !previewEntries.isEmpty {
                 CharacterPortrait(themeColor: Color(hex: theme.accentHex), happy: true,
                                   accessory: "season", sleeping: false,
-                                  character: characterID, size: 40)
+                                  character: characterID, size: 52)
                     .padding(.trailing, 4)
                     .opacity(0.95)
+                    .allowsHitTesting(false)
             }
         }
         .frame(height: 168)

@@ -3049,14 +3049,6 @@ struct ContentView: View {
                  ? "バッジ件数と「今日は済み」の対象です。任意サイトは入りません。曜日ごとの対象はタグタブで設定できます。"
                  : "タグタブで曜日ごとの対象を設定しているため、そちらが優先されます。標準に戻すにはタグタブで曜日設定をやめてください。")
         }
-        Section("Apple Watch") {
-            Picker("表示範囲", selection: $watchScopeRaw) {
-                Text("残り全部").tag("all")
-                Text("今日の対象だけ").tag("today")
-            }
-            .tint(.primary)
-            Toggle("任意サイトを含める", isOn: $watchIncludeOptional)
-        }
         PhoneWidgetSettingsSection(
             tags: store.categories,
             tag: $widgetTag, scope: $widgetScopeRaw,
@@ -3074,6 +3066,14 @@ struct ContentView: View {
             widgetPhoto: widgetPhotoBinding,
             liveActivityPhoto: liveActivityPhotoBinding
         ) { publishWidgetSnapshot() } onPhotoChange: { refreshNotifications() }
+        Section("Apple Watch") {
+            Picker("表示範囲", selection: $watchScopeRaw) {
+                Text("残り全部").tag("all")
+                Text("今日の対象だけ").tag("today")
+            }
+            .tint(.primary)
+            Toggle("任意サイトを含める", isOn: $watchIncludeOptional)
+        }
         NovelSettingsSection()
     }
     }
@@ -6214,6 +6214,7 @@ struct ShareSheet: UIViewControllerRepresentable {
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("6.49", ["ウィジェットを見直しました。"]),
         ("6.48", ["共有を見直しました。"]),
         ("6.47", ["設定画面を見直しました。"]),
         ("6.46", ["ポモドーロと共有を見直しました。"]),
