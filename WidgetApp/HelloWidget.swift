@@ -527,11 +527,8 @@ struct HelloWidgetView: View {
                     }
                     .frame(maxHeight: .infinity)
                 } else {
-                    ForEach(Array(entries.prefix(limit).enumerated()), id: \.element.id) { index, item in
+                    ForEach(Array(entries.prefix(limit)), id: \.id) { item in
                         homeRow(item: item, day: day)
-                            // Only the bottom row shares space with the
-                            // character; rows above use the full width.
-                            .padding(.leading, mediumCharacter && index == 2 ? 44 : 0)
                     }
                     if family == .systemLarge {
                         Spacer(minLength: 0)
@@ -541,13 +538,16 @@ struct HelloWidgetView: View {
             .padding(family == .systemLarge ? 14 : 10)
 
             if mediumCharacter {
+                // Very small, tucked into the bottom-right corner so
+                // every row keeps the full width.
                 WidgetCharacterFace(characterID: entry.snapshot?.characterID ?? "bear",
-                                    sleeping: false, size: 38,
+                                    sleeping: false, size: 20,
                                     accent: Color(hex: theme.accentHex))
                     .opacity(0.95)
                     .allowsHitTesting(false)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomLeading)
-                    .padding(10)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
+                    .padding(.trailing, 3)
+                    .padding(.bottom, 3)
             }
 
             if family == .systemLarge, config.showCharacter, !entries.isEmpty, !config.tagDeleted {
