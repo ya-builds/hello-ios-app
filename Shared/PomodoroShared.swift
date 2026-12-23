@@ -229,8 +229,8 @@ enum PomodoroStore {
     static func schedulePhaseEndNotification(for state: PomodoroState) {
         #if os(iOS)
         let center = UNUserNotificationCenter.current()
-        if defaults?.object(forKey: "notification.enabled.v1") != nil,
-           defaults?.bool(forKey: "notification.enabled.v1") != true {
+        if defaults.object(forKey: "notification.enabled.v1") != nil,
+           defaults.bool(forKey: "notification.enabled.v1") != true {
             center.removePendingNotificationRequests(withIdentifiers: ["pomodoro.phaseEnd"])
             return
         }

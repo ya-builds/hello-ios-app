@@ -59,7 +59,7 @@ final class WatchStore: NSObject, ObservableObject {
         super.init()
         snapshot = WatchSharedStore.loadSnapshot()
         actedEntryIDs = Set(WatchSharedStore.loadActedEntries().keys)
-        startedEntryIDs = Set(WatchSharedStore.loadStartedEntries().map(\.id))
+        startedEntryIDs = Set(WatchSharedStore.loadStartedEntries().keys)
         if WCSession.isSupported() {
             let session = WCSession.default
             session.delegate = self
@@ -95,7 +95,7 @@ final class WatchStore: NSObject, ObservableObject {
                                       action: action,
                                       createdAt: Date())
         if action == "start" {
-            WatchSharedStore.markStarted(entry.id, at: watchAction.createdAt)
+            WatchSharedStore.markStarted(entryID: entry.id, at: watchAction.createdAt)
             startedEntryIDs.insert(entry.id)
         } else {
             WatchSharedStore.markActed(entryID: entry.id, at: watchAction.createdAt)
@@ -121,7 +121,7 @@ final class WatchStore: NSObject, ObservableObject {
         snapshot = received
         WatchSharedStore.saveSnapshot(received)
         actedEntryIDs = Set(WatchSharedStore.loadActedEntries().keys)
-        startedEntryIDs = Set(WatchSharedStore.loadStartedEntries().map(\.id))
+        startedEntryIDs = Set(WatchSharedStore.loadStartedEntries().keys)
         WidgetCenter.shared.reloadAllTimelines()
     }
 }

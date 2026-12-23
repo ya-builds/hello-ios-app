@@ -737,6 +737,7 @@ struct HelloWidgetBundle: WidgetBundle {
 
 struct PomodoroWidgetIntent: AppIntent {
     static var title: LocalizedStringResource = "ポモドーロを操作"
+    static var isDiscoverable = false
 
     @Parameter(title: "操作")
     var action: String

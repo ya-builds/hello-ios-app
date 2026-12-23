@@ -58,7 +58,7 @@ targets:
         UISupportedInterfaceOrientations:
           - UIInterfaceOrientationPortrait
         CFBundleURLTypes:
-          - CFBundleURLName: com.example.helloapp
+          - CFBundleURLName: com.example.helloapp.RYC28XAYU4
             CFBundleURLSchemes:
               - mainichi-chotto
         CFBundleIcons:
@@ -139,7 +139,7 @@ targets:
           - group.com.example.helloapp.widget
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: com.example.helloapp
+        PRODUCT_BUNDLE_IDENTIFIER: com.example.helloapp.RYC28XAYU4
         TARGETED_DEVICE_FAMILY: "1,2"
         SWIFT_VERSION: "5.0"
         MARKETING_VERSION: "6.35"
@@ -172,7 +172,7 @@ targets:
         CFBundleVersion: "132"
         CFBundleIconName: AppIcon
         WKApplication: true
-        WKCompanionAppBundleIdentifier: com.example.helloapp
+        WKCompanionAppBundleIdentifier: com.example.helloapp.RYC28XAYU4
     entitlements:
       path: WatchApp/HelloWatch.entitlements
       properties:
@@ -180,7 +180,7 @@ targets:
           - group.com.example.helloapp.watch
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: com.example.helloapp.watchkitapp
+        PRODUCT_BUNDLE_IDENTIFIER: com.example.helloapp.RYC28XAYU4.watchkitapp
         TARGETED_DEVICE_FAMILY: "4"
         SWIFT_VERSION: "5.0"
         MARKETING_VERSION: "6.35"
@@ -210,7 +210,7 @@ targets:
           - group.com.example.helloapp.watch
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: com.example.helloapp.watchkitapp.widget
+        PRODUCT_BUNDLE_IDENTIFIER: com.example.helloapp.RYC28XAYU4.watchkitapp.widget
         TARGETED_DEVICE_FAMILY: "4"
         SWIFT_VERSION: "5.0"
         MARKETING_VERSION: "6.35"
@@ -238,7 +238,7 @@ targets:
           - group.com.example.helloapp.widget
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: com.example.helloapp.widget
+        PRODUCT_BUNDLE_IDENTIFIER: com.example.helloapp.RYC28XAYU4.widget
         TARGETED_DEVICE_FAMILY: "1,2"
         SWIFT_VERSION: "5.0"
         MARKETING_VERSION: "6.35"

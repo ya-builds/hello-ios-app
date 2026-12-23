@@ -2435,7 +2435,7 @@ struct ContentView: View {
     /// then capped to whatever capacity remains.
     private func refreshNotifications(requestPermission: Bool = false, firstLaunch: Bool = false) {
         UserDefaults(suiteName: "group.com.example.helloapp.widget")?
-            .set(notificationStore.settings.enabled, forKey: "notification.enabled.v1")
+            .set(notificationStore.masterEnabled, forKey: "notification.enabled.v1")
         PomodoroStore.schedulePhaseEndNotification(for: PomodoroStore.loadEffectiveState())
         publishWatchSnapshot()
         publishWidgetSnapshot()
@@ -3981,7 +3981,7 @@ struct ContentView: View {
                         Button {
                             open(item)
                         } label: {
-                            LinkRow(item: item, isChecking: browserSession.checkingIDs.contains(item.id), isSimple: displayMode == .simple, timingLabel: timingLabel(for: item), tagColors: store.tagColors, novelDifference: novelStore.unreadDifference(item), novelProgressText: novelStore.episodeProgressText(item), onStart: canStart(item) ? { startSite(item) } : nil) { requestCheck(item) }
+                            LinkRow(item: item, isChecking: browserSession.checkingIDs.contains(item.id), isSimple: displayMode == .simple, timingLabel: timingLabel(for: item), tagColors: store.tagColors, novelDifference: novelStore.unreadDifference(item), novelProgressText: novelStore.episodeProgressText(item), onStart: startAction(for: item)) { requestCheck(item) }
                         }
                         .contextMenu { itemMenu(item) }
                         .swipeActions(edge: .leading, allowsFullSwipe: true) {
@@ -4086,7 +4086,7 @@ struct ContentView: View {
                             Button {
                                 open(item)
                             } label: {
-                                LinkCard(item: item, isChecking: browserSession.checkingIDs.contains(item.id), isSimple: false, timingLabel: timingLabel(for: item), tagColors: store.tagColors, novelDifference: novelStore.unreadDifference(item), novelProgressText: novelStore.episodeProgressText(item), onStart: canStart(item) ? { startSite(item) } : nil) { requestCheck(item) }
+                                LinkCard(item: item, isChecking: browserSession.checkingIDs.contains(item.id), isSimple: false, timingLabel: timingLabel(for: item), tagColors: store.tagColors, novelDifference: novelStore.unreadDifference(item), novelProgressText: novelStore.episodeProgressText(item), onStart: startAction(for: item)) { requestCheck(item) }
                             }
                             .offset(x: cardDragOffsets[item.id] ?? 0)
                             .simultaneousGesture(
@@ -4172,6 +4172,11 @@ struct ContentView: View {
     private func canStart(_ item: LinkItem) -> Bool {
         (item.hasStartTime || item.estimateMinutes != nil)
             && !item.isDoneToday && !item.isSkippedToday && !item.isStartedToday
+    }
+
+    private func startAction(for item: LinkItem) -> (() -> Void)? {
+        guard canStart(item) else { return nil }
+        return { startSite(item) }
     }
 
     private func startSite(_ item: LinkItem) {
