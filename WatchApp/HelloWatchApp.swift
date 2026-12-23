@@ -1,9 +1,11 @@
 import SwiftUI
 import WatchConnectivity
 import WidgetKit
+import WatchKit
 
 @main
 struct HelloWatchApp: App {
+    @WKApplicationDelegateAdaptor(WatchBackgroundDelegate.self) private var backgroundDelegate
     @StateObject private var store = WatchStore()
 
     var body: some Scene {
@@ -11,6 +13,35 @@ struct HelloWatchApp: App {
             WatchContentView()
                 .environmentObject(store)
         }
+    }
+}
+
+/// Completes WatchConnectivity background tasks. A complication-priority
+/// transfer can wake the Watch app while it is not in the foreground; the
+/// snapshot itself is handled by WatchStore's WCSession delegate, and the
+/// system task must still be completed so the background budget is not
+/// held open.
+final class WatchBackgroundDelegate: NSObject, WKApplicationDelegate {
+    private var pendingTasks: [WKRefreshBackgroundTask] = []
+
+    func handle(_ backgroundTasks: Set<WKRefreshBackgroundTask>) {
+        pendingTasks.append(contentsOf: backgroundTasks)
+        completeTasksIfReady()
+    }
+
+    private func completeTasksIfReady(attempt: Int = 0) {
+        let session = WCSession.default
+        guard !WCSession.isSupported()
+                || session.activationState == .activated && !session.hasContentPending
+                || attempt >= 10 else {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in
+                self?.completeTasksIfReady(attempt: attempt + 1)
+            }
+            return
+        }
+        let tasks = pendingTasks
+        pendingTasks.removeAll()
+        tasks.forEach { $0.setTaskCompletedWithSnapshot(false) }
     }
 }
 

@@ -92,6 +92,15 @@ struct RemainingNotificationRule: Identifiable, Codable, Equatable {
     }
 }
 
+struct RemainingNotificationChainState: Codable, Equatable {
+    var lastRemaining: Bool
+    var lastObservedAt: Date
+    var started: Bool
+    var checksUsed: Int
+    var revivalUsed: Bool
+    var revivalStartAt: Date? = nil
+}
+
 struct RemainingNotificationSettings: Codable, Equatable {
     var masterEnabled: Bool
     var snoozeMinutes: Int
@@ -102,6 +111,9 @@ struct RemainingNotificationSettings: Codable, Equatable {
     /// Until-stopped rules stopped from a notification.
     var stoppedRuleIDs: [String]
     var didRequestFirstLaunchPermission: Bool
+    /// Observation state for revival after remaining items return from
+    /// zero. Optional so settings saved by older versions still decode.
+    var chainStates: [String: RemainingNotificationChainState]? = nil
 
     static let storageKey = "pocketLink.remainingNotifications.v1"
     static let existedBeforeFeatureKey = "pocketLink.remainingNotifications.existedBeforeFeature"
@@ -255,6 +267,43 @@ final class RemainingNotificationStore: ObservableObject {
         settings.snoozeMinutes = minutes
     }
 
+    /// Replaces notification settings from a backup. Manual-stop and
+    /// chain-observation state are processing state, so they are not
+    /// imported; the first-launch permission flag stays local as well.
+    func replaceSettingsFromBackup(_ backup: RemainingNotificationSettings) {
+        var updated = backup
+        updated.stoppedChains = [:]
+        updated.stoppedRuleIDs = []
+        updated.chainStates = nil
+        updated.didRequestFirstLaunchPermission = settings.didRequestFirstLaunchPermission
+        settings = updated
+    }
+
+    /// Appends imported rules, skipping only rules that are exactly the
+    /// same apart from their ID. Returns how many were added.
+    @discardableResult
+    func appendImportedRules(_ imported: [RemainingNotificationRule]) -> Int {
+        var updated = settings
+        var added = 0
+        for rule in imported {
+            let duplicate = updated.rules.contains { existing in
+                var a = existing
+                var b = rule
+                a.id = b.id
+                return a == b
+            }
+            guard !duplicate else { continue }
+            var copy = rule
+            copy.id = UUID()
+            updated.rules.append(copy)
+            added += 1
+        }
+        if added > 0 {
+            settings = updated
+        }
+        return added
+    }
+
     func upsertRule(_ rule: RemainingNotificationRule) {
         var updated = settings
         if let index = updated.rules.firstIndex(where: { $0.id == rule.id }) {
@@ -276,6 +325,9 @@ final class RemainingNotificationStore: ObservableObject {
             $0.key != ruleID && !$0.key.hasPrefix("\(ruleID)|")
         }
         settings.stoppedRuleIDs.removeAll { $0 == ruleID }
+        settings.chainStates = settings.chainStates?.filter {
+            !$0.key.hasPrefix("\(ruleID)|")
+        }
     }
 
     func deleteRule(_ rule: RemainingNotificationRule) {
@@ -388,6 +440,8 @@ final class RemainingNotificationStore: ObservableObject {
         let regularBudget = max(0, budget - preservedSnoozes.count)
         guard regularBudget > 0 else { return preservedSnoozes.count }
 
+        let chainDecisions = updateChainStates(context: context, now: now)
+
         // Allocation groups: one group per remaining rule, and one group per
         // task definition for a task-tag rule, so a single task cannot fill
         // the whole reservation budget with its repeats.
@@ -395,9 +449,9 @@ final class RemainingNotificationStore: ObservableObject {
             .filter { $0.isEnabled && !settings.stoppedRuleIDs.contains($0.id.uuidString) }
             .flatMap { rule -> [[Candidate]] in
                 if isTaskRule(rule, context: context) {
-                    return taskCandidateGroups(for: rule, context: context, now: now, limit: regularBudget)
+                    return taskCandidateGroups(for: rule, context: context, now: now, limit: regularBudget, decisions: chainDecisions)
                 }
-                let candidates = remainingCandidates(for: rule, context: context, now: now, limit: regularBudget)
+                let candidates = remainingCandidates(for: rule, context: context, now: now, limit: regularBudget, decisions: chainDecisions)
                 return candidates.isEmpty ? [] : [candidates]
             }
         let selected = allocate(groups: candidateGroups, budget: regularBudget, now: now)
@@ -582,10 +636,300 @@ final class RemainingNotificationStore: ObservableObject {
         return selected.sorted { $0.date < $1.date }
     }
 
+
+    struct ChainDecision {
+        var checksUsed: Int
+        var immediateDate: Date?
+        var scheduleStart: Date?
+    }
+
+    private struct ChainInfo {
+        var key: String
+        var groupKey: String
+        var rule: RemainingNotificationRule
+        var chainStart: Date
+        var boundary: Date
+        var remaining: Bool
+        var pastCheckpointCount: Int
+        var lastPastCheckpoint: Date?
+        var nextCheckpoint: Date?
+        var revivalEligible: Bool
+        var started: Bool
+        var checksUsed: Int
+    }
+
+    private static func chainStateKey(rule: RemainingNotificationRule, logicalDay: Date, chainStart: Date) -> String {
+        "\(rule.id.uuidString)|day|\(Int(logicalDay.timeIntervalSince1970))|\(Int(chainStart.timeIntervalSince1970))"
+    }
+
+    private static func taskChainStateKey(rule: RemainingNotificationRule, definitionID: UUID, scheduledDay: Date, chainStart: Date) -> String {
+        "\(rule.id.uuidString)|task|\(definitionID.uuidString)|\(Int(scheduledDay.timeIntervalSince1970))|\(Int(chainStart.timeIntervalSince1970))"
+    }
+
+    /// Checkpoint arithmetic for one chain. The maximum count means
+    /// "how many checkpoints after the chain starts", so this only
+    /// reports which checkpoints have passed; the caller decides whether
+    /// they count (they do not when nothing remained at the time).
+    private func checkpointInfo(rule: RemainingNotificationRule,
+                                chainStart: Date,
+                                boundary: Date,
+                                now: Date) -> (pastCount: Int, lastPast: Date?, next: Date?) {
+        let maxCount = rule.maxCount ?? Int.max
+        guard maxCount > 0, chainStart <= boundary else { return (0, nil, nil) }
+        guard let intervalMinutes = rule.intervalMinutes else {
+            return chainStart <= now ? (1, chainStart, nil) : (0, nil, chainStart)
+        }
+        let interval = TimeInterval(max(5, min(1440, intervalMinutes)) * 60)
+        if chainStart > now {
+            return (0, nil, chainStart)
+        }
+        let elapsedSteps = Int(now.timeIntervalSince(chainStart) / interval)
+        var pastCount = elapsedSteps + 1
+        if pastCount > maxCount { pastCount = maxCount }
+        let lastPast = chainStart.addingTimeInterval(TimeInterval(max(0, pastCount - 1)) * interval)
+        var next: Date?
+        if pastCount < maxCount {
+            let candidate = chainStart.addingTimeInterval(TimeInterval(elapsedSteps + 1) * interval)
+            if candidate <= boundary {
+                next = candidate
+            }
+        }
+        return (pastCount, lastPast, next)
+    }
+
+    /// Observes the current remaining state for every active chain and
+    /// decides revival behaviour:
+    ///
+    /// - Remaining returned from zero and a checkpoint remains today:
+    ///   wait for that checkpoint; earlier checkpoints that passed while
+    ///   nothing remained do not consume the maximum count.
+    /// - Remaining returned from zero and no checkpoint remains today:
+    ///   notify immediately, as a new start.
+    /// - Several rules for the same target are checkpoints of one
+    ///   another, so only one immediate revival notification is made.
+    ///
+    /// Manual stops are excluded before this point and are never revived
+    /// by remaining items returning.
+    private func updateChainStates(context: RemainingNotificationContext, now: Date) -> [String: ChainDecision] {
+        let calendar = Calendar.current
+        let boundary = DayBoundary(minutes: context.dayBoundaryMinutes)
+        let logicalToday = boundary.logicalDate(for: now)
+        let endOfLogicalToday = boundary.actualStart(
+            ofLogicalDay: calendar.date(byAdding: .day, value: 1, to: logicalToday) ?? logicalToday
+        ).addingTimeInterval(-1)
+        var states = settings.chainStates ?? [:]
+        var infos: [ChainInfo] = []
+
+        func makeInfo(key: String,
+                      groupKey: String,
+                      rule: RemainingNotificationRule,
+                      chainStart: Date,
+                      chainBoundary: Date,
+                      remaining: Bool,
+                      allRemainingCreatedAfter: (Date) -> Bool) -> ChainInfo {
+            let previous = states[key]
+            let effectiveStart = previous?.revivalStartAt ?? chainStart
+            let checkpoints = checkpointInfo(rule: rule, chainStart: effectiveStart, boundary: chainBoundary, now: now)
+            var revivalEligible = false
+            var started = false
+            var checksUsed = 0
+            if remaining {
+                if previous?.lastRemaining == false {
+                    revivalEligible = true
+                } else if previous?.started == true || previous?.revivalStartAt != nil {
+                    started = true
+                    checksUsed = max(previous?.checksUsed ?? 0, checkpoints.pastCount)
+                } else if checkpoints.pastCount > 0, let lastPast = checkpoints.lastPast {
+                    if previous?.lastRemaining == true, (previous?.lastObservedAt ?? .distantPast) <= lastPast {
+                        started = true
+                        checksUsed = checkpoints.pastCount
+                    } else if allRemainingCreatedAfter(lastPast) {
+                        revivalEligible = true
+                    } else {
+                        started = true
+                        checksUsed = checkpoints.pastCount
+                    }
+                }
+                if let maxCount = rule.maxCount {
+                    checksUsed = min(checksUsed, maxCount)
+                }
+            }
+            return ChainInfo(
+                key: key,
+                groupKey: groupKey,
+                rule: rule,
+                chainStart: chainStart,
+                boundary: chainBoundary,
+                remaining: remaining,
+                pastCheckpointCount: checkpoints.pastCount,
+                lastPastCheckpoint: checkpoints.lastPast,
+                nextCheckpoint: checkpoints.next,
+                revivalEligible: revivalEligible && previous?.revivalUsed != true,
+                started: started,
+                checksUsed: checksUsed
+            )
+        }
+
+        for rule in settings.rules where rule.isEnabled && !settings.stoppedRuleIDs.contains(rule.id.uuidString) {
+            if isTaskRule(rule, context: context), let tag = rule.tag {
+                for card in context.taskCards where card.definition.tag == tag {
+                    let scheduledDay = calendar.startOfDay(for: card.occurrence.scheduledDay)
+                    guard scheduledDay <= logicalToday,
+                          isBadgeTargetTag(tag, weekday: calendar.component(.weekday, from: scheduledDay), context: context) else {
+                        continue
+                    }
+                    let start = boundary.notificationStart(
+                        scheduledDay: scheduledDay,
+                        hour: card.definition.hour,
+                        minute: card.definition.minute
+                    )
+                    guard !isStoppedTask(
+                        rule,
+                        occurrenceID: card.occurrence.id.uuidString,
+                        definitionID: card.definition.id,
+                        scheduledDay: scheduledDay,
+                        chainStart: start
+                    ) else { continue }
+                    var chainBoundary = chainBoundaryDate(rule: rule, scheduledDay: scheduledDay, boundary: boundary)
+                    // The next occurrence of the same definition replaces
+                    // this chain, matching candidate generation.
+                    let nextStarts = context.taskDefinitions
+                        .filter { $0.id == card.definition.id }
+                        .flatMap { definition in
+                            TaskStore.occurrenceDates(
+                                for: definition,
+                                from: calendar.date(byAdding: .day, value: 1, to: scheduledDay) ?? scheduledDay,
+                                through: calendar.date(byAdding: .day, value: 400, to: logicalToday) ?? logicalToday
+                            ).map { day in
+                                boundary.notificationStart(scheduledDay: day, hour: definition.hour, minute: definition.minute)
+                            }
+                        }
+                        .filter { $0 > start }
+                    if let nextStart = nextStarts.min() {
+                        chainBoundary = min(chainBoundary, nextStart.addingTimeInterval(-1))
+                    }
+                    let createdAt = card.definition.createdAt
+                    infos.append(makeInfo(
+                        key: Self.taskChainStateKey(rule: rule, definitionID: card.definition.id, scheduledDay: scheduledDay, chainStart: start),
+                        groupKey: "task|\(tag)|\(card.definition.id.uuidString)|\(Int(scheduledDay.timeIntervalSince1970))",
+                        rule: rule,
+                        chainStart: start,
+                        chainBoundary: chainBoundary,
+                        remaining: card.isPending,
+                        allRemainingCreatedAfter: { createdAt > $0 }
+                    ))
+                }
+                // Completed/skipped occurrences above are observed as
+                // zero, so reopening one is recognised as a revival. A
+                // brand-new task is recognised by its creation time.
+                continue
+            }
+
+            // Current chain: today's chain once it has started, otherwise
+            // yesterday's until-stopped chain if it is still the active one.
+            var chains: [(logicalDay: Date, start: Date)] = []
+            for offset in -1...1 {
+                guard let logicalDay = calendar.date(byAdding: .day, value: offset, to: logicalToday),
+                      isBadgeTarget(logicalDay: logicalDay, rule: rule, context: context) else { continue }
+                chains.append((logicalDay, boundary.notificationStart(scheduledDay: logicalDay, hour: rule.hour, minute: rule.minute)))
+            }
+            chains.sort { $0.start < $1.start }
+            guard let current = chains.last(where: { $0.start <= now }) ?? chains.first(where: { $0.logicalDay == logicalToday }) else {
+                continue
+            }
+            if rule.stopMode == .sameDay, current.logicalDay < logicalToday {
+                continue
+            }
+            guard !isStopped(rule, chainStart: current.start) else { continue }
+            var chainBoundary = chainBoundaryDate(rule: rule, scheduledDay: current.logicalDay, boundary: boundary)
+            if let nextStart = chains.map(\.start).filter({ $0 > current.start }).min() {
+                chainBoundary = min(chainBoundary, nextStart.addingTimeInterval(-1))
+            }
+            let remaining = hasRemaining(rule: rule, logicalDay: current.logicalDay, context: context, now: now)
+            let scopedRemainingItems = scopedItems(rule: rule, logicalDay: current.logicalDay, context: context)
+                .filter { !$0.isDoneToday && !$0.isSkippedToday }
+            let scopedRemainingTasks = scopedPendingTasks(
+                rule: rule,
+                logicalDay: current.logicalDay,
+                context: context,
+                through: logicalToday
+            )
+            infos.append(makeInfo(
+                key: Self.chainStateKey(rule: rule, logicalDay: current.logicalDay, chainStart: current.start),
+                groupKey: "remaining|\(rule.tag ?? "__overall__")|\(rule.scope.rawValue)|\(rule.includeOptional)",
+                rule: rule,
+                chainStart: current.start,
+                chainBoundary: chainBoundary,
+                remaining: remaining,
+                allRemainingCreatedAfter: { checkpoint in
+                    let itemDates = scopedRemainingItems.map { $0.createdAt ?? .distantPast }
+                    let taskDates = scopedRemainingTasks.map(\.definition.createdAt)
+                    let dates = itemDates + taskDates
+                    return !dates.isEmpty && dates.allSatisfy { $0 > checkpoint }
+                }
+            ))
+        }
+
+        // One immediate revival per target group, and only when no
+        // checkpoint for that target remains today.
+        var immediateKeys = Set<String>()
+        for (groupKey, group) in Dictionary(grouping: infos, by: \.groupKey) {
+            _ = groupKey
+            let hasCheckpointToday = group.contains { info in
+                guard let next = info.nextCheckpoint else { return false }
+                return next <= endOfLogicalToday
+            }
+            guard !hasCheckpointToday else { continue }
+            let candidates = group.filter {
+                $0.remaining && $0.revivalEligible && now <= $0.boundary
+                    && $0.pastCheckpointCount > 0
+            }
+            if let chosen = candidates.max(by: { $0.chainStart < $1.chainStart }) {
+                immediateKeys.insert(chosen.key)
+            }
+        }
+
+        let immediateGroupKeys = Set(infos.filter { immediateKeys.contains($0.key) }.map(\.groupKey))
+        var decisions: [String: ChainDecision] = [:]
+        for info in infos {
+            let immediate = immediateKeys.contains(info.key)
+            let groupRevived = immediateGroupKeys.contains(info.groupKey)
+            let previousRevivalStart = states[info.key]?.revivalStartAt
+            decisions[info.key] = ChainDecision(
+                // Other rules for the same target do not also notify for
+                // this revival; their next day's chain is unaffected.
+                checksUsed: groupRevived && !immediate ? (info.rule.maxCount ?? Int.max) : info.checksUsed,
+                immediateDate: immediate ? now.addingTimeInterval(2) : nil,
+                scheduleStart: immediate ? now.addingTimeInterval(2) : previousRevivalStart
+            )
+            states[info.key] = RemainingNotificationChainState(
+                lastRemaining: info.remaining,
+                lastObservedAt: now,
+                started: info.remaining && (info.started || groupRevived),
+                checksUsed: info.remaining ? info.checksUsed : 0,
+                revivalUsed: info.remaining && (groupRevived || (states[info.key]?.revivalUsed == true && info.started)),
+                revivalStartAt: info.remaining
+                    ? (immediate ? now.addingTimeInterval(2) : previousRevivalStart)
+                    : nil
+            )
+        }
+        // Keep only recent observation state.
+        let cutoff = now.addingTimeInterval(-7 * 24 * 60 * 60)
+        states = states.filter { $0.value.lastObservedAt >= cutoff }
+        if states.count > 200 {
+            let kept = states.sorted { $0.value.lastObservedAt > $1.value.lastObservedAt }.prefix(200)
+            states = Dictionary(uniqueKeysWithValues: Array(kept))
+        }
+        if settings.chainStates != states {
+            settings.chainStates = states
+        }
+        return decisions
+    }
+
     /// Candidates for an overall or normal-tag rule. Chain starts are
     /// placed inside each logical day (the day boundary shifts both the
     /// weekday used for badge targeting and the same-day end).
-    private func remainingCandidates(for rule: RemainingNotificationRule, context: RemainingNotificationContext, now: Date, limit: Int) -> [Candidate] {
+    private func remainingCandidates(for rule: RemainingNotificationRule, context: RemainingNotificationContext, now: Date, limit: Int, decisions: [String: ChainDecision] = [:]) -> [Candidate] {
         let calendar = Calendar.current
         let boundary = DayBoundary(minutes: context.dayBoundaryMinutes)
         let logicalToday = boundary.logicalDate(for: now)
@@ -626,12 +970,16 @@ final class RemainingNotificationStore: ObservableObject {
                 // to the new chain only.
                 chainBoundary = min(chainBoundary, nextStart.addingTimeInterval(-1))
             }
+            let decision = decisions[Self.chainStateKey(rule: rule, logicalDay: chain.logicalDay, chainStart: chain.start)]
             appendChainCandidates(
                 rule: rule,
                 chainStart: chain.start,
                 boundary: chainBoundary,
                 now: now,
                 perChainLimit: limit,
+                initialCount: decision?.checksUsed,
+                immediateDate: decision?.immediateDate,
+                scheduleStart: decision?.scheduleStart,
                 into: &result
             )
             if chain.start > now.addingTimeInterval(48 * 60 * 60), result.count >= limit {
@@ -646,7 +994,7 @@ final class RemainingNotificationStore: ObservableObject {
     /// time; the rule supplies the interval, maximum count, end and stop
     /// mode. Future occurrences that have not been generated yet are
     /// assumed from the definition's repeat schedule.
-    private func taskCandidateGroups(for rule: RemainingNotificationRule, context: RemainingNotificationContext, now: Date, limit: Int) -> [[Candidate]] {
+    private func taskCandidateGroups(for rule: RemainingNotificationRule, context: RemainingNotificationContext, now: Date, limit: Int, decisions: [String: ChainDecision] = [:]) -> [[Candidate]] {
         guard let tag = rule.tag else { return [] }
         let calendar = Calendar.current
         let boundary = DayBoundary(minutes: context.dayBoundaryMinutes)
@@ -661,7 +1009,7 @@ final class RemainingNotificationStore: ObservableObject {
 
         var chainsByDefinition: [UUID: [Chain]] = [:]
         var existingKeys = Set<String>()
-        for card in context.taskCards where card.isPending && card.definition.tag == tag {
+        for card in context.taskCards where card.definition.tag == tag {
             let scheduledDay = calendar.startOfDay(for: card.occurrence.scheduledDay)
             let start = boundary.notificationStart(
                 scheduledDay: scheduledDay,
@@ -731,12 +1079,16 @@ final class RemainingNotificationStore: ObservableObject {
                 if let nextStart {
                     chainBoundary = min(chainBoundary, nextStart.addingTimeInterval(-1))
                 }
+                let decision = decisions[Self.taskChainStateKey(rule: rule, definitionID: chain.definition.id, scheduledDay: chain.scheduledDay, chainStart: chain.start)]
                 appendChainCandidates(
                     rule: rule,
                     chainStart: chain.start,
                     boundary: chainBoundary,
                     now: now,
                     perChainLimit: limit,
+                    initialCount: decision?.checksUsed,
+                    immediateDate: decision?.immediateDate,
+                    scheduleStart: decision?.scheduleStart,
                     occurrenceID: chain.occurrenceID,
                     definitionID: chain.definition.id,
                     scheduledDay: chain.scheduledDay,
@@ -785,6 +1137,9 @@ final class RemainingNotificationStore: ObservableObject {
         boundary: Date,
         now: Date,
         perChainLimit: Int,
+        initialCount: Int? = nil,
+        immediateDate: Date? = nil,
+        scheduleStart: Date? = nil,
         occurrenceID: UUID? = nil,
         definitionID: UUID? = nil,
         scheduledDay: Date? = nil,
@@ -794,15 +1149,45 @@ final class RemainingNotificationStore: ObservableObject {
         let maxCount = rule.maxCount ?? Int.max
         guard maxCount > 0, perChainLimit > 0 else { return }
         let threshold = now.addingTimeInterval(1)
+        if let immediateDate {
+            // Revival after remaining items returned from zero when no
+            // checkpoint remains today. This becomes the new start, so
+            // repeats and the maximum count are measured from here.
+            var count = 0
+            var date = immediateDate
+            let interval = rule.intervalMinutes.map { TimeInterval(max(5, min(1440, $0)) * 60) }
+            var generated = 0
+            while date <= boundary, count < maxCount, generated < perChainLimit {
+                result.append(Candidate(
+                    rule: rule,
+                    chainStart: chainStart,
+                    date: date,
+                    occurrenceID: occurrenceID,
+                    definitionID: definitionID,
+                    scheduledDay: scheduledDay,
+                    taskText: taskText,
+                    isChainFirst: generated == 0
+                ))
+                generated += 1
+                count += 1
+                guard let interval else { break }
+                date = date.addingTimeInterval(interval)
+            }
+            return
+        }
         if let intervalMinutes = rule.intervalMinutes {
             let interval = TimeInterval(max(5, min(1440, intervalMinutes)) * 60)
-            var date = chainStart
-            var count = 0
+            var date = scheduleStart ?? chainStart
+            var count = initialCount ?? 0
             if date <= threshold {
-                // Skip repetitions that are already in the past; they still
-                // count towards the maximum count.
+                // Skip repetitions that are already in the past. When the
+                // caller supplies initialCount, it has already decided how
+                // many of those checkpoints count: checkpoints that passed
+                // while nothing remained do not consume the maximum.
                 let steps = Int((threshold.timeIntervalSince(date) / interval).rounded(.down)) + 1
-                count += steps
+                if initialCount == nil {
+                    count += steps
+                }
                 date = date.addingTimeInterval(TimeInterval(steps) * interval)
             }
             var generated = 0
@@ -821,11 +1206,11 @@ final class RemainingNotificationStore: ObservableObject {
                 count += 1
                 date = date.addingTimeInterval(interval)
             }
-        } else if chainStart > threshold, chainStart <= boundary {
+        } else if (initialCount ?? 0) < maxCount, (scheduleStart ?? chainStart) > threshold, (scheduleStart ?? chainStart) <= boundary {
             result.append(Candidate(
                 rule: rule,
                 chainStart: chainStart,
-                date: chainStart,
+                date: scheduleStart ?? chainStart,
                 occurrenceID: occurrenceID,
                 definitionID: definitionID,
                 scheduledDay: scheduledDay,

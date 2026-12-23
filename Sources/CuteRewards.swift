@@ -217,6 +217,20 @@ enum CustomBackgroundStore {
     static func remove() {
         try? FileManager.default.removeItem(at: fileURL)
     }
+
+    static func loadData() -> Data? {
+        try? Data(contentsOf: fileURL)
+    }
+
+    static func saveData(_ data: Data) -> Bool {
+        guard UIImage(data: data) != nil else { return false }
+        do {
+            try data.write(to: fileURL, options: .atomic)
+            return true
+        } catch {
+            return false
+        }
+    }
 }
 
 struct CustomBackgroundView: View {

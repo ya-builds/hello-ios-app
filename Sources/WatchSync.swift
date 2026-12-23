@@ -22,6 +22,7 @@ final class WatchSyncManager: NSObject, ObservableObject {
     private let pendingActionsKey = "pocketLink.watchPendingActions.v1"
     private let processedActionIDsKey = "pocketLink.watchProcessedActionIDs.v1"
     private let lastSnapshotKey = "pocketLink.watchLastSnapshot.v1"
+    private let lastRemainingCountKey = "pocketLink.watchLastRemainingCount.v1"
 
     private override init() {
         super.init()
@@ -40,12 +41,25 @@ final class WatchSyncManager: NSObject, ObservableObject {
         if let data = try? JSONEncoder().encode(snapshot) {
             UserDefaults.standard.set(data, forKey: lastSnapshotKey)
         }
+        // Spend the limited complication-priority transfer only on the
+        // transition into zero remaining items. Remembering the previous
+        // count prevents repeated zero snapshots (for example on every
+        // foreground refresh) from consuming the daily budget.
+        let previousRemainingCount = UserDefaults.standard.object(forKey: lastRemainingCountKey) as? Int
+        UserDefaults.standard.set(snapshot.entries.count, forKey: lastRemainingCountKey)
+        let becameZero = (previousRemainingCount ?? 0) > 0 && snapshot.entries.isEmpty
+
         guard WCSession.isSupported() else { return }
         let session = WCSession.default
         guard session.activationState == .activated, session.isPaired else { return }
         guard let payload = WatchPayload.encodeSnapshot(snapshot) else { return }
         if session.isWatchAppInstalled {
             try? session.updateApplicationContext(payload)
+            if becameZero,
+               session.isComplicationEnabled,
+               session.remainingComplicationUserInfoTransfers > 0 {
+                _ = session.transferCurrentComplicationUserInfo(payload)
+            }
         }
         if session.isReachable {
             session.sendMessage(payload, replyHandler: nil, errorHandler: nil)

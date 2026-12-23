@@ -373,6 +373,57 @@ final class TaskStore: ObservableObject {
         return true
     }
 
+
+    // MARK: Backup
+
+    func exportBackup() -> TaskBackup {
+        TaskBackup(
+            tagKinds: tagKinds,
+            definitions: definitions,
+            occurrences: occurrences,
+            dayBoundaryMinutes: dayBoundaryMinutes
+        )
+    }
+
+    /// Imports task definitions and occurrences. In add mode every
+    /// imported definition is appended as a separate task (even when the
+    /// same tag and text already exist), with fresh IDs so occurrences
+    /// stay attached to the imported copy. In replace mode the imported
+    /// state, including tag kinds and the day boundary, replaces the
+    /// current one.
+    func importBackup(_ backup: TaskBackup, replace: Bool) {
+        if replace {
+            tagKinds = backup.tagKinds
+            definitions = backup.definitions
+            occurrences = backup.occurrences
+            dayBoundaryMinutes = DayBoundary.normalised(backup.dayBoundaryMinutes)
+            UserDefaults.standard.set(dayBoundaryMinutes, forKey: DayBoundary.defaultsKey)
+        } else {
+            var definitionIDMap: [UUID: UUID] = [:]
+            for definition in backup.definitions {
+                var copy = definition
+                copy.id = UUID()
+                definitionIDMap[definition.id] = copy.id
+                definitions.append(copy)
+                if !copy.tag.isEmpty {
+                    tagKinds[copy.tag] = .task
+                }
+            }
+            for occurrence in backup.occurrences {
+                guard let definitionID = definitionIDMap[occurrence.definitionID] else { continue }
+                var copy = occurrence
+                copy.id = UUID()
+                copy.definitionID = definitionID
+                occurrences.append(copy)
+            }
+            for (tag, kind) in backup.tagKinds where kind == .task {
+                tagKinds[tag] = .task
+            }
+        }
+        save()
+        generateOccurrences()
+    }
+
     // MARK: Tag kinds
 
     func kind(for tag: String) -> TagKind {

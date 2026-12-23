@@ -176,6 +176,59 @@ final class NovelStore: ObservableObject {
         }
     }
 
+    /// Imports novel settings, progress and episode lists. Progress and
+    /// episode-list keys are item IDs; `idMap` translates backup item IDs
+    /// to current item IDs (matched by URL) when links were merged rather
+    /// than replaced. In add mode existing settings are kept and, unless
+    /// `overwriteConflicts` is set, existing progress for the same site
+    /// is kept as well.
+    func importBackup(settings backupSettings: NovelSettings?,
+                      progress backupProgress: [String: NovelProgress]?,
+                      episodeLists backupEpisodeLists: [String: [String]]?,
+                      replace: Bool,
+                      overwriteConflicts: Bool,
+                      idMap: [String: String]) {
+        func mappedKey(_ key: String) -> String { idMap[key] ?? key }
+        if let backupSettings {
+            updateSettings { $0 = backupSettings }
+        }
+        if replace {
+            if let backupProgress {
+                progressByItem = Dictionary(
+                    backupProgress.map { (mappedKey($0.key), $0.value) },
+                    uniquingKeysWith: { _, last in last }
+                )
+            }
+            if let backupEpisodeLists {
+                episodeListsByItem = Dictionary(
+                    backupEpisodeLists.map { (mappedKey($0.key), $0.value) },
+                    uniquingKeysWith: { _, last in last }
+                )
+            }
+            return
+        }
+        if let backupProgress {
+            var next = progressByItem
+            for (key, value) in backupProgress {
+                let mapped = mappedKey(key)
+                if next[mapped] == nil || overwriteConflicts {
+                    next[mapped] = value
+                }
+            }
+            progressByItem = next
+        }
+        if let backupEpisodeLists {
+            var next = episodeListsByItem
+            for (key, value) in backupEpisodeLists {
+                let mapped = mappedKey(key)
+                if next[mapped] == nil || overwriteConflicts {
+                    next[mapped] = value
+                }
+            }
+            episodeListsByItem = next
+        }
+    }
+
     static func normalizedDomain(_ raw: String) -> String? {
         var text = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !text.isEmpty else { return nil }

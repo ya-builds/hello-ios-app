@@ -501,7 +501,7 @@ final class LinkStore: ObservableObject {
         if merge {
             var seenURLs = Set(items.map(\.urlString))
             var additions: [LinkItem] = []
-            for item in decoded where !seenURLs.contains(item.urlString) || NovelStore.shared.isNovelURLString(item.urlString) {
+            for item in decoded where !seenURLs.contains(item.urlString) {
                 seenURLs.insert(item.urlString)
                 additions.append(item)
             }
@@ -554,6 +554,57 @@ enum DisplayMode: String, CaseIterable {
     }
 }
 
+struct AppearanceBackup: Codable {
+    var bearName: String
+    var themeColor: String
+    var bearAccessory: String
+    var bearScarfColor: String
+    var fontStyle: String
+    var character: String
+    var characterNames: String
+    var characterDisplayMode: String
+    var roomBackgroundMode: String
+    var appearanceMode: String
+    var showPhrase: Bool
+    var showDoneProgress: Bool
+    var showProgressBar: Bool
+    var seenUnlockIDs: String
+    var unseenUnlockIDs: String
+    var customBackgroundEnabled: Bool
+    var customBackgroundMode: String
+    var customBackgroundScale: Double
+    var customBackgroundOffsetX: Double
+    var customBackgroundOffsetY: Double
+    /// JPEG data of the custom background image, if one is saved.
+    var customBackgroundData: Data?
+    /// Empty string means the default icon.
+    var alternateIconName: String
+}
+
+struct BehaviorBackup: Codable {
+    var siteSettingsSort: String
+    var watchScope: String
+    var watchIncludeOptional: Bool
+    var moveDoneToBottom: Bool
+    var hideDoneToday: Bool
+    var doneDisplayMode: String
+    var wifiPrefetch: Bool
+}
+
+struct TaskBackup: Codable {
+    var tagKinds: [String: TagKind]
+    var definitions: [TaskDefinition]
+    var occurrences: [TaskOccurrence]
+    var dayBoundaryMinutes: Int
+}
+
+struct NotificationBackup: Codable {
+    var masterEnabled: Bool
+    var snoozeMinutes: Int
+    var rules: [RemainingNotificationRule]
+    var signingManualExpiry: Date?
+}
+
 struct SettingsBackup: Codable {
     var displayMode: String
     var initialCategory: String
@@ -576,12 +627,73 @@ struct SettingsBackup: Codable {
     var tagColors: [String: String]?
     var novelSettings: NovelSettings?
     var novelProgress: [String: NovelProgress]?
+    // Optional fields added for full-state backup. Older backup files
+    // without them still decode.
+    var novelEpisodeLists: [String: [String]]?
+    var appearance: AppearanceBackup?
+    var behavior: BehaviorBackup?
+    var tasks: TaskBackup?
+    var notifications: NotificationBackup?
 }
 
 struct CombinedBackup: Codable {
     var links: [LinkItem]
     var settings: SettingsBackup
     var dayRecords: [String: DayRecord]?
+}
+
+
+enum ImportMode: String, CaseIterable, Identifiable {
+    case add
+    case replace
+    case skip
+    var id: String { rawValue }
+    var label: String {
+        switch self {
+        case .add: return "追加"
+        case .replace: return "置換"
+        case .skip: return "読み込まない"
+        }
+    }
+}
+
+enum ImportConflictMode: String, CaseIterable, Identifiable {
+    case keepCurrent
+    case overwrite
+    var id: String { rawValue }
+    var label: String {
+        switch self {
+        case .keepCurrent: return "今あるものを残す"
+        case .overwrite: return "読み込むもので上書き"
+        }
+    }
+}
+
+struct ImportOptions {
+    var links: ImportMode = .add
+    var tasks: ImportMode = .add
+    var notifications: ImportMode = .add
+    var novel: ImportMode = .add
+    var novelConflict: ImportConflictMode = .keepCurrent
+    var records: ImportMode = .add
+    var recordsConflict: ImportConflictMode = .keepCurrent
+    var appearanceAndBehavior: Bool = true
+}
+
+struct PendingBackup: Identifiable {
+    let id = UUID()
+    var links: [LinkItem]?
+    var settings: SettingsBackup?
+    var dayRecords: [String: DayRecord]?
+}
+
+struct ImportPreview {
+    var linkText: String?
+    var taskText: String?
+    var notificationText: String?
+    var novelText: String?
+    var recordText: String?
+    var appearanceText: String?
 }
 
 /// Frames of visible list/card rows in global coordinates.
@@ -719,7 +831,7 @@ struct ContentView: View {
     @State private var completionToastToken = UUID()
     @State private var wasAllDone: Bool?
     @State private var lastPrefetchAttempts: [UUID: Date] = [:]
-    @State private var pendingImportItems: [LinkItem]?
+    @State private var pendingBackup: PendingBackup?
     @State private var exportFileURL: URL?
     @State private var checkAllIDs: Set<UUID> = []
     @State private var checkBatchTargetCount = 0
@@ -731,9 +843,6 @@ struct ContentView: View {
     @State private var checkResultToken = UUID()
     @State private var lastPrefetchSkippedNoticeDay = ""
     @State private var showingBulkTags = false
-    @State private var pendingSettings: SettingsBackup?
-    @State private var pendingCombinedSettings: SettingsBackup?
-    @State private var pendingCombinedRecords: [String: DayRecord]?
     @State private var sequenceQueue: [UUID] = []
     @State private var cardDragOffsets: [UUID: CGFloat] = [:]
     @State private var showingBackupPrompt = false
@@ -1317,9 +1426,11 @@ struct ContentView: View {
             BulkTagView(items: store.items.filter { $0.isArchived != true }, categories: normalCategories) { ids, tags in store.applyTags(tags, to: ids) }
                 .preferredColorScheme(appearanceColorScheme)
         }
-        .sheet(item: Binding(get: { pendingSettings.map { SettingsBackupBox(backup: $0) } }, set: { if $0 == nil { pendingSettings = nil } })) { box in
-            SettingsCompareView(current: currentSettingsBackup(), backup: box.backup) { selected in applySettings(box.backup, selected: selected) }
-                .preferredColorScheme(appearanceColorScheme)
+        .sheet(item: $pendingBackup) { backup in
+            ImportBackupView(backup: backup, preview: importPreview(for: backup)) { options in
+                finishImport(backup, options: options)
+            }
+            .preferredColorScheme(appearanceColorScheme)
         }
         .sheet(isPresented: $showingAdd) {
             LinkEditView(item: nil, categories: normalCategories, existingItems: store.items) { store.upsert($0) }
@@ -1402,11 +1513,6 @@ struct ContentView: View {
                 renamingCategory = nil
             }
         } message: { Text("既にあるタグ名にすると統合されます。") }
-        .alert("読み込み前プレビュー", isPresented: Binding(get: { pendingImportItems != nil }, set: { if !$0 { pendingImportItems = nil; pendingCombinedSettings = nil; pendingCombinedRecords = nil } })) {
-            Button("やめる", role: .cancel) { pendingImportItems = nil; pendingCombinedSettings = nil; pendingCombinedRecords = nil }
-            Button("統合") { finishImport(merge: true) }
-            Button("置換", role: .destructive) { finishImport(merge: false) }
-        } message: { Text(importPreviewText) }
         .alert("アクセスしますか？", isPresented: Binding(
             get: { pendingCheckItem != nil },
             set: { if !$0 { pendingCheckItem = nil } }
@@ -3763,13 +3869,77 @@ struct ContentView: View {
     }
 
     private func currentSettingsBackup() -> SettingsBackup {
-        SettingsBackup(displayMode: displayModeRaw, initialCategory: initialCategory, globalCheckTiming: globalCheckTimingRaw, sortMode: sortModeRaw, startupMode: startupModeRaw, reminders: reminderStore.items, signingEnabled: reminderStore.signingEnabled, signingHour: reminderStore.signingHour, signingMinute: reminderStore.signingMinute, shortcutName: reminderStore.shortcutName, categories: store.categories, globalPageZoom: globalPageZoom, badgeTarget: badgeTarget, badgeTargetsByWeekday: badgeTargetsByWeekday, swipeSwapped: swipeSwapped, badgeWeekdaysByTag: storedBadgeWeekdaysByTag, badgeCountMode: badgeCountModeRaw, tagDisplayOrder: tagDisplayOrder, tagColors: store.tagColors, novelSettings: novelStore.settings, novelProgress: novelStore.progressByItem)
+        let notificationSettings = notificationStore.settings
+        return SettingsBackup(
+            displayMode: displayModeRaw,
+            initialCategory: initialCategory,
+            globalCheckTiming: globalCheckTimingRaw,
+            sortMode: sortModeRaw,
+            startupMode: startupModeRaw,
+            reminders: reminderStore.items,
+            signingEnabled: reminderStore.signingEnabled,
+            signingHour: reminderStore.signingHour,
+            signingMinute: reminderStore.signingMinute,
+            shortcutName: reminderStore.shortcutName,
+            categories: store.categories,
+            globalPageZoom: globalPageZoom,
+            badgeTarget: badgeTarget,
+            badgeTargetsByWeekday: badgeTargetsByWeekday,
+            swipeSwapped: swipeSwapped,
+            badgeWeekdaysByTag: storedBadgeWeekdaysByTag,
+            badgeCountMode: badgeCountModeRaw,
+            tagDisplayOrder: tagDisplayOrder,
+            tagColors: store.tagColors,
+            novelSettings: novelStore.settings,
+            novelProgress: novelStore.progressByItem,
+            novelEpisodeLists: novelStore.episodeListsByItem,
+            appearance: AppearanceBackup(
+                bearName: bearName,
+                themeColor: themeColorRaw,
+                bearAccessory: bearAccessory,
+                bearScarfColor: bearScarfColorRaw,
+                fontStyle: fontStyleRaw,
+                character: characterRaw,
+                characterNames: characterNamesRaw,
+                characterDisplayMode: characterDisplayModeRaw,
+                roomBackgroundMode: roomBackgroundModeRaw,
+                appearanceMode: appearanceModeRaw,
+                showPhrase: showPhrase,
+                showDoneProgress: showDoneProgress,
+                showProgressBar: showProgressBar,
+                seenUnlockIDs: seenUnlockIDsRaw,
+                unseenUnlockIDs: unseenUnlockIDsRaw,
+                customBackgroundEnabled: customBackgroundEnabled,
+                customBackgroundMode: customBackgroundModeRaw,
+                customBackgroundScale: customBackgroundScale,
+                customBackgroundOffsetX: customBackgroundOffsetX,
+                customBackgroundOffsetY: customBackgroundOffsetY,
+                customBackgroundData: CustomBackgroundStore.loadData(),
+                alternateIconName: UIApplication.shared.alternateIconName ?? ""
+            ),
+            behavior: BehaviorBackup(
+                siteSettingsSort: siteSettingsSortRaw,
+                watchScope: watchScopeRaw,
+                watchIncludeOptional: watchIncludeOptional,
+                moveDoneToBottom: moveDoneToBottom,
+                hideDoneToday: hideDoneToday,
+                doneDisplayMode: doneDisplayModeRaw,
+                wifiPrefetch: wifiPrefetch
+            ),
+            tasks: taskStore.exportBackup(),
+            notifications: NotificationBackup(
+                masterEnabled: notificationSettings.masterEnabled,
+                snoozeMinutes: notificationSettings.snoozeMinutes,
+                rules: notificationSettings.rules,
+                signingManualExpiry: reminderStore.manualExpiry
+            )
+        )
     }
 
     private func prepareSettingsExport() {
         let formatter = DateFormatter(); formatter.dateFormat = "yyMMdd"
         let url = FileManager.default.temporaryDirectory.appendingPathComponent("pocket-link-settings-\(formatter.string(from: Date())).json")
-        let encoder = JSONEncoder(); encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        let encoder = JSONEncoder(); encoder.outputFormatting = [.prettyPrinted, .sortedKeys]; encoder.dateEncodingStrategy = .iso8601
         do {
             try encoder.encode(currentSettingsBackup()).write(to: url, options: .atomic)
             exportFileURL = url
@@ -3808,43 +3978,6 @@ struct ContentView: View {
         } catch { message = "書き出せませんでした。" }
     }
 
-    private func applySettings(_ backup: SettingsBackup, selected: Set<Int>) {
-        if selected.contains(0) { displayModeRaw = backup.displayMode }
-        if selected.contains(1) { initialCategory = backup.initialCategory }
-        if selected.contains(2) { globalCheckTimingRaw = backup.globalCheckTiming }
-        if selected.contains(3) { sortModeRaw = backup.sortMode }
-        if selected.contains(4) { startupModeRaw = backup.startupMode }
-        if selected.contains(5) { reminderStore.items = backup.reminders }
-        if selected.contains(6) {
-            reminderStore.signingEnabled = backup.signingEnabled
-            reminderStore.signingHour = backup.signingHour
-            reminderStore.signingMinute = backup.signingMinute
-            reminderStore.shortcutName = backup.shortcutName
-        }
-        if selected.contains(7) {
-            store.categories = backup.categories.isEmpty ? ["勉強"] : backup.categories
-            if let order = backup.tagDisplayOrder { saveTagDisplayOrder(order) }
-            if let colors = backup.tagColors { store.tagColors = colors }
-        }
-        if selected.contains(8), let zoom = backup.globalPageZoom { globalPageZoom = zoom }
-        if selected.contains(9) {
-            if let target = backup.badgeTarget { badgeTarget = target }
-            if let byWeekday = backup.badgeTargetsByWeekday { badgeTargetsByWeekday = byWeekday }
-            if let weekdaysByTag = backup.badgeWeekdaysByTag {
-                badgeWeekdaysByTag = Dictionary(uniqueKeysWithValues: weekdaysByTag.map { ($0.key, Set($0.value)) })
-            } else {
-                badgeWeekdaysByTagRaw = ""
-            }
-            if let mode = backup.badgeCountMode { badgeCountModeRaw = mode }
-        }
-        if selected.contains(10), let swapped = backup.swipeSwapped { swipeSwapped = swapped }
-        if selected.contains(11) {
-            novelStore.applyBackup(settings: backup.novelSettings, progress: backup.novelProgress)
-        }
-        refreshNotifications()
-        message = "設定を適用しました。"
-    }
-
     private func prepareExport() {
         let formatter = DateFormatter()
         formatter.dateFormat = "yyMMdd"
@@ -3856,18 +3989,82 @@ struct ContentView: View {
         } catch { message = "書き出せませんでした。" }
     }
 
-    private var importPreviewText: String {
-        guard let pendingImportItems else { return "" }
-        let currentURLs = Set(store.items.map(\.urlString))
-        var seen = currentURLs
-        var additions = 0
-        for item in pendingImportItems where !seen.contains(item.urlString) {
-            seen.insert(item.urlString)
-            additions += 1
+    private func exactReminderDuplicate(_ imported: ReminderItem, backupLinks: [LinkItem]?) -> Bool {
+        func linkedURL(_ item: ReminderItem, links: [LinkItem]?) -> String? {
+            guard let linkID = item.linkID else { return nil }
+            if let url = links?.first(where: { $0.id == linkID })?.urlString { return url }
+            return store.items.first(where: { $0.id == linkID })?.urlString
         }
-        let duplicates = pendingImportItems.count - additions
-        let combinedNote = (pendingCombinedSettings == nil ? "" : "\n設定も含まれています。リンクの後に設定を比較します。") + (pendingCombinedRecords == nil ? "" : "\n済み記録も含まれています。")
-        return "ファイル内 \(pendingImportItems.count)件\n追加 \(additions)件・重複 \(duplicates)件\n統合後 \(store.items.count + additions)件／置換後 \(pendingImportItems.count)件" + combinedNote
+        return reminderStore.items.contains { existing in
+            existing.message == imported.message
+                && existing.hour == imported.hour
+                && existing.minute == imported.minute
+                && existing.repeatRule == imported.repeatRule
+                && existing.isEnabled == imported.isEnabled
+                && (existing.weekdays ?? []) == (imported.weekdays ?? [])
+                && linkedURL(existing, links: nil) == linkedURL(imported, links: backupLinks)
+        }
+    }
+
+    private func importPreview(for backup: PendingBackup) -> ImportPreview {
+        var preview = ImportPreview()
+        if let links = backup.links {
+            var seen = Set(store.items.map(\.urlString))
+            var additions = 0
+            for item in links where !seen.contains(item.urlString) {
+                seen.insert(item.urlString)
+                additions += 1
+            }
+            let duplicates = links.count - additions
+            var replaceSeen = Set<String>()
+            var replaceCount = 0
+            for item in links where !replaceSeen.contains(item.urlString) {
+                replaceSeen.insert(item.urlString)
+                replaceCount += 1
+            }
+            preview.linkText = "ファイル内 \(links.count)件・追加 \(additions)件・重複 \(duplicates)件・追加後 \(store.items.count + additions)件／置換後 \(replaceCount)件"
+        } else if backup.settings != nil {
+            preview.linkText = "タグ \(backup.settings?.categories.count ?? 0)件（リンクは含まれていません）"
+        }
+        if let tasks = backup.settings?.tasks {
+            preview.taskText = "タスク \(tasks.definitions.count)件・回 \(tasks.occurrences.count)件・追加後 \(taskStore.definitions.count + tasks.definitions.count)件／置換後 \(tasks.definitions.count)件"
+        }
+        if let settings = backup.settings {
+            let rules = settings.notifications?.rules ?? []
+            let ruleDuplicates = rules.filter { imported in
+                notificationStore.rules.contains { existing in
+                    var a = existing
+                    var b = imported
+                    a.id = b.id
+                    return a == b
+                }
+            }.count
+            let reminderDuplicates = settings.reminders.filter {
+                exactReminderDuplicate($0, backupLinks: backup.links)
+            }.count
+            if settings.notifications == nil {
+                preview.notificationText = "リマインダー \(settings.reminders.count)件（重複 \(reminderDuplicates)件）・残り通知は含まれていません"
+            } else {
+                preview.notificationText = "残り通知 \(rules.count)件（重複 \(ruleDuplicates)件）・リマインダー \(settings.reminders.count)件（重複 \(reminderDuplicates)件）・置換後 残り通知 \(rules.count)件／リマインダー \(settings.reminders.count)件"
+            }
+            let progress = settings.novelProgress ?? [:]
+            let episodes = settings.novelEpisodeLists ?? [:]
+            let currentByURL = Dictionary(store.items.map { ($0.urlString, $0.id.uuidString) }, uniquingKeysWith: { first, _ in first })
+            let backupByID = Dictionary((backup.links ?? []).map { ($0.id.uuidString, $0.urlString) }, uniquingKeysWith: { first, _ in first })
+            let conflicts = progress.keys.filter { key in
+                let mapped = backupByID[key].flatMap { currentByURL[$0] } ?? key
+                return novelStore.progressByItem[mapped] != nil
+            }.count
+            preview.novelText = "続き位置 \(progress.count)件（同じサイト \(conflicts)件）・話一覧 \(episodes.count)件"
+            if settings.appearance != nil || settings.behavior != nil {
+                preview.appearanceText = "見た目・キャラクター・背景画像・アイコン・動作設定を含みます"
+            }
+        }
+        if let records = backup.dayRecords {
+            let conflicts = records.keys.filter { dayRecords[$0] != nil }.count
+            preview.recordText = "記録 \(records.count)日分（同じ日 \(conflicts)日）・統合後 \(Set(dayRecords.keys).union(records.keys).count)日分／置換後 \(records.count)日分"
+        }
+        return preview
     }
 
     private func prepareTagExport(_ tag: String) {
@@ -3887,24 +4084,263 @@ struct ContentView: View {
         } catch { message = "書き出せませんでした。" }
     }
 
-    private func finishImport(merge: Bool) {
-        guard let pendingImportItems else { return }
-        self.pendingImportItems = nil
-        if let pendingCombinedRecords {
-            self.pendingCombinedRecords = nil
-            loadDayRecords()
-            for (key, record) in pendingCombinedRecords { dayRecords[key] = record }
+    private func finishImport(_ backup: PendingBackup, options: ImportOptions) {
+        let settings = backup.settings
+        loadDayRecords()
+
+        // Map backup link IDs to current link IDs by URL, for novel
+        // progress and reminder link references after a merge.
+        var linkIDMap: [String: String] = [:]
+        if let links = backup.links {
+            let currentByURL = Dictionary(store.items.map { ($0.urlString, $0.id.uuidString) }, uniquingKeysWith: { first, _ in first })
+            var firstIDByURL: [String: String] = [:]
+            for item in links {
+                if options.links == .replace {
+                    if let firstID = firstIDByURL[item.urlString] {
+                        linkIDMap[item.id.uuidString] = firstID
+                    } else {
+                        firstIDByURL[item.urlString] = item.id.uuidString
+                        linkIDMap[item.id.uuidString] = item.id.uuidString
+                    }
+                } else if let currentID = currentByURL[item.urlString] {
+                    linkIDMap[item.id.uuidString] = currentID
+                } else {
+                    linkIDMap[item.id.uuidString] = item.id.uuidString
+                }
+            }
+        }
+
+        // Links and tags.
+        if options.links != .skip {
+            if let links = backup.links {
+                if options.links == .replace {
+                    var seenURLs = Set<String>()
+                    let uniqueLinks = links.filter { seenURLs.insert($0.urlString).inserted }
+                    store.importItems(uniqueLinks, merge: false)
+                } else {
+                    store.importItems(links, merge: true)
+                }
+            }
+            if let settings {
+                if options.links == .replace {
+                    if !settings.categories.isEmpty {
+                        store.categories = settings.categories
+                    }
+                    if let colors = settings.tagColors { store.tagColors = colors }
+                    if let order = settings.tagDisplayOrder { saveTagDisplayOrder(order) }
+                    if let weekdays = settings.badgeWeekdaysByTag {
+                        badgeWeekdaysByTag = Dictionary(uniqueKeysWithValues: weekdays.map { ($0.key, Set($0.value)) })
+                    }
+                    if let kinds = settings.tasks?.tagKinds {
+                        for category in store.categories {
+                            taskStore.setKind(kinds[category] ?? .normal, for: category)
+                        }
+                    }
+                } else {
+                    settings.categories.forEach { store.addCategory($0) }
+                    if let colors = settings.tagColors {
+                        for (tag, color) in colors where store.tagColors[tag] == nil {
+                            store.tagColors[tag] = color
+                        }
+                    }
+                    if let order = settings.tagDisplayOrder {
+                        var merged = tagDisplayOrder
+                        for tag in order where !merged.contains(tag) { merged.append(tag) }
+                        saveTagDisplayOrder(merged)
+                    }
+                    if let weekdays = settings.badgeWeekdaysByTag {
+                        var merged = badgeWeekdaysByTag
+                        for (tag, days) in weekdays where merged[tag] == nil {
+                            merged[tag] = Set(days)
+                        }
+                        badgeWeekdaysByTag = merged
+                    }
+                    if let kinds = settings.tasks?.tagKinds {
+                        for (tag, kind) in kinds where kind == .task {
+                            store.addCategory(tag)
+                            taskStore.setKind(.task, for: tag)
+                        }
+                    }
+                }
+            }
+            // Ensure every imported link tag exists as a category.
+            store.items.flatMap(\.tagNames).forEach { store.addCategory($0) }
+        }
+
+        // Tasks.
+        if options.tasks != .skip, let tasks = settings?.tasks {
+            tasks.tagKinds.keys.forEach { store.addCategory($0) }
+            tasks.definitions.forEach { store.addCategory($0.tag) }
+            taskStore.importBackup(tasks, replace: options.tasks == .replace)
+            tasks.definitions.forEach { store.addCategory($0.tag) }
+        }
+
+        // Notifications: remaining rules, reminders and signing notice.
+        if options.notifications != .skip, let settings {
+            if options.notifications == .replace {
+                if let notifications = settings.notifications {
+                    notificationStore.replaceSettingsFromBackup(RemainingNotificationSettings(
+                        masterEnabled: notifications.masterEnabled,
+                        snoozeMinutes: notifications.snoozeMinutes,
+                        rules: notifications.rules,
+                        stoppedChains: [:],
+                        stoppedRuleIDs: [],
+                        didRequestFirstLaunchPermission: false,
+                        chainStates: nil
+                    ))
+                    reminderStore.manualExpiry = notifications.signingManualExpiry
+                }
+                reminderStore.items = settings.reminders.map { item in
+                    var copy = item
+                    if let linkID = item.linkID,
+                       let mapped = linkIDMap[linkID.uuidString],
+                       let uuid = UUID(uuidString: mapped) {
+                        copy.linkID = uuid
+                    }
+                    return copy
+                }
+                reminderStore.signingEnabled = settings.signingEnabled
+                reminderStore.signingHour = settings.signingHour
+                reminderStore.signingMinute = settings.signingMinute
+                reminderStore.shortcutName = settings.shortcutName
+            } else {
+                if let notifications = settings.notifications {
+                    notificationStore.appendImportedRules(notifications.rules)
+                    notificationStore.setSnoozeMinutes(notifications.snoozeMinutes)
+                    if notifications.masterEnabled && !notificationStore.masterEnabled {
+                        notificationStore.setMasterEnabled(true)
+                    }
+                }
+                for item in settings.reminders where !exactReminderDuplicate(item, backupLinks: backup.links) {
+                    var copy = item
+                    copy.id = UUID()
+                    if let linkID = item.linkID {
+                        if let mapped = linkIDMap[linkID.uuidString], let uuid = UUID(uuidString: mapped) {
+                            copy.linkID = uuid
+                        } else if !store.items.contains(where: { $0.id == linkID }) {
+                            copy.linkID = nil
+                        }
+                    }
+                    reminderStore.items.append(copy)
+                }
+                if settings.signingEnabled {
+                    reminderStore.signingEnabled = true
+                    reminderStore.signingHour = settings.signingHour
+                    reminderStore.signingMinute = settings.signingMinute
+                    reminderStore.shortcutName = settings.shortcutName
+                    if let expiry = settings.notifications?.signingManualExpiry {
+                        reminderStore.manualExpiry = expiry
+                    }
+                }
+            }
+        }
+
+        // Novel mode.
+        if options.novel != .skip, let settings {
+            novelStore.importBackup(
+                settings: settings.novelSettings,
+                progress: settings.novelProgress,
+                episodeLists: settings.novelEpisodeLists,
+                replace: options.novel == .replace,
+                overwriteConflicts: options.novelConflict == .overwrite,
+                idMap: linkIDMap
+            )
+        }
+
+        // Day records and stamps.
+        if options.records != .skip, let records = backup.dayRecords {
+            if options.records == .replace {
+                dayRecords = records
+            } else {
+                for (key, record) in records {
+                    if dayRecords[key] == nil || options.recordsConflict == .overwrite {
+                        dayRecords[key] = record
+                    }
+                }
+            }
             if let data = try? JSONEncoder().encode(dayRecords) {
                 UserDefaults.standard.set(data, forKey: "pocketLink.dayRecords.v1")
             }
         }
-        store.importItems(pendingImportItems, merge: merge)
-        if let pendingCombinedSettings {
-            self.pendingCombinedSettings = nil
-            pendingSettings = pendingCombinedSettings
-        } else {
-            message = merge ? "リンク一覧を統合しました。" : "リンク一覧を置換しました。"
+
+        // Appearance and behaviour settings.
+        if options.appearanceAndBehavior, let settings {
+            displayModeRaw = settings.displayMode
+            initialCategory = settings.initialCategory
+            globalCheckTimingRaw = settings.globalCheckTiming
+            sortModeRaw = settings.sortMode
+            startupModeRaw = settings.startupMode
+            if let zoom = settings.globalPageZoom { globalPageZoom = zoom }
+            if let target = settings.badgeTarget { badgeTarget = target }
+            if let byWeekday = settings.badgeTargetsByWeekday { badgeTargetsByWeekday = byWeekday }
+            if let mode = settings.badgeCountMode { badgeCountModeRaw = mode }
+            if let swapped = settings.swipeSwapped { swipeSwapped = swapped }
+            if let tasks = settings.tasks {
+                taskStore.setDayBoundaryMinutes(tasks.dayBoundaryMinutes)
+            }
+            if let behavior = settings.behavior {
+                siteSettingsSortRaw = behavior.siteSettingsSort
+                watchScopeRaw = behavior.watchScope
+                watchIncludeOptional = behavior.watchIncludeOptional
+                moveDoneToBottom = behavior.moveDoneToBottom
+                hideDoneToday = behavior.hideDoneToday
+                doneDisplayModeRaw = behavior.doneDisplayMode
+                wifiPrefetch = behavior.wifiPrefetch
+            }
+            if initialCategory != "すべて", initialCategory != "なし" {
+                store.addCategory(initialCategory)
+            }
+            if badgeTarget != "すべて", badgeTarget != "なし" {
+                store.addCategory(badgeTarget)
+            }
+            if let appearance = settings.appearance {
+                bearName = appearance.bearName
+                themeColorRaw = appearance.themeColor
+                bearAccessory = appearance.bearAccessory
+                bearScarfColorRaw = appearance.bearScarfColor
+                fontStyleRaw = appearance.fontStyle
+                characterRaw = appearance.character
+                characterNamesRaw = appearance.characterNames
+                characterDisplayModeRaw = appearance.characterDisplayMode
+                roomBackgroundModeRaw = appearance.roomBackgroundMode
+                appearanceModeRaw = appearance.appearanceMode
+                showPhrase = appearance.showPhrase
+                showDoneProgress = appearance.showDoneProgress
+                showProgressBar = appearance.showProgressBar
+                seenUnlockIDsRaw = appearance.seenUnlockIDs
+                unseenUnlockIDsRaw = appearance.unseenUnlockIDs
+                customBackgroundModeRaw = appearance.customBackgroundMode
+                customBackgroundScale = appearance.customBackgroundScale
+                customBackgroundOffsetX = appearance.customBackgroundOffsetX
+                customBackgroundOffsetY = appearance.customBackgroundOffsetY
+                if let data = appearance.customBackgroundData {
+                    if CustomBackgroundStore.saveData(data) {
+                        customBackgroundVersion += 1
+                        customBackgroundEnabled = appearance.customBackgroundEnabled
+                    } else {
+                        customBackgroundEnabled = false
+                    }
+                } else {
+                    CustomBackgroundStore.remove()
+                    customBackgroundVersion += 1
+                    customBackgroundEnabled = false
+                }
+                // Respect the backed-up icon selection even if the stamp
+                // threshold has not been reached on this device.
+                let iconName = appearance.alternateIconName.isEmpty ? nil : appearance.alternateIconName
+                if iconName == nil || Self.iconOptions.contains(where: { $0.iconName == iconName }) {
+                    if UIApplication.shared.alternateIconName != iconName {
+                        setAlternateIcon(iconName)
+                    }
+                }
+            }
         }
+
+        selectedTags = selectedTags.filter { store.categories.contains($0) }
+        updateBadge()
+        refreshUnlockNotice()
+        refreshNotifications()
+        message = "読み込みました。"
     }
 
     private func checkLinkStatuses() async {
@@ -4338,17 +4774,25 @@ struct ContentView: View {
             let accessed = url.startAccessingSecurityScopedResource()
             defer { if accessed { url.stopAccessingSecurityScopedResource() } }
             let data = try Data(contentsOf: url)
-            let decoder = JSONDecoder(); decoder.dateDecodingStrategy = .iso8601
-            if let combined = try? decoder.decode(CombinedBackup.self, from: data) {
-                pendingCombinedSettings = combined.settings
-                pendingCombinedRecords = combined.dayRecords
-                pendingImportItems = combined.links
-            } else if let links = try? store.decodeImportJSON(data) {
-                pendingCombinedSettings = nil
-                pendingCombinedRecords = nil
-                pendingImportItems = links
+            // New backups use ISO-8601 dates; older settings backups used
+            // the default numeric date encoding, so try both.
+            func decode<T: Decodable>(_ type: T.Type) -> T? {
+                let isoDecoder = JSONDecoder()
+                isoDecoder.dateDecodingStrategy = .iso8601
+                if let decoded = try? isoDecoder.decode(type, from: data) {
+                    return decoded
+                }
+                return try? JSONDecoder().decode(type, from: data)
+            }
+            loadDayRecords()
+            if let combined = decode(CombinedBackup.self) {
+                pendingBackup = PendingBackup(links: combined.links, settings: combined.settings, dayRecords: combined.dayRecords)
+            } else if let links = decode([LinkItem].self) {
+                pendingBackup = PendingBackup(links: links, settings: nil, dayRecords: nil)
+            } else if let settings = decode(SettingsBackup.self) {
+                pendingBackup = PendingBackup(links: nil, settings: settings, dayRecords: nil)
             } else {
-                pendingSettings = try decoder.decode(SettingsBackup.self, from: data)
+                throw CocoaError(.fileReadCorruptFile)
             }
         } catch {
             message = "読み込めませんでした。書き出したJSONファイルを選んでください。"
@@ -4356,7 +4800,125 @@ struct ContentView: View {
     }
 }
 
-struct SettingsBackupBox: Identifiable { let id = UUID(); let backup: SettingsBackup }
+
+struct ImportBackupView: View {
+    @Environment(\.dismiss) private var dismiss
+    let backup: PendingBackup
+    let preview: ImportPreview
+    let onApply: (ImportOptions) -> Void
+    @State private var options = ImportOptions()
+
+    private var hasLinksOrTags: Bool {
+        backup.links != nil || backup.settings != nil
+    }
+    private var hasTasks: Bool { backup.settings?.tasks != nil }
+    private var hasNotifications: Bool { backup.settings != nil }
+    private var hasNovel: Bool {
+        backup.settings?.novelSettings != nil
+            || backup.settings?.novelProgress != nil
+            || backup.settings?.novelEpisodeLists != nil
+    }
+    private var hasRecords: Bool { backup.dayRecords != nil }
+    private var hasAppearance: Bool { backup.settings != nil }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                if hasLinksOrTags {
+                    Section("リンク・タグ") {
+                        if let text = preview.linkText {
+                            Text(text).font(.caption).foregroundStyle(.secondary)
+                        }
+                        modePicker(selection: $options.links)
+                    }
+                }
+                if hasTasks {
+                    Section("タスク") {
+                        if let text = preview.taskText {
+                            Text(text).font(.caption).foregroundStyle(.secondary)
+                        }
+                        modePicker(selection: $options.tasks)
+                    }
+                }
+                if hasNotifications {
+                    Section("通知") {
+                        if let text = preview.notificationText {
+                            Text(text).font(.caption).foregroundStyle(.secondary)
+                        }
+                        modePicker(selection: $options.notifications)
+                    }
+                }
+                if hasNovel {
+                    Section("小説") {
+                        if let text = preview.novelText {
+                            Text(text).font(.caption).foregroundStyle(.secondary)
+                        }
+                        modePicker(selection: $options.novel)
+                        if options.novel == .add {
+                            Picker("同じサイトの続き位置", selection: $options.novelConflict) {
+                                ForEach(ImportConflictMode.allCases) { mode in
+                                    Text(mode.label).tag(mode)
+                                }
+                            }
+                            .tint(.primary)
+                        }
+                    }
+                }
+                if hasRecords {
+                    Section("記録・スタンプ") {
+                        if let text = preview.recordText {
+                            Text(text).font(.caption).foregroundStyle(.secondary)
+                        }
+                        Picker("読み込み方", selection: $options.records) {
+                            Text("統合").tag(ImportMode.add)
+                            Text("置換").tag(ImportMode.replace)
+                            Text("読み込まない").tag(ImportMode.skip)
+                        }
+                        .pickerStyle(.segmented)
+                        if options.records == .add {
+                            Picker("同じ日の記録", selection: $options.recordsConflict) {
+                                ForEach(ImportConflictMode.allCases) { mode in
+                                    Text(mode.label).tag(mode)
+                                }
+                            }
+                            .tint(.primary)
+                        }
+                    }
+                }
+                if hasAppearance {
+                    Section("見た目・動作設定") {
+                        if let text = preview.appearanceText {
+                            Text(text).font(.caption).foregroundStyle(.secondary)
+                        }
+                        Toggle("適用する", isOn: $options.appearanceAndBehavior)
+                    }
+                }
+            }
+            .navigationTitle("読み込み")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("キャンセル") { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("読み込む") {
+                        onApply(options)
+                        dismiss()
+                    }
+                }
+            }
+        }
+    }
+
+    private func modePicker(selection: Binding<ImportMode>) -> some View {
+        Picker("読み込み方", selection: selection) {
+            ForEach(ImportMode.allCases) { mode in
+                Text(mode.label).tag(mode)
+            }
+        }
+        .pickerStyle(.segmented)
+    }
+}
 
 struct BulkTagView: View {
     @Environment(\.dismiss) private var dismiss
@@ -4400,68 +4962,6 @@ struct BulkTagView: View {
     }
 }
 
-struct SettingsCompareView: View {
-    @Environment(\.dismiss) private var dismiss
-    let current: SettingsBackup
-    let backup: SettingsBackup
-    let onApply: (Set<Int>) -> Void
-    @State private var selected: Set<Int> = Set(0..<12)
-    private var rows: [(String, String, String)] {
-        [
-            ("表示方法", DisplayMode(rawValue: current.displayMode)?.label ?? current.displayMode, DisplayMode(rawValue: backup.displayMode)?.label ?? backup.displayMode),
-            ("初期タグ", current.initialCategory, backup.initialCategory),
-            ("全体確認タイミング", CheckTiming(rawValue: current.globalCheckTiming)?.label ?? current.globalCheckTiming, CheckTiming(rawValue: backup.globalCheckTiming)?.label ?? backup.globalCheckTiming),
-            ("並び替え", current.sortMode, backup.sortMode),
-            ("起動時", current.startupMode, backup.startupMode),
-            ("リマインダー一覧", "\(current.reminders.count)件", "\(backup.reminders.count)件"),
-            ("署名通知", "\(current.signingEnabled ? "オン" : "オフ") \(current.signingHour):\(String(format: "%02d", current.signingMinute)) \(current.shortcutName)", "\(backup.signingEnabled ? "オン" : "オフ") \(backup.signingHour):\(String(format: "%02d", backup.signingMinute)) \(backup.shortcutName)"),
-            ("タグ一覧", current.categories.joined(separator: ", "), backup.categories.joined(separator: ", ")),
-            ("全体の文字サイズ", zoomLabel(current.globalPageZoom), zoomLabel(backup.globalPageZoom)),
-            ("バッジ対象・曜日", badgeLabel(current), badgeLabel(backup)),
-            ("スワイプ左右入替", (current.swipeSwapped ?? false) ? "オン" : "オフ", (backup.swipeSwapped ?? false) ? "オン" : "オフ"),
-            ("小説モード", current.novelSettings?.summary ?? "なし", backup.novelSettings?.summary ?? "なし（古いバックアップ）")
-        ]
-    }
-    private func badgeLabel(_ backup: SettingsBackup) -> String {
-        let mode = backup.badgeCountMode == "incomplete" ? "未完了の数" : (backup.badgeCountMode == "none" ? "なし" : "今日開いていない数")
-        let standard = (backup.badgeTarget ?? "すべて") + "・" + mode
-        if let weekdaysByTag = backup.badgeWeekdaysByTag {
-            return standard + "（タグ別曜日\(weekdaysByTag.count)件）"
-        }
-        let count = backup.badgeTargetsByWeekday?.count ?? 0
-        return count == 0 ? standard : standard + "（曜日別\(count)件）"
-    }
-    private func zoomLabel(_ zoom: Double?) -> String {
-        switch zoom {
-        case 0.85: return "小"
-        case 1.15: return "大"
-        case 1.3: return "特大"
-        default: return "標準"
-        }
-    }
-    var body: some View {
-        NavigationStack {
-            List {
-                ForEach(Array(rows.enumerated()), id: \.offset) { index, row in
-                    Toggle(isOn: Binding(get: { selected.contains(index) }, set: { if $0 { selected.insert(index) } else { selected.remove(index) } })) {
-                        VStack(alignment: .leading, spacing: 3) {
-                            Text(row.0).font(.headline)
-                            Text("現在: " + row.1).font(.caption).foregroundStyle(.secondary)
-                            Text("バックアップ: " + row.2).font(.caption)
-                        }
-                    }
-                }
-            }
-            .navigationTitle("設定を比較")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) { Button("キャンセル") { dismiss() } }
-                ToolbarItem(placement: .confirmationAction) { Button("適用") { onApply(selected); dismiss() }.disabled(selected.isEmpty) }
-            }
-        }
-    }
-}
-
 extension URL: @retroactive Identifiable { public var id: String { absoluteString } }
 
 struct ShareSheet: UIViewControllerRepresentable {
@@ -4477,6 +4977,7 @@ struct ShareSheet: UIViewControllerRepresentable {
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("6.31", ["週の報告と書き出し・読み込みを見直しました。"]),
         ("6.30", ["アプリアイコンを追加しました。"]),
         ("6.29", ["Apple Watchに対応しました。"]),
         ("6.28", ["タスクを追加できるようにしました。"]),
@@ -5254,6 +5755,7 @@ struct RecordCalendarView: View {
     @State private var memoText = ""
     @State private var displayedMonth: Date = Calendar.current.date(from: Calendar.current.dateComponents([.year, .month], from: Date())) ?? Date()
     @State private var selectedDate: Date = Date()
+    @State private var weekOffset = 0
 
     private var calendar: Calendar { Calendar.current }
 
@@ -5372,11 +5874,112 @@ struct RecordCalendarView: View {
         }
     }
 
+
+    private var displayedWeekStart: Date {
+        let logicalToday = DayBoundary.logicalDate(for: Date())
+        let weekday = calendar.component(.weekday, from: logicalToday)
+        let daysSinceMonday = (weekday + 5) % 7
+        let monday = calendar.date(byAdding: .day, value: -daysSinceMonday, to: logicalToday) ?? logicalToday
+        return calendar.date(byAdding: .day, value: weekOffset * 7, to: monday) ?? monday
+    }
+
+    private var displayedWeekDays: [Date] {
+        (0..<7).compactMap { calendar.date(byAdding: .day, value: $0, to: displayedWeekStart) }
+    }
+
+    private var displayedWeekRecords: [DayRecord?] {
+        displayedWeekDays.map { record(for: $0) }
+    }
+
+    private var weeklyStampCount: Int {
+        displayedWeekRecords.compactMap { $0 }.filter {
+            $0.targetCount > 0 && $0.doneCount >= $0.targetCount && !$0.hasSkipped
+        }.count
+    }
+
+    private var weeklyDoneCount: Int {
+        displayedWeekRecords.compactMap { $0 }.reduce(0) { $0 + $1.doneCount }
+    }
+
+    private var weeklyTargetCount: Int {
+        displayedWeekRecords.compactMap { $0 }.reduce(0) { $0 + $1.targetCount }
+    }
+
+    private var weeklyBonusCount: Int {
+        displayedWeekRecords.compactMap { $0 }.reduce(0) { $0 + ($1.bonusCount ?? 0) }
+    }
+
+    private var weeklyPhrase: String {
+        if weeklyStampCount >= 5 { return "今週はたくさん進んだね。" }
+        if weeklyStampCount >= 1 { return "今週もちょっとずつ進んだね。" }
+        if weeklyDoneCount > 0 { return "できた分だけ、ちゃんと進んでるよ。" }
+        return "休む週があっても大丈夫だよ。"
+    }
+
+    private var weeklyReport: some View {
+        let start = displayedWeekStart
+        let end = calendar.date(byAdding: .day, value: 6, to: start) ?? start
+        let startText = "\(calendar.component(.month, from: start))/\(calendar.component(.day, from: start))"
+        let endText = "\(calendar.component(.month, from: end))/\(calendar.component(.day, from: end))"
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Button {
+                    weekOffset -= 1
+                } label: { Image(systemName: "chevron.left") }
+                .accessibilityLabel("前の週")
+                Spacer()
+                Text("週の報告 \(startText)〜\(endText)")
+                    .font(.subheadline.weight(.semibold))
+                Spacer()
+                Button {
+                    weekOffset += 1
+                } label: { Image(systemName: "chevron.right") }
+                .disabled(weekOffset >= 0)
+                .accessibilityLabel("次の週")
+            }
+            HStack(spacing: 12) {
+                Label("スタンプ \(weeklyStampCount)こ", systemImage: "pawprint.fill")
+                Text("済み \(weeklyDoneCount)/\(weeklyTargetCount)件")
+                if weeklyBonusCount > 0 {
+                    Text("任意ボーナス \(weeklyBonusCount)件")
+                }
+            }
+            .font(.caption)
+            HStack(alignment: .bottom, spacing: 8) {
+                ForEach(Array(displayedWeekDays.enumerated()), id: \.offset) { index, day in
+                    let record = record(for: day)
+                    let ratio = record.flatMap { $0.targetCount > 0 ? min(1, Double($0.doneCount) / Double($0.targetCount)) : nil } ?? 0
+                    VStack(spacing: 3) {
+                        ZStack(alignment: .bottom) {
+                            RoundedRectangle(cornerRadius: 3)
+                                .fill(Color.secondary.opacity(0.15))
+                                .frame(width: 18, height: 36)
+                            RoundedRectangle(cornerRadius: 3)
+                                .fill(themeColor.opacity(record == nil || record?.targetCount == 0 ? 0.25 : 0.85))
+                                .frame(width: 18, height: max(3, 36 * ratio))
+                        }
+                        Text(["月", "火", "水", "木", "金", "土", "日"][index])
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .accessibilityLabel("\(["月", "火", "水", "木", "金", "土", "日"][index])曜日 \(record?.doneCount ?? 0)/\(record?.targetCount ?? 0)件")
+                }
+            }
+            Text("\(bearName)：\(weeklyPhrase)")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+        .padding(12)
+        .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 14))
+    }
+
     var body: some View {
         NavigationStack {
             ScrollView {
             VStack(spacing: 16) {
                 bearRoom
+                weeklyReport
                 HStack {
                     Button {
                         if let prev = calendar.date(byAdding: .month, value: -1, to: displayedMonth) { displayedMonth = prev }
@@ -6258,7 +6861,7 @@ struct ReminderListView: View {
                     ))
                 }
 
-                Section("残り通知") {
+                Section {
                     ForEach(notificationStore.rules) { rule in
                         RemainingNotificationRuleRow(rule: rule) {
                             editingRule = rule
@@ -6287,6 +6890,10 @@ struct ReminderListView: View {
                         Text("2時間後").tag(120)
                     }
                     .tint(.primary)
+                } header: {
+                    Text("残り通知")
+                } footer: {
+                    Text("残りがなくなると止まります。あとから追加した場合、今日の通知タイミングが残っていればその時刻に、残っていなければ追加した時点で通知します。")
                 }
 
                 Section("署名更新") {
