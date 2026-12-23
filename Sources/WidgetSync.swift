@@ -401,7 +401,7 @@ struct PhoneWidgetSettingsSection: View {
                     .frame(maxHeight: .infinity)
                 } else {
                     ForEach(Array(previewEntries.prefix(3)), id: \.id) { entry in
-                        HStack(spacing: 3) {
+                        HStack(spacing: 5) {
                             VStack(alignment: .leading, spacing: 1) {
                                 Text(entry.title).font(.headline.weight(.semibold)).lineLimit(1)
                                     .foregroundStyle(previewRowTextColor)
@@ -411,7 +411,7 @@ struct PhoneWidgetSettingsSection: View {
                                         .lineLimit(1)
                                 }
                             }
-                            Spacer(minLength: 2)
+                            Spacer(minLength: 4)
                             if homeActionMode != "displayOnly" {
                             if entry.startedAt != nil || entry.kind == "task" {
                                 // Match the widget: tasks get a start
@@ -440,7 +440,7 @@ struct PhoneWidgetSettingsSection: View {
                                 .accessibilityLabel("\(entry.title)を今日はやらない")
                             }
                         }
-                        .padding(.horizontal, 3)
+                        .padding(.horizontal, 6)
                         .padding(.vertical, 3)
                         // Match the medium widget's row height.
                         .frame(height: 42)
@@ -449,9 +449,7 @@ struct PhoneWidgetSettingsSection: View {
                     }
                 }
             }
-            // Match the medium widget's hairline horizontal inset.
-            .padding(.horizontal, 2)
-            .padding(.vertical, 6)
+            .padding(6)
 
             if showCharacter, !previewEntries.isEmpty {
                 // Match the medium widget: very small, bottom-right.
@@ -461,8 +459,8 @@ struct PhoneWidgetSettingsSection: View {
                     .opacity(0.95)
                     .allowsHitTesting(false)
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
-                    .padding(.trailing, 2)
-                    .padding(.bottom, 2)
+                    .padding(.trailing, 3)
+                    .padding(.bottom, 3)
             }
         }
         .frame(height: 168)
