@@ -3099,7 +3099,7 @@ struct ContentView: View {
                         .padding(.vertical, 3)
                 )
                 .listRowSeparator(showsCharacterBackground ? .hidden : .automatic)
-                .listRowInsets(EdgeInsets(top: 3, leading: 14, trailing: 14))
+                .listRowInsets(EdgeInsets(top: 3, leading: 14, bottom: 3, trailing: 14))
             }
             .onMove { offsets, destination in
                 guard searchText.isEmpty else { return }
