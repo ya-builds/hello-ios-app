@@ -518,7 +518,7 @@ struct HelloWidgetView: View {
                     Text(PhoneWidgetStore.isAppGroupAvailable
                          ? "アプリを開いてください"
                          : "共有設定が使えません")
-                        .font(.subheadline.weight(.semibold))
+                        .font(.headline.weight(.semibold))
                         .foregroundStyle(Color(hex: theme.onBackgroundHex))
                     Spacer()
                 } else if entries.isEmpty {
@@ -529,7 +529,7 @@ struct HelloWidgetView: View {
                                                 accent: Color(hex: theme.accentHex))
                         }
                         Text("今日はおしまい")
-                            .font(.headline.weight(.bold))
+                            .font(.title3.weight(.bold))
                             .foregroundStyle(Color(hex: theme.onBackgroundHex))
                         Spacer()
                     }
@@ -561,12 +561,12 @@ struct HelloWidgetView: View {
         HStack(spacing: family == .systemLarge ? 8 : 6) {
             VStack(alignment: .leading, spacing: 1) {
                 Text(item.title)
-                    .font(.subheadline.weight(.semibold))
+                    .font(.headline.weight(.semibold))
                     .foregroundStyle(Color(hex: theme.inkHex))
                     .lineLimit(1)
                 if !item.memo.isEmpty {
                     Text(item.memo)
-                        .font(.caption2)
+                        .font(.caption)
                         .foregroundStyle(Color(hex: theme.inkHex).opacity(0.65))
                         .lineLimit(1)
                 }
@@ -577,7 +577,7 @@ struct HelloWidgetView: View {
                     actionButton(item: item, day: day, action: "pause")
                 } else {
                     Text("開始中")
-                        .font(.caption2.weight(.bold))
+                        .font(.caption.weight(.bold))
                         .foregroundStyle(.teal)
                 }
             } else if config.actionMode != "displayOnly", let day {
@@ -620,12 +620,12 @@ struct HelloWidgetView: View {
                           ? Color.orange
                           : (isDone || isStart || isPause ? Color(hex: theme.accentHex) : Color.white.opacity(0.9)))
                 Image(systemName: confirming ? "checkmark" : (isStart ? "play.fill" : (isPause ? "pause.fill" : (isDone ? "pawprint.fill" : "shoeprints.fill"))))
-                    .font(.system(size: isDone ? 16 : 14, weight: .bold))
+                    .font(.system(size: isDone ? 18 : 16, weight: .bold))
                     .foregroundStyle(isDone || isStart || isPause || confirming
                                      ? Color.white
                                      : Color(hex: theme.inkHex).opacity(0.65))
             }
-            .frame(width: family == .systemLarge ? 36 : 30, height: family == .systemLarge ? 36 : 30)
+            .frame(width: family == .systemLarge ? 40 : 34, height: family == .systemLarge ? 40 : 34)
             .overlay {
                 if confirming {
                     Circle().stroke(Color.orange, lineWidth: 2.5)
@@ -646,9 +646,9 @@ struct HelloWidgetView: View {
     private func circularView(count: Int) -> some View {
         VStack(spacing: 1) {
             Image(systemName: "pawprint.fill")
-                .font(.system(size: 15, weight: .bold))
+                .font(.system(size: 17, weight: .bold))
             Text("\(count)")
-                .font(.headline.weight(.bold))
+                .font(.title3.weight(.bold))
         }
         .accessibilityLabel("\(config.tag)の残り\(count)件")
     }
@@ -658,30 +658,35 @@ struct HelloWidgetView: View {
         // width for the title and give the actions their own bottom row.
         // Each button then gets a much wider tap target than the old
         // 30pt circles squeezed beside the text.
-        VStack(alignment: .leading, spacing: 2) {
-            HStack(spacing: 4) {
-                Image(systemName: "pawprint.fill")
-                    .font(.caption2.weight(.bold))
-                Text(config.tagDeleted ? "" : config.tag)
-                    .font(.caption.weight(.bold))
-                    .lineLimit(1)
-                Spacer(minLength: 4)
-                if !entries.isEmpty {
-                    Text("残り\(entries.count)件")
-                        .font(.caption2.weight(.semibold))
-                        .lineLimit(1)
-                }
-            }
+        VStack(alignment: .leading, spacing: 3) {
             if entries.isEmpty {
-                Text(config.tagDeleted ? "" : "今日はおしまい")
-                    .font(.footnote.weight(.semibold))
-                    .lineLimit(1)
+                HStack(spacing: 4) {
+                    Image(systemName: "pawprint.fill")
+                        .font(.subheadline.weight(.bold))
+                    Text(config.tagDeleted ? "" : "今日はおしまい")
+                        .font(.headline.weight(.semibold))
+                        .lineLimit(1)
+                    Spacer(minLength: 4)
+                    if !config.tagDeleted {
+                        Text(config.tag)
+                            .font(.caption.weight(.semibold))
+                            .lineLimit(1)
+                    }
+                }
                 Spacer(minLength: 0)
             } else {
-                Text(entries[0].title)
-                    .font(.footnote.weight(.semibold))
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.8)
+                HStack(spacing: 4) {
+                    Image(systemName: "pawprint.fill")
+                        .font(.subheadline.weight(.bold))
+                    Text(entries[0].title)
+                        .font(.headline.weight(.semibold))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.8)
+                    Spacer(minLength: 4)
+                    Text("\(config.tag) 残り\(entries.count)件")
+                        .font(.caption.weight(.semibold))
+                        .lineLimit(1)
+                }
                 if config.actionMode != "displayOnly", let day, let first = entries.first {
                     HStack(spacing: 6) {
                         if !isStarted(item: first, day: day) {
@@ -714,9 +719,9 @@ struct HelloWidgetView: View {
                                                       logicalDay: day.logicalDay,
                                                       mode: config.actionMode)) {
             Image(systemName: confirming ? "checkmark" : (isStart ? "play.fill" : (isPause ? "pause.fill" : (isDone ? "pawprint.fill" : "shoeprints.fill"))))
-                .font(.system(size: 18, weight: .bold))
+                .font(.system(size: 20, weight: .bold))
                 .frame(maxWidth: .infinity)
-                .frame(height: 32)
+                .frame(height: 36)
                 .background(confirming ? Color.orange.opacity(0.85) : Color.white.opacity(0.18),
                             in: Capsule())
                 .overlay {
@@ -1137,7 +1142,7 @@ struct PomodoroWidgetView: View {
                 Text(family == .accessoryInline || family == .accessoryCircular
                      ? "共有不可"
                      : "共有設定が使えません")
-                    .font(.caption.weight(.bold))
+                    .font(.subheadline.weight(.bold))
                     .multilineTextAlignment(.center)
                     .padding(8)
             } else {
@@ -1149,9 +1154,9 @@ struct PomodoroWidgetView: View {
                     AccessoryWidgetBackground()
                     VStack(spacing: 0) {
                         Image(systemName: "timer")
-                            .font(.caption2)
+                            .font(.caption)
                         Text(remainingText)
-                            .font(.caption2.monospacedDigit().weight(.bold))
+                            .font(.caption.monospacedDigit().weight(.bold))
                             .lineLimit(1)
                             .minimumScaleFactor(0.7)
                     }
@@ -1160,13 +1165,13 @@ struct PomodoroWidgetView: View {
                 HStack(spacing: 8) {
                     VStack(alignment: .leading, spacing: 1) {
                         Text(state.phase.label)
-                            .font(.caption.weight(.bold))
+                            .font(.subheadline.weight(.bold))
                         Text(remainingText)
-                            .font(.title3.monospacedDigit().weight(.bold))
+                            .font(.title2.monospacedDigit().weight(.bold))
                     }
                     Spacer(minLength: 4)
                     actionButtons(compact: true)
-                        .frame(width: 92)
+                        .frame(width: 104)
                 }
             default:
                 Group {
@@ -1186,11 +1191,11 @@ struct PomodoroWidgetView: View {
                                         Image(systemName: theme.symbol)
                                             .foregroundStyle(appColor)
                                         Text(state.phase.label)
-                                            .font(.subheadline.weight(.bold))
+                                            .font(.headline.weight(.bold))
                                             .lineLimit(1)
                                         if state.completedFocusCount > 0 {
                                             Text("\(state.completedFocusCount)回")
-                                                .font(.caption2.weight(.bold))
+                                                .font(.caption.weight(.bold))
                                                 .foregroundStyle(inkColor.opacity(0.72))
                                         }
                                     }
@@ -1215,12 +1220,12 @@ struct PomodoroWidgetView: View {
                                     Image(systemName: theme.symbol)
                                         .foregroundStyle(appColor)
                                     Text(state.phase.label)
-                                        .font(.headline)
+                                        .font(.title3.weight(.semibold))
                                         .lineLimit(1)
                                     Spacer(minLength: 2)
                                     if state.completedFocusCount > 0 {
                                         Text("\(state.completedFocusCount)回")
-                                            .font(.caption.weight(.bold))
+                                            .font(.subheadline.weight(.bold))
                                             .foregroundStyle(inkColor.opacity(0.72))
                                     }
                                 }
@@ -1266,13 +1271,13 @@ struct PomodoroWidgetView: View {
         if let endsAt = state.endsAt, state.pausedRemainingSeconds == nil,
            state.phase == .focus || state.phase == .breakTime || state.phase == .longBreak {
             Text(timerInterval: entry.date...max(entry.date, endsAt), countsDown: true)
-                .font(.system(size: family == .systemSmall ? 30 : 40,
+                .font(.system(size: family == .systemSmall ? 34 : 44,
                               weight: .bold, design: .rounded).monospacedDigit())
                 .lineLimit(1)
                 .minimumScaleFactor(0.7)
         } else {
             Text(remainingText)
-                .font(.system(size: family == .systemSmall ? 30 : 40,
+                .font(.system(size: family == .systemSmall ? 34 : 44,
                               weight: .bold, design: .rounded).monospacedDigit())
                 .lineLimit(1)
                 .minimumScaleFactor(0.7)
@@ -1288,7 +1293,12 @@ struct PomodoroWidgetView: View {
 
     @ViewBuilder
     private func actionButtons(compact: Bool) -> some View {
-        HStack(spacing: compact ? 6 : 8) {
+        // Compact surfaces stack the buttons: side by side, the
+        // labels truncated and each target was narrow.
+        let layout = compact
+            ? AnyLayout(VStackLayout(spacing: 4))
+            : AnyLayout(HStackLayout(spacing: 8))
+        layout {
             switch state.phase {
             case .idle, .awaitingFocus:
                 intentButton(action: "startFocus", title: "始める", icon: "play.fill", compact: compact)
@@ -1309,15 +1319,15 @@ struct PomodoroWidgetView: View {
         Button(intent: PomodoroWidgetIntent(action: action)) {
             HStack(spacing: 4) {
                 Image(systemName: icon)
-                    .font(.caption.weight(.bold))
+                    .font(.subheadline.weight(.bold))
                 Text(title)
-                    .font(compact ? .caption.weight(.bold) : .subheadline.weight(.bold))
+                    .font(compact ? .subheadline.weight(.bold) : .headline.weight(.bold))
                     .lineLimit(1)
                     .minimumScaleFactor(0.8)
             }
             .foregroundStyle(Color.white)
             .frame(maxWidth: .infinity)
-            .frame(height: compact ? 32 : 36)
+            .frame(height: compact ? 34 : 40)
             .background(inkColor, in: Capsule())
             .contentShape(Capsule())
         }
@@ -1353,18 +1363,18 @@ struct PomodoroLiveActivity: Widget {
                     VStack(spacing: 2) {
                         Label(context.state.effectivePhase(isStale: context.isStale).label,
                               systemImage: context.state.themeSymbol)
-                            .font(.headline)
+                            .font(.title3.weight(.semibold))
                             .lineLimit(1)
                         if context.state.completedFocusCount > 0 {
                             Text("\(context.state.completedFocusCount)回終わり")
-                                .font(.caption2)
+                                .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
                     }
                 }
                 DynamicIslandExpandedRegion(.trailing) {
                     PomodoroLiveActivityTimer(context: context)
-                        .font(.title3.monospacedDigit().weight(.bold))
+                        .font(.title2.monospacedDigit().weight(.bold))
                 }
                 DynamicIslandExpandedRegion(.bottom) {
                     PomodoroLiveActivityButtons(context: context)
@@ -1378,14 +1388,14 @@ struct PomodoroLiveActivity: Widget {
                 case .phaseAndTime:
                     Text(context.state
                         .effectivePhase(isStale: context.isStale).label)
-                        .font(.caption.weight(.semibold))
+                        .font(.subheadline.weight(.semibold))
                         .lineLimit(1)
-                        .frame(width: 56, alignment: .leading)
+                        .frame(width: 64, alignment: .leading)
                 }
             } compactTrailing: {
                 PomodoroLiveActivityTimer(context: context)
-                    .font(.caption.monospacedDigit().weight(.bold))
-                    .frame(width: 44)
+                    .font(.subheadline.monospacedDigit().weight(.bold))
+                    .frame(width: 52)
             } minimal: {
                 Image(systemName: context.state.themeSymbol)
                     .foregroundStyle(Color(hex: context.state.accentHex))
@@ -1476,11 +1486,11 @@ private struct PomodoroLiveActivityButtons: View {
     private func button(action: String, title: String, icon: String) -> some View {
         Button(intent: PomodoroLiveActivityIntent(action: action)) {
             Label(title, systemImage: icon)
-                .font(.subheadline.weight(.bold))
+                .font(.headline.weight(.bold))
                 .lineLimit(1)
                 .minimumScaleFactor(0.8)
                 .frame(maxWidth: .infinity)
-                .frame(height: 34)
+                .frame(height: 40)
         }
         .buttonStyle(.plain)
         .foregroundStyle(Color.white)
@@ -1500,22 +1510,22 @@ private struct PomodoroLiveActivityLockView: View {
                 VStack(alignment: .leading, spacing: 3) {
                     Label(context.state.effectivePhase(isStale: context.isStale).label,
                           systemImage: context.state.themeSymbol)
-                        .font(.headline)
+                        .font(.title3.weight(.semibold))
                         .lineLimit(1)
                     if context.state.completedFocusCount > 0 {
                         Text("\(context.state.completedFocusCount)回終わり")
-                            .font(.caption.weight(.semibold))
+                            .font(.subheadline.weight(.semibold))
                             .opacity(0.88)
                     }
                     if context.state.isPaused {
                         Text("一時停止中")
-                            .font(.caption.weight(.semibold))
+                            .font(.subheadline.weight(.semibold))
                             .opacity(0.88)
                     }
                 }
                 Spacer(minLength: 8)
                 PomodoroLiveActivityTimer(context: context)
-                    .font(.system(size: 38, weight: .bold, design: .rounded).monospacedDigit())
+                    .font(.system(size: 42, weight: .bold, design: .rounded).monospacedDigit())
             }
             if let endsAt = context.state.endsAt,
                context.state.phase.isRunningPhase,
@@ -1561,11 +1571,11 @@ struct StartedEntryLiveActivity: Widget {
                 DynamicIslandExpandedRegion(.center) {
                     VStack(spacing: 2) {
                         Text(startedDisplayTitle(context))
-                            .font(.headline)
+                            .font(.title3.weight(.semibold))
                             .lineLimit(2)
                         if !context.state.tag.isEmpty {
                             Text(context.state.tag)
-                                .font(.caption2)
+                                .font(.caption)
                                 .foregroundStyle(.secondary)
                                 .lineLimit(1)
                         }
@@ -1573,7 +1583,7 @@ struct StartedEntryLiveActivity: Widget {
                 }
                 DynamicIslandExpandedRegion(.trailing) {
                     StartedEntryLiveActivityTimer(context: context)
-                        .font(.title3.monospacedDigit().weight(.bold))
+                        .font(.title2.monospacedDigit().weight(.bold))
                 }
                 DynamicIslandExpandedRegion(.bottom) {
                     StartedEntryLiveActivityButtons(context: context)
@@ -1582,7 +1592,7 @@ struct StartedEntryLiveActivity: Widget {
                 switch context.state.dynamicIslandDisplay {
                 case .titleAndTime:
                     Text(startedDisplayTitle(context))
-                        .font(.caption.weight(.semibold))
+                        .font(.subheadline.weight(.semibold))
                         .lineLimit(1)
                         .truncationMode(.tail)
                         .frame(width: 96, alignment: .leading)
@@ -1594,8 +1604,8 @@ struct StartedEntryLiveActivity: Widget {
                 }
             } compactTrailing: {
                 StartedEntryLiveActivityTimer(context: context)
-                    .font(.caption.monospacedDigit().weight(.bold))
-                    .frame(width: 44)
+                    .font(.subheadline.monospacedDigit().weight(.bold))
+                    .frame(width: 52)
             } minimal: {
                 Image(systemName: context.attributes.kind == "task"
                       ? "checklist" : context.state.themeSymbol)
@@ -1675,11 +1685,11 @@ private struct StartedEntryLiveActivityButtons: View {
             action: action
         )) {
             Label(title, systemImage: icon)
-                .font(.subheadline.weight(.bold))
+                .font(.headline.weight(.bold))
                 .lineLimit(1)
                 .minimumScaleFactor(0.7)
                 .frame(maxWidth: .infinity)
-                .frame(height: 34)
+                .frame(height: 40)
         }
         .buttonStyle(.plain)
         .foregroundStyle(Color.white)
@@ -1704,7 +1714,7 @@ private struct StartedEntryLiveActivityLockView: View {
                 StartedEntryLiveActivityCharacter(context: context, size: 54)
                 VStack(alignment: .leading, spacing: 3) {
                     Text(startedDisplayTitle(context))
-                        .font(.headline)
+                        .font(.title3.weight(.semibold))
                         .lineLimit(2)
                     HStack(spacing: 6) {
                         if !context.state.tag.isEmpty {
@@ -1714,13 +1724,13 @@ private struct StartedEntryLiveActivityLockView: View {
                             Text(estimateText)
                         }
                     }
-                    .font(.caption.weight(.semibold))
+                    .font(.subheadline.weight(.semibold))
                     .opacity(0.88)
                     .lineLimit(1)
                     if (context.state.showsTaskNames ?? true),
                        !context.state.memo.isEmpty {
                         Text(context.state.memo)
-                            .font(.caption)
+                            .font(.subheadline)
                             .opacity(0.88)
                             .lineLimit(1)
                     }
@@ -1728,10 +1738,10 @@ private struct StartedEntryLiveActivityLockView: View {
                 Spacer(minLength: 8)
                 VStack(alignment: .trailing, spacing: 2) {
                     StartedEntryLiveActivityTimer(context: context)
-                        .font(.system(size: 34, weight: .bold, design: .rounded).monospacedDigit())
+                        .font(.system(size: 38, weight: .bold, design: .rounded).monospacedDigit())
                     Text(context.state.estimateEndsAt != nil && !context.isStale
                          ? "目安まで" : "経過")
-                        .font(.caption2.weight(.semibold))
+                        .font(.caption.weight(.semibold))
                         .opacity(0.88)
                 }
             }
@@ -1770,11 +1780,11 @@ struct RemainingLiveActivity: Widget {
                     Text(context.state.remainingCount == 0
                          ? "タスクはおしまい"
                          : "未完了タスク \(context.state.remainingCount)件")
-                        .font(.headline)
+                        .font(.title3.weight(.semibold))
                         .lineLimit(1)
                     Spacer(minLength: 4)
                     Text("\(context.state.remainingCount)")
-                        .font(.system(size: 30, weight: .bold, design: .rounded).monospacedDigit())
+                        .font(.system(size: 34, weight: .bold, design: .rounded).monospacedDigit())
                 }
                 RemainingLiveActivityTaskRows(
                     context: context,
@@ -1814,12 +1824,12 @@ struct RemainingLiveActivity: Widget {
                     Text(context.state.remainingCount == 0
                          ? "タスクはおしまい"
                          : "未完了タスク \(context.state.remainingCount)件")
-                        .font(.headline)
+                        .font(.title3.weight(.semibold))
                         .lineLimit(1)
                 }
                 DynamicIslandExpandedRegion(.trailing) {
                     Text("\(context.state.remainingCount)")
-                        .font(.title3.monospacedDigit().weight(.bold))
+                        .font(.title2.monospacedDigit().weight(.bold))
                 }
                 DynamicIslandExpandedRegion(.bottom) {
                     VStack(spacing: 8) {
@@ -1832,10 +1842,10 @@ struct RemainingLiveActivity: Widget {
                 case .nextTaskAndCount:
                     HStack(spacing: 4) {
                         Image(systemName: "pawprint.fill")
-                            .font(.caption.weight(.bold))
+                            .font(.subheadline.weight(.bold))
                             .foregroundStyle(Color(hex: context.state.accentHex))
                         Text(compactLeadingTitle(context.state))
-                            .font(.caption.weight(.semibold))
+                            .font(.subheadline.weight(.semibold))
                             .lineLimit(1)
                             .truncationMode(.tail)
                     }
@@ -1855,17 +1865,17 @@ struct RemainingLiveActivity: Widget {
                         )
                     } else {
                         Image(systemName: "pawprint.fill")
-                            .font(.caption.weight(.bold))
+                            .font(.subheadline.weight(.bold))
                             .foregroundStyle(Color(hex: context.state.accentHex))
                             .frame(width: 24, height: 24)
                     }
                 }
             } compactTrailing: {
                 Text("\(context.state.remainingCount)件")
-                    .font(.caption.monospacedDigit().weight(.bold))
+                    .font(.subheadline.monospacedDigit().weight(.bold))
             } minimal: {
                 Text("\(context.state.remainingCount)")
-                    .font(.caption.monospacedDigit().weight(.bold))
+                    .font(.subheadline.monospacedDigit().weight(.bold))
                     .foregroundStyle(Color(hex: context.state.accentHex))
             }
             .keylineTint(Color(hex: context.state.accentHex))
@@ -1887,7 +1897,7 @@ struct RemainingLiveActivity: Widget {
 }
 
 /// The next three incomplete tasks, each with start/pause, done
-/// (paw) and skip-today (footprints) buttons. Buttons are 42x38pt
+/// (paw) and skip-today (footprints) buttons. Buttons are 46x40pt
 /// so they stay easy to tap on the Lock Screen; the title takes
 /// the remaining width and truncates to one line. Rows from an
 /// activity started by an older version have no task id and show the
@@ -1908,7 +1918,7 @@ private struct RemainingLiveActivityTaskRows: View {
                 ) { index, task in
                     HStack(spacing: 6) {
                         Text(displayTitle(task: task, index: index))
-                            .font(.subheadline.weight(.semibold))
+                            .font(.headline.weight(.semibold))
                             .lineLimit(1)
                             .truncationMode(.tail)
                         Spacer(minLength: 4)
@@ -1931,7 +1941,7 @@ private struct RemainingLiveActivityTaskRows: View {
                             )
                         }
                     }
-                    .frame(height: 38)
+                    .frame(height: 40)
                 }
             }
         }
@@ -1971,8 +1981,8 @@ private struct RemainingLiveActivityTaskRows: View {
             action: action
         )) {
             Image(systemName: icon)
-                .font(.system(size: 17, weight: .bold))
-                .frame(width: 42, height: 38)
+                .font(.system(size: 19, weight: .bold))
+                .frame(width: 46, height: 40)
                 .background(
                     isSkip
                         ? Color(hex: context.state.inkHex).opacity(0.16)
@@ -1996,10 +2006,10 @@ private struct RemainingLiveActivityPomodoroButton: View {
     var body: some View {
         Button(intent: PomodoroLiveActivityIntent(action: "startFocus")) {
             Label("ポモドーロ開始", systemImage: "play.fill")
-                .font(.subheadline.weight(.bold))
+                .font(.headline.weight(.bold))
                 .lineLimit(1)
                 .frame(maxWidth: .infinity)
-                .frame(height: 34)
+                .frame(height: 36)
         }
         .buttonStyle(.plain)
         .foregroundStyle(Color.white)

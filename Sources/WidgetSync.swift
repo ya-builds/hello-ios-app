@@ -399,7 +399,7 @@ struct PhoneWidgetSettingsSection: View {
                                               character: characterID, size: 52)
                         }
                         Text("今日はおしまい")
-                            .font(.subheadline.weight(.bold))
+                            .font(.title3.weight(.bold))
                             .foregroundStyle(previewInkColor)
                         Spacer()
                     }
@@ -408,10 +408,10 @@ struct PhoneWidgetSettingsSection: View {
                     ForEach(Array(previewEntries.prefix(3))) { entry in
                         HStack(spacing: 8) {
                             VStack(alignment: .leading, spacing: 1) {
-                                Text(entry.title).font(.subheadline.weight(.semibold)).lineLimit(1)
+                                Text(entry.title).font(.headline.weight(.semibold)).lineLimit(1)
                                     .foregroundStyle(Color(hex: theme.inkHex))
                                 if !entry.memo.isEmpty {
-                                    Text(entry.memo).font(.caption2)
+                                    Text(entry.memo).font(.caption)
                                         .foregroundStyle(Color(hex: theme.inkHex).opacity(0.65))
                                         .lineLimit(1)
                                 }
@@ -419,20 +419,20 @@ struct PhoneWidgetSettingsSection: View {
                             Spacer(minLength: 4)
                             if homeActionMode != "displayOnly" {
                             Image(systemName: "pawprint.fill")
-                                .font(.system(size: 17, weight: .bold))
+                                .font(.system(size: 18, weight: .bold))
                                 .foregroundStyle(.white)
-                                .frame(width: 30, height: 30)
+                                .frame(width: 34, height: 34)
                                 .background(Color(hex: theme.accentHex), in: Circle())
                                 .accessibilityLabel("\(entry.title)を済みにする")
                             Image(systemName: "shoeprints.fill")
-                                .font(.system(size: 15, weight: .bold))
+                                .font(.system(size: 16, weight: .bold))
                                 .foregroundStyle(Color(hex: theme.inkHex).opacity(0.65))
-                                .frame(width: 30, height: 30)
+                                .frame(width: 34, height: 34)
                                 .background(Color.white.opacity(0.85), in: Circle())
                                 .accessibilityLabel("\(entry.title)を今日はやらない")
                             }
                         }
-                        .padding(.horizontal, 10)
+                        .padding(.horizontal, 8)
                         .padding(.vertical, 3)
                         // Match the medium widget's row height.
                         .frame(height: 42)

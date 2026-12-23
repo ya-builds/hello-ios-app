@@ -6336,6 +6336,7 @@ struct ShareSheet: UIViewControllerRepresentable {
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("6.54", ["ウィジェットとDynamic Islandの文字とボタンを大きくしました。"]),
         ("6.53", ["Dynamic Islandの表示を設定できるようにしました。"]),
         ("6.52", ["ウィジェットとLive Activityを見直しました。"]),
         ("6.51", ["設定画面を見直しました。"]),
