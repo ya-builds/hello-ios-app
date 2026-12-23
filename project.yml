@@ -3,6 +3,7 @@ options:
   bundleIdPrefix: com.example
   deploymentTarget:
     iOS: "17.0"
+    watchOS: "10.0"
 targets:
   HelloApp:
     type: application
@@ -11,6 +12,10 @@ targets:
       - path: Sources
         excludes:
           - AlternateIcons/**
+      - path: Shared
+    dependencies:
+      - target: HelloWatch
+        embed: true
     preBuildScripts:
       - name: Decode alternate icons
         basedOnDependencyAnalysis: false
@@ -43,8 +48,8 @@ targets:
       path: Sources/Info.plist
       properties:
         CFBundleDisplayName: 毎日ちょっとずつ
-        CFBundleShortVersionString: "6.28"
-        CFBundleVersion: "125"
+        CFBundleShortVersionString: "6.29"
+        CFBundleVersion: "126"
         UILaunchStoryboardName: ""
         UIApplicationSceneManifest:
           UIApplicationSupportsMultipleScenes: false
@@ -101,9 +106,77 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: com.example.helloapp
         TARGETED_DEVICE_FAMILY: "1,2"
         SWIFT_VERSION: "5.0"
-        MARKETING_VERSION: "6.28"
-        CURRENT_PROJECT_VERSION: "125"
+        MARKETING_VERSION: "6.29"
+        CURRENT_PROJECT_VERSION: "126"
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         ASSETCATALOG_COMPILER_ALTERNATE_APPICON_NAMES: "WhiteBear PawIcon BookStarIcon CheckIcon MaiIcon HeartPawIcon RibbonStarIcon PuddingIcon"
         ASSETCATALOG_COMPILER_INCLUDE_ALL_APPICON_ASSETS: "YES"
         ENABLE_USER_SCRIPT_SANDBOXING: "NO"
+  HelloWatch:
+    type: application
+    platform: watchOS
+    deploymentTarget: "10.0"
+    sources:
+      - path: WatchApp
+      - path: Shared
+    preBuildScripts:
+      - name: Prepare watch app icon
+        basedOnDependencyAnalysis: false
+        script: |
+          set -e
+          cp icon/AppIcon-1024.png WatchApp/Assets.xcassets/AppIcon.appiconset/AppIcon-1024.png
+    dependencies:
+      - target: HelloWatchWidget
+        embed: true
+    info:
+      path: WatchApp/Info.plist
+      properties:
+        CFBundleDisplayName: 毎日ちょっとずつ
+        CFBundleShortVersionString: "6.29"
+        CFBundleVersion: "126"
+        CFBundleIconName: AppIcon
+        WKApplication: true
+        WKCompanionAppBundleIdentifier: com.example.helloapp
+    entitlements:
+      path: WatchApp/HelloWatch.entitlements
+      properties:
+        com.apple.security.application-groups:
+          - group.com.example.helloapp.watch
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.example.helloapp.watchkitapp
+        TARGETED_DEVICE_FAMILY: "4"
+        SWIFT_VERSION: "5.0"
+        MARKETING_VERSION: "6.29"
+        CURRENT_PROJECT_VERSION: "126"
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        SKIP_INSTALL: "YES"
+        ENABLE_USER_SCRIPT_SANDBOXING: "NO"
+  HelloWatchWidget:
+    type: app-extension
+    platform: watchOS
+    deploymentTarget: "10.0"
+    sources:
+      - path: WatchWidget
+      - path: Shared
+    info:
+      path: WatchWidget/Info.plist
+      properties:
+        CFBundleDisplayName: 残り件数
+        CFBundleShortVersionString: "6.29"
+        CFBundleVersion: "126"
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.widgetkit-extension
+    entitlements:
+      path: WatchWidget/HelloWatchWidget.entitlements
+      properties:
+        com.apple.security.application-groups:
+          - group.com.example.helloapp.watch
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.example.helloapp.watchkitapp.widget
+        TARGETED_DEVICE_FAMILY: "4"
+        SWIFT_VERSION: "5.0"
+        MARKETING_VERSION: "6.29"
+        CURRENT_PROJECT_VERSION: "126"
+        SKIP_INSTALL: "YES"

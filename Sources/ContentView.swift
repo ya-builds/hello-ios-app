@@ -664,6 +664,8 @@ struct ContentView: View {
     @AppStorage("pocketLink.badgeCountMode") private var badgeCountModeRaw = "unopened"
     @AppStorage("pocketLink.siteSettingsSort") private var siteSettingsSortRaw = "name"
     @AppStorage("pocketLink.swipeSwapped") private var swipeSwapped = false
+    @AppStorage("pocketLink.watchScope") private var watchScopeRaw = "all"
+    @AppStorage("pocketLink.watchIncludeOptional") private var watchIncludeOptional = true
     @AppStorage("pocketLink.moveDoneToBottom") private var moveDoneToBottom = true
     @AppStorage("pocketLink.hideDoneToday") private var hideDoneToday = false
     @AppStorage("pocketLink.doneDisplayMode") private var doneDisplayModeRaw = ""
@@ -990,9 +992,12 @@ struct ContentView: View {
                 updateBadge()
                 handlePendingIntentAction()
                 openPendingRemainingListIfNeeded()
+                applyPendingWatchActions()
             }
             .onReceive(NotificationCenter.default.publisher(for: Notification.Name("pocketLink.openPendingLink"))) { _ in openPendingLinkIfNeeded() }
             .onReceive(NotificationCenter.default.publisher(for: Notification.Name("pocketLink.openRemainingList"))) { _ in openPendingRemainingListIfNeeded() }
+            .onReceive(NotificationCenter.default.publisher(for: WatchSyncManager.actionReceivedNotification)) { _ in applyPendingWatchActions() }
+            .onReceive(NotificationCenter.default.publisher(for: WatchSyncManager.snapshotRequestedNotification)) { _ in publishWatchSnapshot() }
             .onReceive(NotificationCenter.default.publisher(for: Notification.Name("pocketLink.notificationsChanged"))) { _ in
                 notificationStore.reloadFromDefaults()
                 taskStore.reloadFromDefaults()
@@ -1025,6 +1030,7 @@ struct ContentView: View {
                     handlePendingIntentAction()
                     openPendingRemainingListIfNeeded()
                     restoreSettingsAfterShortcutIfNeeded()
+                    applyPendingWatchActions()
                     refreshNotifications()
                     Task { await prefetchOnWiFi() }
                 }
@@ -1088,6 +1094,9 @@ struct ContentView: View {
             .onChange(of: badgeCountModeRaw) { _, _ in
                 updateBadge()
             }
+            .onChange(of: sortModeRaw) { _, _ in publishWatchSnapshot() }
+            .onChange(of: watchScopeRaw) { _, _ in publishWatchSnapshot() }
+            .onChange(of: watchIncludeOptional) { _, _ in publishWatchSnapshot() }
             .onChange(of: browserSession.checkingIDs) { oldIDs, newIDs in
                 handleCheckingFinished(removed: oldIDs.subtracting(newIDs))
             }
@@ -1692,11 +1701,110 @@ struct ContentView: View {
         return "\(v) (\(b))"
     }
 
+
+    // MARK: - Apple Watch sync
+
+    /// Remaining sites/tasks for the Watch, in the same order as the
+    /// iPhone list (tasks first, then sites in the current sort mode),
+    /// limited to the Apple Watch settings scope.
+    private var watchSnapshot: WatchSnapshot {
+        let todayOnly = watchScopeRaw == "today"
+        let sitePool: [LinkItem]
+        if todayOnly {
+            sitePool = badgeTargetItems + (watchIncludeOptional ? optionalTargetItems : [])
+        } else {
+            sitePool = store.items.filter { item in
+                item.isArchived != true && (watchIncludeOptional || !item.isOptionalSite)
+            }
+        }
+        let remainingSites = sitePool.filter { !$0.isDoneToday && !$0.isSkippedToday }
+        let sortedSites: [LinkItem]
+        switch sortModeRaw {
+        case "recent":
+            sortedSites = remainingSites.sorted {
+                if $0.isPinned != $1.isPinned { return $0.isPinned && !$1.isPinned }
+                return ($0.lastOpenedAt ?? .distantPast) > ($1.lastOpenedAt ?? .distantPast)
+            }
+        case "oldestChecked":
+            sortedSites = remainingSites.sorted {
+                if $0.isPinned != $1.isPinned { return $0.isPinned && !$1.isPinned }
+                return ($0.lastCheckedAt ?? .distantPast) < ($1.lastCheckedAt ?? .distantPast)
+            }
+        case "name":
+            sortedSites = remainingSites.sorted {
+                if $0.isPinned != $1.isPinned { return $0.isPinned && !$1.isPinned }
+                return $0.title.localizedStandardCompare($1.title) == .orderedAscending
+            }
+        case "added":
+            sortedSites = remainingSites.sorted {
+                if $0.isPinned != $1.isPinned { return $0.isPinned && !$1.isPinned }
+                return ($0.createdAt ?? .distantPast) > ($1.createdAt ?? .distantPast)
+            }
+        default:
+            let order = Dictionary(uniqueKeysWithValues: store.sortedItems.enumerated().map { ($1.id, $0) })
+            sortedSites = remainingSites.sorted { (order[$0.id] ?? 0) < (order[$1.id] ?? 0) }
+        }
+        let taskPool = todayOnly ? badgeTargetTaskCards : taskStore.visibleCards()
+        let taskEntries = taskPool.filter(\.isPending).map { card in
+            WatchEntry(id: "task-\(card.id.uuidString)",
+                       kind: "task",
+                       title: card.definition.text,
+                       memo: card.displayMemo,
+                       tag: card.definition.tag)
+        }
+        let siteEntries = sortedSites.map { item in
+            WatchEntry(id: "site-\(item.id.uuidString)",
+                       kind: "site",
+                       title: item.title,
+                       memo: item.memo ?? "",
+                       tag: item.tagNames.first ?? "")
+        }
+        return WatchSnapshot(generatedAt: Date(),
+                             scope: todayOnly ? "today" : "all",
+                             includeOptional: watchIncludeOptional,
+                             entries: taskEntries + siteEntries)
+    }
+
+    private func publishWatchSnapshot() {
+        WatchSyncManager.shared.publish(watchSnapshot)
+    }
+
+    /// Applies done/skip actions sent from the Watch. Actions that
+    /// arrived while the app was in the background were queued by
+    /// WatchSyncManager and are drained here.
+    private func applyPendingWatchActions() {
+        let actions = WatchSyncManager.shared.drainPendingActions()
+        guard !actions.isEmpty else { return }
+        for action in actions {
+            if action.entryID.hasPrefix("site-"),
+               let id = UUID(uuidString: String(action.entryID.dropFirst(5))),
+               let item = store.items.first(where: { $0.id == id }) {
+                if action.action == "done" {
+                    store.setDoneToday(item, true)
+                } else if action.action == "skip" {
+                    store.setSkippedToday(item, true)
+                }
+            } else if action.entryID.hasPrefix("task-"),
+                      let id = UUID(uuidString: String(action.entryID.dropFirst(5))) {
+                if action.action == "done" {
+                    taskStore.complete(occurrenceID: id)
+                } else if action.action == "skip" {
+                    taskStore.skip(occurrenceID: id)
+                }
+            }
+        }
+        updateBadge()
+        saveTodayRecord()
+        checkCompletionToast()
+        refreshNotifications()
+    }
+
     /// Replenishes all local notifications within iOS's 64 pending-request
     /// limit. Existing reminders/signing notifications are estimated first,
     /// remaining notifications use the rest, and the existing scheduler is
     /// then capped to whatever capacity remains.
     private func refreshNotifications(requestPermission: Bool = false, firstLaunch: Bool = false) {
+        publishWatchSnapshot()
         notificationRefreshTask?.cancel()
         let context = RemainingNotificationContext(
             items: store.items,
@@ -1953,6 +2061,14 @@ struct ContentView: View {
                 }
             ), displayedComponents: .hourAndMinute)
             Button { closeSettingsThen { showingReminders = true } } label: { Label("通知設定", systemImage: "bell") }
+        }
+        Section("Apple Watch") {
+            Picker("表示範囲", selection: $watchScopeRaw) {
+                Text("残り全部").tag("all")
+                Text("今日の対象だけ").tag("today")
+            }
+            .tint(.primary)
+            Toggle("任意サイトを含める", isOn: $watchIncludeOptional)
         }
         NovelSettingsSection()
         Section {
@@ -4356,6 +4472,7 @@ struct ShareSheet: UIViewControllerRepresentable {
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("6.29", ["Apple Watchに対応しました。"]),
         ("6.28", ["タスクを追加できるようにしました。"]),
         ("6.27", ["通知設定を追加しました。"]),
         ("6.26", ["通信判定と保存ページ表示を見直しました。"]),
