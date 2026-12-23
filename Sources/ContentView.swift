@@ -919,7 +919,6 @@ struct ContentView: View {
                 }
             }
             restoreSettingsAfterShortcutIfNeeded()
-        }
                 if !didApplyInitialCategory {
                     if initialCategory == "なし" {
                         showUntaggedOnly = true
