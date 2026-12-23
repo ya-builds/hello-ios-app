@@ -4,6 +4,7 @@ import UniformTypeIdentifiers
 import WebKit
 import UserNotifications
 import Network
+import WidgetKit
 
 struct LinkItem: Identifiable, Codable, Equatable {
     var id: UUID
@@ -24,8 +25,18 @@ struct LinkItem: Identifiable, Codable, Equatable {
     var skippedAt: Date?
     var isOptional: Bool?
     var isUpdateExcluded: Bool?
+    /// Optional daily start time for an individual start/completion
+    /// notification chain. Nil means no site-specific notification.
+    var startHour: Int?
+    var startMinute: Int?
+    /// Optional estimate in minutes, counted from the actual start tap.
+    var estimateMinutes: Int?
+    /// When the user pressed start for the current logical day.
+    var startedAt: Date?
+    /// Previous actual duration in seconds. Never changes the estimate.
+    var lastActualSeconds: Int?
 
-    init(id: UUID = UUID(), title: String, urlString: String, isPinned: Bool = false, lastOpenedAt: Date? = nil, category: String? = "勉強", tags: [String]? = nil, checkTiming: String? = nil, lastCheckedAt: Date? = nil, pageZoom: Double? = nil, memo: String? = nil, isLinkBroken: Bool? = nil, createdAt: Date? = nil, isArchived: Bool? = nil, doneAt: Date? = nil, skippedAt: Date? = nil, isOptional: Bool? = nil, isUpdateExcluded: Bool? = nil) {
+    init(id: UUID = UUID(), title: String, urlString: String, isPinned: Bool = false, lastOpenedAt: Date? = nil, category: String? = "勉強", tags: [String]? = nil, checkTiming: String? = nil, lastCheckedAt: Date? = nil, pageZoom: Double? = nil, memo: String? = nil, isLinkBroken: Bool? = nil, createdAt: Date? = nil, isArchived: Bool? = nil, doneAt: Date? = nil, skippedAt: Date? = nil, isOptional: Bool? = nil, isUpdateExcluded: Bool? = nil, startHour: Int? = nil, startMinute: Int? = nil, estimateMinutes: Int? = nil, startedAt: Date? = nil, lastActualSeconds: Int? = nil) {
         self.id = id
         self.title = title
         self.urlString = urlString
@@ -44,6 +55,11 @@ struct LinkItem: Identifiable, Codable, Equatable {
         self.skippedAt = skippedAt
         self.isOptional = isOptional
         self.isUpdateExcluded = isUpdateExcluded
+        self.startHour = startHour.map { min(max($0, 0), 23) }
+        self.startMinute = startMinute.map { min(max($0, 0), 59) }
+        self.estimateMinutes = estimateMinutes.map { min(max($0, 1), 1440) }
+        self.startedAt = startedAt
+        self.lastActualSeconds = lastActualSeconds
     }
 
     var tagNames: [String] {
@@ -61,6 +77,24 @@ struct LinkItem: Identifiable, Codable, Equatable {
     var isSkippedToday: Bool { skippedAt.map { DayBoundary.isSameLogicalDay($0, Date()) } ?? false }
     var isOptionalSite: Bool { isOptional == true }
     var isUpdateExcludedSite: Bool { isUpdateExcluded == true }
+    var hasStartTime: Bool { startHour != nil && startMinute != nil }
+    var startTimeText: String? {
+        guard let startHour, let startMinute else { return nil }
+        return String(format: "%d:%02d", startHour, startMinute)
+    }
+    var isStartedToday: Bool {
+        startedAt.map { DayBoundary.isSameLogicalDay($0, Date()) } ?? false
+    }
+    var timingSummaryText: String? {
+        var parts: [String] = []
+        if let startTimeText { parts.append(startTimeText) }
+        if let estimateMinutes { parts.append("目安\(estimateMinutes)分") }
+        if let lastActualSeconds { parts.append("前回\(actualDurationText(lastActualSeconds))") }
+        if isStartedToday, let startedAt {
+            parts.append("開始中 " + startedAt.formatted(.dateTime.hour(.twoDigits(amPM: .omitted)).minute(.twoDigits)))
+        }
+        return parts.isEmpty ? nil : parts.joined(separator: "・")
+    }
 
     var url: URL? { URL(string: urlString) }
     var host: String { url?.host ?? urlString }
@@ -69,6 +103,13 @@ struct LinkItem: Identifiable, Codable, Equatable {
         if trimmed.hasPrefix("IPA") { return "PM" }
         return String(trimmed.prefix(1)).isEmpty ? "?" : String(trimmed.prefix(1))
     }
+}
+
+func actualDurationText(_ seconds: Int) -> String {
+    let value = max(0, seconds)
+    if value < 60 { return "\(value)秒" }
+    if value % 60 == 0 { return "\(value / 60)分" }
+    return "\(value / 60)分\(value % 60)秒"
 }
 
 enum CheckTiming: String, Codable, CaseIterable, Identifiable {
@@ -361,6 +402,8 @@ final class LinkStore: ObservableObject {
         copy.isArchived = false
         copy.doneAt = nil
         copy.skippedAt = nil
+        copy.startedAt = nil
+        copy.lastActualSeconds = nil
         if let index = items.firstIndex(where: { $0.id == item.id }) {
             items.insert(copy, at: index + 1)
         } else {
@@ -373,16 +416,91 @@ final class LinkStore: ObservableObject {
         items[index].isArchived = archived
     }
 
-    func setDoneToday(_ item: LinkItem, _ done: Bool) {
-        guard let index = items.firstIndex(where: { $0.id == item.id }) else { return }
-        items[index].doneAt = done ? Date() : nil
-        if done { items[index].skippedAt = nil }
+    /// Re-reads items after a notification action updated them in
+    /// UserDefaults while this store was already alive.
+    func reloadFromDefaults() {
+        if let data = UserDefaults.standard.data(forKey: itemsKey),
+           let decoded = try? JSONDecoder().decode([LinkItem].self, from: data),
+           decoded != items {
+            items = decoded
+        }
     }
 
-    func setSkippedToday(_ item: LinkItem, _ skipped: Bool) {
+    /// Records the actual start tap. The earliest start for the logical
+    /// day wins, so a late widget/Watch action cannot move it later.
+    func startToday(_ item: LinkItem, at date: Date = Date()) {
         guard let index = items.firstIndex(where: { $0.id == item.id }) else { return }
-        items[index].skippedAt = skipped ? Date() : nil
-        if skipped { items[index].doneAt = nil }
+        if let existing = items[index].startedAt,
+           DayBoundary.isSameLogicalDay(existing, date), existing <= date {
+            return
+        }
+        items[index].startedAt = date
+        items[index].doneAt = nil
+        items[index].skippedAt = nil
+    }
+
+    func setDoneToday(_ item: LinkItem, _ done: Bool, at date: Date = Date()) {
+        guard let index = items.firstIndex(where: { $0.id == item.id }) else { return }
+        if done {
+            if let startedAt = items[index].startedAt,
+               DayBoundary.isSameLogicalDay(startedAt, date), date >= startedAt {
+                items[index].lastActualSeconds = Int(date.timeIntervalSince(startedAt))
+            }
+            items[index].doneAt = date
+            items[index].skippedAt = nil
+            items[index].startedAt = nil
+        } else {
+            items[index].doneAt = nil
+        }
+    }
+
+    func setSkippedToday(_ item: LinkItem, _ skipped: Bool, at date: Date = Date()) {
+        guard let index = items.firstIndex(where: { $0.id == item.id }) else { return }
+        if skipped {
+            items[index].skippedAt = date
+            items[index].doneAt = nil
+            items[index].startedAt = nil
+        } else {
+            items[index].skippedAt = nil
+        }
+    }
+
+    /// Applies a start/complete/skip notification action directly to
+    /// stored items. `action` is "start", "complete" or "skip".
+    nonisolated static func applyTimingNotificationAction(itemID: UUID, action: String, at date: Date = Date()) -> Bool {
+        let key = "pocketLink.items.v1"
+        guard let data = UserDefaults.standard.data(forKey: key),
+              var items = try? JSONDecoder().decode([LinkItem].self, from: data),
+              let index = items.firstIndex(where: { $0.id == itemID }) else {
+            return false
+        }
+        switch action {
+        case "start":
+            if let existing = items[index].startedAt,
+               DayBoundary.isSameLogicalDay(existing, date), existing <= date {
+                return true
+            }
+            items[index].startedAt = date
+            items[index].doneAt = nil
+            items[index].skippedAt = nil
+        case "complete":
+            if let startedAt = items[index].startedAt,
+               DayBoundary.isSameLogicalDay(startedAt, date), date >= startedAt {
+                items[index].lastActualSeconds = Int(date.timeIntervalSince(startedAt))
+            }
+            items[index].doneAt = date
+            items[index].skippedAt = nil
+            items[index].startedAt = nil
+        case "skip":
+            items[index].skippedAt = date
+            items[index].doneAt = nil
+            items[index].startedAt = nil
+        default:
+            return false
+        }
+        guard let encoded = try? JSONEncoder().encode(items) else { return false }
+        UserDefaults.standard.set(encoded, forKey: key)
+        return true
     }
 
     func setOptional(_ item: LinkItem, _ optional: Bool) {
@@ -593,6 +711,8 @@ struct BehaviorBackup: Codable {
     var hideDoneToday: Bool
     var doneDisplayMode: String
     var wifiPrefetch: Bool
+    /// Pomodoro settings. Optional so older backups still decode.
+    var pomodoro: PomodoroSettings? = nil
 }
 
 struct TaskBackup: Codable {
@@ -896,6 +1016,8 @@ struct ContentView: View {
     @State private var cardFrames: [CGRect] = []
     @State private var savedPageDeleteItem: LinkItem?
     @State private var showingTodayRemainingOnly = false
+    @State private var showingPomodoro = false
+    @State private var expandedFutureTasks = false
 
     private var displayMode: DisplayMode {
         DisplayMode(rawValue: displayModeRaw) ?? .list
@@ -960,6 +1082,21 @@ struct ContentView: View {
              card.definition.memo.localizedCaseInsensitiveContains(query) ||
              card.occurrence.extraMemo.localizedCaseInsensitiveContains(query) ||
              card.definition.tag.localizedCaseInsensitiveContains(query))
+        }
+    }
+
+    /// Future tasks for the selected task tag(s), shown only in the
+    /// folded editing area.
+    private var futureTaskDefinitions: [TaskDefinition] {
+        let selectedTaskTags = selectedTags.filter { taskStore.isTaskTag($0) }
+        guard !selectedTaskTags.isEmpty, !showUntaggedOnly else { return [] }
+        let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        return taskStore.futureDefinitions().filter { definition in
+            selectedTaskTags.contains(definition.tag)
+                && (query.isEmpty
+                    || definition.text.localizedCaseInsensitiveContains(query)
+                    || definition.memo.localizedCaseInsensitiveContains(query)
+                    || definition.tag.localizedCaseInsensitiveContains(query))
         }
     }
 
@@ -1062,7 +1199,7 @@ struct ContentView: View {
                         .padding(.vertical, 4)
                 }
                 Group {
-                if visibleEntries.isEmpty {
+                if visibleEntries.isEmpty && futureTaskDefinitions.isEmpty {
                     ContentUnavailableView(
                         searchText.isEmpty ? "カードがありません" : "見つかりません",
                         systemImage: "link",
@@ -1136,6 +1273,7 @@ struct ContentView: View {
                 updateBadge()
                 handlePendingIntentAction()
                 openPendingRemainingListIfNeeded()
+                openPomodoroIfNeeded()
                 applyPendingWatchActions()
                 applyPendingWidgetActions()
                 reconcilePoints()
@@ -1148,6 +1286,7 @@ struct ContentView: View {
             .onReceive(NotificationCenter.default.publisher(for: WatchSyncManager.snapshotRequestedNotification)) { _ in publishWatchSnapshot() }
             .onReceive(NotificationCenter.default.publisher(for: Notification.Name("pocketLink.notificationsChanged"))) { _ in
                 notificationStore.reloadFromDefaults()
+                store.reloadFromDefaults()
                 taskStore.reloadFromDefaults()
                 updateBadge()
                 saveTodayRecord()
@@ -1167,6 +1306,7 @@ struct ContentView: View {
             }
             .onReceive(NotificationCenter.default.publisher(for: Notification.Name("pocketLink.pendingIntentAction"))) { _ in handlePendingIntentAction() }
             .onReceive(NotificationCenter.default.publisher(for: Notification.Name("pocketLink.openSettings"))) { _ in openSettingsFromNotification() }
+            .onReceive(NotificationCenter.default.publisher(for: Notification.Name("pocketLink.openPomodoro"))) { _ in openPomodoroIfNeeded() }
             .onChange(of: doneDisplayModeRaw) { _, value in
                 if !value.isEmpty { applyDoneDisplayMode(value) }
             }
@@ -1179,6 +1319,7 @@ struct ContentView: View {
                     saveTodayRecord()
                     handlePendingIntentAction()
                     openPendingRemainingListIfNeeded()
+                    openPomodoroIfNeeded()
                     restoreSettingsAfterShortcutIfNeeded()
                     applyPendingWatchActions()
                     applyPendingWidgetActions()
@@ -1379,6 +1520,7 @@ struct ContentView: View {
                 ToolbarItemGroup(placement: .topBarTrailing) {
                     Menu {
                         Button { showingReminders = true } label: { Label("通知設定", systemImage: "bell") }
+                        Button { showingPomodoro = true } label: { Label("ポモドーロ", systemImage: "timer") }
                         Button { requestCheckAll() } label: { Label("すべて最新確認", systemImage: "arrow.clockwise") }
                             .disabled(!browserSession.checkingIDs.isEmpty)
                         Picker("表示形式", selection: $displayModeRaw) {
@@ -1473,6 +1615,7 @@ struct ContentView: View {
             .preferredColorScheme(appearanceColorScheme)
         }
         .sheet(isPresented: $showingSettings) { settingsSheet.preferredColorScheme(appearanceColorScheme) }
+        .sheet(isPresented: $showingPomodoro) { PomodoroView().preferredColorScheme(appearanceColorScheme) }
         .sheet(isPresented: $showingChangelog) { ChangelogView().preferredColorScheme(appearanceColorScheme) }
         .sheet(isPresented: $showingCharacter) { characterSheet.preferredColorScheme(appearanceColorScheme) }
         .sheet(isPresented: $showingArchive) {
@@ -1927,14 +2070,20 @@ struct ContentView: View {
                        kind: "task",
                        title: card.definition.text,
                        memo: card.displayMemo,
-                       tag: card.definition.tag)
+                       tag: card.definition.tag,
+                       startedAt: card.occurrence.startedAt,
+                       estimateMinutes: card.definition.estimateMinutes,
+                       startTimeText: card.definition.timeText)
         }
         let siteEntries = sortedSites.map { item in
             WatchEntry(id: "site-\(item.id.uuidString)",
                        kind: "site",
                        title: item.title,
                        memo: item.memo ?? "",
-                       tag: item.tagNames.first ?? "")
+                       tag: item.tagNames.first ?? "",
+                       startedAt: item.isStartedToday ? item.startedAt : nil,
+                       estimateMinutes: item.estimateMinutes,
+                       startTimeText: item.startTimeText)
         }
         return WatchSnapshot(generatedAt: Date(),
                              scope: todayOnly ? "today" : "all",
@@ -1956,17 +2105,21 @@ struct ContentView: View {
             if action.entryID.hasPrefix("site-"),
                let id = UUID(uuidString: String(action.entryID.dropFirst(5))),
                let item = store.items.first(where: { $0.id == id }) {
-                if action.action == "done" {
-                    store.setDoneToday(item, true)
+                if action.action == "start" {
+                    store.startToday(item, at: action.createdAt)
+                } else if action.action == "done" {
+                    store.setDoneToday(item, true, at: action.createdAt)
                 } else if action.action == "skip" {
-                    store.setSkippedToday(item, true)
+                    store.setSkippedToday(item, true, at: action.createdAt)
                 }
             } else if action.entryID.hasPrefix("task-"),
                       let id = UUID(uuidString: String(action.entryID.dropFirst(5))) {
-                if action.action == "done" {
-                    taskStore.complete(occurrenceID: id)
+                if action.action == "start" {
+                    taskStore.start(occurrenceID: id, at: action.createdAt)
+                } else if action.action == "done" {
+                    taskStore.complete(occurrenceID: id, at: action.createdAt)
                 } else if action.action == "skip" {
-                    taskStore.skip(occurrenceID: id)
+                    taskStore.skip(occurrenceID: id, at: action.createdAt)
                 }
             }
         }
@@ -2045,7 +2198,10 @@ struct ContentView: View {
                         title: card.definition.text, memo: card.displayMemo,
                         tags: [card.definition.tag], isOptional: false,
                         isTodayTarget: badgeTags.contains("すべて") || badgeTags.contains(card.definition.tag),
-                        isOptionalTodayScope: false, sortIndex: entries.count))
+                        isOptionalTodayScope: false, sortIndex: entries.count,
+                        startedAt: card.occurrence.startedAt,
+                        estimateMinutes: card.definition.estimateMinutes,
+                        startTimeText: card.definition.timeText))
                 }
             } else {
                 // Unfinished occurrences carry over to future days.
@@ -2055,7 +2211,10 @@ struct ContentView: View {
                         title: card.definition.text, memo: card.displayMemo,
                         tags: [card.definition.tag], isOptional: false,
                         isTodayTarget: badgeTags.contains("すべて") || badgeTags.contains(card.definition.tag),
-                        isOptionalTodayScope: false, sortIndex: entries.count))
+                        isOptionalTodayScope: false, sortIndex: entries.count,
+                        startedAt: card.occurrence.startedAt,
+                        estimateMinutes: card.definition.estimateMinutes,
+                        startTimeText: card.definition.timeText))
                 }
                 for definition in taskStore.definitions where definition.isEnabled
                     && TaskStore.isScheduled(definition, on: logicalDay) {
@@ -2070,7 +2229,10 @@ struct ContentView: View {
                             title: definition.text, memo: definition.memo,
                             tags: [definition.tag], isOptional: false,
                             isTodayTarget: badgeTags.contains("すべて") || badgeTags.contains(definition.tag),
-                            isOptionalTodayScope: false, sortIndex: entries.count))
+                            isOptionalTodayScope: false, sortIndex: entries.count,
+                            startedAt: existing.startedAt,
+                            estimateMinutes: definition.estimateMinutes,
+                            startTimeText: definition.timeText))
                     } else {
                         entries.append(PhoneWidgetEntry(
                             id: "task-future-\(definition.id.uuidString)-\(Int(logicalDay.timeIntervalSince1970))",
@@ -2078,7 +2240,9 @@ struct ContentView: View {
                             title: definition.text, memo: definition.memo,
                             tags: [definition.tag], isOptional: false,
                             isTodayTarget: badgeTags.contains("すべて") || badgeTags.contains(definition.tag),
-                            isOptionalTodayScope: false, sortIndex: entries.count))
+                            isOptionalTodayScope: false, sortIndex: entries.count,
+                            estimateMinutes: definition.estimateMinutes,
+                            startTimeText: definition.timeText))
                     }
                 }
             }
@@ -2094,7 +2258,10 @@ struct ContentView: View {
                     tags: item.tagNames, isOptional: item.isOptionalSite,
                     isTodayTarget: !item.isOptionalSite && inScope(item),
                     isOptionalTodayScope: item.isOptionalSite && inScope(item),
-                    sortIndex: entries.count))
+                    sortIndex: entries.count,
+                    startedAt: offset == 0 && item.isStartedToday ? item.startedAt : nil,
+                    estimateMinutes: item.estimateMinutes,
+                    startTimeText: item.startTimeText))
             }
 
             days.append(PhoneWidgetDay(logicalDay: logicalDay,
@@ -2157,9 +2324,13 @@ struct ContentView: View {
             if action.entryID.hasPrefix("site-"),
                let id = UUID(uuidString: String(action.entryID.dropFirst(5))),
                let item = store.items.first(where: { $0.id == id }) {
-                if action.logicalDay == logicalToday {
-                    if action.action == "done" { store.setDoneToday(item, true) }
-                    else if action.action == "skip" { store.setSkippedToday(item, true) }
+                if action.action == "start" {
+                    if action.logicalDay == logicalToday {
+                        store.startToday(item, at: action.createdAt)
+                    }
+                } else if action.logicalDay == logicalToday {
+                    if action.action == "done" { store.setDoneToday(item, true, at: action.createdAt) }
+                    else if action.action == "skip" { store.setSkippedToday(item, true, at: action.createdAt) }
                 }
                 if awardable {
                     rewardPoints.award(key: "\(Self.dayKey(for: action.logicalDay))|site-\(id.uuidString)|done",
@@ -2197,8 +2368,9 @@ struct ContentView: View {
     }
 
     private func applyWidgetTaskAction(occurrenceID: UUID, action: PhoneWidgetAction, awardable: Bool) {
-        if action.action == "done" { taskStore.complete(occurrenceID: occurrenceID) }
-        else if action.action == "skip" { taskStore.skip(occurrenceID: occurrenceID) }
+        if action.action == "start" { taskStore.start(occurrenceID: occurrenceID, at: action.createdAt) }
+        else if action.action == "done" { taskStore.complete(occurrenceID: occurrenceID, at: action.createdAt) }
+        else if action.action == "skip" { taskStore.skip(occurrenceID: occurrenceID, at: action.createdAt) }
         if awardable {
             // Occurrence-scoped key: the same occurrence can only be
             // completed once, whenever the app applies the action.
@@ -2237,7 +2409,12 @@ struct ContentView: View {
     }
 
     private func openWidgetURL(_ url: URL) {
-        guard url.scheme == "mainichi-chotto", url.host == "tag" else { return }
+        guard url.scheme == "mainichi-chotto" else { return }
+        if url.host == "pomodoro" {
+            showingPomodoro = true
+            return
+        }
+        guard url.host == "tag" else { return }
         let tag = url.pathComponents.dropFirst().first?
             .removingPercentEncoding ?? "すべて"
         browsingItem = nil
@@ -2257,6 +2434,9 @@ struct ContentView: View {
     /// remaining notifications use the rest, and the existing scheduler is
     /// then capped to whatever capacity remains.
     private func refreshNotifications(requestPermission: Bool = false, firstLaunch: Bool = false) {
+        UserDefaults(suiteName: "group.com.example.helloapp.widget")?
+            .set(notificationStore.settings.enabled, forKey: "notification.enabled.v1")
+        PomodoroStore.schedulePhaseEndNotification(for: PomodoroStore.loadEffectiveState())
         publishWatchSnapshot()
         publishWidgetSnapshot()
         notificationRefreshTask?.cancel()
@@ -2266,6 +2446,7 @@ struct ContentView: View {
             taskCards: taskStore.visibleCards(),
             taskDefinitions: taskStore.definitions,
             taskTags: Set(taskCategories),
+            tagOrder: tagDisplayOrder,
             dayBoundaryMinutes: taskStore.dayBoundaryMinutes
         )
         notificationRefreshTask = Task {
@@ -2327,6 +2508,15 @@ struct ContentView: View {
             selectedTags = [tag]
             showUntaggedOnly = false
         }
+    }
+
+    private func openPomodoroIfNeeded() {
+        guard UserDefaults.standard.bool(forKey: "pocketLink.pendingOpenPomodoro") else { return }
+        UserDefaults.standard.removeObject(forKey: "pocketLink.pendingOpenPomodoro")
+        browsingItem = nil
+        showingSettings = false
+        showingReminders = false
+        showingPomodoro = true
     }
 
     private func openSettingsFromNotification() {
@@ -2631,6 +2821,7 @@ struct ContentView: View {
                 }
             ), displayedComponents: .hourAndMinute)
             Button { closeSettingsThen { showingReminders = true } } label: { Label("通知設定", systemImage: "bell") }
+            Button { closeSettingsThen { showingPomodoro = true } } label: { Label("ポモドーロ", systemImage: "timer") }
         }
         Section("Apple Watch") {
             Picker("表示範囲", selection: $watchScopeRaw) {
@@ -3790,7 +3981,7 @@ struct ContentView: View {
                         Button {
                             open(item)
                         } label: {
-                            LinkRow(item: item, isChecking: browserSession.checkingIDs.contains(item.id), isSimple: displayMode == .simple, timingLabel: timingLabel(for: item), tagColors: store.tagColors, novelDifference: novelStore.unreadDifference(item), novelProgressText: novelStore.episodeProgressText(item)) { requestCheck(item) }
+                            LinkRow(item: item, isChecking: browserSession.checkingIDs.contains(item.id), isSimple: displayMode == .simple, timingLabel: timingLabel(for: item), tagColors: store.tagColors, novelDifference: novelStore.unreadDifference(item), novelProgressText: novelStore.episodeProgressText(item), onStart: canStart(item) ? { startSite(item) } : nil) { requestCheck(item) }
                         }
                         .contextMenu { itemMenu(item) }
                         .swipeActions(edge: .leading, allowsFullSwipe: true) {
@@ -3803,7 +3994,7 @@ struct ContentView: View {
                         Button {
                             editingTaskOccurrence = card
                         } label: {
-                            TaskRow(card: card, isSimple: displayMode == .simple, tagColors: store.tagColors)
+                            TaskRow(card: card, isSimple: displayMode == .simple, tagColors: store.tagColors, onStart: { startTask(card) })
                         }
                         .contextMenu { taskMenu(card) }
                         .swipeActions(edge: .leading, allowsFullSwipe: true) {
@@ -3839,6 +4030,36 @@ struct ContentView: View {
                 }
                 store.move(fromOffsets: offsets, toOffset: destination)
             }
+            if !futureTaskDefinitions.isEmpty {
+                Section {
+                    DisclosureGroup("未来のタスク（\(futureTaskDefinitions.count)件）",
+                                    isExpanded: $expandedFutureTasks) {
+                        ForEach(futureTaskDefinitions) { definition in
+                            futureTaskRow(definition)
+                                .contextMenu {
+                                    Button { editingTaskDefinition = definition } label: {
+                                        Label("編集", systemImage: "pencil")
+                                    }
+                                    Button(role: .destructive) {
+                                        taskStore.deleteDefinition(definition)
+                                        refreshNotifications()
+                                    } label: {
+                                        Label("削除", systemImage: "trash")
+                                    }
+                                }
+                                .swipeActions(edge: .trailing) {
+                                    Button(role: .destructive) {
+                                        taskStore.deleteDefinition(definition)
+                                        refreshNotifications()
+                                    } label: {
+                                        Label("削除", systemImage: "trash")
+                                    }
+                                }
+                        }
+                    }
+                }
+                .listRowBackground(Color.clear)
+            }
             Color.clear
                 .frame(height: 420)
                 .contentShape(Rectangle())
@@ -3865,7 +4086,7 @@ struct ContentView: View {
                             Button {
                                 open(item)
                             } label: {
-                                LinkCard(item: item, isChecking: browserSession.checkingIDs.contains(item.id), isSimple: false, timingLabel: timingLabel(for: item), tagColors: store.tagColors, novelDifference: novelStore.unreadDifference(item), novelProgressText: novelStore.episodeProgressText(item)) { requestCheck(item) }
+                                LinkCard(item: item, isChecking: browserSession.checkingIDs.contains(item.id), isSimple: false, timingLabel: timingLabel(for: item), tagColors: store.tagColors, novelDifference: novelStore.unreadDifference(item), novelProgressText: novelStore.episodeProgressText(item), onStart: canStart(item) ? { startSite(item) } : nil) { requestCheck(item) }
                             }
                             .offset(x: cardDragOffsets[item.id] ?? 0)
                             .simultaneousGesture(
@@ -3887,7 +4108,7 @@ struct ContentView: View {
                             Button {
                                 editingTaskOccurrence = card
                             } label: {
-                                TaskCard(card: card, tagColors: store.tagColors)
+                                TaskCard(card: card, tagColors: store.tagColors, onStart: { startTask(card) })
                             }
                             .offset(x: cardDragOffsets[card.id] ?? 0)
                             .simultaneousGesture(
@@ -3914,6 +4135,30 @@ struct ContentView: View {
             .padding(.horizontal)
             .padding(.top, 4)
             .padding(.bottom)
+            if !futureTaskDefinitions.isEmpty {
+                DisclosureGroup("未来のタスク（\(futureTaskDefinitions.count)件）",
+                                isExpanded: $expandedFutureTasks) {
+                    VStack(alignment: .leading, spacing: 8) {
+                        ForEach(futureTaskDefinitions) { definition in
+                            futureTaskRow(definition)
+                                .contextMenu {
+                                    Button { editingTaskDefinition = definition } label: {
+                                        Label("編集", systemImage: "pencil")
+                                    }
+                                    Button(role: .destructive) {
+                                        taskStore.deleteDefinition(definition)
+                                        refreshNotifications()
+                                    } label: {
+                                        Label("削除", systemImage: "trash")
+                                    }
+                                }
+                        }
+                    }
+                    .padding(.top, 6)
+                }
+                .padding(.horizontal)
+                .padding(.bottom)
+            }
             Color.clear
                 .frame(height: 420)
                 .contentShape(Rectangle())
@@ -3922,6 +4167,62 @@ struct ContentView: View {
             }
         }
         .refreshable { await pullToRefresh() }
+    }
+
+    private func canStart(_ item: LinkItem) -> Bool {
+        (item.hasStartTime || item.estimateMinutes != nil)
+            && !item.isDoneToday && !item.isSkippedToday && !item.isStartedToday
+    }
+
+    private func startSite(_ item: LinkItem) {
+        store.startToday(item)
+        refreshNotifications(requestPermission: true)
+    }
+
+    private func startTask(_ card: TaskCardData) {
+        taskStore.start(card)
+        refreshNotifications(requestPermission: true)
+    }
+
+    @ViewBuilder
+    private func futureTaskRow(_ definition: TaskDefinition) -> some View {
+        Button {
+            editingTaskDefinition = definition
+        } label: {
+            HStack(spacing: 10) {
+                Image(systemName: "calendar.badge.clock")
+                    .foregroundStyle(.teal)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(definition.text)
+                        .font(.body.weight(.semibold))
+                        .foregroundStyle(.primary)
+                        .lineLimit(2)
+                    Text(futureTaskScheduleText(definition))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+                Spacer()
+                Image(systemName: "chevron.right")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.tertiary)
+            }
+            .contentShape(Rectangle())
+            .padding(.vertical, 3)
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func futureTaskScheduleText(_ definition: TaskDefinition) -> String {
+        var parts: [String] = []
+        if let day = taskStore.nextScheduledDay(for: definition) {
+            parts.append(day.formatted(.dateTime.year(.twoDigits).month(.twoDigits).day(.twoDigits)))
+        }
+        parts.append(definition.timeText)
+        if let estimate = definition.estimateMinutes {
+            parts.append("目安\(estimate)分")
+        }
+        return parts.joined(separator: "・")
     }
 
     @ViewBuilder
@@ -3972,6 +4273,11 @@ struct ContentView: View {
 
     @ViewBuilder
     private func taskMenu(_ card: TaskCardData) -> some View {
+        if card.isPending, card.occurrence.startedAt == nil {
+            Button { startTask(card) } label: {
+                Label("開始", systemImage: "play.circle")
+            }
+        }
         Button {
             if card.isCompleted { taskStore.reopen(card) } else { taskStore.complete(card) }
         } label: {
@@ -4001,6 +4307,11 @@ struct ContentView: View {
 
     @ViewBuilder
     private func itemMenu(_ item: LinkItem) -> some View {
+        if canStart(item) {
+            Button { startSite(item) } label: {
+                Label("開始", systemImage: "play.circle")
+            }
+        }
         Button {
             store.setDoneToday(item, !item.isDoneToday)
         } label: {
@@ -4430,7 +4741,8 @@ struct ContentView: View {
                 moveDoneToBottom: moveDoneToBottom,
                 hideDoneToday: hideDoneToday,
                 doneDisplayMode: doneDisplayModeRaw,
-                wifiPrefetch: wifiPrefetch
+                wifiPrefetch: wifiPrefetch,
+                pomodoro: PomodoroStore.loadSettings()
             ),
             tasks: taskStore.exportBackup(),
             notifications: NotificationBackup(
@@ -4792,6 +5104,10 @@ struct ContentView: View {
                 hideDoneToday = behavior.hideDoneToday
                 doneDisplayModeRaw = behavior.doneDisplayMode
                 wifiPrefetch = behavior.wifiPrefetch
+                if let pomodoro = behavior.pomodoro {
+                    PomodoroStore.saveSettings(pomodoro)
+                    WidgetCenter.shared.reloadAllTimelines()
+                }
             }
             if initialCategory != "すべて", initialCategory != "なし" {
                 store.addCategory(initialCategory)
@@ -5508,6 +5824,7 @@ struct ShareSheet: UIViewControllerRepresentable {
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("6.35", ["開始ボタンとポモドーロタイマーを追加しました。"]),
         ("6.34", ["長押しメニューを追加しました。"]),
         ("6.33", ["ウィジェットと季節テーマを追加しました。"]),
         ("6.32", ["設定の書き出しファイル名を見直しました。"]),
@@ -6671,6 +6988,7 @@ struct LinkRow: View {
     let tagColors: [String: String]
     var novelDifference: Int = 0
     var novelProgressText: String? = nil
+    var onStart: (() -> Void)? = nil
     let onCheck: () -> Void
 
     var body: some View {
@@ -6719,6 +7037,12 @@ struct LinkRow: View {
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
                 }
+                if let timing = item.timingSummaryText {
+                    Text(timing)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
                 HStack(spacing: 2) {
                     Text(lastOpenedText(item.lastOpenedAt) + "・")
                         .lineLimit(1)
@@ -6742,6 +7066,16 @@ struct LinkRow: View {
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .layoutPriority(1)
+            if let onStart {
+                Button { onStart() } label: {
+                    Image(systemName: "play.circle.fill")
+                        .font(.title3)
+                        .foregroundStyle(.teal)
+                }
+                .buttonStyle(.borderless)
+                .fixedSize()
+                .accessibilityLabel("\(item.title)を開始")
+            }
             Button {
                 onCheck()
             } label: {
@@ -6779,6 +7113,7 @@ struct LinkCard: View {
     let tagColors: [String: String]
     var novelDifference: Int = 0
     var novelProgressText: String? = nil
+    var onStart: (() -> Void)? = nil
     let onCheck: () -> Void
 
     var body: some View {
@@ -6788,6 +7123,14 @@ struct LinkCard: View {
                     LinkIcon(item: item, size: 44)
                 }
                 Spacer()
+                if let onStart {
+                    Button { onStart() } label: {
+                        Image(systemName: "play.circle.fill")
+                            .foregroundStyle(.teal)
+                    }
+                    .buttonStyle(.borderless)
+                    .accessibilityLabel("\(item.title)を開始")
+                }
                 Button {
                     onCheck()
                 } label: {
@@ -6834,6 +7177,12 @@ struct LinkCard: View {
             if let memo = item.memo, !memo.isEmpty {
                 Text(memo)
                     .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+            if let timing = item.timingSummaryText {
+                Text(timing)
+                    .font(.caption2)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
             }
@@ -6921,6 +7270,10 @@ final class LinkEditDraft: ObservableObject {
     @Published var isUpdateExcluded: Bool
     @Published var selectedTags: Set<String>
     @Published var checkTimingRaw: String
+    @Published var hasStartTime: Bool
+    @Published var startTime: Date
+    @Published var hasEstimate: Bool
+    @Published var estimateText: String
     @Published var newTag = ""
     @Published var isFetchingTitle = false
     @Published var errorMessage: String?
@@ -6935,6 +7288,14 @@ final class LinkEditDraft: ObservableObject {
         isUpdateExcluded = item?.isUpdateExcludedSite ?? false
         selectedTags = Set(item?.tagNames ?? [categories.first ?? "勉強"])
         checkTimingRaw = item?.checkTiming ?? "inherit"
+        hasStartTime = item?.hasStartTime ?? false
+        startTime = Calendar.current.date(
+            bySettingHour: item?.startHour ?? 9,
+            minute: item?.startMinute ?? 0,
+            second: 0,
+            of: Date()) ?? Date()
+        hasEstimate = item?.estimateMinutes != nil
+        estimateText = String(item?.estimateMinutes ?? 10)
     }
 }
 
@@ -6998,6 +7359,28 @@ struct LinkEditView: View {
                     Text("すべて最新確認・先読み・更新確認の対象から外れます。サイトを開くことや、手動の最新確認はできます。")
                         .font(.caption)
                         .foregroundStyle(.secondary)
+                }
+                Section("開始・目安") {
+                    Toggle("開始時刻を設定", isOn: $draft.hasStartTime)
+                    if draft.hasStartTime {
+                        DatePicker("開始時刻", selection: $draft.startTime,
+                                   displayedComponents: .hourAndMinute)
+                    }
+                    Toggle("目安時間を設定", isOn: $draft.hasEstimate)
+                    if draft.hasEstimate {
+                        HStack {
+                            Text("目安時間")
+                            Spacer()
+                            TextField("分", text: $draft.estimateText)
+                                .keyboardType(.numberPad)
+                                .multilineTextAlignment(.trailing)
+                                .frame(width: 80)
+                            Text("分").foregroundStyle(.secondary)
+                        }
+                    }
+                    if let lastActual = original?.lastActualSeconds {
+                        LabeledContent("前回の実際時間", value: actualDurationText(lastActual))
+                    }
                 }
                 editTimingSection
                 if original != nil, NovelStore.shared.isNovelURLString(draft.urlString) {
@@ -7094,6 +7477,16 @@ struct LinkEditView: View {
             draft.errorMessage = "URLを確認してください。"
             return
         }
+        var estimateMinutes: Int?
+        if draft.hasEstimate {
+            guard let estimate = Int(draft.estimateText.trimmingCharacters(in: .whitespacesAndNewlines)),
+                  (1...1440).contains(estimate) else {
+                draft.errorMessage = "目安時間は1分から1440分で入力してください。"
+                return
+            }
+            estimateMinutes = estimate
+        }
+        let startParts = Calendar.current.dateComponents([.hour, .minute], from: draft.startTime)
         if url.absoluteString != original?.urlString,
            !NovelStore.shared.isNovelURLString(url.absoluteString),
            existingItems.contains(where: { $0.id != original?.id && $0.urlString == url.absoluteString }) {
@@ -7119,7 +7512,12 @@ struct LinkEditView: View {
                 doneAt: original?.doneAt,
                 skippedAt: original?.skippedAt,
                 isOptional: draft.isOptional,
-                isUpdateExcluded: draft.isUpdateExcluded
+                isUpdateExcluded: draft.isUpdateExcluded,
+                startHour: draft.hasStartTime ? startParts.hour : nil,
+                startMinute: draft.hasStartTime ? startParts.minute : nil,
+                estimateMinutes: estimateMinutes,
+                startedAt: original?.startedAt,
+                lastActualSeconds: original?.lastActualSeconds
         ))
         dismiss()
     }

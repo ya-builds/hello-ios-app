@@ -164,6 +164,10 @@ struct TaskDefinition: Identifiable, Codable, Equatable {
     /// occurrences are kept.
     var isEnabled: Bool
     var createdAt: Date
+    /// Optional estimate in minutes, counted from the actual start tap.
+    var estimateMinutes: Int?
+    /// Previous actual duration in seconds. Never changes the estimate.
+    var lastActualSeconds: Int?
 
     init(id: UUID = UUID(),
          tag: String,
@@ -178,7 +182,9 @@ struct TaskDefinition: Identifiable, Codable, Equatable {
          startDay: Date = Date(),
          endDay: Date? = nil,
          isEnabled: Bool = true,
-         createdAt: Date = Date()) {
+         createdAt: Date = Date(),
+         estimateMinutes: Int? = nil,
+         lastActualSeconds: Int? = nil) {
         self.id = id
         self.tag = tag
         self.text = text
@@ -193,6 +199,8 @@ struct TaskDefinition: Identifiable, Codable, Equatable {
         self.endDay = endDay.map { Calendar.current.startOfDay(for: $0) }
         self.isEnabled = isEnabled
         self.createdAt = createdAt
+        self.estimateMinutes = estimateMinutes.map { min(max($0, 1), 1440) }
+        self.lastActualSeconds = lastActualSeconds
     }
 
     var timeText: String { String(format: "%d:%02d", hour, minute) }
@@ -221,8 +229,16 @@ struct TaskDefinition: Identifiable, Codable, Equatable {
 
     var summaryText: String {
         var text = "\(repeatText) \(timeText)"
+        if let estimateMinutes { text += "・目安\(estimateMinutes)分" }
         if !isEnabled { text += "（停止中）" }
         return text
+    }
+
+    var timingSummaryText: String? {
+        var parts: [String] = []
+        if let estimateMinutes { parts.append("目安\(estimateMinutes)分") }
+        if let lastActualSeconds { parts.append("前回\(actualDurationText(lastActualSeconds))") }
+        return parts.isEmpty ? nil : parts.joined(separator: "・")
     }
 }
 
@@ -243,6 +259,11 @@ struct TaskOccurrence: Identifiable, Codable, Equatable {
     var extraMemo: String
     var completedAt: Date?
     var skippedAt: Date?
+    /// When the user pressed start for this occurrence.
+    var startedAt: Date?
+    /// Actual duration in seconds for this occurrence, when completed
+    /// after a start tap.
+    var actualSeconds: Int?
 
     init(id: UUID = UUID(),
          definitionID: UUID,
@@ -250,7 +271,9 @@ struct TaskOccurrence: Identifiable, Codable, Equatable {
          status: TaskOccurrenceStatus = .pending,
          extraMemo: String = "",
          completedAt: Date? = nil,
-         skippedAt: Date? = nil) {
+         skippedAt: Date? = nil,
+         startedAt: Date? = nil,
+         actualSeconds: Int? = nil) {
         self.id = id
         self.definitionID = definitionID
         self.scheduledDay = Calendar.current.startOfDay(for: scheduledDay)
@@ -258,6 +281,8 @@ struct TaskOccurrence: Identifiable, Codable, Equatable {
         self.extraMemo = extraMemo
         self.completedAt = completedAt
         self.skippedAt = skippedAt
+        self.startedAt = startedAt
+        self.actualSeconds = actualSeconds
     }
 
     /// When it was completed or skipped, if it was.
@@ -349,26 +374,42 @@ final class TaskStore: ObservableObject {
     }
 
     /// Applies a notification action directly to the stored state, without
-    /// needing a live store. `action` is "complete" or "skip".
-    nonisolated static func applyNotificationAction(occurrenceID: UUID, action: String) -> Bool {
-        let status: TaskOccurrenceStatus
-        switch action.lowercased() {
-        case "complete", "completed", "done":
-            status = .completed
-        case "skip", "skipped":
-            status = .skipped
-        default:
-            return false
-        }
+    /// needing a live store. `action` is "start", "complete" or "skip".
+    nonisolated static func applyNotificationAction(occurrenceID: UUID, action: String, at date: Date = Date()) -> Bool {
         var state = loadState()
         guard let index = state.occurrences.firstIndex(where: { $0.id == occurrenceID }),
               state.occurrences[index].status != .deleted else {
             return false
         }
-        let now = Date()
-        state.occurrences[index].status = status
-        state.occurrences[index].completedAt = status == .completed ? now : nil
-        state.occurrences[index].skippedAt = status == .skipped ? now : nil
+        switch action.lowercased() {
+        case "start":
+            guard state.occurrences[index].status == .pending else { return false }
+            if let existing = state.occurrences[index].startedAt, existing <= date {
+                return true
+            }
+            state.occurrences[index].startedAt = date
+        case "complete", "completed", "done":
+            if let startedAt = state.occurrences[index].startedAt, date >= startedAt {
+                let actual = Int(date.timeIntervalSince(startedAt))
+                state.occurrences[index].actualSeconds = actual
+                if let definitionIndex = state.definitions.firstIndex(where: {
+                    $0.id == state.occurrences[index].definitionID
+                }) {
+                    state.definitions[definitionIndex].lastActualSeconds = actual
+                }
+            }
+            state.occurrences[index].status = .completed
+            state.occurrences[index].completedAt = date
+            state.occurrences[index].skippedAt = nil
+            state.occurrences[index].startedAt = nil
+        case "skip", "skipped":
+            state.occurrences[index].status = .skipped
+            state.occurrences[index].skippedAt = date
+            state.occurrences[index].completedAt = nil
+            state.occurrences[index].startedAt = nil
+        default:
+            return false
+        }
         saveState(state)
         return true
     }
@@ -481,6 +522,7 @@ final class TaskStore: ObservableObject {
         definition.intervalValue = max(definition.intervalValue, 1)
         definition.hour = min(max(definition.hour, 0), 23)
         definition.minute = min(max(definition.minute, 0), 59)
+        definition.estimateMinutes = definition.estimateMinutes.map { min(max($0, 1), 1440) }
         if let index = definitions.firstIndex(where: { $0.id == definition.id }) {
             definitions[index] = definition
         } else {
@@ -646,6 +688,42 @@ final class TaskStore: ObservableObject {
         cards(now: now)
     }
 
+    /// Future one-off tasks and recurring tasks whose first day is still
+    /// in the future. They stay out of the normal list, badge, widget,
+    /// Watch and remaining counts, and are shown only in the folded
+    /// "未来のタスク" editing area.
+    func futureDefinitions(now: Date = Date()) -> [TaskDefinition] {
+        let calendar = Calendar.current
+        let logicalToday = dayBoundary.logicalDate(for: now)
+        let horizon = calendar.date(byAdding: .day, value: 400, to: logicalToday) ?? logicalToday
+        return definitions.filter { definition in
+            guard definition.repeatKind == .once
+                    || calendar.startOfDay(for: definition.startDay) > logicalToday else {
+                return false
+            }
+            let hasDuePending = occurrences.contains {
+                $0.definitionID == definition.id
+                    && $0.status == .pending
+                    && calendar.startOfDay(for: $0.scheduledDay) <= logicalToday
+            }
+            guard !hasDuePending else { return false }
+            let tomorrow = calendar.date(byAdding: .day, value: 1, to: logicalToday) ?? logicalToday
+            return !Self.occurrenceDates(for: definition, from: tomorrow, through: horizon).isEmpty
+        }.sorted {
+            let lhs = Self.occurrenceDates(for: $0, from: logicalToday, through: horizon).first ?? .distantFuture
+            let rhs = Self.occurrenceDates(for: $1, from: logicalToday, through: horizon).first ?? .distantFuture
+            if lhs != rhs { return lhs < rhs }
+            return $0.createdAt < $1.createdAt
+        }
+    }
+
+    func nextScheduledDay(for definition: TaskDefinition, now: Date = Date()) -> Date? {
+        let calendar = Calendar.current
+        let logicalToday = dayBoundary.logicalDate(for: now)
+        let horizon = calendar.date(byAdding: .day, value: 400, to: logicalToday) ?? logicalToday
+        return Self.occurrenceDates(for: definition, from: logicalToday, through: horizon).first
+    }
+
     private func cards(now: Date) -> [TaskCardData] {
         let calendar = Calendar.current
         let boundary = dayBoundary
@@ -687,23 +765,46 @@ final class TaskStore: ObservableObject {
 
     // MARK: Occurrence actions
 
-    func complete(_ card: TaskCardData) { complete(occurrenceID: card.id) }
-    func complete(_ occurrence: TaskOccurrence) { complete(occurrenceID: occurrence.id) }
-    func complete(occurrenceID: UUID) {
+    func start(_ card: TaskCardData, at date: Date = Date()) { start(occurrenceID: card.id, at: date) }
+    func start(occurrenceID: UUID, at date: Date = Date()) {
         updateOccurrence(id: occurrenceID) { occurrence in
-            occurrence.status = .completed
-            occurrence.completedAt = Date()
-            occurrence.skippedAt = nil
+            guard occurrence.status == .pending else { return }
+            if let existing = occurrence.startedAt, existing <= date { return }
+            occurrence.startedAt = date
         }
     }
 
-    func skip(_ card: TaskCardData) { skip(occurrenceID: card.id) }
-    func skip(_ occurrence: TaskOccurrence) { skip(occurrenceID: occurrence.id) }
-    func skip(occurrenceID: UUID) {
+    func complete(_ card: TaskCardData, at date: Date = Date()) { complete(occurrenceID: card.id, at: date) }
+    func complete(_ occurrence: TaskOccurrence, at date: Date = Date()) { complete(occurrenceID: occurrence.id, at: date) }
+    func complete(occurrenceID: UUID, at date: Date = Date()) {
+        var actual: Int?
+        var definitionID: UUID?
+        updateOccurrence(id: occurrenceID) { occurrence in
+            if let startedAt = occurrence.startedAt, date >= startedAt {
+                actual = Int(date.timeIntervalSince(startedAt))
+                occurrence.actualSeconds = actual
+            }
+            definitionID = occurrence.definitionID
+            occurrence.status = .completed
+            occurrence.completedAt = date
+            occurrence.skippedAt = nil
+            occurrence.startedAt = nil
+        }
+        if let actual, let definitionID,
+           let index = definitions.firstIndex(where: { $0.id == definitionID }) {
+            definitions[index].lastActualSeconds = actual
+            save()
+        }
+    }
+
+    func skip(_ card: TaskCardData, at date: Date = Date()) { skip(occurrenceID: card.id, at: date) }
+    func skip(_ occurrence: TaskOccurrence, at date: Date = Date()) { skip(occurrenceID: occurrence.id, at: date) }
+    func skip(occurrenceID: UUID, at date: Date = Date()) {
         updateOccurrence(id: occurrenceID) { occurrence in
             occurrence.status = .skipped
-            occurrence.skippedAt = Date()
+            occurrence.skippedAt = date
             occurrence.completedAt = nil
+            occurrence.startedAt = nil
         }
     }
 
@@ -722,6 +823,8 @@ final class TaskStore: ObservableObject {
             occurrence.status = .pending
             occurrence.completedAt = nil
             occurrence.skippedAt = nil
+            occurrence.startedAt = nil
+            occurrence.actualSeconds = nil
         }
     }
 
@@ -767,6 +870,20 @@ private func taskScheduleText(for card: TaskCardData) -> String {
     return "\(dayText) \(time)"
 }
 
+func taskTimingText(for card: TaskCardData) -> String? {
+    var parts: [String] = []
+    if let estimate = card.definition.estimateMinutes {
+        parts.append("目安\(estimate)分")
+    }
+    if let lastActual = card.definition.lastActualSeconds {
+        parts.append("前回\(actualDurationText(lastActual))")
+    }
+    if let startedAt = card.occurrence.startedAt, card.isPending {
+        parts.append("開始中 " + startedAt.formatted(.dateTime.hour(.twoDigits(amPM: .omitted)).minute(.twoDigits)))
+    }
+    return parts.isEmpty ? nil : parts.joined(separator: "・")
+}
+
 private struct TaskStatusMark: View {
     let card: TaskCardData
 
@@ -785,6 +902,7 @@ struct TaskRow: View {
     let card: TaskCardData
     var isSimple: Bool = false
     var tagColors: [String: String] = [:]
+    var onStart: (() -> Void)? = nil
 
     var body: some View {
         HStack(spacing: 12) {
@@ -819,8 +937,23 @@ struct TaskRow: View {
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
                 }
+                if let timing = taskTimingText(for: card) {
+                    Text(timing)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
+            if card.isPending, card.occurrence.startedAt == nil, let onStart {
+                Button { onStart() } label: {
+                    Image(systemName: "play.circle.fill")
+                        .font(.title3)
+                        .foregroundStyle(.teal)
+                }
+                .buttonStyle(.borderless)
+                .accessibilityLabel("\(card.definition.text)を開始")
+            }
             Image(systemName: "chevron.right")
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(.tertiary)
@@ -835,6 +968,7 @@ struct TaskCard: View {
     @Environment(\.colorScheme) private var colorScheme
     let card: TaskCardData
     var tagColors: [String: String] = [:]
+    var onStart: (() -> Void)? = nil
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -843,6 +977,14 @@ struct TaskCard: View {
                     .font(.title3)
                     .foregroundStyle(.teal)
                 Spacer()
+                if card.isPending, card.occurrence.startedAt == nil, let onStart {
+                    Button { onStart() } label: {
+                        Image(systemName: "play.circle.fill")
+                            .foregroundStyle(.teal)
+                    }
+                    .buttonStyle(.borderless)
+                    .accessibilityLabel("\(card.definition.text)を開始")
+                }
                 TaskStatusMark(card: card)
                     .font(.caption)
                 Image(systemName: "chevron.right")
@@ -866,6 +1008,12 @@ struct TaskCard: View {
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .lineLimit(1)
+            if let timing = taskTimingText(for: card) {
+                Text(timing)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
         }
         .frame(maxWidth: .infinity, minHeight: 132, alignment: .leading)
         .padding(14)
@@ -903,6 +1051,9 @@ struct TaskDefinitionEditView: View {
     @State private var hasEndDay: Bool
     @State private var endDay: Date
     @State private var isEnabled: Bool
+    @State private var hasEstimate: Bool
+    @State private var estimateText: String
+    @State private var scheduledDateTime: Date
     @State private var showsDeleteConfirmation = false
 
     init(definition: TaskDefinition?,
@@ -946,6 +1097,13 @@ struct TaskDefinitionEditView: View {
         _hasEndDay = State(initialValue: definition?.endDay != nil)
         _endDay = State(initialValue: definition?.endDay ?? start)
         _isEnabled = State(initialValue: definition?.isEnabled ?? true)
+        _hasEstimate = State(initialValue: definition?.estimateMinutes != nil)
+        _estimateText = State(initialValue: String(definition?.estimateMinutes ?? 10))
+        _scheduledDateTime = State(initialValue: DayBoundary.current.notificationStart(
+            scheduledDay: start,
+            hour: definition?.hour ?? 9,
+            minute: definition?.minute ?? 0
+        ))
     }
 
     private var tagName: String {
@@ -966,6 +1124,12 @@ struct TaskDefinitionEditView: View {
         }
         if hasEndDay, Calendar.current.startOfDay(for: endDay) < Calendar.current.startOfDay(for: startDay) {
             return "終了日は開始日以降にしてください。"
+        }
+        if hasEstimate {
+            guard let estimate = Int(estimateText.trimmingCharacters(in: .whitespacesAndNewlines)),
+                  (1...1440).contains(estimate) else {
+                return "目安時間は1分から1440分で入力してください。"
+            }
         }
         return nil
     }
@@ -994,7 +1158,27 @@ struct TaskDefinitionEditView: View {
                     }
                 }
                 Section {
-                    DatePicker("通知開始時刻", selection: $time, displayedComponents: .hourAndMinute)
+                    if repeatKind == .once {
+                        DatePicker("開始日時", selection: $scheduledDateTime,
+                                   displayedComponents: [.date, .hourAndMinute])
+                    } else {
+                        DatePicker("開始時刻", selection: $time, displayedComponents: .hourAndMinute)
+                    }
+                    Toggle("目安時間を設定", isOn: $hasEstimate)
+                    if hasEstimate {
+                        HStack {
+                            Text("目安時間")
+                            Spacer()
+                            TextField("分", text: $estimateText)
+                                .keyboardType(.numberPad)
+                                .multilineTextAlignment(.trailing)
+                                .frame(width: 80)
+                            Text("分").foregroundStyle(.secondary)
+                        }
+                    }
+                    if let lastActual = definition?.lastActualSeconds {
+                        LabeledContent("前回の実際時間", value: actualDurationText(lastActual))
+                    }
                     Picker("繰り返し", selection: $repeatKind) {
                         ForEach(TaskRepeatKind.allCases) { kind in
                             Text(kind.label).tag(kind)
@@ -1014,7 +1198,9 @@ struct TaskDefinitionEditView: View {
                     }
                 }
                 Section {
-                    DatePicker("開始日", selection: $startDay, displayedComponents: .date)
+                    if repeatKind != .once {
+                        DatePicker("開始日", selection: $startDay, displayedComponents: .date)
+                    }
                     Toggle("終了日を指定", isOn: $hasEndDay)
                     if hasEndDay {
                         DatePicker("終了日", selection: $endDay, displayedComponents: .date)
@@ -1086,21 +1272,30 @@ struct TaskDefinitionEditView: View {
     private func save() {
         guard validationMessage == nil else { return }
         let calendar = Calendar.current
+        let isOnce = repeatKind == .once
+        let savedStartDay = isOnce
+            ? DayBoundary.current.logicalDate(for: scheduledDateTime)
+            : startDay
+        let savedTime = isOnce ? scheduledDateTime : time
         let saved = TaskDefinition(
             id: definition?.id ?? UUID(),
             tag: tagName,
             text: text.trimmingCharacters(in: .whitespacesAndNewlines),
             memo: memo.trimmingCharacters(in: .whitespacesAndNewlines),
-            hour: calendar.component(.hour, from: time),
-            minute: calendar.component(.minute, from: time),
+            hour: calendar.component(.hour, from: savedTime),
+            minute: calendar.component(.minute, from: savedTime),
             repeatKind: repeatKind,
             weekdays: Array(weekdays),
             monthDay: monthDay,
             intervalValue: intervalValue,
-            startDay: startDay,
+            startDay: savedStartDay,
             endDay: hasEndDay ? endDay : nil,
             isEnabled: isEnabled,
-            createdAt: definition?.createdAt ?? Date()
+            createdAt: definition?.createdAt ?? Date(),
+            estimateMinutes: hasEstimate
+                ? Int(estimateText.trimmingCharacters(in: .whitespacesAndNewlines))
+                : nil,
+            lastActualSeconds: definition?.lastActualSeconds
         )
         onSave(saved)
         dismiss()
@@ -1138,6 +1333,15 @@ struct TaskOccurrenceEditView: View {
                         Text(taskScheduleText(for: card))
                             .font(.caption)
                             .foregroundStyle(.secondary)
+                    }
+                    if let estimate = card.definition.estimateMinutes {
+                        LabeledContent("目安時間", value: "\(estimate)分")
+                    }
+                    if let lastActual = card.definition.lastActualSeconds {
+                        LabeledContent("前回の実際時間", value: actualDurationText(lastActual))
+                    }
+                    if let startedAt = card.occurrence.startedAt, card.isPending {
+                        LabeledContent("開始", value: startedAt.formatted(.dateTime.hour(.twoDigits(amPM: .omitted)).minute(.twoDigits)))
                     }
                     if !card.definition.memo.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                         LabeledContent("メモ") {

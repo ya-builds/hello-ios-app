@@ -159,7 +159,7 @@ struct HelloWidgetActionIntent: AppIntent {
 
     func perform() async throws -> some IntentResult {
         let logicalDay = Date(timeIntervalSince1970: logicalDayEpoch)
-        if mode == "twoStep" {
+        if mode == "twoStep", action != "start" {
             let confirmation = PhoneWidgetStore.loadConfirmation()
             let matches = confirmation?.entryID == entryID
                 && confirmation?.action == action
@@ -455,6 +455,13 @@ struct HelloWidgetView: View {
                 }
             }
             Spacer(minLength: 4)
+            if isStarted(item: item, day: day) {
+                Text("開始中")
+                    .font(.caption2.weight(.bold))
+                    .foregroundStyle(.teal)
+            } else if config.actionMode != "displayOnly", let day {
+                actionButton(item: item, day: day, action: "start")
+            }
             if config.actionMode != "displayOnly", let day {
                 actionButton(item: item, day: day, action: "done")
                 actionButton(item: item, day: day, action: "skip")
@@ -465,6 +472,12 @@ struct HelloWidgetView: View {
         .background(Color.white.opacity(0.88), in: RoundedRectangle(cornerRadius: 14))
     }
 
+    private func isStarted(item: PhoneWidgetEntry, day: PhoneWidgetDay?) -> Bool {
+        if item.startedAt != nil { return true }
+        guard let day else { return false }
+        return PhoneWidgetStore.startedAt(entryID: item.id, logicalDay: day.logicalDay) != nil
+    }
+
     private func actionButton(item: PhoneWidgetEntry, day: PhoneWidgetDay, action: String) -> some View {
         let confirmation = PhoneWidgetStore.loadConfirmation()
         let confirming = config.actionMode == "twoStep"
@@ -472,6 +485,7 @@ struct HelloWidgetView: View {
             && confirmation?.action == action
             && confirmation?.logicalDay == day.logicalDay
         let isDone = action == "done"
+        let isStart = action == "start"
         return Button(intent: HelloWidgetActionIntent(entryID: item.id, action: action,
                                                       logicalDay: day.logicalDay,
                                                       mode: config.actionMode)) {
@@ -479,14 +493,14 @@ struct HelloWidgetView: View {
                 Circle()
                     .fill(confirming
                           ? Color.orange
-                          : (isDone ? Color(hex: theme.accentHex) : Color.white.opacity(0.9)))
-                Image(systemName: confirming ? "checkmark" : (isDone ? "pawprint.fill" : "shoeprints.fill"))
-                    .font(.system(size: isDone ? 17 : 15, weight: .bold))
-                    .foregroundStyle(isDone || confirming
+                          : (isDone || isStart ? Color(hex: theme.accentHex) : Color.white.opacity(0.9)))
+                Image(systemName: confirming ? "checkmark" : (isStart ? "play.fill" : (isDone ? "pawprint.fill" : "shoeprints.fill")))
+                    .font(.system(size: isDone ? 16 : 14, weight: .bold))
+                    .foregroundStyle(isDone || isStart || confirming
                                      ? Color.white
                                      : Color(hex: theme.inkHex).opacity(0.65))
             }
-            .frame(width: 40, height: 40)
+            .frame(width: 36, height: 36)
             .overlay {
                 if confirming {
                     Circle().stroke(Color.orange, lineWidth: 2.5)
@@ -496,8 +510,8 @@ struct HelloWidgetView: View {
         .buttonStyle(.plain)
         .accessibilityLabel(confirming
                             ? "\(item.title)を\(isDone ? "済み" : "今日はやらない")で確定する"
-                            : "\(item.title)を\(isDone ? "済みにする" : "今日はやらない")")
-        .accessibilityHint(config.actionMode == "twoStep" && !confirming
+                            : "\(item.title)を\(isStart ? "開始する" : (isDone ? "済みにする" : "今日はやらない"))")
+        .accessibilityHint(config.actionMode == "twoStep" && !confirming && !isStart
                            ? "もう一度押すと確定します"
                            : "")
     }
@@ -536,6 +550,9 @@ struct HelloWidgetView: View {
             }
             Spacer(minLength: 2)
             if config.actionMode != "displayOnly", let day, let first = entries.first {
+                if !isStarted(item: first, day: day) {
+                    lockActionButton(item: first, day: day, action: "start")
+                }
                 lockActionButton(item: first, day: day, action: "done")
                 lockActionButton(item: first, day: day, action: "skip")
             }
@@ -550,17 +567,18 @@ struct HelloWidgetView: View {
             && confirmation?.action == action
             && confirmation?.logicalDay == day.logicalDay
         let isDone = action == "done"
+        let isStart = action == "start"
         return Button(intent: HelloWidgetActionIntent(entryID: item.id, action: action,
                                                       logicalDay: day.logicalDay,
                                                       mode: config.actionMode)) {
-            Image(systemName: confirming ? "checkmark" : (isDone ? "pawprint.fill" : "shoeprints.fill"))
-                .font(.system(size: 16, weight: .bold))
-                .frame(width: 34, height: 34)
+            Image(systemName: confirming ? "checkmark" : (isStart ? "play.fill" : (isDone ? "pawprint.fill" : "shoeprints.fill")))
+                .font(.system(size: 15, weight: .bold))
+                .frame(width: 30, height: 30)
         }
         .buttonStyle(.plain)
         .accessibilityLabel(confirming
                             ? "\(item.title)を\(isDone ? "済み" : "今日はやらない")で確定する"
-                            : "\(item.title)を\(isDone ? "済みにする" : "今日はやらない")")
+                            : "\(item.title)を\(isStart ? "開始する" : (isDone ? "済みにする" : "今日はやらない"))")
     }
 
     private func inlineView(count: Int) -> some View {
@@ -712,5 +730,189 @@ struct HelloWidget: Widget {
 struct HelloWidgetBundle: WidgetBundle {
     var body: some Widget {
         HelloWidget()
+        PomodoroWidget()
+    }
+}
+
+
+struct PomodoroWidgetIntent: AppIntent {
+    static var title: LocalizedStringResource = "ポモドーロを操作"
+
+    @Parameter(title: "操作")
+    var action: String
+
+    init() { action = "startFocus" }
+    init(action: String) { self.action = action }
+
+    func perform() async throws -> some IntentResult {
+        _ = PomodoroStore.perform(action: action)
+        WidgetCenter.shared.reloadAllTimelines()
+        return .result()
+    }
+}
+
+struct PomodoroWidgetEntry: TimelineEntry {
+    var date: Date
+    var settings: PomodoroSettings
+    var state: PomodoroState
+}
+
+struct PomodoroWidgetProvider: TimelineProvider {
+    func placeholder(in context: Context) -> PomodoroWidgetEntry {
+        PomodoroWidgetEntry(date: Date(), settings: PomodoroSettings(), state: PomodoroState())
+    }
+
+    func getSnapshot(in context: Context, completion: @escaping (PomodoroWidgetEntry) -> Void) {
+        completion(makeEntry(at: Date()))
+    }
+
+    func getTimeline(in context: Context, completion: @escaping (Timeline<PomodoroWidgetEntry>) -> Void) {
+        let now = Date()
+        var entries = [makeEntry(at: now)]
+        let state = entries[0].state
+        if let endsAt = state.endsAt, state.pausedRemainingSeconds == nil, endsAt > now {
+            entries.append(makeEntry(at: endsAt))
+        }
+        completion(Timeline(entries: entries, policy: .never))
+    }
+
+    private func makeEntry(at date: Date) -> PomodoroWidgetEntry {
+        let settings = PomodoroStore.loadSettings()
+        let state = PomodoroStore.loadEffectiveState(at: date)
+        return PomodoroWidgetEntry(date: date, settings: settings, state: state)
+    }
+}
+
+struct PomodoroWidgetView: View {
+    @Environment(\.widgetFamily) private var family
+    var entry: PomodoroWidgetEntry
+
+    private var state: PomodoroState { entry.state.effective(at: entry.date) }
+
+    var body: some View {
+        Group {
+            switch family {
+            case .accessoryInline:
+                Text("ポモドーロ \(state.phase.label) \(remainingText)")
+            case .accessoryCircular:
+                ZStack {
+                    AccessoryWidgetBackground()
+                    VStack(spacing: 0) {
+                        Image(systemName: "timer")
+                            .font(.caption2)
+                        Text(remainingText)
+                            .font(.caption2.monospacedDigit().weight(.bold))
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.7)
+                    }
+                }
+            case .accessoryRectangular:
+                HStack(spacing: 8) {
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(state.phase.label)
+                            .font(.caption.weight(.bold))
+                        Text(remainingText)
+                            .font(.title3.monospacedDigit().weight(.bold))
+                    }
+                    Spacer()
+                    actionButtons(compact: true)
+                }
+            default:
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack {
+                        Label(state.phase.label, systemImage: "timer")
+                            .font(.headline)
+                        Spacer()
+                        if state.completedFocusCount > 0 {
+                            Text("\(state.completedFocusCount)回")
+                                .font(.caption.weight(.bold))
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    remainingView
+                    actionButtons(compact: family == .systemSmall)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+            }
+        }
+        .widgetURL(URL(string: "mainichi-chotto://pomodoro"))
+        .containerBackground(for: .widget) {
+            LinearGradient(colors: [Color(red: 0.94, green: 0.98, blue: 1.0),
+                                    Color(red: 1.0, green: 0.96, blue: 0.92)],
+                           startPoint: .topLeading, endPoint: .bottomTrailing)
+        }
+    }
+
+    @ViewBuilder
+    private var remainingView: some View {
+        if let endsAt = state.endsAt, state.pausedRemainingSeconds == nil,
+           state.phase == .focus || state.phase == .breakTime || state.phase == .longBreak {
+            Text(timerInterval: entry.date...max(entry.date, endsAt), countsDown: true)
+                .font(.system(size: family == .systemSmall ? 34 : 42,
+                              weight: .bold, design: .rounded).monospacedDigit())
+                .lineLimit(1)
+                .minimumScaleFactor(0.7)
+        } else {
+            Text(remainingText)
+                .font(.system(size: family == .systemSmall ? 34 : 42,
+                              weight: .bold, design: .rounded).monospacedDigit())
+                .lineLimit(1)
+                .minimumScaleFactor(0.7)
+        }
+    }
+
+    private var remainingText: String {
+        if state.phase == .idle {
+            return PomodoroStore.formatRemaining(entry.settings.focusMinutes * 60)
+        }
+        return PomodoroStore.formatRemaining(state.remainingSeconds(at: entry.date))
+    }
+
+    @ViewBuilder
+    private func actionButtons(compact: Bool) -> some View {
+        HStack(spacing: compact ? 6 : 8) {
+            switch state.phase {
+            case .idle, .awaitingFocus:
+                intentButton(action: "startFocus", title: "始める", icon: "play.fill", compact: compact)
+            case .awaitingBreak:
+                intentButton(action: "startBreak", title: "休憩する", icon: "cup.and.saucer.fill", compact: compact)
+                intentButton(action: "end", title: "終わる", icon: "stop.fill", compact: compact)
+            case .focus, .breakTime, .longBreak:
+                intentButton(action: "togglePause",
+                             title: state.pausedRemainingSeconds == nil ? "一時停止" : "再開",
+                             icon: state.pausedRemainingSeconds == nil ? "pause.fill" : "play.fill",
+                             compact: compact)
+                intentButton(action: "end", title: "終わる", icon: "stop.fill", compact: compact)
+            }
+        }
+    }
+
+    private func intentButton(action: String, title: String, icon: String, compact: Bool) -> some View {
+        Button(intent: PomodoroWidgetIntent(action: action)) {
+            if compact {
+                Image(systemName: icon)
+                    .font(.caption.weight(.bold))
+                    .frame(width: 34, height: 30)
+            } else {
+                Label(title, systemImage: icon)
+                    .font(.subheadline.weight(.bold))
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 7)
+            }
+        }
+        .buttonStyle(.borderedProminent)
+        .accessibilityLabel(title)
+    }
+}
+
+struct PomodoroWidget: Widget {
+    var body: some WidgetConfiguration {
+        StaticConfiguration(kind: "PomodoroWidget", provider: PomodoroWidgetProvider()) { entry in
+            PomodoroWidgetView(entry: entry)
+        }
+        .configurationDisplayName("ポモドーロ")
+        .description("集中と休憩を切り替えます。")
+        .supportedFamilies([.systemSmall, .systemMedium,
+                            .accessoryRectangular, .accessoryCircular, .accessoryInline])
     }
 }

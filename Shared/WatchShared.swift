@@ -11,6 +11,10 @@ struct WatchEntry: Codable, Identifiable, Equatable {
     var title: String
     var memo: String
     var tag: String
+    /// Start/estimate state. Optional so older snapshots still decode.
+    var startedAt: Date? = nil
+    var estimateMinutes: Int? = nil
+    var startTimeText: String? = nil
 }
 
 struct WatchSnapshot: Codable, Equatable {
@@ -24,7 +28,7 @@ struct WatchSnapshot: Codable, Equatable {
 struct WatchAction: Codable, Identifiable, Equatable {
     var id: UUID
     var entryID: String
-    /// "done" or "skip".
+    /// "start", "done" or "skip".
     var action: String
     var createdAt: Date
 }
@@ -37,6 +41,7 @@ enum WatchSharedStore {
 
     private static let snapshotKey = "watch.snapshot.v1"
     private static let actedKey = "watch.actedEntries.v1"
+    private static let startedKey = "watch.startedEntries.v1"
 
     private static var defaults: UserDefaults {
         UserDefaults(suiteName: appGroupID) ?? .standard
@@ -52,6 +57,7 @@ enum WatchSharedStore {
             defaults.set(data, forKey: snapshotKey)
         }
         pruneActedEntries(for: snapshot)
+        pruneStartedEntries(for: snapshot)
     }
 
     /// Entry IDs the user already acted on from the Watch, with the time
@@ -75,6 +81,40 @@ enum WatchSharedStore {
         var acted = loadActedEntries()
         acted[entryID] = date
         saveActedEntries(acted)
+    }
+
+    static func loadStartedEntries() -> [String: Date] {
+        guard let data = defaults.data(forKey: startedKey),
+              let decoded = try? JSONDecoder().decode([String: Date].self, from: data) else {
+            return [:]
+        }
+        return decoded
+    }
+
+    private static func saveStartedEntries(_ started: [String: Date]) {
+        if let data = try? JSONEncoder().encode(started) {
+            defaults.set(data, forKey: startedKey)
+        }
+    }
+
+    static func markStarted(entryID: String, at date: Date = Date()) {
+        var started = loadStartedEntries()
+        if let existing = started[entryID], existing <= date { return }
+        started[entryID] = date
+        saveStartedEntries(started)
+    }
+
+    private static func pruneStartedEntries(for snapshot: WatchSnapshot) {
+        var started = loadStartedEntries()
+        guard !started.isEmpty else { return }
+        let entriesByID = Dictionary(snapshot.entries.map { ($0.id, $0) },
+                                     uniquingKeysWith: { first, _ in first })
+        started = started.filter { entryID, startedAt in
+            guard let entry = entriesByID[entryID] else { return false }
+            if entry.startedAt != nil { return true }
+            return snapshot.generatedAt.timeIntervalSince(startedAt) <= 120
+        }
+        saveStartedEntries(started)
     }
 
     private static func pruneActedEntries(for snapshot: WatchSnapshot) {

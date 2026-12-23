@@ -117,6 +117,11 @@ struct PhoneWidgetEntry: Codable, Equatable, Identifiable {
     /// Optional site inside today's target scope (bonus).
     var isOptionalTodayScope: Bool
     var sortIndex: Int
+    /// Start/estimate state for the start button. Optional so snapshots
+    /// saved by older versions still decode.
+    var startedAt: Date? = nil
+    var estimateMinutes: Int? = nil
+    var startTimeText: String? = nil
 }
 
 struct PhoneWidgetDay: Codable, Equatable {
@@ -171,7 +176,7 @@ struct PhoneWidgetSnapshot: Codable, Equatable {
 struct PhoneWidgetAction: Codable, Equatable, Identifiable {
     var id: UUID
     var entryID: String
-    /// "done" or "skip".
+    /// "start", "done" or "skip".
     var action: String
     /// Start of day of the logical day the widget was showing.
     var logicalDay: Date
@@ -192,6 +197,7 @@ enum PhoneWidgetStore {
     private static let snapshotKey = "phoneWidget.snapshot.v1"
     private static let pendingActionsKey = "phoneWidget.pendingActions.v1"
     private static let actedKey = "phoneWidget.actedEntries.v1"
+    private static let startedKey = "phoneWidget.startedEntries.v1"
     private static let confirmationKey = "phoneWidget.confirmation.v1"
     private static let processedActionIDsKey = "phoneWidget.processedActionIDs.v1"
 
@@ -211,6 +217,7 @@ enum PhoneWidgetStore {
             defaults.set(data, forKey: snapshotKey)
         }
         pruneActedEntries(for: snapshot)
+        pruneStartedEntries(for: snapshot)
     }
 
     // Pending actions (widget -> app)
@@ -230,7 +237,11 @@ enum PhoneWidgetStore {
         if let data = try? JSONEncoder().encode(pending) {
             defaults.set(data, forKey: pendingActionsKey)
         }
-        markActed(entryID: action.entryID, logicalDay: action.logicalDay, at: action.createdAt)
+        if action.action == "start" {
+            markStarted(entryID: action.entryID, logicalDay: action.logicalDay, at: action.createdAt)
+        } else {
+            markActed(entryID: action.entryID, logicalDay: action.logicalDay, at: action.createdAt)
+        }
     }
 
     /// Removes and returns pending actions. Action IDs the app has
@@ -288,6 +299,54 @@ enum PhoneWidgetStore {
             return acted.keys.contains { $0.hasSuffix("|\(entryID)") }
         }
         return false
+    }
+
+    // Optimistically started entries (kept visible, unlike done/skip)
+
+    static func loadStartedEntries() -> [String: Date] {
+        guard let data = defaults.data(forKey: startedKey),
+              let decoded = try? JSONDecoder().decode([String: Date].self, from: data) else {
+            return [:]
+        }
+        return decoded
+    }
+
+    private static func saveStartedEntries(_ started: [String: Date]) {
+        if let data = try? JSONEncoder().encode(started) {
+            defaults.set(data, forKey: startedKey)
+        }
+    }
+
+    static func markStarted(entryID: String, logicalDay: Date, at date: Date = Date()) {
+        var started = loadStartedEntries()
+        let key = actedKey(entryID: entryID, logicalDay: logicalDay)
+        if let existing = started[key], existing <= date { return }
+        started[key] = date
+        saveStartedEntries(started)
+    }
+
+    static func startedAt(entryID: String, logicalDay: Date) -> Date? {
+        loadStartedEntries()[actedKey(entryID: entryID, logicalDay: logicalDay)]
+    }
+
+    private static func pruneStartedEntries(for snapshot: PhoneWidgetSnapshot) {
+        var started = loadStartedEntries()
+        guard !started.isEmpty else { return }
+        var present: [String: PhoneWidgetEntry] = [:]
+        for day in snapshot.days {
+            for entry in day.entries {
+                present[actedKey(entryID: entry.id, logicalDay: day.logicalDay)] = entry
+            }
+        }
+        started = started.filter { key, startedAt in
+            guard let entry = present[key] else { return false }
+            if entry.startedAt != nil { return true }
+            // A fresh snapshot that still shows the entry as not started
+            // means the app state wins (for example it was completed and
+            // reopened in the app).
+            return snapshot.generatedAt.timeIntervalSince(startedAt) <= 120
+        }
+        saveStartedEntries(started)
     }
 
     private static func pruneActedEntries(for snapshot: PhoneWidgetSnapshot) {

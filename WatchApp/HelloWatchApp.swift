@@ -53,11 +53,13 @@ final class WatchBackgroundDelegate: NSObject, WKApplicationDelegate {
 final class WatchStore: NSObject, ObservableObject {
     @Published private(set) var snapshot: WatchSnapshot?
     @Published private(set) var actedEntryIDs: Set<String> = []
+    @Published private(set) var startedEntryIDs: Set<String> = []
 
     override init() {
         super.init()
         snapshot = WatchSharedStore.loadSnapshot()
         actedEntryIDs = Set(WatchSharedStore.loadActedEntries().keys)
+        startedEntryIDs = Set(WatchSharedStore.loadStartedEntries().map(\.id))
         if WCSession.isSupported() {
             let session = WCSession.default
             session.delegate = self
@@ -74,6 +76,10 @@ final class WatchStore: NSObject, ObservableObject {
 
     var remainingCount: Int { visibleEntries.count }
 
+    func isStarted(_ entry: WatchEntry) -> Bool {
+        entry.startedAt != nil || startedEntryIDs.contains(entry.id)
+    }
+
     func requestSnapshot() {
         guard WCSession.isSupported() else { return }
         let session = WCSession.default
@@ -88,8 +94,13 @@ final class WatchStore: NSObject, ObservableObject {
                                       entryID: entry.id,
                                       action: action,
                                       createdAt: Date())
-        WatchSharedStore.markActed(entryID: entry.id, at: watchAction.createdAt)
-        actedEntryIDs.insert(entry.id)
+        if action == "start" {
+            WatchSharedStore.markStarted(entry.id, at: watchAction.createdAt)
+            startedEntryIDs.insert(entry.id)
+        } else {
+            WatchSharedStore.markActed(entryID: entry.id, at: watchAction.createdAt)
+            actedEntryIDs.insert(entry.id)
+        }
         WidgetCenter.shared.reloadAllTimelines()
 
         guard WCSession.isSupported(),
@@ -110,6 +121,7 @@ final class WatchStore: NSObject, ObservableObject {
         snapshot = received
         WatchSharedStore.saveSnapshot(received)
         actedEntryIDs = Set(WatchSharedStore.loadActedEntries().keys)
+        startedEntryIDs = Set(WatchSharedStore.loadStartedEntries().map(\.id))
         WidgetCenter.shared.reloadAllTimelines()
     }
 }
@@ -178,7 +190,16 @@ struct WatchContentView: View {
                                     VStack(alignment: .leading, spacing: 2) {
                                         Text(entry.title)
                                             .lineLimit(2)
-                                        if !entry.tag.isEmpty {
+                                        if store.isStarted(entry) {
+                                            Text("開始中")
+                                                .font(.caption2.weight(.bold))
+                                                .foregroundStyle(.teal)
+                                        } else if let start = entry.startTimeText {
+                                            Text(start)
+                                                .font(.caption2)
+                                                .foregroundStyle(.secondary)
+                                                .lineLimit(1)
+                                        } else if !entry.tag.isEmpty {
                                             Text(entry.tag)
                                                 .font(.caption2)
                                                 .foregroundStyle(.secondary)
@@ -215,6 +236,26 @@ struct WatchEntryDetailView: View {
                     Text(entry.memo)
                         .font(.footnote)
                         .foregroundStyle(.secondary)
+                }
+                if store.isStarted(entry) {
+                    Text("開始中")
+                        .font(.footnote.weight(.bold))
+                        .foregroundStyle(.teal)
+                } else if entry.startTimeText != nil || entry.estimateMinutes != nil {
+                    Text([entry.startTimeText, entry.estimateMinutes.map { "目安\($0)分" }]
+                        .compactMap { $0 }.joined(separator: "・"))
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+                if !store.isStarted(entry) {
+                    Button {
+                        store.send(action: "start", for: entry)
+                    } label: {
+                        Label("開始", systemImage: "play.fill")
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(.teal)
                 }
                 Button {
                     store.send(action: "done", for: entry)

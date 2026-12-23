@@ -39,8 +39,51 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
 
     func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse) async {
         let userInfo = response.notification.request.content.userInfo
+        if userInfo["kind"] as? String == "pomodoro" {
+            UserDefaults.standard.set(true, forKey: "pocketLink.pendingOpenPomodoro")
+            NotificationCenter.default.post(name: Notification.Name("pocketLink.openPomodoro"), object: nil)
+            return
+        }
+        if userInfo["kind"] as? String == "aggregate" {
+            switch response.actionIdentifier {
+            case RemainingNotificationActionHandler.stopActionID:
+                RemainingNotificationActionHandler.handleStop(userInfo: userInfo)
+            case RemainingNotificationActionHandler.snoozeActionID:
+                await RemainingNotificationActionHandler.handleSnooze(
+                    content: response.notification.request.content,
+                    userInfo: userInfo
+                )
+            default:
+                UserDefaults.standard.set("すべて", forKey: "pocketLink.pendingRemainingTag")
+                NotificationCenter.default.post(name: Notification.Name("pocketLink.openRemainingList"), object: nil)
+            }
+            return
+        }
+        if userInfo["kind"] as? String == "siteTiming" {
+            switch response.actionIdentifier {
+            case RemainingNotificationActionHandler.startActionID:
+                handleSiteTimingNotificationAction(userInfo: userInfo, action: "start")
+            case RemainingNotificationActionHandler.completeActionID:
+                handleSiteTimingNotificationAction(userInfo: userInfo, action: "complete")
+            case RemainingNotificationActionHandler.skipActionID:
+                handleSiteTimingNotificationAction(userInfo: userInfo, action: "skip")
+            case RemainingNotificationActionHandler.stopActionID:
+                RemainingNotificationActionHandler.handleStop(userInfo: userInfo)
+            case RemainingNotificationActionHandler.snoozeActionID:
+                await RemainingNotificationActionHandler.handleSnooze(
+                    content: response.notification.request.content,
+                    userInfo: userInfo
+                )
+            default:
+                UserDefaults.standard.set(userInfo["tag"] as? String ?? "すべて", forKey: "pocketLink.pendingRemainingTag")
+                NotificationCenter.default.post(name: Notification.Name("pocketLink.openRemainingList"), object: nil)
+            }
+            return
+        }
         if userInfo["kind"] as? String == "task" {
             switch response.actionIdentifier {
+            case RemainingNotificationActionHandler.startActionID:
+                await handleTaskNotificationAction(userInfo: userInfo, action: "start")
             case RemainingNotificationActionHandler.completeActionID:
                 await handleTaskNotificationAction(userInfo: userInfo, action: "complete")
             case RemainingNotificationActionHandler.skipActionID:
@@ -121,13 +164,30 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
             }
             _ = applied
         }
-        RemainingNotificationActionHandler.removePendingTaskNotifications(userInfo: userInfo)
+        if action != "start" {
+            RemainingNotificationActionHandler.removePendingTaskNotifications(userInfo: userInfo)
+        }
         await MainActor.run {
             NotificationCenter.default.post(
                 name: Notification.Name("pocketLink.notificationsChanged"),
                 object: nil
             )
         }
+    }
+
+    private func handleSiteTimingNotificationAction(userInfo: [AnyHashable: Any], action: String) {
+        if let entryID = userInfo["entryID"] as? String,
+           entryID.hasPrefix("site-"),
+           let itemID = UUID(uuidString: String(entryID.dropFirst(5))) {
+            _ = LinkStore.applyTimingNotificationAction(itemID: itemID, action: action)
+        }
+        if action != "start" {
+            RemainingNotificationActionHandler.removePendingTimingNotifications(userInfo: userInfo)
+        }
+        NotificationCenter.default.post(
+            name: Notification.Name("pocketLink.notificationsChanged"),
+            object: nil
+        )
     }
 }
 
