@@ -6,12 +6,12 @@
   "iconURL": "https://github.com/ya-builds/hello-ios-app/releases/download/v6.36/AppIcon-1024.png",
   "website": "https://github.com/ya-builds/hello-ios-app",
   "featuredApps": [
-    "com.example.helloapp"
+    "com.example.helloapp.RYC28XAYU4"
   ],
   "apps": [
     {
       "name": "毎日ちょっとずつ",
-      "bundleIdentifier": "com.example.helloapp",
+      "bundleIdentifier": "com.example.helloapp.RYC28XAYU4",
       "developerName": "ya-builds",
       "subtitle": "毎日ちょっとずつでもやっていこう",
       "localizedDescription": "公開サイトへのリンクを登録し、一覧とカードを切り替えながらアプリの中で開けます。",
