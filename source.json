@@ -3,35 +3,35 @@
   "identifier": "com.example.helloapp.sidestore-source",
   "subtitle": "毎日ちょっとずつの更新用",
   "description": "公開サイトへのリンクを登録して、アプリの中で開ける毎日ちょっとずつの更新用ソースです。",
-  "iconURL": "https://github.com/ya-builds/hello-ios-app/releases/download/v6.35/AppIcon-1024.png",
+  "iconURL": "https://github.com/ya-builds/hello-ios-app/releases/download/v6.36/AppIcon-1024.png",
   "website": "https://github.com/ya-builds/hello-ios-app",
   "featuredApps": [
-    "com.example.helloapp.RYC28XAYU4"
+    "com.example.helloapp"
   ],
   "apps": [
     {
       "name": "毎日ちょっとずつ",
-      "bundleIdentifier": "com.example.helloapp.RYC28XAYU4",
+      "bundleIdentifier": "com.example.helloapp",
       "developerName": "ya-builds",
       "subtitle": "毎日ちょっとずつでもやっていこう",
       "localizedDescription": "公開サイトへのリンクを登録し、一覧とカードを切り替えながらアプリの中で開けます。",
-      "iconURL": "https://github.com/ya-builds/hello-ios-app/releases/download/v6.35/AppIcon-1024.png",
+      "iconURL": "https://github.com/ya-builds/hello-ios-app/releases/download/v6.36/AppIcon-1024.png",
       "tintColor": "14B8A6",
-      "version": "6.35",
-      "buildVersion": "132",
-      "versionDate": "2026-12-23T11:20:36Z",
-      "versionDescription": "毎日ちょっとずつ 6.35",
-      "downloadURL": "https://github.com/ya-builds/hello-ios-app/releases/download/v6.35/HelloApp.ipa",
-      "size": 7711572,
+      "version": "6.36",
+      "buildVersion": "133",
+      "versionDate": "2026-12-23T11:38:42Z",
+      "versionDescription": "毎日ちょっとずつ 6.36",
+      "downloadURL": "https://github.com/ya-builds/hello-ios-app/releases/download/v6.36/HelloApp.ipa",
+      "size": 7711973,
       "versions": [
         {
-          "version": "6.35",
-          "buildVersion": "132",
-          "date": "2026-12-23T11:20:36Z",
-          "localizedDescription": "毎日ちょっとずつ 6.35",
-          "downloadURL": "https://github.com/ya-builds/hello-ios-app/releases/download/v6.35/HelloApp.ipa",
-          "size": 7711572,
-          "sha256": "130e41ca43963b8981492ffaf65fd88eddebea3101a795274c5db5ad0a3b23c4",
+          "version": "6.36",
+          "buildVersion": "133",
+          "date": "2026-12-23T11:38:42Z",
+          "localizedDescription": "毎日ちょっとずつ 6.36",
+          "downloadURL": "https://github.com/ya-builds/hello-ios-app/releases/download/v6.36/HelloApp.ipa",
+          "size": 7711973,
+          "sha256": "297f696773fff82a3f49491a5987193a95548d4ac89f4df3895304ec8dcb1ed8",
           "minOSVersion": "17.0"
         }
       ],
