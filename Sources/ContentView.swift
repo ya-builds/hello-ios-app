@@ -631,6 +631,8 @@ struct ContentView: View {
     @StateObject private var store = LinkStore()
     @StateObject private var browserSession = BrowserSession()
     @StateObject private var reminderStore = ReminderStore()
+    @StateObject private var notificationStore = RemainingNotificationStore()
+    @State private var notificationRefreshTask: Task<Void, Never>?
     @ObservedObject private var novelStore = NovelStore.shared
     @State private var showingReminders = false
     @AppStorage("pocketLink.displayMode") private var displayModeRaw = DisplayMode.list.rawValue
@@ -905,8 +907,8 @@ struct ContentView: View {
                 Task { await prefetchOnWiFi() }
                 Task { await updateWebsiteDataSize() }
                 checkBackupPrompt()
-                Task { await reminderStore.scheduleAll(requestPermission: false)
-            Task { await checkLinkStatuses() }
+                refreshNotifications(firstLaunch: true)
+                Task { await checkLinkStatuses() }
             if !didRestoreStartup {
                 didRestoreStartup = true
                 if startupModeRaw == "list" {
@@ -929,8 +931,14 @@ struct ContentView: View {
                 }
                 updateBadge()
                 handlePendingIntentAction()
+                openPendingRemainingListIfNeeded()
             }
             .onReceive(NotificationCenter.default.publisher(for: Notification.Name("pocketLink.openPendingLink"))) { _ in openPendingLinkIfNeeded() }
+            .onReceive(NotificationCenter.default.publisher(for: Notification.Name("pocketLink.openRemainingList"))) { _ in openPendingRemainingListIfNeeded() }
+            .onReceive(NotificationCenter.default.publisher(for: Notification.Name("pocketLink.notificationsChanged"))) { _ in
+                notificationStore.reloadFromDefaults()
+                refreshNotifications()
+            }
             .onReceive(NotificationCenter.default.publisher(for: Notification.Name("pocketLink.pendingIntentAction"))) { _ in handlePendingIntentAction() }
             .onReceive(NotificationCenter.default.publisher(for: Notification.Name("pocketLink.openSettings"))) { _ in openSettingsFromNotification() }
             .onChange(of: doneDisplayModeRaw) { _, value in
@@ -941,7 +949,9 @@ struct ContentView: View {
                     updateBadge()
                     saveTodayRecord()
                     handlePendingIntentAction()
+                    openPendingRemainingListIfNeeded()
                     restoreSettingsAfterShortcutIfNeeded()
+                    refreshNotifications()
                     Task { await prefetchOnWiFi() }
                 }
             }
@@ -951,6 +961,10 @@ struct ContentView: View {
                 checkCompletionToast()
                 handleDoneReward(newItems: newItems)
                 refreshUnlockNotice()
+                refreshNotifications()
+            }
+            .onChange(of: store.categories) { _, _ in
+                refreshNotifications()
             }
             .onChange(of: headerRoomProgress) { _, _ in
                 refreshUnlockNotice()
@@ -964,16 +978,19 @@ struct ContentView: View {
                 updateBadge()
                 saveTodayRecord()
                 wasAllDone = isAllBadgeTargetsDone
+                refreshNotifications()
             }
             .onChange(of: badgeTargetsByWeekdayRaw) { _, _ in
                 updateBadge()
                 saveTodayRecord()
                 wasAllDone = isAllBadgeTargetsDone
+                refreshNotifications()
             }
             .onChange(of: badgeWeekdaysByTagRaw) { _, _ in
                 updateBadge()
                 saveTodayRecord()
                 wasAllDone = isAllBadgeTargetsDone
+                refreshNotifications()
             }
             .onChange(of: badgeCountModeRaw) { _, _ in
                 updateBadge()
@@ -1079,7 +1096,7 @@ struct ContentView: View {
                 }
                 ToolbarItemGroup(placement: .topBarTrailing) {
                     Menu {
-                        Button { showingReminders = true } label: { Label("リマインダー", systemImage: "bell") }
+                        Button { showingReminders = true } label: { Label("通知設定", systemImage: "bell") }
                         Button { requestCheckAll() } label: { Label("すべて最新確認", systemImage: "arrow.clockwise") }
                             .disabled(!browserSession.checkingIDs.isEmpty)
                         Picker("表示形式", selection: $displayModeRaw) {
@@ -1182,7 +1199,15 @@ struct ContentView: View {
         }
         .sheet(item: $exportFileURL) { url in ShareSheet(items: [url]) }
         .sheet(isPresented: $showingReminders) {
-            ReminderListView(store: reminderStore, links: store.items.filter { $0.isArchived != true })
+            ReminderListView(
+                store: reminderStore,
+                notificationStore: notificationStore,
+                links: store.items.filter { $0.isArchived != true },
+                categories: store.categories,
+                onNotificationsChanged: { requestPermission in
+                    refreshNotifications(requestPermission: requestPermission)
+                }
+            )
                 .preferredColorScheme(appearanceColorScheme)
         }
         .sheet(isPresented: $showingBulkTags) {
@@ -1227,7 +1252,7 @@ struct ContentView: View {
                     if selectedTags.contains(old) { selectedTags.remove(old); if !new.isEmpty && new != "すべて" && new != "なし" { selectedTags.insert(new) } }
                     if initialCategory == old && !new.isEmpty && new != "すべて" && new != "なし" { initialCategory = new }
                     if badgeTarget == old && !new.isEmpty && new != "すべて" && new != "なし" { badgeTarget = new }
-                    if !new.isEmpty && new != "すべて" && new != "なし" { renameWeekdayTarget(old, to: new); renameBadgeWeekdayTag(old, to: new) }
+                    if !new.isEmpty && new != "すべて" && new != "なし" { renameWeekdayTarget(old, to: new); renameBadgeWeekdayTag(old, to: new); notificationStore.renameTag(old, to: new) }
                 }
                 renamingCategory = nil
             }
@@ -1529,6 +1554,56 @@ struct ContentView: View {
         return "\(v) (\(b))"
     }
 
+    /// Replenishes all local notifications within iOS's 64 pending-request
+    /// limit. Existing reminders/signing notifications are estimated first,
+    /// remaining notifications use the rest, and the existing scheduler is
+    /// then capped to whatever capacity remains.
+    private func refreshNotifications(requestPermission: Bool = false, firstLaunch: Bool = false) {
+        notificationRefreshTask?.cancel()
+        let context = RemainingNotificationContext(
+            items: store.items,
+            badgeWeekdaysByTag: badgeWeekdaysByTag
+        )
+        notificationRefreshTask = Task {
+            if firstLaunch {
+                await notificationStore.requestAuthorizationIfNeeded(firstLaunch: true)
+            }
+            guard !Task.isCancelled else { return }
+            reminderStore.notificationsEnabled = notificationStore.masterEnabled
+            let existingCount = reminderStore.estimatedPendingCount
+            let remainingBudget = max(0, 64 - existingCount)
+            let scheduledRemaining = await notificationStore.schedule(
+                context: context,
+                budget: remainingBudget,
+                requestPermission: requestPermission
+            )
+            guard !Task.isCancelled else { return }
+            reminderStore.pendingLimit = max(0, 64 - scheduledRemaining)
+            reminderStore.notificationsEnabled = notificationStore.masterEnabled
+            await reminderStore.scheduleAll(requestPermission: requestPermission && notificationStore.masterEnabled)
+            await notificationStore.refreshAuthorization()
+        }
+    }
+
+    private func openPendingRemainingListIfNeeded() {
+        guard let tag = UserDefaults.standard.string(forKey: "pocketLink.pendingRemainingTag") else { return }
+        UserDefaults.standard.removeObject(forKey: "pocketLink.pendingRemainingTag")
+        browsingItem = nil
+        showingSettings = false
+        showingReminders = false
+        searchText = ""
+        if tag == "すべて" {
+            selectedTags = []
+            showUntaggedOnly = false
+        } else if tag == "なし" {
+            selectedTags = []
+            showUntaggedOnly = true
+        } else {
+            selectedTags = [tag]
+            showUntaggedOnly = false
+        }
+    }
+
     private func openSettingsFromNotification() {
         UserDefaults.standard.removeObject(forKey: "pocketLink.pendingOpenSettings")
         settingsTab = 4
@@ -1705,7 +1780,7 @@ struct ContentView: View {
             }
             .tint(.primary)
             Toggle("Wi-Fi先読み", isOn: $wifiPrefetch)
-            Button { closeSettingsThen { showingReminders = true } } label: { Label("リマインダー", systemImage: "bell") }
+            Button { closeSettingsThen { showingReminders = true } } label: { Label("通知設定", systemImage: "bell") }
         }
         NovelSettingsSection()
         Section {
@@ -1822,6 +1897,7 @@ struct ContentView: View {
                     if !isPseudo {
                         Button(role: .destructive) {
                             store.deleteCategory(category)
+                            notificationStore.deleteTag(category)
                             selectedTags.remove(category)
                             if initialCategory == category { initialCategory = "すべて" }
                             if badgeTarget == category { badgeTarget = "すべて" }
@@ -3343,7 +3419,7 @@ struct ContentView: View {
         if selected.contains(11) {
             novelStore.applyBackup(settings: backup.novelSettings, progress: backup.novelProgress)
         }
-        Task { await reminderStore.scheduleAll(requestPermission: false) }
+        refreshNotifications()
         message = "設定を適用しました。"
     }
 
@@ -3712,12 +3788,11 @@ struct ContentView: View {
             return !(item.lastOpenedAt.map { Calendar.current.isDateInToday($0) } ?? false)
         }.count
         Task {
-            let center = UNUserNotificationCenter.current()
-            let settings = await center.notificationSettings()
-            if settings.authorizationStatus == .notDetermined {
-                _ = try? await center.requestAuthorization(options: [.badge])
-            }
-            try? await center.setBadgeCount(count)
+            // Permission is requested on a fresh install's first launch or
+            // when the user enables a notification feature. Existing users
+            // are guided from Notification Settings instead of being
+            // prompted here for badge-only access.
+            try? await UNUserNotificationCenter.current().setBadgeCount(count)
         }
     }
 
@@ -3966,6 +4041,7 @@ struct ShareSheet: UIViewControllerRepresentable {
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("6.27", ["通知設定を追加しました。"]),
         ("6.26", ["通信判定と保存ページ表示を見直しました。"]),
         ("6.25", ["未読表示を見直しました。"]),
         ("6.24", ["話数指定を見直しました。"]),
@@ -5566,6 +5642,31 @@ final class ReminderStore: ObservableObject {
     @Published var shortcutName: String { didSet { UserDefaults.standard.set(shortcutName, forKey: "pocketLink.signingReminder.shortcutName") } }
 
     private let itemsKey = "pocketLink.reminders.v1"
+    /// Set by ContentView from the notification master switch. Existing
+    /// reminders/signing notifications keep their own settings, but are
+    /// not reserved while notifications as a whole are off.
+    var notificationsEnabled = true
+    /// Capacity left for existing reminders/signing notifications after
+    /// remaining notifications have been allocated within iOS's limit.
+    var pendingLimit = 64
+    private var scheduleGeneration = 0
+
+    var estimatedPendingCount: Int {
+        guard notificationsEnabled else { return 0 }
+        var count = items.filter(\.isEnabled).reduce(0) { $0 + $1.effectiveWeekdays.count }
+        if signingEnabled, let expiry = signingExpiry {
+            for daysBefore in [2, 1, 0] {
+                guard let day = Calendar.current.date(byAdding: .day, value: -daysBefore, to: expiry) else { continue }
+                var components = Calendar.current.dateComponents([.year, .month, .day], from: day)
+                components.hour = signingHour
+                components.minute = signingMinute
+                if let fireDate = Calendar.current.date(from: components), fireDate > Date() {
+                    count += 1
+                }
+            }
+        }
+        return count
+    }
 
     init() {
         shortcutName = UserDefaults.standard.string(forKey: "pocketLink.signingReminder.shortcutName") ?? "SideStore更新"
@@ -5607,34 +5708,31 @@ final class ReminderStore: ObservableObject {
     }
 
     func scheduleAll(requestPermission: Bool) async {
+        scheduleGeneration += 1
+        let generation = scheduleGeneration
         let center = UNUserNotificationCenter.current()
         let pending = await center.pendingNotificationRequests()
+        guard generation == scheduleGeneration, !Task.isCancelled else { return }
         center.removePendingNotificationRequests(withIdentifiers: pending.map(\.identifier).filter { $0.hasPrefix("reminder.") || $0.hasPrefix("signing.") })
+        if let notificationSettings = RemainingNotificationSettings.load() {
+            notificationsEnabled = notificationSettings.masterEnabled
+        }
+        let remainingPendingCount = pending.filter { $0.identifier.hasPrefix("remaining.") }.count
+        let effectivePendingLimit = min(pendingLimit, max(0, 64 - remainingPendingCount))
+        guard notificationsEnabled, effectivePendingLimit > 0 else { return }
         let needsPermission = signingEnabled || items.contains(where: \.isEnabled)
         guard needsPermission else { return }
         if requestPermission {
             _ = try? await center.requestAuthorization(options: [.alert, .sound, .badge])
+            guard generation == scheduleGeneration, !Task.isCancelled else { return }
         }
-        for item in items where item.isEnabled {
-            let content = UNMutableNotificationContent()
-            content.title = "毎日ちょっとずつ"
-            content.body = item.message
-            content.sound = .default
-            if let linkID = item.linkID { content.userInfo = ["linkID": linkID.uuidString] }
-            for weekday in item.effectiveWeekdays {
-                var components = DateComponents()
-                components.hour = item.hour; components.minute = item.minute; components.weekday = weekday
-                if item.repeatRule == .once {
-                    let next = Calendar.current.nextDate(after: Date(), matching: components, matchingPolicy: .nextTime) ?? Date().addingTimeInterval(60)
-                    components = Calendar.current.dateComponents([.year, .month, .day, .hour, .minute], from: next)
-                }
-                let trigger = UNCalendarNotificationTrigger(dateMatching: components, repeats: item.repeatRule != .once)
-                let suffix = weekday.map(String.init) ?? "all"
-                try? await center.add(UNNotificationRequest(identifier: "reminder.\(item.id.uuidString).\(suffix)", content: content, trigger: trigger))
-            }
-        }
+
+        var scheduled = 0
+        // Signing notifications are time-critical, so reserve them before
+        // ordinary reminders when capacity is tight.
         if signingEnabled, let expiry = signingExpiry {
-            for daysBefore in [2, 1, 0] {
+            for daysBefore in [2, 1, 0] where scheduled < effectivePendingLimit {
+                guard generation == scheduleGeneration, !Task.isCancelled else { return }
                 guard let day = Calendar.current.date(byAdding: .day, value: -daysBefore, to: expiry) else { continue }
                 var components = Calendar.current.dateComponents([.year, .month, .day], from: day)
                 components.hour = signingHour; components.minute = signingMinute
@@ -5646,7 +5744,36 @@ final class ReminderStore: ObservableObject {
                 let name = shortcutName.trimmingCharacters(in: .whitespacesAndNewlines)
                 if !name.isEmpty { content.userInfo = ["shortcutName": name] }
                 let trigger = UNCalendarNotificationTrigger(dateMatching: components, repeats: false)
-                try? await center.add(UNNotificationRequest(identifier: "signing.\(daysBefore)", content: content, trigger: trigger))
+                do {
+                    try await center.add(UNNotificationRequest(identifier: "signing.\(daysBefore)", content: content, trigger: trigger))
+                    scheduled += 1
+                } catch {
+                    continue
+                }
+            }
+        }
+        for item in items where item.isEnabled {
+            let content = UNMutableNotificationContent()
+            content.title = "毎日ちょっとずつ"
+            content.body = item.message
+            content.sound = .default
+            if let linkID = item.linkID { content.userInfo = ["linkID": linkID.uuidString] }
+            for weekday in item.effectiveWeekdays where scheduled < effectivePendingLimit {
+                guard generation == scheduleGeneration, !Task.isCancelled else { return }
+                var components = DateComponents()
+                components.hour = item.hour; components.minute = item.minute; components.weekday = weekday
+                if item.repeatRule == .once {
+                    let next = Calendar.current.nextDate(after: Date(), matching: components, matchingPolicy: .nextTime) ?? Date().addingTimeInterval(60)
+                    components = Calendar.current.dateComponents([.year, .month, .day, .hour, .minute], from: next)
+                }
+                let trigger = UNCalendarNotificationTrigger(dateMatching: components, repeats: item.repeatRule != .once)
+                let suffix = weekday.map(String.init) ?? "all"
+                do {
+                    try await center.add(UNNotificationRequest(identifier: "reminder.\(item.id.uuidString).\(suffix)", content: content, trigger: trigger))
+                    scheduled += 1
+                } catch {
+                    continue
+                }
             }
         }
     }
@@ -5669,13 +5796,59 @@ final class ReminderStore: ObservableObject {
 struct ReminderListView: View {
     @Environment(\.dismiss) private var dismiss
     @ObservedObject var store: ReminderStore
+    @ObservedObject var notificationStore: RemainingNotificationStore
     let links: [LinkItem]
+    let categories: [String]
+    let onNotificationsChanged: (Bool) -> Void
     @State private var editingItem: ReminderItem?
     @State private var showingAdd = false
+    @State private var editingRule: RemainingNotificationRule?
+    @State private var showingAddRule = false
 
     var body: some View {
         NavigationStack {
             List {
+                Section {
+                    Toggle("通知", isOn: Binding(
+                        get: { notificationStore.masterEnabled },
+                        set: { value in
+                            notificationStore.setMasterEnabled(value)
+                            onNotificationsChanged(value)
+                        }
+                    ))
+                }
+
+                Section("残り通知") {
+                    ForEach(notificationStore.rules) { rule in
+                        RemainingNotificationRuleRow(rule: rule) {
+                            editingRule = rule
+                        } onEnabledChanged: { enabled in
+                            notificationStore.setRuleEnabled(rule, enabled: enabled)
+                            onNotificationsChanged(enabled)
+                        }
+                    }
+                    .onDelete { offsets in
+                        offsets.map { notificationStore.rules[$0] }.forEach(notificationStore.deleteRule)
+                        onNotificationsChanged(false)
+                    }
+                    Button { showingAddRule = true } label: {
+                        Label("残り通知を追加", systemImage: "plus")
+                    }
+                    Picker("あとで知らせる", selection: Binding(
+                        get: { notificationStore.snoozeMinutes },
+                        set: { value in
+                            notificationStore.setSnoozeMinutes(value)
+                            onNotificationsChanged(false)
+                        }
+                    )) {
+                        Text("15分後").tag(15)
+                        Text("30分後").tag(30)
+                        Text("1時間後").tag(60)
+                        Text("2時間後").tag(120)
+                    }
+                    .tint(.primary)
+                }
+
                 Section("署名更新") {
                     HStack {
                         VStack(alignment: .leading, spacing: 3) {
@@ -5685,7 +5858,7 @@ struct ReminderListView: View {
                         Spacer()
                         Toggle("", isOn: Binding(get: { store.signingEnabled }, set: { value in
                             store.signingEnabled = value
-                            Task { await store.scheduleAll(requestPermission: value) }
+                            onNotificationsChanged(value)
                         })).labelsHidden()
                     }
                     DatePicker("通知時刻", selection: signingTime, displayedComponents: .hourAndMinute)
@@ -5695,12 +5868,16 @@ struct ReminderListView: View {
                             .disabled(store.shortcutName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                     }
                     if store.profileExpiry == nil {
-                        Button("今日更新した") { store.markRefreshedToday() }
+                        Button("今日更新した") {
+                            store.markRefreshedToday()
+                            onNotificationsChanged(false)
+                        }
                     }
                 }
+
                 Section("リマインダー") {
                     if store.items.isEmpty {
-                        Text("右上の＋から追加できます。").foregroundStyle(.secondary)
+                        Text("下のボタンから追加できます。").foregroundStyle(.secondary)
                     }
                     ForEach(store.items) { item in
                         HStack {
@@ -5711,22 +5888,66 @@ struct ReminderListView: View {
                                 }
                             }
                             Spacer()
-                            Toggle("", isOn: Binding(get: { item.isEnabled }, set: { store.setEnabled(item, $0) })).labelsHidden()
+                            Toggle("", isOn: Binding(get: { item.isEnabled }, set: { value in
+                                store.setEnabled(item, value)
+                                onNotificationsChanged(value)
+                            })).labelsHidden()
                         }
                     }
-                    .onDelete { offsets in offsets.map { store.items[$0] }.forEach(store.delete) }
+                    .onDelete { offsets in
+                        offsets.map { store.items[$0] }.forEach(store.delete)
+                        onNotificationsChanged(false)
+                    }
+                    Button { showingAdd = true } label: {
+                        Label("リマインダーを追加", systemImage: "plus")
+                    }
+                }
+
+                Section("通知許可") {
+                    Text(notificationStore.authorizationText)
+                        .foregroundStyle(.secondary)
+                    Button("iPhoneの設定を開く") {
+                        if let url = URL(string: UIApplication.openSettingsURLString) {
+                            UIApplication.shared.open(url)
+                        }
+                    }
                 }
             }
-            .navigationTitle("リマインダー")
+            .navigationTitle("通知設定")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("閉じる") { dismiss() } }
-                ToolbarItem(placement: .confirmationAction) {
-                    Button { showingAdd = true } label: { Image(systemName: "plus") }.accessibilityLabel("リマインダーを追加")
+            }
+            .sheet(isPresented: $showingAdd) {
+                ReminderEditView(item: nil, links: links) { item in
+                    store.upsert(item)
+                    onNotificationsChanged(item.isEnabled)
                 }
             }
-            .sheet(isPresented: $showingAdd) { ReminderEditView(item: nil, links: links) { store.upsert($0) } }
-            .sheet(item: $editingItem) { item in ReminderEditView(item: item, links: links) { store.upsert($0) } }
+            .sheet(item: $editingItem) { item in
+                ReminderEditView(item: item, links: links) { updated in
+                    store.upsert(updated)
+                    onNotificationsChanged(updated.isEnabled)
+                }
+            }
+            .sheet(isPresented: $showingAddRule) {
+                RemainingNotificationRuleEditView(rule: nil, categories: categories) { rule in
+                    notificationStore.upsertRule(rule)
+                    onNotificationsChanged(rule.isEnabled)
+                }
+            }
+            .sheet(item: $editingRule) { rule in
+                RemainingNotificationRuleEditView(rule: rule, categories: categories, onSave: { updated in
+                    notificationStore.upsertRule(updated)
+                    onNotificationsChanged(updated.isEnabled)
+                }, onDelete: {
+                    notificationStore.deleteRule(rule)
+                    onNotificationsChanged(false)
+                })
+            }
+            .onAppear {
+                Task { await notificationStore.refreshAuthorization() }
+            }
         }
     }
 
@@ -5740,7 +5961,7 @@ struct ReminderListView: View {
             set: { date in
                 let parts = Calendar.current.dateComponents([.hour, .minute], from: date)
                 store.signingHour = parts.hour ?? 20; store.signingMinute = parts.minute ?? 0
-                Task { await store.scheduleAll(requestPermission: store.signingEnabled) }
+                onNotificationsChanged(false)
             }
         )
     }

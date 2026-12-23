@@ -4,6 +4,8 @@ import UserNotifications
 
 final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCenterDelegate {
     func application(_ application: UIApplication, didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil) -> Bool {
+        RemainingNotificationSettings.prepareExistingUserFlag()
+        RemainingNotificationActionHandler.registerCategories()
         UNUserNotificationCenter.current().delegate = self
         return true
     }
@@ -13,6 +15,22 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
     }
 
     func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse) async {
+        let userInfo = response.notification.request.content.userInfo
+        if userInfo["kind"] as? String == "remaining" {
+            switch response.actionIdentifier {
+            case RemainingNotificationActionHandler.stopActionID:
+                RemainingNotificationActionHandler.handleStop(userInfo: userInfo)
+            case RemainingNotificationActionHandler.snoozeActionID:
+                await RemainingNotificationActionHandler.handleSnooze(
+                    content: response.notification.request.content,
+                    userInfo: userInfo
+                )
+            default:
+                UserDefaults.standard.set(userInfo["tag"] as? String ?? "すべて", forKey: "pocketLink.pendingRemainingTag")
+                NotificationCenter.default.post(name: Notification.Name("pocketLink.openRemainingList"), object: nil)
+            }
+            return
+        }
         if let linkID = response.notification.request.content.userInfo["linkID"] as? String, !linkID.isEmpty {
             UserDefaults.standard.set(linkID, forKey: "pocketLink.pendingOpenLinkID")
             NotificationCenter.default.post(name: Notification.Name("pocketLink.openPendingLink"), object: nil)
