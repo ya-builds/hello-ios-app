@@ -579,6 +579,10 @@ struct AppearanceBackup: Codable {
     var customBackgroundData: Data?
     /// Empty string means the default icon.
     var alternateIconName: String
+    /// Points, seasonal theme and point unlocks. Optional so older
+    /// backup files still decode.
+    var points: PointsBackupState?
+    var widgetDefaults: PhoneWidgetDefaults?
 }
 
 struct BehaviorBackup: Codable {
@@ -745,6 +749,7 @@ struct ContentView: View {
     @StateObject private var reminderStore = ReminderStore()
     @StateObject private var notificationStore = RemainingNotificationStore()
     @StateObject private var taskStore = TaskStore()
+    @StateObject private var rewardPoints = RewardPointsStore()
     @State private var notificationRefreshTask: Task<Void, Never>?
     @ObservedObject private var novelStore = NovelStore.shared
     @State private var showingReminders = false
@@ -778,6 +783,13 @@ struct ContentView: View {
     @AppStorage("pocketLink.swipeSwapped") private var swipeSwapped = false
     @AppStorage("pocketLink.watchScope") private var watchScopeRaw = "all"
     @AppStorage("pocketLink.watchIncludeOptional") private var watchIncludeOptional = true
+    @AppStorage("pocketLink.widgetTag") private var widgetTag = "すべて"
+    @AppStorage("pocketLink.widgetScope") private var widgetScopeRaw = "all"
+    @AppStorage("pocketLink.widgetIncludeOptional") private var widgetIncludeOptional = true
+    @AppStorage("pocketLink.widgetBackground") private var widgetBackgroundRaw = "seasonal"
+    @AppStorage("pocketLink.widgetShowCharacter") private var widgetShowCharacter = true
+    @AppStorage("pocketLink.widgetHomeActionMode") private var widgetHomeActionModeRaw = "immediate"
+    @AppStorage("pocketLink.widgetLockActionMode") private var widgetLockActionModeRaw = "displayOnly"
     @AppStorage("pocketLink.moveDoneToBottom") private var moveDoneToBottom = true
     @AppStorage("pocketLink.hideDoneToday") private var hideDoneToday = false
     @AppStorage("pocketLink.doneDisplayMode") private var doneDisplayModeRaw = ""
@@ -1102,7 +1114,11 @@ struct ContentView: View {
                 handlePendingIntentAction()
                 openPendingRemainingListIfNeeded()
                 applyPendingWatchActions()
+                applyPendingWidgetActions()
+                reconcilePoints()
+                publishWidgetSnapshot()
             }
+            .onOpenURL { url in openWidgetURL(url) }
             .onReceive(NotificationCenter.default.publisher(for: Notification.Name("pocketLink.openPendingLink"))) { _ in openPendingLinkIfNeeded() }
             .onReceive(NotificationCenter.default.publisher(for: Notification.Name("pocketLink.openRemainingList"))) { _ in openPendingRemainingListIfNeeded() }
             .onReceive(NotificationCenter.default.publisher(for: WatchSyncManager.actionReceivedNotification)) { _ in applyPendingWatchActions() }
@@ -1119,6 +1135,8 @@ struct ContentView: View {
                 guard day != lastLogicalDay else { return }
                 lastLogicalDay = day
                 taskStore.generateOccurrences()
+                applyPendingWidgetActions()
+                reconcilePoints()
                 updateBadge()
                 saveTodayRecord()
                 wasAllDone = isAllBadgeTargetsDone
@@ -1140,11 +1158,14 @@ struct ContentView: View {
                     openPendingRemainingListIfNeeded()
                     restoreSettingsAfterShortcutIfNeeded()
                     applyPendingWatchActions()
+                    applyPendingWidgetActions()
+                    reconcilePoints()
                     refreshNotifications()
                     Task { await prefetchOnWiFi() }
                 }
             }
             .onChange(of: store.items) { _, newItems in
+                reconcilePoints()
                 updateBadge()
                 saveTodayRecord()
                 checkCompletionToast()
@@ -1155,6 +1176,12 @@ struct ContentView: View {
             .onChange(of: store.categories) { _, _ in
                 refreshNotifications()
             }
+            .onChange(of: store.tagColors) { _, _ in
+                publishWidgetSnapshot()
+            }
+            .onChange(of: characterRaw) { _, _ in publishWidgetSnapshot() }
+            .onChange(of: themeColorRaw) { _, _ in publishWidgetSnapshot() }
+            .onChange(of: bearAccessory) { _, _ in publishWidgetSnapshot() }
             .onChange(of: taskStore.definitions) { _, _ in
                 updateBadge()
                 saveTodayRecord()
@@ -1162,6 +1189,7 @@ struct ContentView: View {
                 refreshNotifications()
             }
             .onChange(of: taskStore.occurrences) { _, _ in
+                reconcilePoints()
                 updateBadge()
                 saveTodayRecord()
                 checkCompletionToast()
@@ -1203,7 +1231,10 @@ struct ContentView: View {
             .onChange(of: badgeCountModeRaw) { _, _ in
                 updateBadge()
             }
-            .onChange(of: sortModeRaw) { _, _ in publishWatchSnapshot() }
+            .onChange(of: sortModeRaw) { _, _ in
+                publishWatchSnapshot()
+                publishWidgetSnapshot()
+            }
             .onChange(of: watchScopeRaw) { _, _ in publishWatchSnapshot() }
             .onChange(of: watchIncludeOptional) { _, _ in publishWatchSnapshot() }
             .onChange(of: browserSession.checkingIDs) { oldIDs, newIDs in
@@ -1225,15 +1256,32 @@ struct ContentView: View {
                 RoomBackground(themeColor: themeColor, room: headerRoomProgress, fullScreen: true)
                     .opacity(roomBackgroundModeRaw == "light" ? 0.18 : 0.34)
                     .ignoresSafeArea()
+            }
+            // Seasonal decorations go over the photo, so the photo
+            // stays visible with the season on top of it.
+            SeasonalDecorationView(theme: rewardPoints.resolvedTheme,
+                                   specialBackgroundID: rewardPoints.specialBackgroundID,
+                                   showsGradient: false)
+                .ignoresSafeArea()
+            if showsCharacterBackground {
                 backgroundCharacter
             }
         } else if showsCharacterBackground {
             RoomBackground(themeColor: themeColor, room: headerRoomProgress, fullScreen: true)
                 .ignoresSafeArea()
+            SeasonalDecorationView(theme: rewardPoints.resolvedTheme,
+                                   specialBackgroundID: rewardPoints.specialBackgroundID,
+                                   showsGradient: false)
+                .ignoresSafeArea()
             if roomBackgroundModeRaw == "light" {
                 Color(.systemBackground).opacity(0.38).ignoresSafeArea()
             }
             backgroundCharacter
+        } else {
+            SeasonalDecorationView(theme: rewardPoints.resolvedTheme,
+                                   specialBackgroundID: rewardPoints.specialBackgroundID,
+                                   showsGradient: true)
+                .ignoresSafeArea()
         }
     }
 
@@ -1905,12 +1953,289 @@ struct ContentView: View {
         refreshNotifications()
     }
 
+
+    // MARK: - iPhone widget sync and points
+
+    private var widgetDefaults: PhoneWidgetDefaults {
+        PhoneWidgetDefaults(tag: widgetTag, scope: widgetScopeRaw,
+                            includeOptional: widgetIncludeOptional,
+                            background: widgetBackgroundRaw,
+                            showCharacter: widgetShowCharacter,
+                            homeActionMode: widgetHomeActionModeRaw,
+                            lockActionMode: widgetLockActionModeRaw)
+    }
+
+    private func widgetSortedSites(_ pool: [LinkItem]) -> [LinkItem] {
+        switch sortModeRaw {
+        case "recent":
+            return pool.sorted {
+                if $0.isPinned != $1.isPinned { return $0.isPinned && !$1.isPinned }
+                return ($0.lastOpenedAt ?? .distantPast) > ($1.lastOpenedAt ?? .distantPast)
+            }
+        case "oldestChecked":
+            return pool.sorted {
+                if $0.isPinned != $1.isPinned { return $0.isPinned && !$1.isPinned }
+                return ($0.lastCheckedAt ?? .distantPast) < ($1.lastCheckedAt ?? .distantPast)
+            }
+        case "name":
+            return pool.sorted {
+                if $0.isPinned != $1.isPinned { return $0.isPinned && !$1.isPinned }
+                return $0.title.localizedStandardCompare($1.title) == .orderedAscending
+            }
+        case "added":
+            return pool.sorted {
+                if $0.isPinned != $1.isPinned { return $0.isPinned && !$1.isPinned }
+                return ($0.createdAt ?? .distantPast) > ($1.createdAt ?? .distantPast)
+            }
+        default:
+            let order = Dictionary(uniqueKeysWithValues: store.sortedItems.enumerated().map { ($1.id, $0) })
+            return pool.sorted { (order[$0.id] ?? 0) < (order[$1.id] ?? 0) }
+        }
+    }
+
+    /// Snapshot for the iPhone widget: today plus the next seven
+    /// logical days, so the widget switches at the rollover time
+    /// without the app being opened. Future days assume sites reset
+    /// and tasks follow their schedule; unfinished tasks carry over.
+    private var phoneWidgetSnapshot: PhoneWidgetSnapshot {
+        let boundary = DayBoundary(minutes: taskStore.dayBoundaryMinutes)
+        let logicalToday = boundary.logicalDate(for: Date())
+        let calendar = Calendar.current
+        var days: [PhoneWidgetDay] = []
+        for offset in 0...7 {
+            guard let logicalDay = calendar.date(byAdding: .day, value: offset, to: logicalToday) else { continue }
+            let weekday = calendar.component(.weekday, from: logicalDay)
+            let badgeTags = Set(badgeWeekdaysByTag.filter { $0.value.contains(weekday) }.keys)
+            func inScope(_ item: LinkItem) -> Bool {
+                badgeTags.contains("すべて")
+                    || (badgeTags.contains("なし") && item.tagNames.isEmpty)
+                    || !badgeTags.isDisjoint(with: Set(item.tagNames))
+            }
+
+            var entries: [PhoneWidgetEntry] = []
+
+            // Tasks first, matching the iPhone list.
+            if offset == 0 {
+                for card in taskStore.visibleCards().filter(\.isPending) {
+                    entries.append(PhoneWidgetEntry(
+                        id: "task-\(card.id.uuidString)", kind: "task",
+                        title: card.definition.text, memo: card.displayMemo,
+                        tags: [card.definition.tag], isOptional: false,
+                        isTodayTarget: badgeTags.contains("すべて") || badgeTags.contains(card.definition.tag),
+                        isOptionalTodayScope: false, sortIndex: entries.count))
+                }
+            } else {
+                // Unfinished occurrences carry over to future days.
+                for card in taskStore.visibleCards().filter(\.isPending) {
+                    entries.append(PhoneWidgetEntry(
+                        id: "task-\(card.id.uuidString)", kind: "task",
+                        title: card.definition.text, memo: card.displayMemo,
+                        tags: [card.definition.tag], isOptional: false,
+                        isTodayTarget: badgeTags.contains("すべて") || badgeTags.contains(card.definition.tag),
+                        isOptionalTodayScope: false, sortIndex: entries.count))
+                }
+                for definition in taskStore.definitions where definition.isEnabled
+                    && TaskStore.isScheduled(definition, on: logicalDay) {
+                    let existing = taskStore.occurrences.first {
+                        $0.definitionID == definition.id
+                            && calendar.startOfDay(for: $0.scheduledDay) == logicalDay
+                    }
+                    if let existing {
+                        guard existing.status == .pending else { continue }
+                        entries.append(PhoneWidgetEntry(
+                            id: "task-\(existing.id.uuidString)", kind: "task",
+                            title: definition.text, memo: definition.memo,
+                            tags: [definition.tag], isOptional: false,
+                            isTodayTarget: badgeTags.contains("すべて") || badgeTags.contains(definition.tag),
+                            isOptionalTodayScope: false, sortIndex: entries.count))
+                    } else {
+                        entries.append(PhoneWidgetEntry(
+                            id: "task-future-\(definition.id.uuidString)-\(Int(logicalDay.timeIntervalSince1970))",
+                            kind: "task",
+                            title: definition.text, memo: definition.memo,
+                            tags: [definition.tag], isOptional: false,
+                            isTodayTarget: badgeTags.contains("すべて") || badgeTags.contains(definition.tag),
+                            isOptionalTodayScope: false, sortIndex: entries.count))
+                    }
+                }
+            }
+
+            let sitePool = store.items.filter { item in
+                item.isArchived != true
+                    && (offset > 0 || (!item.isDoneToday && !item.isSkippedToday))
+            }
+            for item in widgetSortedSites(sitePool) {
+                entries.append(PhoneWidgetEntry(
+                    id: "site-\(item.id.uuidString)", kind: "site",
+                    title: item.title, memo: item.memo ?? "",
+                    tags: item.tagNames, isOptional: item.isOptionalSite,
+                    isTodayTarget: !item.isOptionalSite && inScope(item),
+                    isOptionalTodayScope: item.isOptionalSite && inScope(item),
+                    sortIndex: entries.count))
+            }
+
+            days.append(PhoneWidgetDay(logicalDay: logicalDay,
+                                       validFrom: boundary.actualStart(ofLogicalDay: logicalDay),
+                                       entries: entries))
+        }
+        return PhoneWidgetSnapshot(
+            generatedAt: Date(),
+            dayBoundaryMinutes: taskStore.dayBoundaryMinutes,
+            tags: store.categories.map {
+                PhoneWidgetTag(name: $0, colorRaw: store.tagColors[$0] ?? "",
+                               kind: taskStore.isTaskTag($0) ? "task" : "normal")
+            },
+            days: days,
+            defaults: widgetDefaults,
+            themeID: rewardPoints.resolvedThemeID(),
+            themeMode: rewardPoints.themeMode,
+            selectedThemeID: rewardPoints.selectedThemeID,
+            initialFreeThemeID: rewardPoints.initialFreeThemeID,
+            unlockedThemeIDs: rewardPoints.unlockedIDs.filter { $0.hasPrefix("theme:") }.sorted(),
+            specialBackgroundID: rewardPoints.specialBackgroundID,
+            characterID: characterRaw,
+            accessoryID: bearAccessory,
+            themeColorRaw: themeColorRaw,
+            pointsBalance: rewardPoints.balance
+        )
+    }
+
+    private func publishWidgetSnapshot() {
+        PhoneWidgetSync.publish(phoneWidgetSnapshot)
+    }
+
+    private var widgetPreviewEntries: [PhoneWidgetEntry] {
+        let snapshot = phoneWidgetSnapshot
+        guard let day = snapshot.days.first else { return [] }
+        return day.entries.filter { entry in
+            let tagMatches = widgetTag == "すべて"
+                || (widgetTag == "なし" ? entry.tags.isEmpty : entry.tags.contains(widgetTag))
+            guard tagMatches else { return false }
+            if widgetScopeRaw == "today" {
+                return entry.isTodayTarget || (widgetIncludeOptional && entry.isOptionalTodayScope)
+            }
+            return widgetIncludeOptional || !entry.isOptional
+        }
+    }
+
+    /// Applies done/skip actions taken in the widget. A site action
+    /// from a previous logical day earns its point but does not mark
+    /// today done; a task action always applies to its occurrence.
+    private func applyPendingWidgetActions() {
+        let actions = PhoneWidgetSync.drainPendingActions()
+        guard !actions.isEmpty else { return }
+        taskStore.generateOccurrences()
+        let boundary = DayBoundary(minutes: taskStore.dayBoundaryMinutes)
+        let logicalToday = boundary.logicalDate(for: Date())
+        for action in actions.sorted(by: { $0.createdAt < $1.createdAt }) {
+            let awardable = action.action == "done"
+                && action.createdAt >= rewardPoints.activatedAt
+                && action.logicalDay <= logicalToday
+            if action.entryID.hasPrefix("site-"),
+               let id = UUID(uuidString: String(action.entryID.dropFirst(5))),
+               let item = store.items.first(where: { $0.id == id }) {
+                if action.logicalDay == logicalToday {
+                    if action.action == "done" { store.setDoneToday(item, true) }
+                    else if action.action == "skip" { store.setSkippedToday(item, true) }
+                }
+                if awardable {
+                    rewardPoints.award(key: "\(Self.dayKey(for: action.logicalDay))|site-\(id.uuidString)|done",
+                                       points: 1)
+                }
+            } else if action.entryID.hasPrefix("task-future-") {
+                // "task-future-<definitionUUID>-<epoch>"
+                let rest = String(action.entryID.dropFirst("task-future-".count))
+                let parts = rest.split(separator: "-")
+                // UUID itself contains dashes; the epoch is the last part.
+                if let epochText = parts.last, let epoch = Double(epochText) {
+                    let definitionText = rest.dropLast(epochText.count + 1)
+                    if let definitionID = UUID(uuidString: String(definitionText)) {
+                        let scheduledDay = Calendar.current.startOfDay(
+                            for: Date(timeIntervalSince1970: epoch))
+                        if let occurrence = taskStore.occurrences.first(where: {
+                            $0.definitionID == definitionID
+                                && Calendar.current.startOfDay(for: $0.scheduledDay) == scheduledDay
+                                && $0.status == .pending
+                        }) {
+                            applyWidgetTaskAction(occurrenceID: occurrence.id, action: action, awardable: awardable)
+                        }
+                    }
+                }
+            } else if action.entryID.hasPrefix("task-"),
+                      let id = UUID(uuidString: String(action.entryID.dropFirst(5))),
+                      taskStore.occurrences.contains(where: { $0.id == id && $0.status != .deleted }) {
+                applyWidgetTaskAction(occurrenceID: id, action: action, awardable: awardable)
+            }
+        }
+        updateBadge()
+        saveTodayRecord()
+        checkCompletionToast()
+        refreshNotifications()
+    }
+
+    private func applyWidgetTaskAction(occurrenceID: UUID, action: PhoneWidgetAction, awardable: Bool) {
+        if action.action == "done" { taskStore.complete(occurrenceID: occurrenceID) }
+        else if action.action == "skip" { taskStore.skip(occurrenceID: occurrenceID) }
+        if awardable {
+            // Occurrence-scoped key: the same occurrence can only be
+            // completed once, whenever the app applies the action.
+            rewardPoints.award(key: "task-\(occurrenceID.uuidString)|done", points: 1)
+        }
+    }
+
+    /// Awards points for completions observed in the app (and any the
+    /// widget/notification paths already applied). Keys make every
+    /// award once-only: per logical day and site, per task occurrence,
+    /// and once per day for finishing all of today's targets.
+    private func reconcilePoints() {
+        let activatedAt = rewardPoints.activatedAt
+        for item in store.items {
+            guard let doneAt = item.doneAt, doneAt >= activatedAt else { continue }
+            rewardPoints.award(key: "\(Self.dayKey(for: doneAt))|site-\(item.id.uuidString)|done",
+                               points: 1)
+        }
+        for occurrence in taskStore.occurrences where occurrence.status == .completed {
+            guard let completedAt = occurrence.completedAt, completedAt >= activatedAt else { continue }
+            rewardPoints.award(key: "task-\(occurrence.id.uuidString)|done", points: 1)
+        }
+        if isAllBadgeTargetsDone {
+            // Only when at least one of today's targets was finished
+            // after points started, so an already-finished day is not
+            // paid out retroactively on first launch.
+            let finishedAfterActivation = badgeTargetItems.contains {
+                ($0.doneAt ?? .distantPast) >= activatedAt
+            } || badgeTargetTaskCards.contains {
+                ($0.occurrence.completedAt ?? .distantPast) >= activatedAt
+            }
+            if finishedAfterActivation {
+                rewardPoints.award(key: "\(Self.dayKey(for: Date()))|allDone", points: 2)
+            }
+        }
+    }
+
+    private func openWidgetURL(_ url: URL) {
+        guard url.scheme == "mainichi-chotto", url.host == "tag" else { return }
+        let tag = url.pathComponents.dropFirst().first?
+            .removingPercentEncoding ?? "すべて"
+        browsingItem = nil
+        searchText = ""
+        if tag == "なし" {
+            showUntaggedOnly = true
+            selectedTags = []
+        } else {
+            showUntaggedOnly = false
+            selectedTags = (tag != "すべて" && store.categories.contains(tag)) ? [tag] : []
+        }
+        applyPendingWidgetActions()
+    }
+
     /// Replenishes all local notifications within iOS's 64 pending-request
     /// limit. Existing reminders/signing notifications are estimated first,
     /// remaining notifications use the rest, and the existing scheduler is
     /// then capped to whatever capacity remains.
     private func refreshNotifications(requestPermission: Bool = false, firstLaunch: Bool = false) {
         publishWatchSnapshot()
+        publishWidgetSnapshot()
         notificationRefreshTask?.cancel()
         let context = RemainingNotificationContext(
             items: store.items,
@@ -2013,7 +2338,101 @@ struct ContentView: View {
             }
         }
         displayBasicSection
+        SeasonalThemeSettingsSection(points: rewardPoints) { publishWidgetSnapshot() }
+        pointsShopSection
     }
+    }
+
+    /// Points shop for existing stamp-locked cosmetics. Stamp unlocks
+    /// keep working; points are simply another way in.
+    private var pointsShopSection: some View {
+        Section {
+            ForEach(pointShopItems) { item in
+                PointShopRow(item: item, stampProgress: headerRoomProgress,
+                             balance: rewardPoints.balance,
+                             isPointUnlocked: rewardPoints.isPointUnlocked(item.id),
+                             isSelected: isPointShopItemSelected(item.id),
+                             onSelect: { selectPointShopItem(item.id) },
+                             onBuy: {
+                                 if rewardPoints.buy(id: item.id, price: item.price) {
+                                     selectPointShopItem(item.id)
+                                     publishWidgetSnapshot()
+                                 }
+                             })
+            }
+        } header: {
+            Text("ポイントで解放")
+        } footer: {
+            Text("スタンプで解放されるものは今までどおりです。ポイントを使うと、欲しいものから先に解放できます。今のポイントは\(rewardPoints.balance)です。")
+        }
+    }
+
+    private var pointShopItems: [PointCatalogItem] {
+        var items: [PointCatalogItem] = []
+        for option in Self.characterOptions where option.requiredStamps > 0 {
+            items.append(PointCatalogItem(id: "character:\(option.id)", title: "キャラクター「\(option.name)」",
+                                          symbol: "pawprint.fill", price: PointPrices.character,
+                                          requiredStamps: option.requiredStamps))
+        }
+        for option in Self.accessoryOptions where option.requiredStamps > 0 {
+            items.append(PointCatalogItem(id: "accessory:\(option.id)", title: option.title,
+                                          symbol: "gift.fill", price: PointPrices.smallItem,
+                                          requiredStamps: option.requiredStamps))
+        }
+        for option in Self.scarfColorOptions where option.requiredStamps > 0 {
+            items.append(PointCatalogItem(id: "scarf:\(option.id)", title: option.title,
+                                          symbol: "paintpalette.fill", price: PointPrices.smallItem,
+                                          requiredStamps: option.requiredStamps))
+        }
+        for option in Self.themeColorOptions where option.requiredStamps > 0 {
+            items.append(PointCatalogItem(id: "themeColor:\(option.id)", title: option.title,
+                                          symbol: "circle.fill", price: PointPrices.smallItem,
+                                          requiredStamps: option.requiredStamps))
+        }
+        for option in Self.fontOptions where option.requiredStamps > 0 {
+            items.append(PointCatalogItem(id: "font:\(option.id)", title: option.title,
+                                          symbol: "textformat", price: PointPrices.smallItem,
+                                          requiredStamps: option.requiredStamps))
+        }
+        for option in Self.iconOptions where option.requiredStamps > 0 {
+            if let iconName = option.iconName {
+                items.append(PointCatalogItem(id: "icon:\(iconName)", title: "アイコン「\(option.title)」",
+                                              symbol: "app.fill", price: PointPrices.icon,
+                                              requiredStamps: option.requiredStamps))
+            }
+        }
+        return items
+    }
+
+    private func isPointShopItemSelected(_ id: String) -> Bool {
+        let parts = id.split(separator: ":", maxSplits: 1).map(String.init)
+        guard parts.count == 2 else { return false }
+        switch parts[0] {
+        case "character": return characterRaw == parts[1]
+        case "accessory": return bearAccessory == parts[1]
+        case "scarf": return bearScarfColorRaw == parts[1]
+        case "themeColor": return themeColorRaw == parts[1]
+        case "font": return fontStyleRaw == parts[1]
+        case "icon": return UIApplication.shared.alternateIconName == parts[1]
+        default: return false
+        }
+    }
+
+    private func selectPointShopItem(_ id: String) {
+        let parts = id.split(separator: ":", maxSplits: 1).map(String.init)
+        guard parts.count == 2 else { return }
+        switch parts[0] {
+        case "character":
+            characterRaw = parts[1]
+            bearNameText = characterName
+        case "accessory": bearAccessory = parts[1]
+        case "scarf": bearScarfColorRaw = parts[1]
+        case "themeColor": themeColorRaw = parts[1]
+        case "font": fontStyleRaw = parts[1]
+        case "icon": setAlternateIcon(parts[1])
+        default: break
+        }
+        publishWidgetSnapshot()
     }
 
     private var displayBasicSection: some View {
@@ -2062,12 +2481,19 @@ struct ContentView: View {
     private var themeColorMenuRow: some View {
         Menu {
             ForEach(Self.themeColorOptions, id: \.id) { option in
-                let unlocked = headerRoomProgress >= option.requiredStamps || themeColorRaw == option.id
-                Button { themeColorRaw = option.id } label: {
-                    Label(unlocked ? shortOptionTitle(option.title) : "\(shortOptionTitle(option.title))（スタンプ\(option.requiredStamps)個で解放）",
+                let unlocked = headerRoomProgress >= option.requiredStamps
+                    || rewardPoints.isPointUnlocked("themeColor:\(option.id)")
+                    || themeColorRaw == option.id
+                Button {
+                    if unlocked { themeColorRaw = option.id }
+                    else if rewardPoints.buy(id: "themeColor:\(option.id)", price: PointPrices.smallItem) {
+                        themeColorRaw = option.id
+                    }
+                } label: {
+                    Label(unlocked ? shortOptionTitle(option.title) : "\(shortOptionTitle(option.title))（\(PointPrices.smallItem)ポイント／スタンプ\(option.requiredStamps)個で解放）",
                           systemImage: themeColorRaw == option.id ? "checkmark" : (unlocked ? "circle.fill" : "lock.fill"))
                 }
-                .disabled(!unlocked)
+                .disabled(!unlocked && rewardPoints.balance < PointPrices.smallItem)
                 .tint(themeColor(for: option.id))
             }
         } label: {
@@ -2087,12 +2513,19 @@ struct ContentView: View {
     private var fontMenuRow: some View {
         Menu {
             ForEach(Self.fontOptions, id: \.id) { option in
-                let unlocked = headerRoomProgress >= option.requiredStamps || fontStyleRaw == option.id
-                Button { fontStyleRaw = option.id } label: {
-                    Label(unlocked ? shortOptionTitle(option.title) : "\(shortOptionTitle(option.title))（スタンプ\(option.requiredStamps)個で解放）",
+                let unlocked = headerRoomProgress >= option.requiredStamps
+                    || rewardPoints.isPointUnlocked("font:\(option.id)")
+                    || fontStyleRaw == option.id
+                Button {
+                    if unlocked { fontStyleRaw = option.id }
+                    else if rewardPoints.buy(id: "font:\(option.id)", price: PointPrices.smallItem) {
+                        fontStyleRaw = option.id
+                    }
+                } label: {
+                    Label(unlocked ? shortOptionTitle(option.title) : "\(shortOptionTitle(option.title))（\(PointPrices.smallItem)ポイント／スタンプ\(option.requiredStamps)個で解放）",
                           systemImage: fontStyleRaw == option.id ? "checkmark" : (unlocked ? "textformat" : "lock.fill"))
                 }
-                .disabled(!unlocked)
+                .disabled(!unlocked && rewardPoints.balance < PointPrices.smallItem)
             }
         } label: {
             HStack(spacing: 8) {
@@ -2112,16 +2545,24 @@ struct ContentView: View {
         return Menu {
             ForEach(Self.iconOptions, id: \.title) { option in
                 let isSelected = UIApplication.shared.alternateIconName == option.iconName
-                let unlocked = headerRoomProgress >= option.requiredStamps || isSelected
-                Button { setAlternateIcon(option.iconName) } label: {
+                let unlocked = headerRoomProgress >= option.requiredStamps
+                    || (option.iconName.map { rewardPoints.isPointUnlocked("icon:\($0)") } ?? true)
+                    || isSelected
+                Button {
+                    if unlocked { setAlternateIcon(option.iconName) }
+                    else if let iconName = option.iconName,
+                            rewardPoints.buy(id: "icon:\(iconName)", price: PointPrices.icon) {
+                        setAlternateIcon(iconName)
+                    }
+                } label: {
                     HStack(spacing: 8) {
                         IconPreviewView(iconName: option.iconName, size: 24, locked: !unlocked)
-                        Text(unlocked ? option.title : "\(option.title)（スタンプ\(option.requiredStamps)個で解放）")
+                        Text(unlocked ? option.title : "\(option.title)（\(PointPrices.icon)ポイント／スタンプ\(option.requiredStamps)個で解放）")
                         if isSelected { Image(systemName: "checkmark") }
                         else if !unlocked { Image(systemName: "lock.fill") }
                     }
                 }
-                .disabled(!unlocked)
+                .disabled(!unlocked && rewardPoints.balance < PointPrices.icon)
             }
         } label: {
             HStack(spacing: 8) {
@@ -2176,6 +2617,19 @@ struct ContentView: View {
             .tint(.primary)
             Toggle("任意サイトを含める", isOn: $watchIncludeOptional)
         }
+        PhoneWidgetSettingsSection(
+            tags: store.categories,
+            tag: $widgetTag, scope: $widgetScopeRaw,
+            includeOptional: $widgetIncludeOptional,
+            background: $widgetBackgroundRaw,
+            showCharacter: $widgetShowCharacter,
+            homeActionMode: $widgetHomeActionModeRaw,
+            lockActionMode: $widgetLockActionModeRaw,
+            theme: rewardPoints.resolvedTheme,
+            specialBackgroundID: rewardPoints.specialBackgroundID,
+            characterID: characterRaw,
+            previewEntries: widgetPreviewEntries
+        ) { publishWidgetSnapshot() }
         NovelSettingsSection()
         Section {
             Picker("標準のバッジ対象", selection: $badgeTarget) {
@@ -2591,6 +3045,9 @@ struct ContentView: View {
                     ZStack(alignment: .bottomLeading) {
                         if showsCharacterBackground {
                             RoomBackground(themeColor: themeColor, room: headerRoomProgress)
+                            SeasonalDecorationView(theme: rewardPoints.resolvedTheme,
+                                                   specialBackgroundID: rewardPoints.specialBackgroundID,
+                                                   showsGradient: false)
                         } else {
                             RoundedRectangle(cornerRadius: 20)
                                 .fill(Color.secondary.opacity(0.12))
@@ -2660,10 +3117,18 @@ struct ContentView: View {
                         }
                     }
                     ForEach(Self.characterOptions, id: \.id) { option in
-                        let unlocked = headerRoomProgress >= option.requiredStamps || characterRaw == option.id
+                        let unlocked = headerRoomProgress >= option.requiredStamps
+                            || rewardPoints.isPointUnlocked("character:\(option.id)")
+                            || characterRaw == option.id
                         Button {
-                            characterRaw = option.id
-                            bearNameText = characterName
+                            if unlocked {
+                                characterRaw = option.id
+                                bearNameText = characterName
+                            } else if rewardPoints.buy(id: "character:\(option.id)", price: PointPrices.character) {
+                                characterRaw = option.id
+                                bearNameText = characterName
+                            }
+                            publishWidgetSnapshot()
                         } label: {
                             HStack(spacing: 12) {
                                 CharacterPortrait(themeColor: themeColor, happy: true, accessory: "none", character: option.id, size: 44)
@@ -2671,7 +3136,7 @@ struct ContentView: View {
                                     .opacity(unlocked ? 1 : 0.35)
                                 VStack(alignment: .leading, spacing: 2) {
                                     Text(unlocked ? option.name : "？？？").foregroundStyle(.primary)
-                                    Text(unlocked ? (characterRaw == option.id ? "選択中" : "解放済み") : "スタンプ\(option.requiredStamps)個で解放（今\(headerRoomProgress)個）")
+                                    Text(unlocked ? (characterRaw == option.id ? "選択中" : "解放済み") : "\(PointPrices.character)ポイント／スタンプ\(option.requiredStamps)個で解放（今\(rewardPoints.balance)ポイント）")
                                         .font(.caption).foregroundStyle(.secondary)
                                 }
                                 Spacer()
@@ -2682,19 +3147,19 @@ struct ContentView: View {
                                 }
                             }
                         }
-                        .disabled(!unlocked)
+                        .disabled(!unlocked && rewardPoints.balance < PointPrices.character)
                     }
                 }
                 Section("着せ替え・小物") {
                     ForEach(Self.accessoryOptions, id: \.id) { option in
-                        unlockRow(title: option.title, requiredStamps: option.requiredStamps, isSelected: bearAccessory == option.id) {
+                        unlockRow(id: "accessory:\(option.id)", title: option.title, requiredStamps: option.requiredStamps, isSelected: bearAccessory == option.id) {
                             bearAccessory = option.id
                         }
                     }
                 }
                 Section("着せ替え・マフラー色") {
                     ForEach(Self.scarfColorOptions, id: \.id) { option in
-                        unlockRow(title: option.title, requiredStamps: option.requiredStamps, isSelected: bearScarfColorRaw == option.id) {
+                        unlockRow(id: "scarf:\(option.id)", title: option.title, requiredStamps: option.requiredStamps, isSelected: bearScarfColorRaw == option.id) {
                             bearScarfColorRaw = option.id
                         }
                     }
@@ -2708,9 +3173,18 @@ struct ContentView: View {
 
     /// Cosmetic options unlock gradually with stamps (same count as room
     /// decorations). The currently selected option always stays usable.
-    private func unlockRow(title: String, requiredStamps: Int, isSelected: Bool, action: @escaping () -> Void) -> some View {
+    private func unlockRow(id: String, title: String, requiredStamps: Int, isSelected: Bool, action: @escaping () -> Void) -> some View {
         UnlockRowView(title: title, requiredStamps: requiredStamps, currentStamps: headerRoomProgress,
-                      isSelected: isSelected, themeColor: themeColor, action: action)
+                      isSelected: isSelected, themeColor: themeColor,
+                      pointPrice: PointPrices.smallItem, pointBalance: rewardPoints.balance,
+                      isPointUnlocked: rewardPoints.isPointUnlocked(id),
+                      action: action,
+                      onBuy: {
+                          if rewardPoints.buy(id: id, price: PointPrices.smallItem) {
+                              action()
+                              publishWidgetSnapshot()
+                          }
+                      })
     }
 
     static let accessoryOptions: [(id: String, title: String, requiredStamps: Int)] = [
@@ -3697,6 +4171,13 @@ struct ContentView: View {
         customBackgroundOffsetX = 0.0
         customBackgroundOffsetY = 0.0
         tagDisplayOrderRaw = ""
+        widgetTag = "すべて"
+        widgetScopeRaw = "all"
+        widgetIncludeOptional = true
+        widgetBackgroundRaw = "seasonal"
+        widgetShowCharacter = true
+        widgetHomeActionModeRaw = "immediate"
+        widgetLockActionModeRaw = "displayOnly"
         taskStore.setDayBoundaryMinutes(0)
         store.tagColors = [:]
         novelStore.updateSettings { $0 = NovelSettings() }
@@ -3915,7 +4396,9 @@ struct ContentView: View {
                 customBackgroundOffsetX: customBackgroundOffsetX,
                 customBackgroundOffsetY: customBackgroundOffsetY,
                 customBackgroundData: CustomBackgroundStore.loadData(),
-                alternateIconName: UIApplication.shared.alternateIconName ?? ""
+                alternateIconName: UIApplication.shared.alternateIconName ?? "",
+                points: rewardPoints.exportState(),
+                widgetDefaults: widgetDefaults
             ),
             behavior: BehaviorBackup(
                 siteSettingsSort: siteSettingsSortRaw,
@@ -4324,6 +4807,18 @@ struct ContentView: View {
                     CustomBackgroundStore.remove()
                     customBackgroundVersion += 1
                     customBackgroundEnabled = false
+                }
+                if let points = appearance.points {
+                    rewardPoints.importState(points)
+                }
+                if let defaults = appearance.widgetDefaults {
+                    widgetTag = defaults.tag
+                    widgetScopeRaw = defaults.scope
+                    widgetIncludeOptional = defaults.includeOptional
+                    widgetBackgroundRaw = defaults.background
+                    widgetShowCharacter = defaults.showCharacter
+                    widgetHomeActionModeRaw = defaults.homeActionMode
+                    widgetLockActionModeRaw = defaults.lockActionMode
                 }
                 // Respect the backed-up icon selection even if the stamp
                 // threshold has not been reached on this device.
@@ -4977,6 +5472,7 @@ struct ShareSheet: UIViewControllerRepresentable {
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("6.33", ["ウィジェットと季節テーマを追加しました。"]),
         ("6.32", ["設定の書き出しファイル名を見直しました。"]),
         ("6.31", ["週の報告と書き出し・読み込みを見直しました。"]),
         ("6.30", ["アプリアイコンを追加しました。"]),
@@ -5318,12 +5814,16 @@ struct UnlockRowView: View {
     let currentStamps: Int
     let isSelected: Bool
     let themeColor: Color
+    var pointPrice: Int = PointPrices.smallItem
+    var pointBalance: Int = 0
+    var isPointUnlocked: Bool = false
     let action: () -> Void
+    var onBuy: () -> Void = {}
 
-    private var unlocked: Bool { currentStamps >= requiredStamps || isSelected }
+    private var unlocked: Bool { currentStamps >= requiredStamps || isPointUnlocked || isSelected }
 
     var body: some View {
-        Button(action: action) {
+        Button(action: unlocked ? action : onBuy) {
             HStack(spacing: 8) {
                 Text(title).foregroundStyle(unlocked ? Color.primary : Color.secondary)
                 Spacer()
@@ -5333,13 +5833,13 @@ struct UnlockRowView: View {
                 } else if unlocked {
                     Image(systemName: "circle").foregroundStyle(.secondary)
                 } else {
-                    Text("スタンプ\(requiredStamps)個で解放（今\(currentStamps)個）")
+                    Text("\(pointPrice)ポイント／スタンプ\(requiredStamps)個で解放（今\(pointBalance)ポイント）")
                         .font(.caption).foregroundStyle(.secondary)
                     Image(systemName: "lock.fill").foregroundStyle(.secondary)
                 }
             }
         }
-        .disabled(!unlocked)
+        .disabled(!unlocked && pointBalance < pointPrice)
     }
 }
 

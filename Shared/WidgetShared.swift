@@ -1,0 +1,328 @@
+import Foundation
+
+// MARK: - Seasonal / event themes (shared by app and iPhone widget)
+
+/// A cute seasonal or event theme. Colours are hex strings so this file
+/// stays Foundation-only and can be compiled into every target
+/// (iPhone app, iPhone widget, Watch app and Watch complication).
+struct SeasonalThemeDefinition: Codable, Equatable, Identifiable {
+    var id: String
+    var title: String
+    var symbol: String
+    var isEvent: Bool
+    /// Gradient colours, light first.
+    var backgroundHex: [String]
+    var accentHex: String
+    var inkHex: String
+    var decorationSymbols: [String]
+    /// Event window as month*100+day, inclusive. Nil for seasons.
+    var eventStart: Int?
+    var eventEnd: Int?
+
+    func isInEventPeriod(on date: Date) -> Bool {
+        guard isEvent, let start = eventStart, let end = eventEnd else { return false }
+        let parts = Calendar.current.dateComponents([.month, .day], from: date)
+        let value = (parts.month ?? 1) * 100 + (parts.day ?? 1)
+        if start <= end { return value >= start && value <= end }
+        return value >= start || value <= end
+    }
+}
+
+enum SeasonalThemeCatalog {
+    static let spring = SeasonalThemeDefinition(
+        id: "spring", title: "春・さくら", symbol: "camera.macro", isEvent: false,
+        backgroundHex: ["FFF3F6", "FFDCE8"], accentHex: "F2789F", inkHex: "6B3A2A",
+        decorationSymbols: ["camera.macro", "heart.fill", "sparkles", "leaf.fill"],
+        eventStart: nil, eventEnd: nil)
+    static let summer = SeasonalThemeDefinition(
+        id: "summer", title: "夏・ひまわりと海", symbol: "sun.max.fill", isEvent: false,
+        backgroundHex: ["EFFBFA", "CDEFF2"], accentHex: "1FA8B8", inkHex: "14505C",
+        decorationSymbols: ["sun.max.fill", "drop.fill", "leaf.fill", "sparkles"],
+        eventStart: nil, eventEnd: nil)
+    static let autumn = SeasonalThemeDefinition(
+        id: "autumn", title: "秋・紅葉とどんぐり", symbol: "leaf.fill", isEvent: false,
+        backgroundHex: ["FFF6E9", "F6DFC2"], accentHex: "D97742", inkHex: "5C3A21",
+        decorationSymbols: ["leaf.fill", "circle.fill", "sparkles", "heart.fill"],
+        eventStart: nil, eventEnd: nil)
+    static let winter = SeasonalThemeDefinition(
+        id: "winter", title: "冬・雪と星", symbol: "snowflake", isEvent: false,
+        backgroundHex: ["F2F8FF", "D9EAFB"], accentHex: "5B93D6", inkHex: "24425E",
+        decorationSymbols: ["snowflake", "star.fill", "moon.fill", "sparkles"],
+        eventStart: nil, eventEnd: nil)
+    static let newYear = SeasonalThemeDefinition(
+        id: "newYear", title: "お正月", symbol: "sunrise.fill", isEvent: true,
+        backgroundHex: ["FFF8EC", "FFE3D3"], accentHex: "D94F4F", inkHex: "5C3221",
+        decorationSymbols: ["sunrise.fill", "sparkles", "star.fill", "heart.fill"],
+        eventStart: 1228, eventEnd: 107)
+    static let tanabata = SeasonalThemeDefinition(
+        id: "tanabata", title: "七夕", symbol: "star.fill", isEvent: true,
+        backgroundHex: ["EEF2FF", "D8E4FF"], accentHex: "5B6FD6", inkHex: "2C3560",
+        decorationSymbols: ["star.fill", "sparkles", "moon.fill", "heart.fill"],
+        eventStart: 701, eventEnd: 707)
+    static let halloween = SeasonalThemeDefinition(
+        id: "halloween", title: "ハロウィン", symbol: "moon.fill", isEvent: true,
+        backgroundHex: ["FFF3E4", "F3D9C8"], accentHex: "8A5BA6", inkHex: "46304F",
+        decorationSymbols: ["moon.fill", "star.fill", "sparkles", "leaf.fill"],
+        eventStart: 1024, eventEnd: 1031)
+    static let christmas = SeasonalThemeDefinition(
+        id: "christmas", title: "クリスマス", symbol: "gift.fill", isEvent: true,
+        backgroundHex: ["F1FAF2", "DCEFE0"], accentHex: "C94F5E", inkHex: "274435",
+        decorationSymbols: ["gift.fill", "snowflake", "star.fill", "sparkles"],
+        eventStart: 1218, eventEnd: 1225)
+
+    static let seasons: [SeasonalThemeDefinition] = [spring, summer, autumn, winter]
+    static let events: [SeasonalThemeDefinition] = [newYear, tanabata, halloween, christmas]
+    static let all: [SeasonalThemeDefinition] = seasons + events
+
+    static func definition(id: String) -> SeasonalThemeDefinition {
+        all.first { $0.id == id } ?? spring
+    }
+
+    static func seasonID(for date: Date) -> String {
+        switch Calendar.current.component(.month, from: date) {
+        case 3, 4, 5: return spring.id
+        case 6, 7, 8: return summer.id
+        case 9, 10, 11: return autumn.id
+        default: return winter.id
+        }
+    }
+
+    static func eventInPeriod(on date: Date) -> SeasonalThemeDefinition? {
+        events.first { $0.isInEventPeriod(on: date) }
+    }
+}
+
+// MARK: - iPhone widget snapshot
+
+struct PhoneWidgetTag: Codable, Equatable, Identifiable {
+    var name: String
+    /// TagColor raw value, empty when unset.
+    var colorRaw: String
+    /// "normal" or "task".
+    var kind: String
+    var id: String { name }
+}
+
+struct PhoneWidgetEntry: Codable, Equatable, Identifiable {
+    /// "site-<uuid>" or "task-<uuid>". For a future task occurrence that
+    /// does not exist yet the id is "task-future-<definitionUUID>-<epoch>".
+    var id: String
+    var kind: String
+    var title: String
+    var memo: String
+    var tags: [String]
+    var isOptional: Bool
+    /// Counts towards today's targets (badge scope, not optional).
+    var isTodayTarget: Bool
+    /// Optional site inside today's target scope (bonus).
+    var isOptionalTodayScope: Bool
+    var sortIndex: Int
+}
+
+struct PhoneWidgetDay: Codable, Equatable {
+    /// Start of day of the logical day.
+    var logicalDay: Date
+    /// Real moment this logical day begins (rollover time).
+    var validFrom: Date
+    var entries: [PhoneWidgetEntry]
+}
+
+/// Defaults chosen in the app. A widget's own long-press configuration
+/// wins over these; "automatic" in the widget means "use these".
+struct PhoneWidgetDefaults: Codable, Equatable {
+    var tag: String = "すべて"
+    /// "all" or "today".
+    var scope: String = "all"
+    var includeOptional: Bool = true
+    /// "tag", "seasonal", "app" or "simple".
+    var background: String = "seasonal"
+    var showCharacter: Bool = true
+    /// "immediate", "twoStep" or "displayOnly".
+    var homeActionMode: String = "immediate"
+    var lockActionMode: String = "displayOnly"
+}
+
+struct PhoneWidgetSnapshot: Codable, Equatable {
+    var generatedAt: Date
+    var dayBoundaryMinutes: Int
+    var tags: [PhoneWidgetTag]
+    /// Today plus the next several logical days, so the widget can
+    /// switch at the rollover time without the app being opened.
+    var days: [PhoneWidgetDay]
+    var defaults: PhoneWidgetDefaults
+    var themeID: String
+    /// Theme resolution inputs, so the widget can follow season/event
+    /// changes at rollover without the app being opened.
+    var themeMode: String
+    var selectedThemeID: String
+    var initialFreeThemeID: String
+    var unlockedThemeIDs: [String]
+    var specialBackgroundID: String
+    var characterID: String
+    var accessoryID: String
+    var themeColorRaw: String
+    var pointsBalance: Int
+
+    func day(for date: Date) -> PhoneWidgetDay? {
+        days.last { $0.validFrom <= date } ?? days.first
+    }
+}
+
+struct PhoneWidgetAction: Codable, Equatable, Identifiable {
+    var id: UUID
+    var entryID: String
+    /// "done" or "skip".
+    var action: String
+    /// Start of day of the logical day the widget was showing.
+    var logicalDay: Date
+    var createdAt: Date
+}
+
+struct PhoneWidgetConfirmation: Codable, Equatable {
+    var entryID: String
+    var action: String
+    var logicalDay: Date
+    var createdAt: Date
+}
+
+/// Storage shared between the iPhone app and its widget extension.
+enum PhoneWidgetStore {
+    static let appGroupID = "group.com.example.helloapp.widget"
+
+    private static let snapshotKey = "phoneWidget.snapshot.v1"
+    private static let pendingActionsKey = "phoneWidget.pendingActions.v1"
+    private static let actedKey = "phoneWidget.actedEntries.v1"
+    private static let confirmationKey = "phoneWidget.confirmation.v1"
+    private static let processedActionIDsKey = "phoneWidget.processedActionIDs.v1"
+
+    private static var defaults: UserDefaults {
+        UserDefaults(suiteName: appGroupID) ?? .standard
+    }
+
+    // Snapshot
+
+    static func loadSnapshot() -> PhoneWidgetSnapshot? {
+        guard let data = defaults.data(forKey: snapshotKey) else { return nil }
+        return try? JSONDecoder().decode(PhoneWidgetSnapshot.self, from: data)
+    }
+
+    static func saveSnapshot(_ snapshot: PhoneWidgetSnapshot) {
+        if let data = try? JSONEncoder().encode(snapshot) {
+            defaults.set(data, forKey: snapshotKey)
+        }
+        pruneActedEntries(for: snapshot)
+    }
+
+    // Pending actions (widget -> app)
+
+    static func loadPendingActions() -> [PhoneWidgetAction] {
+        guard let data = defaults.data(forKey: pendingActionsKey),
+              let decoded = try? JSONDecoder().decode([PhoneWidgetAction].self, from: data) else {
+            return []
+        }
+        return decoded
+    }
+
+    static func enqueueAction(_ action: PhoneWidgetAction) {
+        var pending = loadPendingActions()
+        guard !pending.contains(where: { $0.id == action.id }) else { return }
+        pending.append(action)
+        if let data = try? JSONEncoder().encode(pending) {
+            defaults.set(data, forKey: pendingActionsKey)
+        }
+        markActed(entryID: action.entryID, logicalDay: action.logicalDay, at: action.createdAt)
+    }
+
+    /// Removes and returns pending actions. Action IDs the app has
+    /// already processed are dropped, so a repeated drain is harmless.
+    static func drainPendingActions() -> [PhoneWidgetAction] {
+        let pending = loadPendingActions()
+        guard !pending.isEmpty else { return [] }
+        defaults.removeObject(forKey: pendingActionsKey)
+        var processed = defaults.stringArray(forKey: processedActionIDsKey) ?? []
+        var fresh: [PhoneWidgetAction] = []
+        for action in pending where !processed.contains(action.id.uuidString) {
+            processed.append(action.id.uuidString)
+            fresh.append(action)
+        }
+        if processed.count > 200 {
+            processed.removeFirst(processed.count - 200)
+        }
+        defaults.set(processed, forKey: processedActionIDsKey)
+        return fresh
+    }
+
+    // Optimistically hidden entries
+
+    private static func actedKey(entryID: String, logicalDay: Date) -> String {
+        "\(Int(logicalDay.timeIntervalSince1970))|\(entryID)"
+    }
+
+    static func loadActedEntries() -> [String: Date] {
+        guard let data = defaults.data(forKey: actedKey),
+              let decoded = try? JSONDecoder().decode([String: Date].self, from: data) else {
+            return [:]
+        }
+        return decoded
+    }
+
+    private static func saveActedEntries(_ acted: [String: Date]) {
+        if let data = try? JSONEncoder().encode(acted) {
+            defaults.set(data, forKey: actedKey)
+        }
+    }
+
+    static func markActed(entryID: String, logicalDay: Date, at date: Date = Date()) {
+        var acted = loadActedEntries()
+        acted[actedKey(entryID: entryID, logicalDay: logicalDay)] = date
+        saveActedEntries(acted)
+    }
+
+    static func isActed(entryID: String, logicalDay: Date) -> Bool {
+        let acted = loadActedEntries()
+        if acted[actedKey(entryID: entryID, logicalDay: logicalDay)] != nil { return true }
+        // A task occurrence acted on a previous day stays done on
+        // later days (unlike sites, which reset daily), so hide it
+        // from future-day entries until a fresh snapshot arrives.
+        if entryID.hasPrefix("task-") {
+            return acted.keys.contains { $0.hasSuffix("|\(entryID)") }
+        }
+        return false
+    }
+
+    private static func pruneActedEntries(for snapshot: PhoneWidgetSnapshot) {
+        var acted = loadActedEntries()
+        guard !acted.isEmpty else { return }
+        let present = Set(snapshot.days.flatMap { day in
+            day.entries.map { actedKey(entryID: $0.id, logicalDay: day.logicalDay) }
+        })
+        acted = acted.filter { key, actedAt in
+            guard present.contains(key) else { return false }
+            // A snapshot generated well after the action that still
+            // contains the entry means the app state wins (for example
+            // the entry was reopened in the app).
+            return snapshot.generatedAt.timeIntervalSince(actedAt) <= 120
+        }
+        saveActedEntries(acted)
+    }
+
+    // Two-step confirmation state
+
+    static func loadConfirmation() -> PhoneWidgetConfirmation? {
+        guard let data = defaults.data(forKey: confirmationKey),
+              let decoded = try? JSONDecoder().decode(PhoneWidgetConfirmation.self, from: data) else {
+            return nil
+        }
+        // A stale confirmation (older than two minutes) no longer counts.
+        guard Date().timeIntervalSince(decoded.createdAt) <= 120 else { return nil }
+        return decoded
+    }
+
+    static func saveConfirmation(_ confirmation: PhoneWidgetConfirmation?) {
+        if let confirmation, let data = try? JSONEncoder().encode(confirmation) {
+            defaults.set(data, forKey: confirmationKey)
+        } else {
+            defaults.removeObject(forKey: confirmationKey)
+        }
+    }
+}

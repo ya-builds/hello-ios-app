@@ -1,0 +1,716 @@
+import AppIntents
+import SwiftUI
+import WidgetKit
+
+// MARK: - Configuration
+
+struct WidgetTagEntity: AppEntity {
+    static var typeDisplayRepresentation = TypeDisplayRepresentation(name: "タグ")
+    static var defaultQuery = WidgetTagQuery()
+
+    var id: String
+
+    var displayRepresentation: DisplayRepresentation {
+        DisplayRepresentation(title: "\(id)")
+    }
+}
+
+struct WidgetTagQuery: EntityStringQuery {
+    private var tagNames: [String] {
+        let snapshotTags = PhoneWidgetStore.loadSnapshot()?.tags.map(\.name) ?? []
+        return ["すべて"] + snapshotTags + ["なし"]
+    }
+
+    func entities(for identifiers: [String]) async throws -> [WidgetTagEntity] {
+        identifiers.map { WidgetTagEntity(id: $0) }
+    }
+
+    func entities(matching string: String) async throws -> [WidgetTagEntity] {
+        tagNames
+            .filter { string.isEmpty || $0.localizedCaseInsensitiveContains(string) }
+            .map { WidgetTagEntity(id: $0) }
+    }
+
+    func suggestedEntities() async throws -> [WidgetTagEntity] {
+        tagNames.map { WidgetTagEntity(id: $0) }
+    }
+}
+
+enum WidgetScopeOption: String, AppEnum {
+    case automatic, all, today
+    static var typeDisplayRepresentation = TypeDisplayRepresentation(name: "表示範囲")
+    static var caseDisplayRepresentations: [WidgetScopeOption: DisplayRepresentation] = [
+        .automatic: "アプリの設定に従う",
+        .all: "残り全部",
+        .today: "今日の対象だけ"
+    ]
+}
+
+enum WidgetIncludeOptionalOption: String, AppEnum {
+    case automatic, yes, no
+    static var typeDisplayRepresentation = TypeDisplayRepresentation(name: "任意サイト")
+    static var caseDisplayRepresentations: [WidgetIncludeOptionalOption: DisplayRepresentation] = [
+        .automatic: "アプリの設定に従う",
+        .yes: "含める",
+        .no: "含めない"
+    ]
+}
+
+enum WidgetBackgroundOption: String, AppEnum {
+    case automatic, seasonal, tag, app, simple
+    static var typeDisplayRepresentation = TypeDisplayRepresentation(name: "背景")
+    static var caseDisplayRepresentations: [WidgetBackgroundOption: DisplayRepresentation] = [
+        .automatic: "アプリの設定に従う",
+        .seasonal: "季節テーマ",
+        .tag: "タグ色",
+        .app: "アプリと合わせる",
+        .simple: "シンプル"
+    ]
+}
+
+enum WidgetCharacterOption: String, AppEnum {
+    case automatic, on, off
+    static var typeDisplayRepresentation = TypeDisplayRepresentation(name: "キャラクター")
+    static var caseDisplayRepresentations: [WidgetCharacterOption: DisplayRepresentation] = [
+        .automatic: "アプリの設定に従う",
+        .on: "表示する",
+        .off: "表示しない"
+    ]
+}
+
+enum WidgetActionOption: String, AppEnum {
+    case automatic, immediate, twoStep, displayOnly
+    static var typeDisplayRepresentation = TypeDisplayRepresentation(name: "操作")
+    static var caseDisplayRepresentations: [WidgetActionOption: DisplayRepresentation] = [
+        .automatic: "アプリの設定に従う",
+        .immediate: "即時",
+        .twoStep: "二段階",
+        .displayOnly: "変更なし（表示だけ）"
+    ]
+}
+
+struct HelloWidgetConfigurationIntent: WidgetConfigurationIntent {
+    static var title: LocalizedStringResource = "毎日ちょっとずつ"
+    static var description = IntentDescription("表示するタグ、背景、操作の仕方を選べます。")
+
+    @Parameter(title: "表示するタグ")
+    var tag: WidgetTagEntity?
+
+    @Parameter(title: "表示範囲", default: .automatic)
+    var scope: WidgetScopeOption
+
+    @Parameter(title: "任意サイト", default: .automatic)
+    var includeOptional: WidgetIncludeOptionalOption
+
+    @Parameter(title: "背景", default: .automatic)
+    var background: WidgetBackgroundOption
+
+    @Parameter(title: "キャラクター", default: .automatic)
+    var character: WidgetCharacterOption
+
+    @Parameter(title: "操作", default: .automatic)
+    var actionMode: WidgetActionOption
+
+    init() {}
+
+    static var parameterSummary: some ParameterSummary {
+        Summary {
+            \.$tag
+            \.$scope
+            \.$includeOptional
+            \.$background
+            \.$character
+            \.$actionMode
+        }
+    }
+}
+
+// MARK: - Done / skip action
+
+struct HelloWidgetActionIntent: AppIntent {
+    static var title: LocalizedStringResource = "済み・今日はやらない"
+    static var isDiscoverable = false
+
+    @Parameter(title: "項目")
+    var entryID: String
+
+    @Parameter(title: "操作")
+    var action: String
+
+    @Parameter(title: "論理日")
+    var logicalDayEpoch: Double
+
+    @Parameter(title: "操作方式")
+    var mode: String
+
+    init() {
+        entryID = ""
+        action = "done"
+        logicalDayEpoch = 0
+        mode = "immediate"
+    }
+
+    init(entryID: String, action: String, logicalDay: Date, mode: String) {
+        self.entryID = entryID
+        self.action = action
+        self.logicalDayEpoch = logicalDay.timeIntervalSince1970
+        self.mode = mode
+    }
+
+    func perform() async throws -> some IntentResult {
+        let logicalDay = Date(timeIntervalSince1970: logicalDayEpoch)
+        if mode == "twoStep" {
+            let confirmation = PhoneWidgetStore.loadConfirmation()
+            let matches = confirmation?.entryID == entryID
+                && confirmation?.action == action
+                && confirmation?.logicalDay == logicalDay
+            if !matches {
+                PhoneWidgetStore.saveConfirmation(
+                    PhoneWidgetConfirmation(entryID: entryID, action: action,
+                                            logicalDay: logicalDay, createdAt: Date())
+                )
+                WidgetCenter.shared.reloadAllTimelines()
+                return .result()
+            }
+        }
+        PhoneWidgetStore.saveConfirmation(nil)
+        PhoneWidgetStore.enqueueAction(
+            PhoneWidgetAction(id: UUID(), entryID: entryID, action: action,
+                              logicalDay: logicalDay, createdAt: Date())
+        )
+        WidgetCenter.shared.reloadAllTimelines()
+        return .result()
+    }
+}
+
+// MARK: - Timeline
+
+struct HelloWidgetEntry: TimelineEntry {
+    var date: Date
+    var snapshot: PhoneWidgetSnapshot?
+    var configuration: HelloWidgetConfigurationIntent
+}
+
+struct HelloWidgetProvider: AppIntentTimelineProvider {
+    func placeholder(in context: Context) -> HelloWidgetEntry {
+        HelloWidgetEntry(date: Date(), snapshot: PhoneWidgetStore.loadSnapshot(),
+                         configuration: HelloWidgetConfigurationIntent())
+    }
+
+    func snapshot(for configuration: HelloWidgetConfigurationIntent, in context: Context) async -> HelloWidgetEntry {
+        HelloWidgetEntry(date: Date(), snapshot: PhoneWidgetStore.loadSnapshot(),
+                         configuration: configuration)
+    }
+
+    func timeline(for configuration: HelloWidgetConfigurationIntent, in context: Context) async -> Timeline<HelloWidgetEntry> {
+        let now = Date()
+        let snapshot = PhoneWidgetStore.loadSnapshot()
+        var dates = [now]
+        if let snapshot {
+            // Switch at each logical-day rollover the snapshot covers,
+            // even if the app is not opened in between.
+            dates += snapshot.days.map(\.validFrom).filter { $0 > now }
+        }
+        let entries = dates.sorted().map {
+            HelloWidgetEntry(date: $0, snapshot: snapshot, configuration: configuration)
+        }
+        let refresh = snapshot?.days.last.map {
+            Calendar.current.date(byAdding: .day, value: 1, to: $0.validFrom) ?? now.addingTimeInterval(3600)
+        } ?? now.addingTimeInterval(3600)
+        return Timeline(entries: entries, policy: .after(max(refresh, now.addingTimeInterval(900))))
+    }
+}
+
+// MARK: - Resolved configuration
+
+private struct ResolvedWidgetConfig {
+    var tag: String
+    var tagDeleted: Bool
+    var scope: String
+    var includeOptional: Bool
+    var background: String
+    var showCharacter: Bool
+    var actionMode: String
+}
+
+private func resolveConfig(entry: HelloWidgetEntry, family: WidgetFamily) -> ResolvedWidgetConfig {
+    let defaults = entry.snapshot?.defaults ?? PhoneWidgetDefaults()
+    let config = entry.configuration
+    let tag = config.tag?.id ?? defaults.tag
+    let knownTags = Set((entry.snapshot?.tags.map(\.name) ?? []) + ["すべて", "なし"])
+    let isLock = family == .accessoryCircular || family == .accessoryRectangular || family == .accessoryInline
+    return ResolvedWidgetConfig(
+        tag: tag,
+        tagDeleted: entry.snapshot != nil && !knownTags.contains(tag),
+        scope: config.scope == .automatic ? defaults.scope : config.scope.rawValue,
+        includeOptional: config.includeOptional == .automatic
+            ? defaults.includeOptional
+            : config.includeOptional == .yes,
+        background: config.background == .automatic ? defaults.background : config.background.rawValue,
+        showCharacter: config.character == .automatic
+            ? defaults.showCharacter
+            : config.character == .on,
+        actionMode: config.actionMode == .automatic
+            ? (isLock ? defaults.lockActionMode : defaults.homeActionMode)
+            : config.actionMode.rawValue
+    )
+}
+
+private func visibleEntries(entry: HelloWidgetEntry, config: ResolvedWidgetConfig) -> (day: PhoneWidgetDay?, entries: [PhoneWidgetEntry]) {
+    guard let snapshot = entry.snapshot, !config.tagDeleted,
+          let day = snapshot.day(for: entry.date) else {
+        return (nil, [])
+    }
+    let filtered = day.entries.filter { item in
+        let tagMatches: Bool
+        switch config.tag {
+        case "すべて": tagMatches = true
+        case "なし": tagMatches = item.tags.isEmpty
+        default: tagMatches = item.tags.contains(config.tag)
+        }
+        guard tagMatches else { return false }
+        if config.scope == "today" {
+            guard item.isTodayTarget || (config.includeOptional && item.isOptionalTodayScope) else {
+                return false
+            }
+        } else if item.isOptional && !config.includeOptional {
+            return false
+        }
+        return !PhoneWidgetStore.isActed(entryID: item.id, logicalDay: day.logicalDay)
+    }
+    return (day, filtered)
+}
+
+// MARK: - Views
+
+struct HelloWidgetView: View {
+    var entry: HelloWidgetEntry
+    @Environment(\.widgetFamily) private var family
+
+    private var config: ResolvedWidgetConfig { resolveConfig(entry: entry, family: family) }
+    private var theme: SeasonalThemeDefinition {
+        guard let snapshot = entry.snapshot else {
+            return SeasonalThemeCatalog.spring
+        }
+        if snapshot.themeMode == "manual" {
+            return SeasonalThemeCatalog.definition(id: snapshot.selectedThemeID)
+        }
+        if let event = SeasonalThemeCatalog.eventInPeriod(on: entry.date) {
+            return event
+        }
+        let season = SeasonalThemeCatalog.seasonID(for: entry.date)
+        let available = season == snapshot.initialFreeThemeID
+            || snapshot.unlockedThemeIDs.contains("theme:\(season)")
+        return SeasonalThemeCatalog.definition(id: available ? season : snapshot.initialFreeThemeID)
+    }
+
+    var body: some View {
+        let result = visibleEntries(entry: entry, config: config)
+        Group {
+            switch family {
+            case .accessoryCircular:
+                circularView(count: result.entries.count)
+            case .accessoryRectangular:
+                rectangularView(day: result.day, entries: result.entries)
+            case .accessoryInline:
+                inlineView(count: result.entries.count)
+            default:
+                homeView(day: result.day, entries: result.entries)
+            }
+        }
+        .containerBackground(for: .widget) { backgroundView }
+        .widgetURL(tagURL)
+    }
+
+    private var tagURL: URL? {
+        let encoded = config.tag.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? ""
+        return URL(string: "mainichi-chotto://tag/\(encoded)")
+    }
+
+    @ViewBuilder
+    private var backgroundView: some View {
+        switch family {
+        case .accessoryCircular, .accessoryRectangular, .accessoryInline:
+            AccessoryWidgetBackground()
+        default:
+            switch config.background {
+            case "simple":
+                Color(.systemBackground)
+            case "tag":
+                LinearGradient(colors: [tagColor.opacity(0.20), tagColor.opacity(0.42)],
+                               startPoint: .topLeading, endPoint: .bottomTrailing)
+            case "app":
+                LinearGradient(colors: [appColor.opacity(0.18), appColor.opacity(0.40)],
+                               startPoint: .topLeading, endPoint: .bottomTrailing)
+            default:
+                WidgetSeasonalBackground(theme: theme,
+                                         specialBackgroundID: entry.snapshot?.specialBackgroundID ?? "standard")
+            }
+        }
+    }
+
+    private var tagColor: Color {
+        let raw = entry.snapshot?.tags.first { $0.name == config.tag }?.colorRaw ?? ""
+        switch raw {
+        case "blue": return .blue
+        case "green": return .green
+        case "orange": return .orange
+        case "pink": return .pink
+        case "purple": return .purple
+        case "gray": return .gray
+        default: return Color(hex: theme.accentHex)
+        }
+    }
+
+    private var appColor: Color {
+        switch entry.snapshot?.themeColorRaw ?? "teal" {
+        case "pink": return .pink
+        case "orange": return .orange
+        case "purple": return .purple
+        case "blue": return .blue
+        case "green": return .green
+        case "pastelPink": return Color(red: 0.96, green: 0.62, blue: 0.75)
+        case "mint": return Color(red: 0.45, green: 0.85, blue: 0.70)
+        case "lavender": return Color(red: 0.70, green: 0.62, blue: 0.95)
+        case "pastelYellow": return Color(red: 0.95, green: 0.80, blue: 0.35)
+        case "strawberry": return Color(red: 0.94, green: 0.38, blue: 0.52)
+        case "skySoda": return Color(red: 0.30, green: 0.72, blue: 0.92)
+        case "cocoa": return Color(red: 0.55, green: 0.36, blue: 0.24)
+        case "grapeSoda": return Color(red: 0.58, green: 0.42, blue: 0.88)
+        default: return .teal
+        }
+    }
+
+    // Home screen
+
+    private func homeView(day: PhoneWidgetDay?, entries: [PhoneWidgetEntry]) -> some View {
+        let limit = family == .systemLarge ? 5 : 2
+        return ZStack(alignment: .bottomTrailing) {
+            VStack(alignment: .leading, spacing: family == .systemLarge ? 7 : 6) {
+                HStack(spacing: 5) {
+                    Image(systemName: theme.symbol)
+                    Text(config.tagDeleted ? "" : config.tag)
+                        .font(.caption.weight(.bold))
+                        .lineLimit(1)
+                    Spacer()
+                    if !config.tagDeleted {
+                        Text("残り\(entries.count)件")
+                            .font(.caption2.weight(.semibold))
+                    }
+                }
+                .foregroundStyle(Color(hex: theme.inkHex))
+
+                if config.tagDeleted {
+                    Spacer()
+                } else if entry.snapshot == nil {
+                    Text("アプリを開いてください")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(Color(hex: theme.inkHex))
+                    Spacer()
+                } else if entries.isEmpty {
+                    HStack(spacing: 10) {
+                        if config.showCharacter {
+                            WidgetCharacterFace(characterID: entry.snapshot?.characterID ?? "bear",
+                                                sleeping: true, size: family == .systemLarge ? 76 : 58,
+                                                accent: Color(hex: theme.accentHex))
+                        }
+                        Text("今日はおしまい")
+                            .font(.headline.weight(.bold))
+                            .foregroundStyle(Color(hex: theme.inkHex))
+                        Spacer()
+                    }
+                    .frame(maxHeight: .infinity)
+                } else {
+                    ForEach(Array(entries.prefix(limit))) { item in
+                        homeRow(item: item, day: day)
+                    }
+                    if family == .systemLarge {
+                        Spacer(minLength: 0)
+                    }
+                }
+            }
+            .padding(family == .systemLarge ? 14 : 12)
+
+            if config.showCharacter, !entries.isEmpty, !config.tagDeleted {
+                WidgetCharacterFace(characterID: entry.snapshot?.characterID ?? "bear",
+                                    sleeping: false, size: family == .systemLarge ? 66 : 52,
+                                    accent: Color(hex: theme.accentHex))
+                    .padding(.trailing, 2)
+                    .opacity(0.95)
+            }
+        }
+    }
+
+    private func homeRow(item: PhoneWidgetEntry, day: PhoneWidgetDay?) -> some View {
+        HStack(spacing: 8) {
+            VStack(alignment: .leading, spacing: 1) {
+                Text(item.title)
+                    .font(.subheadline.weight(.semibold))
+                    .lineLimit(1)
+                if !item.memo.isEmpty {
+                    Text(item.memo)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+            }
+            Spacer(minLength: 4)
+            if config.actionMode != "displayOnly", let day {
+                actionButton(item: item, day: day, action: "done")
+                actionButton(item: item, day: day, action: "skip")
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, family == .systemLarge ? 7 : 6)
+        .background(Color.white.opacity(0.88), in: RoundedRectangle(cornerRadius: 14))
+    }
+
+    private func actionButton(item: PhoneWidgetEntry, day: PhoneWidgetDay, action: String) -> some View {
+        let confirmation = PhoneWidgetStore.loadConfirmation()
+        let confirming = config.actionMode == "twoStep"
+            && confirmation?.entryID == item.id
+            && confirmation?.action == action
+            && confirmation?.logicalDay == day.logicalDay
+        let isDone = action == "done"
+        return Button(intent: HelloWidgetActionIntent(entryID: item.id, action: action,
+                                                      logicalDay: day.logicalDay,
+                                                      mode: config.actionMode)) {
+            ZStack {
+                Circle()
+                    .fill(confirming
+                          ? Color.orange
+                          : (isDone ? Color(hex: theme.accentHex) : Color.white.opacity(0.9)))
+                Image(systemName: confirming ? "checkmark" : (isDone ? "pawprint.fill" : "shoeprints.fill"))
+                    .font(.system(size: isDone ? 17 : 15, weight: .bold))
+                    .foregroundStyle(isDone || confirming
+                                     ? Color.white
+                                     : Color(hex: theme.inkHex).opacity(0.65))
+            }
+            .frame(width: 40, height: 40)
+            .overlay {
+                if confirming {
+                    Circle().stroke(Color.orange, lineWidth: 2.5)
+                }
+            }
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(confirming
+                            ? "\(item.title)を\(isDone ? "済み" : "今日はやらない")で確定する"
+                            : "\(item.title)を\(isDone ? "済みにする" : "今日はやらない")")
+        .accessibilityHint(config.actionMode == "twoStep" && !confirming
+                           ? "もう一度押すと確定します"
+                           : "")
+    }
+
+    // Lock screen
+
+    private func circularView(count: Int) -> some View {
+        VStack(spacing: 1) {
+            Image(systemName: "pawprint.fill")
+                .font(.system(size: 15, weight: .bold))
+            Text("\(count)")
+                .font(.headline.weight(.bold))
+        }
+        .accessibilityLabel("\(config.tag)の残り\(count)件")
+    }
+
+    private func rectangularView(day: PhoneWidgetDay?, entries: [PhoneWidgetEntry]) -> some View {
+        HStack(spacing: 8) {
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 4) {
+                    Image(systemName: "pawprint.fill")
+                    Text(config.tagDeleted ? "" : config.tag)
+                        .font(.caption.weight(.bold))
+                        .lineLimit(1)
+                }
+                if entries.isEmpty {
+                    Text(config.tagDeleted ? "" : "今日はおしまい")
+                        .font(.caption)
+                } else {
+                    Text(entries[0].title)
+                        .font(.caption.weight(.semibold))
+                        .lineLimit(1)
+                    Text("残り\(entries.count)件")
+                        .font(.caption2)
+                }
+            }
+            Spacer(minLength: 2)
+            if config.actionMode != "displayOnly", let day, let first = entries.first {
+                lockActionButton(item: first, day: day, action: "done")
+                lockActionButton(item: first, day: day, action: "skip")
+            }
+        }
+        .accessibilityElement(children: .contain)
+    }
+
+    private func lockActionButton(item: PhoneWidgetEntry, day: PhoneWidgetDay, action: String) -> some View {
+        let confirmation = PhoneWidgetStore.loadConfirmation()
+        let confirming = config.actionMode == "twoStep"
+            && confirmation?.entryID == item.id
+            && confirmation?.action == action
+            && confirmation?.logicalDay == day.logicalDay
+        let isDone = action == "done"
+        return Button(intent: HelloWidgetActionIntent(entryID: item.id, action: action,
+                                                      logicalDay: day.logicalDay,
+                                                      mode: config.actionMode)) {
+            Image(systemName: confirming ? "checkmark" : (isDone ? "pawprint.fill" : "shoeprints.fill"))
+                .font(.system(size: 16, weight: .bold))
+                .frame(width: 34, height: 34)
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(confirming
+                            ? "\(item.title)を\(isDone ? "済み" : "今日はやらない")で確定する"
+                            : "\(item.title)を\(isDone ? "済みにする" : "今日はやらない")")
+    }
+
+    private func inlineView(count: Int) -> some View {
+        Label(config.tagDeleted ? "毎日ちょっとずつ" : "\(config.tag) あと\(count)件",
+              systemImage: "pawprint.fill")
+            .accessibilityLabel("\(config.tag)の残り\(count)件")
+    }
+}
+
+/// Seasonal gradient and decorations for the widget, drawn with
+/// shapes and symbols (no sample screenshots).
+struct WidgetSeasonalBackground: View {
+    let theme: SeasonalThemeDefinition
+    var specialBackgroundID: String = "standard"
+    @Environment(\.colorScheme) private var colorScheme
+
+    var body: some View {
+        GeometryReader { geo in
+            ZStack {
+                LinearGradient(
+                    colors: theme.backgroundHex.map {
+                        Color(hex: $0).opacity(colorScheme == .dark ? 0.45 : 1)
+                    },
+                    startPoint: .topLeading, endPoint: .bottomTrailing
+                )
+                ForEach(0..<(specialBackgroundID == "standard" ? 12 : 24), id: \.self) { index in
+                    let symbols = specialBackgroundID == "starry"
+                        ? ["star.fill", "sparkles", "moon.fill"]
+                        : (specialBackgroundID == "petalSnow"
+                            ? ["camera.macro", "snowflake", "heart.fill", "sparkles"]
+                            : theme.decorationSymbols)
+                    Image(systemName: symbols[index % symbols.count])
+                        .font(.system(size: 11 + CGFloat(index % 4) * 4, weight: .semibold))
+                        .foregroundStyle(Color(hex: theme.accentHex).opacity(0.38))
+                        .rotationEffect(.degrees(Double(index % 7) * 18 - 40))
+                        .position(x: geo.size.width * (0.05 + 0.9 * Double((index * 73 + 19) % 97) / 97),
+                                  y: geo.size.height * (0.05 + 0.9 * Double((index * 41 + 7) % 89) / 89))
+                }
+            }
+        }
+        .accessibilityHidden(true)
+    }
+}
+
+/// Small drawn character face for the widget.
+struct WidgetCharacterFace: View {
+    var characterID: String = "bear"
+    var sleeping: Bool = false
+    var size: CGFloat = 56
+    var accent: Color = .pink
+
+    private var bodyColor: Color {
+        switch characterID {
+        case "cat": return Color(red: 0.98, green: 0.72, blue: 0.42)
+        case "rabbit", "sheep": return Color(red: 0.98, green: 0.94, blue: 0.92)
+        case "penguin": return Color(red: 0.30, green: 0.36, blue: 0.48)
+        case "bird": return Color(red: 0.55, green: 0.80, blue: 0.95)
+        case "panda": return .white
+        case "hamster": return Color(red: 0.96, green: 0.80, blue: 0.58)
+        case "frog": return Color(red: 0.55, green: 0.82, blue: 0.55)
+        default: return Color(red: 0.78, green: 0.55, blue: 0.36)
+        }
+    }
+
+    var body: some View {
+        ZStack {
+            // Ears
+            Circle().fill(bodyColor)
+                .frame(width: size * 0.34, height: size * 0.34)
+                .offset(x: -size * 0.30, y: -size * 0.32)
+            Circle().fill(bodyColor)
+                .frame(width: size * 0.34, height: size * 0.34)
+                .offset(x: size * 0.30, y: -size * 0.32)
+            Circle().fill(Color.pink.opacity(0.65))
+                .frame(width: size * 0.16, height: size * 0.16)
+                .offset(x: -size * 0.30, y: -size * 0.32)
+            Circle().fill(Color.pink.opacity(0.65))
+                .frame(width: size * 0.16, height: size * 0.16)
+                .offset(x: size * 0.30, y: -size * 0.32)
+            // Head
+            Ellipse().fill(bodyColor)
+                .frame(width: size * 0.92, height: size * 0.82)
+            Ellipse().fill(Color.white.opacity(0.92))
+                .frame(width: size * 0.46, height: size * 0.34)
+                .offset(y: size * 0.16)
+            // Eyes
+            if sleeping {
+                Capsule().fill(Color.brown)
+                    .frame(width: size * 0.14, height: 2.5)
+                    .offset(x: -size * 0.18, y: -size * 0.06)
+                Capsule().fill(Color.brown)
+                    .frame(width: size * 0.14, height: 2.5)
+                    .offset(x: size * 0.18, y: -size * 0.06)
+                Text("Zzz")
+                    .font(.system(size: size * 0.26, weight: .bold))
+                    .foregroundStyle(accent)
+                    .offset(x: size * 0.48, y: -size * 0.42)
+            } else {
+                Circle().fill(Color.brown)
+                    .frame(width: size * 0.09, height: size * 0.11)
+                    .offset(x: -size * 0.18, y: -size * 0.06)
+                Circle().fill(Color.brown)
+                    .frame(width: size * 0.09, height: size * 0.11)
+                    .offset(x: size * 0.18, y: -size * 0.06)
+            }
+            // Nose and cheeks
+            Ellipse().fill(Color.brown)
+                .frame(width: size * 0.14, height: size * 0.10)
+                .offset(y: size * 0.10)
+            Circle().fill(Color.pink.opacity(0.55))
+                .frame(width: size * 0.18, height: size * 0.13)
+                .offset(x: -size * 0.32, y: size * 0.14)
+            Circle().fill(Color.pink.opacity(0.55))
+                .frame(width: size * 0.18, height: size * 0.13)
+                .offset(x: size * 0.32, y: size * 0.14)
+        }
+        .frame(width: size, height: size)
+        .accessibilityHidden(true)
+    }
+}
+
+extension Color {
+    init(hex: String) {
+        var value: UInt64 = 0
+        Scanner(string: hex).scanHexInt64(&value)
+        self.init(
+            red: Double((value >> 16) & 0xFF) / 255,
+            green: Double((value >> 8) & 0xFF) / 255,
+            blue: Double(value & 0xFF) / 255
+        )
+    }
+}
+
+struct HelloWidget: Widget {
+    var body: some WidgetConfiguration {
+        AppIntentConfiguration(kind: "HelloWidget",
+                               intent: HelloWidgetConfigurationIntent.self,
+                               provider: HelloWidgetProvider()) { entry in
+            HelloWidgetView(entry: entry)
+        }
+        .configurationDisplayName("毎日ちょっとずつ")
+        .description("指定したタグの残りを表示して、肉球で済み、足跡で今日はやらないにできます。")
+        .supportedFamilies([.systemMedium, .systemLarge,
+                            .accessoryCircular, .accessoryRectangular, .accessoryInline])
+    }
+}
+
+@main
+struct HelloWidgetBundle: WidgetBundle {
+    var body: some Widget {
+        HelloWidget()
+    }
+}
