@@ -3938,7 +3938,7 @@ struct ContentView: View {
 
     private func prepareSettingsExport() {
         let formatter = DateFormatter(); formatter.dateFormat = "yyMMdd"
-        let url = FileManager.default.temporaryDirectory.appendingPathComponent("pocket-link-settings-\(formatter.string(from: Date())).json")
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("mainichi-chotto-settings-\(formatter.string(from: Date())).json")
         let encoder = JSONEncoder(); encoder.outputFormatting = [.prettyPrinted, .sortedKeys]; encoder.dateEncodingStrategy = .iso8601
         do {
             try encoder.encode(currentSettingsBackup()).write(to: url, options: .atomic)
@@ -3967,7 +3967,7 @@ struct ContentView: View {
 
     private func prepareCombinedExport() {
         let formatter = DateFormatter(); formatter.dateFormat = "yyMMdd"
-        let url = FileManager.default.temporaryDirectory.appendingPathComponent("pocket-link-all-\(formatter.string(from: Date())).json")
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("mainichi-chotto-all-\(formatter.string(from: Date())).json")
         let encoder = JSONEncoder(); encoder.outputFormatting = [.prettyPrinted, .sortedKeys]; encoder.dateEncodingStrategy = .iso8601
         do {
             loadDayRecords()
@@ -3981,7 +3981,7 @@ struct ContentView: View {
     private func prepareExport() {
         let formatter = DateFormatter()
         formatter.dateFormat = "yyMMdd"
-        let url = FileManager.default.temporaryDirectory.appendingPathComponent("pocket-link-\(formatter.string(from: Date())).json")
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("mainichi-chotto-\(formatter.string(from: Date())).json")
         do {
             try store.exportJSON().write(to: url, atomically: true, encoding: .utf8)
             exportFileURL = url
@@ -4071,7 +4071,7 @@ struct ContentView: View {
         let formatter = DateFormatter()
         formatter.dateFormat = "yyMMdd"
         let safeTag = tag.components(separatedBy: CharacterSet(charactersIn: "/\\:?%*|\"<>")).joined(separator: "-")
-        let url = FileManager.default.temporaryDirectory.appendingPathComponent("pocket-link-\(safeTag)-\(formatter.string(from: Date())).json")
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("mainichi-chotto-\(safeTag)-\(formatter.string(from: Date())).json")
         let exportItems = store.items.filter { item in
             if tag == "すべて" { return item.isArchived != true }
             if tag == "なし" { return item.isArchived != true && item.tagNames.isEmpty }
@@ -4977,6 +4977,7 @@ struct ShareSheet: UIViewControllerRepresentable {
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("6.32", ["設定の書き出しファイル名を見直しました。"]),
         ("6.31", ["週の報告と書き出し・読み込みを見直しました。"]),
         ("6.30", ["アプリアイコンを追加しました。"]),
         ("6.29", ["Apple Watchに対応しました。"]),
