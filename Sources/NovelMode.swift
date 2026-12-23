@@ -1466,11 +1466,12 @@ struct NovelBarView: View {
 // MARK: - Novel settings section
 
 struct NovelSettingsSection: View {
+    @Binding var isExpanded: Bool
     @ObservedObject private var store = NovelStore.shared
     @State private var newDomain = ""
 
     var body: some View {
-        Section {
+        DisclosureGroup("小説", isExpanded: $isExpanded) {
             Toggle("小説モード", isOn: binding(\.enabled))
             if store.settings.enabled {
                 Picker("バーの位置", selection: binding(\.barPosition)) {
@@ -1504,14 +1505,13 @@ struct NovelSettingsSection: View {
                 }
                 .tint(.primary)
             }
-        } header: {
-            Text("小説モード")
-        } footer: {
             Text("登録ドメインのサイトを開くと、前へ・TOP・次へのバーと続き位置が使えます。自動送りはバーのボタンを押したときだけ始まり、秒数はバーで変えます。次ページの判定はサイトによって当たらないことがあります。文字サイズと背景色を変えると、ページの配置が崩れることがあります。")
-        }
+                .font(.caption)
+                .foregroundStyle(.secondary)
 
-        if store.settings.enabled {
-            Section("小説モードにするドメイン") {
+            if store.settings.enabled {
+                Text("小説モードにするドメイン")
+                    .font(.subheadline.weight(.semibold))
                 ForEach(store.settings.domains, id: \.self) { domain in
                     HStack {
                         Text(domain).font(.subheadline)

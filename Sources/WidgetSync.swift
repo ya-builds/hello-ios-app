@@ -252,6 +252,7 @@ struct LiveActivitySettingsRows: View {
 /// widget starts from; each widget's own long-press configuration
 /// ("automatic" there means these values) wins for that widget.
 struct PhoneWidgetSettingsSection: View {
+    @Binding var isExpanded: Bool
     let tags: [String]
     @Binding var tag: String
     @Binding var scope: String
@@ -275,7 +276,7 @@ struct PhoneWidgetSettingsSection: View {
     var onPhotoChange: () -> Void = {}
 
     var body: some View {
-        Section {
+        DisclosureGroup("ウィジェット／Live Activity", isExpanded: $isExpanded) {
             if !PhoneWidgetAppGroup.isAvailable {
                 Label("ウィジェット共有が使えません。署名プロファイルにApp Groupが含まれていないため、一覧とポモドーロはアプリと連動しません。",
                       systemImage: "exclamationmark.triangle.fill")
@@ -348,8 +349,6 @@ struct PhoneWidgetSettingsSection: View {
             LiveActivitySettingsRows(
                 liveActivityPhoto: $liveActivityPhoto
             ) { onPhotoChange() }
-        } header: {
-            Text("ウィジェット/Live Activity")
         }
         .onChange(of: tag) { _, _ in onChange() }
         .onChange(of: scope) { _, _ in onChange() }

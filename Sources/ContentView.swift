@@ -925,6 +925,8 @@ struct ContentView: View {
     @State private var notificationRefreshTask: Task<Void, Never>?
     @ObservedObject private var novelStore = NovelStore.shared
     @State private var showingReminders = false
+    /// Which behavior-settings heading is open (nil = all closed).
+    @State private var expandedBehaviorSection: String?
     @AppStorage("pocketLink.displayMode") private var displayModeRaw = DisplayMode.list.rawValue
     @State private var searchText = ""
     @FocusState private var searchFocused: Bool
@@ -3039,88 +3041,99 @@ struct ContentView: View {
         .id(iconRefreshToken)
     }
 
+    /// One behavior-settings heading open at a time; tapping the open
+    /// heading closes it again.
+    private func behaviorExpansion(_ key: String) -> Binding<Bool> {
+        Binding(
+            get: { expandedBehaviorSection == key },
+            set: { expandedBehaviorSection = $0 ? key : nil }
+        )
+    }
+
     private var behaviorSettingsForm: some View {
     Form {
-        Section("動作") {
-            Picker("起動時", selection: $startupModeRaw) {
-                Text("一覧").tag("list")
-                Text("最後のサイト").tag("last")
-                Text("一覧＋前回復元").tag("restore")
-            }
-            .tint(.primary)
-            Toggle("スワイプ左右を入れ替え", isOn: $swipeSwapped)
-            Picker("済み・やらないの表示", selection: $doneDisplayModeRaw) {
-                Text("そのまま").tag("stay")
-                Text("下へ移動").tag("bottom")
-                Text("今日は消す").tag("hide")
-            }
-            .tint(.primary)
-            Picker("確認タイミング", selection: $globalCheckTimingRaw) {
-                ForEach(CheckTiming.allCases) { timing in Text(timing.label).tag(timing.rawValue) }
-            }
-            .tint(.primary)
-            Toggle("Wi-Fi先読み", isOn: $wifiPrefetch)
-            DatePicker("日替わり時刻", selection: Binding(
-                get: {
-                    Calendar.current.date(bySettingHour: taskStore.dayBoundaryMinutes / 60, minute: taskStore.dayBoundaryMinutes % 60, second: 0, of: Date()) ?? Date()
-                },
-                set: { date in
-                    let parts = Calendar.current.dateComponents([.hour, .minute], from: date)
-                    taskStore.setDayBoundaryMinutes((parts.hour ?? 0) * 60 + (parts.minute ?? 0))
-                }
-            ), displayedComponents: .hourAndMinute)
-            Button { showingReminders = true } label: { Label("通知設定", systemImage: "bell") }
-            Button { showingPomodoro = true } label: { Label("ポモドーロ", systemImage: "timer") }
-        }
         Section {
-            Picker("標準のバッジ対象", selection: $badgeTarget) {
-                Text("すべて").tag("すべて")
-                ForEach(store.categories, id: \.self) { tag in Text(tag).tag(tag) }
-                Text("なし").tag("なし")
+            DisclosureGroup("基本動作", isExpanded: behaviorExpansion("basic")) {
+                Picker("起動時", selection: $startupModeRaw) {
+                    Text("一覧").tag("list")
+                    Text("最後のサイト").tag("last")
+                    Text("一覧＋前回復元").tag("restore")
+                }
+                .tint(.primary)
+                Toggle("スワイプ左右を入れ替え", isOn: $swipeSwapped)
+                Picker("済み・やらないの表示", selection: $doneDisplayModeRaw) {
+                    Text("そのまま").tag("stay")
+                    Text("下へ移動").tag("bottom")
+                    Text("今日は消す").tag("hide")
+                }
+                .tint(.primary)
+                Picker("確認タイミング", selection: $globalCheckTimingRaw) {
+                    ForEach(CheckTiming.allCases) { timing in Text(timing.label).tag(timing.rawValue) }
+                }
+                .tint(.primary)
+                Toggle("Wi-Fi先読み", isOn: $wifiPrefetch)
+                DatePicker("日替わり時刻", selection: Binding(
+                    get: {
+                        Calendar.current.date(bySettingHour: taskStore.dayBoundaryMinutes / 60, minute: taskStore.dayBoundaryMinutes % 60, second: 0, of: Date()) ?? Date()
+                    },
+                    set: { date in
+                        let parts = Calendar.current.dateComponents([.hour, .minute], from: date)
+                        taskStore.setDayBoundaryMinutes((parts.hour ?? 0) * 60 + (parts.minute ?? 0))
+                    }
+                ), displayedComponents: .hourAndMinute)
+                Button { showingReminders = true } label: { Label("通知設定", systemImage: "bell") }
+                Button { showingPomodoro = true } label: { Label("ポモドーロ", systemImage: "timer") }
             }
-            .tint(.primary)
-            .pickerStyle(.menu)
-            Picker("バッジの数", selection: $badgeCountModeRaw) {
-                Text("今日開いていない数").tag("unopened")
-                Text("未完了の数").tag("incomplete")
-                Text("なし").tag("none")
+            DisclosureGroup("バッジ", isExpanded: behaviorExpansion("badge")) {
+                Picker("標準のバッジ対象", selection: $badgeTarget) {
+                    Text("すべて").tag("すべて")
+                    ForEach(store.categories, id: \.self) { tag in Text(tag).tag(tag) }
+                    Text("なし").tag("なし")
+                }
+                .tint(.primary)
+                .pickerStyle(.menu)
+                Picker("バッジの数", selection: $badgeCountModeRaw) {
+                    Text("今日開いていない数").tag("unopened")
+                    Text("未完了の数").tag("incomplete")
+                    Text("なし").tag("none")
+                }
+                .tint(.primary)
+                .pickerStyle(.menu)
+                Text(storedBadgeWeekdaysByTag == nil
+                     ? "バッジ件数と「今日は済み」の対象です。任意サイトは入りません。曜日ごとの対象はタグタブで設定できます。"
+                     : "タグタブで曜日ごとの対象を設定しているため、そちらが優先されます。標準に戻すにはタグタブで曜日設定をやめてください。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             }
-            .tint(.primary)
-            .pickerStyle(.menu)
-        } header: {
-            Text("バッジ")
-        } footer: {
-            Text(storedBadgeWeekdaysByTag == nil
-                 ? "バッジ件数と「今日は済み」の対象です。任意サイトは入りません。曜日ごとの対象はタグタブで設定できます。"
-                 : "タグタブで曜日ごとの対象を設定しているため、そちらが優先されます。標準に戻すにはタグタブで曜日設定をやめてください。")
+            PhoneWidgetSettingsSection(
+                isExpanded: behaviorExpansion("widget"),
+                tags: store.categories,
+                tag: $widgetTag, scope: $widgetScopeRaw,
+                includeOptional: $widgetIncludeOptional,
+                background: $widgetBackgroundRaw,
+                showCharacter: $widgetShowCharacter,
+                showRowBackground: $widgetShowRowBackground,
+                homeActionMode: $widgetHomeActionModeRaw,
+                lockActionMode: $widgetLockActionModeRaw,
+                theme: rewardPoints.resolvedTheme,
+                specialBackgroundID: rewardPoints.specialBackgroundID,
+                characterID: characterRaw,
+                tagColorRaw: store.tagColors[widgetTag] ?? "",
+                themeColorRaw: themeColorRaw,
+                previewEntries: widgetPreviewEntries,
+                widgetPhoto: widgetPhotoBinding,
+                liveActivityPhoto: liveActivityPhotoBinding
+            ) { publishWidgetSnapshot() } onPhotoChange: { refreshNotifications() }
+            DisclosureGroup("Apple Watch", isExpanded: behaviorExpansion("watch")) {
+                Picker("表示範囲", selection: $watchScopeRaw) {
+                    Text("残り全部").tag("all")
+                    Text("今日の対象だけ").tag("today")
+                }
+                .tint(.primary)
+                Toggle("任意サイトを含める", isOn: $watchIncludeOptional)
+            }
+            NovelSettingsSection(isExpanded: behaviorExpansion("novel"))
         }
-        PhoneWidgetSettingsSection(
-            tags: store.categories,
-            tag: $widgetTag, scope: $widgetScopeRaw,
-            includeOptional: $widgetIncludeOptional,
-            background: $widgetBackgroundRaw,
-            showCharacter: $widgetShowCharacter,
-            showRowBackground: $widgetShowRowBackground,
-            homeActionMode: $widgetHomeActionModeRaw,
-            lockActionMode: $widgetLockActionModeRaw,
-            theme: rewardPoints.resolvedTheme,
-            specialBackgroundID: rewardPoints.specialBackgroundID,
-            characterID: characterRaw,
-            tagColorRaw: store.tagColors[widgetTag] ?? "",
-            themeColorRaw: themeColorRaw,
-            previewEntries: widgetPreviewEntries,
-            widgetPhoto: widgetPhotoBinding,
-            liveActivityPhoto: liveActivityPhotoBinding
-        ) { publishWidgetSnapshot() } onPhotoChange: { refreshNotifications() }
-        Section("Apple Watch") {
-            Picker("表示範囲", selection: $watchScopeRaw) {
-                Text("残り全部").tag("all")
-                Text("今日の対象だけ").tag("today")
-            }
-            .tint(.primary)
-            Toggle("任意サイトを含める", isOn: $watchIncludeOptional)
-        }
-        NovelSettingsSection()
     }
     }
 
@@ -3486,6 +3499,7 @@ struct ContentView: View {
             }
             .navigationTitle(settingsTabTitle)
             .navigationBarTitleDisplayMode(.inline)
+            .onAppear { expandedBehaviorSection = nil }
             .toolbar { ToolbarItem(placement: .cancellationAction) { Button("閉じる") { showingSettings = false } } }
         }
         // Completion messages (cache clearing etc.) are presented from
@@ -6350,6 +6364,7 @@ struct ShareSheet: UIViewControllerRepresentable {
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("6.63", ["設定画面を見直しました。"]),
         ("6.62", ["タスクの初期値を見直しました。"]),
         ("6.61", ["今日の飾りを表示するかどうか選べるようにしました。"]),
         ("6.60", ["通知の間隔に加算式を追加しました。"]),
