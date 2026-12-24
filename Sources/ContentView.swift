@@ -8012,6 +8012,7 @@ struct ShareSheet: UIViewControllerRepresentable {
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("6.79", ["バックアップ設定を見直しました。"]),
         ("6.78", ["設定画面を見直しました。"]),
         ("6.77", ["設定画面を見直しました。"]),
         ("6.76", ["設定画面を見直しました。"]),

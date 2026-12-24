@@ -755,13 +755,33 @@ final class BackupSettingsStore: ObservableObject {
                 forKey: "pocketLink.autoBackup.generations")
         }
     }
-    /// Calendar weekday (1 = Sunday ... 7 = Saturday) on which the
-    /// Shortcut action runs. The manual button ignores it.
-    @Published var weekday: Int {
+    /// Calendar weekdays (1 = Sunday ... 7 = Saturday) on which the
+    /// Shortcut action runs. Empty means it never runs from the
+    /// Shortcut. The manual button ignores this.
+    @Published var weekdays: Set<Int> {
         didSet {
+            let cleaned = Set(weekdays.filter { (1...7).contains($0) })
+            if cleaned != weekdays {
+                // Assigning inside didSet does not re-trigger it.
+                weekdays = cleaned
+            }
             UserDefaults.standard.set(
-                min(max(weekday, 1), 7),
-                forKey: "pocketLink.autoBackup.weekday")
+                cleaned.sorted(),
+                forKey: "pocketLink.autoBackup.weekdays")
+            // Keep the old single-weekday key in step so an older
+            // build still runs on one of the chosen days.
+            if let first = cleaned.sorted().first {
+                UserDefaults.standard.set(
+                    first, forKey: "pocketLink.autoBackup.weekday")
+            }
+        }
+    }
+
+    func toggleWeekday(_ weekday: Int) {
+        if weekdays.contains(weekday) {
+            weekdays.remove(weekday)
+        } else {
+            weekdays.insert(weekday)
         }
     }
     @Published private(set) var isRunning = false
@@ -774,8 +794,15 @@ final class BackupSettingsStore: ObservableObject {
         let storedGenerations = defaults.integer(
             forKey: "pocketLink.autoBackup.generations")
         generations = storedGenerations > 0 ? min(storedGenerations, 100) : 7
-        let storedWeekday = defaults.integer(forKey: "pocketLink.autoBackup.weekday")
-        weekday = (1...7).contains(storedWeekday) ? storedWeekday : 1
+        if let stored = defaults.array(forKey: "pocketLink.autoBackup.weekdays")
+            as? [Int] {
+            weekdays = Set(stored.filter { (1...7).contains($0) })
+        } else {
+            // Carry over the old single-weekday setting.
+            let storedWeekday = defaults.integer(
+                forKey: "pocketLink.autoBackup.weekday")
+            weekdays = [(1...7).contains(storedWeekday) ? storedWeekday : 1]
+        }
         let lastSuccess = defaults.double(forKey: "pocketLink.autoBackup.lastSuccessAt")
         lastSuccessAt = lastSuccess > 0 ? Date(timeIntervalSince1970: lastSuccess) : nil
         lastError = defaults.string(forKey: "pocketLink.autoBackup.lastError")
@@ -813,7 +840,7 @@ final class BackupSettingsStore: ObservableObject {
         if respectWeekday {
             guard isConfigured else { return }
             let today = Calendar.current.component(.weekday, from: Date())
-            guard today == weekday else { return }
+            guard weekdays.contains(today) else { return }
         }
         guard isConfigured else {
             recordError("保存先フォルダが未設定です。")
@@ -1126,9 +1153,26 @@ struct BackupSettingsSection: View {
                     Text("\(count)世代").tag(count)
                 }
             }
-            Picker("実行曜日", selection: $store.weekday) {
-                ForEach(1...7, id: \.self) { day in
-                    Text(Self.weekdayNames[day - 1]).tag(day)
+            VStack(alignment: .leading, spacing: 6) {
+                HStack {
+                    Text("実行曜日")
+                    Spacer()
+                    Text(store.weekdays.isEmpty
+                         ? "なし"
+                         : store.weekdays.sorted()
+                            .map { Self.weekdayNames[$0 - 1] }
+                            .joined(separator: "・"))
+                        .foregroundStyle(.secondary)
+                }
+                WeekdayToggleRowView(
+                    tag: "バックアップ",
+                    weekdays: store.weekdays,
+                    tint: .accentColor,
+                    onToggle: { store.toggleWeekday($0) })
+                if store.weekdays.isEmpty {
+                    Text("曜日が選ばれていないため、ショートカットでは実行されません。")
+                        .font(.footnote)
+                        .foregroundStyle(.orange)
                 }
             }
             Button {
