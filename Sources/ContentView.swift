@@ -413,8 +413,8 @@ final class LinkStore: ObservableObject {
     ]
 
     static let gameDefaults: [LinkItem] = [
-        LinkItem(title: "お絵かきロジック宝探しハウス2", urlString: "https://muse.ai/s/ohui-kakirozitukugobao-mei-hausu-2-xwxm6xx0m96yxsxy/lOSVB9QaYAwg0QMSD-N-aiVPT94CBpFoD6qTDB2UWlg", category: "ゲーム", tags: ["ゲーム"], isOptional: true),
-        LinkItem(title: "カラーお絵かきロジック", urlString: "https://muse.ai/s/karaohui-kakirozituku-xnj6xw4vxnb51h/cT8BcfojNFtyU5sTvMzdS6V4PthB0uPTyF_aqY_nO8I", category: "ゲーム", tags: ["ゲーム"], isOptional: true)
+        LinkItem(title: "お絵かきロジック宝探しハウス2", urlString: "https://ya-builds.github.io/study-sites/reward-house/", category: "ゲーム", tags: ["ゲーム"], isOptional: true),
+        LinkItem(title: "カラーお絵かきロジック", urlString: "https://ya-builds.github.io/study-sites/picross/", category: "ゲーム", tags: ["ゲーム"], isOptional: true)
     ]
 
     static let knowledgeDefaults: [LinkItem] = [
@@ -7914,6 +7914,7 @@ extension URL: @retroactive Identifiable { public var id: String { absoluteStrin
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("6.83", ["初期サイトのリンクを見直しました。"]),
         ("6.82", ["共有メニューを見直しました。"]),
         ("6.81", ["アーカイブの共有を見直しました。"]),
         ("6.80", ["バックアップとリストアを見直しました。"]),
