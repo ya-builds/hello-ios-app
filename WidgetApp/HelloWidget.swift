@@ -759,6 +759,11 @@ struct HelloWidgetView: View {
                 }
             }
             .padding(family == .systemLarge ? 8 : 6)
+            // Medium: stretch the rows to fill the whole height
+            // instead of leaving empty space above them.
+            .frame(maxWidth: family == .systemMedium ? .infinity : nil,
+                   maxHeight: family == .systemMedium ? .infinity : nil,
+                   alignment: .topLeading)
 
             if mediumCharacter {
                 // Very small, tucked into the bottom-right corner so
@@ -811,7 +816,8 @@ struct HelloWidgetView: View {
         }
         .padding(.horizontal, family == .systemLarge ? 8 : 6)
         .padding(.vertical, family == .systemLarge ? 7 : 3)
-        .frame(height: family == .systemLarge ? nil : 42)
+        .frame(height: family == .systemMedium || family == .systemLarge ? nil : 42)
+        .frame(maxHeight: family == .systemMedium ? .infinity : nil)
         .background(config.showRowBackground ? Color.white.opacity(0.88) : Color.clear,
                     in: RoundedRectangle(cornerRadius: 14))
     }
@@ -851,9 +857,9 @@ struct HelloWidgetView: View {
         }
         .padding(.horizontal, family == .systemLarge ? 8 : 6)
         .padding(.vertical, family == .systemLarge ? 7 : 3)
-        // Medium: give each of the three rows a little more height
-        // while the smaller character sits clear of the buttons on the left.
-        .frame(height: family == .systemLarge ? nil : 42)
+        // Medium: rows stretch to fill the widget height evenly.
+        .frame(height: family == .systemMedium || family == .systemLarge ? nil : 42)
+        .frame(maxHeight: family == .systemMedium ? .infinity : nil)
         .background(config.showRowBackground ? Color.white.opacity(0.88) : Color.clear,
                     in: RoundedRectangle(cornerRadius: 14))
     }
