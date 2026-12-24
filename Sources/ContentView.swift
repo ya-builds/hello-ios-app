@@ -5899,11 +5899,6 @@ struct ContentView: View {
             ShareLink(item: url) {
                 Label("共有", systemImage: "square.and.arrow.up")
             }
-            Button {
-                UIPasteboard.general.url = url
-            } label: {
-                Label("リンクをコピー", systemImage: "doc.on.doc")
-            }
         }
         Button(role: .destructive) {
             savedPageDeleteItem = item
@@ -7919,6 +7914,7 @@ extension URL: @retroactive Identifiable { public var id: String { absoluteStrin
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("6.82", ["共有メニューを見直しました。"]),
         ("6.81", ["アーカイブの共有を見直しました。"]),
         ("6.80", ["バックアップとリストアを見直しました。"]),
         ("6.79", ["バックアップ設定を見直しました。"]),
@@ -9309,11 +9305,6 @@ struct ArchiveListView: View {
                         if let url = item.url {
                             ShareLink(item: url) {
                                 Label("共有", systemImage: "square.and.arrow.up")
-                            }
-                            Button {
-                                UIPasteboard.general.url = url
-                            } label: {
-                                Label("リンクをコピー", systemImage: "doc.on.doc")
                             }
                         }
                         Button(role: .destructive) { onDelete(item) } label: { Label("削除", systemImage: "trash") }
@@ -11678,11 +11669,6 @@ struct BrowserView: View {
                             }
                             ShareLink(item: url) {
                                 Label("共有", systemImage: "square.and.arrow.up")
-                            }
-                            Button {
-                                UIPasteboard.general.url = url
-                            } label: {
-                                Label("リンクをコピー", systemImage: "doc.on.doc")
                             }
                             Button(role: .destructive) {
                                 onExitSequence()
