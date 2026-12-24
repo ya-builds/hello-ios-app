@@ -2475,6 +2475,92 @@ struct StandByWidget: Widget {
     }
 }
 
+
+struct WidgetCharacterFace: View {
+    var characterID: String = "bear"
+    var sleeping: Bool = false
+    var size: CGFloat = 56
+    var accent: Color = .pink
+    var body: some View {
+        CharacterFigureView(character: characterID, size: size, sleeping: sleeping)
+            .frame(width: size * 1.12, height: size * 1.1)
+            .accessibilityHidden(true)
+    }
+}
+
+struct LiveActivitySeasonalDecorations: View {
+    let theme: SeasonalThemeDefinition
+    init(backgroundHex: [String]) {
+        theme = SeasonalThemeCatalog.definition(backgroundHex: backgroundHex)
+    }
+    init(theme: SeasonalThemeDefinition) { self.theme = theme }
+    @ViewBuilder var body: some View {
+        if theme.isPlain {
+            EmptyView()
+        } else {
+            GeometryReader { geo in
+                let spots: [(CGFloat, CGFloat)] = [
+                    (0.03, 0.10), (0.10, 0.92), (0.24, 0.04), (0.42, 0.96),
+                    (0.60, 0.04), (0.78, 0.94), (0.93, 0.08), (0.97, 0.55),
+                    (0.03, 0.52), (0.88, 0.96), (0.16, 0.06), (0.70, 0.05),
+                ]
+                ForEach(0..<spots.count, id: \.self) { index in
+                    Image(systemName: theme.decorationSymbols[index % theme.decorationSymbols.count])
+                        .font(.system(size: 10 + CGFloat(index % 3) * 3, weight: .bold))
+                        .foregroundStyle(Color(hex: theme.decorationHexes[index % theme.decorationHexes.count]).opacity(0.50))
+                        .shadow(color: Color.white.opacity(0.35), radius: 1, x: 0, y: 1)
+                        .rotationEffect(.degrees(Double(index % 7) * 18 - 40))
+                        .position(x: geo.size.width * spots[index].0,
+                                  y: geo.size.height * spots[index].1)
+                }
+            }
+            .accessibilityHidden(true)
+        }
+    }
+}
+
+struct SurfacePhotoBackgroundView: View {
+    let kind: SurfacePhotoKind
+    let settings: SurfacePhotoSettings
+    var veilOpacity: Double = 0.45
+    var veilColor: Color = .white
+    var body: some View {
+        GeometryReader { geo in
+            ZStack {
+                Color.white
+                if settings.enabled,
+                   let data = SurfacePhotoStore.loadImageData(kind),
+                   let image = UIImage(data: data) {
+                    photoImage(image, size: geo.size)
+                }
+                veilColor.opacity(veilOpacity)
+            }
+            .frame(width: geo.size.width, height: geo.size.height)
+            .clipped()
+        }
+        .accessibilityHidden(true)
+    }
+    @ViewBuilder
+    private func photoImage(_ image: UIImage, size: CGSize) -> some View {
+        switch settings.mode {
+        case "fit":
+            Image(uiImage: image).resizable().scaledToFit()
+                .frame(width: size.width, height: size.height)
+        case "adjust":
+            Image(uiImage: image).resizable().scaledToFill()
+                .frame(width: size.width, height: size.height)
+                .scaleEffect(CGFloat(max(0.5, min(3, settings.scale))))
+                .offset(x: CGFloat(settings.offsetX) * size.width * 0.35,
+                        y: CGFloat(settings.offsetY) * size.height * 0.35)
+                .clipped()
+        default:
+            Image(uiImage: image).resizable().scaledToFill()
+                .frame(width: size.width, height: size.height)
+                .clipped()
+        }
+    }
+}
+
 // MARK: - Live Activities
 
 struct PomodoroLiveActivity: Widget {
