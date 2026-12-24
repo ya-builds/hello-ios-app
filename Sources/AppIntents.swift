@@ -426,6 +426,100 @@ struct TodayRemainingPocketLinkIntent: AppIntent {
     }
 }
 
+struct DayRolloverPocketLinkIntent: AppIntent {
+    static var title: LocalizedStringResource = "日替わり処理（裏）"
+    static var description = IntentDescription("アプリを開かずに、期限切れのタスクを終了してから今日の繰り返しタスクを作成します。ロック中でも実行できます。バッジやウィジェットの更新は「ホーム画面を更新する（裏）」で別に行います。")
+    static var openAppWhenRun = false
+
+    func perform() async throws -> some IntentResult {
+        await MainActor.run {
+            let taskStore = TaskStore()
+            // Expiry first, so a daily-discard task that expired
+            // does not block today's occurrence.
+            let startedExpired = taskStore.expireOverdueTasks()
+            let generatedStartedExpired = taskStore.generateOccurrences()
+            if startedExpired || generatedStartedExpired {
+                PomodoroStore.perform(action: "end")
+            }
+        }
+        PocketLinkIntentData.notifyStoredDataChanged()
+        return .result()
+    }
+}
+
+enum PocketLinkSiteCheckOrder: String, AppEnum {
+    case oldestChecked
+    case newestChecked
+    case registered
+
+    static var typeDisplayRepresentation = TypeDisplayRepresentation(name: "処理順")
+    static var caseDisplayRepresentations: [PocketLinkSiteCheckOrder: DisplayRepresentation] = [
+        .oldestChecked: "最後に確認したのが古い順",
+        .newestChecked: "最後に確認したのが新しい順",
+        .registered: "登録順"
+    ]
+
+    var order: BackgroundSiteCheckOrder {
+        switch self {
+        case .oldestChecked: return .oldestChecked
+        case .newestChecked: return .newestChecked
+        case .registered: return .registered
+        }
+    }
+}
+
+struct BackgroundRefreshPocketLinkIntent: AppIntent {
+    static var title: LocalizedStringResource = "サイトを全更新する（裏）"
+    static var description = IntentDescription("アプリを開かずにサイトを最新確認します。ロック中でも実行できます。裏で動ける時間には限りがあるため、終わった分だけ保存され、何回か呼ぶと続きから進みます。Wi-Fi時のみ設定のサイトは、Wi-Fiでなければ飛ばします。")
+    static var openAppWhenRun = false
+
+    @Parameter(title: "タグ（空ならすべて）")
+    var tag: PocketLinkTagEntity?
+
+    @Parameter(title: "最後に確認してから何時間以上たったサイトを対象にする", default: 1)
+    var minAgeHours: Int
+
+    @Parameter(title: "処理順", default: .oldestChecked)
+    var order: PocketLinkSiteCheckOrder
+
+    static var parameterSummary: some ParameterSummary {
+        Summary("\(\.$tag)を裏で全更新する") {
+            \.$minAgeHours
+            \.$order
+        }
+    }
+
+    func perform() async throws -> some IntentResult {
+        await BackgroundSiteChecker.run(
+            tag: tag?.id,
+            minAgeHours: minAgeHours,
+            order: order.order)
+        return .result()
+    }
+}
+
+struct HomeScreenUpdatePocketLinkIntent: AppIntent {
+    static var title: LocalizedStringResource = "ホーム画面を更新する（裏）"
+    static var description = IntentDescription("アプリを開かずに、バッジ、ウィジェット、通知、Live Activityを最新の状態に更新します。ロック中でも実行できます。")
+    static var openAppWhenRun = false
+
+    func perform() async throws -> some IntentResult {
+        await BackgroundHomeUpdater.run()
+        return .result()
+    }
+}
+
+struct BackupPocketLinkIntent: AppIntent {
+    static var title: LocalizedStringResource = "バックアップする（裏）"
+    static var description = IntentDescription("アプリを開かずに、設定で選んだフォルダへバックアップを保存します。ロック中でも実行できます。設定で選んだ曜日だけ実行され、他の曜日は何もしません。保存先が未設定の場合も何もしません。")
+    static var openAppWhenRun = false
+
+    func perform() async throws -> some IntentResult {
+        await BackupSettingsStore.shared.run(respectWeekday: true)
+        return .result()
+    }
+}
+
 struct PocketLinkShortcuts: AppShortcutsProvider {
     static var appShortcuts: [AppShortcut] {
         AppShortcut(
@@ -474,6 +568,42 @@ struct PocketLinkShortcuts: AppShortcutsProvider {
             ],
             shortTitle: "今日の残り",
             systemImageName: "pawprint.fill"
+        )
+        AppShortcut(
+            intent: DayRolloverPocketLinkIntent(),
+            phrases: [
+                "\(.applicationName)の日替わり処理",
+                "\(.applicationName)で日替わり処理"
+            ],
+            shortTitle: "日替わり処理（裏）",
+            systemImageName: "calendar.badge.clock"
+        )
+        AppShortcut(
+            intent: BackgroundRefreshPocketLinkIntent(),
+            phrases: [
+                "\(.applicationName)のサイトを裏で全更新する",
+                "\(.applicationName)でサイトを裏で全更新する"
+            ],
+            shortTitle: "サイトを全更新する（裏）",
+            systemImageName: "arrow.clockwise.circle"
+        )
+        AppShortcut(
+            intent: HomeScreenUpdatePocketLinkIntent(),
+            phrases: [
+                "\(.applicationName)のホーム画面を更新する",
+                "\(.applicationName)でホーム画面を更新する"
+            ],
+            shortTitle: "ホーム画面を更新する（裏）",
+            systemImageName: "house"
+        )
+        AppShortcut(
+            intent: BackupPocketLinkIntent(),
+            phrases: [
+                "\(.applicationName)をバックアップする",
+                "\(.applicationName)のバックアップ"
+            ],
+            shortTitle: "バックアップする（裏）",
+            systemImageName: "externaldrive"
         )
     }
 }

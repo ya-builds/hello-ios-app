@@ -1543,6 +1543,7 @@ struct ContentView: View {
                 }
                 taskStore.reloadFromDefaults()
                 ensureDefaultTaskTag()
+                SiteCheckMarkStore.pruneStale()
                 generateTaskOccurrences()
                 lastLogicalDay = DayBoundary.logicalDay(for: Date())
                 loadDayRecords()
@@ -4150,6 +4151,7 @@ struct ContentView: View {
             } label: { Label("書き出し", systemImage: "square.and.arrow.up") }
             Button { showingImporter = true } label: { Label("読み込み", systemImage: "square.and.arrow.down") }
         }
+        BackupSettingsSection()
         Section("アプリ") {
             HStack {
                 Label("現在のバージョン", systemImage: "info.circle")
@@ -6768,6 +6770,18 @@ struct ContentView: View {
     }
 
     private func performCheck(_ item: LinkItem, individual: Bool = true) {
+        // Shared with background checks: never check the same site
+        // twice at once. A stale mark (60s+) is ignored.
+        guard SiteCheckMarkStore.claim(item.id) else {
+            if !individual {
+                checkAllIDs.remove(item.id)
+                checkBatchSkippedCount += 1
+                if browserSession.checkingIDs.isDisjoint(with: checkAllIDs) {
+                    finishCheckBatch()
+                }
+            }
+            return
+        }
         if individual {
             pendingIndividualCheckIDs.insert(item.id)
             individualCheckKinds[item.id] = nil
@@ -6807,6 +6821,7 @@ struct ContentView: View {
     }
 
     private func handleCheckingFinished(removed: Set<UUID>) {
+        for id in removed { SiteCheckMarkStore.release(id) }
         guard !removed.isEmpty else { return }
         var shouldHaptic = false
         let finishedIndividualIDs = removed.filter { pendingIndividualCheckIDs.contains($0) && !checkAllIDs.contains($0) }
@@ -7650,6 +7665,7 @@ struct ShareSheet: UIViewControllerRepresentable {
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("6.68", ["バックエンドで動くショートカットを追加しました。"]),
         ("6.67", ["タスクに期限を追加しました。"]),
         ("6.66", ["通常の日と休みの日を設定できるようにしました。"]),
         ("6.65", ["今日の一言を追加しました。"]),
