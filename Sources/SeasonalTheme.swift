@@ -2,12 +2,27 @@ import SwiftUI
 
 // MARK: - Points
 
+/// Unlock prices are the same for every item in a kind: which
+/// character or colour someone likes is a matter of taste, so no
+/// item is priced above another in its kind. Free options stay
+/// free (one character per family, plain themes, and the options
+/// that were free before).
 enum PointPrices {
-    static let smallItem = 5
-    static let theme = 10
-    static let character = 10
-    static let icon = 15
-    static let specialBackground = 20
+    static let smallItem = 20
+    static let theme = 30
+    static let themeColor = 30
+    static let character = 50
+    static let icon = 40
+    static let specialBackground = 40
+}
+
+/// Stamp counts that unlock the same kinds without points.
+enum StampPrices {
+    static let smallItem = 7
+    static let themeColor = 10
+    static let character = 14
+    static let icon = 14
+    static let specialBackground = 14
 }
 
 struct PointsBackupState: Codable, Equatable {
@@ -19,6 +34,10 @@ struct PointsBackupState: Codable, Equatable {
     var selectedThemeID: String
     var initialFreeThemeID: String
     var specialBackgroundID: String
+    /// Set once the pre-6.93 stamp thresholds have been recorded
+    /// into unlockedIDs. Missing in old backups, which is how the
+    /// migration knows to run for them.
+    var unlockPriceVersion: Int?
 }
 
 /// Spendable points, kept separate from stamps. Stamps keep working
@@ -37,6 +56,7 @@ final class RewardPointsStore: ObservableObject {
     @Published private(set) var specialBackgroundID: String = "standard"
 
     private var awardedKeys: Set<String> = []
+    private(set) var unlockPriceVersion: Int = 0
     /// Completions before this moment never earn points, so existing
     /// done items are not paid out retroactively on first launch.
     private(set) var activatedAt: Date = Date()
@@ -52,6 +72,9 @@ final class RewardPointsStore: ObservableObject {
             initialFreeThemeID = SeasonalThemeCatalog.seasonID(for: Date())
             selectedThemeID = initialFreeThemeID
             activatedAt = Date()
+            // A fresh install has nothing stamp-unlocked under the
+            // old thresholds, so there is nothing to migrate.
+            unlockPriceVersion = 1
             save()
         }
     }
@@ -65,6 +88,7 @@ final class RewardPointsStore: ObservableObject {
         selectedThemeID = SeasonalThemeCatalog.definition(id: state.selectedThemeID).id
         initialFreeThemeID = SeasonalThemeCatalog.definition(id: state.initialFreeThemeID).id
         specialBackgroundID = state.specialBackgroundID
+        unlockPriceVersion = state.unlockPriceVersion ?? 0
     }
 
     func exportState() -> PointsBackupState {
@@ -76,7 +100,8 @@ final class RewardPointsStore: ObservableObject {
             themeMode: themeMode,
             selectedThemeID: selectedThemeID,
             initialFreeThemeID: initialFreeThemeID,
-            specialBackgroundID: specialBackgroundID
+            specialBackgroundID: specialBackgroundID,
+            unlockPriceVersion: unlockPriceVersion
         )
     }
 
@@ -131,6 +156,14 @@ final class RewardPointsStore: ObservableObject {
     // MARK: Unlocking
 
     func isPointUnlocked(_ id: String) -> Bool { unlockedIDs.contains(id) }
+
+    /// Records items that were already open under the old stamp
+    /// thresholds so the unified prices never re-lock them.
+    func recordLegacyStampUnlocks(_ ids: [String]) {
+        unlockedIDs.formUnion(ids)
+        unlockPriceVersion = 1
+        save()
+    }
 
     @discardableResult
     func buy(id: String, price: Int) -> Bool {
@@ -192,8 +225,10 @@ final class RewardPointsStore: ObservableObject {
         .init(id: "petalSnow", title: "花びらと雪の背景", symbol: "camera.macro")
     ]
 
-    func isSpecialBackgroundAvailable(_ id: String) -> Bool {
-        id == "standard" || specialBackgroundID == id || unlockedIDs.contains("background:\(id)")
+    func isSpecialBackgroundAvailable(_ id: String, stampProgress: Int = 0) -> Bool {
+        id == "standard" || specialBackgroundID == id
+            || unlockedIDs.contains("background:\(id)")
+            || stampProgress >= StampPrices.specialBackground
     }
 
     func selectSpecialBackground(_ id: String) {
@@ -408,6 +443,7 @@ struct PointShopRow: View {
 
 struct SeasonalThemeSettingsSection: View {
     @ObservedObject var points: RewardPointsStore
+    var stampProgress: Int = 0
     var onChange: () -> Void = {}
 
     var seasonalDisclosure: some View {
@@ -488,7 +524,7 @@ struct SeasonalThemeSettingsSection: View {
     }
 
     private func specialBackgroundRow(_ background: RewardPointsStore.SpecialBackgroundOption) -> some View {
-        let available = points.isSpecialBackgroundAvailable(background.id)
+        let available = points.isSpecialBackgroundAvailable(background.id, stampProgress: stampProgress)
         let selected = points.specialBackgroundID == background.id
         return Button {
             if available {
@@ -502,7 +538,13 @@ struct SeasonalThemeSettingsSection: View {
                 Image(systemName: background.symbol)
                     .foregroundStyle(available ? Color.purple : Color.secondary)
                     .frame(width: 24)
-                Text(background.title).foregroundStyle(available ? Color.primary : Color.secondary)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(background.title).foregroundStyle(available ? Color.primary : Color.secondary)
+                    if !available {
+                        Text("スタンプ\(StampPrices.specialBackground)個でも解放")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                }
                 Spacer()
                 if selected {
                     Text("選択中").font(.caption).foregroundStyle(.secondary)

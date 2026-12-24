@@ -1,0 +1,1038 @@
+import SwiftUI
+
+/// Catalog of every selectable character, grouped by family.
+/// One character per family is free from the start; the rest all
+/// share the same unlock price (see PointPrices / StampPrices in
+/// the app target).
+enum CharacterCatalog {
+    struct Entry: Identifiable {
+        var id: String
+        var name: String
+        var isFree: Bool = false
+    }
+
+    struct Group: Identifiable {
+        var title: String
+        var entries: [Entry]
+        var id: String { title }
+    }
+
+    static let groups: [Group] = [
+        Group(title: "動物", entries: [
+            Entry(id: "bear", name: "くま", isFree: true),
+            Entry(id: "cat", name: "ねこ"),
+            Entry(id: "rabbit", name: "うさぎ"),
+            Entry(id: "penguin", name: "ペンギン"),
+            Entry(id: "bird", name: "ことり"),
+            Entry(id: "panda", name: "ぱんだ"),
+            Entry(id: "hamster", name: "はむすたー"),
+            Entry(id: "sheep", name: "ひつじ"),
+            Entry(id: "frog", name: "かえる")
+        ]),
+        Group(title: "花", entries: [
+            Entry(id: "sakura", name: "さくら", isFree: true),
+            Entry(id: "sunflower", name: "ひまわり"),
+            Entry(id: "tulip", name: "チューリップ"),
+            Entry(id: "dandelion", name: "たんぽぽ"),
+            Entry(id: "hydrangea", name: "あじさい"),
+            Entry(id: "cosmos", name: "コスモス"),
+            Entry(id: "lavender", name: "ラベンダー")
+        ]),
+        Group(title: "果物", entries: [
+            Entry(id: "strawberry", name: "いちご", isFree: true),
+            Entry(id: "apple", name: "りんご"),
+            Entry(id: "mikan", name: "みかん"),
+            Entry(id: "peach", name: "もも"),
+            Entry(id: "grapes", name: "ぶどう"),
+            Entry(id: "watermelon", name: "すいか"),
+            Entry(id: "cherry", name: "さくらんぼ"),
+            Entry(id: "lemon", name: "レモン")
+        ]),
+        Group(title: "空・天気", entries: [
+            Entry(id: "star", name: "ほし", isFree: true),
+            Entry(id: "moon", name: "つき"),
+            Entry(id: "sun", name: "たいよう"),
+            Entry(id: "cloud", name: "くも"),
+            Entry(id: "snowman", name: "ゆきだるま"),
+            Entry(id: "raindrop", name: "あめ"),
+            Entry(id: "rainbow", name: "にじ"),
+            Entry(id: "snowflake", name: "ゆき")
+        ]),
+        Group(title: "文房具", entries: [
+            Entry(id: "pencil", name: "えんぴつ", isFree: true),
+            Entry(id: "eraser", name: "消しゴム"),
+            Entry(id: "notebook", name: "ノート"),
+            Entry(id: "book", name: "ほん"),
+            Entry(id: "crayon", name: "クレヨン"),
+            Entry(id: "pencilCase", name: "ふでばこ")
+        ]),
+        Group(title: "自然", entries: [
+            Entry(id: "mushroom", name: "きのこ", isFree: true),
+            Entry(id: "acorn", name: "どんぐり"),
+            Entry(id: "leaf", name: "はっぱ"),
+            Entry(id: "stone", name: "石ころ"),
+            Entry(id: "pinecone", name: "まつぼっくり"),
+            Entry(id: "shell", name: "かいがら")
+        ])
+    ]
+
+    static var all: [Entry] { groups.flatMap(\.entries) }
+
+    static func entry(id: String) -> Entry? { all.first { $0.id == id } }
+
+    static func name(for id: String) -> String { entry(id: id)?.name ?? "くま" }
+}
+
+/// The one shared drawing of every character, used by the app, the
+/// home/lock-screen widgets, Live Activities and Watch so a
+/// character looks the same everywhere. Drawn in a 100x110 design
+/// box and scaled to `size` (the width).
+struct CharacterFigureView: View {
+    var character: String = "bear"
+    var size: CGFloat = 56
+    var happy: Bool = false
+    var sleeping: Bool = false
+    /// The app drives blinking; widgets leave the eyes open.
+    var eyesOpen: Bool = true
+
+    private var u: CGFloat { size / 100 }
+
+    var body: some View {
+        ZStack {
+            figure
+            if happy {
+                Image(systemName: "heart.fill")
+                    .font(.system(size: 13 * u, weight: .bold))
+                    .foregroundStyle(.pink)
+                    .offset(x: 38 * u, y: -46 * u)
+            }
+            if sleeping {
+                Text("Zzz")
+                    .font(.system(size: 15 * u, weight: .bold))
+                    .foregroundStyle(Color(red: 0.45, green: 0.42, blue: 0.75))
+                    .offset(x: 40 * u, y: -48 * u)
+            }
+        }
+        .frame(width: size, height: size * 1.1)
+        .accessibilityHidden(true)
+    }
+
+    // MARK: - Primitives (coordinates in the 100x110 design box,
+    // origin at the centre, y down)
+
+    private func ellipse(_ w: CGFloat, _ h: CGFloat, _ x: CGFloat, _ y: CGFloat,
+                         _ color: Color, rotation: Double = 0) -> some View {
+        Ellipse().fill(color)
+            .frame(width: w * u, height: h * u)
+            .rotationEffect(.degrees(rotation))
+            .offset(x: x * u, y: y * u)
+    }
+
+    private func circle(_ d: CGFloat, _ x: CGFloat, _ y: CGFloat, _ color: Color) -> some View {
+        ellipse(d, d, x, y, color)
+    }
+
+    private func roundedRect(_ w: CGFloat, _ h: CGFloat, _ radius: CGFloat,
+                             _ x: CGFloat, _ y: CGFloat, _ color: Color,
+                             rotation: Double = 0) -> some View {
+        RoundedRectangle(cornerRadius: radius * u).fill(color)
+            .frame(width: w * u, height: h * u)
+            .rotationEffect(.degrees(rotation))
+            .offset(x: x * u, y: y * u)
+    }
+
+    private func capsule(_ w: CGFloat, _ h: CGFloat, _ x: CGFloat, _ y: CGFloat,
+                         _ color: Color, rotation: Double = 0) -> some View {
+        Capsule().fill(color)
+            .frame(width: w * u, height: h * u)
+            .rotationEffect(.degrees(rotation))
+            .offset(x: x * u, y: y * u)
+    }
+
+    private func triangle(_ w: CGFloat, _ h: CGFloat, _ x: CGFloat, _ y: CGFloat,
+                          _ color: Color, rotation: Double = 0) -> some View {
+        CharacterTriangleShape().fill(color)
+            .frame(width: w * u, height: h * u)
+            .rotationEffect(.degrees(rotation))
+            .offset(x: x * u, y: y * u)
+    }
+
+    /// Small hands at the sides and feet at the bottom, the
+    /// local-mascot finishing touch shared by most characters.
+    @ViewBuilder
+    private func handsAndFeet(_ color: Color, handY: CGFloat = 14, footY: CGFloat = 46) -> some View {
+        ellipse(15, 11, -36, handY, color, rotation: 24)
+        ellipse(15, 11, 36, handY, color, rotation: -24)
+        ellipse(19, 12, -17, footY, color)
+        ellipse(19, 12, 17, footY, color)
+    }
+
+    /// Eyes, cheeks and a smile. `mouth` picks the variant:
+    /// smile / omega (cat) / beak / tooth / wide (frog).
+    @ViewBuilder
+    private func face(x: CGFloat = 0, y: CGFloat = 0, spread: CGFloat = 15,
+                      mouth: String = "smile", ink: Color = Color(red: 0.25, green: 0.18, blue: 0.14)) -> some View {
+        if sleeping || !eyesOpen {
+            capsule(11, 3.4, x - spread, y - 4, ink, rotation: sleeping ? 0 : -8)
+            capsule(11, 3.4, x + spread, y - 4, ink, rotation: sleeping ? 0 : 8)
+        } else {
+            ellipse(7.5, 10, x - spread, y - 4, ink)
+            ellipse(7.5, 10, x + spread, y - 4, ink)
+            circle(2.6, x - spread - 1.2, y - 6.5, .white)
+            circle(2.6, x + spread - 1.2, y - 6.5, .white)
+        }
+        ellipse(13, 9, x - spread - 11, y + 7, Color.pink.opacity(0.55))
+        ellipse(13, 9, x + spread + 11, y + 7, Color.pink.opacity(0.55))
+        switch mouth {
+        case "omega":
+            // ω: two small arcs side by side under a tiny nose.
+            ellipse(6, 4.4, x, y + 4.5, Color(red: 0.95, green: 0.55, blue: 0.62))
+            arc(radius: 5, x: x - 5, y: y + 5, ink: ink)
+            arc(radius: 5, x: x + 5, y: y + 5, ink: ink)
+        case "beak":
+            triangle(13, 10, x, y + 7, Color(red: 0.98, green: 0.62, blue: 0.25), rotation: 180)
+        case "tooth":
+            arc(radius: 6, x: x, y: y + 4, ink: ink)
+            roundedRect(8, 8, 2, x, y + 11, .white)
+        case "wide":
+            arc(radius: 15, x: x, y: y + 2, ink: ink, lineWidth: 3)
+        case "carrot":
+            triangle(20, 8, x + 6, y + 6, Color(red: 0.97, green: 0.55, blue: 0.22), rotation: 90)
+        default:
+            arc(radius: 6.5, x: x, y: y + 4, ink: ink)
+        }
+    }
+
+    private func arc(radius: CGFloat, x: CGFloat, y: CGFloat, ink: Color,
+                     lineWidth: CGFloat = 2.6) -> some View {
+        Path { path in
+            path.addArc(center: CGPoint(x: radius * u, y: radius * u),
+                        radius: radius * u,
+                        startAngle: .degrees(25), endAngle: .degrees(155),
+                        clockwise: false)
+        }
+        .stroke(ink, style: StrokeStyle(lineWidth: lineWidth * u, lineCap: .round))
+        .frame(width: radius * 2 * u, height: radius * 2 * u)
+        .offset(x: x * u, y: y * u)
+    }
+
+    private func line(_ x1: CGFloat, _ y1: CGFloat, _ x2: CGFloat, _ y2: CGFloat,
+                      _ color: Color, width: CGFloat = 2.6) -> some View {
+        Path { path in
+            path.move(to: CGPoint(x: (x1 + 50) * u, y: (y1 + 55) * u))
+            path.addLine(to: CGPoint(x: (x2 + 50) * u, y: (y2 + 55) * u))
+        }
+        .stroke(color, style: StrokeStyle(lineWidth: width * u, lineCap: .round))
+        .frame(width: size, height: size * 1.1)
+    }
+
+    // MARK: - Characters
+
+    @ViewBuilder
+    private var figure: some View {
+        switch character {
+        case "cat": cat
+        case "rabbit": rabbit
+        case "penguin": penguin
+        case "bird": bird
+        case "panda": panda
+        case "hamster": hamster
+        case "sheep": sheep
+        case "frog": frog
+        case "sakura": flower(petal: Color(red: 0.99, green: 0.72, blue: 0.82),
+                               centre: Color(red: 1.0, green: 0.94, blue: 0.86), petals: 5, petalSize: 34)
+        case "sunflower": flower(petal: Color(red: 0.99, green: 0.80, blue: 0.28),
+                                  centre: Color(red: 0.62, green: 0.42, blue: 0.24), petals: 12, petalSize: 26)
+        case "tulip": tulip
+        case "dandelion": flower(petal: Color(red: 0.99, green: 0.85, blue: 0.30),
+                                  centre: Color(red: 1.0, green: 0.95, blue: 0.78), petals: 16, petalSize: 20)
+        case "hydrangea": hydrangea
+        case "cosmos": flower(petal: Color(red: 0.97, green: 0.62, blue: 0.78),
+                               centre: Color(red: 1.0, green: 0.96, blue: 0.88), petals: 8, petalSize: 28)
+        case "lavender": lavender
+        case "strawberry": strawberry
+        case "apple": fruit(body: Color(red: 0.94, green: 0.36, blue: 0.34))
+        case "mikan": fruit(body: Color(red: 0.99, green: 0.66, blue: 0.28), dots: true)
+        case "peach": peach
+        case "grapes": grapes
+        case "watermelon": watermelon
+        case "cherry": cherry
+        case "lemon": lemon
+        case "star": star
+        case "moon": moon
+        case "sun": sun
+        case "cloud": cloud
+        case "snowman": snowman
+        case "raindrop": raindrop
+        case "rainbow": rainbow
+        case "snowflake": snowflake
+        case "pencil": pencil
+        case "eraser": eraser
+        case "notebook": notebook
+        case "book": book
+        case "crayon": crayon
+        case "pencilCase": pencilCase
+        case "mushroom": mushroom
+        case "acorn": acorn
+        case "leaf": leaf
+        case "stone": stone
+        case "pinecone": pinecone
+        case "shell": shell
+        default: bear
+        }
+    }
+
+    // Animals
+
+    private var bear: some View {
+        let body = Color(red: 0.72, green: 0.52, blue: 0.36)
+        return ZStack {
+            handsAndFeet(body)
+            circle(27, -27, -34, body)
+            circle(27, 27, -34, body)
+            circle(14, -27, -34, Color(red: 0.98, green: 0.82, blue: 0.70))
+            circle(14, 27, -34, Color(red: 0.98, green: 0.82, blue: 0.70))
+            ellipse(72, 78, 0, 2, body)
+            ellipse(40, 34, 0, 22, Color(red: 0.99, green: 0.92, blue: 0.80))
+            face(y: -6)
+            ellipse(11, 8, 0, 8, Color(red: 0.30, green: 0.20, blue: 0.14))
+        }
+    }
+
+    private var cat: some View {
+        let body = Color(red: 0.99, green: 0.74, blue: 0.44)
+        let stripe = Color(red: 0.93, green: 0.58, blue: 0.30)
+        return ZStack {
+            // Tail curling up on the right.
+            capsule(13, 44, 40, 18, body, rotation: -18)
+            capsule(13, 16, 46, -2, stripe, rotation: -18)
+            handsAndFeet(body)
+            // Triangular ears with pink inners.
+            triangle(30, 34, -25, -38, body, rotation: -10)
+            triangle(30, 34, 25, -38, body, rotation: 10)
+            triangle(16, 20, -25, -36, Color(red: 0.99, green: 0.72, blue: 0.78), rotation: -10)
+            triangle(16, 20, 25, -36, Color(red: 0.99, green: 0.72, blue: 0.78), rotation: 10)
+            ellipse(74, 76, 0, 3, body)
+            ellipse(42, 36, 0, 24, Color(red: 1.0, green: 0.96, blue: 0.88))
+            // Forehead stripes.
+            capsule(5, 13, -11, -28, stripe, rotation: -8)
+            capsule(5, 15, 0, -30, stripe)
+            capsule(5, 13, 11, -28, stripe, rotation: 8)
+            face(y: -4, mouth: "omega")
+            // Whiskers.
+            line(-38, 2, -22, 5, Color(red: 0.55, green: 0.42, blue: 0.32), width: 2.2)
+            line(-38, 11, -22, 10, Color(red: 0.55, green: 0.42, blue: 0.32), width: 2.2)
+            line(38, 2, 22, 5, Color(red: 0.55, green: 0.42, blue: 0.32), width: 2.2)
+            line(38, 11, 22, 10, Color(red: 0.55, green: 0.42, blue: 0.32), width: 2.2)
+        }
+    }
+
+    private var rabbit: some View {
+        let body = Color(red: 0.97, green: 0.90, blue: 0.92)
+        return ZStack {
+            handsAndFeet(body)
+            capsule(17, 46, -17, -42, body, rotation: -8)
+            capsule(17, 46, 17, -42, body, rotation: 8)
+            capsule(8, 32, -17, -42, Color(red: 0.99, green: 0.74, blue: 0.82), rotation: -8)
+            capsule(8, 32, 17, -42, Color(red: 0.99, green: 0.74, blue: 0.82), rotation: 8)
+            ellipse(70, 72, 0, 8, body)
+            face(y: 0, mouth: "tooth")
+        }
+    }
+
+    private var penguin: some View {
+        let body = Color(red: 0.24, green: 0.32, blue: 0.46)
+        return ZStack {
+            ellipse(16, 34, -36, 10, body, rotation: 18)
+            ellipse(16, 34, 36, 10, body, rotation: -18)
+            ellipse(20, 11, -16, 47, Color(red: 0.99, green: 0.66, blue: 0.28))
+            ellipse(20, 11, 16, 47, Color(red: 0.99, green: 0.66, blue: 0.28))
+            ellipse(70, 84, 0, 2, body)
+            ellipse(48, 62, 0, 10, .white)
+            face(y: -10, mouth: "beak")
+        }
+    }
+
+    private var bird: some View {
+        let body = Color(red: 0.52, green: 0.78, blue: 0.96)
+        return ZStack {
+            handsAndFeet(Color(red: 0.36, green: 0.64, blue: 0.90))
+            capsule(8, 20, -6, -42, body, rotation: -18)
+            capsule(8, 22, 4, -44, body, rotation: 10)
+            ellipse(72, 76, 0, 3, body)
+            ellipse(44, 40, 0, 22, Color(red: 0.94, green: 0.98, blue: 1.0))
+            face(y: -6, mouth: "beak")
+        }
+    }
+
+    private var panda: some View {
+        return ZStack {
+            handsAndFeet(.white)
+            circle(26, -27, -33, Color(red: 0.22, green: 0.22, blue: 0.26))
+            circle(26, 27, -33, Color(red: 0.22, green: 0.22, blue: 0.26))
+            ellipse(74, 78, 0, 3, .white)
+            ellipse(17, 22, -16, -8, Color(red: 0.22, green: 0.22, blue: 0.26), rotation: -16)
+            ellipse(17, 22, 16, -8, Color(red: 0.22, green: 0.22, blue: 0.26), rotation: 16)
+            face(y: -4)
+            ellipse(10, 7, 0, 7, Color(red: 0.22, green: 0.22, blue: 0.26))
+        }
+    }
+
+    private var hamster: some View {
+        let body = Color(red: 0.97, green: 0.78, blue: 0.52)
+        return ZStack {
+            handsAndFeet(body)
+            circle(22, -27, -30, body)
+            circle(22, 27, -30, body)
+            circle(11, -27, -30, Color(red: 0.99, green: 0.74, blue: 0.78))
+            circle(11, 27, -30, Color(red: 0.99, green: 0.74, blue: 0.78))
+            ellipse(76, 72, 0, 6, body)
+            ellipse(30, 24, -24, 14, Color(red: 1.0, green: 0.95, blue: 0.86))
+            ellipse(30, 24, 24, 14, Color(red: 1.0, green: 0.95, blue: 0.86))
+            face(y: -2, mouth: "tooth")
+        }
+    }
+
+    private var sheep: some View {
+        let wool = Color(red: 0.99, green: 0.96, blue: 0.92)
+        let faceColor = Color(red: 0.58, green: 0.46, blue: 0.42)
+        return ZStack {
+            handsAndFeet(wool)
+            ellipse(16, 10, -35, -8, faceColor, rotation: 24)
+            ellipse(16, 10, 35, -8, faceColor, rotation: -24)
+            ellipse(66, 70, 0, 10, wool)
+            ellipse(46, 50, 0, 2, faceColor)
+            ForEach([-24, -12, 0, 12, 24], id: \.self) { x in
+                circle(24, CGFloat(x), -30 - abs(CGFloat(x)) * 0.18, wool)
+            }
+            face(y: 2, ink: Color(red: 0.20, green: 0.14, blue: 0.12))
+        }
+    }
+
+    private var frog: some View {
+        let body = Color(red: 0.52, green: 0.84, blue: 0.54)
+        return ZStack {
+            handsAndFeet(body)
+            circle(24, -20, -32, body)
+            circle(24, 20, -32, body)
+            circle(16, -20, -32, .white)
+            circle(16, 20, -32, .white)
+            ellipse(76, 68, 0, 10, body)
+            ellipse(44, 34, 0, 26, Color(red: 0.94, green: 0.99, blue: 0.88))
+            if sleeping || !eyesOpen {
+                capsule(10, 3.4, -20, -32, Color(red: 0.25, green: 0.18, blue: 0.14))
+                capsule(10, 3.4, 20, -32, Color(red: 0.25, green: 0.18, blue: 0.14))
+            } else {
+                ellipse(7.5, 10, -20, -32, Color(red: 0.25, green: 0.18, blue: 0.14))
+                ellipse(7.5, 10, 20, -32, Color(red: 0.25, green: 0.18, blue: 0.14))
+                circle(2.6, -21.2, -34.5, .white)
+                circle(2.6, 18.8, -34.5, .white)
+            }
+            ellipse(13, 9, -27, 10, Color.pink.opacity(0.55))
+            ellipse(13, 9, 27, 10, Color.pink.opacity(0.55))
+            arc(radius: 15, x: 0, y: 2, ink: Color(red: 0.25, green: 0.18, blue: 0.14), lineWidth: 3)
+        }
+    }
+
+    // Flowers
+
+    private func flower(petal: Color, centre: Color, petals: Int, petalSize: CGFloat) -> some View {
+        let stem = Color(red: 0.42, green: 0.76, blue: 0.46)
+        return ZStack {
+            capsule(9, 34, 0, 34, stem)
+            ellipse(22, 12, -18, 38, stem, rotation: -28)
+            ellipse(22, 12, 18, 44, stem, rotation: 28)
+            ellipse(19, 12, -16, 50, stem)
+            ellipse(19, 12, 16, 50, stem)
+            ForEach(0..<petals, id: \.self) { index in
+                let angle = Double(index) / Double(petals) * 360
+                ellipse(petalSize, petalSize * 1.25,
+                        CGFloat(sin(angle * .pi / 180)) * 27,
+                        -14 - CGFloat(cos(angle * .pi / 180)) * 27,
+                        petal, rotation: angle)
+            }
+            circle(46, 0, -14, centre)
+            face(y: -12, spread: 11)
+        }
+    }
+
+    private var tulip: some View {
+        let stem = Color(red: 0.42, green: 0.76, blue: 0.46)
+        let petal = Color(red: 0.96, green: 0.42, blue: 0.48)
+        return ZStack {
+            capsule(9, 36, 0, 32, stem)
+            ellipse(20, 34, -18, 36, stem, rotation: -24)
+            ellipse(20, 34, 18, 36, stem, rotation: 24)
+            ellipse(19, 12, -16, 50, stem)
+            ellipse(19, 12, 16, 50, stem)
+            triangle(24, 26, -20, -34, petal, rotation: -12)
+            triangle(24, 30, 0, -38, petal)
+            triangle(24, 26, 20, -34, petal, rotation: 12)
+            ellipse(62, 62, 0, -8, petal)
+            ellipse(20, 44, -16, -10, Color(red: 0.98, green: 0.56, blue: 0.60))
+            face(y: -6, spread: 13)
+        }
+    }
+
+    private var hydrangea: some View {
+        let stem = Color(red: 0.42, green: 0.76, blue: 0.46)
+        let colors = [Color(red: 0.62, green: 0.72, blue: 0.98),
+                      Color(red: 0.76, green: 0.66, blue: 0.96),
+                      Color(red: 0.92, green: 0.70, blue: 0.90)]
+        return ZStack {
+            capsule(9, 34, 0, 34, stem)
+            ellipse(24, 14, -20, 40, stem, rotation: -26)
+            ellipse(24, 14, 20, 40, stem, rotation: 26)
+            ellipse(19, 12, -16, 50, stem)
+            ellipse(19, 12, 16, 50, stem)
+            ForEach(0..<14, id: \.self) { index in
+                let angle = Double(index) / 14 * 360
+                circle(25, CGFloat(sin(angle * .pi / 180)) * 27,
+                       -14 - CGFloat(cos(angle * .pi / 180)) * 27,
+                       colors[index % colors.count])
+            }
+            circle(44, 0, -14, Color(red: 0.94, green: 0.92, blue: 1.0))
+            face(y: -12, spread: 11)
+        }
+    }
+
+    private var lavender: some View {
+        let stem = Color(red: 0.42, green: 0.76, blue: 0.46)
+        let bud = Color(red: 0.66, green: 0.54, blue: 0.92)
+        let budLight = Color(red: 0.80, green: 0.70, blue: 0.98)
+        return ZStack {
+            capsule(9, 40, 0, 30, stem)
+            ellipse(24, 13, -19, 40, stem, rotation: -26)
+            ellipse(24, 13, 19, 40, stem, rotation: 26)
+            ellipse(19, 12, -16, 50, stem)
+            ellipse(19, 12, 16, 50, stem)
+            ForEach(0..<5, id: \.self) { row in
+                let y = -44 + CGFloat(row) * 13
+                let spread = 8 + CGFloat(row) * 4
+                circle(19, -spread, y, row.isMultiple(of: 2) ? bud : budLight)
+                circle(19, spread, y, row.isMultiple(of: 2) ? budLight : bud)
+                circle(19, 0, y - 4, bud)
+            }
+            circle(40, 0, 2, Color(red: 0.94, green: 0.90, blue: 1.0))
+            face(y: 4, spread: 10)
+        }
+    }
+
+    // Fruits
+
+    private func stemAndLeaf(y: CGFloat = -40) -> some View {
+        ZStack {
+            capsule(7, 20, 2, y, Color(red: 0.52, green: 0.38, blue: 0.24), rotation: 14)
+            ellipse(28, 15, 18, y - 4, Color(red: 0.42, green: 0.76, blue: 0.46), rotation: -22)
+        }
+    }
+
+    private func fruit(body: Color, dots: Bool = false) -> some View {
+        ZStack {
+            handsAndFeet(body)
+            stemAndLeaf()
+            ellipse(72, 76, 0, 4, body)
+            ellipse(18, 26, -20, -14, Color.white.opacity(0.35), rotation: -18)
+            if dots {
+                ForEach(Array([(-24, 18), (24, 22), (-8, 34), (12, 36), (28, -2), (-30, -4)].enumerated()), id: \.offset) { _, point in
+                    circle(4, CGFloat(point.0), CGFloat(point.1), Color.white.opacity(0.4))
+                }
+            }
+            face(y: 0)
+        }
+    }
+
+    private var strawberry: some View {
+        let body = Color(red: 0.96, green: 0.36, blue: 0.42)
+        let leaf = Color(red: 0.42, green: 0.76, blue: 0.46)
+        return ZStack {
+            handsAndFeet(body)
+            triangle(58, 52, 0, 26, body, rotation: 180)
+            ellipse(72, 62, 0, -6, body)
+            ForEach(Array([(-22, -16), (0, -22), (22, -16), (-28, 6), (28, 6), (-14, 18), (14, 18), (0, 32)].enumerated()), id: \.offset) { _, point in
+                ellipse(5, 7, CGFloat(point.0), CGFloat(point.1), Color(red: 1.0, green: 0.92, blue: 0.72))
+            }
+            triangle(26, 20, -22, -38, leaf, rotation: -24)
+            triangle(26, 22, 0, -42, leaf)
+            triangle(26, 20, 22, -38, leaf, rotation: 24)
+            capsule(7, 16, 0, -50, leaf)
+            face(y: -2)
+        }
+    }
+
+    private var peach: some View {
+        let body = Color(red: 0.99, green: 0.72, blue: 0.62)
+        return ZStack {
+            handsAndFeet(body)
+            stemAndLeaf()
+            ellipse(72, 76, 0, 4, body)
+            ellipse(34, 62, -16, 2, Color(red: 0.99, green: 0.82, blue: 0.68))
+            line(0, -30, -3, 26, Color(red: 0.94, green: 0.56, blue: 0.50), width: 3)
+            face(y: 2)
+        }
+    }
+
+    private var grapes: some View {
+        let grape = Color(red: 0.56, green: 0.42, blue: 0.86)
+        let grapeLight = Color(red: 0.70, green: 0.58, blue: 0.94)
+        return ZStack {
+            handsAndFeet(grape)
+            stemAndLeaf(y: -46)
+            ForEach(0..<4, id: \.self) { row in
+                let count = 4 - row
+                let y = -22 + CGFloat(row) * 21
+                ForEach(0..<count, id: \.self) { index in
+                    let x = (CGFloat(index) - CGFloat(count - 1) / 2) * 23
+                    circle(27, x, y, (row + index).isMultiple(of: 2) ? grape : grapeLight)
+                }
+            }
+            face(y: -6, spread: 13)
+        }
+    }
+
+    private var watermelon: some View {
+        let body = Color(red: 0.34, green: 0.74, blue: 0.44)
+        let stripe = Color(red: 0.20, green: 0.56, blue: 0.34)
+        return ZStack {
+            handsAndFeet(body)
+            stemAndLeaf()
+            ellipse(74, 78, 0, 4, body)
+            capsule(9, 66, -24, 4, stripe, rotation: 6)
+            capsule(9, 72, 0, 4, stripe)
+            capsule(9, 66, 24, 4, stripe, rotation: -6)
+            face(y: 0)
+        }
+    }
+
+    private var cherry: some View {
+        let body = Color(red: 0.92, green: 0.30, blue: 0.38)
+        return ZStack {
+            handsAndFeet(body)
+            line(16, -18, 30, -48, Color(red: 0.42, green: 0.66, blue: 0.40), width: 4)
+            line(-24, -2, 30, -48, Color(red: 0.42, green: 0.66, blue: 0.40), width: 4)
+            ellipse(30, 16, 30, -48, Color(red: 0.42, green: 0.76, blue: 0.46), rotation: -20)
+            circle(44, -26, 16, Color(red: 0.85, green: 0.26, blue: 0.34))
+            ellipse(13, 18, -34, 6, Color.white.opacity(0.4), rotation: -18)
+            circle(62, 14, 14, body)
+            ellipse(16, 22, -2, 0, Color.white.opacity(0.4), rotation: -18)
+            face(x: 14, y: 12, spread: 12)
+        }
+    }
+
+    private var lemon: some View {
+        let body = Color(red: 0.99, green: 0.86, blue: 0.32)
+        return ZStack {
+            handsAndFeet(body)
+            stemAndLeaf(y: -36)
+            ellipse(80, 64, 0, 6, body, rotation: -14)
+            circle(16, -38, 16, body)
+            circle(16, 38, -4, body)
+            ellipse(18, 24, -18, -8, Color.white.opacity(0.4), rotation: -20)
+            face(y: 4)
+        }
+    }
+
+    // Sky and weather
+
+    private var star: some View {
+        let body = Color(red: 0.99, green: 0.82, blue: 0.30)
+        return ZStack {
+            handsAndFeet(body, handY: 20, footY: 48)
+            CharacterStarShape().fill(body)
+                .frame(width: 92 * u, height: 92 * u)
+                .offset(y: -4 * u)
+            face(y: -2, spread: 12)
+        }
+    }
+
+    private var moon: some View {
+        let body = Color(red: 0.99, green: 0.86, blue: 0.42)
+        return ZStack {
+            handsAndFeet(body, handY: 22)
+            CharacterCrescentShape().fill(body, style: FillStyle(eoFill: true))
+                .frame(width: 78 * u, height: 92 * u)
+                .offset(y: -4 * u)
+            circle(11, -24, -26, Color(red: 0.96, green: 0.76, blue: 0.32))
+            circle(8, -30, 22, Color(red: 0.96, green: 0.76, blue: 0.32))
+            face(x: -14, y: -2, spread: 11)
+        }
+    }
+
+    private var sun: some View {
+        let body = Color(red: 0.99, green: 0.72, blue: 0.28)
+        return ZStack {
+            handsAndFeet(body, handY: 24)
+            ForEach(0..<12, id: \.self) { index in
+                let angle = Double(index) / 12 * 360
+                triangle(17, 24,
+                         CGFloat(sin(angle * .pi / 180)) * 40,
+                         -6 - CGFloat(cos(angle * .pi / 180)) * 40,
+                         body, rotation: angle)
+            }
+            circle(66, 0, -6, body)
+            circle(56, 0, -6, Color(red: 0.99, green: 0.82, blue: 0.42))
+            face(y: -8, spread: 13)
+        }
+    }
+
+    private var cloud: some View {
+        let body = Color(red: 0.96, green: 0.98, blue: 1.0)
+        let shade = Color(red: 0.82, green: 0.90, blue: 0.98)
+        return ZStack {
+            handsAndFeet(shade, handY: 26)
+            circle(44, -26, 6, body)
+            circle(54, 0, -12, body)
+            circle(44, 26, 6, body)
+            ellipse(82, 42, 0, 16, body)
+            ellipse(82, 20, 0, 28, shade.opacity(0.7))
+            face(y: 2)
+        }
+    }
+
+    private var snowman: some View {
+        return ZStack {
+            line(-30, 8, -48, -10, Color(red: 0.52, green: 0.38, blue: 0.24), width: 4.5)
+            line(30, 8, 48, -10, Color(red: 0.52, green: 0.38, blue: 0.24), width: 4.5)
+            ellipse(20, 12, -17, 50, Color(red: 0.88, green: 0.92, blue: 0.98))
+            ellipse(20, 12, 17, 50, Color(red: 0.88, green: 0.92, blue: 0.98))
+            ellipse(68, 56, 0, 26, .white)
+            circle(7, 0, 20, Color(red: 0.30, green: 0.30, blue: 0.36))
+            circle(7, 0, 34, Color(red: 0.30, green: 0.30, blue: 0.36))
+            circle(52, 0, -20, .white)
+            capsule(48, 13, 0, 2, Color(red: 0.94, green: 0.42, blue: 0.46))
+            capsule(14, 26, 18, 14, Color(red: 0.94, green: 0.42, blue: 0.46), rotation: 10)
+            face(y: -22, spread: 11, mouth: "carrot")
+        }
+    }
+
+    private var raindrop: some View {
+        let body = Color(red: 0.48, green: 0.76, blue: 0.98)
+        return ZStack {
+            handsAndFeet(body, handY: 24)
+            CharacterTeardropShape().fill(body)
+                .frame(width: 70 * u, height: 92 * u)
+                .offset(y: -2 * u)
+            ellipse(15, 24, -16, 8, Color.white.opacity(0.45), rotation: -16)
+            face(y: 10)
+        }
+    }
+
+    private var rainbow: some View {
+        let colors = [Color(red: 0.96, green: 0.44, blue: 0.46),
+                      Color(red: 0.99, green: 0.72, blue: 0.34),
+                      Color(red: 0.99, green: 0.88, blue: 0.36),
+                      Color(red: 0.50, green: 0.82, blue: 0.52),
+                      Color(red: 0.48, green: 0.72, blue: 0.98)]
+        return ZStack {
+            handsAndFeet(Color(red: 0.88, green: 0.92, blue: 0.98), handY: 30)
+            ForEach(0..<colors.count, id: \.self) { index in
+                let radius = 44 - CGFloat(index) * 8
+                Path { path in
+                    path.addArc(center: CGPoint(x: radius * u, y: radius * u),
+                                radius: radius * u,
+                                startAngle: .degrees(180), endAngle: .degrees(360),
+                                clockwise: false)
+                }
+                .stroke(colors[index], style: StrokeStyle(lineWidth: 8.5 * u, lineCap: .round))
+                .frame(width: radius * 2 * u, height: radius * 2 * u)
+                .offset(y: 18 * u)
+            }
+            circle(36, -30, 22, .white)
+            circle(36, 30, 22, .white)
+            ellipse(64, 40, 0, 26, .white)
+            face(y: 22, spread: 12)
+        }
+    }
+
+    private var snowflake: some View {
+        let body = Color(red: 0.72, green: 0.88, blue: 0.99)
+        return ZStack {
+            handsAndFeet(body, handY: 26)
+            ForEach(0..<6, id: \.self) { index in
+                let angle = Double(index) / 6 * 360
+                capsule(9, 52,
+                        CGFloat(sin(angle * .pi / 180)) * 24,
+                        -8 - CGFloat(cos(angle * .pi / 180)) * 24,
+                        body, rotation: angle)
+                circle(13, CGFloat(sin(angle * .pi / 180)) * 46,
+                       -8 - CGFloat(cos(angle * .pi / 180)) * 46, body)
+            }
+            circle(50, 0, -8, Color(red: 0.92, green: 0.97, blue: 1.0))
+            face(y: -10, spread: 11)
+        }
+    }
+
+    // Stationery
+
+    private var pencil: some View {
+        let body = Color(red: 0.99, green: 0.78, blue: 0.32)
+        return ZStack {
+            handsAndFeet(body, handY: 18)
+            triangle(44, 34, 0, -40, Color(red: 0.97, green: 0.86, blue: 0.66))
+            triangle(16, 16, 0, -47, Color(red: 0.32, green: 0.30, blue: 0.34))
+            roundedRect(44, 72, 7, 0, 8, body)
+            capsule(8, 66, -13, 8, Color(red: 0.96, green: 0.66, blue: 0.24))
+            capsule(8, 66, 13, 8, Color(red: 0.96, green: 0.66, blue: 0.24))
+            roundedRect(44, 15, 6, 0, 46, Color(red: 0.99, green: 0.70, blue: 0.78))
+            face(y: 4, spread: 11)
+        }
+    }
+
+    private var eraser: some View {
+        return ZStack {
+            handsAndFeet(Color(red: 0.62, green: 0.78, blue: 0.98), handY: 22)
+            roundedRect(74, 62, 14, 0, 4, .white)
+            roundedRect(74, 40, 12, 0, 16, Color(red: 0.48, green: 0.70, blue: 0.98))
+            roundedRect(74, 12, 6, 0, -2, Color(red: 0.99, green: 0.62, blue: 0.72))
+            face(y: 14, spread: 13)
+        }
+    }
+
+    private var notebook: some View {
+        return ZStack {
+            handsAndFeet(Color(red: 0.62, green: 0.84, blue: 0.72), handY: 20)
+            roundedRect(66, 82, 10, 0, 2, Color(red: 0.98, green: 0.99, blue: 0.97))
+            roundedRect(66, 24, 10, 0, -28, Color(red: 0.52, green: 0.80, blue: 0.66))
+            ForEach([-22, -11, 0, 11, 22], id: \.self) { x in
+                circle(9, CGFloat(x), -42, Color(red: 0.55, green: 0.58, blue: 0.64))
+            }
+            line(-22, 24, 22, 24, Color(red: 0.78, green: 0.86, blue: 0.92), width: 3.4)
+            line(-22, 34, 14, 34, Color(red: 0.78, green: 0.86, blue: 0.92), width: 3.4)
+            face(y: -2, spread: 12)
+        }
+    }
+
+    private var book: some View {
+        let cover = Color(red: 0.94, green: 0.50, blue: 0.52)
+        return ZStack {
+            handsAndFeet(cover, handY: 20)
+            roundedRect(68, 84, 9, 0, 2, cover)
+            roundedRect(10, 84, 5, 30, 2, Color(red: 0.99, green: 0.96, blue: 0.88))
+            capsule(7, 78, -26, 2, Color(red: 0.86, green: 0.38, blue: 0.42))
+            triangle(16, 22, 18, 42, Color(red: 0.99, green: 0.80, blue: 0.34), rotation: 180)
+            roundedRect(34, 22, 6, 0, -24, Color(red: 1.0, green: 0.94, blue: 0.82))
+            Image(systemName: "star.fill")
+                .font(.system(size: 14 * u, weight: .bold))
+                .foregroundStyle(Color(red: 0.99, green: 0.72, blue: 0.30))
+                .offset(y: -24 * u)
+            face(y: 8, spread: 12)
+        }
+    }
+
+    private var crayon: some View {
+        let body = Color(red: 0.56, green: 0.80, blue: 0.52)
+        return ZStack {
+            handsAndFeet(body, handY: 18)
+            triangle(40, 36, 0, -38, body)
+            roundedRect(42, 74, 8, 0, 10, body)
+            roundedRect(42, 34, 6, 0, 22, Color(red: 0.42, green: 0.70, blue: 0.42))
+            capsule(42, 7, 0, 6, Color(red: 0.98, green: 0.94, blue: 0.78))
+            capsule(42, 7, 0, 38, Color(red: 0.98, green: 0.94, blue: 0.78))
+            face(y: 18, spread: 11)
+        }
+    }
+
+    private var pencilCase: some View {
+        let body = Color(red: 0.72, green: 0.62, blue: 0.96)
+        return ZStack {
+            handsAndFeet(body, handY: 24)
+            roundedRect(82, 58, 20, 0, 8, body)
+            capsule(70, 7, 0, -12, Color(red: 0.58, green: 0.46, blue: 0.88))
+            circle(13, 30, -12, Color(red: 0.99, green: 0.82, blue: 0.34))
+            Image(systemName: "star.fill")
+                .font(.system(size: 13 * u, weight: .bold))
+                .foregroundStyle(Color.white.opacity(0.85))
+                .offset(x: -28 * u, y: 26 * u)
+            Image(systemName: "heart.fill")
+                .font(.system(size: 12 * u, weight: .bold))
+                .foregroundStyle(Color(red: 0.99, green: 0.72, blue: 0.82))
+                .offset(x: 28 * u, y: 28 * u)
+            face(y: 12, spread: 13)
+        }
+    }
+
+    // Nature
+
+    private var mushroom: some View {
+        let cap = Color(red: 0.94, green: 0.40, blue: 0.40)
+        let stem = Color(red: 0.99, green: 0.93, blue: 0.82)
+        return ZStack {
+            handsAndFeet(stem, handY: 26)
+            ellipse(52, 58, 0, 18, stem)
+            ellipse(86, 54, 0, -22, cap)
+            roundedRect(86, 22, 11, 0, -8, cap)
+            circle(15, -26, -30, .white)
+            circle(11, 4, -40, .white)
+            circle(13, 28, -26, .white)
+            circle(8, -6, -18, .white)
+            face(y: 14, spread: 12)
+        }
+    }
+
+    private var acorn: some View {
+        let body = Color(red: 0.92, green: 0.70, blue: 0.44)
+        let cap = Color(red: 0.58, green: 0.40, blue: 0.26)
+        return ZStack {
+            handsAndFeet(body, handY: 20)
+            triangle(52, 46, 0, 28, body, rotation: 180)
+            ellipse(64, 62, 0, 2, body)
+            ellipse(72, 36, 0, -28, cap)
+            capsule(8, 18, 4, -50, cap, rotation: 16)
+            ForEach([-24, -12, 0, 12, 24], id: \.self) { x in
+                circle(7, CGFloat(x), -26 - abs(CGFloat(x)) * 0.22, Color(red: 0.70, green: 0.52, blue: 0.36))
+            }
+            face(y: 6, spread: 13)
+        }
+    }
+
+    private var leaf: some View {
+        let body = Color(red: 0.46, green: 0.80, blue: 0.48)
+        return ZStack {
+            handsAndFeet(body, handY: 24)
+            CharacterLeafShape().fill(body)
+                .frame(width: 76 * u, height: 92 * u)
+                .rotationEffect(.degrees(14))
+                .offset(y: -4 * u)
+            line(-14, 34, 16, -38, Color(red: 0.32, green: 0.66, blue: 0.38), width: 3.4)
+            capsule(7, 20, -18, 46, Color(red: 0.52, green: 0.38, blue: 0.24), rotation: 28)
+            face(y: 2, spread: 13)
+        }
+    }
+
+    private var stone: some View {
+        let body = Color(red: 0.72, green: 0.74, blue: 0.78)
+        return ZStack {
+            handsAndFeet(body, handY: 26)
+            ellipse(78, 64, 0, 10, body)
+            ellipse(52, 40, -10, -8, Color(red: 0.82, green: 0.84, blue: 0.88))
+            ellipse(16, 10, -22, -16, Color.white.opacity(0.55), rotation: -18)
+            circle(6, 26, 26, Color(red: 0.60, green: 0.62, blue: 0.68))
+            circle(5, -30, 28, Color(red: 0.60, green: 0.62, blue: 0.68))
+            // A tiny sprout on top.
+            capsule(5, 16, 8, -30, Color(red: 0.42, green: 0.76, blue: 0.46), rotation: 10)
+            ellipse(18, 11, 0, -38, Color(red: 0.52, green: 0.84, blue: 0.52), rotation: -26)
+            ellipse(18, 11, 18, -40, Color(red: 0.46, green: 0.80, blue: 0.48), rotation: 26)
+            face(y: 8)
+        }
+    }
+
+    private var pinecone: some View {
+        let body = Color(red: 0.66, green: 0.46, blue: 0.30)
+        let scale = Color(red: 0.78, green: 0.58, blue: 0.38)
+        return ZStack {
+            handsAndFeet(body, handY: 22)
+            ellipse(62, 84, 0, 4, body)
+            ForEach(0..<5, id: \.self) { row in
+                let y = -30 + CGFloat(row) * 17
+                let spread = 12 + CGFloat(row) * 3
+                ellipse(24, 17, -spread, y, scale)
+                ellipse(24, 17, spread, y, scale)
+                ellipse(24, 17, 0, y + 7, scale)
+            }
+            capsule(8, 16, 0, -48, Color(red: 0.52, green: 0.38, blue: 0.24))
+            face(y: 4, spread: 12)
+        }
+    }
+
+    private var shell: some View {
+        let body = Color(red: 0.99, green: 0.78, blue: 0.76)
+        let ridge = Color(red: 0.96, green: 0.62, blue: 0.64)
+        return ZStack {
+            handsAndFeet(body, handY: 28)
+            ForEach(0..<7, id: \.self) { index in
+                let angle = -66 + Double(index) * 22
+                ellipse(30, 62,
+                        CGFloat(sin(angle * .pi / 180)) * 22,
+                        16 - CGFloat(cos(angle * .pi / 180)) * 22,
+                        body, rotation: angle)
+            }
+            ForEach(0..<7, id: \.self) { index in
+                let angle = -66 + Double(index) * 22
+                line(0, 34,
+                     CGFloat(sin(angle * .pi / 180)) * 40,
+                     16 - CGFloat(cos(angle * .pi / 180)) * 40,
+                     ridge, width: 3)
+            }
+            ellipse(34, 22, 0, 36, ridge)
+            face(y: 8, spread: 13)
+        }
+    }
+}
+
+// MARK: - Shapes
+
+struct CharacterTriangleShape: Shape {
+    func path(in rect: CGRect) -> Path {
+        var path = Path()
+        path.move(to: CGPoint(x: rect.midX, y: rect.minY))
+        path.addLine(to: CGPoint(x: rect.maxX, y: rect.maxY))
+        path.addLine(to: CGPoint(x: rect.minX, y: rect.maxY))
+        path.closeSubpath()
+        return path
+    }
+}
+
+struct CharacterStarShape: Shape {
+    func path(in rect: CGRect) -> Path {
+        var path = Path()
+        let center = CGPoint(x: rect.midX, y: rect.midY)
+        let outer = min(rect.width, rect.height) / 2
+        let inner = outer * 0.55
+        for index in 0..<10 {
+            let radius = index.isMultiple(of: 2) ? outer : inner
+            let angle = -Double.pi / 2 + Double(index) * .pi / 5
+            let point = CGPoint(x: center.x + CGFloat(cos(angle)) * radius,
+                                y: center.y + CGFloat(sin(angle)) * radius)
+            if index == 0 { path.move(to: point) } else { path.addLine(to: point) }
+        }
+        path.closeSubpath()
+        return path
+    }
+}
+
+struct CharacterCrescentShape: Shape {
+    func path(in rect: CGRect) -> Path {
+        var path = Path()
+        path.addEllipse(in: rect)
+        let cut = CGRect(x: rect.minX + rect.width * 0.38,
+                         y: rect.minY - rect.height * 0.06,
+                         width: rect.width * 0.92,
+                         height: rect.height * 1.02)
+        path.addEllipse(in: cut)
+        return path
+    }
+}
+
+struct CharacterTeardropShape: Shape {
+    func path(in rect: CGRect) -> Path {
+        var path = Path()
+        path.move(to: CGPoint(x: rect.midX, y: rect.minY))
+        path.addCurve(to: CGPoint(x: rect.maxX, y: rect.minY + rect.height * 0.68),
+                      control1: CGPoint(x: rect.midX + rect.width * 0.10, y: rect.minY + rect.height * 0.34),
+                      control2: CGPoint(x: rect.maxX, y: rect.minY + rect.height * 0.48))
+        path.addArc(center: CGPoint(x: rect.midX, y: rect.minY + rect.height * 0.68),
+                    radius: rect.width / 2,
+                    startAngle: .degrees(0), endAngle: .degrees(180),
+                    clockwise: false)
+        path.addCurve(to: CGPoint(x: rect.midX, y: rect.minY),
+                      control1: CGPoint(x: rect.minX, y: rect.minY + rect.height * 0.48),
+                      control2: CGPoint(x: rect.midX - rect.width * 0.10, y: rect.minY + rect.height * 0.34))
+        path.closeSubpath()
+        return path
+    }
+}
+
+struct CharacterLeafShape: Shape {
+    func path(in rect: CGRect) -> Path {
+        var path = Path()
+        path.move(to: CGPoint(x: rect.midX, y: rect.minY))
+        path.addCurve(to: CGPoint(x: rect.midX, y: rect.maxY),
+                      control1: CGPoint(x: rect.maxX, y: rect.minY + rect.height * 0.30),
+                      control2: CGPoint(x: rect.maxX, y: rect.minY + rect.height * 0.72))
+        path.addCurve(to: CGPoint(x: rect.midX, y: rect.minY),
+                      control1: CGPoint(x: rect.minX, y: rect.minY + rect.height * 0.72),
+                      control2: CGPoint(x: rect.minX, y: rect.minY + rect.height * 0.30))
+        path.closeSubpath()
+        return path
+    }
+}

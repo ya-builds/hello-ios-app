@@ -1256,73 +1256,14 @@ struct WidgetCharacterFace: View {
     var size: CGFloat = 56
     var accent: Color = .pink
 
-    private var bodyColor: Color {
-        switch characterID {
-        case "cat": return Color(red: 0.98, green: 0.72, blue: 0.42)
-        case "rabbit", "sheep": return Color(red: 0.98, green: 0.94, blue: 0.92)
-        case "penguin": return Color(red: 0.30, green: 0.36, blue: 0.48)
-        case "bird": return Color(red: 0.55, green: 0.80, blue: 0.95)
-        case "panda": return .white
-        case "hamster": return Color(red: 0.96, green: 0.80, blue: 0.58)
-        case "frog": return Color(red: 0.55, green: 0.82, blue: 0.55)
-        default: return Color(red: 0.78, green: 0.55, blue: 0.36)
-        }
-    }
-
     var body: some View {
-        ZStack {
-            // Ears
-            Circle().fill(bodyColor)
-                .frame(width: size * 0.34, height: size * 0.34)
-                .offset(x: -size * 0.30, y: -size * 0.32)
-            Circle().fill(bodyColor)
-                .frame(width: size * 0.34, height: size * 0.34)
-                .offset(x: size * 0.30, y: -size * 0.32)
-            Circle().fill(Color.pink.opacity(0.65))
-                .frame(width: size * 0.16, height: size * 0.16)
-                .offset(x: -size * 0.30, y: -size * 0.32)
-            Circle().fill(Color.pink.opacity(0.65))
-                .frame(width: size * 0.16, height: size * 0.16)
-                .offset(x: size * 0.30, y: -size * 0.32)
-            // Head
-            Ellipse().fill(bodyColor)
-                .frame(width: size * 0.92, height: size * 0.82)
-            Ellipse().fill(Color.white.opacity(0.92))
-                .frame(width: size * 0.46, height: size * 0.34)
-                .offset(y: size * 0.16)
-            // Eyes
-            if sleeping {
-                Capsule().fill(Color.brown)
-                    .frame(width: size * 0.14, height: 2.5)
-                    .offset(x: -size * 0.18, y: -size * 0.06)
-                Capsule().fill(Color.brown)
-                    .frame(width: size * 0.14, height: 2.5)
-                    .offset(x: size * 0.18, y: -size * 0.06)
-                Text("Zzz")
-                    .font(.system(size: size * 0.26, weight: .bold))
-                    .foregroundStyle(accent)
-                    .offset(x: size * 0.48, y: -size * 0.42)
-            } else {
-                Circle().fill(Color.brown)
-                    .frame(width: size * 0.09, height: size * 0.11)
-                    .offset(x: -size * 0.18, y: -size * 0.06)
-                Circle().fill(Color.brown)
-                    .frame(width: size * 0.09, height: size * 0.11)
-                    .offset(x: size * 0.18, y: -size * 0.06)
-            }
-            // Nose and cheeks
-            Ellipse().fill(Color.brown)
-                .frame(width: size * 0.14, height: size * 0.10)
-                .offset(y: size * 0.10)
-            Circle().fill(Color.pink.opacity(0.55))
-                .frame(width: size * 0.18, height: size * 0.13)
-                .offset(x: -size * 0.32, y: size * 0.14)
-            Circle().fill(Color.pink.opacity(0.55))
-                .frame(width: size * 0.18, height: size * 0.13)
-                .offset(x: size * 0.32, y: size * 0.14)
-        }
-        .frame(width: size * 1.12, height: size * 1.08)
-        .accessibilityHidden(true)
+        // The shared figure, so every character (including the
+        // flower / fruit / sky / stationery / nature families)
+        // looks the same in widgets and Live Activities as in
+        // the app.
+        CharacterFigureView(character: characterID, size: size, sleeping: sleeping)
+            .frame(width: size * 1.12, height: size * 1.1)
+            .accessibilityHidden(true)
     }
 }
 

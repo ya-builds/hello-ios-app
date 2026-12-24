@@ -2341,17 +2341,7 @@ struct ContentView: View {
 
 
     private var defaultCharacterName: String {
-        switch characterRaw {
-        case "cat": return "ねこ"
-        case "rabbit": return "うさぎ"
-        case "penguin": return "ペンギン"
-        case "bird": return "ことり"
-        case "panda": return "ぱんだ"
-        case "hamster": return "はむすたー"
-        case "sheep": return "ひつじ"
-        case "frog": return "かえる"
-        default: return "くま"
-        }
+        CharacterCatalog.name(for: characterRaw)
     }
     private var characterName: String {
         if let data = characterNamesRaw.data(using: .utf8),
@@ -2372,9 +2362,20 @@ struct ContentView: View {
     private var characterSymbol: String {
         switch characterRaw {
         case "bird": return "bird.fill"
-        case "penguin": return "snowflake"
-        case "frog": return "leaf.fill"
-        case "sheep": return "cloud.fill"
+        case "penguin", "snowflake": return "snowflake"
+        case "frog", "leaf": return "leaf.fill"
+        case "sheep", "cloud": return "cloud.fill"
+        case "sakura", "cosmos", "hydrangea", "lavender", "dandelion": return "camera.macro"
+        case "sunflower", "sun": return "sun.max.fill"
+        case "star": return "star.fill"
+        case "moon": return "moon.fill"
+        case "raindrop": return "drop.fill"
+        case "rainbow": return "rainbow"
+        case "pencil", "crayon": return "pencil"
+        case "eraser": return "eraser.fill"
+        case "notebook", "book": return "book.fill"
+        case "pencilCase": return "pencilcase.fill"
+        case "apple", "strawberry", "mikan", "peach", "grapes", "watermelon", "cherry", "lemon": return "apple.logo"
         default: return "pawprint.fill"
         }
     }
@@ -3704,9 +3705,9 @@ struct ContentView: View {
                 Text("済み1件で1、全部済みで追加2")
                     .font(.caption).foregroundStyle(.secondary)
             }
-            SeasonalThemeSettingsSection(points: rewardPoints) { publishWidgetSnapshot() }
+            SeasonalThemeSettingsSection(points: rewardPoints, stampProgress: headerRoomProgress) { publishWidgetSnapshot() }
                 .seasonalDisclosure
-            SeasonalThemeSettingsSection(points: rewardPoints) { publishWidgetSnapshot() }
+            SeasonalThemeSettingsSection(points: rewardPoints, stampProgress: headerRoomProgress) { publishWidgetSnapshot() }
                 .specialBackgroundDisclosure
             DisclosureGroup("アイコン") { iconMenuRow }
             DisclosureGroup("テーマカラー") { themeColorMenuRow }
@@ -3786,19 +3787,20 @@ struct ContentView: View {
     private var themeColorMenuRow: some View {
         Menu {
             ForEach(Self.themeColorOptions, id: \.id) { option in
-                let unlocked = headerRoomProgress >= option.requiredStamps
+                let unlocked = option.isFree
+                    || headerRoomProgress >= StampPrices.themeColor
                     || rewardPoints.isPointUnlocked("themeColor:\(option.id)")
                     || themeColorRaw == option.id
                 Button {
                     if unlocked { themeColorRaw = option.id }
-                    else if rewardPoints.buy(id: "themeColor:\(option.id)", price: PointPrices.smallItem) {
+                    else if rewardPoints.buy(id: "themeColor:\(option.id)", price: PointPrices.themeColor) {
                         themeColorRaw = option.id
                     }
                 } label: {
-                    Label(unlocked ? shortOptionTitle(option.title) : "\(shortOptionTitle(option.title))（\(PointPrices.smallItem)ポイント／スタンプ\(option.requiredStamps)個で解放）",
+                    Label(unlocked ? shortOptionTitle(option.title) : "\(shortOptionTitle(option.title))（\(PointPrices.themeColor)ポイント／スタンプ\(StampPrices.themeColor)個で解放）",
                           systemImage: themeColorRaw == option.id ? "checkmark" : (unlocked ? "circle.fill" : "lock.fill"))
                 }
-                .disabled(!unlocked && rewardPoints.balance < PointPrices.smallItem)
+                .disabled(!unlocked && rewardPoints.balance < PointPrices.themeColor)
                 .tint(themeColor(for: option.id))
             }
         } label: {
@@ -3817,7 +3819,8 @@ struct ContentView: View {
     private var fontMenuRow: some View {
         Menu {
             ForEach(Self.fontOptions, id: \.id) { option in
-                let unlocked = headerRoomProgress >= option.requiredStamps
+                let unlocked = option.isFree
+                    || headerRoomProgress >= StampPrices.smallItem
                     || rewardPoints.isPointUnlocked("font:\(option.id)")
                     || fontStyleRaw == option.id
                 Button {
@@ -3826,7 +3829,7 @@ struct ContentView: View {
                         fontStyleRaw = option.id
                     }
                 } label: {
-                    Label(unlocked ? shortOptionTitle(option.title) : "\(shortOptionTitle(option.title))（\(PointPrices.smallItem)ポイント／スタンプ\(option.requiredStamps)個で解放）",
+                    Label(unlocked ? shortOptionTitle(option.title) : "\(shortOptionTitle(option.title))（\(PointPrices.smallItem)ポイント／スタンプ\(StampPrices.smallItem)個で解放）",
                           systemImage: fontStyleRaw == option.id ? "checkmark" : (unlocked ? "textformat" : "lock.fill"))
                 }
                 .disabled(!unlocked && rewardPoints.balance < PointPrices.smallItem)
@@ -3848,7 +3851,8 @@ struct ContentView: View {
         return Menu {
             ForEach(Self.iconOptions, id: \.title) { option in
                 let isSelected = UIApplication.shared.alternateIconName == option.iconName
-                let unlocked = headerRoomProgress >= option.requiredStamps
+                let unlocked = option.isFree
+                    || headerRoomProgress >= StampPrices.icon
                     || (option.iconName.map { rewardPoints.isPointUnlocked("icon:\($0)") } ?? true)
                     || isSelected
                 Button {
@@ -3860,7 +3864,7 @@ struct ContentView: View {
                 } label: {
                     HStack(spacing: 8) {
                         IconPreviewView(iconName: option.iconName, size: 24, locked: !unlocked)
-                        Text(unlocked ? option.title : "\(option.title)（\(PointPrices.icon)ポイント／スタンプ\(option.requiredStamps)個で解放）")
+                        Text(unlocked ? option.title : "\(option.title)（\(PointPrices.icon)ポイント／スタンプ\(StampPrices.icon)個で解放）")
                         if isSelected { Image(systemName: "checkmark") }
                         else if !unlocked { Image(systemName: "lock.fill") }
                     }
@@ -4802,43 +4806,20 @@ struct ContentView: View {
                     DisclosureGroup {
                     HStack(spacing: 8) {
                         TextField("名前", text: $bearNameText)
-                        Button("保存") {
+                        Button("名前を保存") {
                             let name = bearNameText.trimmingCharacters(in: .whitespacesAndNewlines)
                             if !name.isEmpty { setCharacterName(name) }
                         }
                     }
-                    ForEach(Self.characterOptions, id: \.id) { option in
-                        let unlocked = headerRoomProgress >= option.requiredStamps
-                            || rewardPoints.isPointUnlocked("character:\(option.id)")
-                            || characterRaw == option.id
-                        Button {
-                            if unlocked {
-                                characterRaw = option.id
-                                bearNameText = characterName
-                            } else if rewardPoints.buy(id: "character:\(option.id)", price: PointPrices.character) {
-                                characterRaw = option.id
-                                bearNameText = characterName
-                            }
-                            publishWidgetSnapshot()
-                        } label: {
-                            HStack(spacing: 12) {
-                                CharacterPortrait(themeColor: themeColor, happy: true, accessory: "none", character: option.id, size: 44)
-                                    .grayscale(unlocked ? 0 : 1)
-                                    .opacity(unlocked ? 1 : 0.35)
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(unlocked ? option.name : "？？？").foregroundStyle(.primary)
-                                    Text(unlocked ? (characterRaw == option.id ? "選択中" : "解放済み") : "\(PointPrices.character)ポイント／スタンプ\(option.requiredStamps)個で解放（今\(rewardPoints.balance)ポイント）")
-                                        .font(.caption).foregroundStyle(.secondary)
-                                }
-                                Spacer()
-                                if characterRaw == option.id {
-                                    Image(systemName: "checkmark.circle.fill").foregroundStyle(themeColor)
-                                } else if !unlocked {
-                                    Image(systemName: "lock.fill").foregroundStyle(.secondary)
-                                }
+                    Text("解放前でも姿が見えます。解放はどれも\(PointPrices.character)ポイント／スタンプ\(StampPrices.character)個で、系統ごとに1体は最初から選べます（今\(rewardPoints.balance)ポイント）。")
+                        .font(.caption).foregroundStyle(.secondary)
+                    ForEach(CharacterCatalog.groups) { group in
+                        Text(group.title).font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                        LazyVGrid(columns: [GridItem(.adaptive(minimum: 72), spacing: 8)], spacing: 10) {
+                            ForEach(group.entries) { option in
+                                characterCell(option)
                             }
                         }
-                        .disabled(!unlocked && rewardPoints.balance < PointPrices.character)
                     }
                     } label: {
                         HStack {
@@ -4849,7 +4830,7 @@ struct ContentView: View {
                     }
                     DisclosureGroup {
                         ForEach(Self.accessoryOptions, id: \.id) { option in
-                            unlockRow(id: "accessory:\(option.id)", title: shortOptionTitle(option.title), requiredStamps: option.requiredStamps, isSelected: bearAccessory == option.id) {
+                            unlockRow(id: "accessory:\(option.id)", title: shortOptionTitle(option.title), isFree: option.isFree, isSelected: bearAccessory == option.id, previewSymbol: accessorySymbol(option.id)) {
                                 bearAccessory = option.id
                             }
                         }
@@ -4862,7 +4843,7 @@ struct ContentView: View {
                     }
                     DisclosureGroup {
                         ForEach(Self.scarfColorOptions, id: \.id) { option in
-                            unlockRow(id: "scarf:\(option.id)", title: shortOptionTitle(option.title), requiredStamps: option.requiredStamps, isSelected: bearScarfColorRaw == option.id) {
+                            unlockRow(id: "scarf:\(option.id)", title: shortOptionTitle(option.title), isFree: option.isFree, isSelected: bearScarfColorRaw == option.id, previewColor: scarfColor(for: option.id)) {
                                 bearScarfColorRaw = option.id
                             }
                         }
@@ -4881,13 +4862,90 @@ struct ContentView: View {
         }
     }
 
-    /// Cosmetic options unlock gradually with stamps (same count as room
-    /// decorations). The currently selected option always stays usable.
-    private func unlockRow(id: String, title: String, requiredStamps: Int, isSelected: Bool, action: @escaping () -> Void) -> some View {
-        UnlockRowView(title: title, requiredStamps: requiredStamps, currentStamps: headerRoomProgress,
+    /// One character in the grouped grid. Locked characters are
+    /// shown in full colour so the choice is visible before
+    /// unlocking; only selecting (or buying) is gated.
+    private func characterCell(_ option: CharacterCatalog.Entry) -> some View {
+        let unlocked = option.isFree
+            || headerRoomProgress >= StampPrices.character
+            || rewardPoints.isPointUnlocked("character:\(option.id)")
+            || characterRaw == option.id
+        return Button {
+            if unlocked {
+                characterRaw = option.id
+                bearNameText = characterName
+            } else if rewardPoints.buy(id: "character:\(option.id)", price: PointPrices.character) {
+                characterRaw = option.id
+                bearNameText = characterName
+            }
+            publishWidgetSnapshot()
+        } label: {
+            VStack(spacing: 3) {
+                ZStack(alignment: .topTrailing) {
+                    CharacterPortrait(themeColor: themeColor, happy: true, accessory: "none", character: option.id, size: 54)
+                    if characterRaw == option.id {
+                        Image(systemName: "checkmark.circle.fill").foregroundStyle(themeColor)
+                    } else if !unlocked {
+                        Image(systemName: "lock.fill")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                Text(option.name).font(.caption).foregroundStyle(.primary).lineLimit(1)
+                Text(characterRaw == option.id ? "選択中"
+                     : unlocked ? (option.isFree ? "最初から選べます" : "解放済み")
+                     : "\(PointPrices.character)ポイント")
+                    .font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 6)
+            .background(Color.secondary.opacity(characterRaw == option.id ? 0.16 : 0.06),
+                        in: RoundedRectangle(cornerRadius: 12))
+        }
+        .buttonStyle(.plain)
+        .disabled(!unlocked && rewardPoints.balance < PointPrices.character)
+        .accessibilityLabel(unlocked ? option.name
+                            : "\(option.name)、未解放、\(PointPrices.character)ポイント／スタンプ\(StampPrices.character)個で解放")
+    }
+
+    private func accessorySymbol(_ id: String) -> String {
+        switch id {
+        case "flower": return "camera.macro"
+        case "hat": return "graduationcap.fill"
+        case "ribbon": return "bowtie"
+        case "scarf": return "wind"
+        case "starPin": return "star.fill"
+        case "glasses": return "eyeglasses"
+        case "bag": return "handbag.fill"
+        case "flowerCrown": return "crown.fill"
+        case "none": return "slash.circle"
+        default: return "leaf.fill"
+        }
+    }
+
+    private func scarfColor(for id: String) -> Color {
+        switch id {
+        case "red": return .red
+        case "pink": return .pink
+        case "blue": return .blue
+        case "yellow": return .yellow
+        case "lavender": return Color(red: 0.72, green: 0.62, blue: 0.95)
+        case "mint": return Color(red: 0.45, green: 0.85, blue: 0.70)
+        case "strawberry": return Color(red: 0.98, green: 0.62, blue: 0.72)
+        default: return themeColor
+        }
+    }
+
+    /// Cosmetic options unlock at the shared price for their kind.
+    /// The currently selected option always stays usable.
+    private func unlockRow(id: String, title: String, isFree: Bool, isSelected: Bool,
+                           previewSymbol: String? = nil, previewColor: Color? = nil,
+                           action: @escaping () -> Void) -> some View {
+        UnlockRowView(title: title, requiredStamps: StampPrices.smallItem, currentStamps: headerRoomProgress,
                       isSelected: isSelected, themeColor: themeColor,
                       pointPrice: PointPrices.smallItem, pointBalance: rewardPoints.balance,
-                      isPointUnlocked: rewardPoints.isPointUnlocked(id),
+                      isPointUnlocked: isFree || rewardPoints.isPointUnlocked(id),
+                      previewSymbol: previewSymbol, previewColor: previewColor,
                       action: action,
                       onBuy: {
                           if rewardPoints.buy(id: id, price: PointPrices.smallItem) {
@@ -4897,81 +4955,74 @@ struct ContentView: View {
                       })
     }
 
-    static let accessoryOptions: [(id: String, title: String, requiredStamps: Int)] = [
-        ("season", "小物：季節に合わせる", 0),
-        ("flower", "小物：花", 3),
-        ("hat", "小物：帽子", 7),
-        ("ribbon", "小物：リボン", 10),
-        ("scarf", "小物：マフラー", 14),
-        ("starPin", "小物：ほしピン", 17),
-        ("glasses", "小物：まるメガネ", 24),
-        ("bag", "小物：ミニバッグ", 31),
-        ("flowerCrown", "小物：花かんむり", 38),
-        ("none", "小物：なし", 0)
+    // Unlock prices live in PointPrices / StampPrices, shared by
+    // every item in a kind; these lists only say which options
+    // are free from the start.
+    static let accessoryOptions: [(id: String, title: String, isFree: Bool)] = [
+        ("season", "小物：季節に合わせる", true),
+        ("flower", "小物：花", false),
+        ("hat", "小物：帽子", false),
+        ("ribbon", "小物：リボン", false),
+        ("scarf", "小物：マフラー", false),
+        ("starPin", "小物：ほしピン", false),
+        ("glasses", "小物：まるメガネ", false),
+        ("bag", "小物：ミニバッグ", false),
+        ("flowerCrown", "小物：花かんむり", false),
+        ("none", "小物：なし", true)
     ]
-    static let scarfColorOptions: [(id: String, title: String, requiredStamps: Int)] = [
-        ("theme", "マフラー色：テーマカラー", 0),
-        ("red", "マフラー色：赤", 0),
-        ("pink", "マフラー色：ピンク", 3),
-        ("blue", "マフラー色：青", 7),
-        ("yellow", "マフラー色：黄色", 14),
-        ("lavender", "マフラー色：ラベンダー", 21),
-        ("mint", "マフラー色：ミント", 28),
-        ("strawberry", "マフラー色：いちごミルク", 35)
+    static let scarfColorOptions: [(id: String, title: String, isFree: Bool)] = [
+        ("theme", "マフラー色：テーマカラー", true),
+        ("red", "マフラー色：赤", true),
+        ("pink", "マフラー色：ピンク", false),
+        ("blue", "マフラー色：青", false),
+        ("yellow", "マフラー色：黄色", false),
+        ("lavender", "マフラー色：ラベンダー", false),
+        ("mint", "マフラー色：ミント", false),
+        ("strawberry", "マフラー色：いちごミルク", false)
     ]
-    static let themeColorOptions: [(id: String, title: String, requiredStamps: Int)] = [
-        ("teal", "テーマカラー：ティール", 0),
-        ("pink", "テーマカラー：ピンク", 3),
-        ("orange", "テーマカラー：オレンジ", 5),
-        ("blue", "テーマカラー：ブルー", 7),
-        ("green", "テーマカラー：グリーン", 10),
-        ("purple", "テーマカラー：パープル", 14),
-        ("pastelPink", "テーマカラー：パステルピンク", 14),
-        ("mint", "テーマカラー：ミント", 17),
-        ("lavender", "テーマカラー：ラベンダー", 21),
-        ("pastelYellow", "テーマカラー：パステルイエロー", 21),
-        ("strawberry", "テーマカラー：いちご", 24),
-        ("skySoda", "テーマカラー：そらソーダ", 28),
-        ("cocoa", "テーマカラー：ココア", 35),
-        ("grapeSoda", "テーマカラー：ぶどうソーダ", 42)
+    static let themeColorOptions: [(id: String, title: String, isFree: Bool)] = [
+        ("teal", "テーマカラー：ティール", true),
+        ("pink", "テーマカラー：ピンク", false),
+        ("orange", "テーマカラー：オレンジ", false),
+        ("blue", "テーマカラー：ブルー", false),
+        ("green", "テーマカラー：グリーン", false),
+        ("purple", "テーマカラー：パープル", false),
+        ("pastelPink", "テーマカラー：パステルピンク", false),
+        ("mint", "テーマカラー：ミント", false),
+        ("lavender", "テーマカラー：ラベンダー", false),
+        ("pastelYellow", "テーマカラー：パステルイエロー", false),
+        ("strawberry", "テーマカラー：いちご", false),
+        ("skySoda", "テーマカラー：そらソーダ", false),
+        ("cocoa", "テーマカラー：ココア", false),
+        ("grapeSoda", "テーマカラー：ぶどうソーダ", false)
     ]
-    static let iconOptions: [(iconName: String?, title: String, requiredStamps: Int)] = [
-        (nil, "ちゃくま", 0),
-        ("CalendarBookmarkIcon", "カレンダー、しおり、チェック", 0),
-        ("WideBookmarkCheckIcon", "横幅いっぱいのしおりとチェック", 0),
-        ("PawIcon", "足跡だけ", 3),
-        ("ProgressCheckIcon", "進み具合の輪とチェック", 5),
-        ("ProgressCheckWhiteNavyIcon", "進み具合の輪とチェック（白・紺）", 5),
-        ("ProgressCheckWhiteBlueGrayIcon", "進み具合の輪とチェック（白・青みグレー）", 5),
-        ("ProgressCheckWhiteTealIcon", "進み具合の輪とチェック（白・深緑）", 5),
-        ("BookStarIcon", "本と星", 7),
-        ("CheckIcon", "チェックマーク", 10),
-        ("WhiteBear", "しろくま", 10),
-        ("FlatCalendarBookmarkIcon", "平らなカレンダー、しおり、チェック", 12),
-        ("MaiIcon", "「毎」の文字", 14),
-        ("HeartPawIcon", "ハート肉球", 17),
-        ("GreenCalendarBookmarkIcon", "深緑のカレンダーとオレンジのしおり", 21),
-        ("RibbonStarIcon", "リボン星", 24),
-        ("PuddingIcon", "プリン", 35)
+    static let iconOptions: [(iconName: String?, title: String, isFree: Bool)] = [
+        (nil, "ちゃくま", true),
+        ("CalendarBookmarkIcon", "カレンダー、しおり、チェック", true),
+        ("WideBookmarkCheckIcon", "横幅いっぱいのしおりとチェック", true),
+        ("PawIcon", "足跡だけ", false),
+        ("ProgressCheckIcon", "進み具合の輪とチェック", false),
+        ("ProgressCheckWhiteNavyIcon", "進み具合の輪とチェック（白・紺）", false),
+        ("ProgressCheckWhiteBlueGrayIcon", "進み具合の輪とチェック（白・青みグレー）", false),
+        ("ProgressCheckWhiteTealIcon", "進み具合の輪とチェック（白・深緑）", false),
+        ("BookStarIcon", "本と星", false),
+        ("CheckIcon", "チェックマーク", false),
+        ("WhiteBear", "しろくま", false),
+        ("FlatCalendarBookmarkIcon", "平らなカレンダー、しおり、チェック", false),
+        ("MaiIcon", "「毎」の文字", false),
+        ("HeartPawIcon", "ハート肉球", false),
+        ("GreenCalendarBookmarkIcon", "深緑のカレンダーとオレンジのしおり", false),
+        ("RibbonStarIcon", "リボン星", false),
+        ("PuddingIcon", "プリン", false)
     ]
-    static let fontOptions: [(id: String, title: String, requiredStamps: Int)] = [
-        ("standard", "フォント：標準", 0),
-        ("rounded", "フォント：丸ゴシック風", 7),
-        ("serif", "フォント：明朝風", 14),
-        ("soft", "フォント：やさしい丸文字", 24)
+    static let fontOptions: [(id: String, title: String, isFree: Bool)] = [
+        ("standard", "フォント：標準", true),
+        ("rounded", "フォント：丸ゴシック風", false),
+        ("serif", "フォント：明朝風", false),
+        ("soft", "フォント：やさしい丸文字", false)
     ]
 
-    static let characterOptions: [(id: String, name: String, requiredStamps: Int)] = [
-        ("bear", "くま", 0),
-        ("cat", "ねこ", 3),
-        ("rabbit", "うさぎ", 7),
-        ("penguin", "ペンギン", 14),
-        ("bird", "ことり", 21),
-        ("panda", "ぱんだ", 28),
-        ("hamster", "はむすたー", 35),
-        ("sheep", "ひつじ", 42),
-        ("frog", "かえる", 49)
-    ]
+    static var characterOptions: [CharacterCatalog.Entry] { CharacterCatalog.all }
 
     private var bearDailyPhrase: String {
         let phrases = ["今日もちょっとずつ。", "一歩で十分だよ。", "焦らなくて大丈夫。", "始めたら半分進んだ気分。", "休む日も大事だよ。", "昨日の自分より少しだけ。", "できるところからいこう。"]
@@ -5013,7 +5064,52 @@ struct ContentView: View {
         decodeUnlockIDs(unseenUnlockIDsRaw)
     }
 
+    /// Pre-6.93 stamp thresholds, kept only so items that were
+    /// already open under them are recorded as unlocked when the
+    /// prices were unified. New unlocks use StampPrices.
+    private static let legacyStampThresholds: [(id: String, stamps: Int)] = [
+        ("character:cat", 3), ("character:rabbit", 7), ("character:penguin", 14),
+        ("character:bird", 21), ("character:panda", 28), ("character:hamster", 35),
+        ("character:sheep", 42), ("character:frog", 49),
+        ("accessory:flower", 3), ("accessory:hat", 7), ("accessory:ribbon", 10),
+        ("accessory:scarf", 14), ("accessory:starPin", 17), ("accessory:glasses", 24),
+        ("accessory:bag", 31), ("accessory:flowerCrown", 38),
+        ("scarf:pink", 3), ("scarf:blue", 7), ("scarf:yellow", 14),
+        ("scarf:lavender", 21), ("scarf:mint", 28), ("scarf:strawberry", 35),
+        ("themeColor:pink", 3), ("themeColor:orange", 5), ("themeColor:blue", 7),
+        ("themeColor:green", 10), ("themeColor:purple", 14), ("themeColor:pastelPink", 14),
+        ("themeColor:mint", 17), ("themeColor:lavender", 21), ("themeColor:pastelYellow", 21),
+        ("themeColor:strawberry", 24), ("themeColor:skySoda", 28), ("themeColor:cocoa", 35),
+        ("themeColor:grapeSoda", 42),
+        ("font:rounded", 7), ("font:serif", 14), ("font:soft", 24),
+        ("icon:PawIcon", 3), ("icon:ProgressCheckIcon", 5),
+        ("icon:ProgressCheckWhiteNavyIcon", 5), ("icon:ProgressCheckWhiteBlueGrayIcon", 5),
+        ("icon:ProgressCheckWhiteTealIcon", 5), ("icon:BookStarIcon", 7),
+        ("icon:CheckIcon", 10), ("icon:WhiteBear", 10),
+        ("icon:FlatCalendarBookmarkIcon", 12), ("icon:MaiIcon", 14),
+        ("icon:HeartPawIcon", 17), ("icon:GreenCalendarBookmarkIcon", 21),
+        ("icon:RibbonStarIcon", 24), ("icon:PuddingIcon", 35)
+    ]
+
+    private func migrateLegacyStampUnlocks() {
+        guard rewardPoints.unlockPriceVersion < 1 else { return }
+        var ids = Self.legacyStampThresholds
+            .filter { headerRoomProgress >= $0.stamps }
+            .map(\.id)
+        // Whatever is currently selected stays selectable.
+        ids.append("character:\(characterRaw)")
+        ids.append("accessory:\(bearAccessory)")
+        ids.append("scarf:\(bearScarfColorRaw)")
+        ids.append("themeColor:\(themeColorRaw)")
+        ids.append("font:\(fontStyleRaw)")
+        if let iconName = UIApplication.shared.alternateIconName {
+            ids.append("icon:\(iconName)")
+        }
+        rewardPoints.recordLegacyStampUnlocks(ids)
+    }
+
     private func refreshUnlockNotice() {
+        migrateLegacyStampUnlocks()
         let unlocked = UnlockCatalog.items.filter { headerRoomProgress >= $0.requiredStamps }
         if seenUnlockIDsRaw.isEmpty {
             // Existing rewards are treated as already seen on first launch after
@@ -8051,6 +8147,7 @@ extension URL: @retroactive Identifiable { public var id: String { absoluteStrin
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("6.93", ["キャラクターを追加しました。"]),
         ("6.92", ["テーマの表示を見直しました。"]),
         ("6.91", ["設定画面を見直しました。"]),
         ("6.90", ["ウィジェットの文字サイズを設定できるようにしました。"]),
@@ -8219,8 +8316,8 @@ struct IconPreviewView: View {
         .frame(width: size, height: size)
         .background(Color(red: 0.73, green: 0.90, blue: 0.86))
         .clipShape(RoundedRectangle(cornerRadius: size * 0.22))
-        .opacity(locked ? 0.35 : 1)
-        .grayscale(locked ? 1 : 0)
+        // Locked icons stay in full colour so the preview shows
+        // what would be unlocked; the lock mark says the rest.
     }
 }
 
@@ -8424,8 +8521,7 @@ struct IconOptionRow: View {
                 .frame(width: 48, height: 48)
                 .background(Color(red: 0.73, green: 0.90, blue: 0.86))
                 .clipShape(RoundedRectangle(cornerRadius: 11))
-                .opacity(unlocked ? 1 : 0.35)
-                .grayscale(unlocked ? 0 : 1)
+                // Locked previews stay in full colour.
                 VStack(alignment: .leading, spacing: 2) {
                     Text(title).foregroundStyle(unlocked ? Color.primary : Color.secondary)
                     if !unlocked {
@@ -8455,6 +8551,8 @@ struct UnlockRowView: View {
     var pointPrice: Int = PointPrices.smallItem
     var pointBalance: Int = 0
     var isPointUnlocked: Bool = false
+    var previewSymbol: String? = nil
+    var previewColor: Color? = nil
     let action: () -> Void
     var onBuy: () -> Void = {}
 
@@ -8463,6 +8561,14 @@ struct UnlockRowView: View {
     var body: some View {
         Button(action: unlocked ? action : onBuy) {
             HStack(spacing: 8) {
+                // The preview stays in full colour while locked, so
+                // what would be unlocked is visible before buying.
+                if let previewColor {
+                    Circle().fill(previewColor).frame(width: 18, height: 18)
+                        .overlay(Circle().stroke(Color.secondary.opacity(0.4), lineWidth: 1))
+                } else if let previewSymbol {
+                    Image(systemName: previewSymbol).foregroundStyle(themeColor).frame(width: 22)
+                }
                 Text(title).foregroundStyle(unlocked ? Color.primary : Color.secondary)
                 Spacer()
                 if isSelected {
@@ -8648,14 +8754,9 @@ struct CharacterPortrait: View {
                     .scaledToFit()
                     .frame(width: size * 0.86, height: size)
             } else {
-                ZStack {
-                    Circle().fill(dark ? Color(red: 0.25, green: 0.23, blue: 0.32).opacity(0.98) : Color.white.opacity(0.97))
-                    Circle().stroke(themeColor.opacity(0.55), lineWidth: 3)
-                    BearFigure(themeColor: themeColor, happy: happy, accessory: accessory, scarfColor: scarfColor, sleeping: sleeping, character: character)
-                        .scaleEffect(size / 46)
-                }
-                .frame(width: size, height: size)
-                .shadow(color: Color.brown.opacity(0.25), radius: 5, y: 3)
+                BearFigure(themeColor: themeColor, happy: happy, accessory: accessory, scarfColor: scarfColor, sleeping: sleeping, character: character, size: size * 0.92)
+                    .frame(width: size, height: size)
+                    .shadow(color: Color.brown.opacity(0.25), radius: 5, y: 3)
             }
             }
             .rotationEffect(.degrees(sleeping ? -20 : (sway ? 2 : -2)), anchor: .bottom)
@@ -8732,92 +8833,17 @@ struct BearFigure: View {
     var scarfColor: Color = .teal
     var sleeping: Bool = false
     var character: String = "bear"
+    var size: CGFloat = 34
     @State private var eyesOpen = true
-    private var bodyColor: Color {
-        switch character {
-        case "cat": return .orange
-        case "rabbit": return Color(red: 0.92, green: 0.82, blue: 0.86)
-        case "penguin": return Color(red: 0.16, green: 0.22, blue: 0.34)
-        case "bird": return Color(red: 0.45, green: 0.75, blue: 0.95)
-        case "panda": return .white
-        case "hamster": return Color(red: 0.96, green: 0.76, blue: 0.48)
-        case "sheep": return Color(red: 0.98, green: 0.94, blue: 0.88)
-        case "frog": return Color(red: 0.48, green: 0.82, blue: 0.52)
-        default: return .brown
-        }
-    }
     private var month: Int { Calendar.current.component(.month, from: Date()) }
+    private var u: CGFloat { size / 100 }
     var body: some View {
         ZStack {
-            if character == "rabbit" {
-                Capsule().fill(bodyColor).frame(width: 8, height: 20).offset(x: -8, y: -16)
-                Capsule().fill(bodyColor).frame(width: 8, height: 20).offset(x: 8, y: -16)
-            } else if character == "cat" {
-                Image(systemName: "triangle.fill").font(.system(size: 11)).foregroundStyle(bodyColor).offset(x: -9, y: -11)
-                Image(systemName: "triangle.fill").font(.system(size: 11)).foregroundStyle(bodyColor).offset(x: 9, y: -11)
-            } else if character == "bear" {
-                Circle().fill(bodyColor).frame(width: 12, height: 12).offset(x: -9, y: -10)
-                Circle().fill(bodyColor).frame(width: 12, height: 12).offset(x: 9, y: -10)
-                Circle().fill(Color(red: 0.98, green: 0.80, blue: 0.70)).frame(width: 6, height: 6).offset(x: -9, y: -10)
-                Circle().fill(Color(red: 0.98, green: 0.80, blue: 0.70)).frame(width: 6, height: 6).offset(x: 9, y: -10)
-            }
-            if character == "panda" || character == "hamster" {
-                Circle().fill(character == "panda" ? Color.black : bodyColor).frame(width: 12, height: 12).offset(x: -10, y: -10)
-                Circle().fill(character == "panda" ? Color.black : bodyColor).frame(width: 12, height: 12).offset(x: 10, y: -10)
-                Circle().fill(Color.pink.opacity(0.65)).frame(width: 6, height: 6).offset(x: -10, y: -10)
-                Circle().fill(Color.pink.opacity(0.65)).frame(width: 6, height: 6).offset(x: 10, y: -10)
-            } else if character == "sheep" {
-                ForEach([-11, -6, 0, 6, 11], id: \.self) { x in
-                    Circle().fill(Color.white).frame(width: 11, height: 11).offset(x: CGFloat(x), y: -12 - abs(CGFloat(x)) * 0.12)
-                }
-                Ellipse().fill(Color(red: 0.45, green: 0.36, blue: 0.34)).frame(width: 7, height: 5).offset(x: -14, y: -3)
-                Ellipse().fill(Color(red: 0.45, green: 0.36, blue: 0.34)).frame(width: 7, height: 5).offset(x: 14, y: -3)
-            } else if character == "frog" {
-                Circle().fill(bodyColor).frame(width: 11, height: 11).offset(x: -8, y: -12)
-                Circle().fill(bodyColor).frame(width: 11, height: 11).offset(x: 8, y: -12)
-                Circle().fill(.white).frame(width: 7, height: 7).offset(x: -8, y: -12)
-                Circle().fill(.white).frame(width: 7, height: 7).offset(x: 8, y: -12)
-            }
-            Ellipse().fill(bodyColor).frame(width: 22, height: 18).offset(y: 17)
-            Ellipse().fill(Color.white.opacity(0.55)).frame(width: 13, height: 11).offset(y: 18)
-            Ellipse().fill(bodyColor).frame(width: 9, height: 6).offset(x: -9, y: 25)
-            Ellipse().fill(bodyColor).frame(width: 9, height: 6).offset(x: 9, y: 25)
-            Circle().fill(bodyColor).frame(width: 26, height: 26)
-            if character == "panda" {
-                Ellipse().fill(.black).frame(width: 8, height: 10).offset(x: -6, y: -3)
-                Ellipse().fill(.black).frame(width: 8, height: 10).offset(x: 6, y: -3)
-            }
-            if character == "hamster" {
-                Ellipse().fill(Color.white.opacity(0.75)).frame(width: 11, height: 8).offset(x: -9, y: 5)
-                Ellipse().fill(Color.white.opacity(0.75)).frame(width: 11, height: 8).offset(x: 9, y: 5)
-            }
-            if character == "penguin" || character == "bird" {
-                Ellipse().fill(.white).frame(width: 16, height: 18).offset(y: 5)
-            }
-            if character == "bird" {
-                Image(systemName: "triangle.fill").font(.system(size: 7)).foregroundStyle(.orange).rotationEffect(.degrees(90)).offset(y: 3)
-            }
-            Ellipse().fill(Color(red: 0.98, green: 0.90, blue: 0.76)).frame(width: 14, height: 10).offset(y: 5)
-            Capsule().fill(.black).frame(width: 3, height: eyesOpen && !sleeping ? 3 : 1).offset(x: -6, y: -3)
-            Capsule().fill(.black).frame(width: 3, height: eyesOpen && !sleeping ? 3 : 1).offset(x: 6, y: -3)
-            Ellipse().fill(.black).frame(width: 5, height: 3.5).offset(y: 3)
-            Circle().fill(Color.pink.opacity(0.55)).frame(width: 6, height: 6).offset(x: -10, y: 4)
-            Circle().fill(Color.pink.opacity(0.55)).frame(width: 6, height: 6).offset(x: 10, y: 4)
-            Path { path in
-                path.addArc(center: CGPoint(x: 0, y: 4), radius: 4, startAngle: .degrees(20), endAngle: .degrees(160), clockwise: false)
-            }
-            .stroke(Color.black.opacity(0.75), lineWidth: 1.2)
-            .frame(width: 10, height: 10)
-            .offset(y: 5)
-            if happy {
-                Image(systemName: "heart.fill").font(.system(size: 9)).foregroundStyle(.pink).offset(x: 14, y: -13)
-            }
+            CharacterFigureView(character: character, size: size,
+                                happy: happy, sleeping: sleeping, eyesOpen: eyesOpen)
             seasonalAccessory
-            if sleeping {
-                Text("Zzz").font(.system(size: 8, weight: .bold)).foregroundStyle(.secondary).offset(x: 16, y: -14)
-            }
         }
-        .frame(width: 34, height: 42)
+        .frame(width: size, height: size * 1.1)
         .rotationEffect(.degrees(sleeping ? 14 : 0))
         .task {
             while !Task.isCancelled {
@@ -8832,42 +8858,42 @@ struct BearFigure: View {
     @ViewBuilder private var seasonalAccessory: some View {
         switch accessory {
         case "hat":
-            Image(systemName: "graduationcap.fill").font(.system(size: 14)).foregroundStyle(themeColor).offset(y: -14)
+            Image(systemName: "graduationcap.fill").font(.system(size: 34 * u)).foregroundStyle(themeColor).offset(y: -40 * u)
         case "flower":
-            Image(systemName: "camera.macro").font(.system(size: 11)).foregroundStyle(.pink).offset(x: 12, y: -12)
+            Image(systemName: "camera.macro").font(.system(size: 27 * u)).foregroundStyle(.pink).offset(x: 34 * u, y: -34 * u)
         case "scarf":
-            Capsule().fill(scarfColor).frame(width: 24, height: 6).offset(y: 13)
+            Capsule().fill(scarfColor).frame(width: 62 * u, height: 15 * u).offset(y: 30 * u)
         case "ribbon":
-            Image(systemName: "bowtie").font(.system(size: 15, weight: .bold)).foregroundStyle(.pink).offset(x: 9, y: -13)
+            Image(systemName: "bowtie").font(.system(size: 36 * u, weight: .bold)).foregroundStyle(.pink).offset(x: 26 * u, y: -38 * u)
         case "starPin":
-            Image(systemName: "star.fill").font(.system(size: 11, weight: .bold)).foregroundStyle(.yellow).offset(x: 12, y: -10)
+            Image(systemName: "star.fill").font(.system(size: 27 * u, weight: .bold)).foregroundStyle(.yellow).offset(x: 34 * u, y: -28 * u)
         case "glasses":
-            HStack(spacing: 3) {
-                Circle().stroke(Color.brown, lineWidth: 1.6).frame(width: 10, height: 10)
-                Circle().stroke(Color.brown, lineWidth: 1.6).frame(width: 10, height: 10)
+            HStack(spacing: 8 * u) {
+                Circle().stroke(Color.brown, lineWidth: 4 * u).frame(width: 27 * u, height: 27 * u)
+                Circle().stroke(Color.brown, lineWidth: 4 * u).frame(width: 27 * u, height: 27 * u)
             }
-            .offset(y: -3)
+            .offset(y: -8 * u)
         case "bag":
-            Image(systemName: "handbag.fill").font(.system(size: 14)).foregroundStyle(.purple).offset(x: 15, y: 17)
+            Image(systemName: "handbag.fill").font(.system(size: 34 * u)).foregroundStyle(.purple).offset(x: 42 * u, y: 42 * u)
         case "flowerCrown":
             HStack(spacing: 0) {
                 ForEach(0..<5, id: \.self) { _ in
-                    Image(systemName: "camera.macro").font(.system(size: 8)).foregroundStyle(.pink)
+                    Image(systemName: "camera.macro").font(.system(size: 20 * u)).foregroundStyle(.pink)
                 }
             }
-            .offset(y: -14)
+            .offset(y: -42 * u)
         case "none":
             EmptyView()
         default:
             switch month {
             case 12, 1, 2:
-                Capsule().fill(scarfColor).frame(width: 24, height: 6).offset(y: 13)
+                Capsule().fill(scarfColor).frame(width: 62 * u, height: 15 * u).offset(y: 30 * u)
             case 3, 4, 5:
-                Image(systemName: "camera.macro").font(.system(size: 10)).foregroundStyle(.pink).offset(x: 12, y: -12)
+                Image(systemName: "camera.macro").font(.system(size: 25 * u)).foregroundStyle(.pink).offset(x: 34 * u, y: -34 * u)
             case 6, 7, 8:
-                Image(systemName: "leaf.fill").font(.system(size: 10)).foregroundStyle(.green).offset(x: 12, y: -12)
+                Image(systemName: "leaf.fill").font(.system(size: 25 * u)).foregroundStyle(.green).offset(x: 34 * u, y: -34 * u)
             default:
-                Image(systemName: "leaf.fill").font(.system(size: 10)).foregroundStyle(.orange).offset(x: 12, y: -12)
+                Image(systemName: "leaf.fill").font(.system(size: 25 * u)).foregroundStyle(.orange).offset(x: 34 * u, y: -34 * u)
             }
         }
     }
