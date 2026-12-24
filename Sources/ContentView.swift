@@ -1093,7 +1093,6 @@ struct ContentView: View {
     /// Task waiting on the confirmation screen (from a link or a
     /// Shortcut), shown in the ordinary task editor.
     @State private var pendingTaskConfirmation: TaskDefinition?
-    @State private var showingLinkAddNotAllowed = false
     @AppStorage("pocketLink.watchScope") private var watchScopeRaw = "all"
     @AppStorage("pocketLink.watchIncludeOptional") private var watchIncludeOptional = true
     @AppStorage("pocketLink.widgetTag") private var widgetTag = "すべて"
@@ -2022,15 +2021,6 @@ struct ContentView: View {
                 isConfirmation: true
             )
             .preferredColorScheme(appearanceColorScheme)
-        }
-        .alert("タスクを追加できません", isPresented: $showingLinkAddNotAllowed) {
-            Button("やめる", role: .cancel) {}
-            Button("設定を開く") {
-                settingsTab = 1
-                showingSettings = true
-            }
-        } message: {
-            Text("リンクからのタスク追加が許可されていません。設定の動作タブで許可すると、リンクからタスクを追加できるようになります。")
         }
         .sheet(item: $editingTaskDefinition) { definition in
             TaskDefinitionEditView(definition: definition, taskTags: taskCategories, initialTag: definition.tag, onSave: { updated in
@@ -3014,9 +3004,18 @@ struct ContentView: View {
     /// added right away through the same addition as manual entry.
     private func handleAddTaskLink(_ url: URL) {
         guard let parameters = TaskAddParameters(url: url) else { return }
-        guard linkTaskAddAllowed else {
-            showingLinkAddNotAllowed = true
-            return
+        // Permission off: ignore silently. Showing a warning each
+        // time would let a page that repeatedly opens the link
+        // stack warnings and interrupt whatever the user is doing.
+        guard linkTaskAddAllowed else { return }
+        // While a confirmation screen is open, further links are
+        // not accepted, so confirmations cannot pile up.
+        guard pendingTaskConfirmation == nil else { return }
+        if !linkTaskAddConfirmation {
+            // At most 3 link additions per minute; further links
+            // are ignored silently.
+            guard TaskAddPermission.claimRateLimitSlot(source: "link")
+            else { return }
         }
         let definition = parameters.makeDefinition(
             taskTagsInOrder: taskCategories)
@@ -3657,7 +3656,7 @@ struct ContentView: View {
                          ? "リンクをタップすると、内容を確認・編集してから追加できます。"
                          : "確認画面なしにすると、リンクをタップしただけでタスクが追加されます。知らないリンクでも追加されることがあります。")
                         .font(.caption)
-                        .foregroundStyle(linkTaskAddConfirmation ? .secondary : .orange)
+                        .foregroundStyle(linkTaskAddConfirmation ? Color.secondary : Color.orange)
                 }
                 Toggle("ショートカットからタスクを追加", isOn: $shortcutTaskAddAllowed)
                 if shortcutTaskAddAllowed {
@@ -3670,9 +3669,9 @@ struct ContentView: View {
                          ? "ショートカットを実行すると、内容を確認・編集してから追加できます。"
                          : "確認画面なしにすると、ショートカットを実行しただけでタスクが追加されます。")
                         .font(.caption)
-                        .foregroundStyle(shortcutTaskAddConfirmation ? .secondary : .orange)
+                        .foregroundStyle(shortcutTaskAddConfirmation ? Color.secondary : Color.orange)
                 }
-                Text("どちらも最初はオフです。許可したときだけ、リンクやショートカットからタスクを追加できます。")
+                Text("どちらも最初はオフです。許可したときだけ、リンクやショートカットからタスクを追加できます。リンクからの追加は1分間に3件までです。確認画面を開いている間は次のリンクを受け付けません。ショートカットからの追加も同じく1分間に3件までです。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -4581,6 +4580,9 @@ struct ContentView: View {
         ("WideBookmarkCheckIcon", "横幅いっぱいのしおりとチェック", 0),
         ("PawIcon", "足跡だけ", 3),
         ("ProgressCheckIcon", "進み具合の輪とチェック", 5),
+        ("ProgressCheckWhiteNavyIcon", "進み具合の輪とチェック（白・紺）", 5),
+        ("ProgressCheckWhiteBlueGrayIcon", "進み具合の輪とチェック（白・青みグレー）", 5),
+        ("ProgressCheckWhiteTealIcon", "進み具合の輪とチェック（白・深緑）", 5),
         ("BookStarIcon", "本と星", 7),
         ("CheckIcon", "チェックマーク", 10),
         ("WhiteBear", "しろくま", 10),

@@ -1309,6 +1309,9 @@ final class RemainingNotificationStore: ObservableObject {
                        hasPendingTask(forRepeatOriginID: definition.id, context: context) {
                         continue
                     }
+                    // No start time: no start notification for
+                    // assumed future occurrences either.
+                    guard definition.hasStartTimeValue else { continue }
                     let start = boundary.notificationStart(
                         scheduledDay: scheduledDay,
                         hour: definition.hour,
@@ -1318,6 +1321,7 @@ final class RemainingNotificationStore: ObservableObject {
                         Chain(
                             definition: definition,
                             scheduledDay: scheduledDay,
+                            effectiveDay: scheduledDay,
                             occurrenceID: Self.assumedOccurrenceID(definitionID: definition.id, scheduledDay: scheduledDay),
                             start: start,
                             startedAt: nil

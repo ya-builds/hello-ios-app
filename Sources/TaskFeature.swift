@@ -326,6 +326,25 @@ enum TaskAddPermission {
         }
     }
 
+    /// At most 3 additions per minute from each outside source
+    /// (link / shortcut), so a page or automation repeatedly
+    /// firing additions cannot flood the task list. Returns true
+    /// and records the addition when a slot is available; further
+    /// attempts within the minute return false and are ignored
+    /// silently by the caller.
+    static func claimRateLimitSlot(source: String, now: Date = Date()) -> Bool {
+        let key = "pocketLink.taskAdd.rateLimit.\(source)"
+        let defaults = UserDefaults.standard
+        let recent = (defaults.array(forKey: key) as? [Double] ?? [])
+            .filter { now.timeIntervalSince1970 - $0 < 60 }
+        guard recent.count < 3 else {
+            defaults.set(recent, forKey: key)
+            return false
+        }
+        defaults.set(recent + [now.timeIntervalSince1970], forKey: key)
+        return true
+    }
+
     static func takePendingConfirmation() -> TaskDefinition? {
         let defaults = UserDefaults.standard
         guard let data = defaults.data(forKey: pendingConfirmationKey) else { return nil }
@@ -921,28 +940,45 @@ struct TaskAddParameters {
         } else {
             resolvedTag = taskTagsInOrder.first ?? ""
         }
-        let day = scheduledDay.map { Calendar.current.startOfDay(for: $0) }
-            ?? DayBoundary.current.logicalDate(for: now)
+        // Outside parameters are validated before they become a
+        // task: lengths are capped, numbers are clamped to sane
+        // ranges, and dates are kept within ten years either way.
+        // Adding a task is the only thing these parameters can do.
+        let calendar = Calendar.current
+        let today = DayBoundary.current.logicalDate(for: now)
+        func clampedDay(_ date: Date?) -> Date? {
+            guard let date else { return nil }
+            let start = calendar.startOfDay(for: date)
+            let earliest = calendar.date(byAdding: .year, value: -10, to: today) ?? today
+            let latest = calendar.date(byAdding: .year, value: 10, to: today) ?? today
+            return min(max(start, earliest), latest)
+        }
+        let day = clampedDay(scheduledDay) ?? today
+        let validEndDay = clampedDay(endDay).flatMap { $0 >= day ? $0 : nil }
+        let validEstimate = estimateMinutes.flatMap {
+            (1...10080).contains($0) ? $0 : nil
+        }
+        let validWeekdays = Array(Set(weekdays.filter { (1...7).contains($0) })).sorted()
         return TaskDefinition(
             tag: resolvedTag,
-            text: title.trimmingCharacters(in: .whitespacesAndNewlines),
-            memo: memo.trimmingCharacters(in: .whitespacesAndNewlines),
-            hour: startHour ?? 9,
-            minute: startMinute ?? 0,
+            text: String(title.trimmingCharacters(in: .whitespacesAndNewlines).prefix(200)),
+            memo: String(memo.trimmingCharacters(in: .whitespacesAndNewlines).prefix(2000)),
+            hour: startHour.map { min(max($0, 0), 23) } ?? 9,
+            minute: startMinute.map { min(max($0, 0), 59) } ?? 0,
             repeatKind: repeatKind,
-            weekdays: weekdays,
-            monthDay: monthDay,
-            intervalValue: intervalValue,
+            weekdays: validWeekdays,
+            monthDay: min(max(monthDay, 1), 31),
+            intervalValue: min(max(intervalValue, 1), 365),
             startDay: day,
-            endDay: endDay,
+            endDay: validEndDay,
             isEnabled: true,
             createdAt: now,
-            estimateMinutes: estimateMinutes,
+            estimateMinutes: validEstimate,
             skipNextIfPendingExists: skipNextIfPendingExists,
             hasStartTime: startHour != nil,
             deadlineKind: deadlineKind,
-            deadlineHour: deadlineHour,
-            deadlineMinute: deadlineMinute,
+            deadlineHour: deadlineHour.map { min(max($0, 0), 23) },
+            deadlineMinute: deadlineMinute.map { min(max($0, 0), 59) },
             autoExpire: autoExpire
         )
     }
@@ -1095,7 +1131,7 @@ final class TaskStore: ObservableObject {
     /// Task tags in category order, from the stored categories and
     /// tag kinds. Used to resolve a parameter-specified tag and to
     /// pick the first task tag when none is specified.
-    nonisolated static func storedTaskTags(state: State? = nil) -> [String] {
+    private nonisolated static func storedTaskTags(state: State? = nil) -> [String] {
         let categories = UserDefaults.standard
             .stringArray(forKey: "pocketLink.categories.v1") ?? []
         let kinds = (state ?? loadState()).tagKinds

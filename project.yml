@@ -27,7 +27,7 @@ targets:
         basedOnDependencyAnalysis: false
         script: |
           set -e
-          for name in WhiteBear PawIcon BookStarIcon CheckIcon MaiIcon HeartPawIcon RibbonStarIcon PuddingIcon ProgressCheckIcon CalendarBookmarkIcon FlatCalendarBookmarkIcon GreenCalendarBookmarkIcon WideBookmarkCheckIcon; do
+          for name in WhiteBear PawIcon BookStarIcon CheckIcon MaiIcon HeartPawIcon RibbonStarIcon PuddingIcon ProgressCheckIcon CalendarBookmarkIcon FlatCalendarBookmarkIcon GreenCalendarBookmarkIcon WideBookmarkCheckIcon ProgressCheckWhiteNavyIcon ProgressCheckWhiteBlueGrayIcon ProgressCheckWhiteTealIcon; do
             DIR="Sources/Assets.xcassets/$name.appiconset"
             python3 -c "import base64,pathlib,sys; name=sys.argv[1]; pathlib.Path(f'Sources/Assets.xcassets/{name}.appiconset/{name}-1024.png').write_bytes(base64.b64decode(pathlib.Path(f'icon/{name}-1024.png.b64').read_text()))" "$name"
             for spec in "40 20@2x" "60 20@3x" "58 29@2x" "87 29@3x" "80 40@2x" "120 40@3x" "120 60@2x" "180 60@3x"; do
@@ -42,7 +42,7 @@ targets:
           set -e
           export DEST="$TARGET_BUILD_DIR/$UNLOCALIZED_RESOURCES_FOLDER_PATH"
           mkdir -p "$DEST"
-          for name in WhiteBear PawIcon BookStarIcon CheckIcon MaiIcon HeartPawIcon RibbonStarIcon PuddingIcon ProgressCheckIcon CalendarBookmarkIcon FlatCalendarBookmarkIcon GreenCalendarBookmarkIcon WideBookmarkCheckIcon; do
+          for name in WhiteBear PawIcon BookStarIcon CheckIcon MaiIcon HeartPawIcon RibbonStarIcon PuddingIcon ProgressCheckIcon CalendarBookmarkIcon FlatCalendarBookmarkIcon GreenCalendarBookmarkIcon WideBookmarkCheckIcon ProgressCheckWhiteNavyIcon ProgressCheckWhiteBlueGrayIcon ProgressCheckWhiteTealIcon; do
             python3 -c "import base64,pathlib,os,sys; name=sys.argv[1]; pathlib.Path(os.environ['DEST'],f'{name}-1024.png').write_bytes(base64.b64decode(pathlib.Path(f'icon/{name}-1024.png.b64').read_text()))" "$name"
             sips -z 120 120 "$DEST/$name-1024.png" --out "$DEST/${name}60x60@2x.png" >/dev/null
             sips -z 180 180 "$DEST/$name-1024.png" --out "$DEST/${name}60x60@3x.png" >/dev/null
@@ -139,6 +139,21 @@ targets:
               CFBundleIconFiles:
                 - ProgressCheckIcon60x60
               CFBundleIconName: ProgressCheckIcon
+              UIPrerenderedIcon: false
+            ProgressCheckWhiteNavyIcon:
+              CFBundleIconFiles:
+                - ProgressCheckWhiteNavyIcon60x60
+              CFBundleIconName: ProgressCheckWhiteNavyIcon
+              UIPrerenderedIcon: false
+            ProgressCheckWhiteBlueGrayIcon:
+              CFBundleIconFiles:
+                - ProgressCheckWhiteBlueGrayIcon60x60
+              CFBundleIconName: ProgressCheckWhiteBlueGrayIcon
+              UIPrerenderedIcon: false
+            ProgressCheckWhiteTealIcon:
+              CFBundleIconFiles:
+                - ProgressCheckWhiteTealIcon60x60
+              CFBundleIconName: ProgressCheckWhiteTealIcon
               UIPrerenderedIcon: false
             CalendarBookmarkIcon:
               CFBundleIconFiles:

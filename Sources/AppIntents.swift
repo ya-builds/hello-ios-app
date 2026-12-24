@@ -339,11 +339,9 @@ struct AddPocketLinkTaskIntent: AppIntent {
         guard !name.isEmpty else {
             return .result(value: false, dialog: "タスク名を入力してください。")
         }
+        // Permission off: ignore silently, like links.
         guard TaskAddPermission.shortcutAllowed else {
-            return .result(
-                value: false,
-                dialog: "ショートカットからのタスク追加が許可されていません。毎日ちょっとずつの設定（動作タブ）で許可してください。"
-            )
+            return .result(value: false, dialog: "")
         }
         var parameters = TaskAddParameters()
         parameters.title = name
@@ -374,6 +372,14 @@ struct AddPocketLinkTaskIntent: AppIntent {
         }
         parameters.skipNextIfPendingExists = skipNextIfPending
 
+        if !TaskAddPermission.shortcutConfirmation {
+            // At most 3 shortcut additions per minute; further
+            // runs are ignored silently.
+            guard TaskAddPermission.claimRateLimitSlot(source: "shortcut")
+            else {
+                return .result(value: false, dialog: "")
+            }
+        }
         if TaskAddPermission.shortcutConfirmation {
             // Hand the filled-in definition to the app, which shows
             // the ordinary task editor as the confirmation screen.
@@ -393,10 +399,7 @@ struct AddPocketLinkTaskIntent: AppIntent {
             let whereText = tag.isEmpty ? "タグなし" : "\(tag)タグ"
             return .result(value: true, dialog: "「\(name)」を\(whereText)に追加しました。")
         case .notAllowed:
-            return .result(
-                value: false,
-                dialog: "ショートカットからのタスク追加が許可されていません。毎日ちょっとずつの設定（動作タブ）で許可してください。"
-            )
+            return .result(value: false, dialog: "")
         case nil:
             return .result(value: false, dialog: "タスク名を入力してください。")
         }
