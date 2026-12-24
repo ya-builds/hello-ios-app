@@ -483,11 +483,12 @@ final class WeatherTaskStore: ObservableObject {
                 return []
             }
             for place in state.places {
-                guard let resolved = await resolvePlace(place) else {
+                guard let resolved = await resolvePlace(place),
+                      let coordinate = resolved.coordinate else {
                     anyFailure = true
                     continue
                 }
-                guard let forecast = await fetchForecast(coordinate: resolved.coordinate,
+                guard let forecast = await fetchForecast(coordinate: coordinate,
                                                          logicalDayKey: todayKey) else {
                     anyFailure = true
                     continue
