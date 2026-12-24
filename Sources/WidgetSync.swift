@@ -709,43 +709,55 @@ struct LiveActivityPreviewView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            previewBlock(title: "ポモドーロ",
-                         enabled: settings.pomodoroLiveActivityEnabled) {
-                lockPreview(backgroundHex: pomodoroState.backgroundHex) {
-                    PomodoroLiveActivityLockContent(state: pomodoroState,
-                                                    interactive: false)
-                }
-                islandPreview(pieces: IslandPreviewPieces(
-                    PomodoroDynamicIslandPieces(state: pomodoroState,
-                                                interactive: false)))
-            }
-            previewBlock(title: "開始中のサイト／タスク",
-                         enabled: settings.startedEntryLiveActivityEnabled) {
-                lockPreview(backgroundHex: startedState.backgroundHex) {
-                    StartedEntryLiveActivityLockContent(
-                        state: startedState, entryID: "task-preview",
-                        kind: "task", interactive: false)
-                }
-                islandPreview(pieces: IslandPreviewPieces(
-                    StartedEntryDynamicIslandPieces(
-                        state: startedState, entryID: "task-preview",
-                        kind: "task", interactive: false)))
-            }
-            previewBlock(title: "未完了タスク",
-                         enabled: settings.remainingLiveActivityEnabled) {
-                lockPreview(backgroundHex: remainingState.backgroundHex) {
-                    RemainingLiveActivityLockContent(
-                        state: remainingState, interactive: false,
-                        previewShowsPomodoroButton: true)
-                }
-                islandPreview(pieces: IslandPreviewPieces(
-                    RemainingDynamicIslandPieces(
-                        state: remainingState, interactive: false,
-                        previewShowsPomodoroButton: true)))
-            }
+            pomodoroPreview
+            startedPreview
+            remainingPreview
         }
         .accessibilityElement(children: .contain)
         .accessibilityLabel("Live ActivityとDynamic Islandの表示例")
+    }
+
+    private var pomodoroPreview: some View {
+        previewBlock(title: "ポモドーロ",
+                     enabled: settings.pomodoroLiveActivityEnabled) {
+            lockPreview(backgroundHex: pomodoroState.backgroundHex) {
+                PomodoroLiveActivityLockContent(state: pomodoroState,
+                                                interactive: false)
+            }
+            islandPreview(pieces: IslandPreviewPieces(
+                PomodoroDynamicIslandPieces(state: pomodoroState,
+                                            interactive: false)))
+        }
+    }
+
+    private var startedPreview: some View {
+        previewBlock(title: "開始中のサイト／タスク",
+                     enabled: settings.startedEntryLiveActivityEnabled) {
+            lockPreview(backgroundHex: startedState.backgroundHex) {
+                StartedEntryLiveActivityLockContent(
+                    state: startedState, entryID: "task-preview",
+                    kind: "task", interactive: false)
+            }
+            islandPreview(pieces: IslandPreviewPieces(
+                StartedEntryDynamicIslandPieces(
+                    state: startedState, entryID: "task-preview",
+                    kind: "task", interactive: false)))
+        }
+    }
+
+    private var remainingPreview: some View {
+        previewBlock(title: "未完了タスク",
+                     enabled: settings.remainingLiveActivityEnabled) {
+            lockPreview(backgroundHex: remainingState.backgroundHex) {
+                RemainingLiveActivityLockContent(
+                    state: remainingState, interactive: false,
+                    previewShowsPomodoroButton: true)
+            }
+            islandPreview(pieces: IslandPreviewPieces(
+                RemainingDynamicIslandPieces(
+                    state: remainingState, interactive: false,
+                    previewShowsPomodoroButton: true)))
+        }
     }
 
     // MARK: Sample states

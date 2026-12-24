@@ -149,29 +149,44 @@ extension View {
 
 /// Capsule action button shared by the Live Activities; static in
 /// the settings preview, an intent button in the real activity.
-struct LiveActivityCapsuleButton<IntentType: LiveActivityIntent>: View {
+/// The intent is a concrete case (not a generic parameter) so
+/// AppIntents metadata extraction sees the real intent types.
+enum LiveActivityButtonAction {
+    case pomodoro(String)
+    case started(entryID: String, action: String)
+    case remaining(entryID: String, action: String)
+}
+
+struct LiveActivityCapsuleButton: View {
     let title: String
     let icon: String
     let inkHex: String
     let interactive: Bool
     var height: CGFloat = 40
-    let intent: () -> IntentType
+    let action: LiveActivityButtonAction
 
     var body: some View {
-        if interactive {
-            Button(intent: intent()) { label }
-                .buttonStyle(.plain)
-                .foregroundStyle(Color.white)
-                .background(Color(hex: inkHex), in: Capsule())
-                .overlay(Capsule().stroke(Color.white.opacity(0.45), lineWidth: 1))
-                .accessibilityLabel(title)
-        } else {
-            label
-                .foregroundStyle(Color.white)
-                .background(Color(hex: inkHex), in: Capsule())
-                .overlay(Capsule().stroke(Color.white.opacity(0.45), lineWidth: 1))
-                .accessibilityLabel(title)
+        Group {
+            if interactive {
+                switch action {
+                case .pomodoro(let value):
+                    Button(intent: PomodoroLiveActivityIntent(action: value)) { label }
+                case .started(let entryID, let value):
+                    Button(intent: StartedEntryLiveActivityIntent(
+                        entryID: entryID, action: value)) { label }
+                case .remaining(let entryID, let value):
+                    Button(intent: RemainingTaskLiveActivityIntent(
+                        entryID: entryID, action: value)) { label }
+                }
+            } else {
+                label
+            }
         }
+        .buttonStyle(.plain)
+        .foregroundStyle(Color.white)
+        .background(Color(hex: inkHex), in: Capsule())
+        .overlay(Capsule().stroke(Color.white.opacity(0.45), lineWidth: 1))
+        .accessibilityLabel(title)
     }
 
     private var label: some View {
@@ -273,8 +288,7 @@ struct PomodoroLiveActivityButtons: View {
     private func button(action: String, title: String, icon: String) -> some View {
         LiveActivityCapsuleButton(
             title: title, icon: icon, inkHex: state.inkHex,
-            interactive: interactive
-        ) { PomodoroLiveActivityIntent(action: action) }
+            interactive: interactive, action: .pomodoro(action))
     }
 }
 
@@ -497,8 +511,8 @@ struct StartedEntryLiveActivityButtons: View {
     private func button(action: String, title: String, icon: String) -> some View {
         LiveActivityCapsuleButton(
             title: title, icon: icon, inkHex: state.inkHex,
-            interactive: interactive
-        ) { StartedEntryLiveActivityIntent(entryID: entryID, action: action) }
+            interactive: interactive,
+            action: .started(entryID: entryID, action: action))
             .accessibilityLabel("\(state.displayTitle(kind: kind))を\(title)")
     }
 }
@@ -767,8 +781,8 @@ struct RemainingLiveActivityPomodoroButton: View {
         if state.appLockDisplay == .show, let nextAction {
             LiveActivityCapsuleButton(
                 title: nextAction.title, icon: nextAction.icon,
-                inkHex: state.inkHex, interactive: interactive, height: 36
-            ) { PomodoroLiveActivityIntent(action: nextAction.action) }
+                inkHex: state.inkHex, interactive: interactive, height: 36,
+                action: .pomodoro(nextAction.action))
         }
     }
 }
