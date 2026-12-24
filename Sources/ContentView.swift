@@ -780,6 +780,9 @@ struct AppearanceBackup: Codable {
     var bearAccessory: String
     var bearScarfColor: String
     var fontStyle: String
+    /// Optional so older backup files still decode; missing
+    /// means the in-app font size.
+    var fontSizeMode: String? = nil
     var character: String
     var characterNames: String
     var characterDisplayMode: String
@@ -1116,6 +1119,9 @@ struct ContentView: View {
     @AppStorage("pocketLink.bearAccessory") private var bearAccessory = "season"
     @AppStorage("pocketLink.bearScarfColor") private var bearScarfColorRaw = "theme"
     @AppStorage("pocketLink.fontStyle") private var fontStyleRaw = "standard"
+    /// "app" keeps the in-app font size; "system" follows the
+    /// iPhone Dynamic Type setting, capped to avoid breaking rows.
+    @AppStorage("pocketLink.fontSizeMode") private var fontSizeModeRaw = "app"
     @AppStorage("pocketLink.character") private var characterRaw = "bear"
     @AppStorage("pocketLink.characterNames") private var characterNamesRaw = "{}"
     @AppStorage("pocketLink.characterDisplayMode") private var characterDisplayModeRaw = "large"
@@ -1135,6 +1141,7 @@ struct ContentView: View {
     @AppStorage("pocketLink.customBackgroundOffsetY") private var customBackgroundOffsetY = 0.0
     @AppStorage("pocketLink.customBackgroundVersion") private var customBackgroundVersion = 0
     @Environment(\.colorScheme) private var systemColorScheme
+    @Environment(\.dynamicTypeSize) private var systemDynamicTypeSize
     @Environment(\.scenePhase) private var scenePhase
     @State private var pendingIndividualCheckIDs: Set<UUID> = []
     @State private var individualCheckKinds: [UUID: CheckFetchKind] = [:]
@@ -1183,8 +1190,27 @@ struct ContentView: View {
     @State private var sequenceTaskCard: TaskCardData?
     @State private var cardDragOffsets: [UUID: CGFloat] = [:]
     @State private var showingBackupPrompt = false
-    @State private var deletedItem: LinkItem?
-    @State private var deletedIndex = 0
+    /// One undoable action (delete / complete / skip). The whole
+    /// relevant state is snapshotted before the action, so points,
+    /// records and history come back together on undo.
+    private struct PendingUndo {
+        var message: String
+        var items: [LinkItem]
+        var categories: [String]
+        var tagColors: [String: String]
+        var hiddenFromTagBarTags: Set<String>
+        var tagKinds: [String: TagKind]
+        var definitions: [TaskDefinition]
+        var occurrences: [TaskOccurrence]
+        var templates: [TaskTemplate]
+        var doneHistory: [DoneHistoryEntry]
+        var points: PointsBackupState
+        var dayRecords: [String: DayRecord]
+        /// Runs when the undo bar expires (e.g. removing saved
+        /// pages of a deleted site only once undo is gone).
+        var cleanup: () -> Void
+    }
+    @State private var pendingUndo: PendingUndo?
     @State private var undoToken = UUID()
     @State private var websiteDataSizeText = "計算中"
     @State private var savedPageSizeText = "計算中"
@@ -1227,6 +1253,16 @@ struct ContentView: View {
     @State private var showingPomodoro = false
     @State private var expandedFutureTasks = false
     @State private var dailyNoteEditorTarget: DailyNoteEditorTarget?
+
+    /// App mode keeps the existing standard/large choice. System
+    /// mode follows the iPhone setting up to two steps above the
+    /// standard size, so rows and buttons stay usable.
+    private var effectiveDynamicTypeSize: DynamicTypeSize {
+        guard fontSizeModeRaw == "system" else {
+            return fontStyleRaw == "large" ? .xLarge : .large
+        }
+        return min(systemDynamicTypeSize, .xxxLarge)
+    }
 
     private var displayMode: DisplayMode {
         DisplayMode(rawValue: displayModeRaw) ?? .list
@@ -1470,6 +1506,7 @@ struct ContentView: View {
 
     var body: some View {
         presentations(mainView)
+            .dynamicTypeSize(effectiveDynamicTypeSize)
     }
 
     private var mainView: some View {
@@ -1536,7 +1573,7 @@ struct ContentView: View {
             .navigationBarTitleDisplayMode(.inline)
             .tint(themeColor)
             .fontDesign((fontStyleRaw == "rounded" || fontStyleRaw == "soft") ? .rounded : (fontStyleRaw == "serif" ? .serif : .default))
-            .dynamicTypeSize(fontStyleRaw == "large" ? .xLarge : .large)
+            .dynamicTypeSize(effectiveDynamicTypeSize)
             .onAppear {
                 migrateCharacterBackgroundLinkage()
                 if doneDisplayModeRaw.isEmpty {
@@ -1929,25 +1966,9 @@ struct ContentView: View {
                         .background(.regularMaterial, in: Capsule())
                         .shadow(radius: 6)
                 }
-                if let deletedItem {
-                    HStack(spacing: 16) {
-                        Text("「\(deletedItem.title)」を削除しました").lineLimit(1)
-                        Button("元に戻す") {
-                            store.restoreDeleted(deletedItem, at: deletedIndex)
-                            self.deletedItem = nil
-                        }
-                        .fontWeight(.semibold)
-                    }
-                    .font(.subheadline)
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 12)
-                    .background(.regularMaterial, in: Capsule())
-                    .shadow(radius: 6)
-                    .padding(.horizontal)
-                    .padding(.bottom, 12)
+                undoBar
                 }
-                }
-                .padding(.bottom, deletedItem == nil ? 12 : 0)
+                .padding(.bottom, pendingUndo == nil ? 12 : 0)
                 }
 
     private func presentations<V: View>(_ content: V) -> some View {
@@ -2035,7 +2056,7 @@ struct ContentView: View {
             TaskDefinitionEditView(definition: definition, taskTags: taskCategories, initialTag: definition.tag, onSave: { updated in
                 saveTaskDefinition(updated)
             }, onDelete: {
-                taskStore.deleteDefinition(definition)
+                deleteTaskDefinitionWithUndo(definition)
             })
             .preferredColorScheme(appearanceColorScheme)
         }
@@ -3542,6 +3563,12 @@ struct ContentView: View {
             }
             .tint(.primary)
             .pickerStyle(.menu)
+            Picker("文字サイズ", selection: $fontSizeModeRaw) {
+                Text("アプリの設定で決める").tag("app")
+                Text("iPhoneの設定に合わせる").tag("system")
+            }
+            .tint(.primary)
+            .pickerStyle(.menu)
             Toggle("一言を表示", isOn: $showPhrase)
             Toggle("済みの進捗を表示", isOn: $showDoneProgress)
             Toggle("バーを表示", isOn: $showProgressBar)
@@ -4400,25 +4427,7 @@ struct ContentView: View {
         } message: {
             Text("Wi-Fi時のみ確認するサイトがあります。モバイル通信でどうしますか？")
         }
-        .overlay(alignment: .bottom) {
-            if let deletedItem {
-                HStack(spacing: 16) {
-                    Text("「\(deletedItem.title)」を削除しました").lineLimit(1)
-                    Button("元に戻す") {
-                        store.restoreDeleted(deletedItem, at: deletedIndex)
-                        self.deletedItem = nil
-                    }
-                    .fontWeight(.semibold)
-                }
-                .font(.subheadline)
-                .padding(.horizontal, 16)
-                .padding(.vertical, 12)
-                .background(.regularMaterial, in: Capsule())
-                .shadow(radius: 6)
-                .padding(.horizontal)
-                .padding(.bottom, 12)
-            }
-        }
+        .overlay(alignment: .bottom) { undoBar }
     }
 
     private var characterSheet: some View {
@@ -5062,7 +5071,7 @@ struct ContentView: View {
                     Text("キャンセル")
                         .font(.subheadline.weight(.semibold))
                         .padding(.horizontal, 10)
-                        .frame(height: 44)
+                        .frame(minHeight: 44)
                         .background(Color.secondary.opacity(0.20), in: Capsule())
                         .contentShape(Rectangle())
                 }
@@ -5239,7 +5248,7 @@ struct ContentView: View {
                         Button {
                             editingTaskOccurrence = card
                         } label: {
-                            TaskRow(card: card, isSimple: displayMode == .simple, tagColors: store.tagColors, onStart: { startTask(card) }, onComplete: { taskStore.complete(card) }, onPause: { pauseTask(card) })
+                            TaskRow(card: card, isSimple: displayMode == .simple, tagColors: store.tagColors, onStart: { startTask(card) }, onComplete: { undoableTaskComplete(card) }, onPause: { pauseTask(card) })
                         }
                         .contextMenu { taskMenu(card) }
                     }
@@ -5298,8 +5307,7 @@ struct ContentView: View {
                                         Label("テンプレートに保存", systemImage: "doc.on.doc")
                                     }
                                     Button(role: .destructive) {
-                                        taskStore.deleteDefinition(definition)
-                                        refreshNotifications()
+                                        deleteTaskDefinitionWithUndo(definition)
                                     } label: {
                                         Label("削除", systemImage: "trash")
                                     }
@@ -5312,8 +5320,7 @@ struct ContentView: View {
                                     }
                                     .tint(.blue)
                                     Button(role: .destructive) {
-                                        taskStore.deleteDefinition(definition)
-                                        refreshNotifications()
+                                        deleteTaskDefinitionWithUndo(definition)
                                     } label: {
                                         Label("削除", systemImage: "trash")
                                     }
@@ -5377,7 +5384,7 @@ struct ContentView: View {
                             Button {
                                 editingTaskOccurrence = card
                             } label: {
-                                TaskCard(card: card, tagColors: store.tagColors, onStart: { startTask(card) }, onComplete: { taskStore.complete(card) }, onPause: { pauseTask(card) })
+                                TaskCard(card: card, tagColors: store.tagColors, onStart: { startTask(card) }, onComplete: { undoableTaskComplete(card) }, onPause: { pauseTask(card) })
                             }
                             .offset(x: cardDragOffsets[card.id] ?? 0)
                             .simultaneousGesture(
@@ -5421,8 +5428,7 @@ struct ContentView: View {
                                         Label("テンプレートに保存", systemImage: "doc.on.doc")
                                     }
                                     Button(role: .destructive) {
-                                        taskStore.deleteDefinition(definition)
-                                        refreshNotifications()
+                                        deleteTaskDefinitionWithUndo(definition)
                                     } label: {
                                         Label("削除", systemImage: "trash")
                                     }
@@ -5461,7 +5467,7 @@ struct ContentView: View {
 
     private func completeAction(for item: LinkItem) -> (() -> Void)? {
         guard item.isStartedToday, !item.isDoneToday, !item.isSkippedToday else { return nil }
-        return { store.setDoneToday(item, true) }
+        return { undoableSiteDone(item, true) }
     }
 
     private func startTask(_ card: TaskCardData) {
@@ -5542,9 +5548,9 @@ struct ContentView: View {
 
     private func performSwipe(_ item: LinkItem, rightward: Bool) {
         if rightward != swipeSwapped {
-            store.setDoneToday(item, !item.isDoneToday)
+            undoableSiteDone(item, !item.isDoneToday)
         } else {
-            store.setSkippedToday(item, !item.isSkippedToday)
+            undoableSiteSkip(item, !item.isSkippedToday)
         }
     }
 
@@ -5586,8 +5592,7 @@ struct ContentView: View {
             }
             .tint(.indigo)
             Button(role: .destructive) {
-                taskStore.deleteOccurrence(card)
-                refreshNotifications()
+                deleteTaskOccurrenceWithUndo(card)
             } label: {
                 Label("この回を削除", systemImage: "trash")
             }
@@ -5597,12 +5602,12 @@ struct ContentView: View {
     private func performTaskSwipe(_ card: TaskCardData, rightward: Bool) {
         if rightward != swipeSwapped {
             if card.isCompleted || card.isExpired {
-                taskStore.reopen(card)
+                undoableTaskReopen(card)
             } else {
-                taskStore.complete(card)
+                undoableTaskComplete(card)
             }
         } else {
-            if card.isSkipped { taskStore.reopen(card) } else { taskStore.skip(card) }
+            if card.isSkipped { undoableTaskReopen(card) } else { undoableTaskSkip(card) }
         }
     }
 
@@ -5620,9 +5625,9 @@ struct ContentView: View {
         }
         Button {
             if card.isCompleted || card.isExpired {
-                taskStore.reopen(card)
+                undoableTaskReopen(card)
             } else {
-                taskStore.complete(card)
+                undoableTaskComplete(card)
             }
         } label: {
             Label(card.isCompleted ? "完了解除"
@@ -5631,7 +5636,7 @@ struct ContentView: View {
                       ? "arrow.uturn.backward" : "checkmark.circle")
         }
         Button {
-            if card.isSkipped { taskStore.reopen(card) } else { taskStore.skip(card) }
+            if card.isSkipped { undoableTaskReopen(card) } else { undoableTaskSkip(card) }
         } label: {
             Label(card.isSkipped ? "やらない解除" : "今日はやらない", systemImage: card.isSkipped ? "arrow.uturn.backward" : "moon.fill")
         }
@@ -5660,7 +5665,7 @@ struct ContentView: View {
             Label("テンプレートに保存", systemImage: "doc.on.doc")
         }
         Button(role: .destructive) {
-            taskStore.deleteOccurrence(card)
+            deleteTaskOccurrenceWithUndo(card)
         } label: {
             Label("この回を削除", systemImage: "trash")
         }
@@ -5674,12 +5679,12 @@ struct ContentView: View {
             }
         }
         Button {
-            store.setDoneToday(item, !item.isDoneToday)
+            undoableSiteDone(item, !item.isDoneToday)
         } label: {
             Label(item.isDoneToday ? "済み解除" : "今日は済み", systemImage: item.isDoneToday ? "arrow.uturn.backward" : "checkmark.circle")
         }
         Button {
-            store.setSkippedToday(item, !item.isSkippedToday)
+            undoableSiteSkip(item, !item.isSkippedToday)
         } label: {
             Label(item.isSkippedToday ? "やらない解除" : "今日はやらない", systemImage: item.isSkippedToday ? "arrow.uturn.backward" : "moon.fill")
         }
@@ -5751,16 +5756,152 @@ struct ContentView: View {
         return selected ? color.color : color.color.opacity(0.45)
     }
 
-    private func deleteWithUndo(_ item: LinkItem) {
-        deletedIndex = store.items.firstIndex(where: { $0.id == item.id }) ?? store.items.count
-        deletedItem = item
-        browserSession.close(item.id)
-        store.delete(item)
+    @ViewBuilder
+    private var undoBar: some View {
+        if let pendingUndo {
+            HStack(spacing: 16) {
+                Text(pendingUndo.message).lineLimit(1)
+                Button("取り消す") { performUndo() }
+                    .fontWeight(.semibold)
+            }
+            .font(.subheadline)
+            .padding(.horizontal, 16)
+            .padding(.vertical, 12)
+            .background(.regularMaterial, in: Capsule())
+            .shadow(radius: 6)
+            .padding(.horizontal)
+            .padding(.bottom, 12)
+        }
+    }
+
+    /// Runs an action that can be undone for a few seconds. Only
+    /// one undo is kept: a new action expires the previous one.
+    private func performUndoable(message: String,
+                                 cleanup: @escaping () -> Void = {},
+                                 action: () -> Void) {
+        expirePendingUndo()
+        loadDayRecords()
+        let snapshot = PendingUndo(
+            message: message,
+            items: store.items,
+            categories: store.categories,
+            tagColors: store.tagColors,
+            hiddenFromTagBarTags: store.hiddenFromTagBarTags,
+            tagKinds: taskStore.tagKinds,
+            definitions: taskStore.definitions,
+            occurrences: taskStore.occurrences,
+            templates: taskStore.templates,
+            doneHistory: DoneHistoryStore.load(),
+            points: rewardPoints.exportState(),
+            dayRecords: dayRecords,
+            cleanup: cleanup)
+        // Keep task photos alive until the undo bar expires.
+        TaskPhotoStore.protect(fileNames: Set(
+            taskStore.definitions.compactMap(\.photoFileName)
+                + taskStore.templates.compactMap(\.photoFileName)))
+        action()
+        let changed = snapshot.items != store.items
+            || snapshot.categories != store.categories
+            || snapshot.definitions != taskStore.definitions
+            || snapshot.occurrences != taskStore.occurrences
+            || snapshot.templates != taskStore.templates
+        guard changed else { return }
+        pendingUndo = snapshot
         let token = UUID()
         undoToken = token
         Task {
             try? await Task.sleep(for: .seconds(5))
-            if undoToken == token { deletedItem = nil }
+            if undoToken == token { expirePendingUndo() }
+        }
+    }
+
+    private func expirePendingUndo() {
+        guard let pendingUndo else { return }
+        self.pendingUndo = nil
+        pendingUndo.cleanup()
+        taskStore.prunePhotoFilesNow()
+    }
+
+    private func performUndo() {
+        guard let snapshot = pendingUndo else { return }
+        pendingUndo = nil
+        undoToken = UUID()
+        rewardPoints.importState(snapshot.points)
+        DoneHistoryStore.replaceAll(snapshot.doneHistory)
+        store.categories = snapshot.categories
+        store.tagColors = snapshot.tagColors
+        store.hiddenFromTagBarTags = snapshot.hiddenFromTagBarTags
+        store.items = snapshot.items
+        taskStore.restoreSnapshot(tagKinds: snapshot.tagKinds,
+                                  definitions: snapshot.definitions,
+                                  occurrences: snapshot.occurrences,
+                                  templates: snapshot.templates)
+        dayRecords = snapshot.dayRecords
+        persistDayRecords()
+        // Keep praise/toast observers from treating the restore as
+        // a fresh completion.
+        previousDoneIDs = Set(store.items.filter(\.isDoneToday).map(\.id))
+        previousCompletedTaskIDs = Set(taskStore.occurrences
+            .filter { $0.status == .completed }.map(\.id))
+        wasAllDone = isAllBadgeTargetsDone
+        updateBadge()
+        saveTodayRecord()
+        refreshNotifications()
+    }
+
+    private func undoableSiteDone(_ item: LinkItem, _ done: Bool) {
+        performUndoable(message: done ? "「\(item.title)」を済みにしました"
+                                      : "「\(item.title)」の済みを解除しました") {
+            store.setDoneToday(item, done)
+        }
+    }
+
+    private func undoableSiteSkip(_ item: LinkItem, _ skipped: Bool) {
+        performUndoable(message: skipped ? "「\(item.title)」を今日はやらないにしました"
+                                         : "「\(item.title)」のやらないを解除しました") {
+            store.setSkippedToday(item, skipped)
+        }
+    }
+
+    private func undoableTaskComplete(_ card: TaskCardData) {
+        performUndoable(message: "「\(card.definition.text)」を完了しました") {
+            taskStore.complete(card)
+        }
+    }
+
+    private func undoableTaskSkip(_ card: TaskCardData) {
+        performUndoable(message: "「\(card.definition.text)」を今日はやらないにしました") {
+            taskStore.skip(card)
+        }
+    }
+
+    private func undoableTaskReopen(_ card: TaskCardData) {
+        performUndoable(message: "「\(card.definition.text)」を未完了に戻しました") {
+            taskStore.reopen(card)
+        }
+    }
+
+    private func deleteWithUndo(_ item: LinkItem) {
+        performUndoable(message: "「\(item.title)」を削除しました",
+                        cleanup: { PageArchiveStore.remove(itemID: item.id) }) {
+            browserSession.close(item.id)
+            // Saved pages are removed only when the undo bar
+            // expires, so undo brings the site back whole.
+            store.items.removeAll { $0.id == item.id }
+        }
+    }
+
+    private func deleteTaskDefinitionWithUndo(_ definition: TaskDefinition) {
+        performUndoable(message: "「\(definition.text)」を削除しました") {
+            taskStore.deleteDefinition(definition)
+            refreshNotifications()
+        }
+    }
+
+    private func deleteTaskOccurrenceWithUndo(_ card: TaskCardData) {
+        performUndoable(message: "「\(card.definition.text)」のこの回を削除しました") {
+            taskStore.deleteOccurrence(card)
+            refreshNotifications()
         }
     }
 
@@ -5863,6 +6004,7 @@ struct ContentView: View {
         bearAccessory = "season"
         bearScarfColorRaw = "theme"
         fontStyleRaw = "standard"
+        fontSizeModeRaw = "app"
         characterRaw = "bear"
         characterNamesRaw = "{}"
         characterDisplayModeRaw = "large"
@@ -6177,6 +6319,7 @@ struct ContentView: View {
                 bearAccessory: bearAccessory,
                 bearScarfColor: bearScarfColorRaw,
                 fontStyle: fontStyleRaw,
+                fontSizeMode: fontSizeModeRaw,
                 character: characterRaw,
                 characterNames: characterNamesRaw,
                 characterDisplayMode: characterDisplayModeRaw,
@@ -6699,6 +6842,7 @@ struct ContentView: View {
                 bearAccessory = appearance.bearAccessory
                 bearScarfColorRaw = appearance.bearScarfColor
                 fontStyleRaw = appearance.fontStyle
+                fontSizeModeRaw = appearance.fontSizeMode ?? "app"
                 characterRaw = appearance.character
                 characterNamesRaw = appearance.characterNames
                 characterDisplayModeRaw = appearance.characterDisplayMode
@@ -7474,13 +7618,13 @@ struct ContentView: View {
             switch entry {
             case .site(let id):
                 if let item = store.items.first(where: { $0.id == id }) {
-                    if action == .done { store.setDoneToday(item, true) }
-                    else if action == .skipped { store.setSkippedToday(item, true) }
+                    if action == .done { undoableSiteDone(item, true) }
+                    else if action == .skipped { undoableSiteSkip(item, true) }
                 }
             case .task(let id):
                 if let card = taskStore.visibleCards().first(where: { $0.id == id }) {
-                    if action == .done { taskStore.complete(card) }
-                    else if action == .skipped { taskStore.skip(card) }
+                    if action == .done { undoableTaskComplete(card) }
+                    else if action == .skipped { undoableTaskSkip(card) }
                     else if action == .paused { pauseTask(card) }
                 }
             }
@@ -7725,6 +7869,7 @@ struct ShareSheet: UIViewControllerRepresentable {
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("6.70", ["取り消しと文字サイズの設定を追加しました。"]),
         ("6.69", ["共有シートからサイトを追加できるようにしました。"]),
         ("6.68", ["バックエンドで動くショートカットを追加しました。"]),
         ("6.67", ["タスクに期限を追加しました。"]),

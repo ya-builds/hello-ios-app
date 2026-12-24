@@ -992,6 +992,7 @@ enum BackgroundBackupBuilder {
                 bearAccessory: string("pocketLink.bearAccessory", "season"),
                 bearScarfColor: string("pocketLink.bearScarfColor", "theme"),
                 fontStyle: string("pocketLink.fontStyle", "standard"),
+                fontSizeMode: string("pocketLink.fontSizeMode", "app"),
                 character: string("pocketLink.character", "bear"),
                 characterNames: string("pocketLink.characterNames", "{}"),
                 characterDisplayMode: string(

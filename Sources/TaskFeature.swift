@@ -88,6 +88,15 @@ enum TaskPhotoStore {
         }
     }
 
+    /// Keeps photo files alive while an undo bar is showing, so a
+    /// deleted task can be restored with its photo. Protection is
+    /// in-memory only; orphans are pruned on the next launch.
+    static func protect(fileNames: Set<String>) {
+        protectedLock.lock()
+        protectedNames.formUnion(fileNames)
+        protectedLock.unlock()
+    }
+
     static func loadData(fileName: String?) -> Data? {
         guard let fileName, !fileName.isEmpty else { return nil }
         return try? Data(contentsOf: fileURL(fileName))
@@ -1059,6 +1068,24 @@ final class TaskStore: ObservableObject {
     func reloadFromDefaults() {
         loadFromDefaults()
         generateOccurrences()
+    }
+
+    /// Restores a snapshot taken before an undoable action.
+    func restoreSnapshot(tagKinds: [String: TagKind],
+                         definitions: [TaskDefinition],
+                         occurrences: [TaskOccurrence],
+                         templates: [TaskTemplate]) {
+        self.tagKinds = tagKinds
+        self.definitions = definitions
+        self.occurrences = occurrences
+        self.templates = templates
+        save()
+    }
+
+    /// Prunes photo files that are no longer referenced (used when
+    /// an undo bar expires after a deletion).
+    func prunePhotoFilesNow() {
+        prunePhotoFiles()
     }
 
     func setDayBoundaryMinutes(_ minutes: Int) {
