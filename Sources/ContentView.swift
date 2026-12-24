@@ -2037,7 +2037,7 @@ struct ContentView: View {
         .sheet(isPresented: $showingSettings) { settingsSheet.preferredColorScheme(appearanceColorScheme) }
         .sheet(isPresented: presentedBinding($showingPomodoro, fromSettings: false)) { PomodoroView().preferredColorScheme(appearanceColorScheme) }
         .sheet(isPresented: presentedBinding($showingChangelog, fromSettings: false)) { ChangelogView().preferredColorScheme(appearanceColorScheme) }
-        .sheet(isPresented: $showingCharacter) { characterSheet.preferredColorScheme(appearanceColorScheme) }
+        .sheet(isPresented: presentedBinding($showingCharacter, fromSettings: false)) { characterSheet.preferredColorScheme(appearanceColorScheme) }
         .sheet(isPresented: presentedBinding($showingArchive, fromSettings: false)) { archiveSheetView }
         .sheet(item: presentedItemBinding($exportFileURL, fromSettings: false)) { url in ShareSheet(items: [url]) }
         .sheet(isPresented: presentedBinding($showingReminders, fromSettings: false)) { remindersSheetView }
@@ -3546,107 +3546,27 @@ struct ContentView: View {
             DisclosureGroup("アイコン") { iconMenuRow }
             DisclosureGroup("テーマカラー") { themeColorMenuRow }
             DisclosureGroup("フォント") { fontMenuRow }
-            pointCategoryDisclosure(title: "キャラクター", prefix: "character:", currentValue: Self.characterOptions.first { $0.id == characterRaw }?.name ?? characterName)
-            pointCategoryDisclosure(title: "小物", prefix: "accessory:", currentValue: shortOptionTitle(Self.accessoryOptions.first { $0.id == bearAccessory }?.title ?? ""))
-            pointCategoryDisclosure(title: "マフラー色", prefix: "scarf:", currentValue: shortOptionTitle(Self.scarfColorOptions.first { $0.id == bearScarfColorRaw }?.title ?? ""))
+            Button {
+                bearNameText = characterName
+                showingCharacter = true
+            } label: {
+                HStack {
+                    Text("キャラクター")
+                    Spacer()
+                    Text(Self.characterOptions.first { $0.id == characterRaw }?.name ?? characterName)
+                        .foregroundStyle(.secondary)
+                    Image(systemName: "chevron.right")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                }
+                .contentShape(Rectangle())
+            }
+            .foregroundStyle(.primary)
         } header: {
             Text("テーマ・アイコン・キャラクター")
         } footer: {
             Text("自動の季節テーマは季節とイベント期間に合わせて変わります。スタンプで解放されるものは今までどおりで、ポイントを使うと欲しいものから先に解放できます。")
         }
-    }
-
-    private func pointCategoryDisclosure(title: String, prefix: String, currentValue: String) -> some View {
-        DisclosureGroup {
-
-            ForEach(pointShopItems.filter { $0.id.hasPrefix(prefix) }) { item in
-                PointShopRow(item: item, stampProgress: headerRoomProgress,
-                             balance: rewardPoints.balance,
-                             isPointUnlocked: rewardPoints.isPointUnlocked(item.id),
-                             isSelected: isPointShopItemSelected(item.id),
-                             onSelect: { selectPointShopItem(item.id) },
-                             onBuy: {
-                                 if rewardPoints.buy(id: item.id, price: item.price) {
-                                     selectPointShopItem(item.id)
-                                     publishWidgetSnapshot()
-                                 }
-                             })
-            }
-        } label: {
-            HStack {
-                Text(title)
-                Spacer()
-                Text(currentValue).foregroundStyle(.secondary)
-            }
-        }
-    }
-
-    private var pointShopItems: [PointCatalogItem] {
-        var items: [PointCatalogItem] = []
-        for option in Self.characterOptions where option.requiredStamps > 0 {
-            items.append(PointCatalogItem(id: "character:\(option.id)", title: "キャラクター「\(option.name)」",
-                                          symbol: "pawprint.fill", price: PointPrices.character,
-                                          requiredStamps: option.requiredStamps))
-        }
-        for option in Self.accessoryOptions where option.requiredStamps > 0 {
-            items.append(PointCatalogItem(id: "accessory:\(option.id)", title: option.title,
-                                          symbol: "gift.fill", price: PointPrices.smallItem,
-                                          requiredStamps: option.requiredStamps))
-        }
-        for option in Self.scarfColorOptions where option.requiredStamps > 0 {
-            items.append(PointCatalogItem(id: "scarf:\(option.id)", title: option.title,
-                                          symbol: "paintpalette.fill", price: PointPrices.smallItem,
-                                          requiredStamps: option.requiredStamps))
-        }
-        for option in Self.themeColorOptions where option.requiredStamps > 0 {
-            items.append(PointCatalogItem(id: "themeColor:\(option.id)", title: option.title,
-                                          symbol: "circle.fill", price: PointPrices.smallItem,
-                                          requiredStamps: option.requiredStamps))
-        }
-        for option in Self.fontOptions where option.requiredStamps > 0 {
-            items.append(PointCatalogItem(id: "font:\(option.id)", title: option.title,
-                                          symbol: "textformat", price: PointPrices.smallItem,
-                                          requiredStamps: option.requiredStamps))
-        }
-        for option in Self.iconOptions where option.requiredStamps > 0 {
-            if let iconName = option.iconName {
-                items.append(PointCatalogItem(id: "icon:\(iconName)", title: "アイコン「\(option.title)」",
-                                              symbol: "app.fill", price: PointPrices.icon,
-                                              requiredStamps: option.requiredStamps))
-            }
-        }
-        return items
-    }
-
-    private func isPointShopItemSelected(_ id: String) -> Bool {
-        let parts = id.split(separator: ":", maxSplits: 1).map(String.init)
-        guard parts.count == 2 else { return false }
-        switch parts[0] {
-        case "character": return characterRaw == parts[1]
-        case "accessory": return bearAccessory == parts[1]
-        case "scarf": return bearScarfColorRaw == parts[1]
-        case "themeColor": return themeColorRaw == parts[1]
-        case "font": return fontStyleRaw == parts[1]
-        case "icon": return UIApplication.shared.alternateIconName == parts[1]
-        default: return false
-        }
-    }
-
-    private func selectPointShopItem(_ id: String) {
-        let parts = id.split(separator: ":", maxSplits: 1).map(String.init)
-        guard parts.count == 2 else { return }
-        switch parts[0] {
-        case "character":
-            characterRaw = parts[1]
-            bearNameText = characterName
-        case "accessory": bearAccessory = parts[1]
-        case "scarf": bearScarfColorRaw = parts[1]
-        case "themeColor": themeColorRaw = parts[1]
-        case "font": fontStyleRaw = parts[1]
-        case "icon": setAlternateIcon(parts[1])
-        default: break
-        }
-        publishWidgetSnapshot()
     }
 
     private var displayBasicSection: some View {
@@ -4543,6 +4463,7 @@ struct ContentView: View {
         }
         .sheet(isPresented: presentedBinding($showingReminders, fromSettings: true)) { remindersSheetView }
         .sheet(isPresented: presentedBinding($showingPomodoro, fromSettings: true)) { PomodoroView().preferredColorScheme(appearanceColorScheme) }
+        .sheet(isPresented: presentedBinding($showingCharacter, fromSettings: true)) { characterSheet.preferredColorScheme(appearanceColorScheme) }
         .sheet(isPresented: presentedBinding($showingChangelog, fromSettings: true)) { ChangelogView().preferredColorScheme(appearanceColorScheme) }
         .sheet(isPresented: presentedBinding($showingArchive, fromSettings: true)) { archiveSheetView }
         .sheet(isPresented: presentedBinding($showingBulkTags, fromSettings: true)) { bulkTagsSheetView }
@@ -8091,6 +8012,7 @@ struct ShareSheet: UIViewControllerRepresentable {
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("6.76", ["設定画面を見直しました。"]),
         ("6.75", ["天気タスクとヘルスケア連携を見直しました。"]),
         ("6.74", ["更新できない問題を直しました。"]),
         ("6.73", ["作業の記録方法を見直しました。"]),
