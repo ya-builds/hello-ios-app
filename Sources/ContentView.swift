@@ -4030,8 +4030,7 @@ struct ContentView: View {
                                           askLocationPermission: source == .current)
                     }
                 },
-                onCitySave: { name in
-                    weatherTasks.setCityName(name)
+                onPlacesChange: {
                     if weatherTasks.enabled {
                         checkWeatherTasks(force: true)
                     }
@@ -6404,8 +6403,8 @@ struct ContentView: View {
                 boundary: DayBoundary(minutes: taskStore.dayBoundaryMinutes),
                 force: force,
                 askLocationPermission: askLocationPermission
-            ) { kind, logicalDay, memo in
-                createWeatherTask(kind: kind, logicalDay: logicalDay, memo: memo)
+            ) { kind, logicalDay, memo, title in
+                createWeatherTask(kind: kind, logicalDay: logicalDay, memo: memo, title: title)
             }
             if !messages.isEmpty {
                 updateBadge()
@@ -6420,11 +6419,15 @@ struct ContentView: View {
     /// Creates today's one-off weather task in the first task tag.
     /// Returns true when the task exists afterwards, including when
     /// the same title was already created for the day by hand.
-    private func createWeatherTask(kind: WeatherTaskKind, logicalDay: Date, memo: String) -> Bool {
+    private func createWeatherTask(kind: WeatherTaskKind, logicalDay: Date, memo: String, title: String) -> Bool {
         let calendar = Calendar.current
         let day = calendar.startOfDay(for: logicalDay)
+        // The same kind for the day counts as existing whatever
+        // place name the title carries (or none, made by hand).
         let alreadyExists = taskStore.definitions.contains { definition in
-            definition.text == kind.title
+            (definition.text == title
+                || definition.text == kind.title
+                || definition.text.hasPrefix("\(kind.title)（"))
                 && calendar.startOfDay(for: definition.startDay) == day
         }
         if alreadyExists { return true }
@@ -6444,7 +6447,7 @@ struct ContentView: View {
         guard let tag else { return false }
         taskStore.upsertDefinition(TaskDefinition(
             tag: tag,
-            text: kind.title,
+            text: title,
             memo: memo,
             hour: 7,
             minute: 0,
@@ -8088,6 +8091,7 @@ struct ShareSheet: UIViewControllerRepresentable {
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("6.75", ["天気タスクとヘルスケア連携を見直しました。"]),
         ("6.74", ["更新できない問題を直しました。"]),
         ("6.73", ["作業の記録方法を見直しました。"]),
         ("6.72", ["スタンバイ表示とポモドーロのショートカットを追加しました。"]),

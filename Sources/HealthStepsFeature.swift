@@ -75,6 +75,10 @@ final class HealthStepsStore: ObservableObject {
     @Published private(set) var currentMode: HealthStepsMode = .daily
     @Published private(set) var currentAchieved = false
     @Published private(set) var statusText: String?
+    /// Why turning on / reading failed, shown even while off so a
+    /// switch that bounces back never fails silently.
+    @Published private(set) var failureGuidance: String?
+    @Published private(set) var failureDiagnostic: String?
     @Published private(set) var isChecking = false
     /// Period key the published current values belong to.
     private var checkedPeriodKey: String?
@@ -196,6 +200,8 @@ final class HealthStepsStore: ObservableObject {
         currentAchieved = false
         checkedPeriodKey = nil
         statusText = nil
+        failureGuidance = nil
+        failureDiagnostic = nil
         save()
     }
 
@@ -208,6 +214,8 @@ final class HealthStepsStore: ObservableObject {
         currentAchieved = false
         checkedPeriodKey = nil
         statusText = nil
+        failureGuidance = nil
+        failureDiagnostic = nil
         save()
     }
 
@@ -224,23 +232,13 @@ final class HealthStepsStore: ObservableObject {
             currentAchieved = false
             checkedPeriodKey = nil
             statusText = nil
+            failureGuidance = nil
+            failureDiagnostic = nil
             save()
             return []
         }
 
-        guard HKHealthStore.isHealthDataAvailable(),
-              let stepType = HKObjectType.quantityType(forIdentifier: .stepCount) else {
-            statusText = "この端末ではヘルスケアを使えません"
-            return []
-        }
-        do {
-            // Read-only: only the step count is requested, and only
-            // at the moment the user turns the integration on.
-            try await healthStore.requestAuthorization(toShare: [], read: [stepType])
-        } catch {
-            statusText = "ヘルスケアの許可を確認できませんでした"
-            return []
-        }
+        guard await requestStepAuthorization() else { return [] }
 
         let sameDayReenable = state.disabledLogicalDay == today && state.activatedLogicalDay != nil
         if !sameDayReenable {
@@ -277,15 +275,58 @@ final class HealthStepsStore: ObservableObject {
     /// Explicitly asks for read permission again, then checks.
     /// Used from the settings button when steps cannot be read.
     func requestPermissionAndCheck(points: RewardPointsStore, boundary: DayBoundary) async -> [String] {
-        guard state.enabled, HKHealthStore.isHealthDataAvailable(),
-              let stepType = HKObjectType.quantityType(forIdentifier: .stepCount) else { return [] }
+        if !state.enabled {
+            return await setEnabled(true, points: points, boundary: boundary)
+        }
+        guard await requestStepAuthorization() else { return [] }
+        return await check(points: points, boundary: boundary)
+    }
+
+    /// Requests read-only step authorization. On failure records a
+    /// user-facing reason, next-step guidance and a small diagnostic
+    /// (error domain/code/description) instead of failing silently.
+    /// A missing HealthKit entitlement (for example when re-signing
+    /// did not register the capability) surfaces here as an error
+    /// without any permission sheet.
+    private func requestStepAuthorization() async -> Bool {
+        guard HKHealthStore.isHealthDataAvailable() else {
+            recordFailure(
+                status: "この端末ではヘルスケアを使えません",
+                guidance: "この端末では歩数連携を使えません。",
+                diagnostic: "isHealthDataAvailable=false")
+            return false
+        }
+        guard let stepType = HKObjectType.quantityType(forIdentifier: .stepCount) else {
+            recordFailure(
+                status: "歩数の種類を取得できませんでした",
+                guidance: "アプリを再起動してもう一度試してください。",
+                diagnostic: "stepCount quantity type unavailable")
+            return false
+        }
         do {
+            // Read-only: only the step count is requested, and only
+            // at the moment the user turns the integration on.
             try await healthStore.requestAuthorization(toShare: [], read: [stepType])
         } catch {
-            statusText = "ヘルスケアの許可を確認できませんでした"
-            return []
+            let nsError = error as NSError
+            recordFailure(
+                status: "ヘルスケアの許可を求められませんでした",
+                guidance: "許可画面が出なかった場合は、アプリの署名でヘルスケアが使える形になっていない可能性があります。SideStoreで更新し直してから、もう一度オンにしてください。それでも出ない場合は、下の診断表示を伝えてください。",
+                diagnostic: "\(nsError.domain) \(nsError.code): \(nsError.localizedDescription)")
+            return false
         }
-        return await check(points: points, boundary: boundary)
+        // Note: iOS never reveals whether read access was granted or
+        // denied, so a denied permission only shows up later as
+        // steps that cannot be read.
+        failureGuidance = nil
+        failureDiagnostic = nil
+        return true
+    }
+
+    private func recordFailure(status: String, guidance: String, diagnostic: String) {
+        statusText = status
+        failureGuidance = guidance
+        failureDiagnostic = diagnostic
     }
 
     // MARK: Configuration changes
@@ -417,7 +458,11 @@ final class HealthStepsStore: ObservableObject {
             currentMode = current.mode
             currentAchieved = state.awardedPeriodKeys.contains(current.key)
             checkedPeriodKey = current.key
-            statusText = "歩数を取得できません"
+            let nsError = error as NSError
+            recordFailure(
+                status: "歩数を取得できません",
+                guidance: "許可が拒否されているか、歩数データがありません。設定アプリ→プライバシーとセキュリティ→ヘルスケアで、このアプリの歩数の読み取りがオンになっているか確認してください。",
+                diagnostic: "\(nsError.domain) \(nsError.code): \(nsError.localizedDescription)")
             return []
         }
 
@@ -472,10 +517,17 @@ final class HealthStepsStore: ObservableObject {
         currentAchieved = awarded.contains(current.key)
         checkedPeriodKey = current.key
         if currentAchieved {
+            failureGuidance = nil
+            failureDiagnostic = nil
             statusText = "達成済み（+\(current.mode.points)ポイント）"
         } else if steps == nil {
-            statusText = "歩数を取得できません"
+            recordFailure(
+                status: "歩数を取得できません",
+                guidance: "許可が拒否されているか、歩数データがありません。設定アプリ→プライバシーとセキュリティ→ヘルスケアで、このアプリの歩数の読み取りがオンになっているか確認してください。",
+                diagnostic: "no step samples in current period")
         } else if let steps {
+            failureGuidance = nil
+            failureDiagnostic = nil
             statusText = hasUnavailableDay
                 ? "あと\((current.target - steps).formatted())歩（取得できない日があります）"
                 : "あと\((current.target - steps).formatted())歩"
@@ -598,14 +650,21 @@ struct HealthStepsSettingsSection: View {
                 }
                 if store.currentSteps == nil && !store.isChecking {
                     Button("ヘルスケアの許可を確認") { onPermission() }
-                    Text("許可したのに取得できない場合は、設定アプリのヘルスケアで歩数の読み取りがオンになっているか確認してください。")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
                 }
+                failureTexts
             } else {
                 Text("オンにすると歩数の読み取り許可を求めます。日ごとは目標達成で1ポイント、週ごとは1週間の合計が目標×7歩以上で7ポイントです。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
+                if let status = store.statusText {
+                    Text(status)
+                        .font(.caption)
+                        .foregroundStyle(Color.orange)
+                }
+                failureTexts
+                if store.failureGuidance != nil {
+                    Button("もう一度オンにする") { onPermission() }
+                }
             }
             if let pending = store.pendingEffectiveDay {
                 Text("変更は\(pending.formatted(.dateTime.month().day()))から適用されます")
@@ -615,6 +674,21 @@ struct HealthStepsSettingsSection: View {
         }
         .task(id: isExpanded) {
             if isExpanded { onRefresh() }
+        }
+    }
+
+    @ViewBuilder
+    private var failureTexts: some View {
+        if let guidance = store.failureGuidance {
+            Text(guidance)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+        if let diagnostic = store.failureDiagnostic {
+            Text("診断：\(diagnostic)")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+                .textSelection(.enabled)
         }
     }
 }

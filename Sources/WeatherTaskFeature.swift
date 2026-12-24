@@ -23,6 +23,58 @@ enum WeatherLocationSource: String, Codable, CaseIterable, Identifiable, Equatab
     var label: String { self == .current ? "現在地" : "市区町村" }
 }
 
+/// One registered place for the city source. Places are checked in
+/// list order: the first (top) place whose forecast matches a task
+/// kind is the one named in that task's title.
+struct WeatherPlace: Codable, Equatable, Identifiable {
+    var id: UUID = UUID()
+    /// What the user typed, e.g. "埼玉県富士見市".
+    var inputName: String
+    /// Display name with prefecture, e.g. "埼玉県 富士見市".
+    var resolvedName: String?
+    /// Short name used in task titles, e.g. "富士見市".
+    var shortName: String?
+    var latitude: Double?
+    var longitude: Double?
+
+    var displayName: String { resolvedName ?? inputName }
+    var titleName: String { shortName ?? resolvedName ?? inputName }
+    var coordinate: CLLocationCoordinate2D? {
+        guard let latitude, let longitude else { return nil }
+        return CLLocationCoordinate2D(latitude: latitude, longitude: longitude)
+    }
+
+    init(id: UUID = UUID(), inputName: String, resolvedName: String? = nil,
+         shortName: String? = nil, latitude: Double? = nil, longitude: Double? = nil) {
+        self.id = id
+        self.inputName = inputName
+        self.resolvedName = resolvedName
+        self.shortName = shortName
+        self.latitude = latitude
+        self.longitude = longitude
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
+        inputName = try container.decodeIfPresent(String.self, forKey: .inputName) ?? ""
+        resolvedName = try container.decodeIfPresent(String.self, forKey: .resolvedName)
+        shortName = try container.decodeIfPresent(String.self, forKey: .shortName)
+        latitude = try container.decodeIfPresent(Double.self, forKey: .latitude)
+        longitude = try container.decodeIfPresent(Double.self, forKey: .longitude)
+    }
+}
+
+/// A geocoding candidate shown for the user to pick from, with the
+/// prefecture included so same-name places can be told apart.
+struct WeatherPlaceCandidate: Equatable, Identifiable {
+    var displayName: String
+    var shortName: String
+    var latitude: Double
+    var longitude: Double
+    var id: String { "\(displayName)|\(latitude)|\(longitude)" }
+}
+
 struct WeatherTaskState: Codable, Equatable {
     var enabled: Bool = false
     var source: WeatherLocationSource = .current
@@ -32,6 +84,10 @@ struct WeatherTaskState: Codable, Equatable {
     var cityLatitude: Double?
     var cityLongitude: Double?
     var resolvedCityName: String?
+    /// Registered places in priority order (top first). The legacy
+    /// single-city fields above mirror the first place so older
+    /// backups and older app versions keep working.
+    var places: [WeatherPlace] = []
     /// "2026-12-24|umbrella" keys for days a weather task was
     /// already created (or already existed). A recorded day is
     /// never created again, even after the task is completed,
@@ -51,6 +107,7 @@ struct WeatherTaskState: Codable, Equatable {
         cityLatitude = try container.decodeIfPresent(Double.self, forKey: .cityLatitude)
         cityLongitude = try container.decodeIfPresent(Double.self, forKey: .cityLongitude)
         resolvedCityName = try container.decodeIfPresent(String.self, forKey: .resolvedCityName)
+        places = try container.decodeIfPresent([WeatherPlace].self, forKey: .places) ?? []
         createdRecordKeys = try container.decodeIfPresent([String].self, forKey: .createdRecordKeys) ?? []
         lastCheckedDayKey = try container.decodeIfPresent(String.self, forKey: .lastCheckedDayKey)
         lastSummary = try container.decodeIfPresent(String.self, forKey: .lastSummary)
@@ -137,6 +194,14 @@ final class WeatherTaskStore: ObservableObject {
     @Published private(set) var statusText: String?
     @Published private(set) var isChecking = false
     @Published private(set) var locationPermissionNeeded = false
+    /// Candidates waiting for the user to pick one in settings.
+    @Published private(set) var candidates: [WeatherPlaceCandidate] = []
+    @Published private(set) var isSearchingPlaces = false
+    private var candidateInputName = ""
+    /// When set, picking a candidate replaces this place (used when
+    /// a registered place could not be resolved unambiguously)
+    /// instead of appending a new one.
+    private var candidateReplacementID: UUID?
 
     private let locationFetcher = OneShotLocationFetcher()
     private let stateKey = "pocketLink.weatherTasks.v1"
@@ -160,11 +225,43 @@ final class WeatherTaskStore: ObservableObject {
     var enabled: Bool { state.enabled }
     var source: WeatherLocationSource { state.source }
     var cityName: String { state.cityName }
+    var places: [WeatherPlace] { state.places }
 
     private static func normalised(_ input: WeatherTaskState) -> WeatherTaskState {
         var state = input
         state.cityName = state.cityName.trimmingCharacters(in: .whitespacesAndNewlines)
         if state.cityLatitude == nil || state.cityLongitude == nil {
+            state.cityLatitude = nil
+            state.cityLongitude = nil
+            state.resolvedCityName = nil
+        }
+        // Migrate the legacy single city to a one-item place list.
+        if state.places.isEmpty && !state.cityName.isEmpty {
+            state.places = [WeatherPlace(
+                inputName: state.cityName,
+                resolvedName: state.resolvedCityName,
+                shortName: state.resolvedCityName.map { $0.split(separator: " ").last.map(String.init) ?? $0 },
+                latitude: state.cityLatitude,
+                longitude: state.cityLongitude)]
+        }
+        state.places = state.places.compactMap { place in
+            var place = place
+            place.inputName = place.inputName.trimmingCharacters(in: .whitespacesAndNewlines)
+            if place.inputName.isEmpty && (place.resolvedName ?? "").isEmpty { return nil }
+            if place.latitude == nil || place.longitude == nil {
+                place.latitude = nil
+                place.longitude = nil
+            }
+            return place
+        }
+        // Mirror the first place into the legacy fields.
+        if let first = state.places.first {
+            state.cityName = first.inputName
+            state.cityLatitude = first.latitude
+            state.cityLongitude = first.longitude
+            state.resolvedCityName = first.resolvedName
+        } else {
+            state.cityName = ""
             state.cityLatitude = nil
             state.cityLongitude = nil
             state.resolvedCityName = nil
@@ -247,13 +344,66 @@ final class WeatherTaskStore: ObservableObject {
         save()
     }
 
-    func setCityName(_ name: String) {
-        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard trimmed != state.cityName else { return }
-        state.cityName = trimmed
-        state.cityLatitude = nil
-        state.cityLongitude = nil
-        state.resolvedCityName = nil
+    /// Searches for places matching the typed text. The text may
+    /// start with a prefecture ("埼玉県富士見市", "埼玉県 富士見市")
+    /// and may end with 市・区・町・村; both are handled so the
+    /// geocoding lookup hits. Results are published as `candidates`
+    /// for the user to pick from.
+    func searchPlaces(_ text: String) async {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !isSearchingPlaces else { return }
+        isSearchingPlaces = true
+        defer { isSearchingPlaces = false }
+        candidateInputName = trimmed
+        candidateReplacementID = nil
+        candidates = await geocodeCandidates(input: trimmed)
+        if candidates.isEmpty {
+            statusText = "「\(trimmed)」の場所が見つかりませんでした"
+        }
+    }
+
+    /// Adds the picked candidate as a new place (at the bottom of
+    /// the priority list), or replaces the unresolved place that
+    /// the candidates were shown for.
+    func selectCandidate(_ candidate: WeatherPlaceCandidate) {
+        let place = WeatherPlace(
+            inputName: candidateInputName.isEmpty ? candidate.displayName : candidateInputName,
+            resolvedName: candidate.displayName,
+            shortName: candidate.shortName,
+            latitude: candidate.latitude,
+            longitude: candidate.longitude)
+        if let replacementID = candidateReplacementID,
+           let index = state.places.firstIndex(where: { $0.id == replacementID }) {
+            var replaced = place
+            replaced.id = replacementID
+            state.places[index] = replaced
+        } else if !state.places.contains(where: {
+            $0.latitude == candidate.latitude && $0.longitude == candidate.longitude
+        }) {
+            state.places.append(place)
+        }
+        candidates = []
+        candidateReplacementID = nil
+        state = Self.normalised(state)
+        state.lastCheckedDayKey = nil
+        statusText = nil
+        save()
+    }
+
+    func removePlace(id: UUID) {
+        state.places.removeAll { $0.id == id }
+        state = Self.normalised(state)
+        state.lastCheckedDayKey = nil
+        save()
+    }
+
+    /// Moves a place one step up (-1) or down (+1) in priority.
+    func movePlace(id: UUID, offset: Int) {
+        guard let index = state.places.firstIndex(where: { $0.id == id }) else { return }
+        let target = index + offset
+        guard state.places.indices.contains(target) else { return }
+        state.places.swapAt(index, target)
+        state = Self.normalised(state)
         state.lastCheckedDayKey = nil
         save()
     }
@@ -300,7 +450,7 @@ final class WeatherTaskStore: ObservableObject {
     /// nothing and is retried on the next open.
     func check(boundary: DayBoundary, force: Bool = false,
                askLocationPermission: Bool = false,
-               createTask: (WeatherTaskKind, Date, String) -> Bool) async -> [String] {
+               createTask: (WeatherTaskKind, Date, String, String) -> Bool) async -> [String] {
         guard state.enabled, !isChecking else { return [] }
         let today = boundary.logicalDate(for: Date())
         let todayKey = Self.dayKey(today)
@@ -313,33 +463,73 @@ final class WeatherTaskStore: ObservableObject {
         isChecking = true
         defer { isChecking = false }
 
-        guard let coordinate = await resolveCoordinate(askPermission: askLocationPermission) else {
-            refreshPermissionFlag()
-            return []
-        }
-        guard let forecast = await fetchForecast(coordinate: coordinate, logicalDayKey: todayKey) else {
-            statusText = "天気予報を取得できませんでした"
-            return []
+        // Forecasts in priority order (top place first).
+        var checked: [(placeName: String, titleName: String?, forecast: DailyForecast)] = []
+        var anyFailure = false
+        switch state.source {
+        case .current:
+            guard let coordinate = await resolveCurrentCoordinate(askPermission: askLocationPermission) else {
+                refreshPermissionFlag()
+                return []
+            }
+            guard let forecast = await fetchForecast(coordinate: coordinate, logicalDayKey: todayKey) else {
+                statusText = "天気予報を取得できませんでした"
+                return []
+            }
+            checked = [("現在地", nil, forecast)]
+        case .city:
+            guard !state.places.isEmpty else {
+                statusText = "市区町村を登録してください"
+                return []
+            }
+            for place in state.places {
+                guard let resolved = await resolvePlace(place) else {
+                    anyFailure = true
+                    continue
+                }
+                guard let forecast = await fetchForecast(coordinate: resolved.coordinate,
+                                                         logicalDayKey: todayKey) else {
+                    anyFailure = true
+                    continue
+                }
+                checked.append((resolved.displayName, resolved.titleName, forecast))
+            }
+            if checked.isEmpty {
+                if statusText == nil { statusText = "天気予報を取得できませんでした" }
+                return []
+            }
         }
 
         var messages: [String] = []
         var records = Set(state.createdRecordKeys)
-        for kind in forecast.kinds {
+        for kind in WeatherTaskKind.allCases {
+            // The topmost place whose forecast matches names the task.
+            let matching = checked.filter { $0.forecast.kinds.contains(kind) }
+            guard let first = matching.first else { continue }
             let recordKey = "\(todayKey)|\(kind.rawValue)"
             guard !records.contains(recordKey) else { continue }
-            if createTask(kind, today, forecast.memoText) {
+            let title = first.titleName.map { "\(kind.title)（\($0)）" } ?? kind.title
+            let memo = matching.map { entry in
+                entry.forecast.memoText.isEmpty
+                    ? entry.placeName
+                    : "\(entry.placeName)：\(entry.forecast.memoText)"
+            }.joined(separator: "\n")
+            if createTask(kind, today, memo, title) {
                 records.insert(recordKey)
-                messages.append("天気タスクを追加しました：\(kind.title)")
+                messages.append("天気タスクを追加しました：\(title)")
             }
         }
         state.createdRecordKeys = Array(records).sorted()
-        state.lastCheckedDayKey = todayKey
-        let place = state.source == .city
-            ? (state.resolvedCityName ?? state.cityName)
-            : "現在地"
-        let summary = forecast.memoText.isEmpty
-            ? "\(place)の今日の予報を確認しました"
-            : "\(place)：\(forecast.memoText)"
+        // If some place could not be checked, retry on the next
+        // open instead of marking the day done.
+        if !anyFailure {
+            state.lastCheckedDayKey = todayKey
+        }
+        let summary = checked.map { entry in
+            entry.forecast.memoText.isEmpty
+                ? "\(entry.placeName)の今日の予報を確認しました"
+                : "\(entry.placeName)：\(entry.forecast.memoText)"
+        }.joined(separator: "／")
         state.lastSummary = summary
         statusText = summary
         refreshPermissionFlag()
@@ -347,77 +537,208 @@ final class WeatherTaskStore: ObservableObject {
         return messages
     }
 
-    private func resolveCoordinate(askPermission: Bool) async -> CLLocationCoordinate2D? {
-        switch state.source {
-        case .current:
-            let coordinate = await locationFetcher.fetch(askPermission: askPermission)
-            if coordinate == nil {
-                statusText = locationFetcher.authorizationStatus == .denied
-                    || locationFetcher.authorizationStatus == .restricted
-                    ? "現在地の許可がありません。市区町村に切り替えるか、設定アプリで許可してください"
-                    : "現在地を取得できませんでした"
-            }
-            return coordinate
-        case .city:
-            if let latitude = state.cityLatitude, let longitude = state.cityLongitude {
-                return CLLocationCoordinate2D(latitude: latitude, longitude: longitude)
-            }
-            guard !state.cityName.isEmpty else {
-                statusText = "市区町村名を登録してください"
-                return nil
-            }
-            guard let resolved = await geocode(cityName: state.cityName) else {
-                statusText = "「\(state.cityName)」の場所が見つかりませんでした"
-                return nil
-            }
-            state.cityLatitude = resolved.coordinate.latitude
-            state.cityLongitude = resolved.coordinate.longitude
-            state.resolvedCityName = resolved.name
+    private func resolveCurrentCoordinate(askPermission: Bool) async -> CLLocationCoordinate2D? {
+        let coordinate = await locationFetcher.fetch(askPermission: askPermission)
+        if coordinate == nil {
+            statusText = locationFetcher.authorizationStatus == .denied
+                || locationFetcher.authorizationStatus == .restricted
+                ? "現在地の許可がありません。市区町村に切り替えるか、設定アプリで許可してください"
+                : "現在地を取得できませんでした"
+        }
+        return coordinate
+    }
+
+    /// Resolves one registered place to coordinates, geocoding and
+    /// caching when needed. When several same-name candidates match
+    /// and none is clearly the one, nothing is guessed: the
+    /// candidates are published for the user to pick in settings.
+    private func resolvePlace(_ place: WeatherPlace) async -> WeatherPlace? {
+        if place.coordinate != nil { return place }
+        let found = await geocodeCandidates(input: place.inputName)
+        guard let first = found.first else {
+            statusText = "「\(place.inputName)」の場所が見つかりませんでした"
+            return nil
+        }
+        // A single candidate, or one clearly ahead of the rest
+        // (exact city match), is used as-is.
+        let clearWinner = found.count == 1
+            || (first.shortName == Self.strippedCityName(place.inputName)
+                || first.displayName.hasSuffix(Self.strippedCityName(place.inputName)))
+            && found.dropFirst().allSatisfy { $0.shortName != first.shortName }
+        guard clearWinner else {
+            candidateInputName = place.inputName
+            candidateReplacementID = place.id
+            candidates = found
+            statusText = "「\(place.inputName)」は候補が複数あります。設定で選んでください"
+            return nil
+        }
+        var resolved = place
+        resolved.resolvedName = first.displayName
+        resolved.shortName = first.shortName
+        resolved.latitude = first.latitude
+        resolved.longitude = first.longitude
+        if let index = state.places.firstIndex(where: { $0.id == place.id }) {
+            state.places[index] = resolved
+            state = Self.normalised(state)
             save()
-            return resolved.coordinate
+        }
+        return resolved
+    }
+
+    // MARK: Geocoding
+
+    private static let prefectures = [
+        "北海道", "青森県", "岩手県", "宮城県", "秋田県", "山形県", "福島県",
+        "茨城県", "栃木県", "群馬県", "埼玉県", "千葉県", "東京都", "神奈川県",
+        "新潟県", "富山県", "石川県", "福井県", "山梨県", "長野県", "岐阜県",
+        "静岡県", "愛知県", "三重県", "滋賀県", "京都府", "大阪府", "兵庫県",
+        "奈良県", "和歌山県", "鳥取県", "島根県", "岡山県", "広島県", "山口県",
+        "徳島県", "香川県", "愛媛県", "高知県", "福岡県", "佐賀県", "長崎県",
+        "熊本県", "大分県", "宮崎県", "鹿児島県", "沖縄県",
+    ]
+
+    /// Splits typed text into an optional prefecture and the rest,
+    /// accepting "埼玉県富士見市", "埼玉県 富士見市" and "埼玉 富士見".
+    private static func parsePlaceInput(_ input: String) -> (prefecture: String?, city: String) {
+        var text = input.trimmingCharacters(in: .whitespacesAndNewlines)
+        for prefecture in prefectures {
+            if text.hasPrefix(prefecture) {
+                text = String(text.dropFirst(prefecture.count))
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                return (prefecture, text)
+            }
+            let short = String(prefecture.dropLast())
+            if text.hasPrefix(short), text.count > short.count {
+                let rest = String(text.dropFirst(short.count))
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                // Only treat it as a prefecture when what follows
+                // looks like a separate city name. ("大阪市" must
+                // not split into 大阪府 + 市.)
+                if rest.count >= 2 {
+                    return (prefecture, rest)
+                }
+            }
+        }
+        return (nil, text)
+    }
+
+    /// "富士見市" -> "富士見". Open-Meteo often only hits the
+    /// suffix-less form, while some cities only hit with the suffix,
+    /// so both forms are searched.
+    private static func strippedCityName(_ name: String) -> String {
+        let parsed = parsePlaceInput(name)
+        var city = parsed.city
+        for suffix in ["市", "区", "町", "村"] where city.hasSuffix(suffix) && city.count > 1 {
+            city = String(city.dropLast())
+            break
+        }
+        return city
+    }
+
+    private struct GeocodeResult: Decodable {
+        var name: String
+        var latitude: Double
+        var longitude: Double
+        var countryCode: String?
+        var admin1: String?
+        var admin2: String?
+        var admin3: String?
+        var featureCode: String?
+        var population: Int?
+
+        enum CodingKeys: String, CodingKey {
+            case name, latitude, longitude, admin1, admin2, admin3, population
+            case countryCode = "country_code"
+            case featureCode = "feature_code"
+        }
+
+        var displayName: String {
+            var parts: [String] = []
+            for part in [admin1, admin2, admin3] {
+                if let part, !part.isEmpty, !parts.contains(part) {
+                    parts.append(part)
+                }
+            }
+            if parts.isEmpty { return name }
+            if !parts.contains(where: { $0 == name || $0.hasPrefix(name) }) {
+                parts.append(name)
+            }
+            return parts.joined(separator: " ")
+        }
+
+        var shortName: String {
+            if admin2 == name || admin3 == name { return name }
+            if let admin3, admin3.hasSuffix("町") || admin3.hasSuffix("村") { return admin3 }
+            return admin2 ?? name
         }
     }
 
-    private func geocode(cityName: String) async -> (name: String, coordinate: CLLocationCoordinate2D)? {
+    private func geocodeCandidates(input: String) async -> [WeatherPlaceCandidate] {
+        let parsed = Self.parsePlaceInput(input)
+        let city = parsed.city.isEmpty ? input : parsed.city
+        var queries: [String] = []
+        for query in [city, Self.strippedCityName(city)] where !query.isEmpty && !queries.contains(query) {
+            queries.append(query)
+        }
+        var results: [GeocodeResult] = []
+        for query in queries {
+            results.append(contentsOf: await geocodeSearch(name: query))
+        }
+        // Japanese places only; a named prefecture narrows the list.
+        results = results.filter { $0.countryCode == "JP" }
+        if let prefecture = parsed.prefecture {
+            results = results.filter { $0.admin1 == prefecture }
+        }
+        let core = Self.strippedCityName(city)
+        func score(_ result: GeocodeResult) -> Int {
+            var value = 0
+            if result.admin2 == city || result.admin3 == city || result.name == city { value += 100 }
+            if result.name == core || result.admin2 == core + "市" || result.admin3 == core + "町" { value += 60 }
+            switch result.featureCode {
+            case "PPLC", "PPLA", "PPLA2": value += 30
+            case "PPL": value += 10
+            default: break
+            }
+            value += min((result.population ?? 0) / 100_000, 20)
+            return value
+        }
+        var seen = Set<String>()
+        return results
+            .sorted { score($0) > score($1) }
+            .compactMap { result in
+                let candidate = WeatherPlaceCandidate(
+                    displayName: result.displayName,
+                    shortName: result.shortName,
+                    latitude: result.latitude,
+                    longitude: result.longitude)
+                guard seen.insert(candidate.id).inserted else { return nil }
+                return candidate
+            }
+            .prefix(10)
+            .map { $0 }
+    }
+
+    private func geocodeSearch(name: String) async -> [GeocodeResult] {
         var components = URLComponents(string: "https://geocoding-api.open-meteo.com/v1/search")!
         components.queryItems = [
-            URLQueryItem(name: "name", value: cityName),
-            URLQueryItem(name: "count", value: "5"),
+            URLQueryItem(name: "name", value: name),
+            URLQueryItem(name: "count", value: "10"),
             URLQueryItem(name: "language", value: "ja"),
             URLQueryItem(name: "format", value: "json"),
         ]
-        guard let url = components.url else { return nil }
+        guard let url = components.url else { return [] }
         struct Response: Decodable {
-            struct Result: Decodable {
-                var name: String
-                var latitude: Double
-                var longitude: Double
-                var countryCode: String?
-                var admin1: String?
-
-                enum CodingKeys: String, CodingKey {
-                    case name, latitude, longitude, admin1
-                    case countryCode = "country_code"
-                }
-            }
-            var results: [Result]?
+            var results: [GeocodeResult]?
         }
         do {
             var request = URLRequest(url: url, timeoutInterval: 15)
             request.cachePolicy = .reloadIgnoringLocalCacheData
             let (data, response) = try await URLSession.shared.data(for: request)
             guard (response as? HTTPURLResponse)?.statusCode == 200,
-                  let decoded = try? JSONDecoder().decode(Response.self, from: data),
-                  let results = decoded.results, !results.isEmpty else { return nil }
-            let chosen = results.first { $0.countryCode == "JP" } ?? results[0]
-            let displayName = [chosen.admin1, chosen.name]
-                .compactMap { $0 }
-                .filter { !$0.isEmpty }
-                .joined(separator: " ")
-            return (displayName.isEmpty ? chosen.name : displayName,
-                    CLLocationCoordinate2D(latitude: chosen.latitude, longitude: chosen.longitude))
+                  let decoded = try? JSONDecoder().decode(Response.self, from: data) else { return [] }
+            return decoded.results ?? []
         } catch {
-            return nil
+            return []
         }
     }
 
@@ -480,7 +801,7 @@ struct WeatherTaskSettingsSection: View {
     @Binding var isExpanded: Bool
     var onToggle: (Bool) -> Void
     var onSourceChange: (WeatherLocationSource) -> Void
-    var onCitySave: (String) -> Void
+    var onPlacesChange: () -> Void
     var onCheckNow: () -> Void
     var onPermission: () -> Void
 
@@ -502,13 +823,72 @@ struct WeatherTaskSettingsSection: View {
             }
             .tint(.primary)
             if store.source == .city {
+                if !store.places.isEmpty {
+                    Text("登録した場所（上が優先）")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    ForEach(Array(store.places.enumerated()), id: \.element.id) { index, place in
+                        HStack {
+                            Text(place.displayName)
+                            Spacer()
+                            Button {
+                                store.movePlace(id: place.id, offset: -1)
+                                onPlacesChange()
+                            } label: {
+                                Image(systemName: "chevron.up")
+                            }
+                            .disabled(index == 0)
+                            .accessibilityLabel("\(place.displayName)を上へ")
+                            Button {
+                                store.movePlace(id: place.id, offset: 1)
+                                onPlacesChange()
+                            } label: {
+                                Image(systemName: "chevron.down")
+                            }
+                            .disabled(index == store.places.count - 1)
+                            .accessibilityLabel("\(place.displayName)を下へ")
+                            Button(role: .destructive) {
+                                store.removePlace(id: place.id)
+                                onPlacesChange()
+                            } label: {
+                                Image(systemName: "trash")
+                            }
+                            .accessibilityLabel("\(place.displayName)を削除")
+                        }
+                        .buttonStyle(.borderless)
+                    }
+                }
                 HStack {
-                    TextField("市区町村名（例：富士見市）", text: $cityText)
+                    TextField("市区町村名（例：埼玉県富士見市）", text: $cityText)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
-                        .onSubmit { onCitySave(cityText) }
-                    Button("確認") { onCitySave(cityText) }
-                        .disabled(cityText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        .onSubmit { search() }
+                    Button("検索") { search() }
+                        .disabled(cityText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                                  || store.isSearchingPlaces)
+                }
+                if store.isSearchingPlaces {
+                    Text("探しています…")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                if !store.candidates.isEmpty {
+                    Text("候補から選んでください")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    ForEach(store.candidates) { candidate in
+                        Button {
+                            store.selectCandidate(candidate)
+                            cityText = ""
+                            onPlacesChange()
+                        } label: {
+                            HStack {
+                                Text(candidate.displayName)
+                                Spacer()
+                                Image(systemName: "plus.circle")
+                            }
+                        }
+                    }
                 }
             }
             if store.enabled {
@@ -524,14 +904,14 @@ struct WeatherTaskSettingsSection: View {
                         .foregroundStyle(.secondary)
                 }
             }
-            Text("朝にアプリを開いたとき、その日の予報を確認します。降水確率\(WeatherTaskStore.rainProbabilityThreshold)%以上で「傘を持っていく」、最低\(Int(WeatherTaskStore.coatLowThreshold))℃以下か最高\(Int(WeatherTaskStore.coatHighThreshold))℃以下で「上着を持っていく」をその日だけ出します。現在地は確認のときだけ使います。天気予報：Open-Meteo")
+            Text("朝にアプリを開いたとき、その日の予報を確認します。降水確率\(WeatherTaskStore.rainProbabilityThreshold)%以上で「傘を持っていく」、最低\(Int(WeatherTaskStore.coatLowThreshold))℃以下か最高\(Int(WeatherTaskStore.coatHighThreshold))℃以下で「上着を持っていく」をその日だけ出します。市区町村は複数登録でき、条件に当たった場所のうち一番上の場所がタスク名に入ります。現在地は確認のときだけ使います。天気予報：Open-Meteo")
                 .font(.caption)
                 .foregroundStyle(.secondary)
         }
-        .task(id: isExpanded) {
-            if isExpanded && cityText.isEmpty {
-                cityText = store.cityName
-            }
-        }
+    }
+
+    private func search() {
+        let text = cityText
+        Task { await store.searchPlaces(text) }
     }
 }

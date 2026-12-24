@@ -194,8 +194,8 @@ targets:
         TARGETED_DEVICE_FAMILY: "1,2"
         SWIFT_VERSION: "5.0"
         SWIFT_ACTIVE_COMPILATION_CONDITIONS: "MAIN_APP $(inherited)"
-        MARKETING_VERSION: "6.74"
-        CURRENT_PROJECT_VERSION: "174"
+        MARKETING_VERSION: "6.75"
+        CURRENT_PROJECT_VERSION: "175"
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         ASSETCATALOG_COMPILER_ALTERNATE_APPICON_NAMES: "WhiteBear PawIcon BookStarIcon CheckIcon MaiIcon HeartPawIcon RibbonStarIcon PuddingIcon ProgressCheckIcon CalendarBookmarkIcon FlatCalendarBookmarkIcon GreenCalendarBookmarkIcon WideBookmarkCheckIcon"
         ASSETCATALOG_COMPILER_INCLUDE_ALL_APPICON_ASSETS: "YES"
@@ -243,8 +243,8 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: com.example.helloapp.watchkitapp
         TARGETED_DEVICE_FAMILY: "4"
         SWIFT_VERSION: "5.0"
-        MARKETING_VERSION: "6.74"
-        CURRENT_PROJECT_VERSION: "174"
+        MARKETING_VERSION: "6.75"
+        CURRENT_PROJECT_VERSION: "175"
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         SKIP_INSTALL: "YES"
         ENABLE_USER_SCRIPT_SANDBOXING: "NO"
@@ -274,8 +274,8 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: com.example.helloapp.watchkitapp.widget
         TARGETED_DEVICE_FAMILY: "4"
         SWIFT_VERSION: "5.0"
-        MARKETING_VERSION: "6.74"
-        CURRENT_PROJECT_VERSION: "174"
+        MARKETING_VERSION: "6.75"
+        CURRENT_PROJECT_VERSION: "175"
         SKIP_INSTALL: "YES"
   HelloWidget:
     type: app-extension
@@ -321,8 +321,8 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: com.example.helloapp.widget
         TARGETED_DEVICE_FAMILY: "1,2"
         SWIFT_VERSION: "5.0"
-        MARKETING_VERSION: "6.74"
-        CURRENT_PROJECT_VERSION: "174"
+        MARKETING_VERSION: "6.75"
+        CURRENT_PROJECT_VERSION: "175"
         SKIP_INSTALL: "YES"
         ENABLE_USER_SCRIPT_SANDBOXING: "NO"
   HelloShare:
@@ -380,7 +380,7 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: com.example.helloapp.share
         TARGETED_DEVICE_FAMILY: "1,2"
         SWIFT_VERSION: "5.0"
-        MARKETING_VERSION: "6.74"
-        CURRENT_PROJECT_VERSION: "174"
+        MARKETING_VERSION: "6.75"
+        CURRENT_PROJECT_VERSION: "175"
         SKIP_INSTALL: "YES"
         ENABLE_USER_SCRIPT_SANDBOXING: "NO"
