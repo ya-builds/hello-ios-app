@@ -95,20 +95,28 @@ enum SurfacePhotoLocalStore {
     }
 }
 
-/// Live Activity settings, shown at the bottom of the combined
-/// widget / Live Activity category. Stored in the existing
-/// Pomodoro settings so defaults and export/import keep working
-/// unchanged.
+/// Live Activity settings, in their own category next to the
+/// widget settings. Stored in the existing Pomodoro settings so
+/// defaults and export/import keep working unchanged.
 struct LiveActivitySettingsRows: View {
     @Binding var liveActivityPhoto: SurfacePhotoSettings
+    var theme: SeasonalThemeDefinition
+    var characterID: String
+    var showsCharacter: Bool
+    var previewEntries: [PhoneWidgetEntry]
     var onPhotoChange: () -> Void = {}
     @State private var pomodoroSettings = PomodoroStore.loadSettings()
 
     var body: some View {
         Group {
-            Divider()
-            Text("Live Activity")
-                .font(.headline)
+            LiveActivityPreviewView(
+                settings: pomodoroSettings,
+                theme: theme,
+                characterID: characterID,
+                showsCharacter: showsCharacter,
+                photo: liveActivityPhoto,
+                previewEntries: previewEntries)
+                .listRowInsets(EdgeInsets(top: 8, leading: 12, bottom: 8, trailing: 12))
             Toggle("ポモドーロを表示", isOn: pomodoroLiveActivityBinding)
             Toggle("開始中のサイト／タスクを表示",
                    isOn: startedEntryLiveActivityBinding)
@@ -253,6 +261,7 @@ struct LiveActivitySettingsRows: View {
 /// ("automatic" there means these values) wins for that widget.
 struct PhoneWidgetSettingsSection: View {
     @Binding var isExpanded: Bool
+    @Binding var liveActivityExpanded: Bool
     let tags: [String]
     @Binding var tag: String
     @Binding var scope: String
@@ -279,7 +288,8 @@ struct PhoneWidgetSettingsSection: View {
     var onPhotoChange: () -> Void = {}
 
     var body: some View {
-        DisclosureGroup("ウィジェット／Live Activity", isExpanded: $isExpanded) {
+        Group {
+        DisclosureGroup("ウィジェット", isExpanded: $isExpanded) {
             if !PhoneWidgetAppGroup.isAvailable {
                 Label("ウィジェット共有が使えません。署名プロファイルにApp Groupが含まれていないため、一覧とポモドーロはアプリと連動しません。",
                       systemImage: "exclamationmark.triangle.fill")
@@ -349,9 +359,16 @@ struct PhoneWidgetSettingsSection: View {
             Text("ここは新しいウィジェットの初期値です。置いたウィジェットは長押しの「ウィジェットを編集」で、タグ・背景・操作などを個別に変えられます。肉球が済み、足跡が今日はやらないです。")
                 .font(.caption)
                 .foregroundStyle(.secondary)
+        }
+        DisclosureGroup("Live Activity", isExpanded: $liveActivityExpanded) {
             LiveActivitySettingsRows(
-                liveActivityPhoto: $liveActivityPhoto
+                liveActivityPhoto: $liveActivityPhoto,
+                theme: theme,
+                characterID: characterID,
+                showsCharacter: showCharacter && !characterHidden,
+                previewEntries: previewEntries
             ) { onPhotoChange() }
+        }
         }
         .onChange(of: tag) { _, _ in onChange() }
         .onChange(of: scope) { _, _ in onChange() }
@@ -677,3 +694,221 @@ struct SurfacePhotoSettingsView: View {
         }
     }
 }
+
+/// Live Activity / Dynamic Island previews in settings. The
+/// content is the shared drawing from LiveActivityViews.swift with
+/// sample data and the current character, theme, photo and display
+/// settings, so it matches the real Lock Screen and island.
+struct LiveActivityPreviewView: View {
+    let settings: PomodoroSettings
+    let theme: SeasonalThemeDefinition
+    let characterID: String
+    let showsCharacter: Bool
+    let photo: SurfacePhotoSettings
+    let previewEntries: [PhoneWidgetEntry]
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            previewBlock(title: "ポモドーロ",
+                         enabled: settings.pomodoroLiveActivityEnabled) {
+                lockPreview(backgroundHex: pomodoroState.backgroundHex) {
+                    PomodoroLiveActivityLockContent(state: pomodoroState,
+                                                    interactive: false)
+                }
+                islandPreview(pieces: PomodoroDynamicIslandPieces(
+                    state: pomodoroState, interactive: false))
+            }
+            previewBlock(title: "開始中のサイト／タスク",
+                         enabled: settings.startedEntryLiveActivityEnabled) {
+                lockPreview(backgroundHex: startedState.backgroundHex) {
+                    StartedEntryLiveActivityLockContent(
+                        state: startedState, entryID: "task-preview",
+                        kind: "task", interactive: false)
+                }
+                islandPreview(pieces: StartedEntryDynamicIslandPieces(
+                    state: startedState, entryID: "task-preview",
+                    kind: "task", interactive: false))
+            }
+            previewBlock(title: "未完了タスク",
+                         enabled: settings.remainingLiveActivityEnabled) {
+                lockPreview(backgroundHex: remainingState.backgroundHex) {
+                    RemainingLiveActivityLockContent(
+                        state: remainingState, interactive: false,
+                        previewPomodoroAction: ("startFocus", "ポモドーロ開始", "play.fill"))
+                }
+                islandPreview(pieces: RemainingDynamicIslandPieces(
+                    state: remainingState, interactive: false,
+                    previewPomodoroAction: ("startFocus", "ポモドーロ開始", "play.fill")))
+            }
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("Live ActivityとDynamic Islandの表示例")
+    }
+
+    // MARK: Sample states
+
+    private var pomodoroState: PomodoroLiveActivityAttributes.ContentState {
+        let focus = max(1, settings.focusMinutes)
+        return .init(
+            phaseRaw: PomodoroPhase.focus.rawValue,
+            startedAt: Date().addingTimeInterval(-300),
+            endsAt: Date().addingTimeInterval(TimeInterval(focus * 60 - 300)),
+            pausedRemainingSeconds: nil,
+            phaseDurationSeconds: focus * 60,
+            completedFocusCount: 1,
+            characterID: characterID,
+            showsCharacter: showsCharacter,
+            themeSymbol: theme.symbol,
+            accentHex: theme.accentHex,
+            inkHex: theme.inkHex,
+            backgroundHex: theme.backgroundHex,
+            photo: photo,
+            dynamicIslandDisplayRaw: settings.pomodoroDynamicIslandDisplay.rawValue)
+    }
+
+    private var startedState: StartedEntryLiveActivityAttributes.ContentState {
+        let entry = previewEntries.first
+        return .init(
+            title: entry?.title ?? "勉強サイト",
+            memo: entry?.memo ?? "",
+            tag: entry?.tags.first ?? "勉強",
+            startedAt: Date().addingTimeInterval(-300),
+            estimateMinutes: entry?.estimateMinutes ?? 30,
+            characterID: characterID,
+            showsCharacter: showsCharacter,
+            themeSymbol: theme.symbol,
+            accentHex: theme.accentHex,
+            inkHex: theme.inkHex,
+            backgroundHex: theme.backgroundHex,
+            photo: photo,
+            dynamicIslandDisplayRaw: settings.startedEntryDynamicIslandDisplay.rawValue,
+            showsTaskNames: settings.liveActivityShowsTaskNames)
+    }
+
+    private var remainingState: RemainingLiveActivityAttributes.ContentState {
+        let tasks = previewEntries.prefix(3).enumerated().map { index, entry in
+            RemainingLiveActivityTask(
+                id: "task-preview-\(index)", title: entry.title,
+                tag: entry.tags.first ?? "",
+                startedAt: index == 0 ? Date().addingTimeInterval(-300) : nil)
+        }
+        let sample = tasks.isEmpty ? [
+            RemainingLiveActivityTask(id: "task-preview-0", title: "勉強サイト",
+                                      tag: "勉強",
+                                      startedAt: Date().addingTimeInterval(-300)),
+            RemainingLiveActivityTask(id: "task-preview-1", title: "英単語",
+                                      tag: "勉強"),
+            RemainingLiveActivityTask(id: "task-preview-2", title: "散歩",
+                                      tag: ""),
+        ] : tasks
+        return .init(
+            remainingCount: max(previewEntries.count, sample.count),
+            nextTitle: sample.first?.title ?? "",
+            nextTitles: sample.map(\.title),
+            nextTasks: sample,
+            nextTag: sample.first?.tag ?? "",
+            characterID: characterID,
+            showsCharacter: showsCharacter,
+            themeSymbol: theme.symbol,
+            accentHex: theme.accentHex,
+            inkHex: theme.inkHex,
+            backgroundHex: theme.backgroundHex,
+            photo: photo,
+            dynamicIslandDisplayRaw: settings.remainingDynamicIslandDisplay.rawValue,
+            showsTaskNames: settings.liveActivityShowsTaskNames)
+    }
+
+    // MARK: Layout
+
+    private func previewBlock<Content: View>(
+        title: String, enabled: Bool,
+        @ViewBuilder content: () -> Content
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                Text(title)
+                    .font(.subheadline.weight(.semibold))
+                if !enabled {
+                    Text("表示オフ")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                }
+                Spacer(minLength: 0)
+            }
+            content()
+                .opacity(enabled ? 1 : 0.45)
+        }
+    }
+
+    /// Lock Screen card: the shared content on the activity tint.
+    private func lockPreview<Content: View>(
+        backgroundHex: [String],
+        @ViewBuilder content: () -> Content
+    ) -> some View {
+        content()
+            .background(Color(hex: backgroundHex.last ?? "FFFFFF"))
+            .clipShape(RoundedRectangle(cornerRadius: 24))
+            .allowsHitTesting(false)
+    }
+
+    /// Dynamic Island expanded, compact and minimal shapes, using
+    /// the same pieces as the real island on a black island shape.
+    private func islandPreview<Pieces>(pieces: Pieces) -> some View
+        where Pieces: DynamicIslandPreviewPieces {
+        VStack(spacing: 6) {
+            VStack(spacing: 8) {
+                HStack(spacing: 12) {
+                    pieces.expandedLeading
+                    pieces.expandedCenter
+                    Spacer(minLength: 8)
+                    pieces.expandedTrailing
+                }
+                pieces.expandedBottom
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 12)
+            .foregroundStyle(.white)
+            .background(Color.black, in: RoundedRectangle(cornerRadius: 36))
+            HStack(spacing: 10) {
+                HStack(spacing: 8) {
+                    pieces.compactLeading
+                    Circle().fill(Color.gray.opacity(0.5))
+                        .frame(width: 18, height: 18)
+                    pieces.compactTrailing
+                }
+                .padding(.horizontal, 14)
+                .frame(height: 36)
+                .foregroundStyle(.white)
+                .background(Color.black, in: Capsule())
+                pieces.minimal
+                    .frame(width: 36, height: 36)
+                    .foregroundStyle(.white)
+                    .background(Color.black, in: Circle())
+                Spacer(minLength: 0)
+            }
+        }
+        .allowsHitTesting(false)
+    }
+}
+
+/// The Dynamic Island pieces of one activity kind, for the preview.
+protocol DynamicIslandPreviewPieces {
+    associatedtype ExpandedLeading: View
+    associatedtype ExpandedCenter: View
+    associatedtype ExpandedTrailing: View
+    associatedtype ExpandedBottom: View
+    associatedtype CompactLeading: View
+    associatedtype CompactTrailing: View
+    associatedtype Minimal: View
+    var expandedLeading: ExpandedLeading { get }
+    var expandedCenter: ExpandedCenter { get }
+    var expandedTrailing: ExpandedTrailing { get }
+    var expandedBottom: ExpandedBottom { get }
+    var compactLeading: CompactLeading { get }
+    var compactTrailing: CompactTrailing { get }
+    var minimal: Minimal { get }
+}
+
+extension PomodoroDynamicIslandPieces: DynamicIslandPreviewPieces {}
+extension StartedEntryDynamicIslandPieces: DynamicIslandPreviewPieces {}
+extension RemainingDynamicIslandPieces: DynamicIslandPreviewPieces {}

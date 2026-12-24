@@ -1129,78 +1129,6 @@ struct HelloWidgetView: View {
     }
 }
 
-/// User-chosen background photo for a widget / Live Activity,
-/// read from the App Group container. A veil sits over the
-/// photo so the foreground text and white cards stay readable; the
-/// character is drawn by the foreground views as before.
-struct SurfacePhotoBackgroundView: View {
-    let kind: SurfacePhotoKind
-    let settings: SurfacePhotoSettings
-    var veilOpacity: Double = 0.45
-    var veilColor: Color = .white
-
-    var body: some View {
-        GeometryReader { geo in
-            ZStack {
-                Color.white
-                if settings.enabled,
-                   let data = SurfacePhotoStore.loadImageData(kind),
-                   let image = UIImage(data: data) {
-                    photoImage(image, size: geo.size)
-                }
-                veilColor.opacity(veilOpacity)
-            }
-            .frame(width: geo.size.width, height: geo.size.height)
-            .clipped()
-        }
-        .accessibilityHidden(true)
-    }
-
-    @ViewBuilder
-    private func photoImage(_ image: UIImage, size: CGSize) -> some View {
-        switch settings.mode {
-        case "fit":
-            Image(uiImage: image)
-                .resizable()
-                .scaledToFit()
-                .frame(width: size.width, height: size.height)
-        case "adjust":
-            Image(uiImage: image)
-                .resizable()
-                .scaledToFill()
-                .frame(width: size.width, height: size.height)
-                .scaleEffect(CGFloat(max(0.5, min(3, settings.scale))))
-                .offset(x: CGFloat(settings.offsetX) * size.width * 0.35,
-                        y: CGFloat(settings.offsetY) * size.height * 0.35)
-                .clipped()
-        default:
-            Image(uiImage: image)
-                .resizable()
-                .scaledToFill()
-                .frame(width: size.width, height: size.height)
-                .clipped()
-        }
-    }
-}
-
-extension View {
-    /// Live Activity lock-screen photo background. Falls back to
-    /// the activity background tint when no photo is enabled.
-    func liveActivityPhotoBackground(_ settings: SurfacePhotoSettings?) -> some View {
-        background {
-            if let settings, settings.enabled,
-               SurfacePhotoStore.loadImageData(.liveActivity) != nil {
-                SurfacePhotoBackgroundView(
-                    kind: .liveActivity,
-                    settings: settings,
-                    veilOpacity: 0.45,
-                    veilColor: .black
-                )
-            }
-        }
-    }
-}
-
 /// Seasonal gradient and decorations for the widget, drawn with
 /// shapes and symbols (no sample screenshots).
 struct WidgetSeasonalBackground: View {
@@ -1235,78 +1163,6 @@ struct WidgetSeasonalBackground: View {
             }
         }
         .accessibilityHidden(true)
-    }
-}
-
-/// Seasonal decorations around the edge of a Live Activity lock
-/// screen view. The activity background tint alone showed no theme
-/// at all, so scatter the theme symbols along the perimeter where
-/// they do not sit under the text or buttons.
-struct LiveActivitySeasonalDecorations: View {
-    let theme: SeasonalThemeDefinition
-
-    init(backgroundHex: [String]) {
-        theme = SeasonalThemeCatalog.definition(backgroundHex: backgroundHex)
-    }
-
-    init(theme: SeasonalThemeDefinition) {
-        self.theme = theme
-    }
-
-    @ViewBuilder
-    var body: some View {
-        if theme.isPlain {
-            EmptyView()
-        } else {
-        GeometryReader { geo in
-            let spots: [(CGFloat, CGFloat)] = [
-                (0.03, 0.10), (0.10, 0.92), (0.24, 0.04), (0.42, 0.96),
-                (0.60, 0.04), (0.78, 0.94), (0.93, 0.08), (0.97, 0.55),
-                (0.03, 0.52), (0.88, 0.96), (0.16, 0.06), (0.70, 0.05),
-            ]
-            ForEach(0..<spots.count, id: \.self) { index in
-                Image(systemName: theme.decorationSymbols[index % theme.decorationSymbols.count])
-                    .font(.system(size: 10 + CGFloat(index % 3) * 3, weight: .bold))
-                    .foregroundStyle(Color(hex: theme.decorationHexes[index % theme.decorationHexes.count]).opacity(0.50))
-                    .shadow(color: Color.white.opacity(0.35), radius: 1, x: 0, y: 1)
-                    .rotationEffect(.degrees(Double(index % 7) * 18 - 40))
-                    .position(x: geo.size.width * spots[index].0,
-                              y: geo.size.height * spots[index].1)
-            }
-        }
-        .accessibilityHidden(true)
-        }
-    }
-}
-
-/// Lock-screen Live Activity text colour. Seasonal themes keep the
-/// white text; plain light themes need dark text, and a photo
-/// background (dark veil) always keeps white.
-private func liveActivityForeground(backgroundHex: [String],
-                                    photo: SurfacePhotoSettings?) -> Color {
-    if photo?.enabled == true { return .white }
-    let theme = SeasonalThemeCatalog.definition(backgroundHex: backgroundHex)
-    // The activity background tint is the theme colour itself
-    // (light grey for "テーマなし") even in dark mode, so keep
-    // the fixed on-background colour here instead of .primary.
-    return theme.isPlain ? Color(hex: theme.onBackgroundHex) : .white
-}
-
-/// Small drawn character face for the widget.
-struct WidgetCharacterFace: View {
-    var characterID: String = "bear"
-    var sleeping: Bool = false
-    var size: CGFloat = 56
-    var accent: Color = .pink
-
-    var body: some View {
-        // The shared figure, so every character (including the
-        // flower / fruit / sky / stationery / nature families)
-        // looks the same in widgets and Live Activities as in
-        // the app.
-        CharacterFigureView(character: characterID, size: size, sleeping: sleeping)
-            .frame(width: size * 1.12, height: size * 1.1)
-            .accessibilityHidden(true)
     }
 }
 
@@ -2619,772 +2475,97 @@ struct StandByWidget: Widget {
     }
 }
 
-// MARK: - Pomodoro Live Activity
+// MARK: - Live Activities
+//
+// Drawing lives in Shared/LiveActivityViews.swift so the settings
+// previews in the app show exactly the same content.
 
 struct PomodoroLiveActivity: Widget {
     var body: some WidgetConfiguration {
         ActivityConfiguration(for: PomodoroLiveActivityAttributes.self) { context in
-            PomodoroLiveActivityLockView(context: context)
+            PomodoroLiveActivityLockContent(state: context.state,
+                                            isStale: context.isStale)
+                .activityBackgroundTint(Color(hex: context.state.backgroundHex.last ?? "FFFFFF"))
+                .activitySystemActionForegroundColor(liveActivityForeground(backgroundHex: context.state.backgroundHex,
+                                                                             photo: context.state.photo))
+                .widgetURL(URL(string: "mainichi-chotto://pomodoro"))
         } dynamicIsland: { context in
+            let pieces = PomodoroDynamicIslandPieces(state: context.state,
+                                                     isStale: context.isStale)
             DynamicIsland {
-                DynamicIslandExpandedRegion(.leading) {
-                    PomodoroLiveActivityCharacter(context: context, size: 44)
-                }
-                DynamicIslandExpandedRegion(.center) {
-                    VStack(spacing: 2) {
-                        PomodoroTomatoLabel(
-                            text: context.state.effectivePhase(isStale: context.isStale).label,
-                            iconSize: 22)
-                            .font(.title3.weight(.semibold))
-                            .lineLimit(1)
-                        if effectiveCompletedCount(context) > 0 {
-                            Text("\(effectiveCompletedCount(context))回終わり")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-                }
-                DynamicIslandExpandedRegion(.trailing) {
-                    PomodoroLiveActivityTimer(context: context)
-                        .font(.title2.monospacedDigit().weight(.bold))
-                }
-                DynamicIslandExpandedRegion(.bottom) {
-                    PomodoroLiveActivityButtons(context: context)
-                }
+                DynamicIslandExpandedRegion(.leading) { pieces.expandedLeading }
+                DynamicIslandExpandedRegion(.center) { pieces.expandedCenter }
+                DynamicIslandExpandedRegion(.trailing) { pieces.expandedTrailing }
+                DynamicIslandExpandedRegion(.bottom) { pieces.expandedBottom }
             } compactLeading: {
-                switch context.state.dynamicIslandDisplay {
-                case .characterAndTime:
-                    PomodoroLiveActivityCharacter(context: context, size: 24)
-                case .timeOnly:
-                    EmptyView()
-                case .phaseAndTime:
-                    Text(context.state
-                        .effectivePhase(isStale: context.isStale).label)
-                        .font(.subheadline.weight(.semibold))
-                        .lineLimit(1)
-                        .frame(width: 64, alignment: .leading)
-                }
+                pieces.compactLeading
             } compactTrailing: {
-                if context.state.appLockDisplay == .hide {
-                    Image(systemName: "lock.fill")
-                        .font(.subheadline.weight(.bold))
-                        .frame(width: 52)
-                } else {
-                    PomodoroLiveActivityTimer(context: context)
-                        .font(.subheadline.monospacedDigit().weight(.bold))
-                        .frame(width: 52)
-                }
+                pieces.compactTrailing
             } minimal: {
-                if context.state.appLockDisplay == .hide {
-                    Image(systemName: "lock.fill")
-                        .foregroundStyle(Color(hex: context.state.accentHex))
-                } else {
-                    TomatoIcon(size: 20)
-                }
+                pieces.minimal
             }
             .keylineTint(Color(hex: context.state.accentHex))
         }
     }
 }
-
-extension PomodoroLiveActivityAttributes.ContentState {
-    /// When the phase end passes while the app is closed, iOS marks
-    /// the activity stale; show the awaiting-choice phase then.
-    func effectivePhase(isStale: Bool) -> PomodoroPhase {
-        guard isStale else { return phase }
-        switch phase {
-        case .focus: return .awaitingBreak
-        case .breakTime, .longBreak: return .awaitingFocus
-        default: return phase
-        }
-    }
-}
-
-/// Completed count including a focus phase that ended while the
-/// activity was stale, matching effectivePhase.
-private func effectiveCompletedCount(
-    _ context: ActivityViewContext<PomodoroLiveActivityAttributes>
-) -> Int {
-    context.state.completedFocusCount
-        + (context.isStale && context.state.phase == .focus ? 1 : 0)
-}
-
-private struct PomodoroLiveActivityCharacter: View {
-    var context: ActivityViewContext<PomodoroLiveActivityAttributes>
-    var size: CGFloat
-
-    var body: some View {
-        if context.state.showsCharacter {
-            WidgetCharacterFace(
-                characterID: context.state.characterID,
-                sleeping: context.state.effectivePhase(isStale: context.isStale).isBreak,
-                size: size,
-                accent: Color(hex: context.state.accentHex)
-            )
-        } else {
-            TomatoIcon(size: size * 0.8)
-                .frame(width: size, height: size)
-        }
-    }
-}
-
-private struct PomodoroLiveActivityTimer: View {
-    var context: ActivityViewContext<PomodoroLiveActivityAttributes>
-
-    var body: some View {
-        let state = context.state
-        if state.phase.isRunningPhase, !state.isPaused,
-           let endsAt = state.endsAt, endsAt > Date(), !context.isStale {
-            // iOS advances this countdown itself; no frequent updates.
-            Text(timerInterval: Date()...endsAt, countsDown: true)
-                .lineLimit(1)
-                .minimumScaleFactor(0.7)
-        } else if let paused = state.pausedRemainingSeconds {
-            Text(PomodoroStore.formatRemaining(paused))
-                .lineLimit(1)
-        } else {
-            Text("0:00")
-                .lineLimit(1)
-        }
-    }
-}
-
-private struct PomodoroLiveActivityButtons: View {
-    var context: ActivityViewContext<PomodoroLiveActivityAttributes>
-
-    var body: some View {
-        if context.state.appLockDisplay == .show {
-        HStack(spacing: 8) {
-            switch context.state.effectivePhase(isStale: context.isStale) {
-            case .focus, .breakTime, .longBreak:
-                button(action: "togglePause",
-                       title: context.state.isPaused ? "再開" : "一時停止",
-                       icon: context.state.isPaused ? "play.fill" : "pause.fill")
-                button(action: "end", title: "終わる", icon: "stop.fill")
-            case .awaitingBreak:
-                button(action: "startBreak", title: "休憩する", icon: "cup.and.saucer.fill")
-                button(action: "end", title: "終わる", icon: "stop.fill")
-            case .awaitingFocus:
-                button(action: "startFocus", title: "始める", icon: "play.fill")
-                button(action: "end", title: "終わる", icon: "stop.fill")
-            case .idle:
-                EmptyView()
-            }
-        }
-        }
-    }
-
-    private func button(action: String, title: String, icon: String) -> some View {
-        Button(intent: PomodoroLiveActivityIntent(action: action)) {
-            Label(title, systemImage: icon)
-                .font(.headline.weight(.bold))
-                .lineLimit(1)
-                .minimumScaleFactor(0.8)
-                .frame(maxWidth: .infinity)
-                .frame(height: 40)
-        }
-        .buttonStyle(.plain)
-        .foregroundStyle(Color.white)
-        .background(Color(hex: context.state.inkHex), in: Capsule())
-        .overlay(Capsule().stroke(Color.white.opacity(0.45), lineWidth: 1))
-        .accessibilityLabel(title)
-    }
-}
-
-private struct PomodoroLiveActivityLockView: View {
-    var context: ActivityViewContext<PomodoroLiveActivityAttributes>
-
-    var body: some View {
-        if context.state.appLockDisplay == .hide {
-            HStack(spacing: 8) {
-                Image(systemName: "lock.fill")
-                    .font(.title3.weight(.bold))
-                Text("ロック中")
-                    .font(.headline.weight(.semibold))
-                Spacer(minLength: 0)
-            }
-            .padding(14)
-            .foregroundStyle(liveActivityForeground(backgroundHex: context.state.backgroundHex,
-                                                    photo: context.state.photo))
-            .background { LiveActivitySeasonalDecorations(backgroundHex: context.state.backgroundHex) }
-            .liveActivityPhotoBackground(context.state.photo)
-            .activityBackgroundTint(Color(hex: context.state.backgroundHex.last ?? "FFFFFF"))
-            .activitySystemActionForegroundColor(liveActivityForeground(backgroundHex: context.state.backgroundHex,
-                                                                         photo: context.state.photo))
-            .widgetURL(URL(string: "mainichi-chotto://pomodoro"))
-        } else {
-        VStack(spacing: 10) {
-            HStack(spacing: 12) {
-                PomodoroLiveActivityCharacter(context: context, size: 54)
-                VStack(alignment: .leading, spacing: 3) {
-                    PomodoroTomatoLabel(
-                        text: context.state.effectivePhase(isStale: context.isStale).label,
-                        iconSize: 24)
-                        .font(.title3.weight(.semibold))
-                        .lineLimit(1)
-                    if effectiveCompletedCount(context) > 0 {
-                        Text("\(effectiveCompletedCount(context))回終わり")
-                            .font(.subheadline.weight(.semibold))
-                            .opacity(0.88)
-                    }
-                    if context.state.isPaused {
-                        Text("一時停止中")
-                            .font(.subheadline.weight(.semibold))
-                            .opacity(0.88)
-                    }
-                }
-                Spacer(minLength: 8)
-                PomodoroLiveActivityTimer(context: context)
-                    .font(.system(size: 42, weight: .bold, design: .rounded).monospacedDigit())
-            }
-            if let endsAt = context.state.endsAt,
-               context.state.phase.isRunningPhase,
-               !context.state.isPaused,
-               endsAt > Date(), !context.isStale {
-                ProgressView(
-                    timerInterval: endsAt.addingTimeInterval(
-                        -TimeInterval(max(1, context.state.phaseDurationSeconds))
-                    )...endsAt,
-                    countsDown: false
-                ) {
-                    EmptyView()
-                } currentValueLabel: {
-                    EmptyView()
-                }
-                .tint(Color(hex: context.state.accentHex))
-            }
-            PomodoroLiveActivityButtons(context: context)
-        }
-        .padding(14)
-        .foregroundStyle(liveActivityForeground(backgroundHex: context.state.backgroundHex,
-                                                photo: context.state.photo))
-        .background { LiveActivitySeasonalDecorations(backgroundHex: context.state.backgroundHex) }
-        .liveActivityPhotoBackground(context.state.photo)
-        .activityBackgroundTint(Color(hex: context.state.backgroundHex.last ?? "FFFFFF"))
-        .activitySystemActionForegroundColor(liveActivityForeground(backgroundHex: context.state.backgroundHex,
-                                                                     photo: context.state.photo))
-        .widgetURL(URL(string: "mainichi-chotto://pomodoro"))
-        }
-    }
-}
-
-// MARK: - Started site/task Live Activity
 
 struct StartedEntryLiveActivity: Widget {
     var body: some WidgetConfiguration {
         ActivityConfiguration(for: StartedEntryLiveActivityAttributes.self) { context in
-            StartedEntryLiveActivityLockView(context: context)
+            StartedEntryLiveActivityLockContent(
+                state: context.state,
+                entryID: context.attributes.entryID,
+                kind: context.attributes.kind,
+                isStale: context.isStale)
+                .activityBackgroundTint(Color(hex: context.state.backgroundHex.last ?? "FFFFFF"))
+                .activitySystemActionForegroundColor(liveActivityForeground(backgroundHex: context.state.backgroundHex,
+                                                                             photo: context.state.photo))
         } dynamicIsland: { context in
+            let pieces = StartedEntryDynamicIslandPieces(
+                state: context.state,
+                entryID: context.attributes.entryID,
+                kind: context.attributes.kind,
+                isStale: context.isStale)
             DynamicIsland {
-                DynamicIslandExpandedRegion(.leading) {
-                    StartedEntryLiveActivityCharacter(context: context, size: 44)
-                }
-                DynamicIslandExpandedRegion(.center) {
-                    VStack(spacing: 2) {
-                        Text(startedDisplayTitle(context))
-                            .font(.title3.weight(.semibold))
-                            .lineLimit(2)
-                        if !context.state.tag.isEmpty {
-                            Text(context.state.tag)
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
-                        }
-                    }
-                }
-                DynamicIslandExpandedRegion(.trailing) {
-                    StartedEntryLiveActivityTimer(context: context)
-                        .font(.title2.monospacedDigit().weight(.bold))
-                }
-                DynamicIslandExpandedRegion(.bottom) {
-                    StartedEntryLiveActivityButtons(context: context)
-                }
+                DynamicIslandExpandedRegion(.leading) { pieces.expandedLeading }
+                DynamicIslandExpandedRegion(.center) { pieces.expandedCenter }
+                DynamicIslandExpandedRegion(.trailing) { pieces.expandedTrailing }
+                DynamicIslandExpandedRegion(.bottom) { pieces.expandedBottom }
             } compactLeading: {
-                switch context.state.dynamicIslandDisplay {
-                case .titleAndTime:
-                    Text(startedDisplayTitle(context))
-                        .font(.subheadline.weight(.semibold))
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                        .frame(width: 96, alignment: .leading)
-                        .accessibilityLabel(startedDisplayTitle(context))
-                case .timeOnly:
-                    EmptyView()
-                case .characterAndTime:
-                    StartedEntryLiveActivityCharacter(context: context, size: 24)
-                }
+                pieces.compactLeading
             } compactTrailing: {
-                if context.state.appLockDisplay == .hide {
-                    Image(systemName: "lock.fill")
-                        .font(.subheadline.weight(.bold))
-                        .frame(width: 52)
-                } else {
-                    StartedEntryLiveActivityTimer(context: context)
-                        .font(.subheadline.monospacedDigit().weight(.bold))
-                        .frame(width: 52)
-                }
+                pieces.compactTrailing
             } minimal: {
-                Image(systemName: context.attributes.kind == "task"
-                      ? "checklist" : context.state.themeSymbol)
-                    .foregroundStyle(Color(hex: context.state.accentHex))
+                pieces.minimal
             }
             .keylineTint(Color(hex: context.state.accentHex))
         }
     }
 }
-
-/// Title honouring the hide-names setting: a started entry reads
-/// タスク or サイト instead of its real name.
-private func startedDisplayTitle(
-    _ context: ActivityViewContext<StartedEntryLiveActivityAttributes>
-) -> String {
-    if context.state.appLockDisplay == .hide {
-        return "ロック中"
-    }
-    if context.state.showsTaskNames ?? true {
-        return context.state.title
-    }
-    return context.attributes.kind == "task" ? "タスク" : "サイト"
-}
-
-private struct StartedEntryLiveActivityCharacter: View {
-    var context: ActivityViewContext<StartedEntryLiveActivityAttributes>
-    var size: CGFloat
-
-    var body: some View {
-        if context.state.showsCharacter {
-            WidgetCharacterFace(
-                characterID: context.state.characterID,
-                sleeping: false,
-                size: size,
-                accent: Color(hex: context.state.accentHex)
-            )
-        } else {
-            Image(systemName: context.attributes.kind == "task"
-                  ? "checklist" : context.state.themeSymbol)
-                .font(.system(size: size * 0.55, weight: .bold))
-                .foregroundStyle(Color(hex: context.state.accentHex))
-                .frame(width: size, height: size)
-        }
-    }
-}
-
-private struct StartedEntryLiveActivityTimer: View {
-    var context: ActivityViewContext<StartedEntryLiveActivityAttributes>
-
-    var body: some View {
-        // With an estimate, count down to it; after it passes (stale)
-        // and without an estimate, iOS counts elapsed time up itself.
-        if let endsAt = context.state.estimateEndsAt,
-           endsAt > Date(), !context.isStale {
-            Text(timerInterval: Date()...endsAt, countsDown: true)
-                .lineLimit(1)
-                .minimumScaleFactor(0.7)
-        } else {
-            Text(context.state.startedAt, style: .timer)
-                .lineLimit(1)
-                .minimumScaleFactor(0.7)
-        }
-    }
-}
-
-private struct StartedEntryLiveActivityButtons: View {
-    var context: ActivityViewContext<StartedEntryLiveActivityAttributes>
-
-    var body: some View {
-        if context.state.appLockDisplay == .show {
-        HStack(spacing: 8) {
-            button(action: "complete", title: "完了", icon: "checkmark.circle.fill")
-            button(action: "pause", title: "一時停止", icon: "pause.fill")
-            button(action: "skip", title: "今日はやらない", icon: "moon.fill")
-        }
-        }
-    }
-
-    private func button(action: String, title: String, icon: String) -> some View {
-        Button(intent: StartedEntryLiveActivityIntent(
-            entryID: context.attributes.entryID,
-            action: action
-        )) {
-            Label(title, systemImage: icon)
-                .font(.headline.weight(.bold))
-                .lineLimit(1)
-                .minimumScaleFactor(0.7)
-                .frame(maxWidth: .infinity)
-                .frame(height: 40)
-        }
-        .buttonStyle(.plain)
-        .foregroundStyle(Color.white)
-        .background(Color(hex: context.state.inkHex), in: Capsule())
-        .overlay(Capsule().stroke(Color.white.opacity(0.45), lineWidth: 1))
-        .accessibilityLabel("\(startedDisplayTitle(context))を\(title)")
-    }
-}
-
-private struct StartedEntryLiveActivityLockView: View {
-    var context: ActivityViewContext<StartedEntryLiveActivityAttributes>
-
-    private var estimateText: String? {
-        guard let estimate = context.state.estimateMinutes else { return nil }
-        if context.isStale { return "目安\(estimate)分を過ぎています" }
-        return "目安\(estimate)分"
-    }
-
-    var body: some View {
-        VStack(spacing: 10) {
-            HStack(spacing: 12) {
-                StartedEntryLiveActivityCharacter(context: context, size: 54)
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(startedDisplayTitle(context))
-                        .font(.title3.weight(.semibold))
-                        .lineLimit(2)
-                    HStack(spacing: 6) {
-                        if context.state.appLockDisplay == .show,
-                           !context.state.tag.isEmpty {
-                            Text(context.state.tag)
-                        }
-                        if context.state.appLockDisplay != .hide,
-                           let estimateText {
-                            Text(estimateText)
-                        }
-                    }
-                    .font(.subheadline.weight(.semibold))
-                    .opacity(0.88)
-                    .lineLimit(1)
-                    if (context.state.showsTaskNames ?? true),
-                       !context.state.memo.isEmpty {
-                        Text(context.state.memo)
-                            .font(.subheadline)
-                            .opacity(0.88)
-                            .lineLimit(1)
-                    }
-                }
-                Spacer(minLength: 8)
-                if context.state.appLockDisplay != .hide {
-                VStack(alignment: .trailing, spacing: 2) {
-                    StartedEntryLiveActivityTimer(context: context)
-                        .font(.system(size: 38, weight: .bold, design: .rounded).monospacedDigit())
-                    Text(context.state.estimateEndsAt != nil && !context.isStale
-                         ? "目安まで" : "経過")
-                        .font(.caption.weight(.semibold))
-                        .opacity(0.88)
-                }
-                }
-            }
-            StartedEntryLiveActivityButtons(context: context)
-        }
-        .padding(14)
-        .foregroundStyle(liveActivityForeground(backgroundHex: context.state.backgroundHex,
-                                                photo: context.state.photo))
-        .background { LiveActivitySeasonalDecorations(backgroundHex: context.state.backgroundHex) }
-        .liveActivityPhotoBackground(context.state.photo)
-        .activityBackgroundTint(Color(hex: context.state.backgroundHex.last ?? "FFFFFF"))
-        .activitySystemActionForegroundColor(liveActivityForeground(backgroundHex: context.state.backgroundHex,
-                                                                     photo: context.state.photo))
-    }
-}
-
-// MARK: - Remaining count Live Activity
 
 struct RemainingLiveActivity: Widget {
     var body: some WidgetConfiguration {
         ActivityConfiguration(for: RemainingLiveActivityAttributes.self) { context in
-            VStack(spacing: 8) {
-                HStack(spacing: 10) {
-                    if context.state.showsCharacter {
-                        WidgetCharacterFace(
-                            characterID: context.state.characterID,
-                            sleeping: context.state.remainingCount == 0,
-                            size: 42,
-                            accent: Color(hex: context.state.accentHex)
-                        )
-                    } else {
-                        Image(systemName: "pawprint.fill")
-                            .font(.title3.weight(.bold))
-                            .foregroundStyle(Color(hex: context.state.accentHex))
-                    }
-                    Text(remainingHeaderText(context.state))
-                        .font(.title3.weight(.semibold))
-                        .lineLimit(1)
-                    Spacer(minLength: 4)
-                    if context.state.appLockDisplay != .hide {
-                    Text("\(context.state.remainingCount)")
-                        .font(.system(size: 34, weight: .bold, design: .rounded).monospacedDigit())
-                    }
-                }
-                RemainingLiveActivityTaskRows(
-                    context: context,
-                    skipForeground: liveActivityForeground(
-                        backgroundHex: context.state.backgroundHex,
-                        photo: context.state.photo
-                    )
-                )
-                RemainingLiveActivityPomodoroButton(context: context)
-            }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 10)
-            .foregroundStyle(liveActivityForeground(backgroundHex: context.state.backgroundHex,
-                                                    photo: context.state.photo))
-            .background { LiveActivitySeasonalDecorations(backgroundHex: context.state.backgroundHex) }
-            .liveActivityPhotoBackground(context.state.photo)
-            .activityBackgroundTint(Color(hex: context.state.backgroundHex.last ?? "FFFFFF"))
-            .activitySystemActionForegroundColor(liveActivityForeground(backgroundHex: context.state.backgroundHex,
-                                                                         photo: context.state.photo))
-            .widgetURL(URL(string: "mainichi-chotto://tag/%E3%81%99%E3%81%B9%E3%81%A6"))
+            RemainingLiveActivityLockContent(state: context.state)
+                .activityBackgroundTint(Color(hex: context.state.backgroundHex.last ?? "FFFFFF"))
+                .activitySystemActionForegroundColor(liveActivityForeground(backgroundHex: context.state.backgroundHex,
+                                                                             photo: context.state.photo))
+                .widgetURL(URL(string: "mainichi-chotto://tag/%E3%81%99%E3%81%B9%E3%81%A6"))
         } dynamicIsland: { context in
+            let pieces = RemainingDynamicIslandPieces(state: context.state)
             DynamicIsland {
-                DynamicIslandExpandedRegion(.leading) {
-                    if context.state.showsCharacter {
-                        WidgetCharacterFace(
-                            characterID: context.state.characterID,
-                            sleeping: context.state.remainingCount == 0,
-                            size: 40,
-                            accent: Color(hex: context.state.accentHex)
-                        )
-                    } else {
-                        Image(systemName: "pawprint.fill")
-                            .foregroundStyle(Color(hex: context.state.accentHex))
-                    }
-                }
-                DynamicIslandExpandedRegion(.center) {
-                    Text(remainingHeaderText(context.state))
-                        .font(.title3.weight(.semibold))
-                        .lineLimit(1)
-                }
-                DynamicIslandExpandedRegion(.trailing) {
-                    if context.state.appLockDisplay == .hide {
-                        Image(systemName: "lock.fill")
-                    } else {
-                        Text("\(context.state.remainingCount)")
-                            .font(.title2.monospacedDigit().weight(.bold))
-                    }
-                }
-                DynamicIslandExpandedRegion(.bottom) {
-                    VStack(spacing: 8) {
-                        RemainingLiveActivityTaskRows(context: context, skipForeground: .white)
-                        RemainingLiveActivityPomodoroButton(context: context)
-                    }
-                }
+                DynamicIslandExpandedRegion(.leading) { pieces.expandedLeading }
+                DynamicIslandExpandedRegion(.center) { pieces.expandedCenter }
+                DynamicIslandExpandedRegion(.trailing) { pieces.expandedTrailing }
+                DynamicIslandExpandedRegion(.bottom) { pieces.expandedBottom }
             } compactLeading: {
-                switch context.state.dynamicIslandDisplay {
-                case .nextTaskAndCount:
-                    HStack(spacing: 4) {
-                        Image(systemName: "pawprint.fill")
-                            .font(.subheadline.weight(.bold))
-                            .foregroundStyle(Color(hex: context.state.accentHex))
-                        Text(compactLeadingTitle(context.state))
-                            .font(.subheadline.weight(.semibold))
-                            .lineLimit(1)
-                            .truncationMode(.tail)
-                    }
-                    .frame(width: 96, alignment: .leading)
-                    .accessibilityLabel(context.state.remainingCount == 0
-                                        ? "タスクはおしまい"
-                                        : "次のタスク、\(compactLeadingTitle(context.state))")
-                case .countOnly:
-                    EmptyView()
-                case .characterAndCount:
-                    if context.state.showsCharacter {
-                        WidgetCharacterFace(
-                            characterID: context.state.characterID,
-                            sleeping: context.state.remainingCount == 0,
-                            size: 24,
-                            accent: Color(hex: context.state.accentHex)
-                        )
-                    } else {
-                        Image(systemName: "pawprint.fill")
-                            .font(.subheadline.weight(.bold))
-                            .foregroundStyle(Color(hex: context.state.accentHex))
-                            .frame(width: 24, height: 24)
-                    }
-                }
+                pieces.compactLeading
             } compactTrailing: {
-                if context.state.appLockDisplay == .hide {
-                    Image(systemName: "lock.fill")
-                        .font(.subheadline.weight(.bold))
-                } else {
-                    Text("\(context.state.remainingCount)件")
-                        .font(.subheadline.monospacedDigit().weight(.bold))
-                }
+                pieces.compactTrailing
             } minimal: {
-                if context.state.appLockDisplay == .hide {
-                    Image(systemName: "lock.fill")
-                        .font(.subheadline.weight(.bold))
-                        .foregroundStyle(Color(hex: context.state.accentHex))
-                } else {
-                    Text("\(context.state.remainingCount)")
-                        .font(.subheadline.monospacedDigit().weight(.bold))
-                        .foregroundStyle(Color(hex: context.state.accentHex))
-                }
+                pieces.minimal
             }
             .keylineTint(Color(hex: context.state.accentHex))
-        }
-    }
-
-    private func remainingHeaderText(
-        _ state: RemainingLiveActivityAttributes.ContentState
-    ) -> String {
-        if state.appLockDisplay == .hide { return "ロック中" }
-        return state.remainingCount == 0
-            ? "タスクはおしまい"
-            : "未完了タスク \(state.remainingCount)件"
-    }
-
-    private func compactLeadingTitle(
-        _ state: RemainingLiveActivityAttributes.ContentState
-    ) -> String {
-        if state.appLockDisplay == .hide {
-            return "ロック中"
-        }
-        if state.remainingCount == 0 {
-            return "おしまい"
-        }
-        if state.appLockDisplay == .countOnly {
-            return "タスク"
-        }
-        if !(state.showsTaskNames ?? true) {
-            return "タスク1"
-        }
-        let title = state.displayTasks.first?.title ?? state.nextTitle
-        return title.isEmpty ? "タスク" : title
-    }
-}
-
-/// The next three incomplete tasks, each with start/pause, done
-/// (paw) and skip-today (footprints) buttons. Buttons are 46x40pt
-/// so they stay easy to tap on the Lock Screen; the title takes
-/// the remaining width and truncates to one line. Rows from an
-/// activity started by an older version have no task id and show the
-/// title only, until the app syncs the activity again.
-private struct RemainingLiveActivityTaskRows: View {
-    var context: ActivityViewContext<RemainingLiveActivityAttributes>
-    /// Foreground for the skip button, whose background is a faint
-    /// ink capsule: the computed Lock Screen foreground there, and
-    /// white in Dynamic Island.
-    var skipForeground: Color
-
-    var body: some View {
-        if context.state.appLockDisplay == .show,
-           !context.state.displayTasks.isEmpty {
-            VStack(spacing: 6) {
-                ForEach(
-                    Array(context.state.displayTasks.enumerated()),
-                    id: \.element.id
-                ) { index, task in
-                    HStack(spacing: 6) {
-                        Text(displayTitle(task: task, index: index))
-                            .font(.headline.weight(.semibold))
-                            .lineLimit(1)
-                            .truncationMode(.tail)
-                        Spacer(minLength: 4)
-                        if task.id.hasPrefix("task-"),
-                           !task.id.hasPrefix("task-future-") {
-                            actionButton(
-                                task: task,
-                                displayTitle: displayTitle(task: task, index: index),
-                                action: task.startedAt == nil ? "start" : "pause"
-                            )
-                            actionButton(
-                                task: task,
-                                displayTitle: displayTitle(task: task, index: index),
-                                action: "done"
-                            )
-                            actionButton(
-                                task: task,
-                                displayTitle: displayTitle(task: task, index: index),
-                                action: "skip"
-                            )
-                        }
-                    }
-                    .frame(height: 40)
-                }
-            }
-        }
-    }
-
-    /// Row title honouring the hide-names setting.
-    private func displayTitle(task: RemainingLiveActivityTask, index: Int) -> String {
-        (context.state.showsTaskNames ?? true)
-            ? task.title
-            : "タスク\(index + 1)"
-    }
-
-    private func actionButton(
-        task: RemainingLiveActivityTask,
-        displayTitle: String,
-        action: String
-    ) -> some View {
-        let isSkip = action == "skip"
-        let icon: String
-        let label: String
-        switch action {
-        case "start":
-            icon = "play.fill"
-            label = "\(displayTitle)を開始する"
-        case "pause":
-            icon = "pause.fill"
-            label = "\(displayTitle)を一時停止する"
-        case "done":
-            icon = "pawprint.fill"
-            label = "\(displayTitle)を済みにする"
-        default:
-            icon = "shoeprints.fill"
-            label = "\(displayTitle)を今日はやらない"
-        }
-        return Button(intent: RemainingTaskLiveActivityIntent(
-            entryID: task.id,
-            action: action
-        )) {
-            Image(systemName: icon)
-                .font(.system(size: 19, weight: .bold))
-                .frame(width: 46, height: 40)
-                .background(
-                    isSkip
-                        ? Color(hex: context.state.inkHex).opacity(0.16)
-                        : Color(hex: context.state.accentHex),
-                    in: Capsule()
-                )
-                .overlay {
-                    Capsule().stroke(Color.white.opacity(0.35), lineWidth: 1)
-                }
-                .contentShape(Capsule())
-        }
-        .buttonStyle(.plain)
-        .foregroundStyle(isSkip ? skipForeground : Color.white)
-        .accessibilityLabel(label)
-    }
-}
-
-private struct RemainingLiveActivityPomodoroButton: View {
-    var context: ActivityViewContext<RemainingLiveActivityAttributes>
-
-    /// Next Pomodoro action, or nil while one is already running
-    /// (the button would do nothing then).
-    private var nextAction: (action: String, title: String, icon: String)? {
-        switch PomodoroStore.loadState().effective().phase {
-        case .idle, .awaitingFocus:
-            return ("startFocus", "ポモドーロ開始", "play.fill")
-        case .awaitingBreak:
-            return ("startBreak", "休憩する", "cup.and.saucer.fill")
-        case .focus, .breakTime, .longBreak:
-            return nil
-        }
-    }
-
-    var body: some View {
-        if context.state.appLockDisplay == .show, let nextAction {
-        Button(intent: PomodoroLiveActivityIntent(action: nextAction.action)) {
-            Label(nextAction.title, systemImage: nextAction.icon)
-                .font(.headline.weight(.bold))
-                .lineLimit(1)
-                .frame(maxWidth: .infinity)
-                .frame(height: 36)
-        }
-        .buttonStyle(.plain)
-        .foregroundStyle(Color.white)
-        .background(Color(hex: context.state.inkHex), in: Capsule())
-        .overlay(Capsule().stroke(Color.white.opacity(0.45), lineWidth: 1))
-        .accessibilityLabel(nextAction.title)
         }
     }
 }

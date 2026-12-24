@@ -3994,6 +3994,7 @@ struct ContentView: View {
             }
             PhoneWidgetSettingsSection(
                 isExpanded: behaviorExpansion("widget"),
+                liveActivityExpanded: behaviorExpansion("liveActivity"),
                 tags: store.categories,
                 tag: $widgetTag, scope: $widgetScopeRaw,
                 includeOptional: $widgetIncludeOptional,
@@ -8147,6 +8148,7 @@ extension URL: @retroactive Identifiable { public var id: String { absoluteStrin
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("6.95", ["設定画面を見直しました。"]),
         ("6.94", ["ウィジェットの表示を見直しました。"]),
         ("6.93", ["キャラクターを追加しました。"]),
         ("6.92", ["テーマの表示を見直しました。"]),
