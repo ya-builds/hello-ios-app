@@ -281,11 +281,19 @@ final class LinkStore: ObservableObject {
     @Published var tagColors: [String: String] = [:] {
         didSet { UserDefaults.standard.set(tagColors, forKey: tagColorsKey) }
     }
+    /// Tags kept out of the tag selection row at the top of the list.
+    /// They still exist everywhere else (tag settings, site/task
+    /// editing). Missing from this set means "show", so existing tags
+    /// and older backups show by default.
+    @Published var hiddenFromTagBarTags: Set<String> = [] {
+        didSet { UserDefaults.standard.set(Array(hiddenFromTagBarTags).sorted(), forKey: hiddenFromTagBarTagsKey) }
+    }
 
     private let itemsKey = "pocketLink.items.v1"
     private let seededKey = "pocketLink.seeded.v1"
     private let categoriesKey = "pocketLink.categories.v1"
     private let tagColorsKey = "pocketLink.tagColors.v1"
+    private let hiddenFromTagBarTagsKey = "pocketLink.hiddenFromTagBarTags.v1"
 
     init() {
         if let saved = UserDefaults.standard.stringArray(forKey: categoriesKey), !saved.isEmpty {
@@ -293,6 +301,9 @@ final class LinkStore: ObservableObject {
         }
         if let savedColors = UserDefaults.standard.dictionary(forKey: tagColorsKey) as? [String: String] {
             tagColors = savedColors
+        }
+        if let savedHidden = UserDefaults.standard.stringArray(forKey: hiddenFromTagBarTagsKey) {
+            hiddenFromTagBarTags = Set(savedHidden)
         }
         if let data = UserDefaults.standard.data(forKey: itemsKey),
            let decoded = try? JSONDecoder().decode([LinkItem].self, from: data) {
@@ -345,6 +356,7 @@ final class LinkStore: ObservableObject {
     func deleteCategory(_ name: String) {
         categories.removeAll { $0 == name }
         tagColors.removeValue(forKey: name)
+        hiddenFromTagBarTags.remove(name)
         for index in items.indices {
             let remaining = items[index].tagNames.filter { $0 != name }
             items[index].tags = remaining
@@ -355,7 +367,8 @@ final class LinkStore: ObservableObject {
     func renameCategory(_ old: String, to newName: String) {
         let new = newName.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !new.isEmpty, new != "すべて", new != "なし", old != new else { return }
-        if categories.contains(new) {
+        let isMerge = categories.contains(new)
+        if isMerge {
             categories.removeAll { $0 == old }
         } else if let index = categories.firstIndex(of: old) {
             categories[index] = new
@@ -364,6 +377,12 @@ final class LinkStore: ObservableObject {
         }
         if tagColors[new] == nil { tagColors[new] = tagColors[old] }
         tagColors.removeValue(forKey: old)
+        // A plain rename keeps the tag-bar visibility; merging into an
+        // existing tag keeps that tag's own setting.
+        if !isMerge, hiddenFromTagBarTags.contains(old) {
+            hiddenFromTagBarTags.insert(new)
+        }
+        hiddenFromTagBarTags.remove(old)
         for index in items.indices {
             var tags: [String] = []
             for tag in items[index].tagNames {
@@ -585,6 +604,7 @@ final class LinkStore: ObservableObject {
     func resetToDefaults() {
         categories = ["勉強", "ゲーム", "ナレッジ", "タスク"]
         tagColors = [:]
+        hiddenFromTagBarTags = []
         items = Self.defaults.map { item in
             var copy = item
             copy.id = UUID()
@@ -596,6 +616,16 @@ final class LinkStore: ObservableObject {
     func setTagColor(_ tag: String, color: TagColor?) {
         if let color { tagColors[tag] = color.rawValue }
         else { tagColors.removeValue(forKey: tag) }
+    }
+
+    func isShownInTagBar(_ tag: String) -> Bool {
+        tag == "すべて" || tag == "なし" || !hiddenFromTagBarTags.contains(tag)
+    }
+
+    func setShownInTagBar(_ tag: String, shown: Bool) {
+        guard tag != "すべて", tag != "なし" else { return }
+        if shown { hiddenFromTagBarTags.remove(tag) }
+        else { hiddenFromTagBarTags.insert(tag) }
     }
 
     func togglePin(_ item: LinkItem) {
@@ -813,6 +843,9 @@ struct SettingsBackup: Codable {
     var badgeCountMode: String?
     var tagDisplayOrder: [String]?
     var tagColors: [String: String]?
+    /// Tags hidden from the list tag selection row. Optional so older
+    /// backup files still decode; missing means every tag shows.
+    var hiddenFromTagBarTags: [String]?
     var novelSettings: NovelSettings?
     var novelProgress: [String: NovelProgress]?
     // Optional fields added for full-state backup. Older backup files
@@ -1352,7 +1385,7 @@ struct ContentView: View {
                         showUntaggedOnly = true
                         selectedTags = []
                     } else {
-                        selectedTags = (initialCategory != "すべて" && store.categories.contains(initialCategory)) ? [initialCategory] : []
+                        selectedTags = (initialCategory != "すべて" && store.categories.contains(initialCategory) && store.isShownInTagBar(initialCategory)) ? [initialCategory] : []
                     }
                     didApplyInitialCategory = true
                 }
@@ -2009,6 +2042,13 @@ struct ContentView: View {
         return order
     }
 
+    /// Tags actually shown in the list tag selection row. Hidden tags
+    /// stay in `tagDisplayOrder` (tag settings, editing choices) and
+    /// only drop out here. すべて / なし always show.
+    private var tagBarOrder: [String] {
+        tagDisplayOrder.filter { store.isShownInTagBar($0) }
+    }
+
     private func saveTagDisplayOrder(_ order: [String]) {
         if let data = try? JSONEncoder().encode(order),
            let text = String(data: data, encoding: .utf8) {
@@ -2585,7 +2625,7 @@ struct ContentView: View {
     /// limit. Existing reminders/signing notifications are estimated first,
     /// remaining notifications use the rest, and the existing scheduler is
     /// then capped to whatever capacity remains.
-    private func refreshNotifications(requestPermission: Bool = false, firstLaunch: Bool = false) {
+    private func refreshNotifications(requestPermission: Bool = false, firstLaunch: Bool = false, completion: (() -> Void)? = nil) {
         PomodoroStore.saveNotificationEnabled(notificationStore.masterEnabled)
         PomodoroStore.schedulePhaseEndNotification(for: PomodoroStore.loadEffectiveState())
         publishWatchSnapshot()
@@ -2660,6 +2700,34 @@ struct ContentView: View {
             reminderStore.notificationsEnabled = notificationStore.masterEnabled
             await reminderStore.scheduleAll(requestPermission: requestPermission && notificationStore.masterEnabled)
             await notificationStore.refreshAuthorization()
+            await MainActor.run { completion?() }
+        }
+    }
+
+    /// Manual clear from the notification settings screen: removes every
+    /// pending and delivered notification of this app, but keeps all
+    /// notification settings so they can be recreated afterwards.
+    private func clearAllNotifications(completion: @escaping (Int, Int) -> Void) {
+        notificationRefreshTask?.cancel()
+        Task {
+            let center = UNUserNotificationCenter.current()
+            let pending = await center.pendingNotificationRequests()
+            let delivered = await center.deliveredNotifications()
+            center.removeAllPendingNotificationRequests()
+            center.removeAllDeliveredNotifications()
+            await MainActor.run { completion(pending.count, delivered.count) }
+        }
+    }
+
+    /// Manual recreate from the notification settings screen: rebuilds
+    /// every notification from the current settings and remaining items,
+    /// then reports how many are pending.
+    private func recreateAllNotifications(completion: @escaping (Int) -> Void) {
+        refreshNotifications {
+            Task {
+                let pending = await UNUserNotificationCenter.current().pendingNotificationRequests()
+                await MainActor.run { completion(pending.count) }
+            }
         }
     }
 
@@ -2758,6 +2826,12 @@ struct ContentView: View {
             taskTags: Set(taskCategories),
             onNotificationsChanged: { requestPermission in
                 refreshNotifications(requestPermission: requestPermission)
+            },
+            onClearNotifications: { completion in
+                clearAllNotifications(completion: completion)
+            },
+            onRecreateNotifications: { completion in
+                recreateAllNotifications(completion: completion)
             }
         )
         .preferredColorScheme(appearanceColorScheme)
@@ -3279,7 +3353,7 @@ struct ContentView: View {
         } header: {
             Text("タグとバッジ対象")
         } footer: {
-            Text("ドラッグで並び替えられます。順番はタグバーに反映されます。下の曜日で、バッジと「今日は済み」の対象にする曜日を選べます。ここで設定すると、標準のバッジ対象より曜日ごとの設定が優先されます。任意サイトは入りません。「すべて」と「なし」は色と順序だけ変えられます。右の…からバッジ対象（毎日・すべてに合わせる）、名前変更・統合、通常／タスクの種類変更、色、削除、書き出し、最初に表示ができます。")
+            Text("ドラッグで並び替えられます。順番はタグバーに反映されます。目のボタンで、一覧のタグ選択に出す／出さないを切り替えられます（出さないタグもここや編集画面では選べます）。下の曜日で、バッジと「今日は済み」の対象にする曜日を選べます。ここで設定すると、標準のバッジ対象より曜日ごとの設定が優先されます。任意サイトは入りません。「すべて」と「なし」は色と順序だけ変えられます。右の…からバッジ対象（毎日・すべてに合わせる）、名前変更・統合、通常／タスクの種類変更、色、削除、書き出し、最初に表示ができます。")
         }
     }
     .environment(\.editMode, .constant(.active))
@@ -3294,6 +3368,20 @@ struct ContentView: View {
         }
         return store.items.filter { $0.isArchived != true && $0.tagNames.contains(category) }.count
             + taskStore.visibleCards().filter { $0.definition.tag == category }.count
+    }
+
+    private func toggleTagBarVisibility(_ category: String) {
+        let shown = !store.isShownInTagBar(category)
+        store.setShownInTagBar(category, shown: shown)
+        if !shown {
+            // The selected tag just left the tag bar: clear the
+            // selection back to すべて.
+            if selectedTags.contains(category) {
+                selectedTags = []
+                showUntaggedOnly = false
+            }
+            if initialCategory == category { initialCategory = "すべて" }
+        }
     }
 
     @ViewBuilder
@@ -3314,7 +3402,27 @@ struct ContentView: View {
                 if initialCategory == category {
                     Image(systemName: "star.fill").foregroundStyle(.yellow).font(.caption)
                 }
+                if !isPseudo, !store.isShownInTagBar(category) {
+                    Text("タグ選択に出さない")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.orange)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1)
+                        .background(Color.orange.opacity(0.15), in: Capsule())
+                }
                 Spacer()
+                if !isPseudo {
+                    Button {
+                        toggleTagBarVisibility(category)
+                    } label: {
+                        Image(systemName: store.isShownInTagBar(category) ? "eye" : "eye.slash")
+                            .foregroundStyle(store.isShownInTagBar(category) ? Color.secondary : Color.orange)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(store.isShownInTagBar(category)
+                        ? "\(category)を一覧のタグ選択に出さない"
+                        : "\(category)を一覧のタグ選択に出す")
+                }
                 Text("\(tagCount(category))件")
                     .font(.caption).foregroundStyle(.secondary)
                 Menu {
@@ -3324,6 +3432,7 @@ struct ContentView: View {
                     } label: { Label("バッジ対象", systemImage: "calendar") }
                     Divider()
                     Button {
+                        store.setShownInTagBar(category, shown: true)
                         initialCategory = category
                         if category == "すべて" {
                             selectedTags = []
@@ -3363,6 +3472,14 @@ struct ContentView: View {
                         }
                         Button { store.setTagColor(category, color: nil) } label: { Label("標準に戻す", systemImage: "circle") }
                     } label: { Label("色", systemImage: "paintpalette") }
+                    if !isPseudo {
+                        Button {
+                            toggleTagBarVisibility(category)
+                        } label: {
+                            Label(store.isShownInTagBar(category) ? "一覧のタグ選択に出さない" : "一覧のタグ選択に出す",
+                                  systemImage: store.isShownInTagBar(category) ? "eye.slash" : "eye")
+                        }
+                    }
                     Button { prepareTagExport(category) } label: { Label("このタグを書き出す", systemImage: "square.and.arrow.up") }
                     if !isPseudo {
                         Button(role: .destructive) {
@@ -4410,7 +4527,7 @@ struct ContentView: View {
     }
 
     private func moveTagSelection(by offset: Int) {
-        let order = tagDisplayOrder
+        let order = tagBarOrder
         guard !order.isEmpty else { return }
         let current: String
         if showUntaggedOnly {
@@ -4448,7 +4565,7 @@ struct ContentView: View {
     private var currentTagForScroll: String {
         if showUntaggedOnly { return "なし" }
         if selectedTags.isEmpty { return "すべて" }
-        return tagDisplayOrder.first { selectedTags.contains($0) } ?? "すべて"
+        return tagBarOrder.first { selectedTags.contains($0) } ?? "すべて"
     }
 
     private var categoryBar: some View {
@@ -4456,7 +4573,7 @@ struct ContentView: View {
         ScrollViewReader { proxy in
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 8) {
-                ForEach(tagDisplayOrder, id: \.self) { category in
+                ForEach(tagBarOrder, id: \.self) { category in
                     let count = tagCount(category)
                     let isSelected = category == "なし"
                         ? showUntaggedOnly
@@ -5117,6 +5234,7 @@ struct ContentView: View {
         publishWidgetSnapshot()
         publishWatchSnapshot()
         store.tagColors = [:]
+        store.hiddenFromTagBarTags = []
         novelStore.updateSettings { $0 = NovelSettings() }
         if UIApplication.shared.supportsAlternateIcons, UIApplication.shared.alternateIconName != nil {
             setAlternateIcon(nil)
@@ -5378,6 +5496,7 @@ struct ContentView: View {
             badgeCountMode: badgeCountModeRaw,
             tagDisplayOrder: tagDisplayOrder,
             tagColors: store.tagColors,
+            hiddenFromTagBarTags: Array(store.hiddenFromTagBarTags).sorted(),
             novelSettings: novelStore.settings,
             novelProgress: novelStore.progressByItem,
             novelEpisodeLists: novelStore.episodeListsByItem,
@@ -5629,6 +5748,8 @@ struct ContentView: View {
                         store.categories = settings.categories
                     }
                     if let colors = settings.tagColors { store.tagColors = colors }
+                    store.hiddenFromTagBarTags = Set((settings.hiddenFromTagBarTags ?? [])
+                        .filter { store.categories.contains($0) })
                     if let order = settings.tagDisplayOrder { saveTagDisplayOrder(order) }
                     if let weekdays = settings.badgeWeekdaysByTag {
                         badgeWeekdaysByTag = Dictionary(uniqueKeysWithValues: weekdays.map { ($0.key, Set($0.value)) })
@@ -5644,6 +5765,10 @@ struct ContentView: View {
                         for (tag, color) in colors where store.tagColors[tag] == nil {
                             store.tagColors[tag] = color
                         }
+                    }
+                    if let hidden = settings.hiddenFromTagBarTags {
+                        store.hiddenFromTagBarTags.formUnion(
+                            hidden.filter { store.categories.contains($0) })
                     }
                     if let order = settings.tagDisplayOrder {
                         var merged = tagDisplayOrder
@@ -5888,6 +6013,11 @@ struct ContentView: View {
         }
 
         selectedTags = selectedTags.filter { store.categories.contains($0) }
+        if selectedTags.contains(where: { !store.isShownInTagBar($0) }) {
+            selectedTags = []
+            showUntaggedOnly = false
+        }
+        if !store.isShownInTagBar(initialCategory) { initialCategory = "すべて" }
         previousDoneIDs = Set(store.items.filter(\.isDoneToday).map(\.id))
         previousCompletedTaskIDs = Set(taskStore.occurrences.filter { $0.status == .completed }.map(\.id))
         updateBadge()
@@ -8630,6 +8760,11 @@ struct ReminderListView: View {
     let categories: [String]
     var taskTags: Set<String> = []
     let onNotificationsChanged: (Bool) -> Void
+    var onClearNotifications: (@escaping (Int, Int) -> Void) -> Void = { _ in }
+    var onRecreateNotifications: (@escaping (Int) -> Void) -> Void = { _ in }
+    @State private var maintenanceResult: String?
+    @State private var maintenanceWorking = false
+    @State private var showingClearConfirm = false
     @State private var editingItem: ReminderItem?
     @State private var showingAdd = false
     @State private var editingRule: RemainingNotificationRule?
@@ -8737,6 +8872,36 @@ struct ReminderListView: View {
                     }
                 }
 
+                Section {
+                    HStack {
+                        Button(role: .destructive) { showingClearConfirm = true } label: {
+                            Label("通知をクリア", systemImage: "bell.slash")
+                        }
+                        .disabled(maintenanceWorking)
+                        Spacer()
+                        Button {
+                            maintenanceWorking = true
+                            maintenanceResult = nil
+                            onRecreateNotifications { pendingCount in
+                                maintenanceWorking = false
+                                maintenanceResult = "通知を再作成しました（予約\(pendingCount)件）"
+                            }
+                        } label: {
+                            Label("通知を再作成", systemImage: "arrow.clockwise")
+                        }
+                        .disabled(maintenanceWorking)
+                    }
+                    if maintenanceWorking {
+                        Text("処理中…").foregroundStyle(.secondary)
+                    } else if let maintenanceResult {
+                        Text(maintenanceResult).foregroundStyle(.secondary)
+                    }
+                } header: {
+                    Text("通知の整理")
+                } footer: {
+                    Text("クリアしても通知設定は消えません。再作成で今の設定から作り直せます。")
+                }
+
                 Section("通知許可") {
                     Text(notificationStore.authorizationText)
                         .foregroundStyle(.secondary)
@@ -8781,6 +8946,19 @@ struct ReminderListView: View {
             }
             .onAppear {
                 Task { await notificationStore.refreshAuthorization() }
+            }
+            .confirmationDialog("予約中の通知と表示済みの通知をすべて消しますか？", isPresented: $showingClearConfirm, titleVisibility: .visible) {
+                Button("通知をクリア", role: .destructive) {
+                    maintenanceWorking = true
+                    maintenanceResult = nil
+                    onClearNotifications { pendingCount, deliveredCount in
+                        maintenanceWorking = false
+                        maintenanceResult = "通知をクリアしました（予約\(pendingCount)件・表示済み\(deliveredCount)件）"
+                    }
+                }
+                Button("キャンセル", role: .cancel) {}
+            } message: {
+                Text("通知設定は消えません。あとで「通知を再作成」で作り直せます。")
             }
         }
     }

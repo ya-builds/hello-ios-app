@@ -19,6 +19,10 @@ targets:
       - target: HelloWidget
         embed: true
     preBuildScripts:
+      - name: Remove stale generated sources
+        basedOnDependencyAnalysis: false
+        script: |
+          rm -rf "$SRCROOT/HelloApp"
       - name: Decode alternate icons
         basedOnDependencyAnalysis: false
         script: |
@@ -69,7 +73,7 @@ targets:
         CFBundleDisplayName: Mainichi Chotto
         CFBundleName: MainichiChotto
         CFBundleShortVersionString: "6.64"
-        CFBundleVersion: "162"
+        CFBundleVersion: "163"
         ALTAppGroups:
           - group.com.ya-builds.mainichi-chotto.widget
         NSSupportsLiveActivities: true
@@ -173,7 +177,7 @@ targets:
         SWIFT_VERSION: "5.0"
         SWIFT_ACTIVE_COMPILATION_CONDITIONS: "MAIN_APP $(inherited)"
         MARKETING_VERSION: "6.64"
-        CURRENT_PROJECT_VERSION: "162"
+        CURRENT_PROJECT_VERSION: "163"
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         ASSETCATALOG_COMPILER_ALTERNATE_APPICON_NAMES: "WhiteBear PawIcon BookStarIcon CheckIcon MaiIcon HeartPawIcon RibbonStarIcon PuddingIcon ProgressCheckIcon CalendarBookmarkIcon FlatCalendarBookmarkIcon GreenCalendarBookmarkIcon WideBookmarkCheckIcon"
         ASSETCATALOG_COMPILER_INCLUDE_ALL_APPICON_ASSETS: "YES"
@@ -203,7 +207,7 @@ targets:
         CFBundleDisplayName: Mainichi Chotto
         CFBundleName: MainichiChotto
         CFBundleShortVersionString: "6.64"
-        CFBundleVersion: "162"
+        CFBundleVersion: "163"
         CFBundleIconName: AppIcon
         WKApplication: true
         WKCompanionAppBundleIdentifier: com.example.helloapp
@@ -222,7 +226,7 @@ targets:
         TARGETED_DEVICE_FAMILY: "4"
         SWIFT_VERSION: "5.0"
         MARKETING_VERSION: "6.64"
-        CURRENT_PROJECT_VERSION: "162"
+        CURRENT_PROJECT_VERSION: "163"
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         SKIP_INSTALL: "YES"
         ENABLE_USER_SCRIPT_SANDBOXING: "NO"
@@ -239,7 +243,7 @@ targets:
         CFBundleDisplayName: Remaining Count
         CFBundleName: RemainingCount
         CFBundleShortVersionString: "6.64"
-        CFBundleVersion: "162"
+        CFBundleVersion: "163"
         NSExtension:
           NSExtensionPointIdentifier: com.apple.widgetkit-extension
     entitlements:
@@ -253,7 +257,7 @@ targets:
         TARGETED_DEVICE_FAMILY: "4"
         SWIFT_VERSION: "5.0"
         MARKETING_VERSION: "6.64"
-        CURRENT_PROJECT_VERSION: "162"
+        CURRENT_PROJECT_VERSION: "163"
         SKIP_INSTALL: "YES"
   HelloWidget:
     type: app-extension
@@ -284,7 +288,7 @@ targets:
         CFBundleDisplayName: Mainichi Chotto
         CFBundleName: MainichiChotto
         CFBundleShortVersionString: "6.64"
-        CFBundleVersion: "162"
+        CFBundleVersion: "163"
         ALTAppGroups:
           - group.com.ya-builds.mainichi-chotto.widget
         NSExtension:
@@ -300,6 +304,6 @@ targets:
         TARGETED_DEVICE_FAMILY: "1,2"
         SWIFT_VERSION: "5.0"
         MARKETING_VERSION: "6.64"
-        CURRENT_PROJECT_VERSION: "162"
+        CURRENT_PROJECT_VERSION: "163"
         SKIP_INSTALL: "YES"
         ENABLE_USER_SCRIPT_SANDBOXING: "NO"
