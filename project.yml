@@ -18,6 +18,8 @@ targets:
         embed: true
       - target: HelloWidget
         embed: true
+      - target: HelloShare
+        embed: true
     preBuildScripts:
       - name: Remove stale generated sources
         basedOnDependencyAnalysis: false
@@ -72,8 +74,8 @@ targets:
       properties:
         CFBundleDisplayName: Mainichi Chotto
         CFBundleName: MainichiChotto
-        CFBundleShortVersionString: "6.68"
-        CFBundleVersion: "168"
+        CFBundleShortVersionString: "6.69"
+        CFBundleVersion: "169"
         ALTAppGroups:
           - group.com.ya-builds.mainichi-chotto.widget
         NSSupportsLiveActivities: true
@@ -191,8 +193,8 @@ targets:
         TARGETED_DEVICE_FAMILY: "1,2"
         SWIFT_VERSION: "5.0"
         SWIFT_ACTIVE_COMPILATION_CONDITIONS: "MAIN_APP $(inherited)"
-        MARKETING_VERSION: "6.68"
-        CURRENT_PROJECT_VERSION: "168"
+        MARKETING_VERSION: "6.69"
+        CURRENT_PROJECT_VERSION: "169"
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         ASSETCATALOG_COMPILER_ALTERNATE_APPICON_NAMES: "WhiteBear PawIcon BookStarIcon CheckIcon MaiIcon HeartPawIcon RibbonStarIcon PuddingIcon ProgressCheckIcon CalendarBookmarkIcon FlatCalendarBookmarkIcon GreenCalendarBookmarkIcon WideBookmarkCheckIcon"
         ASSETCATALOG_COMPILER_INCLUDE_ALL_APPICON_ASSETS: "YES"
@@ -221,8 +223,8 @@ targets:
       properties:
         CFBundleDisplayName: Mainichi Chotto
         CFBundleName: MainichiChotto
-        CFBundleShortVersionString: "6.68"
-        CFBundleVersion: "168"
+        CFBundleShortVersionString: "6.69"
+        CFBundleVersion: "169"
         CFBundleIconName: AppIcon
         WKApplication: true
         WKCompanionAppBundleIdentifier: com.example.helloapp
@@ -240,8 +242,8 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: com.example.helloapp.watchkitapp
         TARGETED_DEVICE_FAMILY: "4"
         SWIFT_VERSION: "5.0"
-        MARKETING_VERSION: "6.68"
-        CURRENT_PROJECT_VERSION: "168"
+        MARKETING_VERSION: "6.69"
+        CURRENT_PROJECT_VERSION: "169"
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         SKIP_INSTALL: "YES"
         ENABLE_USER_SCRIPT_SANDBOXING: "NO"
@@ -257,8 +259,8 @@ targets:
       properties:
         CFBundleDisplayName: Remaining Count
         CFBundleName: RemainingCount
-        CFBundleShortVersionString: "6.68"
-        CFBundleVersion: "168"
+        CFBundleShortVersionString: "6.69"
+        CFBundleVersion: "169"
         NSExtension:
           NSExtensionPointIdentifier: com.apple.widgetkit-extension
     entitlements:
@@ -271,8 +273,8 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: com.example.helloapp.watchkitapp.widget
         TARGETED_DEVICE_FAMILY: "4"
         SWIFT_VERSION: "5.0"
-        MARKETING_VERSION: "6.68"
-        CURRENT_PROJECT_VERSION: "168"
+        MARKETING_VERSION: "6.69"
+        CURRENT_PROJECT_VERSION: "169"
         SKIP_INSTALL: "YES"
   HelloWidget:
     type: app-extension
@@ -302,8 +304,8 @@ targets:
       properties:
         CFBundleDisplayName: Mainichi Chotto
         CFBundleName: MainichiChotto
-        CFBundleShortVersionString: "6.68"
-        CFBundleVersion: "168"
+        CFBundleShortVersionString: "6.69"
+        CFBundleVersion: "169"
         ALTAppGroups:
           - group.com.ya-builds.mainichi-chotto.widget
         NSExtension:
@@ -318,7 +320,64 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: com.example.helloapp.widget
         TARGETED_DEVICE_FAMILY: "1,2"
         SWIFT_VERSION: "5.0"
-        MARKETING_VERSION: "6.68"
-        CURRENT_PROJECT_VERSION: "168"
+        MARKETING_VERSION: "6.69"
+        CURRENT_PROJECT_VERSION: "169"
+        SKIP_INSTALL: "YES"
+        ENABLE_USER_SCRIPT_SANDBOXING: "NO"
+  HelloShare:
+    type: app-extension
+    platform: iOS
+    deploymentTarget: "17.0"
+    sources:
+      - path: ShareExtension
+      - path: Shared/ShareSiteShared.swift
+    postBuildScripts:
+      # Same as the widget: embed the App Group entitlement in the
+      # unsigned build so SideStore/AltStore can provision it.
+      - name: Embed entitlements for re-signing
+        basedOnDependencyAnalysis: false
+        script: |
+          set -e
+          if [ "$CODE_SIGNING_ALLOWED" = "NO" ] && [ -n "$CODE_SIGN_ENTITLEMENTS" ]; then
+            case "$CODE_SIGN_ENTITLEMENTS" in
+              /*) ENTITLEMENTS="$CODE_SIGN_ENTITLEMENTS" ;;
+              *) ENTITLEMENTS="$SRCROOT/$CODE_SIGN_ENTITLEMENTS" ;;
+            esac
+            if [ -f "$ENTITLEMENTS" ]; then
+              codesign --force --sign - --entitlements "$ENTITLEMENTS" "$TARGET_BUILD_DIR/$WRAPPER_NAME"
+            fi
+          fi
+    info:
+      path: ShareExtension/Info.plist
+      properties:
+        CFBundleDisplayName: 毎日ちょっとずつ
+        CFBundleName: MainichiChottoShare
+        CFBundleShortVersionString: "6.69"
+        CFBundleVersion: "169"
+        ALTAppGroups:
+          - group.com.ya-builds.mainichi-chotto.widget
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.share-services
+          NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).ShareViewController
+          NSExtensionAttributes:
+            NSExtensionActivationRule:
+              NSExtensionActivationSupportsWebURLWithMaxCount: 1
+              NSExtensionActivationSupportsWebPageWithMaxCount: 1
+              NSExtensionActivationSupportsText: false
+              NSExtensionActivationSupportsImageWithMaxCount: 0
+              NSExtensionActivationSupportsMovieWithMaxCount: 0
+              NSExtensionActivationSupportsFileWithMaxCount: 0
+    entitlements:
+      path: ShareExtension/HelloShare.entitlements
+      properties:
+        com.apple.security.application-groups:
+          - group.com.ya-builds.mainichi-chotto.widget
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.example.helloapp.share
+        TARGETED_DEVICE_FAMILY: "1,2"
+        SWIFT_VERSION: "5.0"
+        MARKETING_VERSION: "6.69"
+        CURRENT_PROJECT_VERSION: "169"
         SKIP_INSTALL: "YES"
         ENABLE_USER_SCRIPT_SANDBOXING: "NO"

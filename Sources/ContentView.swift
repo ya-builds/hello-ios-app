@@ -1090,6 +1090,7 @@ struct ContentView: View {
     @AppStorage("pocketLink.taskAdd.linkConfirmation") private var linkTaskAddConfirmation = true
     @AppStorage("pocketLink.taskAdd.shortcutAllowed") private var shortcutTaskAddAllowed = false
     @AppStorage("pocketLink.taskAdd.shortcutConfirmation") private var shortcutTaskAddConfirmation = true
+    @AppStorage("pocketLink.shareSite.confirmation") private var shareSiteConfirmation = false
     /// Task waiting on the confirmation screen (from a link or a
     /// Shortcut), shown in the ordinary task editor.
     @State private var pendingTaskConfirmation: TaskDefinition?
@@ -1588,6 +1589,7 @@ struct ContentView: View {
                 openPomodoroIfNeeded()
                 applyPendingWatchActions()
                 applyPendingWidgetActions()
+                importShareSiteInbox()
                 reconcilePoints()
                 checkHealthSteps()
                 checkWeatherTasks()
@@ -1649,6 +1651,7 @@ struct ContentView: View {
                     restoreSettingsAfterShortcutIfNeeded()
                     applyPendingWatchActions()
                     applyPendingWidgetActions()
+                    importShareSiteInbox()
                     reconcilePoints()
                     checkHealthSteps()
                     checkWeatherTasks()
@@ -1657,6 +1660,7 @@ struct ContentView: View {
                 }
             }
             .onChange(of: store.items) { _, newItems in
+                publishShareSiteCatalog()
                 reconcilePoints()
                 updateBadge()
                 saveTodayRecord()
@@ -1666,7 +1670,11 @@ struct ContentView: View {
                 refreshNotifications()
             }
             .onChange(of: store.categories) { _, _ in
+                publishShareSiteCatalog()
                 refreshNotifications()
+            }
+            .onChange(of: shareSiteConfirmation) { _, _ in
+                publishShareSiteCatalog()
             }
             .onChange(of: store.tagColors) { _, _ in
                 publishWidgetSnapshot()
@@ -2815,6 +2823,46 @@ struct ContentView: View {
             resized.jpegData(compressionQuality: 0.75))
     }
 
+    /// Publishes what the share extension needs: registered URLs
+    /// for its duplicate check, tag names for its confirmation
+    /// screen, and the confirmation on/off setting.
+    private func publishShareSiteCatalog() {
+        ShareSiteStore.saveCatalog(ShareSiteCatalog(
+            urls: store.items.map(\.urlString),
+            tags: store.categories,
+            confirmation: shareSiteConfirmation,
+            updatedAt: Date()
+        ))
+    }
+
+    /// Imports sites added through the share sheet. The inbox in
+    /// the App Group is the source of truth; this runs on launch
+    /// and whenever the app comes to the foreground.
+    private func importShareSiteInbox() {
+        let entries = ShareSiteStore.loadInbox()
+        guard !entries.isEmpty else {
+            publishShareSiteCatalog()
+            return
+        }
+        var known = Set(store.items.map { ShareSiteStore.normalizedURLString($0.urlString) })
+        for entry in entries.sorted(by: { $0.createdAt < $1.createdAt }) {
+            let normalized = ShareSiteStore.normalizedURLString(entry.urlString)
+            guard !known.contains(normalized),
+                  let url = URL(string: entry.urlString),
+                  ShareSiteStore.isSupportedScheme(url) else { continue }
+            known.insert(normalized)
+            store.upsert(LinkItem(
+                title: entry.title,
+                urlString: entry.urlString,
+                category: entry.tags.first,
+                tags: entry.tags,
+                createdAt: entry.createdAt
+            ))
+        }
+        ShareSiteStore.removeFromInbox(ids: Set(entries.map(\.id)))
+        publishShareSiteCatalog()
+    }
+
     private func publishWidgetSnapshot() {
         loadDayRecords()
         // Mirror the surface photos into the App Group first, so a
@@ -3673,6 +3721,18 @@ struct ContentView: View {
                         .foregroundStyle(shortcutTaskAddConfirmation ? Color.secondary : Color.orange)
                 }
                 Text("どちらも最初はオフです。許可したときだけ、リンクやショートカットからタスクを追加できます。リンクからの追加は1分間に3件までです。確認画面を開いている間は次のリンクを受け付けません。ショートカットからの追加も同じく1分間に3件までです。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            DisclosureGroup("共有シート", isExpanded: behaviorExpansion("shareSite")) {
+                Picker("共有シート追加の確認画面", selection: $shareSiteConfirmation) {
+                    Text("確認画面なし").tag(false)
+                    Text("確認画面あり").tag(true)
+                }
+                .tint(.primary)
+                Text(shareSiteConfirmation
+                     ? "Safariなどで共有してこのアプリを選ぶと、タイトルとタグを確認してからサイトを追加できます。"
+                     : "Safariなどで共有してこのアプリを選ぶと、そのままサイトとして追加されます。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -7665,6 +7725,7 @@ struct ShareSheet: UIViewControllerRepresentable {
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("6.69", ["共有シートからサイトを追加できるようにしました。"]),
         ("6.68", ["バックエンドで動くショートカットを追加しました。"]),
         ("6.67", ["タスクに期限を追加しました。"]),
         ("6.66", ["通常の日と休みの日を設定できるようにしました。"]),
