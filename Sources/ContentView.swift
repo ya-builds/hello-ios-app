@@ -4313,15 +4313,6 @@ struct ContentView: View {
 
     private var dataSettingsForm: some View {
     Form {
-        Section("書き出し・読み込み") {
-            Menu {
-                Button { prepareExport() } label: { Label("リンクだけ", systemImage: "link") }
-                Button { prepareSettingsExport() } label: { Label("設定だけ", systemImage: "gearshape") }
-                Button { prepareCombinedExport() } label: { Label("全部", systemImage: "square.and.arrow.up.on.square") }
-            } label: { Label("書き出し", systemImage: "square.and.arrow.up") }
-            Button { showingImporter = true } label: { Label("読み込み", systemImage: "square.and.arrow.down") }
-        }
-        BackupSettingsSection()
         Section("アプリ") {
             HStack {
                 Label("現在のバージョン", systemImage: "info.circle")
@@ -4346,6 +4337,15 @@ struct ContentView: View {
                     .disabled(reminderStore.shortcutName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
         }
+        Section("書き出し・読み込み") {
+            Menu {
+                Button { prepareExport() } label: { Label("リンクだけ", systemImage: "link") }
+                Button { prepareSettingsExport() } label: { Label("設定だけ", systemImage: "gearshape") }
+                Button { prepareCombinedExport() } label: { Label("全部", systemImage: "square.and.arrow.up.on.square") }
+            } label: { Label("書き出し", systemImage: "square.and.arrow.up") }
+            Button { showingImporter = true } label: { Label("読み込み", systemImage: "square.and.arrow.down") }
+        }
+        BackupSettingsSection()
         Section("その他") {
             Button { browserSession.clearOpened() } label: { Label("開いたサイトを全部閉じる（\(browserSession.openedIDs.count)件）", systemImage: "xmark.circle") }
                 .disabled(browserSession.openedIDs.isEmpty)
@@ -8012,6 +8012,7 @@ struct ShareSheet: UIViewControllerRepresentable {
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("6.78", ["設定画面を見直しました。"]),
         ("6.77", ["設定画面を見直しました。"]),
         ("6.76", ["設定画面を見直しました。"]),
         ("6.75", ["天気タスクとヘルスケア連携を見直しました。"]),
