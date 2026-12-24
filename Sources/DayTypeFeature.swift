@@ -40,6 +40,10 @@ struct DayPeriodManagementView: View {
     @State private var endDay: Date
     /// True after the first tap of a new span, waiting for the last day.
     @State private var pickingEnd = false
+    /// False after tapping the single selected day again: nothing is
+    /// selected, the add/save button is disabled and no overlap
+    /// warning shows.
+    @State private var hasSelection = true
     @State private var displayedMonth: Date
     @State private var showingDeleteConfirm = false
 
@@ -65,7 +69,7 @@ struct DayPeriodManagementView: View {
     }
 
     private var overlapsExisting: Bool {
-        periods.contains { $0.id != editingID && $0.overlaps(draft) }
+        hasSelection && periods.contains { $0.id != editingID && $0.overlaps(draft) }
     }
 
     private var daysInMonth: [Date?] {
@@ -102,7 +106,21 @@ struct DayPeriodManagementView: View {
 
     private func tap(_ day: Date) {
         let day = calendar.startOfDay(for: day)
-        if pickingEnd {
+        // Tapping the single selected day again clears the selection
+        // (and ends editing, keeping the registered period itself).
+        if hasSelection, calendar.isDate(startDay, inSameDayAs: endDay),
+           calendar.isDate(day, inSameDayAs: startDay) {
+            hasSelection = false
+            pickingEnd = false
+            editingID = nil
+            return
+        }
+        if !hasSelection {
+            startDay = day
+            endDay = day
+            hasSelection = true
+            pickingEnd = true
+        } else if pickingEnd {
             if day < startDay {
                 endDay = startDay
                 startDay = day
@@ -118,6 +136,7 @@ struct DayPeriodManagementView: View {
     }
 
     private func load(_ period: DayPeriodOverride) {
+        hasSelection = true
         editingID = period.id
         kind = period.kind
         startDay = period.startDay ?? startDay
@@ -125,23 +144,26 @@ struct DayPeriodManagementView: View {
         pickingEnd = false
     }
 
-    /// Back to a fresh span: today when the displayed month is the
-    /// current one, otherwise the first day of the displayed month.
+    /// Back to a fresh, unselected state (after saving, deleting or
+    /// tapping 新規に戻る). The registered periods are untouched.
     private func resetToNew() {
         editingID = nil
         pickingEnd = false
-        let today = DayBoundary.logicalDate(for: Date())
-        if calendar.isDate(displayedMonth, equalTo: today, toGranularity: .month) {
-            startDay = today
-            endDay = today
-        } else if let first = calendar.date(from: calendar.dateComponents([.year, .month], from: displayedMonth)) {
-            startDay = first
-            endDay = first
+        hasSelection = false
+    }
+
+    private func deletePeriod(_ period: DayPeriodOverride) {
+        periods.removeAll { $0.id == period.id }
+        if editingID == period.id {
+            editingID = nil
+            pickingEnd = false
+            hasSelection = false
         }
+        onChange()
     }
 
     private func save() {
-        guard !overlapsExisting else { return }
+        guard hasSelection, !overlapsExisting else { return }
         let saved = draft
         if let index = periods.firstIndex(where: { $0.id == saved.id }) {
             periods[index] = saved
@@ -170,6 +192,7 @@ struct DayPeriodManagementView: View {
                     }
                     .pickerStyle(.segmented)
 
+                    VStack(spacing: 16) {
                     HStack {
                         Button {
                             if let prev = calendar.date(byAdding: .month, value: -1, to: displayedMonth) {
@@ -208,9 +231,17 @@ struct DayPeriodManagementView: View {
                             }
                         }
                     }
+                    }
+                    .calendarMonthSwipe { delta in
+                        if let moved = calendar.date(byAdding: .month, value: delta, to: displayedMonth) {
+                            displayedMonth = moved
+                        }
+                    }
 
-                    Text(pickingEnd
-                         ? "終わりの日をタップしてください（同じ日でも大丈夫です）。"
+                    Text(!hasSelection
+                         ? "日をタップして選んでください。"
+                         : pickingEnd
+                         ? "終わりの日をタップしてください（同じ日でもう一度タップすると未選択に戻ります）。"
                          : "\(dayPeriodRangeText(draft))を\(kind.label)にします。")
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
@@ -231,7 +262,7 @@ struct DayPeriodManagementView: View {
                             .frame(maxWidth: .infinity)
                     }
                     .buttonStyle(.borderedProminent)
-                    .disabled(overlapsExisting)
+                    .disabled(!hasSelection || overlapsExisting)
 
                     if editingID != nil {
                         HStack(spacing: 12) {
@@ -268,6 +299,7 @@ struct DayPeriodManagementView: View {
                             .frame(maxWidth: .infinity, alignment: .leading)
                     } else {
                         ForEach(monthPeriods) { period in
+                            SwipeToDeleteRow(onDelete: { deletePeriod(period) }) {
                             HStack(spacing: 8) {
                                 Image(systemName: period.kind == .rest ? "moon.fill" : "sun.max.fill")
                                     .foregroundStyle(period.kind == .rest ? Color.indigo : Color.orange)
@@ -300,8 +332,9 @@ struct DayPeriodManagementView: View {
                                 load(period)
                             }
                             .accessibilityElement(children: .combine)
-                            .accessibilityLabel("\(dayPeriodRangeText(period))、\(period.kind.label)。タップで編集")
+                            .accessibilityLabel("\(dayPeriodRangeText(period))、\(period.kind.label)。タップで編集。左スワイプで削除")
                             .accessibilityAddTraits(.isButton)
+                            }
                         }
                     }
                 }
@@ -332,7 +365,7 @@ struct DayPeriodManagementView: View {
     @ViewBuilder
     private func dayCell(_ day: Date) -> some View {
         let key = DayTypeCalendar.dayKey(for: day)
-        let inDraft = draft.contains(dayKey: key)
+        let inDraft = hasSelection && draft.contains(dayKey: key)
         let registered = registeredKind(on: day)
         let isHoliday = DayTypeCalendar.isJapaneseHoliday(day)
         Button { tap(day) } label: {
@@ -359,5 +392,90 @@ struct DayPeriodManagementView: View {
         }
         .buttonStyle(.plain)
         .accessibilityLabel("\(calendar.component(.month, from: day))月\(calendar.component(.day, from: day))日\(isHoliday ? "、祝日" : "")\(registered.map { "、登録済み\($0.label)" } ?? "")\(inDraft ? "、選択中" : "")")
+    }
+}
+
+/// Horizontal swipe over a calendar table to move months: left swipe
+/// is the next month (+1), right swipe the previous month (-1). Only
+/// clearly horizontal drags count, so vertical scrolling and taps on
+/// the day cells keep working. Shared by the record calendar and the
+/// 通常の日／休みの日 calendar.
+extension View {
+    func calendarMonthSwipe(onSwipe: @escaping (Int) -> Void) -> some View {
+        simultaneousGesture(
+            DragGesture(minimumDistance: 40)
+                .onEnded { value in
+                    let width = value.translation.width
+                    let height = value.translation.height
+                    guard abs(width) > 60, abs(width) > abs(height) * 1.5 else { return }
+                    onSwipe(width < 0 ? 1 : -1)
+                }
+        )
+    }
+}
+
+/// Left-swipe-to-delete row for lists that live inside a ScrollView
+/// (where List swipe actions are unavailable). A short left swipe
+/// reveals the delete button; a long one deletes right away.
+struct SwipeToDeleteRow<Content: View>: View {
+    var onDelete: () -> Void
+    @ViewBuilder var content: () -> Content
+
+    @State private var offset: CGFloat = 0
+    @State private var revealed = false
+
+    private let buttonWidth: CGFloat = 72
+
+    var body: some View {
+        ZStack(alignment: .trailing) {
+            Button(role: .destructive) {
+                onDelete()
+            } label: {
+                VStack(spacing: 2) {
+                    Image(systemName: "trash")
+                    Text("削除").font(.caption2)
+                }
+                .foregroundStyle(.white)
+                .frame(width: buttonWidth)
+                .frame(maxHeight: .infinity)
+                .background(Color.red, in: RoundedRectangle(cornerRadius: 10))
+            }
+            .buttonStyle(.plain)
+            .opacity(offset < -4 ? 1 : 0)
+            .accessibilityLabel("削除")
+
+            content()
+                .offset(x: offset)
+        }
+        .clipped()
+        .simultaneousGesture(
+            DragGesture(minimumDistance: 24)
+                .onChanged { value in
+                    let width = value.translation.width
+                    let height = value.translation.height
+                    guard abs(width) > abs(height) else { return }
+                    let base: CGFloat = revealed ? -buttonWidth : 0
+                    offset = min(0, max(-buttonWidth * 2.4, base + width))
+                }
+                .onEnded { value in
+                    let width = value.translation.width
+                    let height = value.translation.height
+                    guard abs(width) > abs(height) else {
+                        withAnimation(.easeOut(duration: 0.18)) { offset = revealed ? -buttonWidth : 0 }
+                        return
+                    }
+                    if offset < -buttonWidth * 2 {
+                        onDelete()
+                        offset = 0
+                        revealed = false
+                    } else if offset < -buttonWidth / 2 {
+                        revealed = true
+                        withAnimation(.easeOut(duration: 0.18)) { offset = -buttonWidth }
+                    } else {
+                        revealed = false
+                        withAnimation(.easeOut(duration: 0.18)) { offset = 0 }
+                    }
+                }
+        )
     }
 }

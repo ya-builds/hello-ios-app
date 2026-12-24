@@ -7974,6 +7974,7 @@ extension URL: @retroactive Identifiable { public var id: String { absoluteStrin
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("6.89", ["カレンダーの操作を見直しました。"]),
         ("6.88", ["初期サイトを追加しました。"]),
         ("6.87", ["ポモドーロの表示を見直しました。"]),
         ("6.86", ["ウィジェットの表示を見直しました。"]),
@@ -9226,6 +9227,7 @@ struct RecordCalendarView: View {
                 bearRoom
                 weeklyReport
                 doneHistorySearch
+                VStack(spacing: 16) {
                 HStack {
                     Button {
                         if let prev = calendar.date(byAdding: .month, value: -1, to: displayedMonth) { displayedMonth = prev }
@@ -9295,6 +9297,12 @@ struct RecordCalendarView: View {
                         } else {
                             Color.clear.frame(minHeight: 58)
                         }
+                    }
+                }
+                }
+                .calendarMonthSwipe { delta in
+                    if let moved = calendar.date(byAdding: .month, value: delta, to: displayedMonth) {
+                        displayedMonth = moved
                     }
                 }
                 Text(selectedText)

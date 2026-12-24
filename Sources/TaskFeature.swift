@@ -2779,6 +2779,13 @@ struct TaskDefinitionEditView: View {
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
+                    .swipeActions(edge: .trailing, allowsFullSwipe: true) {
+                        Button(role: .destructive) {
+                            deleteTemplate(template)
+                        } label: {
+                            Label("削除", systemImage: "trash")
+                        }
+                    }
                     .contextMenu {
                         Button {
                             editingTemplateItem = template
