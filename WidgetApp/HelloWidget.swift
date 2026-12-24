@@ -122,6 +122,34 @@ enum WidgetFontSizeOption: String, AppEnum {
     }
 }
 
+enum WidgetTextColorOption: String, AppEnum {
+    case automatic, white, black
+    static var typeDisplayRepresentation = TypeDisplayRepresentation(name: "文字の色")
+    static var caseDisplayRepresentations: [WidgetTextColorOption: DisplayRepresentation] = [
+        .automatic: "自動",
+        .white: "白",
+        .black: "黒"
+    ]
+
+    /// The chosen colour, or the automatic (theme) colour.
+    func resolve(_ automatic: Color) -> Color {
+        switch self {
+        case .automatic: return automatic
+        case .white: return .white
+        case .black: return .black
+        }
+    }
+
+    /// Secondary text: same choice, slightly faded.
+    func resolveSecondary(_ automatic: Color) -> Color {
+        switch self {
+        case .automatic: return automatic
+        case .white: return Color.white.opacity(0.78)
+        case .black: return Color.black.opacity(0.68)
+        }
+    }
+}
+
 /// Scales a home-screen widget's whole content (text, icons and
 /// buttons together) by laying it out in a proportionally smaller
 /// or larger box and scaling that box back to the widget size.
@@ -177,6 +205,9 @@ struct HelloWidgetConfigurationIntent: WidgetConfigurationIntent {
     @Parameter(title: "文字サイズ", default: .standard)
     var fontSize: WidgetFontSizeOption
 
+    @Parameter(title: "文字の色", default: .automatic)
+    var textColor: WidgetTextColorOption
+
     init() {}
 
     static var parameterSummary: some ParameterSummary {
@@ -189,6 +220,7 @@ struct HelloWidgetConfigurationIntent: WidgetConfigurationIntent {
             \.$rowBackground
             \.$actionMode
             \.$fontSize
+            \.$textColor
         }
     }
 }
@@ -604,6 +636,17 @@ struct HelloWidgetView: View {
         return SeasonalThemeCatalog.definition(id: available ? season : snapshot.initialFreeThemeID)
     }
 
+    private var isAccessoryFamily: Bool {
+        family == .accessoryCircular || family == .accessoryRectangular || family == .accessoryInline
+    }
+    /// Home-screen text colour choice; lock screen stays automatic.
+    private func textColor(_ automatic: Color) -> Color {
+        isAccessoryFamily ? automatic : entry.configuration.textColor.resolve(automatic)
+    }
+    private func secondaryTextColor(_ automatic: Color) -> Color {
+        isAccessoryFamily ? automatic : entry.configuration.textColor.resolveSecondary(automatic)
+    }
+
     var body: some View {
         let result = visibleEntries(entry: entry, config: config)
         Group {
@@ -650,11 +693,9 @@ struct HelloWidgetView: View {
                 }
             }
         }
-        .foregroundStyle(family == .accessoryCircular
-                         || family == .accessoryRectangular
-                         || family == .accessoryInline
+        .foregroundStyle(isAccessoryFamily
                          ? Color.primary
-                         : theme.onBackgroundColor)
+                         : textColor(theme.onBackgroundColor))
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .accessibilityLabel("ロック中")
     }
@@ -691,7 +732,7 @@ struct HelloWidgetView: View {
                     VStack(alignment: .leading, spacing: 2) {
                         Text(count == 0 ? "今日はおしまい" : "残り\(count)件")
                             .font(.title3.weight(.bold))
-                            .foregroundStyle(theme.onBackgroundColor)
+                            .foregroundStyle(textColor(theme.onBackgroundColor))
                             .lineLimit(1)
                     }
                     Spacer(minLength: 0)
@@ -784,7 +825,7 @@ struct HelloWidgetView: View {
                          ? "アプリを開いてください"
                          : "共有設定が使えません")
                         .font(.headline.weight(.semibold))
-                        .foregroundStyle(theme.onBackgroundColor)
+                        .foregroundStyle(textColor(theme.onBackgroundColor))
                     Spacer()
                 } else if rows.isEmpty {
                     HStack(spacing: 10) {
@@ -795,7 +836,7 @@ struct HelloWidgetView: View {
                         }
                         Text("今日はおしまい")
                             .font(.title3.weight(.bold))
-                            .foregroundStyle(theme.onBackgroundColor)
+                            .foregroundStyle(textColor(theme.onBackgroundColor))
                         Spacer()
                     }
                     .frame(maxHeight: .infinity)
@@ -823,7 +864,7 @@ struct HelloWidgetView: View {
                 // Very small, tucked into the bottom-right corner so
                 // every row keeps the full width.
                 WidgetCharacterFace(characterID: entry.snapshot?.characterID ?? "bear",
-                                    sleeping: false, size: 20,
+                                    sleeping: false, size: 32,
                                     accent: Color(hex: theme.accentHex))
                     .opacity(0.95)
                     .allowsHitTesting(false)
@@ -834,7 +875,7 @@ struct HelloWidgetView: View {
 
             if family == .systemLarge, config.showCharacter, !rows.isEmpty, !config.tagDeleted {
                 WidgetCharacterFace(characterID: entry.snapshot?.characterID ?? "bear",
-                                    sleeping: false, size: 66,
+                                    sleeping: false, size: 78,
                                     accent: Color(hex: theme.accentHex))
                     .padding(.trailing, 2)
                     .opacity(0.95)
@@ -886,7 +927,7 @@ struct HelloWidgetView: View {
                 if !item.memo.isEmpty {
                     Text(item.memo)
                         .font(.caption)
-                        .foregroundStyle(config.showRowBackground ? theme.cardSecondaryColor(darkAppearance: colorScheme == .dark) : rowTextColor.opacity(0.85))
+                        .foregroundStyle(secondaryTextColor(config.showRowBackground ? theme.cardSecondaryColor(darkAppearance: colorScheme == .dark) : rowTextColor.opacity(0.85)))
                         .lineLimit(1)
                 }
             }
@@ -897,7 +938,7 @@ struct HelloWidgetView: View {
                 } else {
                     Text("開始中")
                         .font(.caption.weight(.bold))
-                        .foregroundStyle(.teal)
+                        .foregroundStyle(textColor(.teal))
                 }
             } else if item.kind == "task", config.actionMode != "displayOnly", let day {
                 // Sites open from the row tap, so only tasks need a
@@ -921,13 +962,15 @@ struct HelloWidgetView: View {
     /// Without the white row background the title sits directly on
     /// the widget background, so follow that background's text color.
     private var rowTextColor: Color {
+        let automatic: Color
         if config.showRowBackground {
-            return theme.cardTextColor(darkAppearance: colorScheme == .dark)
+            automatic = theme.cardTextColor(darkAppearance: colorScheme == .dark)
+        } else if config.background == "simple" {
+            automatic = .primary
+        } else {
+            automatic = theme.onBackgroundColor
         }
-        if config.background == "simple" {
-            return .primary
-        }
-        return theme.onBackgroundColor
+        return textColor(automatic)
     }
 
     private func isStarted(item: PhoneWidgetEntry, day: PhoneWidgetDay?) -> Bool {
@@ -1175,16 +1218,16 @@ struct WidgetSeasonalBackground: View {
                         startPoint: .topLeading, endPoint: .bottomTrailing
                     )
                 }
-                ForEach(0..<(theme.isPlain ? 0 : (specialBackgroundID == "standard" ? 18 : 28)), id: \.self) { index in
+                ForEach(0..<(theme.isPlain ? 0 : (specialBackgroundID == "standard" ? 14 : 20)), id: \.self) { index in
                     let symbols = specialBackgroundID == "starry"
                         ? ["star.fill", "sparkles", "moon.fill"]
                         : (specialBackgroundID == "petalSnow"
                             ? ["camera.macro", "snowflake", "heart.fill", "sparkles"]
                             : theme.decorationSymbols)
                     Image(systemName: symbols[index % symbols.count])
-                        .font(.system(size: 15 + CGFloat(index % 4) * 5, weight: .bold))
-                        .foregroundStyle(Color(hex: theme.decorationHexes[index % theme.decorationHexes.count]).opacity(0.92))
-                        .shadow(color: Color.white.opacity(0.55), radius: 2, x: 0, y: 1)
+                        .font(.system(size: 9 + CGFloat(index % 4) * 2.5, weight: .bold))
+                        .foregroundStyle(Color(hex: theme.decorationHexes[index % theme.decorationHexes.count]).opacity(0.45))
+                        .shadow(color: Color.white.opacity(0.35), radius: 1, x: 0, y: 1)
                         .rotationEffect(.degrees(Double(index % 7) * 18 - 40))
                         .position(x: geo.size.width * (0.05 + 0.9 * Double((index * 73 + 19) % 97) / 97),
                                   y: geo.size.height * (0.05 + 0.9 * Double((index * 41 + 7) % 89) / 89))
@@ -1223,9 +1266,9 @@ struct LiveActivitySeasonalDecorations: View {
             ]
             ForEach(0..<spots.count, id: \.self) { index in
                 Image(systemName: theme.decorationSymbols[index % theme.decorationSymbols.count])
-                    .font(.system(size: 15 + CGFloat(index % 3) * 5, weight: .bold))
-                    .foregroundStyle(Color(hex: theme.decorationHexes[index % theme.decorationHexes.count]).opacity(0.85))
-                    .shadow(color: Color.white.opacity(0.5), radius: 2, x: 0, y: 1)
+                    .font(.system(size: 10 + CGFloat(index % 3) * 3, weight: .bold))
+                    .foregroundStyle(Color(hex: theme.decorationHexes[index % theme.decorationHexes.count]).opacity(0.50))
+                    .shadow(color: Color.white.opacity(0.35), radius: 1, x: 0, y: 1)
                     .rotationEffect(.degrees(Double(index % 7) * 18 - 40))
                     .position(x: geo.size.width * spots[index].0,
                               y: geo.size.height * spots[index].1)
@@ -1354,16 +1397,20 @@ struct PomodoroWidgetIntent: AppIntent {
 
 struct PomodoroWidgetConfigurationIntent: WidgetConfigurationIntent {
     static var title: LocalizedStringResource = "ポモドーロ"
-    static var description = IntentDescription("文字サイズを選べます。")
+    static var description = IntentDescription("文字サイズと文字の色を選べます。")
 
     @Parameter(title: "文字サイズ", default: .standard)
     var fontSize: WidgetFontSizeOption
+
+    @Parameter(title: "文字の色", default: .automatic)
+    var textColor: WidgetTextColorOption
 
     init() {}
 
     static var parameterSummary: some ParameterSummary {
         Summary {
             \.$fontSize
+            \.$textColor
         }
     }
 }
@@ -1459,7 +1506,12 @@ struct PomodoroWidgetView: View {
         }
     }
 
-    private var inkColor: Color { theme.cardTextColor(darkAppearance: colorScheme == .dark) }
+    private var inkColor: Color {
+        entry.configuration.textColor.resolve(theme.cardTextColor(darkAppearance: colorScheme == .dark))
+    }
+    private var secondaryInkColor: Color {
+        entry.configuration.textColor.resolveSecondary(theme.cardSecondaryColor(darkAppearance: colorScheme == .dark))
+    }
     private var isAccessory: Bool {
         family == .accessoryCircular || family == .accessoryRectangular || family == .accessoryInline
     }
@@ -1532,67 +1584,42 @@ struct PomodoroWidgetView: View {
                         .frame(width: 104)
                 }
             default:
-                Group {
-                    if family == .systemSmall {
-                        VStack(alignment: .leading, spacing: 6) {
-                            HStack(spacing: 6) {
-                                if showsCharacter {
-                                    WidgetCharacterFace(
-                                        characterID: entry.snapshot?.characterID ?? "bear",
-                                        sleeping: state.phase.isBreak,
-                                        size: 38,
-                                        accent: appColor
-                                    )
-                                }
-                                VStack(alignment: .leading, spacing: 1) {
-                                    HStack(spacing: 4) {
-                                        TomatoIcon(size: 22)
-                                        if state.phase != .idle {
-                                            Text(state.phase.label)
-                                                .font(.headline.weight(.bold))
-                                                .lineLimit(1)
-                                        }
-                                        if state.completedFocusCount > 0 {
-                                            Text("\(state.completedFocusCount)回")
-                                                .font(.caption.weight(.bold))
-                                                .foregroundStyle(theme.cardSecondaryColor(darkAppearance: colorScheme == .dark))
-                                        }
-                                    }
-                                    remainingView
-                                }
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                            }
-                            actionButtons(compact: true)
-                        }
-                    } else {
-                        HStack(spacing: 10) {
-                            if showsCharacter {
-                                WidgetCharacterFace(
-                                    characterID: entry.snapshot?.characterID ?? "bear",
-                                    sleeping: state.phase.isBreak,
-                                    size: 64,
-                                    accent: appColor
-                                )
-                            }
-                            VStack(alignment: .leading, spacing: 8) {
-                                HStack(spacing: 5) {
-                                    TomatoIcon(size: 24)
-                                    Text(state.phase.label)
-                                        .font(.title3.weight(.semibold))
-                                        .lineLimit(1)
-                                    Spacer(minLength: 2)
-                                    if state.completedFocusCount > 0 {
-                                        Text("\(state.completedFocusCount)回")
-                                            .font(.subheadline.weight(.bold))
-                                            .foregroundStyle(theme.cardSecondaryColor(darkAppearance: colorScheme == .dark))
-                                    }
-                                }
-                                remainingView
-                                actionButtons(compact: false)
-                            }
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                        }
+                ZStack(alignment: .bottomTrailing) {
+                    // Character sits behind the text like a background,
+                    // faded so the time and labels stay readable and
+                    // never truncate beside it.
+                    if showsCharacter {
+                        WidgetCharacterFace(
+                            characterID: entry.snapshot?.characterID ?? "bear",
+                            sleeping: state.phase.isBreak,
+                            size: family == .systemSmall ? 96 : 118,
+                            accent: appColor
+                        )
+                        .opacity(0.22)
+                        .allowsHitTesting(false)
+                        .offset(x: 14, y: 14)
                     }
+                    VStack(alignment: .leading, spacing: family == .systemSmall ? 6 : 8) {
+                        HStack(spacing: 5) {
+                            TomatoIcon(size: family == .systemSmall ? 22 : 24)
+                            if family != .systemSmall || state.phase != .idle {
+                                Text(state.phase.label)
+                                    .font(family == .systemSmall ? .headline.weight(.bold) : .title3.weight(.semibold))
+                                    .lineLimit(1)
+                                    .minimumScaleFactor(0.8)
+                            }
+                            Spacer(minLength: 2)
+                            if state.completedFocusCount > 0 {
+                                Text("\(state.completedFocusCount)回")
+                                    .font(family == .systemSmall ? .caption.weight(.bold) : .subheadline.weight(.bold))
+                                    .foregroundStyle(secondaryInkColor)
+                                    .lineLimit(1)
+                            }
+                        }
+                        remainingView
+                        actionButtons(compact: family == .systemSmall)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                 }
                 .padding(family == .systemSmall ? 10 : 12)
                 .background(theme.cardColor(darkAppearance: colorScheme == .dark).opacity(0.96), in: RoundedRectangle(cornerRadius: 18))
@@ -1601,7 +1628,7 @@ struct PomodoroWidgetView: View {
             }
             }
         }
-        .foregroundStyle(isAccessory ? Color.primary : (lockDisplay == .hide || !entry.isAppGroupAvailable ? theme.onBackgroundColor : inkColor))
+        .foregroundStyle(isAccessory ? Color.primary : (lockDisplay == .hide || !entry.isAppGroupAvailable ? entry.configuration.textColor.resolve(theme.onBackgroundColor) : inkColor))
         .widgetFontScale(isAccessory ? 1 : entry.configuration.fontSize.scale)
         .widgetURL(URL(string: "mainichi-chotto://pomodoro"))
         .containerBackground(for: .widget) {
@@ -1633,13 +1660,17 @@ struct PomodoroWidgetView: View {
                 .font(.system(size: family == .systemSmall ? 34 : 44,
                               weight: .bold, design: .rounded).monospacedDigit())
                 .lineLimit(1)
-                .minimumScaleFactor(0.7)
+                .minimumScaleFactor(0.5)
+                .allowsTightening(true)
+                .frame(maxWidth: .infinity, alignment: .leading)
         } else {
             Text(remainingText)
                 .font(.system(size: family == .systemSmall ? 34 : 44,
                               weight: .bold, design: .rounded).monospacedDigit())
                 .lineLimit(1)
-                .minimumScaleFactor(0.7)
+                .minimumScaleFactor(0.5)
+                .allowsTightening(true)
+                .frame(maxWidth: .infinity, alignment: .leading)
         }
     }
 
@@ -1729,16 +1760,20 @@ struct PomodoroWidget: Widget {
 
 struct HealthStepsWidgetConfigurationIntent: WidgetConfigurationIntent {
     static var title: LocalizedStringResource = "歩数"
-    static var description = IntentDescription("文字サイズを選べます。")
+    static var description = IntentDescription("文字サイズと文字の色を選べます。")
 
     @Parameter(title: "文字サイズ", default: .standard)
     var fontSize: WidgetFontSizeOption
+
+    @Parameter(title: "文字の色", default: .automatic)
+    var textColor: WidgetTextColorOption
 
     init() {}
 
     static var parameterSummary: some ParameterSummary {
         Summary {
             \.$fontSize
+            \.$textColor
         }
     }
 }
@@ -1811,6 +1846,13 @@ struct HealthStepsWidgetView: View {
         let available = season == snapshot.initialFreeThemeID
             || snapshot.unlockedThemeIDs.contains("theme:\(season)")
         return SeasonalThemeCatalog.definition(id: available ? season : snapshot.initialFreeThemeID)
+    }
+
+    private var inkColor: Color {
+        entry.configuration.textColor.resolve(theme.cardTextColor(darkAppearance: colorScheme == .dark))
+    }
+    private var secondaryInkColor: Color {
+        entry.configuration.textColor.resolveSecondary(theme.cardSecondaryColor(darkAppearance: colorScheme == .dark))
     }
 
     private var title: String { health?.periodTitle ?? "今日の歩数" }
@@ -1886,25 +1928,25 @@ struct HealthStepsWidgetView: View {
                 VStack(alignment: .leading, spacing: family == .systemSmall ? 5 : 7) {
                     Label(title, systemImage: "figure.walk")
                         .font(.subheadline.weight(.bold))
-                        .foregroundStyle(theme.cardTextColor(darkAppearance: colorScheme == .dark))
+                        .foregroundStyle(inkColor)
                         .lineLimit(1)
                     Text(mainText)
                         .font(.system(size: family == .systemSmall ? 27 : 34,
                                       weight: .bold, design: .rounded))
-                        .foregroundStyle(theme.cardTextColor(darkAppearance: colorScheme == .dark))
+                        .foregroundStyle(inkColor)
                         .lineLimit(1)
                         .minimumScaleFactor(0.65)
                     ProgressView(value: progress)
                         .tint(Color(hex: theme.accentHex))
                     Text(detailText)
                         .font(.caption.weight(.semibold))
-                        .foregroundStyle(theme.cardSecondaryColor(darkAppearance: colorScheme == .dark))
+                        .foregroundStyle(secondaryInkColor)
                         .lineLimit(2)
                         .minimumScaleFactor(0.8)
                     if let health, health.enabled, entry.isCurrent {
                         Text("\(health.updatedAt.formatted(date: .omitted, time: .shortened))更新")
                             .font(.caption2)
-                            .foregroundStyle(theme.cardSecondaryColor(darkAppearance: colorScheme == .dark))
+                            .foregroundStyle(secondaryInkColor)
                     }
                 }
                 .padding(family == .systemSmall ? 11 : 13)
@@ -1962,16 +2004,20 @@ struct HealthStepsWidget: Widget {
 
 struct DailyNoteWidgetConfigurationIntent: WidgetConfigurationIntent {
     static var title: LocalizedStringResource = "今日の一言"
-    static var description = IntentDescription("文字サイズを選べます。")
+    static var description = IntentDescription("文字サイズと文字の色を選べます。")
 
     @Parameter(title: "文字サイズ", default: .standard)
     var fontSize: WidgetFontSizeOption
+
+    @Parameter(title: "文字の色", default: .automatic)
+    var textColor: WidgetTextColorOption
 
     init() {}
 
     static var parameterSummary: some ParameterSummary {
         Summary {
             \.$fontSize
+            \.$textColor
         }
     }
 }
@@ -2068,6 +2114,10 @@ struct DailyNoteWidgetView: View {
         return SeasonalThemeCatalog.definition(id: available ? season : snapshot.initialFreeThemeID)
     }
 
+    private var inkColor: Color {
+        entry.configuration.textColor.resolve(theme.cardTextColor(darkAppearance: colorScheme == .dark))
+    }
+
     var body: some View {
         Group {
             switch family {
@@ -2122,10 +2172,10 @@ struct DailyNoteWidgetView: View {
                     VStack(alignment: .leading, spacing: 6) {
                         Label("今日の一言", systemImage: "text.bubble")
                             .font(.subheadline.weight(.bold))
-                            .foregroundStyle(theme.cardTextColor(darkAppearance: colorScheme == .dark))
+                            .foregroundStyle(inkColor)
                         Text(memoText)
                             .font(.title3.weight(.semibold))
-                            .foregroundStyle(theme.cardTextColor(darkAppearance: colorScheme == .dark))
+                            .foregroundStyle(inkColor)
                             .lineLimit(4)
                             .minimumScaleFactor(0.8)
                         Spacer(minLength: 0)
@@ -2141,7 +2191,7 @@ struct DailyNoteWidgetView: View {
                 VStack(alignment: .leading, spacing: 6) {
                     Label("今日の一言", systemImage: "text.bubble")
                         .font(.subheadline.weight(.bold))
-                        .foregroundStyle(theme.cardTextColor(darkAppearance: colorScheme == .dark))
+                        .foregroundStyle(inkColor)
                         .lineLimit(1)
                     if let photoImage {
                         Image(uiImage: photoImage)
@@ -2154,7 +2204,7 @@ struct DailyNoteWidgetView: View {
                     }
                     Text(memoText)
                         .font(.headline.weight(.semibold))
-                        .foregroundStyle(theme.cardTextColor(darkAppearance: colorScheme == .dark))
+                        .foregroundStyle(inkColor)
                         .lineLimit(photoImage == nil ? 5 : 2)
                         .minimumScaleFactor(0.8)
                     Spacer(minLength: 0)
