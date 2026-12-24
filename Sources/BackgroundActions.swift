@@ -1035,6 +1035,22 @@ enum CombinedBackupBuilder {
         let notificationSettings = notificationStore.settings
         let dayPeriods = DayPeriodStore.load()
 
+        // Unified list font size, derived from the legacy pair
+        // when the migration has not run yet (e.g. a background
+        // backup before the app was opened after updating).
+        let storedListFontSize = string("pocketLink.listFontSize", "")
+        let backupListFontSize: String
+        if ["standard", "large", "system"].contains(storedListFontSize) {
+            backupListFontSize = storedListFontSize
+        } else if string("pocketLink.fontSizeMode", "app") == "system" {
+            backupListFontSize = "system"
+        } else if string("pocketLink.fontStyle", "standard") == "large" {
+            backupListFontSize = "large"
+        } else {
+            backupListFontSize = "standard"
+        }
+        let backupFontStyle = string("pocketLink.fontStyle", "standard") == "large"
+            ? "standard" : string("pocketLink.fontStyle", "standard")
         let settings = SettingsBackup(
             displayMode: string("pocketLink.displayMode", DisplayMode.list.rawValue),
             initialCategory: string("pocketLink.initialCategory", "すべて"),
@@ -1068,8 +1084,9 @@ enum CombinedBackupBuilder {
                 themeColor: string("pocketLink.themeColor", "teal"),
                 bearAccessory: string("pocketLink.bearAccessory", "season"),
                 bearScarfColor: string("pocketLink.bearScarfColor", "theme"),
-                fontStyle: string("pocketLink.fontStyle", "standard"),
-                fontSizeMode: string("pocketLink.fontSizeMode", "app"),
+                fontStyle: backupFontStyle,
+                fontSizeMode: backupListFontSize == "system" ? "system" : "app",
+                listFontSize: backupListFontSize,
                 character: string("pocketLink.character", "bear"),
                 characterNames: string("pocketLink.characterNames", "{}"),
                 characterDisplayMode: string(

@@ -864,6 +864,10 @@ struct AppearanceBackup: Codable {
     /// Optional so older backup files still decode; missing
     /// means the in-app font size.
     var fontSizeMode: String? = nil
+    /// Unified list font size ("standard" / "large" / "system").
+    /// Optional so older backup files still decode; missing means
+    /// derive it from fontStyle / fontSizeMode above.
+    var listFontSize: String? = nil
     var character: String
     var characterNames: String
     var characterDisplayMode: String
@@ -1228,6 +1232,9 @@ struct ContentView: View {
     /// "app" keeps the in-app font size; "system" follows the
     /// iPhone Dynamic Type setting, capped to avoid breaking rows.
     @AppStorage("pocketLink.fontSizeMode") private var fontSizeModeRaw = "app"
+    /// Unified list font size. Empty until migrated from the legacy
+    /// fontStyle ("large") / fontSizeMode ("system") pair.
+    @AppStorage("pocketLink.listFontSize") private var listFontSizeRaw = ""
     @AppStorage("pocketLink.character") private var characterRaw = "bear"
     @AppStorage("pocketLink.characterNames") private var characterNamesRaw = "{}"
     @AppStorage("pocketLink.characterDisplayMode") private var characterDisplayModeRaw = "large"
@@ -1359,14 +1366,53 @@ struct ContentView: View {
     @State private var expandedFutureTasks = false
     @State private var dailyNoteEditorTarget: DailyNoteEditorTarget?
 
-    /// App mode keeps the existing standard/large choice. System
-    /// mode follows the iPhone setting up to two steps above the
+    /// The unified list font size, deriving it from the legacy
+    /// settings until the migration below has run: following the
+    /// iPhone setting wins, then the old "大きめ" font choice.
+    private var listFontSize: String {
+        if ["standard", "large", "system"].contains(listFontSizeRaw) {
+            return listFontSizeRaw
+        }
+        if fontSizeModeRaw == "system" { return "system" }
+        if fontStyleRaw == "large" { return "large" }
+        return "standard"
+    }
+
+    private var listFontSizeBinding: Binding<String> {
+        Binding(
+            get: { listFontSize },
+            set: { value in
+                listFontSizeRaw = value
+                // Keep the legacy key in sync so older versions and
+                // older backups keep their meaning.
+                fontSizeModeRaw = value == "system" ? "system" : "app"
+                if fontStyleRaw == "large" { fontStyleRaw = "standard" }
+            }
+        )
+    }
+
+    /// One-time migration into the unified setting. The old
+    /// "大きめ" font choice becomes the large list size with the
+    /// standard typeface; the size itself is preserved.
+    private func migrateListFontSize() {
+        let derived = listFontSize
+        if listFontSizeRaw != derived { listFontSizeRaw = derived }
+        if fontStyleRaw == "large" { fontStyleRaw = "standard" }
+        fontSizeModeRaw = derived == "system" ? "system" : "app"
+    }
+
+    /// Large keeps the existing one-step-up size. System mode
+    /// follows the iPhone setting up to two steps above the
     /// standard size, so rows and buttons stay usable.
     private var effectiveDynamicTypeSize: DynamicTypeSize {
-        guard fontSizeModeRaw == "system" else {
-            return fontStyleRaw == "large" ? .xLarge : .large
+        switch listFontSize {
+        case "system":
+            return min(systemDynamicTypeSize, .xxxLarge)
+        case "large":
+            return .xLarge
+        default:
+            return .large
         }
-        return min(systemDynamicTypeSize, .xxxLarge)
     }
 
     private var displayMode: DisplayMode {
@@ -1678,6 +1724,7 @@ struct ContentView: View {
                 appLockGate.onUnlock = { processDeferredAfterUnlock() }
                 appLockGate.start()
                 migrateCharacterBackgroundLinkage()
+                migrateListFontSize()
                 if doneDisplayModeRaw.isEmpty {
                     doneDisplayModeRaw = hideDoneToday ? "hide" : (moveDoneToBottom ? "bottom" : "stay")
                 }
@@ -3704,7 +3751,7 @@ struct ContentView: View {
                 Text("追加日順").tag("added")
             }
             .tint(.primary)
-            Picker("全体の文字サイズ", selection: $globalPageZoom) {
+            Picker("サイトの文字サイズ", selection: $globalPageZoom) {
                 Text("小").tag(0.85)
                 Text("標準").tag(1.0)
                 Text("大").tag(1.15)
@@ -3712,8 +3759,9 @@ struct ContentView: View {
             }
             .tint(.primary)
             .pickerStyle(.menu)
-            Picker("文字サイズ", selection: $fontSizeModeRaw) {
-                Text("アプリの設定で決める").tag("app")
+            Picker("一覧の文字サイズ", selection: listFontSizeBinding) {
+                Text("標準").tag("standard")
+                Text("大きい").tag("large")
                 Text("iPhoneの設定に合わせる").tag("system")
             }
             .tint(.primary)
@@ -4903,7 +4951,6 @@ struct ContentView: View {
     ]
     static let fontOptions: [(id: String, title: String, requiredStamps: Int)] = [
         ("standard", "フォント：標準", 0),
-        ("large", "フォント：大きめ", 0),
         ("rounded", "フォント：丸ゴシック風", 7),
         ("serif", "フォント：明朝風", 14),
         ("soft", "フォント：やさしい丸文字", 24)
@@ -6246,6 +6293,7 @@ struct ContentView: View {
         bearScarfColorRaw = "theme"
         fontStyleRaw = "standard"
         fontSizeModeRaw = "app"
+        listFontSizeRaw = "standard"
         characterRaw = "bear"
         characterNamesRaw = "{}"
         characterDisplayModeRaw = "large"
@@ -6952,8 +7000,26 @@ struct ContentView: View {
                 themeColorRaw = appearance.themeColor
                 bearAccessory = appearance.bearAccessory
                 bearScarfColorRaw = appearance.bearScarfColor
-                fontStyleRaw = appearance.fontStyle
-                fontSizeModeRaw = appearance.fontSizeMode ?? "app"
+                // Unified list size: prefer the new field, and
+                // derive it from the legacy pair in older backups
+                // (following the iPhone setting wins, then the old
+                // "大きめ" font choice).
+                let importedListFontSize: String
+                if let value = appearance.listFontSize,
+                   ["standard", "large", "system"].contains(value) {
+                    importedListFontSize = value
+                } else if appearance.fontSizeMode == "system" {
+                    importedListFontSize = "system"
+                } else if appearance.fontStyle == "large" {
+                    importedListFontSize = "large"
+                } else {
+                    importedListFontSize = "standard"
+                }
+                listFontSizeRaw = importedListFontSize
+                fontStyleRaw = appearance.fontStyle == "large"
+                    ? "standard" : appearance.fontStyle
+                fontSizeModeRaw = importedListFontSize == "system"
+                    ? "system" : "app"
                 characterRaw = appearance.character
                 characterNamesRaw = appearance.characterNames
                 characterDisplayModeRaw = appearance.characterDisplayMode
@@ -7974,6 +8040,7 @@ extension URL: @retroactive Identifiable { public var id: String { absoluteStrin
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("6.91", ["設定画面を見直しました。"]),
         ("6.90", ["ウィジェットの文字サイズを設定できるようにしました。"]),
         ("6.89", ["カレンダーの操作を見直しました。"]),
         ("6.88", ["初期サイトを追加しました。"]),
