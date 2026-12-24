@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 import WatchConnectivity
 import WidgetKit
 import WatchKit
@@ -241,6 +242,7 @@ enum WatchRoute: Hashable {
     case tasks
     case pomodoro
     case steps
+    case dailyNote
     case entry(String)
 }
 
@@ -269,6 +271,9 @@ struct WatchContentView: View {
                             NavigationLink(value: WatchRoute.steps) {
                                 WatchHealthStepsRow()
                             }
+                            NavigationLink(value: WatchRoute.dailyNote) {
+                                WatchDailyNoteRow()
+                            }
                         }
                         Section {
                             Label("残りはありません", systemImage: "checkmark.circle.fill")
@@ -283,6 +288,9 @@ struct WatchContentView: View {
                             }
                             NavigationLink(value: WatchRoute.steps) {
                                 WatchHealthStepsRow()
+                            }
+                            NavigationLink(value: WatchRoute.dailyNote) {
+                                WatchDailyNoteRow()
                             }
                         }
                         Section {
@@ -306,6 +314,8 @@ struct WatchContentView: View {
                     WatchPomodoroView()
                 case .steps:
                     WatchHealthStepsView()
+                case .dailyNote:
+                    WatchDailyNoteView()
                 case .entry(let id):
                     if let entry = store.entry(id: id) {
                         WatchEntryDetailView(entry: entry)
@@ -325,6 +335,8 @@ struct WatchContentView: View {
                     path = [.pomodoro]
                 case "steps":
                     path = [.steps]
+                case "daily-note":
+                    path = [.dailyNote]
                 default:
                     path = []
                 }
@@ -753,3 +765,88 @@ struct WatchHealthStepsView: View {
     }
 }
 
+
+/// Daily-note row under the steps row. Display only: the note is
+/// written on the iPhone and published in the snapshot.
+struct WatchDailyNoteRow: View {
+    @EnvironmentObject private var store: WatchStore
+
+    var body: some View {
+        let note = store.snapshot?.dailyNote
+        let boundary = store.snapshot?.dayBoundaryMinutes ?? 0
+        let current = note?.isCurrent(at: Date(), dayBoundaryMinutes: boundary) == true
+            ? note : nil
+        HStack(spacing: 6) {
+            if let data = current?.photoData, let image = UIImage(data: data) {
+                Image(uiImage: image)
+                    .resizable()
+                    .scaledToFill()
+                    .frame(width: 28, height: 28)
+                    .clipped()
+                    .clipShape(RoundedRectangle(cornerRadius: 7))
+            } else {
+                Image(systemName: "text.bubble")
+                    .foregroundStyle(.pink)
+                    .frame(width: 28, height: 28)
+            }
+            VStack(alignment: .leading, spacing: 1) {
+                Text("今日の一言")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                Text(current.map { $0.memo.isEmpty ? "今日の写真" : $0.memo }
+                     ?? "タップして見る")
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+            }
+        }
+    }
+}
+
+struct WatchDailyNoteView: View {
+    @EnvironmentObject private var store: WatchStore
+
+    var body: some View {
+        ScrollView {
+            VStack(spacing: 8) {
+                let note = store.snapshot?.dailyNote
+                let boundary = store.snapshot?.dayBoundaryMinutes ?? 0
+                let current = note?.isCurrent(at: Date(), dayBoundaryMinutes: boundary) == true
+                    ? note : nil
+                if let current, !current.isEmpty {
+                    if let data = current.photoData, let image = UIImage(data: data) {
+                        Image(uiImage: image)
+                            .resizable()
+                            .scaledToFill()
+                            .frame(maxWidth: .infinity)
+                            .frame(height: 120)
+                            .clipped()
+                            .clipShape(RoundedRectangle(cornerRadius: 12))
+                            .accessibilityLabel("今日の写真")
+                    }
+                    if !current.memo.isEmpty {
+                        Text(current.memo)
+                            .font(.headline)
+                            .multilineTextAlignment(.center)
+                    }
+                } else {
+                    Image(systemName: "text.bubble")
+                        .font(.title2)
+                        .foregroundStyle(.pink)
+                    Text("今日の一言はまだありません")
+                        .font(.footnote.weight(.semibold))
+                        .multilineTextAlignment(.center)
+                    Text("iPhoneの一覧の上から一言や写真を残せます")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                }
+            }
+            .padding(.horizontal, 4)
+        }
+        .navigationTitle("今日の一言")
+        .onAppear {
+            store.requestSnapshot()
+        }
+    }
+}

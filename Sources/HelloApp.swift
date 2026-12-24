@@ -122,6 +122,12 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
             }
             return
         }
+        if userInfo["kind"] as? String == "backup" {
+            // Open settings on the data tab, where export lives.
+            UserDefaults.standard.set(true, forKey: "pocketLink.pendingOpenSettings")
+            NotificationCenter.default.post(name: Notification.Name("pocketLink.openSettings"), object: nil)
+            return
+        }
         if let linkID = response.notification.request.content.userInfo["linkID"] as? String, !linkID.isEmpty {
             UserDefaults.standard.set(linkID, forKey: "pocketLink.pendingOpenLinkID")
             NotificationCenter.default.post(name: Notification.Name("pocketLink.openPendingLink"), object: nil)

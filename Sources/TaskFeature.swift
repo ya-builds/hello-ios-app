@@ -468,6 +468,110 @@ struct TaskCardData: Identifiable, Equatable {
     }
 }
 
+/// A reusable set of task settings the user saved from an existing
+/// task (long-press menu). Picking a template in the add-task screen
+/// fills in the tag, repeat, start time, estimate, memo and photo, so
+/// only the task name needs changing. The template itself can be
+/// edited and deleted from that same list.
+struct TaskTemplate: Identifiable, Codable, Equatable {
+    var id: UUID
+    /// Name shown in the template list. Defaults to the task text.
+    var name: String
+    var tag: String
+    /// Default task text filled in when the template is picked.
+    var text: String
+    var memo: String
+    var hour: Int
+    var minute: Int
+    var repeatKind: TaskRepeatKind
+    var weekdays: [Int]
+    var monthDay: Int
+    var intervalValue: Int
+    var estimateMinutes: Int?
+    var skipNextIfPendingExists: Bool?
+    /// File name in TaskPhotoStore. A template saved from a task
+    /// shares the task's photo file; pruning keeps files referenced
+    /// by either a definition or a template.
+    var photoFileName: String?
+    var createdAt: Date
+
+    init(id: UUID = UUID(),
+         name: String,
+         tag: String,
+         text: String,
+         memo: String = "",
+         hour: Int = 9,
+         minute: Int = 0,
+         repeatKind: TaskRepeatKind = .once,
+         weekdays: [Int] = [],
+         monthDay: Int = 1,
+         intervalValue: Int = 1,
+         estimateMinutes: Int? = nil,
+         skipNextIfPendingExists: Bool? = true,
+         photoFileName: String? = nil,
+         createdAt: Date = Date()) {
+        self.id = id
+        self.name = name
+        self.tag = tag
+        self.text = text
+        self.memo = memo
+        self.hour = min(max(hour, 0), 23)
+        self.minute = min(max(minute, 0), 59)
+        self.repeatKind = repeatKind
+        self.weekdays = Array(Set(weekdays.filter { (1...7).contains($0) })).sorted()
+        self.monthDay = min(max(monthDay, 1), 31)
+        self.intervalValue = max(intervalValue, 1)
+        self.estimateMinutes = estimateMinutes.map { min(max($0, 0), 1440) }
+        self.skipNextIfPendingExists = skipNextIfPendingExists
+        self.photoFileName = photoFileName
+        self.createdAt = createdAt
+    }
+
+    init(name: String, from definition: TaskDefinition) {
+        self.init(
+            name: name,
+            tag: definition.tag,
+            text: definition.text,
+            memo: definition.memo,
+            hour: definition.hour,
+            minute: definition.minute,
+            repeatKind: definition.repeatKind,
+            weekdays: definition.weekdays,
+            monthDay: definition.monthDay,
+            intervalValue: definition.intervalValue,
+            estimateMinutes: definition.estimateMinutes,
+            skipNextIfPendingExists: definition.skipNextIfPendingExists,
+            photoFileName: definition.photoFileName
+        )
+    }
+
+    var skipsNextIfPendingExists: Bool { skipNextIfPendingExists ?? true }
+
+    var timeText: String { String(format: "%d:%02d", hour, minute) }
+
+    var repeatText: String {
+        switch repeatKind {
+        case .once: return "1回だけ"
+        case .daily: return "毎日"
+        case .weekdays: return "平日"
+        case .weekends: return "土日"
+        case .weekly:
+            let names = weekdays.sorted().map(taskWeekdayLabel).joined(separator: "・")
+            return names.isEmpty ? "曜日指定" : names
+        case .monthly: return "毎月\(monthDay)日"
+        case .everyDays: return "\(intervalValue)日ごと"
+        case .everyWeeks: return "\(intervalValue)週間ごと"
+        }
+    }
+
+    /// One-line summary for the template list, e.g. "仕事・平日 9:00・目安30分".
+    var summaryText: String {
+        var parts = [tag, "\(repeatText) \(timeText)"]
+        if let estimateMinutes { parts.append("目安\(estimateMinutes)分") }
+        return parts.filter { !$0.isEmpty }.joined(separator: "・")
+    }
+}
+
 // MARK: - Store
 
 @MainActor
@@ -476,6 +580,7 @@ final class TaskStore: ObservableObject {
     @Published var tagKinds: [String: TagKind] = [:]
     @Published var definitions: [TaskDefinition] = []
     @Published var occurrences: [TaskOccurrence] = []
+    @Published var templates: [TaskTemplate] = []
     @Published var dayBoundaryMinutes: Int = 0
 
     static let defaultsKey = "pocketLink.taskFeature.v1"
@@ -484,6 +589,8 @@ final class TaskStore: ObservableObject {
         var tagKinds: [String: TagKind] = [:]
         var definitions: [TaskDefinition] = []
         var occurrences: [TaskOccurrence] = []
+        /// Optional so state saved before templates existed decodes.
+        var templates: [TaskTemplate]? = nil
     }
 
     init() {
@@ -502,18 +609,22 @@ final class TaskStore: ObservableObject {
         tagKinds = state.tagKinds
         definitions = state.definitions
         occurrences = state.occurrences
+        templates = state.templates ?? []
     }
 
     private func save() {
-        Self.saveState(State(tagKinds: tagKinds, definitions: definitions, occurrences: occurrences))
+        Self.saveState(State(tagKinds: tagKinds, definitions: definitions,
+                             occurrences: occurrences, templates: templates))
         prunePhotoFiles()
     }
 
-    /// Removes photo files no definition references any more (photo
-    /// changed or removed, task or tag deleted, backup replaced).
+    /// Removes photo files no definition or template references any
+    /// more (photo changed or removed, task or tag deleted, backup
+    /// replaced).
     private func prunePhotoFiles() {
         TaskPhotoStore.pruneUnreferenced(
             referenced: Set(definitions.compactMap(\.photoFileName))
+                .union(templates.compactMap(\.photoFileName))
         )
     }
 
@@ -580,12 +691,19 @@ final class TaskStore: ObservableObject {
             state.occurrences[index].completedAt = date
             state.occurrences[index].skippedAt = nil
             state.occurrences[index].startedAt = nil
+            if let definition = state.definitions.first(where: {
+                $0.id == state.occurrences[index].definitionID
+            }) {
+                DoneHistoryStore.record(kind: .task, sourceID: occurrenceID,
+                                        name: definition.text, at: date)
+            }
         case "skip", "skipped":
             guard state.occurrences[index].status == .pending else { return false }
             state.occurrences[index].status = .skipped
             state.occurrences[index].skippedAt = date
             state.occurrences[index].completedAt = nil
             state.occurrences[index].startedAt = nil
+            DoneHistoryStore.removeAll(kind: .task, sourceID: occurrenceID)
         default:
             return false
         }
@@ -742,12 +860,20 @@ final class TaskStore: ObservableObject {
                 photoData[definition.id.uuidString] = data
             }
         }
+        var templatePhotoData: [String: Data] = [:]
+        for template in templates {
+            if let data = TaskPhotoStore.loadData(fileName: template.photoFileName) {
+                templatePhotoData[template.id.uuidString] = data
+            }
+        }
         return TaskBackup(
             tagKinds: tagKinds,
             definitions: definitions,
             occurrences: occurrences,
             dayBoundaryMinutes: dayBoundaryMinutes,
-            photoDataByDefinitionID: photoData.isEmpty ? nil : photoData
+            photoDataByDefinitionID: photoData.isEmpty ? nil : photoData,
+            templates: templates.isEmpty ? nil : templates,
+            templatePhotoDataByTemplateID: templatePhotoData.isEmpty ? nil : templatePhotoData
         )
     }
 
@@ -757,6 +883,14 @@ final class TaskStore: ObservableObject {
     private func importedPhotoFileName(for definition: TaskDefinition,
                                        in backup: TaskBackup) -> String? {
         guard let data = backup.photoDataByDefinitionID?[definition.id.uuidString] else {
+            return nil
+        }
+        return TaskPhotoStore.save(data: data)
+    }
+
+    private func importedPhotoFileName(for template: TaskTemplate,
+                                       in backup: TaskBackup) -> String? {
+        guard let data = backup.templatePhotoDataByTemplateID?[template.id.uuidString] else {
             return nil
         }
         return TaskPhotoStore.save(data: data)
@@ -777,6 +911,16 @@ final class TaskStore: ObservableObject {
                 return copy
             }
             occurrences = backup.occurrences
+            // Old backups carry no templates, so a replace import of
+            // one leaves no templates, like its definitions.
+            templates = (backup.templates ?? []).map { template in
+                var copy = template
+                copy.photoFileName = importedPhotoFileName(for: template, in: backup)
+                return copy
+            }
+            for template in templates where !template.tag.isEmpty {
+                tagKinds[template.tag] = .task
+            }
             dayBoundaryMinutes = DayBoundary.normalised(backup.dayBoundaryMinutes)
             UserDefaults.standard.set(dayBoundaryMinutes, forKey: DayBoundary.defaultsKey)
         } else {
@@ -807,6 +951,15 @@ final class TaskStore: ObservableObject {
             }
             for (tag, kind) in backup.tagKinds where kind == .task {
                 tagKinds[tag] = .task
+            }
+            for template in backup.templates ?? [] {
+                var copy = template
+                copy.id = UUID()
+                copy.photoFileName = importedPhotoFileName(for: template, in: backup)
+                templates.append(copy)
+                if !copy.tag.isEmpty {
+                    tagKinds[copy.tag] = .task
+                }
             }
         }
         save()
@@ -843,6 +996,9 @@ final class TaskStore: ObservableObject {
         tagKinds.removeValue(forKey: old)
         for index in definitions.indices where definitions[index].tag == old {
             definitions[index].tag = newName
+        }
+        for index in templates.indices where templates[index].tag == old {
+            templates[index].tag = newName
         }
         save()
     }
@@ -899,6 +1055,55 @@ final class TaskStore: ObservableObject {
     func deleteDefinition(id: UUID) {
         definitions.removeAll { $0.id == id }
         occurrences.removeAll { $0.definitionID == id }
+        save()
+    }
+
+    // MARK: Templates
+
+    /// Saves an existing task's settings as a template. The photo file
+    /// is shared with the task; pruning keeps it while either side
+    /// references it.
+    func saveTemplate(from definition: TaskDefinition, name: String) {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        templates.append(TaskTemplate(
+            name: trimmed.isEmpty ? definition.text : trimmed,
+            from: definition
+        ))
+        save()
+    }
+
+    func upsertTemplate(_ template: TaskTemplate) {
+        var template = template
+        template.name = template.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        if template.name.isEmpty { template.name = template.text }
+        template.tag = template.tag.trimmingCharacters(in: .whitespacesAndNewlines)
+        template.text = template.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        template.weekdays = Array(Set(template.weekdays.filter { (1...7).contains($0) })).sorted()
+        template.monthDay = min(max(template.monthDay, 1), 31)
+        template.intervalValue = max(template.intervalValue, 1)
+        template.hour = min(max(template.hour, 0), 23)
+        template.minute = min(max(template.minute, 0), 59)
+        template.estimateMinutes = template.estimateMinutes.map { min(max($0, 0), 1440) }
+        if let index = templates.firstIndex(where: { $0.id == template.id }) {
+            templates[index] = template
+        } else {
+            templates.append(template)
+        }
+        if !template.tag.isEmpty {
+            tagKinds[template.tag] = .task
+        }
+        save()
+    }
+
+    func deleteTemplate(id: UUID) {
+        templates.removeAll { $0.id == id }
+        save()
+    }
+
+    /// Used when registered items are reset to defaults, together
+    /// with deleting every task tag.
+    func clearAllTemplates() {
+        templates = []
         save()
     }
 
@@ -1178,6 +1383,11 @@ final class TaskStore: ObservableObject {
             occurrence.skippedAt = nil
             occurrence.startedAt = nil
         }
+        if let definitionID,
+           let definition = definitions.first(where: { $0.id == definitionID }) {
+            DoneHistoryStore.record(kind: .task, sourceID: occurrenceID,
+                                    name: definition.text, at: date)
+        }
         if let actual, let definitionID,
            let index = definitions.firstIndex(where: { $0.id == definitionID }) {
             definitions[index].lastActualSeconds = actual
@@ -1210,7 +1420,8 @@ final class TaskStore: ObservableObject {
     /// itself a repeat definition.
     @discardableResult
     func pause(occurrenceID: UUID, at date: Date = Date()) -> Bool {
-        var state = State(tagKinds: tagKinds, definitions: definitions, occurrences: occurrences)
+        var state = State(tagKinds: tagKinds, definitions: definitions,
+                          occurrences: occurrences, templates: templates)
         guard Self.pauseInState(&state, occurrenceID: occurrenceID, at: date) else { return false }
         definitions = state.definitions
         occurrences = state.occurrences
@@ -1279,6 +1490,7 @@ final class TaskStore: ObservableObject {
             occurrence.completedAt = nil
             occurrence.startedAt = nil
         }
+        DoneHistoryStore.removeAll(kind: .task, sourceID: occurrenceID)
     }
 
     func deleteOccurrence(_ card: TaskCardData) { deleteOccurrence(occurrenceID: card.id) }
@@ -1287,6 +1499,7 @@ final class TaskStore: ObservableObject {
         updateOccurrence(id: occurrenceID) { occurrence in
             occurrence.status = .deleted
         }
+        DoneHistoryStore.removeAll(kind: .task, sourceID: occurrenceID)
     }
 
     func reopen(_ card: TaskCardData) { reopen(occurrenceID: card.id) }
@@ -1299,6 +1512,7 @@ final class TaskStore: ObservableObject {
             occurrence.startedAt = nil
             occurrence.actualSeconds = nil
         }
+        DoneHistoryStore.removeAll(kind: .task, sourceID: occurrenceID)
     }
 
     func setExtraMemo(_ memo: String, for card: TaskCardData) {
@@ -1555,6 +1769,12 @@ struct TaskDefinitionEditView: View {
 
     private let definition: TaskDefinition?
     private let tagOptions: [String]
+    /// When set, this screen edits the template itself instead of a
+    /// task: the fields start from the template, a template-name
+    /// field is shown, and saving calls `onSaveTemplate`.
+    private let editingTemplate: TaskTemplate?
+    private let onUpsertTemplate: ((TaskTemplate) -> Void)?
+    private let onDeleteTemplate: ((UUID) -> Void)?
     private let onSave: (TaskDefinition) -> Void
     private let onDelete: (() -> Void)?
 
@@ -1584,18 +1804,53 @@ struct TaskDefinitionEditView: View {
     @State private var photoChanged = false
     @State private var pickerItem: PhotosPickerItem?
     @State private var photoMessage: String?
+    /// Templates offered at the top of the add-task screen. Kept
+    /// locally so editing or deleting one from the list updates the
+    /// list right away; changes also go to the store via callbacks.
+    @State private var templates: [TaskTemplate]
+    @State private var templateName: String
+    @State private var appliedTemplateID: UUID?
+    @State private var editingTemplateItem: TaskTemplate?
+    @State private var templateToDelete: TaskTemplate?
 
     init(definition: TaskDefinition?,
          taskTags: [String],
          initialTag: String?,
+         templates: [TaskTemplate] = [],
+         editingTemplate: TaskTemplate? = nil,
+         onUpsertTemplate: ((TaskTemplate) -> Void)? = nil,
+         onDeleteTemplate: ((UUID) -> Void)? = nil,
          onSave: @escaping (TaskDefinition) -> Void,
          onDelete: (() -> Void)? = nil) {
-        self.definition = definition
+        self.editingTemplate = editingTemplate
+        self.onUpsertTemplate = onUpsertTemplate
+        self.onDeleteTemplate = onDeleteTemplate
         self.onSave = onSave
         self.onDelete = onDelete
+        // Editing a template reuses the task fields, seeded from a
+        // throwaway definition built from the template.
+        let definition = editingTemplate.map { template in
+            TaskDefinition(
+                tag: template.tag,
+                text: template.text,
+                memo: template.memo,
+                hour: template.hour,
+                minute: template.minute,
+                repeatKind: template.repeatKind,
+                weekdays: template.weekdays,
+                monthDay: template.monthDay,
+                intervalValue: template.intervalValue,
+                startDay: DayBoundary.current.logicalDate(for: Date()),
+                estimateMinutes: template.estimateMinutes,
+                skipNextIfPendingExists: template.skipNextIfPendingExists,
+                photoFileName: template.photoFileName
+            )
+        } ?? definition
+        self.definition = definition
 
         var options: [String] = []
-        for tag in taskTags + [definition?.tag, initialTag].compactMap({ $0 }) {
+        for tag in taskTags + templates.map(\.tag)
+            + [definition?.tag, initialTag].compactMap({ $0 }) {
             let name = tag.trimmingCharacters(in: .whitespacesAndNewlines)
             if !name.isEmpty, !options.contains(name) { options.append(name) }
         }
@@ -1639,6 +1894,8 @@ struct TaskDefinitionEditView: View {
         _photoData = State(initialValue: TaskPhotoStore.loadData(
             fileName: definition?.photoFileName
         ))
+        _templates = State(initialValue: templates)
+        _templateName = State(initialValue: editingTemplate?.name ?? "")
     }
 
     private var tagName: String {
@@ -1672,6 +1929,13 @@ struct TaskDefinitionEditView: View {
     var body: some View {
         NavigationStack {
             Form {
+                if editingTemplate != nil {
+                    Section("テンプレート名") {
+                        TextField("テンプレート名", text: $templateName)
+                    }
+                } else if definition == nil {
+                    templateSection
+                }
                 Section {
                     TextField("文言", text: $text)
                     TextField("メモ（任意）", text: $memo, axis: .vertical)
@@ -1737,7 +2001,7 @@ struct TaskDefinitionEditView: View {
                     }
                 }
                 Section {
-                    if repeatKind == .once {
+                    if repeatKind == .once, editingTemplate == nil {
                         DatePicker("開始日時", selection: $scheduledDateTime,
                                    displayedComponents: [.date, .hourAndMinute])
                     } else {
@@ -1776,18 +2040,22 @@ struct TaskDefinitionEditView: View {
                         Stepper("\(intervalValue)週間ごと", value: $intervalValue, in: 1...52)
                     }
                 }
-                Section {
-                    if repeatKind != .once {
-                        DatePicker("開始日", selection: $startDay, displayedComponents: .date)
-                    }
-                    Toggle("終了日を指定", isOn: $hasEndDay)
-                    if hasEndDay {
-                        DatePicker("終了日", selection: $endDay, displayedComponents: .date)
-                    }
-                    Toggle("繰り返し有効", isOn: $isEnabled)
-                    if repeatKind != .once {
-                        Toggle("未完了が残っていたら次回分を作らない",
-                               isOn: $skipNextIfPendingExists)
+                if editingTemplate == nil || repeatKind != .once {
+                    Section {
+                        if editingTemplate == nil {
+                            if repeatKind != .once {
+                                DatePicker("開始日", selection: $startDay, displayedComponents: .date)
+                            }
+                            Toggle("終了日を指定", isOn: $hasEndDay)
+                            if hasEndDay {
+                                DatePicker("終了日", selection: $endDay, displayedComponents: .date)
+                            }
+                            Toggle("繰り返し有効", isOn: $isEnabled)
+                        }
+                        if repeatKind != .once {
+                            Toggle("未完了が残っていたら次回分を作らない",
+                                   isOn: $skipNextIfPendingExists)
+                        }
                     }
                 }
                 if let validationMessage {
@@ -1799,13 +2067,17 @@ struct TaskDefinitionEditView: View {
                 }
                 if definition != nil, onDelete != nil {
                     Section {
-                        Button("このタスクを削除", role: .destructive) {
+                        Button(editingTemplate == nil
+                                   ? "このタスクを削除" : "このテンプレートを削除",
+                               role: .destructive) {
                             showsDeleteConfirmation = true
                         }
                     }
                 }
             }
-            .navigationTitle(definition == nil ? "新しいタスク" : "タスクを編集")
+            .navigationTitle(editingTemplate != nil
+                                 ? "テンプレートを編集"
+                                 : (definition == nil ? "新しいタスク" : "タスクを編集"))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
@@ -1816,7 +2088,9 @@ struct TaskDefinitionEditView: View {
                         .disabled(validationMessage != nil)
                 }
             }
-            .confirmationDialog("このタスクを削除しますか？",
+            .confirmationDialog(editingTemplate == nil
+                                    ? "このタスクを削除しますか？"
+                                    : "このテンプレートを削除しますか？",
                                 isPresented: $showsDeleteConfirmation,
                                 titleVisibility: .visible) {
                 Button("削除", role: .destructive) {
@@ -1825,7 +2099,162 @@ struct TaskDefinitionEditView: View {
                 }
                 Button("キャンセル", role: .cancel) {}
             }
+            .sheet(item: $editingTemplateItem) { template in
+                TaskDefinitionEditView(
+                    definition: nil,
+                    taskTags: tagOptions,
+                    initialTag: template.tag,
+                    editingTemplate: template,
+                    onUpsertTemplate: { updated in
+                        upsertTemplate(updated)
+                    },
+                    onSave: { _ in },
+                    onDelete: {
+                        deleteTemplate(template)
+                    }
+                )
+            }
+            .confirmationDialog("このテンプレートを削除しますか？",
+                                isPresented: Binding(
+                                    get: { templateToDelete != nil },
+                                    set: { if !$0 { templateToDelete = nil } }
+                                ),
+                                titleVisibility: .visible) {
+                Button("削除", role: .destructive) {
+                    if let templateToDelete {
+                        deleteTemplate(templateToDelete)
+                    }
+                    templateToDelete = nil
+                }
+                Button("キャンセル", role: .cancel) { templateToDelete = nil }
+            } message: {
+                Text(templateToDelete.map { "「\($0.name)」を削除します。登録済みのタスクは消えません。" } ?? "")
+            }
         }
+    }
+
+    // MARK: Templates in the add-task screen
+
+    @ViewBuilder
+    private var templateSection: some View {
+        Section {
+            if templates.isEmpty {
+                Text("タスクを長押しして「テンプレートに保存」すると、ここから選んでタスク名だけ変えて登録できます。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            } else {
+                ForEach(templates) { template in
+                    Button {
+                        applyTemplate(template)
+                    } label: {
+                        HStack(spacing: 10) {
+                            if template.photoFileName != nil {
+                                TaskPhotoView(fileName: template.photoFileName,
+                                              width: 36, height: 36, cornerRadius: 8)
+                            } else {
+                                Image(systemName: "doc.on.doc")
+                                    .foregroundStyle(.teal)
+                                    .frame(width: 36, height: 36)
+                                    .background(Color.teal.opacity(0.12),
+                                                in: RoundedRectangle(cornerRadius: 8))
+                            }
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(template.name)
+                                    .foregroundStyle(.primary)
+                                    .lineLimit(1)
+                                Text(template.summaryText)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                            }
+                            Spacer()
+                            if appliedTemplateID == template.id {
+                                Image(systemName: "checkmark.circle.fill")
+                                    .foregroundStyle(.teal)
+                            }
+                        }
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .contextMenu {
+                        Button {
+                            editingTemplateItem = template
+                        } label: {
+                            Label("テンプレートを編集", systemImage: "pencil")
+                        }
+                        Button(role: .destructive) {
+                            templateToDelete = template
+                        } label: {
+                            Label("テンプレートを削除", systemImage: "trash")
+                        }
+                    }
+                }
+            }
+        } header: {
+            Text("テンプレート")
+        } footer: {
+            if !templates.isEmpty {
+                Text("選ぶと設定が入ります。長押しでテンプレート自体の編集と削除ができます。")
+            }
+        }
+    }
+
+    /// Fills every field from the template, leaving only the task
+    /// name to change. Dates start from the logical today.
+    private func applyTemplate(_ template: TaskTemplate) {
+        let calendar = Calendar.current
+        let logicalToday = DayBoundary.current.logicalDate(for: Date())
+        text = template.text
+        memo = template.memo
+        if tagOptions.contains(template.tag) {
+            selectedTag = template.tag
+        } else {
+            selectedTag = Self.newTagValue
+            newTag = template.tag
+        }
+        time = calendar.date(bySettingHour: template.hour,
+                             minute: template.minute,
+                             second: 0,
+                             of: Date()) ?? Date()
+        repeatKind = template.repeatKind
+        weekdays = Set(template.weekdays)
+        monthDay = template.monthDay
+        intervalValue = template.intervalValue
+        startDay = logicalToday
+        hasEndDay = false
+        endDay = logicalToday
+        isEnabled = true
+        skipNextIfPendingExists = template.skipsNextIfPendingExists
+        hasEstimate = template.estimateMinutes != nil
+        estimateText = String(template.estimateMinutes ?? 10)
+        scheduledDateTime = DayBoundary.current.notificationStart(
+            scheduledDay: logicalToday,
+            hour: template.hour,
+            minute: template.minute
+        )
+        photoData = TaskPhotoStore.loadData(fileName: template.photoFileName)
+        // Saving writes a copy of the photo for the new task, so the
+        // task and the template do not share one file afterwards.
+        photoChanged = true
+        photoMessage = nil
+        appliedTemplateID = template.id
+    }
+
+    private func upsertTemplate(_ template: TaskTemplate) {
+        if let index = templates.firstIndex(where: { $0.id == template.id }) {
+            templates[index] = template
+        } else {
+            templates.append(template)
+        }
+        onUpsertTemplate?(template)
+    }
+
+    private func deleteTemplate(_ template: TaskTemplate) {
+        templates.removeAll { $0.id == template.id }
+        if appliedTemplateID == template.id {
+            appliedTemplateID = nil
+        }
+        onDeleteTemplate?(template.id)
     }
 
     private var weekdayPicker: some View {
@@ -1854,6 +2283,10 @@ struct TaskDefinitionEditView: View {
 
     private func save() {
         guard validationMessage == nil else { return }
+        if let editingTemplate {
+            saveTemplate(editingTemplate)
+            return
+        }
         var photoFileName = definition?.photoFileName
         if photoChanged {
             if let photoData {
@@ -1897,6 +2330,45 @@ struct TaskDefinitionEditView: View {
             photoFileName: photoFileName
         )
         onSave(saved)
+        dismiss()
+    }
+
+    private func saveTemplate(_ editingTemplate: TaskTemplate) {
+        var photoFileName = editingTemplate.photoFileName
+        if photoChanged {
+            if let photoData {
+                guard let savedName = TaskPhotoStore.save(data: photoData) else {
+                    photoMessage = "写真を保存できませんでした。"
+                    return
+                }
+                photoFileName = savedName
+            } else {
+                photoFileName = nil
+            }
+        }
+        let calendar = Calendar.current
+        let trimmedName = templateName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedText = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let saved = TaskTemplate(
+            id: editingTemplate.id,
+            name: trimmedName.isEmpty ? trimmedText : trimmedName,
+            tag: tagName,
+            text: trimmedText,
+            memo: memo.trimmingCharacters(in: .whitespacesAndNewlines),
+            hour: calendar.component(.hour, from: time),
+            minute: calendar.component(.minute, from: time),
+            repeatKind: repeatKind,
+            weekdays: Array(weekdays),
+            monthDay: monthDay,
+            intervalValue: intervalValue,
+            estimateMinutes: hasEstimate
+                ? Int(estimateText.trimmingCharacters(in: .whitespacesAndNewlines))
+                : nil,
+            skipNextIfPendingExists: skipNextIfPendingExists,
+            photoFileName: photoFileName,
+            createdAt: editingTemplate.createdAt
+        )
+        onUpsertTemplate?(saved)
         dismiss()
     }
 }

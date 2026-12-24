@@ -1055,6 +1055,7 @@ struct HelloWidgetBundle: WidgetBundle {
         HelloWidget()
         PomodoroWidget()
         HealthStepsWidget()
+        DailyNoteWidget()
         PomodoroLiveActivity()
         StartedEntryLiveActivity()
         RemainingLiveActivity()
@@ -1587,6 +1588,215 @@ struct HealthStepsWidget: Widget {
         }
         .configurationDisplayName("歩数")
         .description("今日（週ごとの場合は今週）の歩数と目標を表示します。アプリを開いたときに更新されます。")
+        .supportedFamilies([.systemSmall, .systemMedium,
+                            .accessoryRectangular, .accessoryCircular, .accessoryInline])
+    }
+}
+
+// MARK: - Daily note widget
+
+struct DailyNoteWidgetEntry: TimelineEntry {
+    var date: Date
+    var snapshot: PhoneWidgetSnapshot?
+    var isAppGroupAvailable: Bool = true
+
+    var dayBoundaryMinutes: Int { snapshot?.dayBoundaryMinutes ?? 0 }
+    /// Today's note only: after rollover the shared copy still holds
+    /// yesterday's note until the app is opened, and it must not be
+    /// presented as today's.
+    var note: DailyNoteDisplaySnapshot? {
+        guard let note = snapshot?.dailyNote,
+              note.isCurrent(at: date, dayBoundaryMinutes: dayBoundaryMinutes)
+        else { return nil }
+        return note
+    }
+}
+
+struct DailyNoteWidgetProvider: TimelineProvider {
+    func placeholder(in context: Context) -> DailyNoteWidgetEntry {
+        DailyNoteWidgetEntry(date: Date(), snapshot: nil)
+    }
+
+    func getSnapshot(in context: Context, completion: @escaping (DailyNoteWidgetEntry) -> Void) {
+        completion(makeEntry(at: Date()))
+    }
+
+    func getTimeline(in context: Context, completion: @escaping (Timeline<DailyNoteWidgetEntry>) -> Void) {
+        let now = Date()
+        let entry = makeEntry(at: now)
+        // Wake at the next logical-day boundary so yesterday's note
+        // switches to the empty guidance without the app opening.
+        let next = HealthStepsDisplaySnapshot.nextBoundary(
+            after: now, dayBoundaryMinutes: entry.dayBoundaryMinutes)
+        completion(Timeline(entries: [entry, makeEntry(at: next)], policy: .after(next)))
+    }
+
+    private func makeEntry(at date: Date) -> DailyNoteWidgetEntry {
+        DailyNoteWidgetEntry(date: date,
+                             snapshot: PhoneWidgetStore.loadSnapshot(),
+                             isAppGroupAvailable: PhoneWidgetAppGroup.isAvailable)
+    }
+}
+
+struct DailyNoteWidgetView: View {
+    @Environment(\.widgetFamily) private var family
+    var entry: DailyNoteWidgetEntry
+
+    private var note: DailyNoteDisplaySnapshot? { entry.note }
+    private var isAccessory: Bool {
+        family == .accessoryCircular || family == .accessoryRectangular || family == .accessoryInline
+    }
+    private var photoImage: UIImage? {
+        guard note?.hasPhoto == true,
+              let data = DailyNoteWidgetPhotoStore.loadImageData() else { return nil }
+        return UIImage(data: data)
+    }
+    private var memoText: String {
+        guard entry.isAppGroupAvailable else { return "共有設定が使えません" }
+        guard let note, !note.isEmpty else {
+            return "タップして一言・写真を残す"
+        }
+        return note.memo.isEmpty ? "今日の写真" : note.memo
+    }
+
+    private var theme: SeasonalThemeDefinition {
+        guard let snapshot = entry.snapshot else { return SeasonalThemeCatalog.spring }
+        if snapshot.themeMode == "manual" {
+            return SeasonalThemeCatalog.definition(id: snapshot.selectedThemeID)
+        }
+        if let event = SeasonalThemeCatalog.eventInPeriod(on: entry.date) {
+            return event
+        }
+        let season = SeasonalThemeCatalog.seasonID(for: entry.date)
+        let available = season == snapshot.initialFreeThemeID
+            || snapshot.unlockedThemeIDs.contains("theme:\(season)")
+        return SeasonalThemeCatalog.definition(id: available ? season : snapshot.initialFreeThemeID)
+    }
+
+    var body: some View {
+        Group {
+            switch family {
+            case .accessoryInline:
+                Label("今日の一言 \(memoText)", systemImage: "text.bubble")
+            case .accessoryCircular:
+                ZStack {
+                    AccessoryWidgetBackground()
+                    if let photoImage {
+                        Image(uiImage: photoImage)
+                            .resizable()
+                            .scaledToFill()
+                            .clipShape(Circle())
+                    } else {
+                        Image(systemName: "text.bubble")
+                            .font(.title3)
+                    }
+                }
+            case .accessoryRectangular:
+                HStack(spacing: 6) {
+                    if let photoImage {
+                        Image(uiImage: photoImage)
+                            .resizable()
+                            .scaledToFill()
+                            .frame(width: 36, height: 36)
+                            .clipped()
+                            .clipShape(RoundedRectangle(cornerRadius: 8))
+                    }
+                    VStack(alignment: .leading, spacing: 2) {
+                        Label("今日の一言", systemImage: "text.bubble")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                        Text(memoText)
+                            .font(.headline)
+                            .lineLimit(2)
+                            .minimumScaleFactor(0.8)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            case .systemMedium:
+                HStack(spacing: 10) {
+                    if let photoImage {
+                        Image(uiImage: photoImage)
+                            .resizable()
+                            .scaledToFill()
+                            .frame(width: 110)
+                            .frame(maxHeight: .infinity)
+                            .clipped()
+                            .clipShape(RoundedRectangle(cornerRadius: 12))
+                    }
+                    VStack(alignment: .leading, spacing: 6) {
+                        Label("今日の一言", systemImage: "text.bubble")
+                            .font(.subheadline.weight(.bold))
+                            .foregroundStyle(Color(hex: theme.inkHex))
+                        Text(memoText)
+                            .font(.title3.weight(.semibold))
+                            .foregroundStyle(Color(hex: theme.inkHex))
+                            .lineLimit(4)
+                            .minimumScaleFactor(0.8)
+                        Spacer(minLength: 0)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .padding(12)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+                .background(Color.white.opacity(0.88), in: RoundedRectangle(cornerRadius: 18))
+                .overlay(RoundedRectangle(cornerRadius: 18)
+                    .stroke(Color(hex: theme.accentHex).opacity(0.45), lineWidth: 1.5))
+            default:
+                VStack(alignment: .leading, spacing: 6) {
+                    Label("今日の一言", systemImage: "text.bubble")
+                        .font(.subheadline.weight(.bold))
+                        .foregroundStyle(Color(hex: theme.inkHex))
+                        .lineLimit(1)
+                    if let photoImage {
+                        Image(uiImage: photoImage)
+                            .resizable()
+                            .scaledToFill()
+                            .frame(maxWidth: .infinity)
+                            .frame(height: 64)
+                            .clipped()
+                            .clipShape(RoundedRectangle(cornerRadius: 10))
+                    }
+                    Text(memoText)
+                        .font(.headline.weight(.semibold))
+                        .foregroundStyle(Color(hex: theme.inkHex))
+                        .lineLimit(photoImage == nil ? 5 : 2)
+                        .minimumScaleFactor(0.8)
+                    Spacer(minLength: 0)
+                }
+                .padding(11)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+                .background(Color.white.opacity(0.88), in: RoundedRectangle(cornerRadius: 18))
+                .overlay(RoundedRectangle(cornerRadius: 18)
+                    .stroke(Color(hex: theme.accentHex).opacity(0.45), lineWidth: 1.5))
+            }
+        }
+        .widgetURL(URL(string: "mainichi-chotto://daily-note"))
+        .containerBackground(for: .widget) {
+            if isAccessory {
+                AccessoryWidgetBackground()
+            } else if let photo = entry.snapshot?.defaults.widgetPhoto, photo.enabled,
+                      SurfacePhotoStore.loadImageData(.widget) != nil {
+                ZStack {
+                    SurfacePhotoBackgroundView(kind: .widget, settings: photo, veilOpacity: 0.30)
+                    LiveActivitySeasonalDecorations(theme: theme)
+                }
+            } else {
+                WidgetSeasonalBackground(
+                    theme: theme,
+                    specialBackgroundID: entry.snapshot?.specialBackgroundID ?? "standard")
+            }
+        }
+    }
+}
+
+struct DailyNoteWidget: Widget {
+    var body: some WidgetConfiguration {
+        StaticConfiguration(kind: "DailyNoteWidget", provider: DailyNoteWidgetProvider()) { entry in
+            DailyNoteWidgetView(entry: entry)
+        }
+        .configurationDisplayName("今日の一言")
+        .description("今日の一言と写真を表示します。タップで入力・変更できます。")
         .supportedFamilies([.systemSmall, .systemMedium,
                             .accessoryRectangular, .accessoryCircular, .accessoryInline])
     }

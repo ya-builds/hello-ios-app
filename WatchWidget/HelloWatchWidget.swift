@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 import WidgetKit
 
 struct RemainingEntry: TimelineEntry {
@@ -440,6 +441,131 @@ struct HelloWatchHealthStepsWidget: Widget {
     }
 }
 
+struct DailyNoteEntry: TimelineEntry {
+    var date: Date
+    var note: DailyNoteDisplaySnapshot?
+    var dayBoundaryMinutes: Int
+    var hasSnapshot: Bool
+
+    /// Today's note only; after rollover yesterday's copy is hidden.
+    var currentNote: DailyNoteDisplaySnapshot? {
+        guard let note, note.isCurrent(at: date, dayBoundaryMinutes: dayBoundaryMinutes)
+        else { return nil }
+        return note
+    }
+}
+
+struct DailyNoteProvider: TimelineProvider {
+    func placeholder(in context: Context) -> DailyNoteEntry {
+        DailyNoteEntry(date: Date(), note: nil, dayBoundaryMinutes: 0, hasSnapshot: false)
+    }
+
+    func getSnapshot(in context: Context, completion: @escaping (DailyNoteEntry) -> Void) {
+        completion(currentEntry(at: Date()))
+    }
+
+    func getTimeline(in context: Context, completion: @escaping (Timeline<DailyNoteEntry>) -> Void) {
+        let now = Date()
+        let entry = currentEntry(at: now)
+        let next = HealthStepsDisplaySnapshot.nextBoundary(
+            after: now, dayBoundaryMinutes: entry.dayBoundaryMinutes)
+        completion(Timeline(entries: [entry, currentEntry(at: next)], policy: .after(next)))
+    }
+
+    private func currentEntry(at date: Date) -> DailyNoteEntry {
+        let snapshot = WatchSharedStore.loadSnapshot()
+        return DailyNoteEntry(date: date,
+                              note: snapshot?.dailyNote,
+                              dayBoundaryMinutes: snapshot?.dayBoundaryMinutes ?? 0,
+                              hasSnapshot: snapshot != nil)
+    }
+}
+
+struct DailyNoteComplicationView: View {
+    @Environment(\.widgetFamily) private var family
+    var entry: DailyNoteEntry
+
+    private var note: DailyNoteDisplaySnapshot? { entry.currentNote }
+    private var mainText: String {
+        guard entry.hasSnapshot else { return "iPhoneで開いてください" }
+        guard let note, !note.isEmpty else { return "まだありません" }
+        return note.memo.isEmpty ? "今日の写真" : note.memo
+    }
+    private var photoImage: UIImage? {
+        guard let data = note?.photoData else { return nil }
+        return UIImage(data: data)
+    }
+
+    var body: some View {
+        switch family {
+        case .accessoryInline:
+            Label("今日の一言 \(mainText)", systemImage: "text.bubble")
+        case .accessoryRectangular:
+            HStack(spacing: 6) {
+                if let photoImage {
+                    Image(uiImage: photoImage)
+                        .resizable()
+                        .scaledToFill()
+                        .frame(width: 36, height: 36)
+                        .clipped()
+                        .clipShape(RoundedRectangle(cornerRadius: 8))
+                }
+                VStack(alignment: .leading, spacing: 2) {
+                    Label("今日の一言", systemImage: "text.bubble")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                    Text(mainText)
+                        .font(.headline)
+                        .lineLimit(2)
+                        .minimumScaleFactor(0.8)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        case .accessoryCorner:
+            ZStack {
+                AccessoryWidgetBackground()
+                if let photoImage {
+                    Image(uiImage: photoImage)
+                        .resizable()
+                        .scaledToFill()
+                        .clipShape(Circle())
+                } else {
+                    Image(systemName: "text.bubble")
+                        .font(.title3)
+                }
+            }
+            .widgetLabel("今日の一言 \(mainText)")
+        default:
+            ZStack {
+                AccessoryWidgetBackground()
+                if let photoImage {
+                    Image(uiImage: photoImage)
+                        .resizable()
+                        .scaledToFill()
+                        .clipShape(Circle())
+                } else {
+                    Image(systemName: "text.bubble")
+                        .font(.title3)
+                }
+            }
+        }
+    }
+}
+
+struct HelloWatchDailyNoteWidget: Widget {
+    var body: some WidgetConfiguration {
+        StaticConfiguration(kind: "HelloWatchDailyNote", provider: DailyNoteProvider()) { entry in
+            DailyNoteComplicationView(entry: entry)
+                .containerBackground(.clear, for: .widget)
+                .widgetURL(URL(string: "mainichi-chotto://daily-note"))
+        }
+        .configurationDisplayName("今日の一言")
+        .description("今日の一言と写真を表示します。iPhoneで書いたものが同期されます。")
+        .supportedFamilies([.accessoryCircular, .accessoryRectangular, .accessoryInline, .accessoryCorner])
+    }
+}
+
 @main
 struct HelloWatchWidgetBundle: WidgetBundle {
     var body: some Widget {
@@ -447,5 +573,6 @@ struct HelloWatchWidgetBundle: WidgetBundle {
         HelloWatchTaskWidget()
         HelloWatchPomodoroWidget()
         HelloWatchHealthStepsWidget()
+        HelloWatchDailyNoteWidget()
     }
 }

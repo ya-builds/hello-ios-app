@@ -313,6 +313,37 @@ struct HealthStepsDisplaySnapshot: Codable, Equatable {
     }
 }
 
+/// Today's daily note (「今日の一言＋写真」) as shown by its widget.
+/// The photo itself lives as a small JPEG in the App Group container
+/// (DailyNoteWidgetPhotoStore); only its identity travels here, so
+/// the snapshot stays light. `logicalDay` pins the note to its day:
+/// after rollover the widget shows the empty guidance instead of
+/// presenting yesterday's note as today's.
+struct DailyNoteDisplaySnapshot: Codable, Equatable {
+    /// Start of day of the logical day this note belongs to.
+    var logicalDay: Date
+    var memo: String
+    /// App-local photo file name, nil when no photo. Used by the app
+    /// to tell whether the shared copy is already up to date.
+    var photoFileName: String?
+    /// Small JPEG copy carried only in the Watch snapshot, where
+    /// there is no shared file the complication can read. The phone
+    /// widget reads DailyNoteWidgetPhotoStore instead and leaves
+    /// this nil so its snapshot stays light.
+    var photoData: Data? = nil
+
+    var hasPhoto: Bool { photoFileName != nil }
+    var isEmpty: Bool { memo.isEmpty && !hasPhoto }
+
+    /// Whether this note still belongs to the logical day containing
+    /// `date`. After rollover surfaces show the empty guidance
+    /// instead of yesterday's note.
+    func isCurrent(at date: Date, dayBoundaryMinutes: Int) -> Bool {
+        logicalDay == HealthStepsDisplaySnapshot.logicalDay(
+            for: date, dayBoundaryMinutes: dayBoundaryMinutes)
+    }
+}
+
 struct PhoneWidgetSnapshot: Codable, Equatable {
     var generatedAt: Date
     var dayBoundaryMinutes: Int
@@ -337,6 +368,8 @@ struct PhoneWidgetSnapshot: Codable, Equatable {
     var characterDisplayModeRaw: String? = nil
     /// Optional so snapshots saved by older versions still decode.
     var healthSteps: HealthStepsDisplaySnapshot? = nil
+    /// Optional so snapshots saved by older versions still decode.
+    var dailyNote: DailyNoteDisplaySnapshot? = nil
 
     func day(for date: Date) -> PhoneWidgetDay? {
         days.last { $0.validFrom <= date } ?? days.first
@@ -651,6 +684,41 @@ enum SurfacePhotoStore {
     @discardableResult
     static func saveImageData(_ data: Data?, for kind: SurfacePhotoKind) -> Bool {
         guard let url = fileURL(kind) else { return false }
+        do {
+            if let data {
+                try data.write(to: url, options: .atomic)
+            } else if FileManager.default.fileExists(atPath: url.path) {
+                try FileManager.default.removeItem(at: url)
+            }
+            return true
+        } catch {
+            return false
+        }
+    }
+}
+
+
+/// The small copy of today's daily-note photo in the App Group
+/// container, for the daily-note widget. The app writes a shrunk
+/// JPEG here whenever the note is published; the original photo in
+/// the app container (and the photo library) is never modified.
+/// When the group is unavailable nothing is written and reads
+/// return nil, matching the other shared stores.
+enum DailyNoteWidgetPhotoStore {
+    private static let fileName = "daily-note-widget-photo.jpg"
+
+    private static var fileURL: URL? {
+        PhoneWidgetAppGroup.containerURL?.appendingPathComponent(fileName)
+    }
+
+    static func loadImageData() -> Data? {
+        guard let url = fileURL else { return nil }
+        return try? Data(contentsOf: url)
+    }
+
+    @discardableResult
+    static func saveImageData(_ data: Data?) -> Bool {
+        guard let url = fileURL else { return false }
         do {
             if let data {
                 try data.write(to: url, options: .atomic)

@@ -39,6 +39,9 @@ struct WatchSnapshot: Codable, Equatable {
     /// Logical-day boundary, so the steps complication can tell when
     /// its copy belongs to yesterday. Optional for older snapshots.
     var dayBoundaryMinutes: Int? = nil
+    /// Today's daily note (「今日の一言＋写真」) with a small photo
+    /// copy. Optional so snapshots from older versions still decode.
+    var dailyNote: DailyNoteDisplaySnapshot? = nil
 }
 
 struct WatchAction: Codable, Identifiable, Equatable {

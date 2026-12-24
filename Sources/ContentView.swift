@@ -266,8 +266,19 @@ struct DayRecord: Codable, Equatable {
     var doneCount: Int
     var targetCount: Int
     var hasSkipped: Bool
+    /// The day's one-line note (「今日の一言」). Optional so older
+    /// records and backups still decode; missing means no note.
     var memo: String? = nil
     var bonusCount: Int? = nil
+    /// File name of the day's one photo in DailyNotePhotoStore, if
+    /// any. Optional so older records and backups still decode;
+    /// missing means no photo. The photo data itself travels with
+    /// a combined backup in `dailyNotePhotoDataByDayKey`.
+    var dailyPhotoFileName: String? = nil
+
+    var hasDailyNote: Bool {
+        !(memo ?? "").isEmpty || dailyPhotoFileName != nil
+    }
 }
 
 @MainActor
@@ -466,6 +477,8 @@ final class LinkStore: ObservableObject {
         items[index].startedAt = date
         items[index].doneAt = nil
         items[index].skippedAt = nil
+        DoneHistoryStore.remove(kind: .site, sourceID: item.id,
+                                logicalDay: DayBoundary.logicalDate(for: date))
     }
 
     func setDoneToday(_ item: LinkItem, _ done: Bool, at date: Date = Date()) {
@@ -478,8 +491,12 @@ final class LinkStore: ObservableObject {
             items[index].doneAt = date
             items[index].skippedAt = nil
             items[index].startedAt = nil
+            DoneHistoryStore.record(kind: .site, sourceID: item.id,
+                                    name: items[index].title, at: date)
         } else {
             items[index].doneAt = nil
+            DoneHistoryStore.remove(kind: .site, sourceID: item.id,
+                                    logicalDay: DayBoundary.logicalDate(for: date))
         }
     }
 
@@ -506,6 +523,8 @@ final class LinkStore: ObservableObject {
             items[index].skippedAt = date
             items[index].doneAt = nil
             items[index].startedAt = nil
+            DoneHistoryStore.remove(kind: .site, sourceID: item.id,
+                                    logicalDay: DayBoundary.logicalDate(for: date))
         } else {
             items[index].skippedAt = nil
         }
@@ -533,6 +552,8 @@ final class LinkStore: ObservableObject {
             items[index].startedAt = date
             items[index].doneAt = nil
             items[index].skippedAt = nil
+            DoneHistoryStore.remove(kind: .site, sourceID: itemID,
+                                    logicalDay: DayBoundary.logicalDate(for: date))
         case "complete":
             if let skippedAt = items[index].skippedAt,
                DayBoundary.isSameLogicalDay(skippedAt, date) { return false }
@@ -543,12 +564,16 @@ final class LinkStore: ObservableObject {
             items[index].doneAt = date
             items[index].skippedAt = nil
             items[index].startedAt = nil
+            DoneHistoryStore.record(kind: .site, sourceID: itemID,
+                                    name: items[index].title, at: date)
         case "skip":
             if let doneAt = items[index].doneAt,
                DayBoundary.isSameLogicalDay(doneAt, date) { return false }
             items[index].skippedAt = date
             items[index].doneAt = nil
             items[index].startedAt = nil
+            DoneHistoryStore.remove(kind: .site, sourceID: itemID,
+                                    logicalDay: DayBoundary.logicalDate(for: date))
         case "pause":
             guard let startedAt = items[index].startedAt,
                   DayBoundary.isSameLogicalDay(startedAt, date),
@@ -814,6 +839,11 @@ struct TaskBackup: Codable {
     /// Compressed task photo data keyed by definition ID. Optional
     /// so older backup files still decode; missing means no photos.
     var photoDataByDefinitionID: [String: Data]? = nil
+    /// Saved task templates. Optional so older backup files still
+    /// decode; missing means no templates.
+    var templates: [TaskTemplate]? = nil
+    /// Compressed template photo data keyed by template ID.
+    var templatePhotoDataByTemplateID: [String: Data]? = nil
 }
 
 struct NotificationBackup: Codable {
@@ -821,6 +851,12 @@ struct NotificationBackup: Codable {
     var snoozeMinutes: Int
     var rules: [RemainingNotificationRule]
     var signingManualExpiry: Date?
+    /// Backup-export reminder. Optional so older backup files
+    /// still decode; missing means the reminder is off.
+    var backupEnabled: Bool? = nil
+    var backupDays: Int? = nil
+    var backupHour: Int? = nil
+    var backupMinute: Int? = nil
 }
 
 struct SettingsBackup: Codable {
@@ -861,6 +897,14 @@ struct CombinedBackup: Codable {
     var links: [LinkItem]
     var settings: SettingsBackup
     var dayRecords: [String: DayRecord]?
+    /// Compressed daily note photo data keyed by day key
+    /// ("yyyy-MM-dd"). Optional so older backup files still
+    /// decode; missing means no daily note photos.
+    var dailyNotePhotoDataByDayKey: [String: Data]? = nil
+    /// Past completions for the record calendar search. Optional
+    /// so older backup files still decode; missing means the
+    /// backup predates done history.
+    var doneHistory: [DoneHistoryEntry]? = nil
 }
 
 
@@ -906,6 +950,8 @@ struct PendingBackup: Identifiable {
     var links: [LinkItem]?
     var settings: SettingsBackup?
     var dayRecords: [String: DayRecord]?
+    var dailyNotePhotoDataByDayKey: [String: Data]? = nil
+    var doneHistory: [DoneHistoryEntry]? = nil
 }
 
 struct ImportPreview {
@@ -983,6 +1029,9 @@ struct ContentView: View {
     @State private var showingAddTask = false
     @State private var editingTaskDefinition: TaskDefinition?
     @State private var editingTaskOccurrence: TaskCardData?
+    /// Task whose settings are being saved as a template (name alert).
+    @State private var templateSaveDefinition: TaskDefinition?
+    @State private var templateSaveName = ""
     @State private var newCategoryKind: TagKind = .normal
     @State private var lastLogicalDay = DayBoundary.logicalDay(for: Date())
     @State private var browsingItem: LinkItem?
@@ -995,6 +1044,10 @@ struct ContentView: View {
     @AppStorage("pocketLink.globalPageZoom") private var globalPageZoom = 1.0
     @AppStorage("pocketLink.lastExportAt") private var lastExportAt = 0.0
     @AppStorage("pocketLink.lastBackupPromptAt") private var lastBackupPromptAt = 0.0
+    /// First-launch base for the in-app backup prompt while
+    /// nothing has been exported, kept separate so
+    /// `lastExportAt` only ever means a real export.
+    @AppStorage("pocketLink.backupPromptBaseAt") private var backupPromptBaseAt = 0.0
     @AppStorage("pocketLink.badgeTarget") private var badgeTarget = "すべて"
     @AppStorage("pocketLink.badgeTargetsByWeekday") private var badgeTargetsByWeekdayRaw = "{}"
     // Empty means "not migrated yet": the tag/weekday view is derived from the
@@ -1135,6 +1188,7 @@ struct ContentView: View {
     @State private var showingTodayRemainingOnly = false
     @State private var showingPomodoro = false
     @State private var expandedFutureTasks = false
+    @State private var dailyNoteEditorTarget: DailyNoteEditorTarget?
 
     private var displayMode: DisplayMode {
         DisplayMode(rawValue: displayModeRaw) ?? .list
@@ -1268,6 +1322,100 @@ struct ContentView: View {
         }
     }
 
+    /// Small 「今日の一言＋写真」 row at the top of the list. The
+    /// day is the logical day, so before the day-boundary time it
+    /// still shows (and edits) the previous calendar date's note.
+    private var todayDailyNoteStrip: some View {
+        let logicalToday = DayBoundary.logicalDate(for: Date())
+        let record = dayRecords[Self.dayKey(forLogicalDay: logicalToday)]
+        let memo = record?.memo ?? ""
+        return Button {
+            dailyNoteEditorTarget = DailyNoteEditorTarget(logicalDay: logicalToday)
+        } label: {
+            HStack(spacing: 8) {
+                if let fileName = record?.dailyPhotoFileName,
+                   DailyNotePhotoStore.loadImage(fileName: fileName) != nil {
+                    DailyNotePhotoView(fileName: fileName, width: 34, height: 34, cornerRadius: 8)
+                } else {
+                    Image(systemName: "photo.on.rectangle.angled")
+                        .font(.body)
+                        .foregroundStyle(themeColor)
+                        .frame(width: 34, height: 34)
+                        .background(themeColor.opacity(0.12), in: RoundedRectangle(cornerRadius: 8))
+                }
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("今日の一言")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                    Text(memo.isEmpty ? "タップして一言・写真を残す" : memo)
+                        .font(.subheadline)
+                        .foregroundStyle(memo.isEmpty ? .secondary : .primary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                }
+                Spacer(minLength: 0)
+                Image(systemName: "pencil")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5)
+            .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 12))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 4)
+        .accessibilityLabel(memo.isEmpty ? "今日の一言と写真を追加" : "今日の一言：\(memo)。タップで変更")
+    }
+
+    /// 「1年前の今日」: last year's note for this logical day, shown
+    /// small under today's strip only when one exists. Tapping opens
+    /// that day's note.
+    @ViewBuilder
+    private var lastYearDailyNoteStrip: some View {
+        let logicalToday = DayBoundary.logicalDate(for: Date())
+        if let lastYear = Calendar.current.date(byAdding: .year, value: -1, to: logicalToday),
+           let record = dayRecords[Self.dayKey(forLogicalDay: lastYear)],
+           record.hasDailyNote {
+            Button {
+                dailyNoteEditorTarget = DailyNoteEditorTarget(logicalDay: lastYear)
+            } label: {
+                HStack(spacing: 8) {
+                    if let fileName = record.dailyPhotoFileName,
+                       DailyNotePhotoStore.loadImage(fileName: fileName) != nil {
+                        DailyNotePhotoView(fileName: fileName, width: 28, height: 28, cornerRadius: 7)
+                    } else {
+                        Image(systemName: "clock.arrow.circlepath")
+                            .font(.caption)
+                            .foregroundStyle(themeColor)
+                            .frame(width: 28, height: 28)
+                            .background(themeColor.opacity(0.12), in: RoundedRectangle(cornerRadius: 7))
+                    }
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text("1年前の今日")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                        Text((record.memo ?? "").isEmpty ? "写真があります" : (record.memo ?? ""))
+                            .font(.caption)
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                    }
+                    Spacer(minLength: 0)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 4)
+                .background(Color.secondary.opacity(0.05), in: RoundedRectangle(cornerRadius: 12))
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .padding(.horizontal, 12)
+            .padding(.bottom, 4)
+            .accessibilityLabel("1年前の今日の一言：\(record.memo ?? "写真")。タップで開く")
+        }
+    }
+
     private var hiddenTodayItems: [LinkItem] {
         store.items.filter { $0.isArchived != true && ($0.isDoneToday || $0.isSkippedToday) }
     }
@@ -1293,6 +1441,8 @@ struct ContentView: View {
                 VStack(spacing: 0) {
                 bearProgressBar
                 categoryBar
+                todayDailyNoteStrip
+                lastYearDailyNoteStrip
                 if showingTodayRemainingOnly {
                     Button {
                         showingTodayRemainingOnly = false
@@ -1359,12 +1509,17 @@ struct ContentView: View {
                 taskStore.generateOccurrences()
                 lastLogicalDay = DayBoundary.logicalDay(for: Date())
                 loadDayRecords()
+                pruneDailyNotePhotos()
+                seedDoneHistoryIfNeeded()
                 saveTodayRecord()
                 refreshUnlockNotice()
                 previousDoneIDs = Set(store.items.filter(\.isDoneToday).map(\.id))
                 previousCompletedTaskIDs = Set(taskStore.occurrences.filter { $0.status == .completed }.map(\.id))
                 wasAllDone = isAllBadgeTargetsDone
                 openPendingLinkIfNeeded()
+                if UserDefaults.standard.bool(forKey: "pocketLink.pendingOpenSettings") {
+                    openSettingsFromNotification()
+                }
                 Task { await prefetchOnWiFi() }
                 Task { await updateWebsiteDataSize() }
                 checkBackupPrompt()
@@ -1737,18 +1892,27 @@ struct ContentView: View {
     private func presentations<V: View>(_ content: V) -> some View {
         content
         .sheet(isPresented: $showingRecords) {
-            RecordCalendarView(records: dayRecords, themeColor: themeColor, bearName: characterName, accessory: bearAccessory, scarfColor: bearScarfColor, character: characterRaw, characterSymbol: characterSymbol, hiddenTodayItems: hiddenTodayItems, onRestoreToday: { item in
+            RecordCalendarView(records: dayRecords, doneHistory: DoneHistoryStore.load(), themeColor: themeColor, bearName: characterName, accessory: bearAccessory, scarfColor: bearScarfColor, character: characterRaw, characterSymbol: characterSymbol, hiddenTodayItems: hiddenTodayItems, onRestoreToday: { item in
                 store.setDoneToday(item, false)
                 store.setSkippedToday(item, false)
-            }) { date, memo in
-                let key = Self.dayKey(for: date)
-                var record = dayRecords[key] ?? DayRecord(doneCount: 0, targetCount: 0, hasSkipped: false)
-                record.memo = memo.isEmpty ? nil : memo
-                dayRecords[key] = record
-                if let data = try? JSONEncoder().encode(dayRecords) {
-                    UserDefaults.standard.set(data, forKey: "pocketLink.dayRecords.v1")
-                }
-            }
+            }, onSaveDailyNote: { logicalDay, memo, photoData in
+                saveDailyNote(logicalDay: logicalDay, memo: memo, photoData: photoData)
+            }, onDeleteDailyNote: { logicalDay in
+                saveDailyNote(logicalDay: logicalDay, memo: "", photoData: nil)
+            })
+            .preferredColorScheme(appearanceColorScheme)
+        }
+        .sheet(item: $dailyNoteEditorTarget) { target in
+            let record = dayRecords[Self.dayKey(forLogicalDay: target.logicalDay)]
+            DailyNoteEditorView(logicalDay: target.logicalDay,
+                                memo: record?.memo,
+                                photoData: DailyNotePhotoStore.loadData(fileName: record?.dailyPhotoFileName),
+                                onSave: { memo, photoData in
+                                    saveDailyNote(logicalDay: target.logicalDay, memo: memo, photoData: photoData)
+                                },
+                                onDelete: {
+                                    saveDailyNote(logicalDay: target.logicalDay, memo: "", photoData: nil)
+                                })
             .preferredColorScheme(appearanceColorScheme)
         }
         .sheet(isPresented: $showingSettings) { settingsSheet.preferredColorScheme(appearanceColorScheme) }
@@ -1771,7 +1935,18 @@ struct ContentView: View {
                 .preferredColorScheme(appearanceColorScheme)
         }
         .sheet(isPresented: $showingAddTask) {
-            TaskDefinitionEditView(definition: nil, taskTags: taskCategories, initialTag: selectedTaskTag) { definition in
+            TaskDefinitionEditView(
+                definition: nil,
+                taskTags: taskCategories,
+                initialTag: selectedTaskTag,
+                templates: taskStore.templates,
+                onUpsertTemplate: { template in
+                    taskStore.upsertTemplate(template)
+                },
+                onDeleteTemplate: { templateID in
+                    taskStore.deleteTemplate(id: templateID)
+                }
+            ) { definition in
                 saveTaskDefinition(definition)
             }
             .preferredColorScheme(appearanceColorScheme)
@@ -1880,6 +2055,22 @@ struct ContentView: View {
             }
         } message: {
             Text("このサイトの保存ページだけを削除します。登録や記録は消えません。")
+        }
+        .alert("テンプレートに保存", isPresented: Binding(
+            get: { templateSaveDefinition != nil },
+            set: { if !$0 { templateSaveDefinition = nil } }
+        )) {
+            TextField("テンプレート名", text: $templateSaveName)
+            Button("キャンセル", role: .cancel) { templateSaveDefinition = nil }
+            Button("保存") {
+                if let definition = templateSaveDefinition {
+                    taskStore.saveTemplate(from: definition, name: templateSaveName)
+                    message = "テンプレート「\(templateSaveName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? definition.text : templateSaveName)」を保存しました。タスク追加画面の上から選べます。"
+                }
+                templateSaveDefinition = nil
+            }
+        } message: {
+            Text("タグ・繰り返し・開始時刻・目安時間・メモ・写真を保存します。")
         }
         .alert("毎日ちょっとずつ", isPresented: Binding(
             get: { message != nil && !showingSettings },
@@ -2194,10 +2385,32 @@ struct ContentView: View {
                                  settings: PomodoroStore.loadSettings()),
                              healthSteps: healthSteps.displaySnapshot(
                                  boundary: DayBoundary(minutes: taskStore.dayBoundaryMinutes)),
-                             dayBoundaryMinutes: taskStore.dayBoundaryMinutes)
+                             dayBoundaryMinutes: taskStore.dayBoundaryMinutes,
+                             dailyNote: watchDailyNoteSnapshot)
+    }
+
+    /// Today's note for the Watch, with a small photo copy inline
+    /// (the Watch complication has no shared file to read).
+    private var watchDailyNoteSnapshot: DailyNoteDisplaySnapshot {
+        let logicalToday = DayBoundary.logicalDate(for: Date())
+        var note = dailyNoteDisplaySnapshot(logicalToday: logicalToday)
+        if let fileName = note.photoFileName,
+           let image = DailyNotePhotoStore.loadImage(fileName: fileName) {
+            let maxSide: CGFloat = 240
+            let scale = min(1, maxSide / max(image.size.width, image.size.height))
+            let target = CGSize(width: max(1, image.size.width * scale),
+                                height: max(1, image.size.height * scale))
+            let renderer = UIGraphicsImageRenderer(size: target)
+            let resized = renderer.image { _ in
+                image.draw(in: CGRect(origin: .zero, size: target))
+            }
+            note.photoData = resized.jpegData(compressionQuality: 0.7)
+        }
+        return note
     }
 
     private func publishWatchSnapshot() {
+        loadDayRecords()
         WatchSyncManager.shared.publish(watchSnapshot)
     }
 
@@ -2457,11 +2670,51 @@ struct ContentView: View {
             themeColorRaw: themeColorRaw,
             pointsBalance: rewardPoints.balance,
             characterDisplayModeRaw: characterDisplayModeRaw,
-            healthSteps: healthSteps.displaySnapshot(boundary: boundary)
+            healthSteps: healthSteps.displaySnapshot(boundary: boundary),
+            dailyNote: dailyNoteDisplaySnapshot(logicalToday: logicalToday)
         )
     }
 
+    /// Today's note for the daily-note widget. The logical day is
+    /// carried along so the widget can stop showing it at rollover.
+    private func dailyNoteDisplaySnapshot(logicalToday: Date) -> DailyNoteDisplaySnapshot {
+        let record = dayRecords[Self.dayKey(forLogicalDay: logicalToday)]
+        return DailyNoteDisplaySnapshot(
+            logicalDay: logicalToday,
+            memo: record?.memo ?? "",
+            photoFileName: record?.dailyPhotoFileName)
+    }
+
+    /// Mirrors a small copy of today's daily-note photo into the App
+    /// Group for its widget. Skipped when the shared copy already
+    /// matches today's photo, so frequent publishes stay cheap. The
+    /// app-local photo (and the photo library original) is untouched.
+    private func syncDailyNoteWidgetPhoto(_ note: DailyNoteDisplaySnapshot) {
+        let existing = PhoneWidgetStore.loadSnapshot()?.dailyNote
+        if existing?.logicalDay == note.logicalDay,
+           existing?.photoFileName == note.photoFileName,
+           note.photoFileName == nil || DailyNoteWidgetPhotoStore.loadImageData() != nil {
+            return
+        }
+        guard let fileName = note.photoFileName,
+              let image = DailyNotePhotoStore.loadImage(fileName: fileName) else {
+            DailyNoteWidgetPhotoStore.saveImageData(nil)
+            return
+        }
+        let maxSide: CGFloat = 600
+        let scale = min(1, maxSide / max(image.size.width, image.size.height))
+        let target = CGSize(width: max(1, image.size.width * scale),
+                            height: max(1, image.size.height * scale))
+        let renderer = UIGraphicsImageRenderer(size: target)
+        let resized = renderer.image { _ in
+            image.draw(in: CGRect(origin: .zero, size: target))
+        }
+        DailyNoteWidgetPhotoStore.saveImageData(
+            resized.jpegData(compressionQuality: 0.75))
+    }
+
     private func publishWidgetSnapshot() {
+        loadDayRecords()
         // Mirror the surface photos into the App Group first, so a
         // snapshot that enables them never points at a missing file.
         // If sharing was unavailable when the photo was chosen, this
@@ -2470,7 +2723,11 @@ struct ContentView: View {
             widget: widgetPhotoSettings,
             liveActivity: liveActivityPhotoSettings
         )
-        PhoneWidgetSync.publish(phoneWidgetSnapshot)
+        let snapshot = phoneWidgetSnapshot
+        if let note = snapshot.dailyNote {
+            syncDailyNoteWidgetPhoto(note)
+        }
+        PhoneWidgetSync.publish(snapshot)
     }
 
     private var widgetPreviewEntries: [PhoneWidgetEntry] {
@@ -2595,6 +2852,16 @@ struct ContentView: View {
         guard url.scheme == "mainichi-chotto" else { return }
         if url.host == "pomodoro" {
             showingPomodoro = true
+            return
+        }
+        if url.host == "daily-note" {
+            // From the daily-note widget: open today's note editor.
+            loadDayRecords()
+            showingSettings = false
+            showingRecords = false
+            browsingItem = nil
+            dailyNoteEditorTarget = DailyNoteEditorTarget(
+                logicalDay: DayBoundary.logicalDate(for: Date()))
             return
         }
         if url.host == "steps" {
@@ -4712,6 +4979,12 @@ struct ContentView: View {
                                     Button { editingTaskDefinition = definition } label: {
                                         Label("編集", systemImage: "pencil")
                                     }
+                                    Button {
+                                        templateSaveName = definition.text
+                                        templateSaveDefinition = definition
+                                    } label: {
+                                        Label("テンプレートに保存", systemImage: "doc.on.doc")
+                                    }
                                     Button(role: .destructive) {
                                         taskStore.deleteDefinition(definition)
                                         refreshNotifications()
@@ -4822,6 +5095,12 @@ struct ContentView: View {
                                 .contextMenu {
                                     Button { editingTaskDefinition = definition } label: {
                                         Label("編集", systemImage: "pencil")
+                                    }
+                                    Button {
+                                        templateSaveName = definition.text
+                                        templateSaveDefinition = definition
+                                    } label: {
+                                        Label("テンプレートに保存", systemImage: "doc.on.doc")
                                     }
                                     Button(role: .destructive) {
                                         taskStore.deleteDefinition(definition)
@@ -5001,6 +5280,12 @@ struct ContentView: View {
         } label: {
             Label("繰り返し設定", systemImage: "repeat")
         }
+        Button {
+            templateSaveName = card.definition.text
+            templateSaveDefinition = card.definition
+        } label: {
+            Label("テンプレートに保存", systemImage: "doc.on.doc")
+        }
         Button(role: .destructive) {
             taskStore.deleteOccurrence(card)
         } label: {
@@ -5154,6 +5439,7 @@ struct ContentView: View {
     private func resetItemsToDefaults() {
         browserSession.clearOpened()
         for tag in taskCategories { taskStore.deleteTag(tag) }
+        taskStore.clearAllTemplates()
         store.resetToDefaults()
         defaultTaskTagEnsured = false
         ensureDefaultTaskTag()
@@ -5230,6 +5516,8 @@ struct ContentView: View {
         liveActivityPhotoSettings = resetLiveActivityPhoto
         healthSteps.resetSettings()
         weatherTasks.resetSettings()
+        reminderStore.resetBackupReminder()
+        refreshNotifications()
         taskStore.setDayBoundaryMinutes(0)
         publishWidgetSnapshot()
         publishWatchSnapshot()
@@ -5549,7 +5837,11 @@ struct ContentView: View {
                 masterEnabled: notificationSettings.masterEnabled,
                 snoozeMinutes: notificationSettings.snoozeMinutes,
                 rules: notificationSettings.rules,
-                signingManualExpiry: reminderStore.manualExpiry
+                signingManualExpiry: reminderStore.manualExpiry,
+                backupEnabled: reminderStore.backupEnabled,
+                backupDays: reminderStore.backupDays,
+                backupHour: reminderStore.backupHour,
+                backupMinute: reminderStore.backupMinute
             )
         )
     }
@@ -5568,17 +5860,22 @@ struct ContentView: View {
     private func recordExport() {
         lastExportAt = Date().timeIntervalSince1970
         lastBackupPromptAt = 0
+        // Restart the backup-reminder countdown from this export
+        // and clear any delivered backup notice.
+        reminderStore.noteExported()
+        refreshNotifications()
     }
 
     private func checkBackupPrompt() {
         let now = Date().timeIntervalSince1970
-        if lastExportAt == 0 {
-            lastExportAt = now
+        if lastExportAt == 0 && backupPromptBaseAt == 0 {
+            backupPromptBaseAt = now
             return
         }
+        let base = lastExportAt > 0 ? lastExportAt : backupPromptBaseAt
         let thirtyDays = 30.0 * 24 * 60 * 60
         let sevenDays = 7.0 * 24 * 60 * 60
-        if now - lastExportAt >= thirtyDays && now - lastBackupPromptAt >= sevenDays {
+        if now - base >= thirtyDays && now - lastBackupPromptAt >= sevenDays {
             showingBackupPrompt = true
         }
     }
@@ -5590,7 +5887,14 @@ struct ContentView: View {
         do {
             loadDayRecords()
             saveTodayRecord()
-            try encoder.encode(CombinedBackup(links: store.items, settings: currentSettingsBackup(), dayRecords: dayRecords)).write(to: url, options: .atomic)
+            var dailyNotePhotoData: [String: Data] = [:]
+            for (key, record) in dayRecords {
+                if let data = DailyNotePhotoStore.loadData(fileName: record.dailyPhotoFileName) {
+                    dailyNotePhotoData[key] = data
+                }
+            }
+            let doneHistory = DoneHistoryStore.load()
+            try encoder.encode(CombinedBackup(links: store.items, settings: currentSettingsBackup(), dayRecords: dayRecords, dailyNotePhotoDataByDayKey: dailyNotePhotoData.isEmpty ? nil : dailyNotePhotoData, doneHistory: doneHistory.isEmpty ? nil : doneHistory)).write(to: url, options: .atomic)
             exportFileURL = url
             recordExport()
         } catch { message = "書き出せませんでした。" }
@@ -5645,7 +5949,7 @@ struct ContentView: View {
             preview.linkText = "タグ \(backup.settings?.categories.count ?? 0)件（リンクは含まれていません）"
         }
         if let tasks = backup.settings?.tasks {
-            preview.taskText = "タスク \(tasks.definitions.count)件・回 \(tasks.occurrences.count)件・追加後 \(taskStore.definitions.count + tasks.definitions.count)件／置換後 \(tasks.definitions.count)件"
+            preview.taskText = "タスク \(tasks.definitions.count)件・回 \(tasks.occurrences.count)件・テンプレート \(tasks.templates?.count ?? 0)件・追加後 \(taskStore.definitions.count + tasks.definitions.count)件／置換後 \(tasks.definitions.count)件"
         }
         if let settings = backup.settings {
             let rules = settings.notifications?.rules ?? []
@@ -5680,7 +5984,9 @@ struct ContentView: View {
         }
         if let records = backup.dayRecords {
             let conflicts = records.keys.filter { dayRecords[$0] != nil }.count
-            preview.recordText = "記録 \(records.count)日分（同じ日 \(conflicts)日）・統合後 \(Set(dayRecords.keys).union(records.keys).count)日分／置換後 \(records.count)日分"
+            let noteCount = records.values.filter(\.hasDailyNote).count
+            let photoCount = backup.dailyNotePhotoDataByDayKey?.count ?? 0
+            preview.recordText = "記録 \(records.count)日分（同じ日 \(conflicts)日）・一言 \(noteCount)日分・写真 \(photoCount)枚・済み履歴 \(backup.doneHistory?.count ?? 0)件・統合後 \(Set(dayRecords.keys).union(records.keys).count)日分／置換後 \(records.count)日分"
         }
         return preview
     }
@@ -5830,6 +6136,12 @@ struct ContentView: View {
                 reminderStore.signingHour = settings.signingHour
                 reminderStore.signingMinute = settings.signingMinute
                 reminderStore.shortcutName = settings.shortcutName
+                // Missing in an older backup means off.
+                reminderStore.applyBackupReminder(
+                    enabled: settings.notifications?.backupEnabled ?? false,
+                    days: settings.notifications?.backupDays ?? 30,
+                    hour: settings.notifications?.backupHour ?? 20,
+                    minute: settings.notifications?.backupMinute ?? 0)
             } else {
                 if let notifications = settings.notifications {
                     notificationStore.appendImportedRules(notifications.rules)
@@ -5859,6 +6171,13 @@ struct ContentView: View {
                         reminderStore.manualExpiry = expiry
                     }
                 }
+                if settings.notifications?.backupEnabled == true {
+                    reminderStore.applyBackupReminder(
+                        enabled: true,
+                        days: settings.notifications?.backupDays ?? 30,
+                        hour: settings.notifications?.backupHour ?? 20,
+                        minute: settings.notifications?.backupMinute ?? 0)
+                }
             }
         }
 
@@ -5874,19 +6193,49 @@ struct ContentView: View {
             )
         }
 
-        // Day records and stamps.
+        // Day records and stamps, including each day's note and
+        // photo. Imported photo file names belong to the exporting
+        // device, so photos are restored from the backup data
+        // under fresh names; a record whose photo data is missing
+        // (older backup) imports with no photo.
         if options.records != .skip, let records = backup.dayRecords {
+            var importedRecords: [String: DayRecord] = [:]
+            for (key, var record) in records {
+                if let data = backup.dailyNotePhotoDataByDayKey?[key],
+                   let fileName = DailyNotePhotoStore.save(data: data) {
+                    record.dailyPhotoFileName = fileName
+                } else {
+                    record.dailyPhotoFileName = nil
+                }
+                importedRecords[key] = record
+            }
             if options.records == .replace {
-                dayRecords = records
+                dayRecords = importedRecords
             } else {
-                for (key, record) in records {
+                for (key, record) in importedRecords {
                     if dayRecords[key] == nil || options.recordsConflict == .overwrite {
                         dayRecords[key] = record
                     }
                 }
             }
-            if let data = try? JSONEncoder().encode(dayRecords) {
-                UserDefaults.standard.set(data, forKey: "pocketLink.dayRecords.v1")
+            persistDayRecords()
+            pruneDailyNotePhotos()
+            // Done history follows the records choice. An older
+            // backup has no history, so it is rebuilt from the
+            // imported sites' latest done dates and completed
+            // task occurrences instead of keeping stale entries.
+            if let history = backup.doneHistory {
+                if options.records == .replace {
+                    DoneHistoryStore.replaceAll(history)
+                } else {
+                    DoneHistoryStore.merge(history,
+                                           overwriteConflicts: options.recordsConflict == .overwrite)
+                }
+            } else if options.records == .replace {
+                DoneHistoryStore.replaceAll(currentDoneHistorySeedEntries())
+            } else {
+                DoneHistoryStore.merge(currentDoneHistorySeedEntries(),
+                                       overwriteConflicts: false)
             }
         }
 
@@ -6267,10 +6616,106 @@ struct ContentView: View {
     }
 
     private static func dayKey(for date: Date) -> String {
+        dayKey(forLogicalDay: DayBoundary.logicalDate(for: date))
+    }
+
+    /// Key for a date that is already the calendar date of a
+    /// logical day (e.g. a day picked in the record calendar).
+    /// Unlike `dayKey(for:)`, the day boundary is not applied
+    /// again, so picking a day always edits that day's record.
+    private static func dayKey(forLogicalDay logicalDay: Date) -> String {
         let formatter = DateFormatter()
         formatter.dateFormat = "yyyy-MM-dd"
         formatter.locale = Locale(identifier: "en_US_POSIX")
-        return formatter.string(from: DayBoundary.logicalDate(for: date))
+        return formatter.string(from: Calendar.current.startOfDay(for: logicalDay))
+    }
+
+    private func persistDayRecords() {
+        if let data = try? JSONEncoder().encode(dayRecords) {
+            UserDefaults.standard.set(data, forKey: "pocketLink.dayRecords.v1")
+        }
+    }
+
+    private func pruneDailyNotePhotos() {
+        DailyNotePhotoStore.pruneUnreferenced(
+            referenced: Set(dayRecords.values.compactMap(\.dailyPhotoFileName)))
+    }
+
+    /// Saves one day's note (「今日の一言＋写真」). An empty memo
+    /// with no photo deletes the note; the day's done/target
+    /// record itself is kept. `photoData` is the editor's current
+    /// compressed photo (nil = no photo); an unchanged photo keeps
+    /// its existing file.
+    private func saveDailyNote(logicalDay: Date, memo: String, photoData: Data?) {
+        loadDayRecords()
+        let key = Self.dayKey(forLogicalDay: logicalDay)
+        var record = dayRecords[key] ?? DayRecord(doneCount: 0, targetCount: 0, hasSkipped: false)
+        let trimmed = memo.trimmingCharacters(in: .whitespacesAndNewlines)
+        record.memo = trimmed.isEmpty ? nil : trimmed
+        if let photoData {
+            let existingData = DailyNotePhotoStore.loadData(fileName: record.dailyPhotoFileName)
+            if existingData != photoData {
+                record.dailyPhotoFileName = DailyNotePhotoStore.save(data: photoData)
+            }
+        } else {
+            record.dailyPhotoFileName = nil
+        }
+        dayRecords[key] = record
+        persistDayRecords()
+        pruneDailyNotePhotos()
+        publishWidgetSnapshot()
+        publishWatchSnapshot()
+    }
+
+    /// Pausing completes the current occurrence and creates a
+    /// remaining task; that is not a "done", so it stays out of
+    /// the done history seed.
+    private func isPausedOccurrence(_ occurrence: TaskOccurrence) -> Bool {
+        taskStore.definitions.contains { definition in
+            definition.originDefinitionID == occurrence.definitionID
+                && definition.createdAt >= (occurrence.completedAt ?? .distantPast).addingTimeInterval(-2)
+        }
+    }
+
+    /// Entries recoverable from current data: each site's latest
+    /// done date and every completed task occurrence.
+    private func currentDoneHistorySeedEntries() -> [DoneHistoryEntry] {
+        var entries: [DoneHistoryEntry] = []
+        for item in store.items {
+            guard let doneAt = item.doneAt else { continue }
+            entries.append(DoneHistoryEntry(
+                kind: .site, sourceID: item.id, name: item.title,
+                logicalDay: DayBoundary.logicalDate(for: doneAt),
+                completedAt: doneAt))
+        }
+        let definitionsByID = Dictionary(taskStore.definitions.map { ($0.id, $0) },
+                                         uniquingKeysWith: { first, _ in first })
+        for occurrence in taskStore.occurrences
+        where occurrence.status == .completed && !isPausedOccurrence(occurrence) {
+            guard let definition = definitionsByID[occurrence.definitionID] else { continue }
+            entries.append(DoneHistoryEntry(
+                kind: .task, sourceID: occurrence.id, name: definition.text,
+                logicalDay: occurrence.scheduledDay,
+                completedAt: occurrence.completedAt ?? occurrence.scheduledDay,
+                completedAtKnown: occurrence.completedAt != nil))
+        }
+        return entries
+    }
+
+    private func seedDoneHistoryIfNeeded() {
+        let definitionsByID = Dictionary(taskStore.definitions.map { ($0.id, $0) },
+                                         uniquingKeysWith: { first, _ in first })
+        DoneHistoryStore.seedIfNeeded(
+            sites: store.items.map { (id: $0.id, name: $0.title, doneAt: $0.doneAt) },
+            tasks: taskStore.occurrences
+                .filter { $0.status == .completed && !isPausedOccurrence($0) }
+                .compactMap { occurrence in
+                    definitionsByID[occurrence.definitionID].map { definition in
+                        (occurrenceID: occurrence.id, name: definition.text,
+                         scheduledDay: occurrence.scheduledDay,
+                         completedAt: occurrence.completedAt)
+                    }
+                })
     }
 
     private func loadDayRecords() {
@@ -6290,13 +6735,12 @@ struct ContentView: View {
             targetCount: targets.count + taskTargets.count,
             hasSkipped: targets.contains(where: \.isSkippedToday) || taskTargets.contains(where: \.isSkipped),
             memo: dayRecords[key]?.memo,
-            bonusCount: optionalTargetItems.filter(\.isDoneToday).count
+            bonusCount: optionalTargetItems.filter(\.isDoneToday).count,
+            dailyPhotoFileName: dayRecords[key]?.dailyPhotoFileName
         )
         guard dayRecords[key] != record else { return }
         dayRecords[key] = record
-        if let data = try? JSONEncoder().encode(dayRecords) {
-            UserDefaults.standard.set(data, forKey: "pocketLink.dayRecords.v1")
-        }
+        persistDayRecords()
     }
 
     private func prefetchOnWiFi() async {
@@ -6557,7 +7001,7 @@ struct ContentView: View {
             }
             loadDayRecords()
             if let combined = decode(CombinedBackup.self) {
-                pendingBackup = PendingBackup(links: combined.links, settings: combined.settings, dayRecords: combined.dayRecords)
+                pendingBackup = PendingBackup(links: combined.links, settings: combined.settings, dayRecords: combined.dayRecords, dailyNotePhotoDataByDayKey: combined.dailyNotePhotoDataByDayKey, doneHistory: combined.doneHistory)
             } else if let links = decode([LinkItem].self) {
                 pendingBackup = PendingBackup(links: links, settings: nil, dayRecords: nil)
             } else if let settings = decode(SettingsBackup.self) {
@@ -6748,6 +7192,7 @@ struct ShareSheet: UIViewControllerRepresentable {
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("6.65", ["今日の一言を追加しました。"]),
         ("6.64", ["Apple Watchとヘルスケア連携を見直しました。"]),
         ("6.63", ["設定画面を見直しました。"]),
         ("6.62", ["タスクの初期値を見直しました。"]),
@@ -7551,6 +7996,7 @@ struct RecordCalendarView: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.colorScheme) private var colorScheme
     let records: [String: DayRecord]
+    var doneHistory: [DoneHistoryEntry] = []
     var themeColor: Color = .teal
     var bearName: String = "くま"
     var accessory: String = "season"
@@ -7559,11 +8005,15 @@ struct RecordCalendarView: View {
     var characterSymbol: String = "pawprint.fill"
     var hiddenTodayItems: [LinkItem] = []
     var onRestoreToday: (LinkItem) -> Void = { _ in }
-    var onSaveMemo: (Date, String) -> Void = { _, _ in }
-    @State private var memoText = ""
-    @State private var displayedMonth: Date = Calendar.current.date(from: Calendar.current.dateComponents([.year, .month], from: Date())) ?? Date()
-    @State private var selectedDate: Date = Date()
+    /// Saves the selected day's note: logical day, memo, and the
+    /// current compressed photo data (nil = no photo).
+    var onSaveDailyNote: (Date, String, Data?) -> Void = { _, _, _ in }
+    var onDeleteDailyNote: (Date) -> Void = { _ in }
+    @State private var displayedMonth: Date = Calendar.current.date(from: Calendar.current.dateComponents([.year, .month], from: DayBoundary.logicalDate(for: Date()))) ?? Date()
+    @State private var selectedDate: Date = DayBoundary.logicalDate(for: Date())
     @State private var weekOffset = 0
+    @State private var dailyNoteEditorTarget: DailyNoteEditorTarget?
+    @State private var doneSearchText = ""
 
     private var calendar: Calendar { Calendar.current }
 
@@ -7592,6 +8042,177 @@ struct RecordCalendarView: View {
         if record.doneCount >= record.targetCount { return themeColor }
         if record.doneCount > 0 { return themeColor.opacity(0.4) }
         return nil
+    }
+
+    private var logicalToday: Date { DayBoundary.logicalDate(for: Date()) }
+
+    private var selectedRecord: DayRecord? { record(for: selectedDate) }
+
+    private func doneEntries(on day: Date) -> [DoneHistoryEntry] {
+        doneHistory
+            .filter { calendar.isDate($0.logicalDay, inSameDayAs: day) }
+            .sorted { $0.completedAt > $1.completedAt }
+    }
+
+    private var doneSearchResults: [DoneHistoryEntry] {
+        let query = doneSearchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !query.isEmpty else { return [] }
+        return doneHistory
+            .filter { $0.name.localizedCaseInsensitiveContains(query) }
+            .sorted { $0.completedAt > $1.completedAt }
+    }
+
+    /// 「14:05」 when the completion time is known; nil for old
+    /// records whose time was never kept.
+    private func doneTimeText(_ entry: DoneHistoryEntry) -> String? {
+        guard entry.hasKnownCompletedTime else { return nil }
+        let hour = calendar.component(.hour, from: entry.completedAt)
+        let minute = calendar.component(.minute, from: entry.completedAt)
+        return String(format: "%d:%02d", hour, minute)
+    }
+
+    private func doneDateText(_ entry: DoneHistoryEntry) -> String {
+        let year = calendar.component(.year, from: entry.logicalDay)
+        let month = calendar.component(.month, from: entry.logicalDay)
+        let day = calendar.component(.day, from: entry.logicalDay)
+        let weekday = ["日", "月", "火", "水", "木", "金", "土"][calendar.component(.weekday, from: entry.logicalDay) - 1]
+        if year == calendar.component(.year, from: logicalToday) {
+            return "\(month)/\(day)（\(weekday)）"
+        }
+        return "\(year)/\(month)/\(day)（\(weekday)）"
+    }
+
+    /// Search over past completions by site/task name, newest
+    /// first. Tapping a result jumps the calendar to that day.
+    private var doneHistorySearch: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                Image(systemName: "magnifyingglass")
+                    .foregroundStyle(.secondary)
+                TextField("済み履歴を名前で検索", text: $doneSearchText)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                if !doneSearchText.isEmpty {
+                    Button { doneSearchText = "" } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .foregroundStyle(.secondary)
+                    }
+                    .accessibilityLabel("検索を消す")
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 8)
+            .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 10))
+            if !doneSearchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                if doneSearchResults.isEmpty {
+                    Text("見つかりませんでした。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                } else {
+                    ForEach(doneSearchResults.prefix(50)) { entry in
+                        Button {
+                            selectedDate = calendar.startOfDay(for: entry.logicalDay)
+                            displayedMonth = calendar.date(from: calendar.dateComponents([.year, .month], from: entry.logicalDay)) ?? entry.logicalDay
+                            doneSearchText = ""
+                        } label: {
+                            HStack(spacing: 8) {
+                                Image(systemName: entry.kind == .task ? "checkmark.square.fill" : "link.circle.fill")
+                                    .foregroundStyle(themeColor)
+                                Text(entry.name)
+                                    .lineLimit(1)
+                                    .truncationMode(.tail)
+                                Spacer(minLength: 0)
+                                Text(doneDateText(entry) + (doneTimeText(entry).map { " \($0)" } ?? ""))
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .fixedSize()
+                            }
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 7)
+                            .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("\(entry.name)、\(doneDateText(entry))\(doneTimeText(entry).map { " \($0)" } ?? "")に済み。その日の記録を見る")
+                    }
+                    if doneSearchResults.count > 50 {
+                        Text("新しい50件を表示しています（全\(doneSearchResults.count)件）。")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    /// The selected day's note, shown large under the calendar.
+    private var selectedDailyNote: some View {
+        let record = selectedRecord
+        let memo = record?.memo ?? ""
+        let hasPhoto = record?.dailyPhotoFileName != nil
+            && DailyNotePhotoStore.loadImage(fileName: record?.dailyPhotoFileName) != nil
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                Label("この日の一言＋写真", systemImage: "photo.on.rectangle.angled")
+                    .font(.subheadline.weight(.semibold))
+                Spacer()
+                Button {
+                    dailyNoteEditorTarget = DailyNoteEditorTarget(logicalDay: selectedDate)
+                } label: {
+                    Label(record?.hasDailyNote == true ? "変更" : "追加", systemImage: "pencil")
+                        .font(.caption.weight(.semibold))
+                }
+            }
+            if hasPhoto {
+                Button {
+                    dailyNoteEditorTarget = DailyNoteEditorTarget(logicalDay: selectedDate)
+                } label: {
+                    DailyNotePhotoView(fileName: record?.dailyPhotoFileName,
+                                       width: nil, height: 200, cornerRadius: 14)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("その日の写真。タップで変更")
+            }
+            if !memo.isEmpty {
+                Text(memo)
+                    .font(.body)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            if !hasPhoto && memo.isEmpty {
+                Text("まだありません。一言だけ、写真だけでも残せます。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            let entries = doneEntries(on: selectedDate)
+            if !entries.isEmpty {
+                Divider()
+                Text("この日に済みにしたもの（\(entries.count)件）")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                ForEach(entries) { entry in
+                    HStack(spacing: 6) {
+                        Image(systemName: entry.kind == .task ? "checkmark.square.fill" : "link.circle.fill")
+                            .font(.caption)
+                            .foregroundStyle(themeColor)
+                        Text(entry.name)
+                            .font(.subheadline)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                        if let timeText = doneTimeText(entry) {
+                            Spacer(minLength: 0)
+                            Text(timeText)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .fixedSize()
+                        }
+                    }
+                }
+            }
+        }
+        .padding(12)
+        .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 14))
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     private var monthTitle: String {
@@ -7788,6 +8409,7 @@ struct RecordCalendarView: View {
             VStack(spacing: 16) {
                 bearRoom
                 weeklyReport
+                doneHistorySearch
                 HStack {
                     Button {
                         if let prev = calendar.date(byAdding: .month, value: -1, to: displayedMonth) { displayedMonth = prev }
@@ -7813,46 +8435,57 @@ struct RecordCalendarView: View {
                 LazyVGrid(columns: Array(repeating: GridItem(.flexible()), count: 7), spacing: 10) {
                     ForEach(Array(daysInMonth.enumerated()), id: \.offset) { _, day in
                         if let day {
+                            let dayRecord = record(for: day)
                             Button { selectedDate = day } label: {
                                 VStack(spacing: 3) {
                                     Text("\(calendar.component(.day, from: day))")
                                         .font(.body)
                                         .fontWeight(calendar.isDate(day, inSameDayAs: selectedDate) ? .bold : .regular)
-                                        .foregroundStyle(calendar.isDateInToday(day) ? themeColor : .primary)
-                                    if let record = record(for: day), record.targetCount > 0, record.doneCount >= record.targetCount, !record.hasSkipped {
-                                        ZStack {
-                                            Circle().stroke(Color.red.opacity(0.7), lineWidth: 1.5)
+                                        .foregroundStyle(calendar.isDate(day, inSameDayAs: logicalToday) ? themeColor : .primary)
+                                    ZStack(alignment: .bottomTrailing) {
+                                        if let fileName = dayRecord?.dailyPhotoFileName,
+                                           DailyNotePhotoStore.loadImage(fileName: fileName) != nil {
+                                            DailyNotePhotoView(fileName: fileName, width: 34, height: 34, cornerRadius: 7)
+                                        } else if let record = dayRecord, record.targetCount > 0, record.doneCount >= record.targetCount, !record.hasSkipped {
+                                            ZStack {
+                                                Circle().stroke(Color.red.opacity(0.7), lineWidth: 1.5)
+                                                Image(systemName: characterSymbol)
+                                                    .font(.system(size: 10))
+                                                    .foregroundStyle(Color.red.opacity(0.75))
+                                            }
+                                            .frame(width: 34, height: 34)
+                                            .rotationEffect(.degrees(-10))
+                                        } else {
                                             Image(systemName: characterSymbol)
-                                                .font(.system(size: 10))
-                                                .foregroundStyle(Color.red.opacity(0.75))
+                                                .font(.system(size: 9))
+                                                .foregroundStyle(dotColor(for: dayRecord) ?? .clear)
+                                                .frame(width: 34, height: 34)
                                         }
-                                        .frame(width: 18, height: 18)
-                                        .rotationEffect(.degrees(-10))
-                                    } else {
-                                        Image(systemName: characterSymbol)
-                                            .font(.system(size: 9))
-                                            .foregroundStyle(dotColor(for: record(for: day)) ?? .clear)
-                                            .frame(height: 18)
+                                        if !(dayRecord?.memo ?? "").isEmpty {
+                                            Image(systemName: "text.bubble.fill")
+                                                .font(.system(size: 11))
+                                                .foregroundStyle(themeColor)
+                                                .background(Circle().fill(Color(.systemBackground)))
+                                                .offset(x: 4, y: 4)
+                                        }
                                     }
                                 }
-                                .frame(maxWidth: .infinity, minHeight: 38)
+                                .frame(maxWidth: .infinity, minHeight: 58)
                                 .background(calendar.isDate(day, inSameDayAs: selectedDate) ? themeColor.opacity(0.12) : .clear, in: RoundedRectangle(cornerRadius: 8))
+                                .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
+                            .accessibilityLabel("\(calendar.component(.month, from: day))月\(calendar.component(.day, from: day))日\(dayRecord?.dailyPhotoFileName != nil ? "、写真あり" : "")\(!(dayRecord?.memo ?? "").isEmpty ? "、一言あり" : "")")
                         } else {
-                            Color.clear.frame(minHeight: 38)
+                            Color.clear.frame(minHeight: 58)
                         }
                     }
                 }
                 Text(selectedText)
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
+                selectedDailyNote
                 collectionCards
-                HStack(spacing: 8) {
-                    TextField("今日のひとことメモ", text: $memoText)
-                        .textFieldStyle(.roundedBorder)
-                    Button("保存") { onSaveMemo(selectedDate, memoText.trimmingCharacters(in: .whitespacesAndNewlines)) }
-                }
                 if !hiddenTodayItems.isEmpty {
                     VStack(alignment: .leading, spacing: 6) {
                         Text("今日済み・やらない（\(hiddenTodayItems.count)件）").font(.caption).foregroundStyle(.secondary)
@@ -7878,8 +8511,18 @@ struct RecordCalendarView: View {
             .padding()
             }
             .background(seasonalBackground)
-            .onAppear { memoText = record(for: selectedDate)?.memo ?? "" }
-            .onChange(of: selectedDate) { _, date in memoText = record(for: date)?.memo ?? "" }
+            .sheet(item: $dailyNoteEditorTarget) { target in
+                let record = record(for: target.logicalDay)
+                DailyNoteEditorView(logicalDay: target.logicalDay,
+                                    memo: record?.memo,
+                                    photoData: DailyNotePhotoStore.loadData(fileName: record?.dailyPhotoFileName),
+                                    onSave: { memo, photoData in
+                                        onSaveDailyNote(target.logicalDay, memo, photoData)
+                                    },
+                                    onDelete: {
+                                        onDeleteDailyNote(target.logicalDay)
+                                    })
+            }
             .navigationTitle("記録")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .cancellationAction) { Button("閉じる") { dismiss() } } }
@@ -8599,6 +9242,17 @@ final class ReminderStore: ObservableObject {
     @Published var signingMinute: Int { didSet { UserDefaults.standard.set(signingMinute, forKey: "pocketLink.signingReminder.minute") } }
     @Published var manualExpiry: Date? { didSet { UserDefaults.standard.set(manualExpiry?.timeIntervalSince1970, forKey: "pocketLink.signingReminder.manualExpiry") } }
     @Published var shortcutName: String { didSet { UserDefaults.standard.set(shortcutName, forKey: "pocketLink.signingReminder.shortcutName") } }
+    /// Backup-export reminder, like the signing reminder: off by
+    /// default, fires once when the chosen number of days has
+    /// passed since the last export (or since it was turned on,
+    /// if nothing has been exported yet) at the chosen time.
+    @Published var backupEnabled: Bool { didSet { UserDefaults.standard.set(backupEnabled, forKey: "pocketLink.backupReminder.enabled") } }
+    @Published var backupDays: Int { didSet { UserDefaults.standard.set(backupDays, forKey: "pocketLink.backupReminder.days") } }
+    @Published var backupHour: Int { didSet { UserDefaults.standard.set(backupHour, forKey: "pocketLink.backupReminder.hour") } }
+    @Published var backupMinute: Int { didSet { UserDefaults.standard.set(backupMinute, forKey: "pocketLink.backupReminder.minute") } }
+    /// When the reminder was turned on; the countdown base while
+    /// nothing has ever been exported.
+    @Published var backupEnabledAt: Date? { didSet { UserDefaults.standard.set(backupEnabledAt?.timeIntervalSince1970, forKey: "pocketLink.backupReminder.enabledAt") } }
 
     private let itemsKey = "pocketLink.reminders.v1"
     /// Set by ContentView from the notification master switch. Existing
@@ -8624,7 +9278,72 @@ final class ReminderStore: ObservableObject {
                 }
             }
         }
+        if backupEnabled, backupFireDate() != nil {
+            count += 1
+        }
         return count
+    }
+
+    /// Last export time, shared with ContentView's AppStorage.
+    var lastExportDate: Date? {
+        let value = UserDefaults.standard.double(forKey: "pocketLink.lastExportAt")
+        return value > 0 ? Date(timeIntervalSince1970: value) : nil
+    }
+
+    /// Countdown base: the last export, or the day the reminder
+    /// was turned on when nothing has been exported yet.
+    var backupBaseDate: Date? { lastExportDate ?? backupEnabledAt }
+
+    /// When the backup reminder should fire: `backupDays` days
+    /// after the base date, at the chosen time. If that moment
+    /// has already passed, the next occurrence of the chosen
+    /// time (today if still ahead, otherwise tomorrow).
+    func backupFireDate(now: Date = Date()) -> Date? {
+        guard backupEnabled, let base = backupBaseDate else { return nil }
+        let calendar = Calendar.current
+        guard let dueDay = calendar.date(byAdding: .day, value: backupDays,
+                                         to: calendar.startOfDay(for: base)),
+              let due = calendar.date(bySettingHour: backupHour, minute: backupMinute,
+                                      second: 0, of: dueDay) else { return nil }
+        if due > now { return due }
+        return calendar.nextDate(after: now,
+                                 matching: DateComponents(hour: backupHour, minute: backupMinute),
+                                 matchingPolicy: .nextTime)
+    }
+
+    func setBackupEnabled(_ enabled: Bool) {
+        if enabled, lastExportDate == nil {
+            backupEnabledAt = Date()
+        }
+        backupEnabled = enabled
+    }
+
+    /// Applies backup-reminder settings from a backup file.
+    func applyBackupReminder(enabled: Bool, days: Int, hour: Int, minute: Int) {
+        backupDays = min(365, max(1, days))
+        backupHour = min(23, max(0, hour))
+        backupMinute = min(59, max(0, minute))
+        if enabled, lastExportDate == nil {
+            backupEnabledAt = Date()
+        }
+        backupEnabled = enabled
+    }
+
+    func resetBackupReminder() {
+        backupEnabled = false
+        backupDays = 30
+        backupHour = 20
+        backupMinute = 0
+        backupEnabledAt = nil
+    }
+
+    /// An export just happened: the countdown restarts from it
+    /// (the caller updates `pocketLink.lastExportAt` first), and
+    /// any delivered backup notice is cleared.
+    func noteExported() {
+        backupEnabledAt = nil
+        UNUserNotificationCenter.current()
+            .removeDeliveredNotifications(withIdentifiers: ["backup.reminder"])
     }
 
     init() {
@@ -8635,6 +9354,13 @@ final class ReminderStore: ObservableObject {
         if let value = UserDefaults.standard.object(forKey: "pocketLink.signingReminder.manualExpiry") as? Double, value > 0 {
             manualExpiry = Date(timeIntervalSince1970: value)
         } else { manualExpiry = nil }
+        backupEnabled = UserDefaults.standard.bool(forKey: "pocketLink.backupReminder.enabled")
+        backupDays = min(365, max(1, UserDefaults.standard.object(forKey: "pocketLink.backupReminder.days") as? Int ?? 30))
+        backupHour = UserDefaults.standard.object(forKey: "pocketLink.backupReminder.hour") as? Int ?? 20
+        backupMinute = UserDefaults.standard.object(forKey: "pocketLink.backupReminder.minute") as? Int ?? 0
+        if let value = UserDefaults.standard.object(forKey: "pocketLink.backupReminder.enabledAt") as? Double, value > 0 {
+            backupEnabledAt = Date(timeIntervalSince1970: value)
+        } else { backupEnabledAt = nil }
         if let data = UserDefaults.standard.data(forKey: itemsKey),
            let decoded = try? JSONDecoder().decode([ReminderItem].self, from: data) {
             items = decoded
@@ -8672,14 +9398,14 @@ final class ReminderStore: ObservableObject {
         let center = UNUserNotificationCenter.current()
         let pending = await center.pendingNotificationRequests()
         guard generation == scheduleGeneration, !Task.isCancelled else { return }
-        center.removePendingNotificationRequests(withIdentifiers: pending.map(\.identifier).filter { $0.hasPrefix("reminder.") || $0.hasPrefix("signing.") })
+        center.removePendingNotificationRequests(withIdentifiers: pending.map(\.identifier).filter { $0.hasPrefix("reminder.") || $0.hasPrefix("signing.") || $0.hasPrefix("backup.") })
         if let notificationSettings = RemainingNotificationSettings.load() {
             notificationsEnabled = notificationSettings.masterEnabled
         }
         let remainingPendingCount = pending.filter { $0.identifier.hasPrefix("remaining.") }.count
         let effectivePendingLimit = min(pendingLimit, max(0, 64 - remainingPendingCount))
         guard notificationsEnabled, effectivePendingLimit > 0 else { return }
-        let needsPermission = signingEnabled || items.contains(where: \.isEnabled)
+        let needsPermission = signingEnabled || backupEnabled || items.contains(where: \.isEnabled)
         guard needsPermission else { return }
         if requestPermission {
             _ = try? await center.requestAuthorization(options: [.alert, .sound, .badge])
@@ -8709,6 +9435,29 @@ final class ReminderStore: ObservableObject {
                 } catch {
                     continue
                 }
+            }
+        }
+        // Backup reminder, reserved before ordinary reminders
+        // like the signing notice.
+        if backupEnabled, scheduled < effectivePendingLimit,
+           let fireDate = backupFireDate(), fireDate > Date() {
+            let content = UNMutableNotificationContent()
+            content.title = "バックアップを書き出してください"
+            if lastExportDate == nil {
+                content.body = "まだ書き出していません。リンクと設定を書き出しておきませんか？"
+            } else {
+                content.body = "最後の書き出しから\(backupDays)日以上たっています。リンクと設定を書き出しておきませんか？"
+            }
+            content.sound = .default
+            content.userInfo = ["kind": "backup"]
+            let components = Calendar.current.dateComponents(
+                [.year, .month, .day, .hour, .minute], from: fireDate)
+            let trigger = UNCalendarNotificationTrigger(dateMatching: components, repeats: false)
+            do {
+                try await center.add(UNNotificationRequest(identifier: "backup.reminder", content: content, trigger: trigger))
+                scheduled += 1
+            } catch {
+                // Leave unscheduled; the next refresh retries.
             }
         }
         for item in items where item.isEnabled {
@@ -8844,6 +9593,31 @@ struct ReminderListView: View {
                     }
                 }
 
+                Section {
+                    HStack {
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text("バックアップを書き出してください")
+                            Text(backupStatusText).font(.caption).foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Toggle("", isOn: Binding(get: { store.backupEnabled }, set: { value in
+                            store.setBackupEnabled(value)
+                            onNotificationsChanged(value)
+                        })).labelsHidden()
+                    }
+                    Stepper("最後の書き出しから\(store.backupDays)日たったら", value: Binding(
+                        get: { store.backupDays },
+                        set: { value in
+                            store.backupDays = value
+                            onNotificationsChanged(false)
+                        }), in: 1...365)
+                    DatePicker("通知時刻", selection: backupTime, displayedComponents: .hourAndMinute)
+                } header: {
+                    Text("バックアップ")
+                } footer: {
+                    Text("書き出すと数え直します。まだ書き出していない場合は、オンにした日から数えます。通知をタップすると書き出しの画面が開きます。")
+                }
+
                 Section("リマインダー") {
                     if store.items.isEmpty {
                         Text("下のボタンから追加できます。").foregroundStyle(.secondary)
@@ -8966,6 +9740,32 @@ struct ReminderListView: View {
     private var expiryText: String {
         guard let expiry = store.signingExpiry else { return "期限不明。更新したら「今日更新した」を押してね" }
         return "期限 " + expiry.formatted(.dateTime.year(.twoDigits).month(.twoDigits).day(.twoDigits).hour(.twoDigits(amPM: .omitted)).minute(.twoDigits))
+    }
+    private var backupStatusText: String {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "yy/MM/dd"
+        var text: String
+        if let lastExport = store.lastExportDate {
+            text = "最後の書き出し \(formatter.string(from: lastExport))"
+        } else {
+            text = "まだ書き出していません"
+        }
+        if store.backupEnabled, let fireDate = store.backupFireDate() {
+            let fireFormatter = DateFormatter()
+            fireFormatter.dateFormat = "yy/MM/dd HH:mm"
+            text += "・次回 \(fireFormatter.string(from: fireDate))"
+        }
+        return text
+    }
+    private var backupTime: Binding<Date> {
+        Binding(
+            get: { Calendar.current.date(bySettingHour: store.backupHour, minute: store.backupMinute, second: 0, of: Date()) ?? Date() },
+            set: { date in
+                let parts = Calendar.current.dateComponents([.hour, .minute], from: date)
+                store.backupHour = parts.hour ?? 20; store.backupMinute = parts.minute ?? 0
+                onNotificationsChanged(false)
+            }
+        )
     }
     private var signingTime: Binding<Date> {
         Binding(
