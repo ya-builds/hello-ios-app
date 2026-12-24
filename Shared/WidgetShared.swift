@@ -262,6 +262,57 @@ enum SurfacePhotoKind: String, Codable, CaseIterable {
     var settingsKey: String { "surfacePhoto.\(rawValue).settings.v1" }
 }
 
+/// Last HealthKit step result checked by the iPhone app. Widgets and
+/// Watch complications only display this copy; they never query
+/// HealthKit themselves, so showing steps adds no background work.
+struct HealthStepsDisplaySnapshot: Codable, Equatable {
+    var enabled: Bool
+    /// "daily" or "weekly".
+    var mode: String
+    /// Steps in the current period, nil when unavailable.
+    var steps: Int?
+    /// Daily goal, or daily goal × 7 in weekly mode.
+    var target: Int?
+    var achieved: Bool
+    /// Start of day of the logical day (daily) or Monday (weekly)
+    /// this result belongs to.
+    var periodStartLogicalDay: Date?
+    var updatedAt: Date
+
+    var isWeekly: Bool { mode == "weekly" }
+    var remainingSteps: Int? {
+        guard let steps, let target else { return nil }
+        return max(0, target - steps)
+    }
+    var periodTitle: String { isWeekly ? "今週の歩数" : "今日の歩数" }
+
+    /// Whether this copy still describes the period containing
+    /// `date`, given the app's logical-day boundary. After rollover
+    /// the surfaces say the app needs opening instead of presenting
+    /// yesterday's steps as today's.
+    func isCurrent(at date: Date, dayBoundaryMinutes: Int) -> Bool {
+        guard enabled, let periodStartLogicalDay else { return false }
+        let logicalToday = Self.logicalDay(for: date, dayBoundaryMinutes: dayBoundaryMinutes)
+        let periodDays = isWeekly ? 7 : 1
+        guard let periodEnd = Calendar.current.date(
+            byAdding: .day, value: periodDays, to: periodStartLogicalDay) else { return false }
+        return logicalToday >= periodStartLogicalDay && logicalToday < periodEnd
+    }
+
+    static func logicalDay(for date: Date, dayBoundaryMinutes: Int) -> Date {
+        let shifted = date.addingTimeInterval(-TimeInterval(dayBoundaryMinutes * 60))
+        return Calendar.current.startOfDay(for: shifted)
+    }
+
+    /// Real moment the next logical day begins after `date`.
+    static func nextBoundary(after date: Date, dayBoundaryMinutes: Int) -> Date {
+        let logicalToday = logicalDay(for: date, dayBoundaryMinutes: dayBoundaryMinutes)
+        let nextLogicalDay = Calendar.current.date(byAdding: .day, value: 1, to: logicalToday)
+            ?? logicalToday.addingTimeInterval(86_400)
+        return nextLogicalDay.addingTimeInterval(TimeInterval(dayBoundaryMinutes * 60))
+    }
+}
+
 struct PhoneWidgetSnapshot: Codable, Equatable {
     var generatedAt: Date
     var dayBoundaryMinutes: Int
@@ -284,6 +335,8 @@ struct PhoneWidgetSnapshot: Codable, Equatable {
     var pointsBalance: Int
     /// Optional so snapshots saved by older versions still decode.
     var characterDisplayModeRaw: String? = nil
+    /// Optional so snapshots saved by older versions still decode.
+    var healthSteps: HealthStepsDisplaySnapshot? = nil
 
     func day(for date: Date) -> PhoneWidgetDay? {
         days.last { $0.validFrom <= date } ?? days.first

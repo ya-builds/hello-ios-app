@@ -1,4 +1,6 @@
+import PhotosUI
 import SwiftUI
+import UIKit
 
 // MARK: - Tag kind
 
@@ -11,6 +13,132 @@ enum TagKind: String, Codable, CaseIterable, Equatable {
         switch self {
         case .normal: return "通常"
         case .task: return "タスク"
+        }
+    }
+}
+
+
+// MARK: - Task photo store
+
+/// Compressed copies of photos attached to task definitions. The
+/// originals in the photo library are never modified. Files live in
+/// the app container under Application Support/TaskPhotos and are
+/// named with a fresh UUID on every change, so a changed photo never
+/// shows a stale cached image. Files no definition references any
+/// more (photo removed or changed, task or tag deleted, backup
+/// replaced) are pruned by the store after each save.
+enum TaskPhotoStore {
+    private static let cache = NSCache<NSString, UIImage>()
+    /// Files just written by the editor or an import, not yet
+    /// referenced by a saved definition. Pruning skips these so a
+    /// save that happens between writing the file and upserting the
+    /// definition cannot delete the new photo. Protection is
+    /// in-memory only: an orphan left by a killed app is pruned on
+    /// the next launch.
+    private static var protectedNames: Set<String> = []
+    private static let protectedLock = NSLock()
+
+    private static var directory: URL {
+        let base = FileManager.default.urls(for: .applicationSupportDirectory,
+                                            in: .userDomainMask)[0]
+        return base.appendingPathComponent("TaskPhotos", isDirectory: true)
+    }
+
+    private static func fileURL(_ fileName: String) -> URL {
+        directory.appendingPathComponent(fileName)
+    }
+
+    /// Shrinks a picked photo to at most 1200pt on the long side and
+    /// re-encodes it as JPEG, so a task photo stays small.
+    static func compressedData(from data: Data) -> Data? {
+        guard let image = UIImage(data: data) else { return nil }
+        return compressedData(from: image)
+    }
+
+    static func compressedData(from image: UIImage) -> Data? {
+        let maxSide: CGFloat = 1200
+        let longest = max(image.size.width, image.size.height)
+        guard longest > 0 else { return nil }
+        let scale = min(1, maxSide / longest)
+        let target = CGSize(width: max(1, image.size.width * scale),
+                            height: max(1, image.size.height * scale))
+        let renderer = UIGraphicsImageRenderer(size: target)
+        let resized = renderer.image { _ in
+            image.draw(in: CGRect(origin: .zero, size: target))
+        }
+        return resized.jpegData(compressionQuality: 0.72)
+    }
+
+    /// Saves compressed photo data under a new file name and returns
+    /// that name, or nil when the data is not a readable image or the
+    /// file could not be written.
+    static func save(data: Data) -> String? {
+        guard let compressed = compressedData(from: data) else { return nil }
+        let fileName = "\(UUID().uuidString).jpg"
+        do {
+            try FileManager.default.createDirectory(at: directory,
+                                                    withIntermediateDirectories: true)
+            try compressed.write(to: fileURL(fileName), options: .atomic)
+            protectedLock.lock()
+            protectedNames.insert(fileName)
+            protectedLock.unlock()
+            return fileName
+        } catch {
+            return nil
+        }
+    }
+
+    static func loadData(fileName: String?) -> Data? {
+        guard let fileName, !fileName.isEmpty else { return nil }
+        return try? Data(contentsOf: fileURL(fileName))
+    }
+
+    static func loadImage(fileName: String?) -> UIImage? {
+        guard let fileName, !fileName.isEmpty else { return nil }
+        if let cached = cache.object(forKey: fileName as NSString) {
+            return cached
+        }
+        guard let data = loadData(fileName: fileName),
+              let image = UIImage(data: data) else { return nil }
+        cache.setObject(image, forKey: fileName as NSString)
+        return image
+    }
+
+    /// Deletes every stored photo file that no task definition
+    /// references, so removed photos and deleted tasks do not leave
+    /// files behind.
+    static func pruneUnreferenced(referenced: Set<String>) {
+        protectedLock.lock()
+        protectedNames.subtract(referenced)
+        let keep = referenced.union(protectedNames)
+        protectedLock.unlock()
+        let files = (try? FileManager.default.contentsOfDirectory(
+            at: directory, includingPropertiesForKeys: nil)) ?? []
+        for file in files where !keep.contains(file.lastPathComponent) {
+            cache.removeObject(forKey: file.lastPathComponent as NSString)
+            try? FileManager.default.removeItem(at: file)
+        }
+    }
+}
+
+/// A task photo shown at a fixed size, cropped to fill.
+struct TaskPhotoView: View {
+    let fileName: String?
+    /// Nil stretches to the available width.
+    var width: CGFloat?
+    var height: CGFloat
+    var cornerRadius: CGFloat = 10
+
+    var body: some View {
+        if let image = TaskPhotoStore.loadImage(fileName: fileName) {
+            Image(uiImage: image)
+                .resizable()
+                .scaledToFill()
+                .frame(width: width, height: height)
+                .frame(maxWidth: width == nil ? .infinity : nil)
+                .clipped()
+                .clipShape(RoundedRectangle(cornerRadius: cornerRadius))
+                .accessibilityLabel("タスクの写真")
         }
     }
 }
@@ -179,6 +307,11 @@ struct TaskDefinition: Identifiable, Codable, Equatable {
     /// pending occurrence remained. Kept so skipped days are not
     /// backfilled after that pending occurrence is finished.
     var skippedScheduledDays: [Date]?
+    /// File name of the attached photo in TaskPhotoStore, if any.
+    /// Optional so definitions saved before photos existed (and old
+    /// backups) decode as having no photo. The photo belongs to the
+    /// definition, so every occurrence of a repeating task shows it.
+    var photoFileName: String?
 
     init(id: UUID = UUID(),
          tag: String,
@@ -198,7 +331,8 @@ struct TaskDefinition: Identifiable, Codable, Equatable {
          lastActualSeconds: Int? = nil,
          skipNextIfPendingExists: Bool? = true,
          originDefinitionID: UUID? = nil,
-         skippedScheduledDays: [Date]? = nil) {
+         skippedScheduledDays: [Date]? = nil,
+         photoFileName: String? = nil) {
         self.id = id
         self.tag = tag
         self.text = text
@@ -220,6 +354,7 @@ struct TaskDefinition: Identifiable, Codable, Equatable {
         self.skippedScheduledDays = skippedScheduledDays?.map {
             Calendar.current.startOfDay(for: $0)
         }
+        self.photoFileName = photoFileName
     }
 
     /// Existing definitions without the stored setting default to on.
@@ -354,6 +489,7 @@ final class TaskStore: ObservableObject {
     init() {
         loadFromDefaults()
         generateOccurrences()
+        prunePhotoFiles()
     }
 
     var dayBoundary: DayBoundary { DayBoundary(minutes: dayBoundaryMinutes) }
@@ -370,6 +506,15 @@ final class TaskStore: ObservableObject {
 
     private func save() {
         Self.saveState(State(tagKinds: tagKinds, definitions: definitions, occurrences: occurrences))
+        prunePhotoFiles()
+    }
+
+    /// Removes photo files no definition references any more (photo
+    /// changed or removed, task or tag deleted, backup replaced).
+    private func prunePhotoFiles() {
+        TaskPhotoStore.pruneUnreferenced(
+            referenced: Set(definitions.compactMap(\.photoFileName))
+        )
     }
 
     private nonisolated static func loadState() -> State {
@@ -448,16 +593,173 @@ final class TaskStore: ObservableObject {
         return true
     }
 
+    enum ShortcutTaskAddResult: Equatable {
+        case added(tag: String)
+        case alreadyExists(tag: String)
+    }
+
+    /// Adds a one-off task for the logical today directly to the stored
+    /// state, so a Shortcut / Siri intent works while the app is not
+    /// running. The destination is the first task tag in category order;
+    /// when no task tag exists, one is created the same way the app's
+    /// default task tag is. Repeating the same add while an identical
+    /// one-off task for today is still pending does not create a second
+    /// copy, and the deterministic definition ID also keeps a retried
+    /// intent from appending the task twice.
+    nonisolated static func addShortcutTask(title: String, at date: Date = Date()) -> ShortcutTaskAddResult? {
+        let text = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return nil }
+
+        let defaults = UserDefaults.standard
+        let categoriesKey = "pocketLink.categories.v1"
+        var categories = defaults.stringArray(forKey: categoriesKey) ?? []
+        if categories.isEmpty {
+            categories = ["勉強", "ゲーム", "ナレッジ", "タスク"]
+        }
+
+        var state = loadState()
+        var createdTag = false
+        let tag: String
+        if let existing = categories.first(where: { state.tagKinds[$0] == .task }) {
+            tag = existing
+        } else {
+            var name = "タスク"
+            if categories.contains(name) { name = "やること" }
+            var suffix = 2
+            while categories.contains(name) {
+                name = "タスク\(suffix)"
+                suffix += 1
+            }
+            tag = name
+            categories.insert(name, at: 0)
+            defaults.set(categories, forKey: categoriesKey)
+            state.tagKinds[name] = .task
+            defaults.set(true, forKey: "pocketLink.defaultTaskTagEnsured")
+            // Keep the tag bar order in step: the new task tag goes
+            // right after 「すべて」, matching the in-app default.
+            let orderKey = "pocketLink.tagDisplayOrder"
+            if let raw = defaults.string(forKey: orderKey),
+               let data = raw.data(using: .utf8),
+               var order = try? JSONDecoder().decode([String].self, from: data) {
+                order.removeAll { $0 == name }
+                let insertIndex = (order.firstIndex(of: "すべて") ?? -1) + 1
+                order.insert(name, at: min(insertIndex, order.count))
+                if let encoded = try? JSONEncoder().encode(order),
+                   let text = String(data: encoded, encoding: .utf8) {
+                    defaults.set(text, forKey: orderKey)
+                }
+            }
+            createdTag = true
+        }
+
+        let calendar = Calendar.current
+        let logicalToday = DayBoundary.current.logicalDate(for: date)
+        let matching = state.definitions.filter { definition in
+            definition.tag == tag
+                && definition.text == text
+                && definition.repeatKind == .once
+                && calendar.startOfDay(for: definition.startDay) == logicalToday
+        }
+        let matchingIDs = Set(matching.map(\.id))
+        let hasPendingToday = state.occurrences.contains { occurrence in
+            matchingIDs.contains(occurrence.definitionID)
+                && occurrence.status == .pending
+                && calendar.startOfDay(for: occurrence.scheduledDay) == logicalToday
+        }
+        if hasPendingToday {
+            if createdTag { saveState(state) }
+            return .alreadyExists(tag: tag)
+        }
+
+        // A completed / skipped copy from earlier today does not block
+        // adding the task again; the suffix keeps that new copy's ID
+        // deterministic as well.
+        var suffix = matching.count
+        var definitionID = shortcutTaskID(tag: tag, text: text, day: logicalToday, suffix: suffix)
+        while state.definitions.contains(where: { $0.id == definitionID }) {
+            suffix += 1
+            definitionID = shortcutTaskID(tag: tag, text: text, day: logicalToday, suffix: suffix)
+        }
+        let definition = TaskDefinition(
+            id: definitionID,
+            tag: tag,
+            text: text,
+            hour: 9,
+            minute: 0,
+            repeatKind: .once,
+            startDay: logicalToday,
+            endDay: logicalToday,
+            createdAt: date
+        )
+        state.definitions.append(definition)
+        state.occurrences.append(
+            TaskOccurrence(definitionID: definitionID, scheduledDay: logicalToday)
+        )
+        saveState(state)
+        return .added(tag: tag)
+    }
+
+    /// Stable UUID for a shortcut-added task, derived from its tag,
+    /// title, logical day and copy number (FNV-1a, two seeds).
+    private nonisolated static func shortcutTaskID(tag: String, text: String, day: Date, suffix: Int) -> UUID {
+        let key = "\(tag)\u{1}\(text)\u{1}\(Int(day.timeIntervalSince1970))\u{1}\(suffix)"
+        let bytes = Array(key.utf8)
+        func hash(seed: UInt64, reversed: Bool) -> UInt64 {
+            var value = seed
+            for byte in (reversed ? Array(bytes.reversed()) : bytes) {
+                value ^= UInt64(byte)
+                value &*= 0x100000001b3
+            }
+            return value
+        }
+        let high = hash(seed: 0xcbf29ce484222325, reversed: false)
+        let low = hash(seed: 0x84222325cbf29ce4, reversed: true)
+        var uuidBytes: [UInt8] = []
+        for value in [high, low] {
+            for shift in stride(from: 56, through: 0, by: -8) {
+                uuidBytes.append(UInt8((value >> UInt64(shift)) & 0xff))
+            }
+        }
+        uuidBytes[6] = (uuidBytes[6] & 0x0f) | 0x50
+        uuidBytes[8] = (uuidBytes[8] & 0x3f) | 0x80
+        return UUID(uuid: (
+            uuidBytes[0], uuidBytes[1], uuidBytes[2], uuidBytes[3],
+            uuidBytes[4], uuidBytes[5], uuidBytes[6], uuidBytes[7],
+            uuidBytes[8], uuidBytes[9], uuidBytes[10], uuidBytes[11],
+            uuidBytes[12], uuidBytes[13], uuidBytes[14], uuidBytes[15]
+        ))
+    }
 
     // MARK: Backup
 
     func exportBackup() -> TaskBackup {
-        TaskBackup(
+        // Photo files themselves are not in the definition, so the
+        // compressed image data travels with the backup keyed by
+        // definition ID.
+        var photoData: [String: Data] = [:]
+        for definition in definitions {
+            if let data = TaskPhotoStore.loadData(fileName: definition.photoFileName) {
+                photoData[definition.id.uuidString] = data
+            }
+        }
+        return TaskBackup(
             tagKinds: tagKinds,
             definitions: definitions,
             occurrences: occurrences,
-            dayBoundaryMinutes: dayBoundaryMinutes
+            dayBoundaryMinutes: dayBoundaryMinutes,
+            photoDataByDefinitionID: photoData.isEmpty ? nil : photoData
         )
+    }
+
+    /// Writes an imported photo to a fresh file and returns its name.
+    /// Old backups carry no photo data, so their definitions simply
+    /// end up with no photo.
+    private func importedPhotoFileName(for definition: TaskDefinition,
+                                       in backup: TaskBackup) -> String? {
+        guard let data = backup.photoDataByDefinitionID?[definition.id.uuidString] else {
+            return nil
+        }
+        return TaskPhotoStore.save(data: data)
     }
 
     /// Imports task definitions and occurrences. In add mode every
@@ -469,7 +771,11 @@ final class TaskStore: ObservableObject {
     func importBackup(_ backup: TaskBackup, replace: Bool) {
         if replace {
             tagKinds = backup.tagKinds
-            definitions = backup.definitions
+            definitions = backup.definitions.map { definition in
+                var copy = definition
+                copy.photoFileName = importedPhotoFileName(for: definition, in: backup)
+                return copy
+            }
             occurrences = backup.occurrences
             dayBoundaryMinutes = DayBoundary.normalised(backup.dayBoundaryMinutes)
             UserDefaults.standard.set(dayBoundaryMinutes, forKey: DayBoundary.defaultsKey)
@@ -486,6 +792,7 @@ final class TaskStore: ObservableObject {
                 copy.originDefinitionID = definition.originDefinitionID.map {
                     definitionIDMap[$0] ?? $0
                 }
+                copy.photoFileName = importedPhotoFileName(for: definition, in: backup)
                 definitions.append(copy)
                 if !copy.tag.isEmpty {
                     tagKinds[copy.tag] = .task
@@ -952,7 +1259,8 @@ final class TaskStore: ObservableObject {
             isEnabled: true,
             estimateMinutes: remainingMinutes,
             skipNextIfPendingExists: true,
-            originDefinitionID: definition.repeatOriginID
+            originDefinitionID: definition.repeatOriginID,
+            photoFileName: definition.photoFileName
         )
         state.definitions.append(remainingDefinition)
         state.occurrences.append(TaskOccurrence(
@@ -1073,7 +1381,12 @@ struct TaskRow: View {
 
     var body: some View {
         HStack(spacing: 12) {
-            if !isSimple {
+            if card.definition.photoFileName != nil {
+                TaskPhotoView(fileName: card.definition.photoFileName,
+                              width: isSimple ? 32 : 42,
+                              height: isSimple ? 32 : 42,
+                              cornerRadius: 10)
+            } else if !isSimple {
                 Image(systemName: "checklist")
                     .font(.title3)
                     .foregroundStyle(.teal)
@@ -1196,6 +1509,10 @@ struct TaskCard: View {
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(.tertiary)
             }
+            if card.definition.photoFileName != nil {
+                TaskPhotoView(fileName: card.definition.photoFileName,
+                              width: nil, height: 84, cornerRadius: 12)
+            }
             Text(card.definition.text)
                 .font(.headline)
                 .strikethrough(card.isCompleted)
@@ -1261,6 +1578,12 @@ struct TaskDefinitionEditView: View {
     @State private var estimateText: String
     @State private var scheduledDateTime: Date
     @State private var showsDeleteConfirmation = false
+    /// Draft photo (already compressed). Written to TaskPhotoStore
+    /// only when saving, so cancelling changes nothing.
+    @State private var photoData: Data?
+    @State private var photoChanged = false
+    @State private var pickerItem: PhotosPickerItem?
+    @State private var photoMessage: String?
 
     init(definition: TaskDefinition?,
          taskTags: [String],
@@ -1313,6 +1636,9 @@ struct TaskDefinitionEditView: View {
             hour: definition?.hour ?? 9,
             minute: definition?.minute ?? 0
         ))
+        _photoData = State(initialValue: TaskPhotoStore.loadData(
+            fileName: definition?.photoFileName
+        ))
     }
 
     private var tagName: String {
@@ -1350,6 +1676,50 @@ struct TaskDefinitionEditView: View {
                     TextField("文言", text: $text)
                     TextField("メモ（任意）", text: $memo, axis: .vertical)
                         .lineLimit(1...3)
+                }
+                Section("写真") {
+                    if let photoData, let image = UIImage(data: photoData) {
+                        Image(uiImage: image)
+                            .resizable()
+                            .scaledToFill()
+                            .frame(height: 180)
+                            .frame(maxWidth: .infinity)
+                            .clipped()
+                            .clipShape(RoundedRectangle(cornerRadius: 12))
+                            .listRowInsets(EdgeInsets())
+                    }
+                    PhotosPicker(selection: $pickerItem, matching: .images) {
+                        Label(photoData == nil ? "写真を選ぶ" : "写真を変える",
+                              systemImage: "photo")
+                    }
+                    .onChange(of: pickerItem) { _, item in
+                        guard let item else { return }
+                        Task {
+                            if let data = try? await item.loadTransferable(type: Data.self),
+                               let compressed = TaskPhotoStore.compressedData(from: data) {
+                                photoData = compressed
+                                photoChanged = true
+                                photoMessage = nil
+                            } else {
+                                photoMessage = "写真を読み込めませんでした。"
+                            }
+                            pickerItem = nil
+                        }
+                    }
+                    if photoData != nil {
+                        Button(role: .destructive) {
+                            photoData = nil
+                            photoChanged = true
+                            photoMessage = nil
+                        } label: {
+                            Label("写真を外す", systemImage: "trash")
+                        }
+                    }
+                    if let photoMessage {
+                        Text(photoMessage)
+                            .font(.caption)
+                            .foregroundStyle(.red)
+                    }
                 }
                 Section("タグ") {
                     if tagOptions.isEmpty {
@@ -1484,6 +1854,18 @@ struct TaskDefinitionEditView: View {
 
     private func save() {
         guard validationMessage == nil else { return }
+        var photoFileName = definition?.photoFileName
+        if photoChanged {
+            if let photoData {
+                guard let savedName = TaskPhotoStore.save(data: photoData) else {
+                    photoMessage = "写真を保存できませんでした。"
+                    return
+                }
+                photoFileName = savedName
+            } else {
+                photoFileName = nil
+            }
+        }
         let calendar = Calendar.current
         let isOnce = repeatKind == .once
         let savedStartDay = isOnce
@@ -1511,7 +1893,8 @@ struct TaskDefinitionEditView: View {
             lastActualSeconds: definition?.lastActualSeconds,
             skipNextIfPendingExists: skipNextIfPendingExists,
             originDefinitionID: definition?.originDefinitionID,
-            skippedScheduledDays: definition?.skippedScheduledDays
+            skippedScheduledDays: definition?.skippedScheduledDays,
+            photoFileName: photoFileName
         )
         onSave(saved)
         dismiss()
@@ -1544,6 +1927,13 @@ struct TaskOccurrenceEditView: View {
     var body: some View {
         NavigationStack {
             Form {
+                if card.definition.photoFileName != nil {
+                    Section {
+                        TaskPhotoView(fileName: card.definition.photoFileName,
+                                      width: nil, height: 220, cornerRadius: 16)
+                            .listRowInsets(EdgeInsets())
+                    }
+                }
                 Section {
                     Text(card.definition.text)
                         .font(.body.weight(.semibold))

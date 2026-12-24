@@ -54,12 +54,14 @@ final class WatchStore: NSObject, ObservableObject {
     @Published private(set) var snapshot: WatchSnapshot?
     @Published private(set) var actedEntryIDs: Set<String> = []
     @Published private(set) var startedEntryIDs: Set<String> = []
+    @Published private(set) var pausedEntryIDs: Set<String> = []
 
     override init() {
         super.init()
         snapshot = WatchSharedStore.loadSnapshot()
         actedEntryIDs = Set(WatchSharedStore.loadActedEntries().keys)
         startedEntryIDs = Set(WatchSharedStore.loadStartedEntries().keys)
+        pausedEntryIDs = Set(WatchSharedStore.loadPausedEntries().keys)
         if WCSession.isSupported() {
             let session = WCSession.default
             session.delegate = self
@@ -76,8 +78,77 @@ final class WatchStore: NSObject, ObservableObject {
 
     var remainingCount: Int { visibleEntries.count }
 
+    /// Task-only list for the task complication. The snapshot is
+    /// already limited to the Watch display scope by the iPhone.
+    var visibleTaskEntries: [WatchEntry] {
+        visibleEntries.filter { $0.kind == "task" }
+    }
+
+    func entry(id: String) -> WatchEntry? {
+        // Search the whole snapshot, not only visible entries, so a
+        // detail screen does not vanish the moment done/skip hides
+        // its entry locally.
+        snapshot?.entries.first { $0.id == id }
+    }
+
+    var pomodoro: WatchPomodoroSnapshot? { snapshot?.pomodoro }
+
+    /// Sends a Pomodoro action to the iPhone. The local copy is
+    /// updated optimistically so the Watch and its complication react
+    /// immediately; the next iPhone snapshot is authoritative and
+    /// replaces it. Delivery uses the same message + queued transfer
+    /// pair as entry actions, and the iPhone drops duplicates by the
+    /// action ID.
+    func sendPomodoro(action: String) {
+        guard var current = snapshot, let pomodoro = current.pomodoro else { return }
+        let now = Date()
+        var state = pomodoro.state.effective(at: now)
+        let baseUpdatedAt = state.updatedAt
+        switch action {
+        case "startFocus":
+            guard state.phase == .idle || state.phase == .awaitingFocus else { return }
+            state.startFocus(settings: pomodoro.settings, at: now)
+        case "startBreak":
+            guard state.phase == .awaitingBreak else { return }
+            state.startBreak(settings: pomodoro.settings, at: now)
+        case "pause":
+            guard state.phase.isRunningPhase, !state.isPaused else { return }
+            state.pause(at: now)
+        case "resume":
+            guard state.phase.isRunningPhase, state.isPaused else { return }
+            state.resume(at: now)
+        case "end":
+            guard state.phase != .idle else { return }
+            state.end(at: now)
+        default:
+            return
+        }
+        current.pomodoro = WatchPomodoroSnapshot(state: state,
+                                                 settings: pomodoro.settings)
+        current.generatedAt = now
+        snapshot = current
+        WatchSharedStore.saveSnapshot(current)
+        WidgetCenter.shared.reloadAllTimelines()
+
+        let watchAction = WatchAction(id: UUID(),
+                                      entryID: "pomodoro",
+                                      action: action,
+                                      createdAt: now,
+                                      basePomodoroUpdatedAt: baseUpdatedAt)
+        guard WCSession.isSupported(),
+              let payload = WatchPayload.encodeAction(watchAction) else { return }
+        let session = WCSession.default
+        guard session.activationState == .activated else { return }
+        session.transferUserInfo(payload)
+        if session.isReachable {
+            session.sendMessage(payload, replyHandler: nil, errorHandler: nil)
+        }
+    }
+
     func isStarted(_ entry: WatchEntry) -> Bool {
-        entry.startedAt != nil || startedEntryIDs.contains(entry.id)
+        if startedEntryIDs.contains(entry.id) { return true }
+        if pausedEntryIDs.contains(entry.id) { return false }
+        return entry.startedAt != nil
     }
 
     func requestSnapshot() {
@@ -97,6 +168,15 @@ final class WatchStore: NSObject, ObservableObject {
         if action == "start" {
             WatchSharedStore.markStarted(entryID: entry.id, at: watchAction.createdAt)
             startedEntryIDs.insert(entry.id)
+            pausedEntryIDs.remove(entry.id)
+        } else if action == "pause" {
+            // Pausing does not finish the task: the iPhone completes
+            // this occurrence and creates a remaining task, which
+            // arrives with the next snapshot. Keep the entry visible
+            // meanwhile, just no longer shown as started.
+            WatchSharedStore.markPaused(entryID: entry.id, at: watchAction.createdAt)
+            startedEntryIDs.remove(entry.id)
+            pausedEntryIDs.insert(entry.id)
         } else {
             WatchSharedStore.markActed(entryID: entry.id, at: watchAction.createdAt)
             actedEntryIDs.insert(entry.id)
@@ -122,6 +202,7 @@ final class WatchStore: NSObject, ObservableObject {
         WatchSharedStore.saveSnapshot(received)
         actedEntryIDs = Set(WatchSharedStore.loadActedEntries().keys)
         startedEntryIDs = Set(WatchSharedStore.loadStartedEntries().keys)
+        pausedEntryIDs = Set(WatchSharedStore.loadPausedEntries().keys)
         WidgetCenter.shared.reloadAllTimelines()
     }
 }
@@ -156,11 +237,19 @@ extension WatchStore: WCSessionDelegate {
     }
 }
 
+enum WatchRoute: Hashable {
+    case tasks
+    case pomodoro
+    case steps
+    case entry(String)
+}
+
 struct WatchContentView: View {
     @EnvironmentObject private var store: WatchStore
+    @State private var path: [WatchRoute] = []
 
     var body: some View {
-        NavigationStack {
+        NavigationStack(path: $path) {
             Group {
                 if store.snapshot == nil {
                     VStack(spacing: 8) {
@@ -172,40 +261,34 @@ struct WatchContentView: View {
                     }
                     .padding()
                 } else if store.visibleEntries.isEmpty {
-                    VStack(spacing: 8) {
-                        Image(systemName: "checkmark.circle.fill")
-                            .font(.title2)
-                            .foregroundStyle(.green)
-                        Text("残りはありません")
-                            .font(.footnote)
+                    List {
+                        Section {
+                            NavigationLink(value: WatchRoute.pomodoro) {
+                                WatchPomodoroRow()
+                            }
+                            NavigationLink(value: WatchRoute.steps) {
+                                WatchHealthStepsRow()
+                            }
+                        }
+                        Section {
+                            Label("残りはありません", systemImage: "checkmark.circle.fill")
+                                .foregroundStyle(.green)
+                        }
                     }
-                    .padding()
                 } else {
                     List {
                         Section {
+                            NavigationLink(value: WatchRoute.pomodoro) {
+                                WatchPomodoroRow()
+                            }
+                            NavigationLink(value: WatchRoute.steps) {
+                                WatchHealthStepsRow()
+                            }
+                        }
+                        Section {
                             ForEach(store.visibleEntries) { entry in
-                                NavigationLink {
-                                    WatchEntryDetailView(entry: entry)
-                                } label: {
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        Text(entry.title)
-                                            .lineLimit(2)
-                                        if store.isStarted(entry) {
-                                            Text("開始中")
-                                                .font(.caption2.weight(.bold))
-                                                .foregroundStyle(.teal)
-                                        } else if let start = entry.startTimeText {
-                                            Text(start)
-                                                .font(.caption2)
-                                                .foregroundStyle(.secondary)
-                                                .lineLimit(1)
-                                        } else if !entry.tag.isEmpty {
-                                            Text(entry.tag)
-                                                .font(.caption2)
-                                                .foregroundStyle(.secondary)
-                                                .lineLimit(1)
-                                        }
-                                    }
+                                NavigationLink(value: WatchRoute.entry(entry.id)) {
+                                    WatchEntryRow(entry: entry)
                                 }
                             }
                         } header: {
@@ -215,9 +298,111 @@ struct WatchContentView: View {
                 }
             }
             .navigationTitle("毎日ちょっとずつ")
+            .navigationDestination(for: WatchRoute.self) { route in
+                switch route {
+                case .tasks:
+                    WatchTaskListView()
+                case .pomodoro:
+                    WatchPomodoroView()
+                case .steps:
+                    WatchHealthStepsView()
+                case .entry(let id):
+                    if let entry = store.entry(id: id) {
+                        WatchEntryDetailView(entry: entry)
+                    } else {
+                        Label("残りはありません", systemImage: "checkmark.circle.fill")
+                            .foregroundStyle(.green)
+                    }
+                }
+            }
+            .onOpenURL { url in
+                guard url.scheme == "mainichi-chotto" else { return }
+                switch url.host {
+                case "tasks":
+                    // Task complication: straight to the task-only list.
+                    path = [.tasks]
+                case "pomodoro":
+                    path = [.pomodoro]
+                case "steps":
+                    path = [.steps]
+                default:
+                    path = []
+                }
+            }
             .onAppear {
                 store.requestSnapshot()
             }
+        }
+    }
+}
+
+/// One row of the Watch list, shared by the full list and the
+/// task-only list opened from the task complication.
+struct WatchEntryRow: View {
+    @EnvironmentObject private var store: WatchStore
+    let entry: WatchEntry
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(entry.title)
+                .lineLimit(2)
+            if store.isStarted(entry) {
+                Text("開始中")
+                    .font(.caption2.weight(.bold))
+                    .foregroundStyle(.teal)
+            } else if let start = entry.startTimeText {
+                Text(start)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            } else if !entry.tag.isEmpty {
+                Text(entry.tag)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+        }
+    }
+}
+
+/// Task-only list opened by tapping the task complication. The
+/// normal Watch list still shows sites and tasks together.
+struct WatchTaskListView: View {
+    @EnvironmentObject private var store: WatchStore
+
+    var body: some View {
+        Group {
+            if store.snapshot == nil {
+                VStack(spacing: 8) {
+                    Image(systemName: "iphone")
+                        .font(.title2)
+                    Text("iPhoneでアプリを開いてください")
+                        .font(.footnote)
+                        .multilineTextAlignment(.center)
+                }
+                .padding()
+            } else if store.visibleTaskEntries.isEmpty {
+                List {
+                    Label("タスクはおしまい", systemImage: "checkmark.circle.fill")
+                        .foregroundStyle(.green)
+                }
+            } else {
+                List {
+                    Section {
+                        ForEach(store.visibleTaskEntries) { entry in
+                            NavigationLink(value: WatchRoute.entry(entry.id)) {
+                                WatchEntryRow(entry: entry)
+                            }
+                        }
+                    } header: {
+                        Text("タスク残り\(store.visibleTaskEntries.count)件")
+                    }
+                }
+            }
+        }
+        .navigationTitle("タスク")
+        .onAppear {
+            store.requestSnapshot()
         }
     }
 }
@@ -291,3 +476,280 @@ struct WatchEntryDetailView: View {
         .navigationTitle(entry.tag.isEmpty ? "残り" : entry.tag)
     }
 }
+
+
+/// One-line Pomodoro summary shown at the top of the Watch list.
+struct WatchPomodoroRow: View {
+    @EnvironmentObject private var store: WatchStore
+
+    var body: some View {
+        TimelineView(.periodic(from: .now, by: 1)) { context in
+            HStack(spacing: 6) {
+                Image(systemName: "timer")
+                    .foregroundStyle(.teal)
+                if let pomodoro = store.pomodoro {
+                    let state = pomodoro.state.effective(at: context.date)
+                    Text(state.isPaused ? "\(state.phase.label)・一時停止中" : state.phase.label)
+                        .lineLimit(1)
+                    Spacer()
+                    WatchPomodoroTimeText(pomodoro: pomodoro, now: context.date)
+                        .font(.body.weight(.semibold))
+                        .monospacedDigit()
+                } else {
+                    Text("ポモドーロ")
+                    Spacer()
+                    Text("同期待ち")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+            }
+        }
+    }
+}
+
+struct WatchPomodoroTimeText: View {
+    let pomodoro: WatchPomodoroSnapshot
+    var now: Date = Date()
+
+    var body: some View {
+        let state = pomodoro.state.effective(at: now)
+        if state.phase.isRunningPhase, !state.isPaused, let endsAt = state.endsAt {
+            Text(timerInterval: now...max(now, endsAt), countsDown: true)
+        } else if state.phase.isRunningPhase {
+            Text(PomodoroStore.formatRemaining(state.remainingSeconds(at: now)))
+        } else if state.phase == .idle {
+            Text(PomodoroStore.formatRemaining(pomodoro.settings.focusMinutes * 60))
+        } else {
+            Text("0:00")
+        }
+    }
+}
+
+struct WatchPomodoroView: View {
+    @EnvironmentObject private var store: WatchStore
+
+    var body: some View {
+        ScrollView {
+            VStack(spacing: 10) {
+                if let pomodoro = store.pomodoro {
+                    TimelineView(.periodic(from: .now, by: 1)) { context in
+                        let state = pomodoro.state.effective(at: context.date)
+                        VStack(spacing: 10) {
+                            Text(state.isPaused ? "\(state.phase.label)・一時停止中" : state.phase.label)
+                                .font(.headline)
+                                .foregroundStyle(.teal)
+                            WatchPomodoroTimeText(pomodoro: pomodoro, now: context.date)
+                                .font(.system(size: 40, weight: .bold, design: .rounded))
+                                .monospacedDigit()
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.7)
+                            if state.completedFocusCount > 0, state.phase != .idle {
+                                Text("\(state.completedFocusCount)回終わり")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                            }
+                            actionButtons(for: state)
+                        }
+                    }
+                } else {
+                    Image(systemName: "timer")
+                        .font(.title2)
+                        .foregroundStyle(.teal)
+                    Text("iPhoneでアプリを開くと同期します")
+                        .font(.footnote)
+                        .multilineTextAlignment(.center)
+                }
+            }
+            .padding(.horizontal, 4)
+        }
+        .navigationTitle("ポモドーロ")
+        .onAppear {
+            store.requestSnapshot()
+        }
+    }
+
+    @ViewBuilder
+    private func actionButtons(for state: PomodoroState) -> some View {
+        switch state.phase {
+        case .idle:
+            Button {
+                store.sendPomodoro(action: "startFocus")
+            } label: {
+                Label("始める", systemImage: "play.fill")
+                    .frame(maxWidth: .infinity)
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(.teal)
+        case .focus, .breakTime, .longBreak:
+            if state.isPaused {
+                Button {
+                    store.sendPomodoro(action: "resume")
+                } label: {
+                    Label("再開", systemImage: "play.fill")
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(.teal)
+            } else {
+                Button {
+                    store.sendPomodoro(action: "pause")
+                } label: {
+                    Label("一時停止", systemImage: "pause.fill")
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.bordered)
+                .tint(.orange)
+            }
+            Button(role: .destructive) {
+                store.sendPomodoro(action: "end")
+            } label: {
+                Label("終わる", systemImage: "stop.fill")
+                    .frame(maxWidth: .infinity)
+            }
+            .buttonStyle(.bordered)
+        case .awaitingBreak:
+            Button {
+                store.sendPomodoro(action: "startBreak")
+            } label: {
+                Label("休憩する", systemImage: "cup.and.saucer.fill")
+                    .frame(maxWidth: .infinity)
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(.teal)
+            Button(role: .destructive) {
+                store.sendPomodoro(action: "end")
+            } label: {
+                Label("終わる", systemImage: "stop.fill")
+                    .frame(maxWidth: .infinity)
+            }
+            .buttonStyle(.bordered)
+        case .awaitingFocus:
+            Button {
+                store.sendPomodoro(action: "startFocus")
+            } label: {
+                Label("始める", systemImage: "play.fill")
+                    .frame(maxWidth: .infinity)
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(.teal)
+            Button(role: .destructive) {
+                store.sendPomodoro(action: "end")
+            } label: {
+                Label("終わる", systemImage: "stop.fill")
+                    .frame(maxWidth: .infinity)
+            }
+            .buttonStyle(.bordered)
+        }
+    }
+}
+
+/// Steps row shown under Pomodoro in the Watch list. Display only:
+/// the iPhone app reads HealthKit and publishes this copy, so the
+/// Watch adds no HealthKit monitoring of its own.
+struct WatchHealthStepsRow: View {
+    @EnvironmentObject private var store: WatchStore
+
+    var body: some View {
+        let health = store.snapshot?.healthSteps
+        let boundary = store.snapshot?.dayBoundaryMinutes ?? 0
+        let isCurrent = health?.isCurrent(at: Date(), dayBoundaryMinutes: boundary) ?? false
+        HStack(spacing: 6) {
+            Image(systemName: "figure.walk")
+                .foregroundStyle(.green)
+            Text(health?.periodTitle ?? "今日の歩数")
+                .lineLimit(1)
+            Spacer()
+            if let health, health.enabled, isCurrent, let steps = health.steps {
+                Text("\(steps.formatted())歩")
+                    .font(.body.weight(.semibold))
+                    .monospacedDigit()
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.75)
+            } else if health?.enabled == true, !isCurrent {
+                Text("更新待ち")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            } else {
+                Text("連携オフ")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+        }
+    }
+}
+
+struct WatchHealthStepsView: View {
+    @EnvironmentObject private var store: WatchStore
+
+    var body: some View {
+        ScrollView {
+            VStack(spacing: 8) {
+                if let health = store.snapshot?.healthSteps {
+                    let boundary = store.snapshot?.dayBoundaryMinutes ?? 0
+                    let isCurrent = health.isCurrent(at: Date(), dayBoundaryMinutes: boundary)
+                    Image(systemName: health.achieved && isCurrent
+                          ? "checkmark.circle.fill" : "figure.walk")
+                        .font(.title2)
+                        .foregroundStyle(.green)
+                    Text(health.periodTitle)
+                        .font(.headline)
+                    if !health.enabled {
+                        Text("ヘルスケア連携はオフです")
+                            .font(.footnote)
+                            .multilineTextAlignment(.center)
+                        Text("iPhoneの設定→動作→ヘルスケアでオンにできます")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .multilineTextAlignment(.center)
+                    } else if !isCurrent {
+                        Text("アプリを開いて更新")
+                            .font(.footnote.weight(.semibold))
+                            .multilineTextAlignment(.center)
+                        Text("朝にiPhoneアプリを開くと、前日分も確認してポイントを付けます")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .multilineTextAlignment(.center)
+                    } else if let steps = health.steps, let target = health.target {
+                        Text("\(steps.formatted())歩")
+                            .font(.system(size: 34, weight: .bold, design: .rounded))
+                            .monospacedDigit()
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.7)
+                        ProgressView(value: min(1, Double(steps) / Double(max(target, 1))))
+                            .tint(.green)
+                        if health.achieved {
+                            Text("目標\(target.formatted())歩・達成済み")
+                                .font(.footnote.weight(.semibold))
+                                .foregroundStyle(.green)
+                                .multilineTextAlignment(.center)
+                        } else if let remaining = health.remainingSteps {
+                            Text("目標\(target.formatted())歩・あと\(remaining.formatted())歩")
+                                .font(.footnote)
+                                .multilineTextAlignment(.center)
+                        }
+                        Text("\(health.updatedAt.formatted(date: .omitted, time: .shortened))更新")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        Text("歩数を取得できません")
+                            .font(.footnote)
+                            .multilineTextAlignment(.center)
+                    }
+                } else {
+                    Image(systemName: "figure.walk")
+                        .font(.title2)
+                        .foregroundStyle(.green)
+                    Text("iPhoneでアプリを開くと同期します")
+                        .font(.footnote)
+                        .multilineTextAlignment(.center)
+                }
+            }
+            .padding(.horizontal, 4)
+        }
+        .navigationTitle("歩数")
+        .onAppear {
+            store.requestSnapshot()
+        }
+    }
+}
+

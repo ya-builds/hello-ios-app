@@ -731,6 +731,9 @@ struct AppearanceBackup: Codable {
     var showProgressBar: Bool
     /// Optional so older backup files still decode; missing means show.
     var showTodayDecorations: Bool?
+    /// Praise bubble when something is marked done. Optional so
+    /// older backup files still decode; missing means on.
+    var showDonePraise: Bool?
     var seenUnlockIDs: String
     var unseenUnlockIDs: String
     var customBackgroundEnabled: Bool
@@ -765,6 +768,12 @@ struct BehaviorBackup: Codable {
     var wifiPrefetch: Bool
     /// Pomodoro settings. Optional so older backups still decode.
     var pomodoro: PomodoroSettings? = nil
+    /// HealthKit step goal. Optional so older backups still decode;
+    /// missing means the integration is off.
+    var health: HealthStepsState? = nil
+    /// Weather tasks (umbrella / coat). Optional so older backups
+    /// still decode; missing means the feature is off.
+    var weather: WeatherTaskState? = nil
 }
 
 struct TaskBackup: Codable {
@@ -772,6 +781,9 @@ struct TaskBackup: Codable {
     var definitions: [TaskDefinition]
     var occurrences: [TaskOccurrence]
     var dayBoundaryMinutes: Int
+    /// Compressed task photo data keyed by definition ID. Optional
+    /// so older backup files still decode; missing means no photos.
+    var photoDataByDefinitionID: [String: Data]? = nil
 }
 
 struct NotificationBackup: Codable {
@@ -922,11 +934,14 @@ struct ContentView: View {
     @StateObject private var notificationStore = RemainingNotificationStore()
     @StateObject private var taskStore = TaskStore()
     @StateObject private var rewardPoints = RewardPointsStore()
+    @StateObject private var healthSteps = HealthStepsStore()
+    @StateObject private var weatherTasks = WeatherTaskStore()
     @State private var notificationRefreshTask: Task<Void, Never>?
     @ObservedObject private var novelStore = NovelStore.shared
     @State private var showingReminders = false
     /// Which behavior-settings heading is open (nil = all closed).
     @State private var expandedBehaviorSection: String?
+    @State private var pendingHealthSettingsExpansion = false
     @AppStorage("pocketLink.displayMode") private var displayModeRaw = DisplayMode.list.rawValue
     @State private var searchText = ""
     @FocusState private var searchFocused: Bool
@@ -986,6 +1001,7 @@ struct ContentView: View {
     @AppStorage("pocketLink.showDoneProgress") private var showDoneProgress = true
     @AppStorage("pocketLink.showProgressBar") private var showProgressBar = true
     @AppStorage("pocketLink.showTodayDecorations") private var showTodayDecorations = true
+    @AppStorage("pocketLink.showDonePraise") private var showDonePraise = true
     @AppStorage("pocketLink.seenUnlockIDs") private var seenUnlockIDsRaw = ""
     @AppStorage("pocketLink.unseenUnlockIDs") private var unseenUnlockIDsRaw = ""
     @AppStorage("pocketLink.customBackgroundEnabled") private var customBackgroundEnabled = false
@@ -1072,6 +1088,8 @@ struct ContentView: View {
     @State private var iconRefreshToken = 0
     @State private var previousDoneCount: Int?
     @State private var previousDoneIDs: Set<UUID>?
+    @State private var previousCompletedTaskIDs: Set<UUID>?
+    @State private var lastPraisePhrase: String?
     @State private var rewardPhrase: String?
     @State private var rewardDecorationSymbol = "heart.fill"
     @State private var rewardToken = UUID()
@@ -1311,6 +1329,7 @@ struct ContentView: View {
                 saveTodayRecord()
                 refreshUnlockNotice()
                 previousDoneIDs = Set(store.items.filter(\.isDoneToday).map(\.id))
+                previousCompletedTaskIDs = Set(taskStore.occurrences.filter { $0.status == .completed }.map(\.id))
                 wasAllDone = isAllBadgeTargetsDone
                 openPendingLinkIfNeeded()
                 Task { await prefetchOnWiFi() }
@@ -1344,6 +1363,8 @@ struct ContentView: View {
                 applyPendingWatchActions()
                 applyPendingWidgetActions()
                 reconcilePoints()
+                checkHealthSteps()
+                checkWeatherTasks()
                 publishWidgetSnapshot()
             }
             .onOpenURL { url in openWidgetURL(url) }
@@ -1351,6 +1372,7 @@ struct ContentView: View {
             .onReceive(NotificationCenter.default.publisher(for: Notification.Name("pocketLink.openRemainingList"))) { _ in openPendingRemainingListIfNeeded() }
             .onReceive(NotificationCenter.default.publisher(for: WatchSyncManager.actionReceivedNotification)) { _ in applyPendingWatchActions() }
             .onReceive(NotificationCenter.default.publisher(for: WatchSyncManager.snapshotRequestedNotification)) { _ in publishWatchSnapshot() }
+            .onReceive(NotificationCenter.default.publisher(for: PomodoroStore.changedNotification)) { _ in publishWatchSnapshot() }
             .onReceive(NotificationCenter.default.publisher(for: Notification.Name("pocketLink.notificationsChanged"))) { _ in
                 notificationStore.reloadFromDefaults()
                 store.reloadFromDefaults()
@@ -1366,6 +1388,8 @@ struct ContentView: View {
                 taskStore.generateOccurrences()
                 applyPendingWidgetActions()
                 reconcilePoints()
+                checkHealthSteps()
+                checkWeatherTasks()
                 updateBadge()
                 saveTodayRecord()
                 wasAllDone = isAllBadgeTargetsDone
@@ -1391,6 +1415,8 @@ struct ContentView: View {
                     applyPendingWatchActions()
                     applyPendingWidgetActions()
                     reconcilePoints()
+                    checkHealthSteps()
+                    checkWeatherTasks()
                     refreshNotifications()
                     Task { await prefetchOnWiFi() }
                 }
@@ -1420,15 +1446,17 @@ struct ContentView: View {
                 checkCompletionToast()
                 refreshNotifications()
             }
-            .onChange(of: taskStore.occurrences) { _, _ in
+            .onChange(of: taskStore.occurrences) { _, newOccurrences in
                 reconcilePoints()
                 updateBadge()
                 saveTodayRecord()
                 checkCompletionToast()
+                handleTaskDoneReward(newOccurrences: newOccurrences)
                 refreshNotifications()
             }
             .onChange(of: taskStore.dayBoundaryMinutes) { _, _ in
                 lastLogicalDay = DayBoundary.logicalDay(for: Date())
+                checkHealthSteps()
                 updateBadge()
                 saveTodayRecord()
                 wasAllDone = isAllBadgeTargetsDone
@@ -2120,7 +2148,13 @@ struct ContentView: View {
         return WatchSnapshot(generatedAt: Date(),
                              scope: todayOnly ? "today" : "all",
                              includeOptional: watchIncludeOptional,
-                             entries: taskEntries + siteEntries)
+                             entries: taskEntries + siteEntries,
+                             pomodoro: WatchPomodoroSnapshot(
+                                 state: PomodoroStore.loadEffectiveState(),
+                                 settings: PomodoroStore.loadSettings()),
+                             healthSteps: healthSteps.displaySnapshot(
+                                 boundary: DayBoundary(minutes: taskStore.dayBoundaryMinutes)),
+                             dayBoundaryMinutes: taskStore.dayBoundaryMinutes)
     }
 
     private func publishWatchSnapshot() {
@@ -2134,7 +2168,18 @@ struct ContentView: View {
         let actions = WatchSyncManager.shared.drainPendingActions()
         guard !actions.isEmpty else { return }
         for action in actions.sorted(by: { $0.createdAt < $1.createdAt }) {
-            if action.entryID.hasPrefix("site-"),
+            if action.entryID == "pomodoro" {
+                // The iPhone state is the source of truth. A queued
+                // Watch tap based on an older state must not override
+                // a change made on the iPhone after the tap.
+                let current = PomodoroStore.loadEffectiveState()
+                if let base = action.basePomodoroUpdatedAt,
+                   current.updatedAt > base {
+                    continue
+                }
+                _ = PomodoroStore.perform(action: action.action,
+                                          at: action.createdAt)
+            } else if action.entryID.hasPrefix("site-"),
                let id = UUID(uuidString: String(action.entryID.dropFirst(5))),
                let item = store.items.first(where: { $0.id == id }) {
                 if action.action == "start" {
@@ -2371,7 +2416,8 @@ struct ContentView: View {
             accessoryID: bearAccessory,
             themeColorRaw: themeColorRaw,
             pointsBalance: rewardPoints.balance,
-            characterDisplayModeRaw: characterDisplayModeRaw
+            characterDisplayModeRaw: characterDisplayModeRaw,
+            healthSteps: healthSteps.displaySnapshot(boundary: boundary)
         )
     }
 
@@ -2509,6 +2555,15 @@ struct ContentView: View {
         guard url.scheme == "mainichi-chotto" else { return }
         if url.host == "pomodoro" {
             showingPomodoro = true
+            return
+        }
+        if url.host == "steps" {
+            // Opening from the steps widget is also a morning check:
+            // yesterday / last week is judged before settings show.
+            checkHealthSteps()
+            settingsTab = 1
+            pendingHealthSettingsExpansion = true
+            showingSettings = true
             return
         }
         guard url.host == "tag" else { return }
@@ -2938,6 +2993,7 @@ struct ContentView: View {
             Toggle("済みの進捗を表示", isOn: $showDoneProgress)
             Toggle("バーを表示", isOn: $showProgressBar)
             Toggle("今日の飾りを表示", isOn: $showTodayDecorations)
+            Toggle("済みにしたらほめる", isOn: $showDonePraise)
         }
     }
 
@@ -3132,6 +3188,72 @@ struct ContentView: View {
                 .tint(.primary)
                 Toggle("任意サイトを含める", isOn: $watchIncludeOptional)
             }
+            HealthStepsSettingsSection(
+                store: healthSteps,
+                isExpanded: behaviorExpansion("health"),
+                onToggle: { on in
+                    Task {
+                        let messages = await healthSteps.setEnabled(
+                            on, points: rewardPoints,
+                            boundary: DayBoundary(minutes: taskStore.dayBoundaryMinutes))
+                        publishWidgetSnapshot()
+                        publishWatchSnapshot()
+                        if !messages.isEmpty { showCheckResult(messages.joined(separator: " ")) }
+                    }
+                },
+                onModeChange: { mode in
+                    healthSteps.updateConfig(
+                        mode: mode, goal: healthSteps.goal,
+                        boundary: DayBoundary(minutes: taskStore.dayBoundaryMinutes))
+                    checkHealthSteps()
+                },
+                onGoalChange: { goal in
+                    healthSteps.updateConfig(
+                        mode: healthSteps.mode, goal: goal,
+                        boundary: DayBoundary(minutes: taskStore.dayBoundaryMinutes))
+                    checkHealthSteps()
+                },
+                onRefresh: { checkHealthSteps() },
+                onPermission: {
+                    Task {
+                        let messages = await healthSteps.requestPermissionAndCheck(
+                            points: rewardPoints,
+                            boundary: DayBoundary(minutes: taskStore.dayBoundaryMinutes))
+                        publishWidgetSnapshot()
+                        publishWatchSnapshot()
+                        if !messages.isEmpty { showCheckResult(messages.joined(separator: " ")) }
+                    }
+                }
+            )
+            WeatherTaskSettingsSection(
+                store: weatherTasks,
+                isExpanded: behaviorExpansion("weather"),
+                onToggle: { on in
+                    weatherTasks.setEnabled(on)
+                    if on {
+                        // Permission is asked only at this moment,
+                        // when the user turns the feature on.
+                        checkWeatherTasks(force: true, askLocationPermission: true)
+                    }
+                },
+                onSourceChange: { source in
+                    weatherTasks.setSource(source)
+                    if weatherTasks.enabled {
+                        checkWeatherTasks(force: true,
+                                          askLocationPermission: source == .current)
+                    }
+                },
+                onCitySave: { name in
+                    weatherTasks.setCityName(name)
+                    if weatherTasks.enabled {
+                        checkWeatherTasks(force: true)
+                    }
+                },
+                onCheckNow: { checkWeatherTasks(force: true) },
+                onPermission: {
+                    checkWeatherTasks(force: true, askLocationPermission: true)
+                }
+            )
             NovelSettingsSection(isExpanded: behaviorExpansion("novel"))
         }
     }
@@ -3499,7 +3621,10 @@ struct ContentView: View {
             }
             .navigationTitle(settingsTabTitle)
             .navigationBarTitleDisplayMode(.inline)
-            .onAppear { expandedBehaviorSection = nil }
+            .onAppear {
+                expandedBehaviorSection = pendingHealthSettingsExpansion ? "health" : nil
+                pendingHealthSettingsExpansion = false
+            }
             .toolbar { ToolbarItem(placement: .cancellationAction) { Button("閉じる") { showingSettings = false } } }
         }
         // Completion messages (cache clearing etc.) are presented from
@@ -3931,16 +4056,50 @@ struct ContentView: View {
         let doneIDs = Set(newItems.filter(\.isDoneToday).map(\.id))
         defer { previousDoneIDs = doneIDs }
         guard let previousDoneIDs, !doneIDs.subtracting(previousDoneIDs).isEmpty else { return }
-        let phrases = ["やったね！", "できたね！", "いい調子だよ。", "一歩進んだね。", "すごい、済んだね！", "今日もちょっとずつ。"]
+        showDonePraiseBubble()
+    }
+
+    private func handleTaskDoneReward(newOccurrences: [TaskOccurrence]) {
+        let completedIDs = Set(newOccurrences.filter { $0.status == .completed }.map(\.id))
+        defer { previousCompletedTaskIDs = completedIDs }
+        guard let previousCompletedTaskIDs else { return }
+        let newlyCompleted = newOccurrences.filter {
+            $0.status == .completed && !previousCompletedTaskIDs.contains($0.id)
+        }
+        // Pausing also completes the current occurrence and creates a
+        // remaining task; that is not a "done", so it gets no praise.
+        let doneCount = newlyCompleted.filter { occurrence in
+            !taskStore.definitions.contains { definition in
+                definition.originDefinitionID == occurrence.definitionID
+                    && definition.createdAt >= (occurrence.completedAt ?? .distantPast).addingTimeInterval(-2)
+            }
+        }.count
+        guard doneCount > 0 else { return }
+        showDonePraiseBubble()
+    }
+
+    /// Small praise bubble shown for a few seconds when a site or
+    /// task is marked done. Never repeats the previous phrase, and
+    /// stays hidden when the setting is off or the character is
+    /// hidden.
+    private func showDonePraiseBubble() {
+        guard showDonePraise, showsCharacterBackground else { return }
+        let phrases = ["やったね！", "できたね！", "いい調子だよ。", "一歩進んだね。",
+                       "すごい、済んだね！", "今日もちょっとずつ。", "えらい！",
+                       "その調子、その調子。", "ひとつ終わったね。", "よくできました！"]
         let symbols = ["heart.fill", "star.fill", "camera.macro", "leaf.fill", "moon.fill", "sun.max.fill", "sparkles", "pawprint.fill"]
-        rewardPhrase = phrases.randomElement() ?? "やったね！"
+        let phrase = phrases.filter { $0 != lastPraisePhrase }.randomElement() ?? "やったね！"
+        lastPraisePhrase = phrase
+        withAnimation(.spring(response: 0.35, dampingFraction: 0.65)) {
+            rewardPhrase = phrase
+        }
         rewardDecorationSymbol = symbols.randomElement() ?? "heart.fill"
         bearBounce = true
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.42) { bearBounce = false }
         let token = UUID()
         rewardToken = token
         Task {
-            try? await Task.sleep(for: .seconds(2.2))
+            try? await Task.sleep(for: .seconds(2.6))
             if rewardToken == token {
                 withAnimation(.easeOut(duration: 0.25)) { rewardPhrase = nil }
             }
@@ -4607,8 +4766,13 @@ struct ContentView: View {
             editingTaskDefinition = definition
         } label: {
             HStack(spacing: 10) {
-                Image(systemName: "calendar.badge.clock")
-                    .foregroundStyle(.teal)
+                if definition.photoFileName != nil {
+                    TaskPhotoView(fileName: definition.photoFileName,
+                                  width: 42, height: 42, cornerRadius: 10)
+                } else {
+                    Image(systemName: "calendar.badge.clock")
+                        .foregroundStyle(.teal)
+                }
                 VStack(alignment: .leading, spacing: 2) {
                     Text(definition.text)
                         .font(.body.weight(.semibold))
@@ -4924,6 +5088,7 @@ struct ContentView: View {
         showDoneProgress = true
         showProgressBar = true
         showTodayDecorations = true
+        showDonePraise = true
         customBackgroundEnabled = false
         customBackgroundModeRaw = "fill"
         customBackgroundScale = 1.0
@@ -4946,7 +5111,11 @@ struct ContentView: View {
         var resetLiveActivityPhoto = SurfacePhotoSettings()
         resetLiveActivityPhoto.version = liveActivityPhotoSettings.version + 1
         liveActivityPhotoSettings = resetLiveActivityPhoto
+        healthSteps.resetSettings()
+        weatherTasks.resetSettings()
         taskStore.setDayBoundaryMinutes(0)
+        publishWidgetSnapshot()
+        publishWatchSnapshot()
         store.tagColors = [:]
         novelStore.updateSettings { $0 = NovelSettings() }
         if UIApplication.shared.supportsAlternateIcons, UIApplication.shared.alternateIconName != nil {
@@ -5099,6 +5268,76 @@ struct ContentView: View {
         Task { await updateWebsiteDataSize() }
     }
 
+    private func checkHealthSteps() {
+        Task {
+            let messages = await healthSteps.check(
+                points: rewardPoints,
+                boundary: DayBoundary(minutes: taskStore.dayBoundaryMinutes))
+            // Share the checked result with the steps widget and
+            // Watch complication. This is the only refresh path:
+            // HealthKit is never monitored continuously.
+            publishWidgetSnapshot()
+            publishWatchSnapshot()
+            if !messages.isEmpty { showCheckResult(messages.joined(separator: " ")) }
+        }
+    }
+
+    private func checkWeatherTasks(force: Bool = false, askLocationPermission: Bool = false) {
+        Task {
+            let messages = await weatherTasks.check(
+                boundary: DayBoundary(minutes: taskStore.dayBoundaryMinutes),
+                force: force,
+                askLocationPermission: askLocationPermission
+            ) { kind, logicalDay, memo in
+                createWeatherTask(kind: kind, logicalDay: logicalDay, memo: memo)
+            }
+            if !messages.isEmpty {
+                updateBadge()
+                refreshNotifications()
+                publishWidgetSnapshot()
+                publishWatchSnapshot()
+                showCheckResult(messages.joined(separator: " "))
+            }
+        }
+    }
+
+    /// Creates today's one-off weather task in the first task tag.
+    /// Returns true when the task exists afterwards, including when
+    /// the same title was already created for the day by hand.
+    private func createWeatherTask(kind: WeatherTaskKind, logicalDay: Date, memo: String) -> Bool {
+        let calendar = Calendar.current
+        let day = calendar.startOfDay(for: logicalDay)
+        let alreadyExists = taskStore.definitions.contains { definition in
+            definition.text == kind.title
+                && calendar.startOfDay(for: definition.startDay) == day
+        }
+        if alreadyExists { return true }
+        var tag = taskCategories.first
+        if tag == nil {
+            var name = "タスク"
+            if store.categories.contains(name) { name = "やること" }
+            var suffix = 2
+            while store.categories.contains(name) {
+                name = "タスク\(suffix)"
+                suffix += 1
+            }
+            store.addCategory(name)
+            taskStore.setKind(.task, for: name)
+            tag = name
+        }
+        guard let tag else { return false }
+        taskStore.upsertDefinition(TaskDefinition(
+            tag: tag,
+            text: kind.title,
+            memo: memo,
+            hour: 7,
+            minute: 0,
+            repeatKind: .once,
+            startDay: day,
+            endDay: day))
+        return true
+    }
+
     private func showCheckResult(_ text: String) {
         checkResultText = text
         let token = UUID()
@@ -5157,6 +5396,7 @@ struct ContentView: View {
                 showDoneProgress: showDoneProgress,
                 showProgressBar: showProgressBar,
                 showTodayDecorations: showTodayDecorations,
+                showDonePraise: showDonePraise,
                 seenUnlockIDs: seenUnlockIDsRaw,
                 unseenUnlockIDs: unseenUnlockIDsRaw,
                 customBackgroundEnabled: customBackgroundEnabled,
@@ -5181,7 +5421,9 @@ struct ContentView: View {
                 hideDoneToday: hideDoneToday,
                 doneDisplayMode: doneDisplayModeRaw,
                 wifiPrefetch: wifiPrefetch,
-                pomodoro: PomodoroStore.loadSettings()
+                pomodoro: PomodoroStore.loadSettings(),
+                health: healthSteps.exportState(),
+                weather: weatherTasks.exportState()
             ),
             tasks: taskStore.exportBackup(),
             notifications: NotificationBackup(
@@ -5344,6 +5586,9 @@ struct ContentView: View {
     private func finishImport(_ backup: PendingBackup, options: ImportOptions) {
         let settings = backup.settings
         loadDayRecords()
+        // Imported done items are not new completions: no praise.
+        previousDoneIDs = nil
+        previousCompletedTaskIDs = nil
 
         // Map backup link IDs to current link IDs by URL, for novel
         // progress and reminder link references after a merge.
@@ -5547,6 +5792,12 @@ struct ContentView: View {
                     PomodoroStore.saveSettings(pomodoro)
                     WidgetCenter.shared.reloadAllTimelines()
                 }
+                // Missing in an older backup means off.
+                healthSteps.importState(behavior.health)
+                weatherTasks.importState(behavior.weather)
+            } else {
+                healthSteps.importState(nil)
+                weatherTasks.importState(nil)
             }
             if initialCategory != "すべて", initialCategory != "なし" {
                 store.addCategory(initialCategory)
@@ -5569,6 +5820,7 @@ struct ContentView: View {
                 showDoneProgress = appearance.showDoneProgress
                 showProgressBar = appearance.showProgressBar
                 showTodayDecorations = appearance.showTodayDecorations ?? true
+                showDonePraise = appearance.showDonePraise ?? true
                 seenUnlockIDsRaw = appearance.seenUnlockIDs
                 unseenUnlockIDsRaw = appearance.unseenUnlockIDs
                 customBackgroundModeRaw = appearance.customBackgroundMode
@@ -5636,6 +5888,8 @@ struct ContentView: View {
         }
 
         selectedTags = selectedTags.filter { store.categories.contains($0) }
+        previousDoneIDs = Set(store.items.filter(\.isDoneToday).map(\.id))
+        previousCompletedTaskIDs = Set(taskStore.occurrences.filter { $0.status == .completed }.map(\.id))
         updateBadge()
         refreshUnlockNotice()
         refreshNotifications()
@@ -6364,6 +6618,7 @@ struct ShareSheet: UIViewControllerRepresentable {
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("6.64", ["Apple Watchとヘルスケア連携を見直しました。"]),
         ("6.63", ["設定画面を見直しました。"]),
         ("6.62", ["タスクの初期値を見直しました。"]),
         ("6.61", ["今日の飾りを表示するかどうか選べるようにしました。"]),
@@ -9345,6 +9600,10 @@ struct SequenceTaskView: View {
                         .foregroundStyle(.teal)
                     Text(card.definition.text)
                         .font(.title2.weight(.bold))
+                }
+                if card.definition.photoFileName != nil {
+                    TaskPhotoView(fileName: card.definition.photoFileName,
+                                  width: nil, height: 220, cornerRadius: 16)
                 }
                 if !card.displayMemo.isEmpty {
                     Text(card.displayMemo)

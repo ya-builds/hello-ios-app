@@ -1054,6 +1054,7 @@ struct HelloWidgetBundle: WidgetBundle {
     var body: some Widget {
         HelloWidget()
         PomodoroWidget()
+        HealthStepsWidget()
         PomodoroLiveActivity()
         StartedEntryLiveActivity()
         RemainingLiveActivity()
@@ -1379,6 +1380,213 @@ struct PomodoroWidget: Widget {
         }
         .configurationDisplayName("ポモドーロ")
         .description("集中と休憩を切り替えます。")
+        .supportedFamilies([.systemSmall, .systemMedium,
+                            .accessoryRectangular, .accessoryCircular, .accessoryInline])
+    }
+}
+
+// MARK: - Health steps widget
+
+struct HealthStepsWidgetEntry: TimelineEntry {
+    var date: Date
+    var snapshot: PhoneWidgetSnapshot?
+    var isAppGroupAvailable: Bool = true
+
+    var health: HealthStepsDisplaySnapshot? { snapshot?.healthSteps }
+    var dayBoundaryMinutes: Int { snapshot?.dayBoundaryMinutes ?? 0 }
+    var isCurrent: Bool {
+        health?.isCurrent(at: date, dayBoundaryMinutes: dayBoundaryMinutes) ?? false
+    }
+}
+
+struct HealthStepsWidgetProvider: TimelineProvider {
+    func placeholder(in context: Context) -> HealthStepsWidgetEntry {
+        HealthStepsWidgetEntry(date: Date(), snapshot: nil)
+    }
+
+    func getSnapshot(in context: Context, completion: @escaping (HealthStepsWidgetEntry) -> Void) {
+        completion(makeEntry(at: Date()))
+    }
+
+    func getTimeline(in context: Context, completion: @escaping (Timeline<HealthStepsWidgetEntry>) -> Void) {
+        let now = Date()
+        let entry = makeEntry(at: now)
+        // No HealthKit access here: the app refreshes the shared copy
+        // on launch / foreground / rollover and reloads timelines.
+        // Wake at the next logical-day boundary so yesterday's steps
+        // stop being presented as today's.
+        let next = HealthStepsDisplaySnapshot.nextBoundary(
+            after: now, dayBoundaryMinutes: entry.dayBoundaryMinutes)
+        completion(Timeline(entries: [entry, makeEntry(at: next)], policy: .after(next)))
+    }
+
+    private func makeEntry(at date: Date) -> HealthStepsWidgetEntry {
+        HealthStepsWidgetEntry(date: date,
+                               snapshot: PhoneWidgetStore.loadSnapshot(),
+                               isAppGroupAvailable: PhoneWidgetAppGroup.isAvailable)
+    }
+}
+
+struct HealthStepsWidgetView: View {
+    @Environment(\.widgetFamily) private var family
+    var entry: HealthStepsWidgetEntry
+
+    private var health: HealthStepsDisplaySnapshot? { entry.health }
+    private var isAccessory: Bool {
+        family == .accessoryCircular || family == .accessoryRectangular || family == .accessoryInline
+    }
+
+    private var theme: SeasonalThemeDefinition {
+        guard let snapshot = entry.snapshot else { return SeasonalThemeCatalog.spring }
+        if snapshot.themeMode == "manual" {
+            return SeasonalThemeCatalog.definition(id: snapshot.selectedThemeID)
+        }
+        if let event = SeasonalThemeCatalog.eventInPeriod(on: entry.date) {
+            return event
+        }
+        let season = SeasonalThemeCatalog.seasonID(for: entry.date)
+        let available = season == snapshot.initialFreeThemeID
+            || snapshot.unlockedThemeIDs.contains("theme:\(season)")
+        return SeasonalThemeCatalog.definition(id: available ? season : snapshot.initialFreeThemeID)
+    }
+
+    private var title: String { health?.periodTitle ?? "今日の歩数" }
+
+    private var mainText: String {
+        guard entry.isAppGroupAvailable else { return "共有不可" }
+        guard let health, health.enabled else { return "連携オフ" }
+        guard entry.isCurrent else { return "アプリを開いて更新" }
+        guard let steps = health.steps else { return "取得できません" }
+        return "\(steps.formatted())歩"
+    }
+
+    private var detailText: String {
+        guard entry.isAppGroupAvailable else { return "共有設定が使えません" }
+        guard let health, health.enabled else {
+            return "ヘルスケア連携はオフです"
+        }
+        guard entry.isCurrent else {
+            return "朝にアプリを開くと前日分も確認します"
+        }
+        guard let target = health.target else { return "目標を設定してください" }
+        if health.achieved {
+            return "目標\(target.formatted())歩・達成済み"
+        }
+        if let remaining = health.remainingSteps {
+            return "目標\(target.formatted())歩・あと\(remaining.formatted())歩"
+        }
+        return "目標\(target.formatted())歩"
+    }
+
+    private var progress: Double {
+        guard let health, entry.isCurrent,
+              let steps = health.steps, let target = health.target, target > 0 else { return 0 }
+        return min(1, Double(steps) / Double(target))
+    }
+
+    var body: some View {
+        Group {
+            switch family {
+            case .accessoryInline:
+                Label("\(title) \(mainText)", systemImage: "figure.walk")
+            case .accessoryCircular:
+                ZStack {
+                    AccessoryWidgetBackground()
+                    VStack(spacing: 0) {
+                        Image(systemName: health?.achieved == true && entry.isCurrent
+                              ? "checkmark.circle.fill" : "figure.walk")
+                            .font(.caption)
+                        Text(shortText)
+                            .font(.caption.weight(.bold))
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.65)
+                    }
+                }
+            case .accessoryRectangular:
+                VStack(alignment: .leading, spacing: 2) {
+                    Label(title, systemImage: "figure.walk")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                    Text(mainText)
+                        .font(.headline)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.8)
+                    Text(detailText)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.8)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            default:
+                VStack(alignment: .leading, spacing: family == .systemSmall ? 5 : 7) {
+                    Label(title, systemImage: "figure.walk")
+                        .font(.subheadline.weight(.bold))
+                        .foregroundStyle(Color(hex: theme.inkHex))
+                        .lineLimit(1)
+                    Text(mainText)
+                        .font(.system(size: family == .systemSmall ? 27 : 34,
+                                      weight: .bold, design: .rounded))
+                        .foregroundStyle(Color(hex: theme.inkHex))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.65)
+                    ProgressView(value: progress)
+                        .tint(Color(hex: theme.accentHex))
+                    Text(detailText)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(Color(hex: theme.inkHex).opacity(0.78))
+                        .lineLimit(2)
+                        .minimumScaleFactor(0.8)
+                    if let health, health.enabled, entry.isCurrent {
+                        Text("\(health.updatedAt.formatted(date: .omitted, time: .shortened))更新")
+                            .font(.caption2)
+                            .foregroundStyle(Color(hex: theme.inkHex).opacity(0.62))
+                    }
+                }
+                .padding(family == .systemSmall ? 11 : 13)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+                .background(Color.white.opacity(0.88), in: RoundedRectangle(cornerRadius: 18))
+                .overlay(RoundedRectangle(cornerRadius: 18)
+                    .stroke(Color(hex: theme.accentHex).opacity(0.45), lineWidth: 1.5))
+            }
+        }
+        .widgetURL(URL(string: "mainichi-chotto://steps"))
+        .containerBackground(for: .widget) {
+            if isAccessory {
+                AccessoryWidgetBackground()
+            } else if let photo = entry.snapshot?.defaults.widgetPhoto, photo.enabled,
+                      SurfacePhotoStore.loadImageData(.widget) != nil {
+                ZStack {
+                    SurfacePhotoBackgroundView(kind: .widget, settings: photo, veilOpacity: 0.30)
+                    LiveActivitySeasonalDecorations(theme: theme)
+                }
+            } else {
+                WidgetSeasonalBackground(
+                    theme: theme,
+                    specialBackgroundID: entry.snapshot?.specialBackgroundID ?? "standard")
+            }
+        }
+    }
+
+    private var shortText: String {
+        guard let health, health.enabled, entry.isCurrent, let steps = health.steps else {
+            return mainText
+        }
+        if steps >= 10_000 {
+            return String(format: "%.1f万", Double(steps) / 10_000)
+        }
+        return steps.formatted()
+    }
+}
+
+struct HealthStepsWidget: Widget {
+    var body: some WidgetConfiguration {
+        StaticConfiguration(kind: "HealthStepsWidget", provider: HealthStepsWidgetProvider()) { entry in
+            HealthStepsWidgetView(entry: entry)
+        }
+        .configurationDisplayName("歩数")
+        .description("今日（週ごとの場合は今週）の歩数と目標を表示します。アプリを開いたときに更新されます。")
         .supportedFamilies([.systemSmall, .systemMedium,
                             .accessoryRectangular, .accessoryCircular, .accessoryInline])
     }

@@ -14,6 +14,71 @@ private enum PocketLinkIntentData {
         UserDefaults.standard.stringArray(forKey: "pocketLink.categories.v1") ?? []
     }
 
+    /// Tags that count as today's targets, following the same badge
+    /// scope the app's 「今日の残り」 list uses (weekday settings
+    /// included, optional sites excluded by the caller).
+    static var todayTargetTags: Set<String> {
+        let defaults = UserDefaults.standard
+        let weekday = DayBoundary.weekday(for: Date())
+        if let raw = defaults.string(forKey: "pocketLink.badgeWeekdaysByTag"),
+           !raw.isEmpty,
+           let data = raw.data(using: .utf8),
+           let decoded = try? JSONDecoder().decode([String: [Int]].self, from: data) {
+            return Set(decoded.filter { $0.value.contains(weekday) }.keys)
+        }
+        var legacy: [String: String] = [:]
+        if let raw = defaults.string(forKey: "pocketLink.badgeTargetsByWeekday"),
+           let data = raw.data(using: .utf8),
+           let decoded = try? JSONDecoder().decode([String: String].self, from: data) {
+            legacy = decoded
+        }
+        let standard = defaults.string(forKey: "pocketLink.badgeTarget") ?? "すべて"
+        let value = legacy[String(weekday)] ?? standard
+        return value.isEmpty || value == "対象なし" ? [] : [value]
+    }
+
+    /// Titles still remaining today: unfinished sites in today's scope
+    /// plus pending tasks. Reading the task store also generates any
+    /// occurrences that became due while the app was closed.
+    static func todayRemainingTitles() async -> [String] {
+        let tags = todayTargetTags
+        let siteTitles = items
+            .enumerated()
+            .sorted { lhs, rhs in
+                if lhs.element.isPinned != rhs.element.isPinned {
+                    return lhs.element.isPinned && !rhs.element.isPinned
+                }
+                return lhs.offset < rhs.offset
+            }
+            .map(\.element)
+            .filter { item in
+                !item.isOptionalSite
+                    && !item.isDoneToday
+                    && !item.isSkippedToday
+                    && (tags.contains("すべて")
+                        || (tags.contains("なし") && item.tagNames.isEmpty)
+                        || !tags.isDisjoint(with: Set(item.tagNames)))
+            }
+            .map(\.title)
+        let taskTitles = await MainActor.run { () -> [String] in
+            let taskStore = TaskStore()
+            return taskStore.targetCards()
+                .filter { card in
+                    card.isPending
+                        && (tags.contains("すべて") || tags.contains(card.definition.tag))
+                }
+                .map(\.definition.text)
+        }
+        return siteTitles + taskTitles
+    }
+
+    static func notifyStoredDataChanged() {
+        NotificationCenter.default.post(
+            name: Notification.Name("pocketLink.notificationsChanged"),
+            object: nil
+        )
+    }
+
     static func enqueue(action: String, value: String) {
         let defaults = UserDefaults.standard
         defaults.set(action, forKey: "pocketLink.pendingIntentAction")
@@ -133,6 +198,56 @@ struct RefreshPocketLinkIntent: AppIntent {
     }
 }
 
+struct AddPocketLinkTaskIntent: AppIntent {
+    static var title: LocalizedStringResource = "タスクを追加"
+    static var description = IntentDescription("毎日ちょっとずつの最初のタスクタグに、今日の1回だけのタスクを追加します。アプリを開かなくても追加できます。")
+    static var openAppWhenRun = false
+
+    @Parameter(title: "タスク名", requestValueDialog: "何を追加しますか？")
+    var taskName: String
+
+    static var parameterSummary: some ParameterSummary {
+        Summary("\(\.$taskName)をタスクに追加する")
+    }
+
+    func perform() async throws -> some IntentResult & ReturnsValue<Bool> & ProvidesDialog {
+        let name = taskName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty else {
+            return .result(value: false, dialog: "タスク名を入力してください。")
+        }
+        switch TaskStore.addShortcutTask(title: name) {
+        case .added(let tag):
+            PocketLinkIntentData.notifyStoredDataChanged()
+            return .result(value: true, dialog: "「\(name)」を\(tag)タグに追加しました。")
+        case .alreadyExists(let tag):
+            PocketLinkIntentData.notifyStoredDataChanged()
+            return .result(value: false, dialog: "「\(name)」はすでに\(tag)タグの今日のタスクにあります。")
+        case nil:
+            return .result(value: false, dialog: "タスク名を入力してください。")
+        }
+    }
+}
+
+struct TodayRemainingPocketLinkIntent: AppIntent {
+    static var title: LocalizedStringResource = "今日の残りを聞く"
+    static var description = IntentDescription("毎日ちょっとずつの今日の残りが何件あるか答えます。")
+    static var openAppWhenRun = false
+
+    func perform() async throws -> some IntentResult & ReturnsValue<Int> & ProvidesDialog {
+        let titles = await PocketLinkIntentData.todayRemainingTitles()
+        PocketLinkIntentData.notifyStoredDataChanged()
+        guard !titles.isEmpty else {
+            return .result(value: 0, dialog: "今日の残りはありません。")
+        }
+        let shown = titles.prefix(3).joined(separator: "、")
+        let suffix = titles.count > 3 ? "など" : ""
+        return .result(
+            value: titles.count,
+            dialog: "今日の残りは\(titles.count)件です。\(shown)\(suffix)です。"
+        )
+    }
+}
+
 struct PocketLinkShortcuts: AppShortcutsProvider {
     static var appShortcuts: [AppShortcut] {
         AppShortcut(
@@ -161,6 +276,26 @@ struct PocketLinkShortcuts: AppShortcutsProvider {
             ],
             shortTitle: "全更新",
             systemImageName: "arrow.clockwise"
+        )
+        AppShortcut(
+            intent: AddPocketLinkTaskIntent(),
+            phrases: [
+                "\(.applicationName)にタスクを追加",
+                "\(.applicationName)でタスクを追加",
+                "\(.applicationName)にタスクを追加して"
+            ],
+            shortTitle: "タスクを追加",
+            systemImageName: "checklist"
+        )
+        AppShortcut(
+            intent: TodayRemainingPocketLinkIntent(),
+            phrases: [
+                "\(.applicationName)で今日の残りを教えて",
+                "\(.applicationName)の今日の残り",
+                "\(.applicationName)で今日の残りは何件"
+            ],
+            shortTitle: "今日の残り",
+            systemImageName: "pawprint.fill"
         )
     }
 }

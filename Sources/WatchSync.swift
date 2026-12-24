@@ -38,6 +38,13 @@ final class WatchSyncManager: NSObject, ObservableObject {
     }
 
     func publish(_ snapshot: WatchSnapshot) {
+        // Always attach the current Pomodoro state, so republishing
+        // the last snapshot (for example when the Watch asks while
+        // the iPhone UI is not alive) cannot send a stale timer.
+        var snapshot = snapshot
+        snapshot.pomodoro = WatchPomodoroSnapshot(
+            state: PomodoroStore.loadEffectiveState(),
+            settings: PomodoroStore.loadSettings())
         if let data = try? JSONEncoder().encode(snapshot) {
             UserDefaults.standard.set(data, forKey: lastSnapshotKey)
         }

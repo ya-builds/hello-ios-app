@@ -79,9 +79,363 @@ struct HelloWatchWidget: Widget {
         StaticConfiguration(kind: "HelloWatchRemaining", provider: RemainingProvider()) { entry in
             RemainingComplicationView(entry: entry)
                 .containerBackground(.clear, for: .widget)
+                .widgetURL(URL(string: "mainichi-chotto://remaining"))
         }
         .configurationDisplayName("残り件数")
         .description("毎日ちょっとずつの残り件数を表示します。")
+        .supportedFamilies([.accessoryCircular, .accessoryRectangular, .accessoryInline, .accessoryCorner])
+    }
+}
+
+struct PomodoroEntry: TimelineEntry {
+    var date: Date
+    var pomodoro: WatchPomodoroSnapshot?
+}
+
+struct PomodoroProvider: TimelineProvider {
+    func placeholder(in context: Context) -> PomodoroEntry {
+        PomodoroEntry(date: Date(), pomodoro: nil)
+    }
+
+    func getSnapshot(in context: Context, completion: @escaping (PomodoroEntry) -> Void) {
+        completion(currentEntry())
+    }
+
+    func getTimeline(in context: Context, completion: @escaping (Timeline<PomodoroEntry>) -> Void) {
+        let entry = currentEntry()
+        let state = entry.pomodoro?.state.effective(at: entry.date)
+        // Wake at the phase end so the face switches to the awaiting
+        // state; otherwise refresh periodically. The countdown text
+        // itself ticks every second without timeline reloads.
+        let next: Date
+        if let state, state.phase.isRunningPhase, !state.isPaused,
+           let endsAt = state.endsAt, endsAt > entry.date {
+            next = endsAt
+        } else {
+            next = entry.date.addingTimeInterval(15 * 60)
+        }
+        completion(Timeline(entries: [entry], policy: .after(next)))
+    }
+
+    private func currentEntry() -> PomodoroEntry {
+        PomodoroEntry(date: Date(),
+                      pomodoro: WatchSharedStore.loadSnapshot()?.pomodoro)
+    }
+}
+
+struct PomodoroComplicationView: View {
+    @Environment(\.widgetFamily) private var family
+    var entry: PomodoroEntry
+
+    private var state: PomodoroState? {
+        entry.pomodoro?.state.effective(at: entry.date)
+    }
+
+    private var phaseLabel: String {
+        guard let state else { return "ポモドーロ" }
+        if state.phase == .idle { return "待機" }
+        return state.isPaused ? "\(state.phase.label)・一時停止" : state.phase.label
+    }
+
+    @ViewBuilder
+    private var timeText: some View {
+        if let pomodoro = entry.pomodoro, let state {
+            if state.phase.isRunningPhase, !state.isPaused, let endsAt = state.endsAt {
+                Text(timerInterval: entry.date...max(entry.date, endsAt),
+                     countsDown: true)
+            } else if state.phase.isRunningPhase {
+                Text(PomodoroStore.formatRemaining(state.remainingSeconds(at: entry.date)))
+            } else if state.phase == .idle {
+                Text(PomodoroStore.formatRemaining(pomodoro.settings.focusMinutes * 60))
+            } else {
+                Text("0:00")
+            }
+        } else {
+            Text("25:00")
+        }
+    }
+
+    var body: some View {
+        switch family {
+        case .accessoryInline:
+            HStack(spacing: 4) {
+                Image(systemName: "timer")
+                Text(phaseLabel)
+                timeText.monospacedDigit()
+            }
+        case .accessoryRectangular:
+            VStack(alignment: .leading, spacing: 2) {
+                Label(phaseLabel, systemImage: "timer")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                timeText
+                    .font(.headline)
+                    .monospacedDigit()
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        case .accessoryCorner:
+            ZStack {
+                AccessoryWidgetBackground()
+                VStack(spacing: 0) {
+                    Image(systemName: "timer")
+                        .font(.caption)
+                    timeText
+                        .font(.caption.weight(.semibold))
+                        .monospacedDigit()
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.7)
+                }
+            }
+            .widgetLabel(phaseLabel)
+        default:
+            ZStack {
+                AccessoryWidgetBackground()
+                VStack(spacing: 0) {
+                    Image(systemName: "timer")
+                        .font(.caption)
+                    timeText
+                        .font(.caption.weight(.semibold))
+                        .monospacedDigit()
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.7)
+                }
+            }
+        }
+    }
+}
+
+struct HelloWatchPomodoroWidget: Widget {
+    var body: some WidgetConfiguration {
+        StaticConfiguration(kind: "HelloWatchPomodoro", provider: PomodoroProvider()) { entry in
+            PomodoroComplicationView(entry: entry)
+                .containerBackground(.clear, for: .widget)
+                .widgetURL(URL(string: "mainichi-chotto://pomodoro"))
+        }
+        .configurationDisplayName("ポモドーロ")
+        .description("毎日ちょっとずつのポモドーロの残り時間を表示します。")
+        .supportedFamilies([.accessoryCircular, .accessoryRectangular, .accessoryInline, .accessoryCorner])
+    }
+}
+
+struct TaskProvider: TimelineProvider {
+    func placeholder(in context: Context) -> RemainingEntry {
+        RemainingEntry(date: Date(), count: 0, hasSnapshot: false)
+    }
+
+    func getSnapshot(in context: Context, completion: @escaping (RemainingEntry) -> Void) {
+        completion(currentEntry())
+    }
+
+    func getTimeline(in context: Context, completion: @escaping (Timeline<RemainingEntry>) -> Void) {
+        let entry = currentEntry()
+        let next = Calendar.current.date(byAdding: .minute, value: 15, to: entry.date)
+            ?? entry.date.addingTimeInterval(900)
+        completion(Timeline(entries: [entry], policy: .after(next)))
+    }
+
+    private func currentEntry() -> RemainingEntry {
+        let snapshot = WatchSharedStore.loadSnapshot()
+        return RemainingEntry(date: Date(),
+                              count: WatchSharedStore.taskRemainingCount(snapshot: snapshot),
+                              hasSnapshot: snapshot != nil)
+    }
+}
+
+struct TaskComplicationView: View {
+    @Environment(\.widgetFamily) private var family
+    var entry: RemainingEntry
+
+    var body: some View {
+        switch family {
+        case .accessoryInline:
+            Label(entry.hasSnapshot ? "タスク残り\(entry.count)件" : "タスク",
+                  systemImage: "checklist")
+        case .accessoryRectangular:
+            VStack(alignment: .leading, spacing: 2) {
+                Label("タスク", systemImage: "checklist")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                Text(entry.hasSnapshot ? "残り\(entry.count)件" : "iPhoneで開いてください")
+                    .font(.headline)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        case .accessoryCorner:
+            ZStack {
+                AccessoryWidgetBackground()
+                VStack(spacing: 0) {
+                    Image(systemName: "checklist")
+                        .font(.caption)
+                    Text(entry.hasSnapshot ? "\(entry.count)" : "-")
+                        .font(.headline)
+                }
+            }
+            .widgetLabel(entry.hasSnapshot ? "タスク残り\(entry.count)件" : "タスク")
+        default:
+            ZStack {
+                AccessoryWidgetBackground()
+                VStack(spacing: 0) {
+                    Image(systemName: "checklist")
+                        .font(.caption)
+                    Text(entry.hasSnapshot ? "\(entry.count)" : "-")
+                        .font(.headline)
+                }
+            }
+        }
+    }
+}
+
+struct HelloWatchTaskWidget: Widget {
+    var body: some WidgetConfiguration {
+        StaticConfiguration(kind: "HelloWatchTasks", provider: TaskProvider()) { entry in
+            TaskComplicationView(entry: entry)
+                .containerBackground(.clear, for: .widget)
+                .widgetURL(URL(string: "mainichi-chotto://tasks"))
+        }
+        .configurationDisplayName("タスク")
+        .description("毎日ちょっとずつのタスクだけの残り件数を表示します。タップするとタスクの一覧が開きます。")
+        .supportedFamilies([.accessoryCircular, .accessoryRectangular, .accessoryInline, .accessoryCorner])
+    }
+}
+
+struct HealthStepsEntry: TimelineEntry {
+    var date: Date
+    var health: HealthStepsDisplaySnapshot?
+    var dayBoundaryMinutes: Int
+    var hasSnapshot: Bool
+
+    var isCurrent: Bool {
+        health?.isCurrent(at: date, dayBoundaryMinutes: dayBoundaryMinutes) ?? false
+    }
+}
+
+struct HealthStepsProvider: TimelineProvider {
+    func placeholder(in context: Context) -> HealthStepsEntry {
+        HealthStepsEntry(date: Date(), health: nil, dayBoundaryMinutes: 0, hasSnapshot: false)
+    }
+
+    func getSnapshot(in context: Context, completion: @escaping (HealthStepsEntry) -> Void) {
+        completion(currentEntry(at: Date()))
+    }
+
+    func getTimeline(in context: Context, completion: @escaping (Timeline<HealthStepsEntry>) -> Void) {
+        let now = Date()
+        let entry = currentEntry(at: now)
+        // The iPhone app is the only HealthKit reader. It publishes a
+        // fresh copy on launch / foreground / rollover; here we only
+        // wake at the next logical-day boundary so stale steps are
+        // not presented as today's.
+        let next = HealthStepsDisplaySnapshot.nextBoundary(
+            after: now, dayBoundaryMinutes: entry.dayBoundaryMinutes)
+        completion(Timeline(entries: [entry, currentEntry(at: next)], policy: .after(next)))
+    }
+
+    private func currentEntry(at date: Date) -> HealthStepsEntry {
+        let snapshot = WatchSharedStore.loadSnapshot()
+        return HealthStepsEntry(date: date,
+                                health: snapshot?.healthSteps,
+                                dayBoundaryMinutes: snapshot?.dayBoundaryMinutes ?? 0,
+                                hasSnapshot: snapshot != nil)
+    }
+}
+
+struct HealthStepsComplicationView: View {
+    @Environment(\.widgetFamily) private var family
+    var entry: HealthStepsEntry
+
+    private var title: String { entry.health?.periodTitle ?? "今日の歩数" }
+
+    private var mainText: String {
+        guard entry.hasSnapshot else { return "iPhoneで開いてください" }
+        guard let health = entry.health, health.enabled else { return "連携オフ" }
+        guard entry.isCurrent else { return "アプリを開いて更新" }
+        guard let steps = health.steps else { return "取得できません" }
+        return "\(steps.formatted())歩"
+    }
+
+    private var detailText: String {
+        guard let health = entry.health, health.enabled else {
+            return "ヘルスケア連携はオフです"
+        }
+        guard entry.isCurrent else { return "朝に開くと前日分も確認" }
+        guard let target = health.target else { return "目標を設定してください" }
+        if health.achieved { return "目標\(target.formatted())歩・達成済み" }
+        if let remaining = health.remainingSteps {
+            return "目標\(target.formatted())歩・あと\(remaining.formatted())歩"
+        }
+        return "目標\(target.formatted())歩"
+    }
+
+    private var shortText: String {
+        guard let health = entry.health, health.enabled, entry.isCurrent,
+              let steps = health.steps else { return mainText }
+        if steps >= 10_000 {
+            return String(format: "%.1f万", Double(steps) / 10_000)
+        }
+        return steps.formatted()
+    }
+
+    var body: some View {
+        switch family {
+        case .accessoryInline:
+            Label("\(title) \(mainText)", systemImage: "figure.walk")
+        case .accessoryRectangular:
+            VStack(alignment: .leading, spacing: 2) {
+                Label(title, systemImage: "figure.walk")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                Text(mainText)
+                    .font(.headline)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
+                Text(detailText)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.75)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        case .accessoryCorner:
+            ZStack {
+                AccessoryWidgetBackground()
+                VStack(spacing: 0) {
+                    Image(systemName: entry.health?.achieved == true && entry.isCurrent
+                          ? "checkmark.circle.fill" : "figure.walk")
+                        .font(.caption)
+                    Text(shortText)
+                        .font(.caption.weight(.semibold))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.65)
+                }
+            }
+            .widgetLabel("\(title) \(mainText)")
+        default:
+            ZStack {
+                AccessoryWidgetBackground()
+                VStack(spacing: 0) {
+                    Image(systemName: entry.health?.achieved == true && entry.isCurrent
+                          ? "checkmark.circle.fill" : "figure.walk")
+                        .font(.caption)
+                    Text(shortText)
+                        .font(.caption.weight(.semibold))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.65)
+                }
+            }
+        }
+    }
+}
+
+struct HelloWatchHealthStepsWidget: Widget {
+    var body: some WidgetConfiguration {
+        StaticConfiguration(kind: "HelloWatchHealthSteps", provider: HealthStepsProvider()) { entry in
+            HealthStepsComplicationView(entry: entry)
+                .containerBackground(.clear, for: .widget)
+                .widgetURL(URL(string: "mainichi-chotto://steps"))
+        }
+        .configurationDisplayName("歩数")
+        .description("今日（週ごとの場合は今週）の歩数と目標を表示します。iPhoneアプリを開いたときに更新されます。")
         .supportedFamilies([.accessoryCircular, .accessoryRectangular, .accessoryInline, .accessoryCorner])
     }
 }
@@ -90,5 +444,8 @@ struct HelloWatchWidget: Widget {
 struct HelloWatchWidgetBundle: WidgetBundle {
     var body: some Widget {
         HelloWatchWidget()
+        HelloWatchTaskWidget()
+        HelloWatchPomodoroWidget()
+        HelloWatchHealthStepsWidget()
     }
 }

@@ -377,6 +377,9 @@ struct PomodoroState: Codable, Equatable {
 }
 
 enum PomodoroStore {
+    /// Posted on iOS after state/settings are saved, so the iPhone
+    /// app can republish the Watch snapshot promptly.
+    static let changedNotification = Notification.Name("pocketLink.pomodoroChanged")
     static var appGroupID: String { PhoneWidgetAppGroup.id }
     static var isAppGroupAvailable: Bool { PhoneWidgetAppGroup.isAvailable }
     private static let settingsKey = "pomodoro.settings.v1"
@@ -444,6 +447,9 @@ enum PomodoroStore {
         stamped.updatedAt = Date()
         writeSettings(stamped, to: localDefaults)
         writeSettings(stamped, to: sharedDefaults)
+        #if os(iOS)
+        NotificationCenter.default.post(name: changedNotification, object: nil)
+        #endif
     }
 
     /// Mirrors the master notification switch locally as well as in
@@ -509,6 +515,9 @@ enum PomodoroStore {
         if let stored = newestStoredState(), stored.updatedAt > state.updatedAt { return }
         writeState(state, to: localDefaults)
         writeState(state, to: sharedDefaults)
+        #if os(iOS)
+        NotificationCenter.default.post(name: changedNotification, object: nil)
+        #endif
     }
 
     /// Loads the state and persists a finished phase as awaiting the

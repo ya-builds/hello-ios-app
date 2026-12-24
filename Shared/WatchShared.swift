@@ -17,20 +17,43 @@ struct WatchEntry: Codable, Identifiable, Equatable {
     var startTimeText: String? = nil
 }
 
+/// Pomodoro state/settings as last published by the iPhone. The
+/// iPhone remains the source of truth; the Watch applies its own tap
+/// optimistically and the next iPhone snapshot replaces this copy.
+struct WatchPomodoroSnapshot: Codable, Equatable {
+    var state: PomodoroState
+    var settings: PomodoroSettings
+}
+
 struct WatchSnapshot: Codable, Equatable {
     var generatedAt: Date
     /// "all" (残り全部) or "today" (今日の対象だけ).
     var scope: String
     var includeOptional: Bool
     var entries: [WatchEntry]
+    /// Optional so snapshots from older iPhone versions still decode.
+    var pomodoro: WatchPomodoroSnapshot? = nil
+    /// Last step result checked by the iPhone. Optional so snapshots
+    /// from older iPhone versions still decode.
+    var healthSteps: HealthStepsDisplaySnapshot? = nil
+    /// Logical-day boundary, so the steps complication can tell when
+    /// its copy belongs to yesterday. Optional for older snapshots.
+    var dayBoundaryMinutes: Int? = nil
 }
 
 struct WatchAction: Codable, Identifiable, Equatable {
     var id: UUID
     var entryID: String
-    /// "start", "pause", "done" or "skip".
+    /// Entry actions are "start", "pause", "done" or "skip".
+    /// Pomodoro actions use entryID "pomodoro" and the PomodoroStore
+    /// action names ("startFocus", "startBreak", "pause", "resume",
+    /// "end").
     var action: String
     var createdAt: Date
+    /// For Pomodoro actions, the iPhone state version the Watch saw
+    /// when tapped. If the iPhone state moved on after that, the
+    /// queued Watch action is stale and must not override it.
+    var basePomodoroUpdatedAt: Date? = nil
 }
 
 /// Storage shared between the Watch app and its complication through an
@@ -42,6 +65,7 @@ enum WatchSharedStore {
     private static let snapshotKey = "watch.snapshot.v1"
     private static let actedKey = "watch.actedEntries.v1"
     private static let startedKey = "watch.startedEntries.v1"
+    private static let pausedKey = "watch.pausedEntries.v1"
 
     private static var defaults: UserDefaults {
         UserDefaults(suiteName: appGroupID) ?? .standard
@@ -58,6 +82,7 @@ enum WatchSharedStore {
         }
         pruneActedEntries(for: snapshot)
         pruneStartedEntries(for: snapshot)
+        prunePausedEntries(for: snapshot)
     }
 
     /// Entry IDs the user already acted on from the Watch, with the time
@@ -98,10 +123,59 @@ enum WatchSharedStore {
     }
 
     static func markStarted(entryID: String, at date: Date = Date()) {
+        var paused = loadPausedEntries()
+        if paused.removeValue(forKey: entryID) != nil {
+            savePausedEntries(paused)
+        }
         var started = loadStartedEntries()
         if let existing = started[entryID], existing <= date { return }
         started[entryID] = date
         saveStartedEntries(started)
+    }
+
+    /// Entries paused from the Watch. The iPhone completes the paused
+    /// occurrence and creates a separate remaining task, so until the
+    /// next snapshot arrives this only stops the stale copy in the
+    /// current snapshot from still looking started.
+    static func loadPausedEntries() -> [String: Date] {
+        guard let data = defaults.data(forKey: pausedKey),
+              let decoded = try? JSONDecoder().decode([String: Date].self, from: data) else {
+            return [:]
+        }
+        return decoded
+    }
+
+    private static func savePausedEntries(_ paused: [String: Date]) {
+        if let data = try? JSONEncoder().encode(paused) {
+            defaults.set(data, forKey: pausedKey)
+        }
+    }
+
+    static func markPaused(entryID: String, at date: Date = Date()) {
+        var started = loadStartedEntries()
+        if started.removeValue(forKey: entryID) != nil {
+            saveStartedEntries(started)
+        }
+        var paused = loadPausedEntries()
+        paused[entryID] = date
+        savePausedEntries(paused)
+    }
+
+    private static func prunePausedEntries(for snapshot: WatchSnapshot) {
+        var paused = loadPausedEntries()
+        guard !paused.isEmpty else { return }
+        let entriesByID = Dictionary(snapshot.entries.map { ($0.id, $0) },
+                                     uniquingKeysWith: { first, _ in first })
+        paused = paused.filter { entryID, pausedAt in
+            guard let entry = entriesByID[entryID] else { return false }
+            if let startedAt = entry.startedAt {
+                // Keep hiding the start the user paused; a start
+                // recorded after the pause is a new start and wins.
+                return startedAt <= pausedAt
+            }
+            return snapshot.generatedAt.timeIntervalSince(pausedAt) <= 120
+        }
+        savePausedEntries(paused)
     }
 
     private static func pruneStartedEntries(for snapshot: WatchSnapshot) {
@@ -139,6 +213,18 @@ enum WatchSharedStore {
 
     static func remainingCount(snapshot: WatchSnapshot?) -> Int {
         visibleEntries(snapshot: snapshot).count
+    }
+
+    /// Task-only entries. The snapshot is already limited to the
+    /// Watch display scope (残り全部／今日の対象だけ) by the iPhone,
+    /// so filtering by kind keeps that scope while excluding sites,
+    /// including optional sites.
+    static func visibleTaskEntries(snapshot: WatchSnapshot?) -> [WatchEntry] {
+        visibleEntries(snapshot: snapshot).filter { $0.kind == "task" }
+    }
+
+    static func taskRemainingCount(snapshot: WatchSnapshot?) -> Int {
+        visibleTaskEntries(snapshot: snapshot).count
     }
 }
 
