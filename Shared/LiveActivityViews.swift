@@ -167,6 +167,9 @@ struct LiveActivityCapsuleButton: View {
 
     var body: some View {
         Group {
+            #if MAIN_APP
+            label
+            #else
             if interactive {
                 switch action {
                 case .pomodoro(let value):
@@ -181,6 +184,7 @@ struct LiveActivityCapsuleButton: View {
             } else {
                 label
             }
+            #endif
         }
         .buttonStyle(.plain)
         .foregroundStyle(Color.white)
@@ -745,6 +749,9 @@ struct RemainingLiveActivityTaskRows: View {
             .contentShape(Capsule())
             .foregroundStyle(isSkip ? skipForeground : Color.white)
             .accessibilityLabel(label)
+        #if MAIN_APP
+        content
+        #else
         if interactive {
             Button(intent: RemainingTaskLiveActivityIntent(
                 entryID: task.id, action: action
@@ -753,6 +760,7 @@ struct RemainingLiveActivityTaskRows: View {
         } else {
             content
         }
+        #endif
     }
 }
 
