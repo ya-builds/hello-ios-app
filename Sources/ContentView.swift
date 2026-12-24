@@ -404,7 +404,7 @@ final class LinkStore: ObservableObject {
         LinkItem(title: "共通テスト朝トレ 10教科", urlString: "https://ya-builds.github.io/study-sites/kyotsu/"),
         LinkItem(title: "暗記カード", urlString: "https://ya-builds.github.io/study-sites/anki/"),
         LinkItem(title: "英作文練習", urlString: "https://ya-builds.github.io/study-sites/eisakubun/")
-    ] + extraDefaults + gameDefaults + knowledgeDefaults
+    ] + extraDefaults + gameDefaults + knowledgeDefaults + untaggedDefaults
 
     static let extraDefaults: [LinkItem] = [
         LinkItem(title: "時事クイズ", urlString: "https://ya-builds.github.io/study-sites/jiji/", category: "勉強", tags: ["勉強"]),
@@ -419,6 +419,13 @@ final class LinkStore: ObservableObject {
 
     static let knowledgeDefaults: [LinkItem] = [
         LinkItem(title: "活用術ナレッジ", urlString: "https://ya-builds.github.io/study-sites/knowledge/", category: "ナレッジ", tags: ["ナレッジ"], isOptional: true)
+    ]
+
+    /// Optional sites with no tag. Tag-less items are stored the
+    /// same way the editor saves them: category nil, tags empty,
+    /// which the list shows under 「なし」.
+    static let untaggedDefaults: [LinkItem] = [
+        LinkItem(title: "シンプル家計簿", urlString: "https://ya-builds.github.io/study-sites/kakeibo/", category: nil, tags: [], isOptional: true)
     ]
 
     var sortedItems: [LinkItem] {
@@ -7967,6 +7974,7 @@ extension URL: @retroactive Identifiable { public var id: String { absoluteStrin
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("6.88", ["初期サイトを追加しました。"]),
         ("6.87", ["ポモドーロの表示を見直しました。"]),
         ("6.86", ["ウィジェットの表示を見直しました。"]),
         ("6.85", ["ウィジェットの表示を見直しました。"]),
