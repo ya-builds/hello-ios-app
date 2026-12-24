@@ -746,10 +746,13 @@ struct RemainingLiveActivityPomodoroButton: View {
     var state: RemainingLiveActivityAttributes.ContentState
     var interactive: Bool = true
     /// Preview override; nil reads the real Pomodoro state.
-    var previewAction: (action: String, title: String, icon: String)? = nil
+    var previewShowsButton: Bool? = nil
 
     private var nextAction: (action: String, title: String, icon: String)? {
-        if let previewAction { return previewAction }
+        if let previewShowsButton {
+            return previewShowsButton
+                ? ("startFocus", "ポモドーロ開始", "play.fill") : nil
+        }
         switch PomodoroStore.loadState().effective().phase {
         case .idle, .awaitingFocus:
             return ("startFocus", "ポモドーロ開始", "play.fill")
@@ -774,7 +777,7 @@ struct RemainingLiveActivityPomodoroButton: View {
 struct RemainingLiveActivityLockContent: View {
     var state: RemainingLiveActivityAttributes.ContentState
     var interactive: Bool = true
-    var previewPomodoroAction: (action: String, title: String, icon: String)? = nil
+    var previewShowsPomodoroButton: Bool? = nil
 
     var body: some View {
         VStack(spacing: 8) {
@@ -808,7 +811,7 @@ struct RemainingLiveActivityLockContent: View {
             )
             RemainingLiveActivityPomodoroButton(
                 state: state, interactive: interactive,
-                previewAction: previewPomodoroAction)
+                previewShowsButton: previewShowsPomodoroButton)
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 10)
@@ -823,7 +826,7 @@ struct RemainingLiveActivityLockContent: View {
 struct RemainingDynamicIslandPieces {
     var state: RemainingLiveActivityAttributes.ContentState
     var interactive: Bool = true
-    var previewPomodoroAction: (action: String, title: String, icon: String)? = nil
+    var previewShowsPomodoroButton: Bool? = nil
 
     @ViewBuilder
     var expandedLeading: some View {
@@ -862,7 +865,7 @@ struct RemainingDynamicIslandPieces {
                                           interactive: interactive)
             RemainingLiveActivityPomodoroButton(
                 state: state, interactive: interactive,
-                previewAction: previewPomodoroAction)
+                previewShowsButton: previewShowsPomodoroButton)
         }
     }
 

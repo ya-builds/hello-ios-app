@@ -715,8 +715,9 @@ struct LiveActivityPreviewView: View {
                     PomodoroLiveActivityLockContent(state: pomodoroState,
                                                     interactive: false)
                 }
-                islandPreview(pieces: PomodoroDynamicIslandPieces(
-                    state: pomodoroState, interactive: false))
+                islandPreview(pieces: IslandPreviewPieces(
+                    PomodoroDynamicIslandPieces(state: pomodoroState,
+                                                interactive: false)))
             }
             previewBlock(title: "開始中のサイト／タスク",
                          enabled: settings.startedEntryLiveActivityEnabled) {
@@ -725,20 +726,22 @@ struct LiveActivityPreviewView: View {
                         state: startedState, entryID: "task-preview",
                         kind: "task", interactive: false)
                 }
-                islandPreview(pieces: StartedEntryDynamicIslandPieces(
-                    state: startedState, entryID: "task-preview",
-                    kind: "task", interactive: false))
+                islandPreview(pieces: IslandPreviewPieces(
+                    StartedEntryDynamicIslandPieces(
+                        state: startedState, entryID: "task-preview",
+                        kind: "task", interactive: false)))
             }
             previewBlock(title: "未完了タスク",
                          enabled: settings.remainingLiveActivityEnabled) {
                 lockPreview(backgroundHex: remainingState.backgroundHex) {
                     RemainingLiveActivityLockContent(
                         state: remainingState, interactive: false,
-                        previewPomodoroAction: ("startFocus", "ポモドーロ開始", "play.fill"))
+                        previewShowsPomodoroButton: true)
                 }
-                islandPreview(pieces: RemainingDynamicIslandPieces(
-                    state: remainingState, interactive: false,
-                    previewPomodoroAction: ("startFocus", "ポモドーロ開始", "play.fill")))
+                islandPreview(pieces: IslandPreviewPieces(
+                    RemainingDynamicIslandPieces(
+                        state: remainingState, interactive: false,
+                        previewShowsPomodoroButton: true)))
             }
         }
         .accessibilityElement(children: .contain)
@@ -853,8 +856,7 @@ struct LiveActivityPreviewView: View {
 
     /// Dynamic Island expanded, compact and minimal shapes, using
     /// the same pieces as the real island on a black island shape.
-    private func islandPreview<Pieces>(pieces: Pieces) -> some View
-        where Pieces: DynamicIslandPreviewPieces {
+    private func islandPreview(pieces: IslandPreviewPieces) -> some View {
         VStack(spacing: 6) {
             VStack(spacing: 8) {
                 HStack(spacing: 12) {
@@ -891,24 +893,43 @@ struct LiveActivityPreviewView: View {
     }
 }
 
-/// The Dynamic Island pieces of one activity kind, for the preview.
-protocol DynamicIslandPreviewPieces {
-    associatedtype ExpandedLeading: View
-    associatedtype ExpandedCenter: View
-    associatedtype ExpandedTrailing: View
-    associatedtype ExpandedBottom: View
-    associatedtype CompactLeading: View
-    associatedtype CompactTrailing: View
-    associatedtype Minimal: View
-    var expandedLeading: ExpandedLeading { get }
-    var expandedCenter: ExpandedCenter { get }
-    var expandedTrailing: ExpandedTrailing { get }
-    var expandedBottom: ExpandedBottom { get }
-    var compactLeading: CompactLeading { get }
-    var compactTrailing: CompactTrailing { get }
-    var minimal: Minimal { get }
-}
+/// Type-erased Dynamic Island pieces for the settings preview.
+struct IslandPreviewPieces {
+    let expandedLeading: AnyView
+    let expandedCenter: AnyView
+    let expandedTrailing: AnyView
+    let expandedBottom: AnyView
+    let compactLeading: AnyView
+    let compactTrailing: AnyView
+    let minimal: AnyView
 
-extension PomodoroDynamicIslandPieces: DynamicIslandPreviewPieces {}
-extension StartedEntryDynamicIslandPieces: DynamicIslandPreviewPieces {}
-extension RemainingDynamicIslandPieces: DynamicIslandPreviewPieces {}
+    init(_ pieces: PomodoroDynamicIslandPieces) {
+        expandedLeading = AnyView(pieces.expandedLeading)
+        expandedCenter = AnyView(pieces.expandedCenter)
+        expandedTrailing = AnyView(pieces.expandedTrailing)
+        expandedBottom = AnyView(pieces.expandedBottom)
+        compactLeading = AnyView(pieces.compactLeading)
+        compactTrailing = AnyView(pieces.compactTrailing)
+        minimal = AnyView(pieces.minimal)
+    }
+
+    init(_ pieces: StartedEntryDynamicIslandPieces) {
+        expandedLeading = AnyView(pieces.expandedLeading)
+        expandedCenter = AnyView(pieces.expandedCenter)
+        expandedTrailing = AnyView(pieces.expandedTrailing)
+        expandedBottom = AnyView(pieces.expandedBottom)
+        compactLeading = AnyView(pieces.compactLeading)
+        compactTrailing = AnyView(pieces.compactTrailing)
+        minimal = AnyView(pieces.minimal)
+    }
+
+    init(_ pieces: RemainingDynamicIslandPieces) {
+        expandedLeading = AnyView(pieces.expandedLeading)
+        expandedCenter = AnyView(pieces.expandedCenter)
+        expandedTrailing = AnyView(pieces.expandedTrailing)
+        expandedBottom = AnyView(pieces.expandedBottom)
+        compactLeading = AnyView(pieces.compactLeading)
+        compactTrailing = AnyView(pieces.compactTrailing)
+        minimal = AnyView(pieces.minimal)
+    }
+}
