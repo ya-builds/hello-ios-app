@@ -656,7 +656,6 @@ struct StartedEntryDynamicIslandPieces {
     }
 }
 
-#if false
 // MARK: - Remaining tasks
 
 extension RemainingLiveActivityAttributes.ContentState {
@@ -753,14 +752,10 @@ struct RemainingLiveActivityTaskRows: View {
         #if MAIN_APP
         content
         #else
-        if interactive {
-            Button(intent: RemainingTaskLiveActivityIntent(
-                entryID: task.id, action: action
-            )) { content }
-                .buttonStyle(.plain)
-        } else {
-            content
-        }
+        Button(intent: RemainingTaskLiveActivityIntent(
+            entryID: task.id, action: action
+        )) { content }
+            .buttonStyle(.plain)
         #endif
     }
 }
@@ -952,5 +947,4 @@ struct RemainingDynamicIslandPieces {
         }
     }
 }
-#endif
 #endif

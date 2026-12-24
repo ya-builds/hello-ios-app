@@ -2545,18 +2545,27 @@ struct StartedEntryLiveActivity: Widget {
 
 struct RemainingLiveActivity: Widget {
     var body: some WidgetConfiguration {
-        ActivityConfiguration(for: RemainingLiveActivityAttributes.self) { _ in
-            Text("未完了タスク")
-        } dynamicIsland: { _ in
-            DynamicIsland {
-                DynamicIslandExpandedRegion(.center) { Text("未完了タスク") }
+        ActivityConfiguration(for: RemainingLiveActivityAttributes.self) { context in
+            RemainingLiveActivityLockContent(state: context.state)
+                .activityBackgroundTint(Color(hex: context.state.backgroundHex.last ?? "FFFFFF"))
+                .activitySystemActionForegroundColor(liveActivityForeground(backgroundHex: context.state.backgroundHex,
+                                                                             photo: context.state.photo))
+                .widgetURL(URL(string: "mainichi-chotto://tag/%E3%81%99%E3%81%B9%E3%81%A6"))
+        } dynamicIsland: { context in
+            let pieces = RemainingDynamicIslandPieces(state: context.state)
+            return DynamicIsland {
+                DynamicIslandExpandedRegion(.leading) { pieces.expandedLeading }
+                DynamicIslandExpandedRegion(.center) { pieces.expandedCenter }
+                DynamicIslandExpandedRegion(.trailing) { pieces.expandedTrailing }
+                DynamicIslandExpandedRegion(.bottom) { pieces.expandedBottom }
             } compactLeading: {
-                Image(systemName: "pawprint.fill")
+                pieces.compactLeading
             } compactTrailing: {
-                Text("0件")
+                pieces.compactTrailing
             } minimal: {
-                Text("0")
+                pieces.minimal
             }
+            .keylineTint(Color(hex: context.state.accentHex))
         }
     }
 }
