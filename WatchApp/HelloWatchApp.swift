@@ -519,8 +519,7 @@ struct WatchPomodoroRow: View {
     var body: some View {
         TimelineView(.periodic(from: .now, by: 1)) { context in
             HStack(spacing: 6) {
-                Image(systemName: "timer")
-                    .foregroundStyle(.teal)
+                TomatoIcon(size: 18)
                 if let pomodoro = store.pomodoro {
                     let state = pomodoro.state.effective(at: context.date)
                     Text(state.isPaused ? "\(state.phase.label)・一時停止中" : state.phase.label)
@@ -569,9 +568,10 @@ struct WatchPomodoroView: View {
                     TimelineView(.periodic(from: .now, by: 1)) { context in
                         let state = pomodoro.state.effective(at: context.date)
                         VStack(spacing: 10) {
-                            Text(state.isPaused ? "\(state.phase.label)・一時停止中" : state.phase.label)
+                            PomodoroTomatoLabel(
+                                text: state.isPaused ? "\(state.phase.label)・一時停止中" : state.phase.label,
+                                iconSize: 20)
                                 .font(.headline)
-                                .foregroundStyle(.teal)
                             WatchPomodoroTimeText(pomodoro: pomodoro, now: context.date)
                                 .font(.system(size: 40, weight: .bold, design: .rounded))
                                 .monospacedDigit()
@@ -586,9 +586,7 @@ struct WatchPomodoroView: View {
                         }
                     }
                 } else {
-                    Image(systemName: "timer")
-                        .font(.title2)
-                        .foregroundStyle(.teal)
+                    TomatoIcon(size: 30)
                     Text("iPhoneでアプリを開くと同期します")
                         .font(.footnote)
                         .multilineTextAlignment(.center)

@@ -2009,7 +2009,7 @@ struct ContentView: View {
                 ToolbarItemGroup(placement: .topBarTrailing) {
                     Menu {
                         Button { showingReminders = true } label: { Label("通知設定", systemImage: "bell") }
-                        Button { showingPomodoro = true } label: { Label("ポモドーロ", systemImage: "timer") }
+                        Button { showingPomodoro = true } label: { Label { Text("ポモドーロ") } icon: { TomatoIcon(size: 20) } }
                         Button { requestCheckAll() } label: { Label("すべて最新確認", systemImage: "arrow.clockwise") }
                             .disabled(!browserSession.checkingIDs.isEmpty)
                         Menu {
@@ -3862,7 +3862,7 @@ struct ContentView: View {
                 Button { showingDayPeriods = true } label: { Label("通常の日／休みの日", systemImage: "calendar.badge.clock") }
                 Button { showingAppLockSettings = true } label: { Label("Face IDロック", systemImage: "faceid") }
                 Button { showingReminders = true } label: { Label("通知設定", systemImage: "bell") }
-                Button { showingPomodoro = true } label: { Label("ポモドーロ", systemImage: "timer") }
+                Button { showingPomodoro = true } label: { Label { Text("ポモドーロ") } icon: { TomatoIcon(size: 20) } }
             }
             DisclosureGroup("タスク追加の許可", isExpanded: behaviorExpansion("taskAdd")) {
                 Toggle("リンクからタスクを追加", isOn: $linkTaskAddAllowed)
@@ -7967,6 +7967,7 @@ extension URL: @retroactive Identifiable { public var id: String { absoluteStrin
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("6.87", ["ポモドーロの表示を見直しました。"]),
         ("6.86", ["ウィジェットの表示を見直しました。"]),
         ("6.85", ["ウィジェットの表示を見直しました。"]),
         ("6.84", ["設定画面と一覧の表示を見直しました。"]),

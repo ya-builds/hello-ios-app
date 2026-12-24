@@ -166,7 +166,7 @@ struct PomodoroComplicationView: View {
             }
         case .accessoryRectangular:
             VStack(alignment: .leading, spacing: 2) {
-                Label(phaseLabel, systemImage: "timer")
+                PomodoroTomatoLabel(text: phaseLabel, iconSize: 14)
                     .font(.caption2)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
@@ -179,8 +179,7 @@ struct PomodoroComplicationView: View {
             ZStack {
                 AccessoryWidgetBackground()
                 VStack(spacing: 0) {
-                    Image(systemName: "timer")
-                        .font(.caption)
+                    TomatoIcon(size: 15)
                     timeText
                         .font(.caption.weight(.semibold))
                         .monospacedDigit()
@@ -193,8 +192,7 @@ struct PomodoroComplicationView: View {
             ZStack {
                 AccessoryWidgetBackground()
                 VStack(spacing: 0) {
-                    Image(systemName: "timer")
-                        .font(.caption)
+                    TomatoIcon(size: 15)
                     timeText
                         .font(.caption.weight(.semibold))
                         .monospacedDigit()

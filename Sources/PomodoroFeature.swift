@@ -150,7 +150,7 @@ struct PomodoroView: View {
                             )
                         }
                         VStack(alignment: showsCharacter ? .leading : .center, spacing: 8) {
-                            Label(model.state.phase.label, systemImage: seasonalTheme.symbol)
+                            PomodoroTomatoLabel(text: model.state.phase.label, iconSize: 20)
                                 .font(.headline)
                                 .foregroundStyle(inkColor)
                                 .padding(.horizontal, 10)

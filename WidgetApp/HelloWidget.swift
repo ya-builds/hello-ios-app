@@ -1484,8 +1484,7 @@ struct PomodoroWidgetView: View {
                 ZStack {
                     AccessoryWidgetBackground()
                     VStack(spacing: 0) {
-                        Image(systemName: "timer")
-                            .font(.caption)
+                        TomatoIcon(size: 15)
                         accessoryRemainingText
                             .font(.caption.monospacedDigit().weight(.bold))
                             .lineLimit(1)
@@ -1495,7 +1494,7 @@ struct PomodoroWidgetView: View {
             case .accessoryRectangular:
                 HStack(spacing: 8) {
                     VStack(alignment: .leading, spacing: 1) {
-                        Text(state.phase.label)
+                        PomodoroTomatoLabel(text: state.phase.label, iconSize: 16)
                             .font(.subheadline.weight(.bold))
                         accessoryRemainingText
                             .font(.title2.monospacedDigit().weight(.bold))
@@ -1519,11 +1518,12 @@ struct PomodoroWidgetView: View {
                                 }
                                 VStack(alignment: .leading, spacing: 1) {
                                     HStack(spacing: 4) {
-                                        Image(systemName: theme.symbol)
-                                            .foregroundStyle(appColor)
-                                        Text(state.phase.label)
-                                            .font(.headline.weight(.bold))
-                                            .lineLimit(1)
+                                        TomatoIcon(size: 22)
+                                        if state.phase != .idle {
+                                            Text(state.phase.label)
+                                                .font(.headline.weight(.bold))
+                                                .lineLimit(1)
+                                        }
                                         if state.completedFocusCount > 0 {
                                             Text("\(state.completedFocusCount)回")
                                                 .font(.caption.weight(.bold))
@@ -1548,8 +1548,7 @@ struct PomodoroWidgetView: View {
                             }
                             VStack(alignment: .leading, spacing: 8) {
                                 HStack(spacing: 5) {
-                                    Image(systemName: theme.symbol)
-                                        .foregroundStyle(appColor)
+                                    TomatoIcon(size: 24)
                                     Text(state.phase.label)
                                         .font(.title3.weight(.semibold))
                                         .lineLimit(1)
@@ -2299,8 +2298,7 @@ struct StandByWidgetView: View {
     private var pomodoroView: some View {
         VStack(spacing: 8) {
             HStack(spacing: 5) {
-                Image(systemName: "timer")
-                    .foregroundStyle(accent)
+                TomatoIcon(size: 22)
                 Text(state.phase.label)
                     .font(.headline.weight(.bold))
                     .lineLimit(1)
@@ -2501,8 +2499,9 @@ struct PomodoroLiveActivity: Widget {
                 }
                 DynamicIslandExpandedRegion(.center) {
                     VStack(spacing: 2) {
-                        Label(context.state.effectivePhase(isStale: context.isStale).label,
-                              systemImage: context.state.themeSymbol)
+                        PomodoroTomatoLabel(
+                            text: context.state.effectivePhase(isStale: context.isStale).label,
+                            iconSize: 22)
                             .font(.title3.weight(.semibold))
                             .lineLimit(1)
                         if effectiveCompletedCount(context) > 0 {
@@ -2543,9 +2542,12 @@ struct PomodoroLiveActivity: Widget {
                         .frame(width: 52)
                 }
             } minimal: {
-                Image(systemName: context.state.appLockDisplay == .hide
-                      ? "lock.fill" : context.state.themeSymbol)
-                    .foregroundStyle(Color(hex: context.state.accentHex))
+                if context.state.appLockDisplay == .hide {
+                    Image(systemName: "lock.fill")
+                        .foregroundStyle(Color(hex: context.state.accentHex))
+                } else {
+                    TomatoIcon(size: 20)
+                }
             }
             .keylineTint(Color(hex: context.state.accentHex))
         }
@@ -2587,9 +2589,7 @@ private struct PomodoroLiveActivityCharacter: View {
                 accent: Color(hex: context.state.accentHex)
             )
         } else {
-            Image(systemName: context.state.themeSymbol)
-                .font(.system(size: size * 0.55, weight: .bold))
-                .foregroundStyle(Color(hex: context.state.accentHex))
+            TomatoIcon(size: size * 0.8)
                 .frame(width: size, height: size)
         }
     }
@@ -2684,8 +2684,9 @@ private struct PomodoroLiveActivityLockView: View {
             HStack(spacing: 12) {
                 PomodoroLiveActivityCharacter(context: context, size: 54)
                 VStack(alignment: .leading, spacing: 3) {
-                    Label(context.state.effectivePhase(isStale: context.isStale).label,
-                          systemImage: context.state.themeSymbol)
+                    PomodoroTomatoLabel(
+                        text: context.state.effectivePhase(isStale: context.isStale).label,
+                        iconSize: 24)
                         .font(.title3.weight(.semibold))
                         .lineLimit(1)
                     if effectiveCompletedCount(context) > 0 {
