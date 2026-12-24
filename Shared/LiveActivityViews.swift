@@ -763,32 +763,8 @@ struct RemainingLiveActivityTaskRows: View {
 struct RemainingLiveActivityPomodoroButton: View {
     var state: RemainingLiveActivityAttributes.ContentState
     var interactive: Bool = true
-    /// Preview override; nil reads the real Pomodoro state.
     var previewShowsButton: Bool? = nil
-
-    private var nextAction: (action: String, title: String, icon: String)? {
-        if let previewShowsButton {
-            return previewShowsButton
-                ? ("startFocus", "ポモドーロ開始", "play.fill") : nil
-        }
-        switch PomodoroStore.loadState().effective().phase {
-        case .idle, .awaitingFocus:
-            return ("startFocus", "ポモドーロ開始", "play.fill")
-        case .awaitingBreak:
-            return ("startBreak", "休憩する", "cup.and.saucer.fill")
-        case .focus, .breakTime, .longBreak:
-            return nil
-        }
-    }
-
-    var body: some View {
-        if state.appLockDisplay == .show, let nextAction {
-            LiveActivityCapsuleButton(
-                title: nextAction.title, icon: nextAction.icon,
-                inkHex: state.inkHex, interactive: interactive, height: 36,
-                action: .pomodoro(nextAction.action))
-        }
-    }
+    var body: some View { EmptyView() }
 }
 
 /// Lock Screen content of the remaining-tasks Live Activity.
