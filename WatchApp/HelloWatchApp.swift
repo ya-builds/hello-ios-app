@@ -94,6 +94,13 @@ final class WatchStore: NSObject, ObservableObject {
 
     var pomodoro: WatchPomodoroSnapshot? { snapshot?.pomodoro }
 
+    /// Face ID lock setting from the iPhone: hide entry titles.
+    var hideTitles: Bool { snapshot?.hideTitles ?? false }
+
+    func displayTitle(for entry: WatchEntry) -> String {
+        hideTitles ? (entry.kind == "task" ? "タスク" : "サイト") : entry.title
+    }
+
     /// Sends a Pomodoro action to the iPhone. The local copy is
     /// updated optimistically so the Watch and its complication react
     /// immediately; the next iPhone snapshot is authoritative and
@@ -162,6 +169,8 @@ final class WatchStore: NSObject, ObservableObject {
     }
 
     func send(action: String, for entry: WatchEntry) {
+        // Titles hidden: no blind operations from the Watch.
+        guard !hideTitles else { return }
         let watchAction = WatchAction(id: UUID(),
                                       entryID: entry.id,
                                       action: action,
@@ -356,7 +365,7 @@ struct WatchEntryRow: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 2) {
-            Text(entry.title)
+            Text(store.displayTitle(for: entry))
                 .lineLimit(2)
             if store.isStarted(entry) {
                 Text("開始中")
@@ -367,7 +376,7 @@ struct WatchEntryRow: View {
                     .font(.caption2)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
-            } else if !entry.tag.isEmpty {
+            } else if !store.hideTitles, !entry.tag.isEmpty {
                 Text(entry.tag)
                     .font(.caption2)
                     .foregroundStyle(.secondary)
@@ -427,9 +436,9 @@ struct WatchEntryDetailView: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 10) {
-                Text(entry.title)
+                Text(store.displayTitle(for: entry))
                     .font(.headline)
-                if !entry.memo.isEmpty {
+                if !store.hideTitles, !entry.memo.isEmpty {
                     Text(entry.memo)
                         .font(.footnote)
                         .foregroundStyle(.secondary)
@@ -444,6 +453,7 @@ struct WatchEntryDetailView: View {
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                 }
+                if !store.hideTitles {
                 if !store.isStarted(entry) {
                     Button {
                         store.send(action: "start", for: entry)
@@ -482,10 +492,11 @@ struct WatchEntryDetailView: View {
                 }
                 .buttonStyle(.bordered)
                 .tint(.indigo)
+                }
             }
             .padding(.horizontal, 4)
         }
-        .navigationTitle(entry.tag.isEmpty ? "残り" : entry.tag)
+        .navigationTitle(store.hideTitles || entry.tag.isEmpty ? "残り" : entry.tag)
     }
 }
 
@@ -777,7 +788,8 @@ struct WatchDailyNoteRow: View {
         let current = note?.isCurrent(at: Date(), dayBoundaryMinutes: boundary) == true
             ? note : nil
         HStack(spacing: 6) {
-            if let data = current?.photoData, let image = UIImage(data: data) {
+            if !store.hideTitles,
+               let data = current?.photoData, let image = UIImage(data: data) {
                 Image(uiImage: image)
                     .resizable()
                     .scaledToFill()
@@ -794,8 +806,10 @@ struct WatchDailyNoteRow: View {
                     .font(.caption2)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
-                Text(current.map { $0.memo.isEmpty ? "今日の写真" : $0.memo }
-                     ?? "タップして見る")
+                Text(store.hideTitles
+                     ? (current?.isEmpty ?? true ? "まだありません" : "今日の一言があります")
+                     : (current.map { $0.memo.isEmpty ? "今日の写真" : $0.memo }
+                        ?? "タップして見る"))
                     .lineLimit(1)
                     .truncationMode(.tail)
             }
@@ -813,7 +827,15 @@ struct WatchDailyNoteView: View {
                 let boundary = store.snapshot?.dayBoundaryMinutes ?? 0
                 let current = note?.isCurrent(at: Date(), dayBoundaryMinutes: boundary) == true
                     ? note : nil
-                if let current, !current.isEmpty {
+                if store.hideTitles {
+                    Image(systemName: "lock.fill")
+                        .font(.title2)
+                        .foregroundStyle(.pink)
+                    Text(current?.isEmpty ?? true
+                         ? "今日の一言はまだありません" : "今日の一言があります")
+                        .font(.footnote.weight(.semibold))
+                        .multilineTextAlignment(.center)
+                } else if let current, !current.isEmpty {
                     if let data = current.photoData, let image = UIImage(data: data) {
                         Image(uiImage: image)
                             .resizable()

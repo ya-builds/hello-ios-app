@@ -175,6 +175,10 @@ struct HelloWidgetActionIntent: AppIntent {
     }
 
     func perform() async throws -> some IntentResult {
+        // Face ID lock: actions are allowed only while titles show.
+        guard AppLockStore.loadSharedConfig().allowsWidgetActions else {
+            return .result()
+        }
         let logicalDay = Date(timeIntervalSince1970: logicalDayEpoch)
         if mode == "twoStep", action != "start" {
             let confirmation = PhoneWidgetStore.loadConfirmation()
@@ -373,9 +377,12 @@ private func resolveConfig(entry: HelloWidgetEntry, family: WidgetFamily) -> Res
         showRowBackground: config.rowBackground == .automatic
             ? (defaults.showRowBackground ?? true)
             : config.rowBackground == .on,
-        actionMode: config.actionMode == .automatic
-            ? (isLock ? defaults.lockActionMode : defaults.homeActionMode)
-            : config.actionMode.rawValue
+        // Face ID lock: no actions while titles are hidden.
+        actionMode: (entry.snapshot?.appLockDisplay ?? .show) != .show
+            ? "displayOnly"
+            : (config.actionMode == .automatic
+                ? (isLock ? defaults.lockActionMode : defaults.homeActionMode)
+                : config.actionMode.rawValue)
     )
 }
 
@@ -430,6 +437,11 @@ struct HelloWidgetView: View {
     var body: some View {
         let result = visibleEntries(entry: entry, config: config)
         Group {
+            if (entry.snapshot?.appLockDisplay ?? .show) == .hide {
+                lockedView
+            } else if (entry.snapshot?.appLockDisplay ?? .show) == .countOnly {
+                countOnlyView(count: result.entries.count)
+            } else {
             switch family {
             case .accessoryCircular:
                 circularView(count: result.entries.count)
@@ -440,6 +452,7 @@ struct HelloWidgetView: View {
             default:
                 homeView(day: result.day, entries: result.entries)
             }
+            }
         }
         .containerBackground(for: .widget) { backgroundView }
         .widgetURL(tagURL)
@@ -448,6 +461,75 @@ struct HelloWidgetView: View {
     private var tagURL: URL? {
         let encoded = config.tag.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? ""
         return URL(string: "mainichi-chotto://tag/\(encoded)")
+    }
+
+    /// Face ID lock, 内容を隠す: character and a lock note only.
+    private var lockedView: some View {
+        VStack(spacing: 4) {
+            if family == .accessoryInline {
+                Label("ロック中", systemImage: "lock.fill")
+            } else {
+                Image(systemName: "lock.fill")
+                    .font(.title3.weight(.bold))
+                if family != .accessoryCircular {
+                    Text("ロック中")
+                        .font(.headline.weight(.semibold))
+                        .lineLimit(1)
+                }
+            }
+        }
+        .foregroundStyle(family == .accessoryCircular
+                         || family == .accessoryRectangular
+                         || family == .accessoryInline
+                         ? Color.primary
+                         : Color(hex: theme.onBackgroundHex))
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .accessibilityLabel("ロック中")
+    }
+
+    /// Face ID lock, 件数だけ表示: the remaining count, no titles.
+    private func countOnlyView(count: Int) -> some View {
+        Group {
+            switch family {
+            case .accessoryCircular:
+                circularView(count: count)
+            case .accessoryInline:
+                Label("\(inlineDateText(for: entry.date)) あと\(count)件",
+                      systemImage: "pawprint.fill")
+            case .accessoryRectangular:
+                HStack(spacing: 4) {
+                    Image(systemName: "pawprint.fill")
+                        .font(.subheadline.weight(.bold))
+                    Text("残り\(count)件")
+                        .font(.headline.weight(.semibold))
+                        .lineLimit(1)
+                    Spacer(minLength: 4)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity,
+                       alignment: .topLeading)
+            default:
+                HStack(spacing: 10) {
+                    if config.showCharacter {
+                        WidgetCharacterFace(
+                            characterID: entry.snapshot?.characterID ?? "bear",
+                            sleeping: count == 0,
+                            size: family == .systemLarge ? 76 : 58,
+                            accent: Color(hex: theme.accentHex))
+                    }
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(count == 0 ? "今日はおしまい" : "残り\(count)件")
+                            .font(.title3.weight(.bold))
+                            .foregroundStyle(Color(hex: theme.onBackgroundHex))
+                            .lineLimit(1)
+                    }
+                    Spacer(minLength: 0)
+                }
+                .padding(family == .systemLarge ? 8 : 6)
+                .frame(maxWidth: .infinity, maxHeight: .infinity,
+                       alignment: .leading)
+            }
+        }
+        .accessibilityLabel("残り\(count)件")
     }
 
     @ViewBuilder
@@ -1646,12 +1728,19 @@ struct DailyNoteWidgetView: View {
     private var isAccessory: Bool {
         family == .accessoryCircular || family == .accessoryRectangular || family == .accessoryInline
     }
+    private var lockDisplay: AppLockWidgetDisplay {
+        entry.snapshot?.appLockDisplay ?? .show
+    }
     private var photoImage: UIImage? {
-        guard note?.hasPhoto == true,
+        guard lockDisplay == .show, note?.hasPhoto == true,
               let data = DailyNoteWidgetPhotoStore.loadImageData() else { return nil }
         return UIImage(data: data)
     }
     private var memoText: String {
+        if lockDisplay == .hide { return "ロック中" }
+        if lockDisplay == .countOnly {
+            return (note?.isEmpty ?? true) ? "まだありません" : "今日の一言があります"
+        }
         guard entry.isAppGroupAvailable else { return "共有設定が使えません" }
         guard let note, !note.isEmpty else {
             return "タップして一言・写真を残す"
@@ -2057,9 +2146,15 @@ struct StartedEntryLiveActivity: Widget {
                     StartedEntryLiveActivityCharacter(context: context, size: 24)
                 }
             } compactTrailing: {
-                StartedEntryLiveActivityTimer(context: context)
-                    .font(.subheadline.monospacedDigit().weight(.bold))
-                    .frame(width: 52)
+                if context.state.appLockDisplay == .hide {
+                    Image(systemName: "lock.fill")
+                        .font(.subheadline.weight(.bold))
+                        .frame(width: 52)
+                } else {
+                    StartedEntryLiveActivityTimer(context: context)
+                        .font(.subheadline.monospacedDigit().weight(.bold))
+                        .frame(width: 52)
+                }
             } minimal: {
                 Image(systemName: context.attributes.kind == "task"
                       ? "checklist" : context.state.themeSymbol)
@@ -2075,6 +2170,9 @@ struct StartedEntryLiveActivity: Widget {
 private func startedDisplayTitle(
     _ context: ActivityViewContext<StartedEntryLiveActivityAttributes>
 ) -> String {
+    if context.state.appLockDisplay == .hide {
+        return "ロック中"
+    }
     if context.state.showsTaskNames ?? true {
         return context.state.title
     }
@@ -2126,10 +2224,12 @@ private struct StartedEntryLiveActivityButtons: View {
     var context: ActivityViewContext<StartedEntryLiveActivityAttributes>
 
     var body: some View {
+        if context.state.appLockDisplay == .show {
         HStack(spacing: 8) {
             button(action: "complete", title: "完了", icon: "checkmark.circle.fill")
             button(action: "pause", title: "一時停止", icon: "pause.fill")
             button(action: "skip", title: "今日はやらない", icon: "moon.fill")
+        }
         }
     }
 
@@ -2171,10 +2271,12 @@ private struct StartedEntryLiveActivityLockView: View {
                         .font(.title3.weight(.semibold))
                         .lineLimit(2)
                     HStack(spacing: 6) {
-                        if !context.state.tag.isEmpty {
+                        if context.state.appLockDisplay == .show,
+                           !context.state.tag.isEmpty {
                             Text(context.state.tag)
                         }
-                        if let estimateText {
+                        if context.state.appLockDisplay != .hide,
+                           let estimateText {
                             Text(estimateText)
                         }
                     }
@@ -2190,6 +2292,7 @@ private struct StartedEntryLiveActivityLockView: View {
                     }
                 }
                 Spacer(minLength: 8)
+                if context.state.appLockDisplay != .hide {
                 VStack(alignment: .trailing, spacing: 2) {
                     StartedEntryLiveActivityTimer(context: context)
                         .font(.system(size: 38, weight: .bold, design: .rounded).monospacedDigit())
@@ -2197,6 +2300,7 @@ private struct StartedEntryLiveActivityLockView: View {
                          ? "目安まで" : "経過")
                         .font(.caption.weight(.semibold))
                         .opacity(0.88)
+                }
                 }
             }
             StartedEntryLiveActivityButtons(context: context)
@@ -2231,14 +2335,14 @@ struct RemainingLiveActivity: Widget {
                             .font(.title3.weight(.bold))
                             .foregroundStyle(Color(hex: context.state.accentHex))
                     }
-                    Text(context.state.remainingCount == 0
-                         ? "タスクはおしまい"
-                         : "未完了タスク \(context.state.remainingCount)件")
+                    Text(remainingHeaderText(context.state))
                         .font(.title3.weight(.semibold))
                         .lineLimit(1)
                     Spacer(minLength: 4)
+                    if context.state.appLockDisplay != .hide {
                     Text("\(context.state.remainingCount)")
                         .font(.system(size: 34, weight: .bold, design: .rounded).monospacedDigit())
+                    }
                 }
                 RemainingLiveActivityTaskRows(
                     context: context,
@@ -2275,15 +2379,17 @@ struct RemainingLiveActivity: Widget {
                     }
                 }
                 DynamicIslandExpandedRegion(.center) {
-                    Text(context.state.remainingCount == 0
-                         ? "タスクはおしまい"
-                         : "未完了タスク \(context.state.remainingCount)件")
+                    Text(remainingHeaderText(context.state))
                         .font(.title3.weight(.semibold))
                         .lineLimit(1)
                 }
                 DynamicIslandExpandedRegion(.trailing) {
-                    Text("\(context.state.remainingCount)")
-                        .font(.title2.monospacedDigit().weight(.bold))
+                    if context.state.appLockDisplay == .hide {
+                        Image(systemName: "lock.fill")
+                    } else {
+                        Text("\(context.state.remainingCount)")
+                            .font(.title2.monospacedDigit().weight(.bold))
+                    }
                 }
                 DynamicIslandExpandedRegion(.bottom) {
                     VStack(spacing: 8) {
@@ -2325,22 +2431,48 @@ struct RemainingLiveActivity: Widget {
                     }
                 }
             } compactTrailing: {
-                Text("\(context.state.remainingCount)件")
-                    .font(.subheadline.monospacedDigit().weight(.bold))
+                if context.state.appLockDisplay == .hide {
+                    Image(systemName: "lock.fill")
+                        .font(.subheadline.weight(.bold))
+                } else {
+                    Text("\(context.state.remainingCount)件")
+                        .font(.subheadline.monospacedDigit().weight(.bold))
+                }
             } minimal: {
-                Text("\(context.state.remainingCount)")
-                    .font(.subheadline.monospacedDigit().weight(.bold))
-                    .foregroundStyle(Color(hex: context.state.accentHex))
+                if context.state.appLockDisplay == .hide {
+                    Image(systemName: "lock.fill")
+                        .font(.subheadline.weight(.bold))
+                        .foregroundStyle(Color(hex: context.state.accentHex))
+                } else {
+                    Text("\(context.state.remainingCount)")
+                        .font(.subheadline.monospacedDigit().weight(.bold))
+                        .foregroundStyle(Color(hex: context.state.accentHex))
+                }
             }
             .keylineTint(Color(hex: context.state.accentHex))
         }
     }
 
+    private func remainingHeaderText(
+        _ state: RemainingLiveActivityAttributes.ContentState
+    ) -> String {
+        if state.appLockDisplay == .hide { return "ロック中" }
+        return state.remainingCount == 0
+            ? "タスクはおしまい"
+            : "未完了タスク \(state.remainingCount)件"
+    }
+
     private func compactLeadingTitle(
         _ state: RemainingLiveActivityAttributes.ContentState
     ) -> String {
+        if state.appLockDisplay == .hide {
+            return "ロック中"
+        }
         if state.remainingCount == 0 {
             return "おしまい"
+        }
+        if state.appLockDisplay == .countOnly {
+            return "タスク"
         }
         if !(state.showsTaskNames ?? true) {
             return "タスク1"
@@ -2364,7 +2496,8 @@ private struct RemainingLiveActivityTaskRows: View {
     var skipForeground: Color
 
     var body: some View {
-        if !context.state.displayTasks.isEmpty {
+        if context.state.appLockDisplay == .show,
+           !context.state.displayTasks.isEmpty {
             VStack(spacing: 6) {
                 ForEach(
                     Array(context.state.displayTasks.enumerated()),
@@ -2458,6 +2591,7 @@ private struct RemainingLiveActivityPomodoroButton: View {
     var context: ActivityViewContext<RemainingLiveActivityAttributes>
 
     var body: some View {
+        if context.state.appLockDisplay == .show {
         Button(intent: PomodoroLiveActivityIntent(action: "startFocus")) {
             Label("ポモドーロ開始", systemImage: "play.fill")
                 .font(.headline.weight(.bold))
@@ -2470,5 +2604,6 @@ private struct RemainingLiveActivityPomodoroButton: View {
         .background(Color(hex: context.state.inkHex), in: Capsule())
         .overlay(Capsule().stroke(Color.white.opacity(0.45), lineWidth: 1))
         .accessibilityLabel("ポモドーロを開始")
+        }
     }
 }

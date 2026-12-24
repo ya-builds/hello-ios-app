@@ -446,6 +446,7 @@ struct DailyNoteEntry: TimelineEntry {
     var note: DailyNoteDisplaySnapshot?
     var dayBoundaryMinutes: Int
     var hasSnapshot: Bool
+    var hideTitles: Bool = false
 
     /// Today's note only; after rollover yesterday's copy is hidden.
     var currentNote: DailyNoteDisplaySnapshot? {
@@ -477,7 +478,8 @@ struct DailyNoteProvider: TimelineProvider {
         return DailyNoteEntry(date: date,
                               note: snapshot?.dailyNote,
                               dayBoundaryMinutes: snapshot?.dayBoundaryMinutes ?? 0,
-                              hasSnapshot: snapshot != nil)
+                              hasSnapshot: snapshot != nil,
+                              hideTitles: snapshot?.hideTitles ?? false)
     }
 }
 
@@ -487,12 +489,15 @@ struct DailyNoteComplicationView: View {
 
     private var note: DailyNoteDisplaySnapshot? { entry.currentNote }
     private var mainText: String {
+        if entry.hideTitles {
+            return (note?.isEmpty ?? true) ? "まだありません" : "今日の一言があります"
+        }
         guard entry.hasSnapshot else { return "iPhoneで開いてください" }
         guard let note, !note.isEmpty else { return "まだありません" }
         return note.memo.isEmpty ? "今日の写真" : note.memo
     }
     private var photoImage: UIImage? {
-        guard let data = note?.photoData else { return nil }
+        guard !entry.hideTitles, let data = note?.photoData else { return nil }
         return UIImage(data: data)
     }
 

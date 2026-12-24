@@ -728,7 +728,9 @@ enum BackgroundHomeUpdater {
             dailyNote: DailyNoteDisplaySnapshot(
                 logicalDay: logicalToday,
                 memo: todayRecord?.memo ?? "",
-                photoFileName: todayRecord?.dailyPhotoFileName)
+                photoFileName: todayRecord?.dailyPhotoFileName),
+            appLockDisplayRaw: AppLockStore.currentConfig()
+                .effectiveWidgetDisplay.rawValue
         )
         PhoneWidgetSync.publish(snapshot)
     }
@@ -1067,7 +1069,8 @@ enum BackgroundBackupBuilder {
                 shortcutAllowed: bool("pocketLink.taskAdd.shortcutAllowed", false),
                 shortcutConfirmation: bool(
                     "pocketLink.taskAdd.shortcutConfirmation", true)
-            )
+            ),
+            appLock: AppLockStore.currentConfig()
         )
 
         let dayRecords: [String: DayRecord] = {

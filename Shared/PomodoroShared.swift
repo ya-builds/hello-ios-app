@@ -603,10 +603,16 @@ enum PomodoroStore {
             return
         }
         let content = UNMutableNotificationContent()
-        content.title = "ポモドーロ"
-        content.body = state.phase == .focus
-            ? "集中が終わりました。休憩する？"
-            : "休憩が終わりました。始める？"
+        // Face ID lock, 内容を隠す: generic text only.
+        if AppLockStore.surfaceConfig().hidesNotificationContent {
+            content.title = "毎日ちょっとずつ"
+            content.body = "お知らせがあります"
+        } else {
+            content.title = "ポモドーロ"
+            content.body = state.phase == .focus
+                ? "集中が終わりました。休憩する？"
+                : "休憩が終わりました。始める？"
+        }
         content.sound = .default
         content.categoryIdentifier = "pomodoro.phaseEnd"
         content.userInfo = ["kind": "pomodoro"]

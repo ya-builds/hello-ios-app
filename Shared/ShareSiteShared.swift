@@ -22,6 +22,9 @@ struct ShareSiteCatalog: Codable, Equatable {
     var tags: [String]
     var confirmation: Bool
     var updatedAt: Date
+    /// Face ID lock on/off. Optional so catalogs published by older
+    /// versions still decode; absent means the lock is off.
+    var lockEnabled: Bool? = nil
 }
 
 enum ShareSiteStore {

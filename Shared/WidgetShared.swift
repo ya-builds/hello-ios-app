@@ -370,6 +370,15 @@ struct PhoneWidgetSnapshot: Codable, Equatable {
     var healthSteps: HealthStepsDisplaySnapshot? = nil
     /// Optional so snapshots saved by older versions still decode.
     var dailyNote: DailyNoteDisplaySnapshot? = nil
+    /// Face ID lock widget display ("show" / "countOnly" / "hide"),
+    /// already resolved against the lock on/off state. Optional so
+    /// snapshots saved by older versions still decode; absent
+    /// means everything shows.
+    var appLockDisplayRaw: String? = nil
+
+    var appLockDisplay: AppLockWidgetDisplay {
+        AppLockWidgetDisplay(rawValue: appLockDisplayRaw ?? "") ?? .show
+    }
 
     func day(for date: Date) -> PhoneWidgetDay? {
         days.last { $0.validFrom <= date } ?? days.first

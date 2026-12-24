@@ -37,6 +37,14 @@ struct StartedEntryLiveActivityAttributes: ActivityAttributes {
         /// Optional so activities started by an older version decode;
         /// absent means names are shown.
         var showsTaskNames: Bool? = nil
+        /// Face ID lock display ("show" / "countOnly" / "hide"),
+        /// following the widget setting. Optional so activities
+        /// started by an older version decode; absent means show.
+        var appLockDisplayRaw: String? = nil
+
+        var appLockDisplay: AppLockWidgetDisplay {
+            AppLockWidgetDisplay(rawValue: appLockDisplayRaw ?? "") ?? .show
+        }
 
         var dynamicIslandDisplay: StartedEntryDynamicIslandDisplay {
             StartedEntryDynamicIslandDisplay(
@@ -90,6 +98,10 @@ struct StartedEntryLiveActivityIntent: LiveActivityIntent {
     }
 
     func perform() async throws -> some IntentResult {
+        // Face ID lock: actions are allowed only while titles show.
+        guard AppLockStore.surfaceConfig().allowsWidgetActions else {
+            return .result()
+        }
         #if MAIN_APP
         await StartedEntryLiveActivityActionHandler.handle(
             entryID: entryID,
@@ -325,6 +337,9 @@ actor StartedEntryLiveActivityManager {
             dynamicIslandDisplayRaw: settings
                 .startedEntryDynamicIslandDisplay.rawValue,
             showsTaskNames: settings.liveActivityShowsTaskNames
+                && AppLockStore.surfaceConfig().effectiveWidgetDisplay == .show,
+            appLockDisplayRaw: AppLockStore.surfaceConfig()
+                .effectiveWidgetDisplay.rawValue
         )
         let activityContent = ActivityContent(
             state: content,

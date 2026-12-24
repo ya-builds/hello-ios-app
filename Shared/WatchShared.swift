@@ -42,6 +42,10 @@ struct WatchSnapshot: Codable, Equatable {
     /// Today's daily note (「今日の一言＋写真」) with a small photo
     /// copy. Optional so snapshots from older versions still decode.
     var dailyNote: DailyNoteDisplaySnapshot? = nil
+    /// Hide entry titles (Face ID lock setting). Optional so
+    /// snapshots from older iPhone versions still decode; absent
+    /// means titles show.
+    var hideTitles: Bool? = nil
 }
 
 struct WatchAction: Codable, Identifiable, Equatable {

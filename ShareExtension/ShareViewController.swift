@@ -45,6 +45,20 @@ final class ShareViewController: UIViewController {
         }
 
         let catalog = ShareSiteStore.loadCatalog()
+        // Face ID lock: authenticate before anything is revealed
+        // (duplicate check, confirmation screen) or added. The
+        // shared lock config is the fallback when the catalog
+        // predates the lock setting.
+        let lockEnabled = catalog?.lockEnabled
+            ?? AppLockStore.loadSharedConfig().enabled
+        if lockEnabled {
+            let authenticated = await AppLockStore.authenticate(
+                reason: "共有シートからサイトを追加します")
+            guard authenticated else {
+                showMessageAndClose("認証できなかったため、追加しませんでした。")
+                return
+            }
+        }
         let normalized = ShareSiteStore.normalizedURLString(url.absoluteString)
         let knownURLs = (catalog?.urls ?? []) + ShareSiteStore.loadInbox().map(\.urlString)
         if knownURLs.contains(where: { ShareSiteStore.normalizedURLString($0) == normalized }) {

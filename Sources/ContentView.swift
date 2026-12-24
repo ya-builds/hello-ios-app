@@ -917,6 +917,10 @@ struct SettingsBackup: Codable {
     var notifications: NotificationBackup?
     /// Optional so older backup files still decode.
     var taskAddPermissions: TaskAddPermissionBackup? = nil
+    /// Face ID lock settings. Optional so older backup files still
+    /// decode; imported only when checked (default off), like the
+    /// task-add permissions above.
+    var appLock: AppLockConfig? = nil
 }
 
 struct CombinedBackup: Codable {
@@ -971,6 +975,8 @@ struct ImportOptions {
     var appearanceAndBehavior: Bool = true
     /// Permission settings are imported only when checked here.
     var taskAddPermissions: Bool = false
+    /// Face ID lock settings are imported only when checked here.
+    var appLock: Bool = false
 }
 
 struct PendingBackup: Identifiable {
@@ -1043,6 +1049,9 @@ struct ContentView: View {
     @StateObject private var rewardPoints = RewardPointsStore()
     @StateObject private var healthSteps = HealthStepsStore()
     @StateObject private var weatherTasks = WeatherTaskStore()
+    @ObservedObject private var appLockGate = AppLockGate.shared
+    @State private var pendingLockedURL: URL?
+    @State private var linkAddAuthInProgress = false
     @State private var notificationRefreshTask: Task<Void, Never>?
     @ObservedObject private var novelStore = NovelStore.shared
     @State private var showingReminders = false
@@ -1094,6 +1103,11 @@ struct ContentView: View {
     @AppStorage("pocketLink.taskAdd.shortcutAllowed") private var shortcutTaskAddAllowed = false
     @AppStorage("pocketLink.taskAdd.shortcutConfirmation") private var shortcutTaskAddConfirmation = true
     @AppStorage("pocketLink.shareSite.confirmation") private var shareSiteConfirmation = false
+    @AppStorage("pocketLink.appLock.enabled") private var appLockEnabled = false
+    @AppStorage("pocketLink.appLock.delayMinutes") private var appLockDelayMinutes = 0
+    @AppStorage("pocketLink.appLock.widgetDisplay") private var appLockWidgetDisplayRaw = AppLockWidgetDisplay.show.rawValue
+    @AppStorage("pocketLink.appLock.notificationDisplay") private var appLockNotificationDisplayRaw = AppLockNotificationDisplay.show.rawValue
+    @AppStorage("pocketLink.appLock.watchHideTitles") private var appLockWatchHideTitles = false
     /// Task waiting on the confirmation screen (from a link or a
     /// Shortcut), shown in the ordinary task editor.
     @State private var pendingTaskConfirmation: TaskDefinition?
@@ -1575,6 +1589,8 @@ struct ContentView: View {
             .fontDesign((fontStyleRaw == "rounded" || fontStyleRaw == "soft") ? .rounded : (fontStyleRaw == "serif" ? .serif : .default))
             .dynamicTypeSize(effectiveDynamicTypeSize)
             .onAppear {
+                appLockGate.onUnlock = { processDeferredAfterUnlock() }
+                appLockGate.start()
                 migrateCharacterBackgroundLinkage()
                 if doneDisplayModeRaw.isEmpty {
                     doneDisplayModeRaw = hideDoneToday ? "hide" : (moveDoneToBottom ? "bottom" : "stay")
@@ -1592,9 +1608,11 @@ struct ContentView: View {
                 previousDoneIDs = Set(store.items.filter(\.isDoneToday).map(\.id))
                 previousCompletedTaskIDs = Set(taskStore.occurrences.filter { $0.status == .completed }.map(\.id))
                 wasAllDone = isAllBadgeTargetsDone
-                openPendingLinkIfNeeded()
-                if UserDefaults.standard.bool(forKey: "pocketLink.pendingOpenSettings") {
-                    openSettingsFromNotification()
+                if !appLockGate.isLocked {
+                    openPendingLinkIfNeeded()
+                    if UserDefaults.standard.bool(forKey: "pocketLink.pendingOpenSettings") {
+                        openSettingsFromNotification()
+                    }
                 }
                 Task { await prefetchOnWiFi() }
                 Task { await updateWebsiteDataSize() }
@@ -1610,7 +1628,7 @@ struct ContentView: View {
                     browsingItem = item
                 }
             }
-            restoreSettingsAfterShortcutIfNeeded()
+            if !appLockGate.isLocked { restoreSettingsAfterShortcutIfNeeded() }
                 if !didApplyInitialCategory {
                     if initialCategory == "なし" {
                         showUntaggedOnly = true
@@ -1621,21 +1639,23 @@ struct ContentView: View {
                     didApplyInitialCategory = true
                 }
                 updateBadge()
-                handlePendingIntentAction()
-                openPendingRemainingListIfNeeded()
-                openPomodoroIfNeeded()
-                applyPendingWatchActions()
-                applyPendingWidgetActions()
-                importShareSiteInbox()
+                if !appLockGate.isLocked {
+                    handlePendingIntentAction()
+                    openPendingRemainingListIfNeeded()
+                    openPomodoroIfNeeded()
+                    applyPendingWatchActions()
+                    applyPendingWidgetActions()
+                    importShareSiteInbox()
+                }
                 reconcilePoints()
                 checkHealthSteps()
                 checkWeatherTasks()
                 publishWidgetSnapshot()
             }
             .onOpenURL { url in openWidgetURL(url) }
-            .onReceive(NotificationCenter.default.publisher(for: Notification.Name("pocketLink.openPendingLink"))) { _ in openPendingLinkIfNeeded() }
-            .onReceive(NotificationCenter.default.publisher(for: Notification.Name("pocketLink.openRemainingList"))) { _ in openPendingRemainingListIfNeeded() }
-            .onReceive(NotificationCenter.default.publisher(for: WatchSyncManager.actionReceivedNotification)) { _ in applyPendingWatchActions() }
+            .onReceive(NotificationCenter.default.publisher(for: Notification.Name("pocketLink.openPendingLink"))) { _ in if !appLockGate.isLocked { openPendingLinkIfNeeded() } }
+            .onReceive(NotificationCenter.default.publisher(for: Notification.Name("pocketLink.openRemainingList"))) { _ in if !appLockGate.isLocked { openPendingRemainingListIfNeeded() } }
+            .onReceive(NotificationCenter.default.publisher(for: WatchSyncManager.actionReceivedNotification)) { _ in if !appLockGate.isLocked { applyPendingWatchActions() } }
             .onReceive(NotificationCenter.default.publisher(for: WatchSyncManager.snapshotRequestedNotification)) { _ in publishWatchSnapshot() }
             .onReceive(NotificationCenter.default.publisher(for: PomodoroStore.changedNotification)) { _ in publishWatchSnapshot() }
             .onReceive(NotificationCenter.default.publisher(for: Notification.Name("pocketLink.notificationsChanged"))) { _ in
@@ -1667,10 +1687,10 @@ struct ContentView: View {
                 wasAllDone = isAllBadgeTargetsDone
                 refreshNotifications()
             }
-            .onReceive(NotificationCenter.default.publisher(for: Notification.Name("pocketLink.pendingIntentAction"))) { _ in handlePendingIntentAction() }
-            .onReceive(NotificationCenter.default.publisher(for: Notification.Name("pocketLink.pendingTaskConfirmation"))) { _ in showPendingTaskConfirmation() }
-            .onReceive(NotificationCenter.default.publisher(for: Notification.Name("pocketLink.openSettings"))) { _ in openSettingsFromNotification() }
-            .onReceive(NotificationCenter.default.publisher(for: Notification.Name("pocketLink.openPomodoro"))) { _ in openPomodoroIfNeeded() }
+            .onReceive(NotificationCenter.default.publisher(for: Notification.Name("pocketLink.pendingIntentAction"))) { _ in if !appLockGate.isLocked { handlePendingIntentAction() } }
+            .onReceive(NotificationCenter.default.publisher(for: Notification.Name("pocketLink.pendingTaskConfirmation"))) { _ in if !appLockGate.isLocked { showPendingTaskConfirmation() } }
+            .onReceive(NotificationCenter.default.publisher(for: Notification.Name("pocketLink.openSettings"))) { _ in if !appLockGate.isLocked { openSettingsFromNotification() } }
+            .onReceive(NotificationCenter.default.publisher(for: Notification.Name("pocketLink.openPomodoro"))) { _ in if !appLockGate.isLocked { openPomodoroIfNeeded() } }
             .onChange(of: doneDisplayModeRaw) { _, value in
                 if !value.isEmpty { applyDoneDisplayMode(value) }
             }
@@ -1678,17 +1698,19 @@ struct ContentView: View {
                 if phase == .active {
                     taskStore.reloadFromDefaults()
                     generateTaskOccurrences()
-                    showPendingTaskConfirmation()
                     lastLogicalDay = DayBoundary.logicalDay(for: Date())
                     updateBadge()
                     saveTodayRecord()
-                    handlePendingIntentAction()
-                    openPendingRemainingListIfNeeded()
-                    openPomodoroIfNeeded()
-                    restoreSettingsAfterShortcutIfNeeded()
-                    applyPendingWatchActions()
-                    applyPendingWidgetActions()
-                    importShareSiteInbox()
+                    if !appLockGate.isLocked {
+                        showPendingTaskConfirmation()
+                        handlePendingIntentAction()
+                        openPendingRemainingListIfNeeded()
+                        openPomodoroIfNeeded()
+                        restoreSettingsAfterShortcutIfNeeded()
+                        applyPendingWatchActions()
+                        applyPendingWidgetActions()
+                        importShareSiteInbox()
+                    }
                     reconcilePoints()
                     checkHealthSteps()
                     checkWeatherTasks()
@@ -2490,7 +2512,8 @@ struct ContentView: View {
                              healthSteps: healthSteps.displaySnapshot(
                                  boundary: DayBoundary(minutes: taskStore.dayBoundaryMinutes)),
                              dayBoundaryMinutes: taskStore.dayBoundaryMinutes,
-                             dailyNote: watchDailyNoteSnapshot)
+                             dailyNote: watchDailyNoteSnapshot,
+                             hideTitles: AppLockStore.currentConfig().hidesWatchTitles)
     }
 
     /// Today's note for the Watch, with a small photo copy inline
@@ -2802,7 +2825,9 @@ struct ContentView: View {
             pointsBalance: rewardPoints.balance,
             characterDisplayModeRaw: characterDisplayModeRaw,
             healthSteps: healthSteps.displaySnapshot(boundary: boundary),
-            dailyNote: dailyNoteDisplaySnapshot(logicalToday: logicalToday)
+            dailyNote: dailyNoteDisplaySnapshot(logicalToday: logicalToday),
+            appLockDisplayRaw: AppLockStore.currentConfig()
+                .effectiveWidgetDisplay.rawValue
         )
     }
 
@@ -2852,7 +2877,8 @@ struct ContentView: View {
             urls: store.items.map(\.urlString),
             tags: store.categories,
             confirmation: shareSiteConfirmation,
-            updatedAt: Date()
+            updatedAt: Date(),
+            lockEnabled: appLockEnabled
         ))
     }
 
@@ -3021,6 +3047,10 @@ struct ContentView: View {
 
     private func openWidgetURL(_ url: URL) {
         guard url.scheme == "mainichi-chotto" else { return }
+        if appLockGate.isLocked, url.host != "add-task" {
+            pendingLockedURL = url
+            return
+        }
         if url.host == "add-task" {
             handleAddTaskLink(url)
             return
@@ -3081,22 +3111,98 @@ struct ContentView: View {
         // While a confirmation screen is open, further links are
         // not accepted, so confirmations cannot pile up.
         guard pendingTaskConfirmation == nil else { return }
-        if !linkTaskAddConfirmation {
-            // At most 3 link additions per minute; further links
-            // are ignored silently.
-            guard TaskAddPermission.claimRateLimitSlot(source: "link")
-            else { return }
+        // Face ID lock on: authenticate before adding, and ignore
+        // further links while that prompt is up so prompts and
+        // additions cannot pile up.
+        guard !linkAddAuthInProgress else { return }
+        linkAddAuthInProgress = true
+        Task {
+            let authenticated = await appLockGate
+                .authenticateForExternalAdd(
+                    reason: "リンクからタスクを追加します")
+            linkAddAuthInProgress = false
+            guard authenticated else { return }
+            if !linkTaskAddConfirmation {
+                // At most 3 link additions per minute; further
+                // links are ignored silently.
+                guard TaskAddPermission.claimRateLimitSlot(source: "link")
+                else { return }
+            }
+            let definition = parameters.makeDefinition(
+                taskTagsInOrder: taskCategories)
+            browsingItem = nil
+            showingSettings = false
+            if linkTaskAddConfirmation {
+                pendingTaskConfirmation = definition
+            } else {
+                saveTaskDefinition(definition)
+                message = "「\(definition.text)」を追加しました。"
+            }
         }
-        let definition = parameters.makeDefinition(
-            taskTagsInOrder: taskCategories)
-        browsingItem = nil
-        showingSettings = false
-        if linkTaskAddConfirmation {
-            pendingTaskConfirmation = definition
-        } else {
-            saveTaskDefinition(definition)
-            message = "「\(definition.text)」を追加しました。"
+    }
+
+    /// External actions that arrived while the Face ID lock was on
+    /// wait here; their pending flags/queues are untouched until
+    /// the app unlocks.
+    private func processDeferredAfterUnlock() {
+        openPendingLinkIfNeeded()
+        if UserDefaults.standard.bool(forKey: "pocketLink.pendingOpenSettings") {
+            openSettingsFromNotification()
         }
+        handlePendingIntentAction()
+        openPendingRemainingListIfNeeded()
+        openPomodoroIfNeeded()
+        restoreSettingsAfterShortcutIfNeeded()
+        applyPendingWatchActions()
+        applyPendingWidgetActions()
+        importShareSiteInbox()
+        showPendingTaskConfirmation()
+        if let url = pendingLockedURL {
+            pendingLockedURL = nil
+            openWidgetURL(url)
+        }
+    }
+
+    // MARK: - Face ID lock settings
+
+    private var appLockConfigFromSettings: AppLockConfig {
+        AppLockConfig(
+            enabled: appLockEnabled,
+            delayMinutes: appLockDelayMinutes,
+            widgetDisplay: AppLockWidgetDisplay(
+                rawValue: appLockWidgetDisplayRaw) ?? .show,
+            notificationDisplay: AppLockNotificationDisplay(
+                rawValue: appLockNotificationDisplayRaw) ?? .show,
+            watchHideTitles: appLockWatchHideTitles
+        ).normalized
+    }
+
+    /// Publishes lock settings to every surface (widget, Live
+    /// Activity, notifications, Watch, share extension).
+    private func refreshAppLockSurfaces() {
+        AppLockStore.saveConfig(appLockConfigFromSettings)
+        appLockGate.refreshConfig()
+        publishShareSiteCatalog()
+        refreshNotifications()
+    }
+
+    private func setAppLockEnabled(_ on: Bool) async {
+        guard on != appLockEnabled else { return }
+        if on, !AppLockStore.canAuthenticate {
+            message = "このiPhoneではFace IDもパスコードも使えないため、ロックをオンにできません。"
+            return
+        }
+        let authenticated = await appLockGate.authenticateForSettings(
+            reason: on ? "Face IDロックをオンにします"
+                       : "Face IDロックをオフにします")
+        guard authenticated else {
+            message = on ? "認証できなかったため、ロックはオフのままです。"
+                         : "認証できなかったため、ロックはオンのままです。"
+            return
+        }
+        appLockEnabled = on
+        refreshAppLockSurfaces()
+        if on { appLockGate.markUnlocked() }
     }
 
     /// Shows a task handed over by a Shortcut for confirmation, if
@@ -3763,6 +3869,46 @@ struct ContentView: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
+            DisclosureGroup("Face IDロック", isExpanded: behaviorExpansion("appLock")) {
+                Toggle("Face IDロック", isOn: Binding(
+                    get: { appLockEnabled },
+                    set: { on in Task { await setAppLockEnabled(on) } }
+                ))
+                Text("オンにすると、アプリを開くときにFace ID（使えないときはパスコード）で確認します。共有シートやショートカットから追加するときも確認します。最初はオフです。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                if appLockEnabled {
+                    Picker("ロックするタイミング", selection: $appLockDelayMinutes) {
+                        Text("すぐ").tag(0)
+                        Text("1分").tag(1)
+                        Text("5分").tag(5)
+                    }
+                    .tint(.primary)
+                    .onChange(of: appLockDelayMinutes) { _, _ in
+                        refreshAppLockSurfaces()
+                    }
+                    Picker("ロック中のウィジェット", selection: $appLockWidgetDisplayRaw) {
+                        Text("そのまま表示").tag(AppLockWidgetDisplay.show.rawValue)
+                        Text("件数だけ表示").tag(AppLockWidgetDisplay.countOnly.rawValue)
+                        Text("内容を隠す").tag(AppLockWidgetDisplay.hide.rawValue)
+                    }
+                    .tint(.primary)
+                    .onChange(of: appLockWidgetDisplayRaw) { _, _ in
+                        refreshAppLockSurfaces()
+                    }
+                    Text("Live Activityも同じ表示になります。件数だけ表示・内容を隠すときは、ウィジェットから操作できません。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Picker("ロック中の通知", selection: $appLockNotificationDisplayRaw) {
+                        Text("そのまま表示").tag(AppLockNotificationDisplay.show.rawValue)
+                        Text("内容を隠す").tag(AppLockNotificationDisplay.hide.rawValue)
+                    }
+                    .tint(.primary)
+                    .onChange(of: appLockNotificationDisplayRaw) { _, _ in
+                        refreshAppLockSurfaces()
+                    }
+                }
+            }
             DisclosureGroup("バッジ", isExpanded: behaviorExpansion("badge")) {
                 Picker("標準のバッジ対象", selection: $badgeTarget) {
                     Text("すべて").tag("すべて")
@@ -3810,6 +3956,13 @@ struct ContentView: View {
                 }
                 .tint(.primary)
                 Toggle("任意サイトを含める", isOn: $watchIncludeOptional)
+                Toggle("ロック中はタイトルを隠す", isOn: $appLockWatchHideTitles)
+                    .onChange(of: appLockWatchHideTitles) { _, _ in
+                        refreshAppLockSurfaces()
+                    }
+                Text("Face IDロックがオンのとき、Apple Watchではタイトルを隠して件数だけ出します。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             }
             HealthStepsSettingsSection(
                 store: healthSteps,
@@ -4296,7 +4449,22 @@ struct ContentView: View {
     }
     .alert("設定を初期に戻しますか？", isPresented: $showingResetSettingsConfirm) {
         Button("やめる", role: .cancel) {}
-        Button("初期に戻す", role: .destructive) { resetSettingsToDefaults() }
+        Button("初期に戻す", role: .destructive) {
+            // Resetting turns the Face ID lock off, so it needs the
+            // same authentication as turning the lock off.
+            Task {
+                if appLockEnabled {
+                    let authenticated = await appLockGate
+                        .authenticateForSettings(
+                            reason: "設定を初期に戻します")
+                    guard authenticated else {
+                        message = "認証できなかったため、設定はそのままです。"
+                        return
+                    }
+                }
+                resetSettingsToDefaults()
+            }
+        }
     } message: {
         Text("表示や動作などの設定が初期値に戻ります。登録サイト、済み記録やスタンプ、各サイトの記録は消えません。")
     }
@@ -5995,6 +6163,11 @@ struct ContentView: View {
         linkTaskAddConfirmation = true
         shortcutTaskAddAllowed = false
         shortcutTaskAddConfirmation = true
+        appLockEnabled = false
+        appLockDelayMinutes = 0
+        appLockWidgetDisplayRaw = AppLockWidgetDisplay.show.rawValue
+        appLockNotificationDisplayRaw = AppLockNotificationDisplay.show.rawValue
+        appLockWatchHideTitles = false
         moveDoneToBottom = true
         hideDoneToday = false
         doneDisplayModeRaw = ""
@@ -6040,7 +6213,7 @@ struct ContentView: View {
         healthSteps.resetSettings()
         weatherTasks.resetSettings()
         reminderStore.resetBackupReminder()
-        refreshNotifications()
+        refreshAppLockSurfaces()
         taskStore.setDayBoundaryMinutes(0)
         publishWidgetSnapshot()
         publishWatchSnapshot()
@@ -6374,7 +6547,8 @@ struct ContentView: View {
                 linkConfirmation: linkTaskAddConfirmation,
                 shortcutAllowed: shortcutTaskAddAllowed,
                 shortcutConfirmation: shortcutTaskAddConfirmation
-            )
+            ),
+            appLock: appLockConfigFromSettings
         )
     }
 
@@ -6928,6 +7102,21 @@ struct ContentView: View {
             linkTaskAddConfirmation = permissions.linkConfirmation
             shortcutTaskAddAllowed = permissions.shortcutAllowed
             shortcutTaskAddConfirmation = permissions.shortcutConfirmation
+        }
+
+        // Face ID lock settings likewise: applied only when checked
+        // on the import screen (default off). The import itself
+        // happens inside the already-open app, so this session
+        // counts as unlocked either way.
+        if options.appLock, let lock = settings?.appLock {
+            let config = lock.normalized
+            appLockEnabled = config.enabled
+            appLockDelayMinutes = config.delayMinutes
+            appLockWidgetDisplayRaw = config.widgetDisplay.rawValue
+            appLockNotificationDisplayRaw = config.notificationDisplay.rawValue
+            appLockWatchHideTitles = config.watchHideTitles
+            refreshAppLockSurfaces()
+            appLockGate.markUnlocked()
         }
 
         selectedTags = selectedTags.filter { store.categories.contains($0) }
@@ -7777,6 +7966,14 @@ struct ImportBackupView: View {
                             .foregroundStyle(.secondary)
                     }
                 }
+                if backup.settings?.appLock != nil {
+                    Section("Face IDロック") {
+                        Toggle("ロック設定も読み込む", isOn: $options.appLock)
+                        Text("Face IDロックのオン・オフや、ロック中のウィジェット・通知・Apple Watchの表示の設定です。チェックしたときだけ読み込みます。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
                 if hasAppearance {
                     Section("見た目・動作設定") {
                         if let text = preview.appearanceText {
@@ -7869,6 +8066,7 @@ struct ShareSheet: UIViewControllerRepresentable {
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("6.71", ["Face IDロックを追加しました。"]),
         ("6.70", ["取り消しと文字サイズの設定を追加しました。"]),
         ("6.69", ["共有シートからサイトを追加できるようにしました。"]),
         ("6.68", ["バックエンドで動くショートカットを追加しました。"]),
@@ -10122,8 +10320,13 @@ final class ReminderStore: ObservableObject {
                 components.hour = signingHour; components.minute = signingMinute
                 guard let fireDate = Calendar.current.date(from: components), fireDate > Date() else { continue }
                 let content = UNMutableNotificationContent()
-                content.title = "署名を更新してください"
-                content.body = daysBefore == 0 ? "今日が署名期限です。SideStoreでRefreshしてね。" : "署名期限まであと\(daysBefore)日です。SideStoreでRefreshしてね。"
+                if AppLockStore.currentConfig().hidesNotificationContent {
+                    content.title = "毎日ちょっとずつ"
+                    content.body = "お知らせがあります"
+                } else {
+                    content.title = "署名を更新してください"
+                    content.body = daysBefore == 0 ? "今日が署名期限です。SideStoreでRefreshしてね。" : "署名期限まであと\(daysBefore)日です。SideStoreでRefreshしてね。"
+                }
                 content.sound = .default
                 let name = shortcutName.trimmingCharacters(in: .whitespacesAndNewlines)
                 if !name.isEmpty { content.userInfo = ["shortcutName": name] }
@@ -10141,11 +10344,16 @@ final class ReminderStore: ObservableObject {
         if backupEnabled, scheduled < effectivePendingLimit,
            let fireDate = backupFireDate(), fireDate > Date() {
             let content = UNMutableNotificationContent()
-            content.title = "バックアップを書き出してください"
-            if lastExportDate == nil {
-                content.body = "まだ書き出していません。リンクと設定を書き出しておきませんか？"
+            if AppLockStore.currentConfig().hidesNotificationContent {
+                content.title = "毎日ちょっとずつ"
+                content.body = "お知らせがあります"
             } else {
-                content.body = "最後の書き出しから\(backupDays)日以上たっています。リンクと設定を書き出しておきませんか？"
+                content.title = "バックアップを書き出してください"
+                if lastExportDate == nil {
+                    content.body = "まだ書き出していません。リンクと設定を書き出しておきませんか？"
+                } else {
+                    content.body = "最後の書き出しから\(backupDays)日以上たっています。リンクと設定を書き出しておきませんか？"
+                }
             }
             content.sound = .default
             content.userInfo = ["kind": "backup"]
@@ -10162,7 +10370,8 @@ final class ReminderStore: ObservableObject {
         for item in items where item.isEnabled {
             let content = UNMutableNotificationContent()
             content.title = "毎日ちょっとずつ"
-            content.body = item.message
+            content.body = AppLockStore.currentConfig().hidesNotificationContent
+                ? "お知らせがあります" : item.message
             content.sound = .default
             if let linkID = item.linkID { content.userInfo = ["linkID": linkID.uuidString] }
             for weekday in item.effectiveWeekdays where scheduled < effectivePendingLimit {

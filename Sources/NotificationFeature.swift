@@ -574,7 +574,11 @@ final class RemainingNotificationStore: ObservableObject {
             guard generation == scheduleGeneration, !Task.isCancelled else { return scheduled }
             let content = UNMutableNotificationContent()
             content.title = "毎日ちょっとずつ"
-            content.body = candidate.bodyText ?? candidate.taskText ?? candidate.rule.bodyText
+            // Face ID lock, 内容を隠す: no titles in notifications.
+            content.body = AppLockStore.currentConfig().hidesNotificationContent
+                ? (candidate.phase == "start"
+                    ? "開始時刻です" : "未完了があります")
+                : (candidate.bodyText ?? candidate.taskText ?? candidate.rule.bodyText)
             content.sound = .default
             let isTask = candidate.occurrenceID != nil
             if candidate.notificationKind == "aggregate" {

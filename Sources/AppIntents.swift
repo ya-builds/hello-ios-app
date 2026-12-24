@@ -343,6 +343,15 @@ struct AddPocketLinkTaskIntent: AppIntent {
         guard TaskAddPermission.shortcutAllowed else {
             return .result(value: false, dialog: "")
         }
+        // Face ID lock on: authenticate before adding. Nothing is
+        // added (and no confirmation is stored) when it fails.
+        let authenticated = await AppLockGate.shared
+            .authenticateForExternalAdd(
+                reason: "ショートカットからタスクを追加します")
+        guard authenticated else {
+            return .result(value: false,
+                           dialog: "認証できなかったため、追加しませんでした。")
+        }
         var parameters = TaskAddParameters()
         parameters.title = name
         parameters.memo = memo ?? ""
