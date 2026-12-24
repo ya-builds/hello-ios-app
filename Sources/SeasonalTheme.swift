@@ -116,6 +116,18 @@ final class RewardPointsStore: ObservableObject {
 
     func hasAwarded(key: String) -> Bool { awardedKeys.contains(key) }
 
+    /// Takes back an award (widget undo of an applied done), so the
+    /// balance and the once-only key both return to before. Redoing
+    /// the completion afterwards awards again, netting the same.
+    @discardableResult
+    func revoke(key: String, points: Int) -> Bool {
+        guard awardedKeys.contains(key) else { return false }
+        awardedKeys.remove(key)
+        balance = max(0, balance - points)
+        save()
+        return true
+    }
+
     // MARK: Unlocking
 
     func isPointUnlocked(_ id: String) -> Bool { unlockedIDs.contains(id) }

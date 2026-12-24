@@ -3041,6 +3041,22 @@ struct ContentView: View {
                     if action.action == "done" { store.setDoneToday(item, true, at: action.createdAt) }
                     else if action.action == "skip" { store.setSkippedToday(item, true, at: action.createdAt) }
                     else if action.action == "pause" { _ = store.pauseToday(item, at: action.createdAt) }
+                    else if action.action == "undoDone" || action.action == "undoSkip" {
+                        // Widget undo of an already-applied action:
+                        // state, history (inside the setters) and
+                        // points all return to before.
+                        if action.action == "undoDone" {
+                            store.setDoneToday(item, false, at: action.createdAt)
+                            rewardPoints.revoke(
+                                key: "\(Self.dayKey(for: action.logicalDay))|site-\(id.uuidString)|done",
+                                points: 1)
+                        } else {
+                            store.setSkippedToday(item, false)
+                        }
+                        if let startedAt = action.restoreStartedAt {
+                            store.startToday(item, at: startedAt)
+                        }
+                    }
                 }
                 if awardable {
                     rewardPoints.award(key: "\(Self.dayKey(for: action.logicalDay))|site-\(id.uuidString)|done",
@@ -3059,7 +3075,9 @@ struct ContentView: View {
                         if let occurrence = taskStore.occurrences.first(where: {
                             $0.definitionID == definitionID
                                 && Calendar.current.startOfDay(for: $0.scheduledDay) == scheduledDay
-                                && $0.status == .pending
+                                && (action.action.hasPrefix("undo")
+                                    ? $0.status != .deleted
+                                    : $0.status == .pending)
                         }) {
                             applyWidgetTaskAction(occurrenceID: occurrence.id, action: action, awardable: awardable)
                         }
@@ -3070,6 +3088,11 @@ struct ContentView: View {
                       taskStore.occurrences.contains(where: { $0.id == id && $0.status != .deleted }) {
                 applyWidgetTaskAction(occurrenceID: id, action: action, awardable: awardable)
             }
+        }
+        // Undoing a done can also take back today's all-done bonus.
+        if actions.contains(where: { $0.action == "undoDone" }),
+           !isAllBadgeTargetsDone {
+            rewardPoints.revoke(key: "\(Self.dayKey(for: Date()))|allDone", points: 2)
         }
         updateBadge()
         saveTodayRecord()
@@ -3083,6 +3106,15 @@ struct ContentView: View {
         else if action.action == "pause" { applied = taskStore.pause(occurrenceID: occurrenceID, at: action.createdAt) }
         else if action.action == "done" { taskStore.complete(occurrenceID: occurrenceID, at: action.createdAt) }
         else if action.action == "skip" { taskStore.skip(occurrenceID: occurrenceID, at: action.createdAt) }
+        else if action.action == "undoDone" || action.action == "undoSkip" {
+            taskStore.reopen(occurrenceID: occurrenceID)
+            if let startedAt = action.restoreStartedAt {
+                taskStore.start(occurrenceID: occurrenceID, at: startedAt)
+            }
+            if action.action == "undoDone" {
+                rewardPoints.revoke(key: "task-\(occurrenceID.uuidString)|done", points: 1)
+            }
+        }
         if awardable, applied {
             // Occurrence-scoped key: the same occurrence can only be
             // completed once, whenever the app applies the action.
@@ -7935,6 +7967,7 @@ extension URL: @retroactive Identifiable { public var id: String { absoluteStrin
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("6.85", ["ウィジェットの表示を見直しました。"]),
         ("6.84", ["設定画面と一覧の表示を見直しました。"]),
         ("6.83", ["初期サイトのリンクを見直しました。"]),
         ("6.82", ["共有メニューを見直しました。"]),

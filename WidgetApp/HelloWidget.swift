@@ -196,10 +196,26 @@ struct HelloWidgetActionIntent: AppIntent {
         }
         PhoneWidgetStore.saveConfirmation(nil)
         let now = Date()
+        let actionID = UUID()
         PhoneWidgetStore.enqueueAction(
-            PhoneWidgetAction(id: UUID(), entryID: entryID, action: action,
+            PhoneWidgetAction(id: actionID, entryID: entryID, action: action,
                               logicalDay: logicalDay, createdAt: now)
         )
+        // Done/skip leaves a message with an undo button in the
+        // row's place for about ten seconds (home-screen widget).
+        if action == "done" || action == "skip",
+           let snapshot = PhoneWidgetStore.loadSnapshot(),
+           let day = snapshot.days.first(where: { $0.logicalDay == logicalDay }),
+           var entry = day.entries.first(where: { $0.id == entryID }) {
+            if entry.startedAt == nil {
+                entry.startedAt = PhoneWidgetStore.startedAt(
+                    entryID: entryID, logicalDay: logicalDay)
+            }
+            PhoneWidgetStore.saveFeedback(PhoneWidgetFeedback(
+                id: actionID, action: action, logicalDay: logicalDay,
+                entry: entry, createdAt: now,
+                expiresAt: now.addingTimeInterval(10)))
+        }
         // Try to reflect the start/finish in a Live Activity straight
         // away. If iOS rejects starting one from the widget extension,
         // the app reconciles when it next opens or returns foreground.
@@ -223,56 +239,105 @@ struct HelloWidgetActionIntent: AppIntent {
         } else if action == "done" || action == "skip" || action == "pause" {
             await StartedEntryLiveActivityManager.shared.end(entryID: entryID)
         }
-        // Keep the remaining-task activity in step with widget
-        // actions too, using every pending task in the snapshot
-        // minus the ones already acted on. Sites are excluded.
-        if let snapshot = PhoneWidgetStore.loadSnapshot(),
-           let day = snapshot.day(for: now) {
-            let remaining = day.entries.filter {
-                $0.kind == "task"
-                    && !PhoneWidgetStore.isActed(entryID: $0.id, logicalDay: day.logicalDay)
-            }
-            // Pausing a task completes that occurrence and creates a
-            // remaining task when the app applies the action, so each
-            // pending pause still counts as one incomplete task.
-            let pausedTaskIDs = Set(PhoneWidgetStore.loadPendingActions()
-                .filter { $0.action == "pause" && $0.entryID.hasPrefix("task-") }
-                .map(\.entryID))
-            let pausedTasks = day.entries.filter {
-                $0.kind == "task" && pausedTaskIDs.contains($0.id)
-            }
-            let remainingCount = remaining.count + pausedTasks.count
-            // Keep the snapshot order so a paused task stays in its
-            // original place among the next three names.
-            let orderedRemaining = day.entries.filter {
-                $0.kind == "task"
-                    && (!PhoneWidgetStore.isActed(entryID: $0.id, logicalDay: day.logicalDay)
-                        || pausedTaskIDs.contains($0.id))
-            }
-            await RemainingLiveActivityManager.syncAndWait(
-                remainingCount: remainingCount,
-                nextTitle: orderedRemaining.first?.title ?? "",
-                nextTitles: orderedRemaining.prefix(3).map(\.title),
-                nextTasks: orderedRemaining.prefix(3).map { entry in
-                    RemainingLiveActivityTask(
-                        id: entry.id,
-                        title: entry.title,
-                        tag: entry.tags.first ?? "",
-                        startedAt: pausedTaskIDs.contains(entry.id)
-                            ? nil
-                            : entry.startedAt
-                                ?? PhoneWidgetStore.startedAt(
-                                    entryID: entry.id,
-                                    logicalDay: day.logicalDay
-                                )
-                    )
-                },
-                nextTag: orderedRemaining.first?.tags.first ?? "",
-                enabled: PomodoroStore.loadSettings()
-                    .showsRemainingLiveActivity(remainingCount: remainingCount),
-                staleDate: snapshot.days.first { $0.validFrom > now }?.validFrom
+        await syncRemainingLiveActivity(now: now)
+        WidgetCenter.shared.reloadAllTimelines()
+        return .result()
+    }
+}
+
+/// Keeps the remaining-task Live Activity in step with widget
+/// actions, using every pending task in the snapshot minus the
+/// ones already acted on. Sites are excluded.
+private func syncRemainingLiveActivity(now: Date) async {
+    // Keep the remaining-task activity in step with widget
+    // actions too, using every pending task in the snapshot
+    // minus the ones already acted on. Sites are excluded.
+    if let snapshot = PhoneWidgetStore.loadSnapshot(),
+       let day = snapshot.day(for: now) {
+        let remaining = day.entries.filter {
+            $0.kind == "task"
+                && !PhoneWidgetStore.isActed(entryID: $0.id, logicalDay: day.logicalDay)
+        }
+        // Pausing a task completes that occurrence and creates a
+        // remaining task when the app applies the action, so each
+        // pending pause still counts as one incomplete task.
+        let pausedTaskIDs = Set(PhoneWidgetStore.loadPendingActions()
+            .filter { $0.action == "pause" && $0.entryID.hasPrefix("task-") }
+            .map(\.entryID))
+        let pausedTasks = day.entries.filter {
+            $0.kind == "task" && pausedTaskIDs.contains($0.id)
+        }
+        let remainingCount = remaining.count + pausedTasks.count
+        // Keep the snapshot order so a paused task stays in its
+        // original place among the next three names.
+        let orderedRemaining = day.entries.filter {
+            $0.kind == "task"
+                && (!PhoneWidgetStore.isActed(entryID: $0.id, logicalDay: day.logicalDay)
+                    || pausedTaskIDs.contains($0.id))
+        }
+        await RemainingLiveActivityManager.syncAndWait(
+            remainingCount: remainingCount,
+            nextTitle: orderedRemaining.first?.title ?? "",
+            nextTitles: orderedRemaining.prefix(3).map(\.title),
+            nextTasks: orderedRemaining.prefix(3).map { entry in
+                RemainingLiveActivityTask(
+                    id: entry.id,
+                    title: entry.title,
+                    tag: entry.tags.first ?? "",
+                    startedAt: pausedTaskIDs.contains(entry.id)
+                        ? nil
+                        : entry.startedAt
+                            ?? PhoneWidgetStore.startedAt(
+                                entryID: entry.id,
+                                logicalDay: day.logicalDay
+                            )
+                )
+            },
+            nextTag: orderedRemaining.first?.tags.first ?? "",
+            enabled: PomodoroStore.loadSettings()
+                .showsRemainingLiveActivity(remainingCount: remainingCount),
+            staleDate: snapshot.days.first { $0.validFrom > now }?.validFrom
+        )
+    }
+}
+
+/// Undo button on a done/skip feedback row in the home-screen
+/// widget. Drops the queued action, or queues a reverse action
+/// when the app already applied it.
+struct HelloWidgetUndoIntent: AppIntent {
+    static var title: LocalizedStringResource = "取り消し"
+    static var isDiscoverable = false
+
+    @Parameter(title: "操作")
+    var feedbackID: String
+
+    init() { feedbackID = "" }
+    init(feedbackID: UUID) { self.feedbackID = feedbackID.uuidString }
+
+    func perform() async throws -> some IntentResult {
+        guard AppLockStore.loadSharedConfig().allowsWidgetActions,
+              let id = UUID(uuidString: feedbackID),
+              let feedback = PhoneWidgetStore.undoFeedback(id: id) else {
+            return .result()
+        }
+        let now = Date()
+        // The entry had been started before done/skip ended its
+        // Live Activity; bring that activity back.
+        if let startedAt = feedback.entry.startedAt {
+            await StartedEntryLiveActivityManager.upsertAndWait(
+                item: StartedEntryLiveActivityItem(
+                    entryID: feedback.entry.id,
+                    kind: feedback.entry.kind,
+                    title: feedback.entry.title,
+                    memo: feedback.entry.memo,
+                    tag: feedback.entry.tags.first ?? "",
+                    startedAt: startedAt,
+                    estimateMinutes: feedback.entry.estimateMinutes
+                ),
+                enabled: PomodoroStore.loadSettings().startedEntryLiveActivityEnabled
             )
         }
+        await syncRemainingLiveActivity(now: now)
         WidgetCenter.shared.reloadAllTimelines()
         return .result()
     }
@@ -337,6 +402,9 @@ struct HelloWidgetProvider: AppIntentTimelineProvider {
             Calendar.current.date(byAdding: .day, value: 1, to: $0.validFrom) ?? now.addingTimeInterval(3600)
         } ?? now.addingTimeInterval(3600)
         dates += midnights(after: now, upTo: refresh)
+        // Feedback rows disappear (and the next row slides up)
+        // when their ten seconds run out.
+        dates += PhoneWidgetStore.loadFeedbacks().map(\.expiresAt).filter { $0 > now }
         let entries = Array(Set(dates)).sorted().map {
             HelloWidgetEntry(date: $0, snapshot: snapshot, configuration: configuration)
         }
@@ -390,29 +458,75 @@ private func resolveConfig(entry: HelloWidgetEntry, family: WidgetFamily) -> Res
     )
 }
 
+private func matchesConfig(_ item: PhoneWidgetEntry, config: ResolvedWidgetConfig) -> Bool {
+    let tagMatches: Bool
+    switch config.tag {
+    case "すべて": tagMatches = true
+    case "なし": tagMatches = item.tags.isEmpty
+    default: tagMatches = item.tags.contains(config.tag)
+    }
+    guard tagMatches else { return false }
+    if config.scope == "today" {
+        return item.isTodayTarget || (config.includeOptional && item.isOptionalTodayScope)
+    }
+    return !(item.isOptional && !config.includeOptional)
+}
+
 private func visibleEntries(entry: HelloWidgetEntry, config: ResolvedWidgetConfig) -> (day: PhoneWidgetDay?, entries: [PhoneWidgetEntry]) {
     guard let snapshot = entry.snapshot, !config.tagDeleted,
           let day = snapshot.day(for: entry.date) else {
         return (nil, [])
     }
     let filtered = day.entries.filter { item in
-        let tagMatches: Bool
-        switch config.tag {
-        case "すべて": tagMatches = true
-        case "なし": tagMatches = item.tags.isEmpty
-        default: tagMatches = item.tags.contains(config.tag)
-        }
-        guard tagMatches else { return false }
-        if config.scope == "today" {
-            guard item.isTodayTarget || (config.includeOptional && item.isOptionalTodayScope) else {
-                return false
-            }
-        } else if item.isOptional && !config.includeOptional {
-            return false
-        }
-        return !PhoneWidgetStore.isActed(entryID: item.id, logicalDay: day.logicalDay)
+        matchesConfig(item, config: config)
+            && !PhoneWidgetStore.isActed(entryID: item.id, logicalDay: day.logicalDay)
     }
     return (day, filtered)
+}
+
+/// One home-screen row: a normal entry, or the feedback message
+/// standing in a done/skipped row's place.
+private struct HomeRow: Identifiable {
+    var entry: PhoneWidgetEntry
+    var feedback: PhoneWidgetFeedback?
+    var id: String { feedback.map { "feedback-\($0.id.uuidString)" } ?? entry.id }
+}
+
+private func homeRows(entry: HelloWidgetEntry, config: ResolvedWidgetConfig) -> (day: PhoneWidgetDay?, rows: [HomeRow]) {
+    guard let snapshot = entry.snapshot, !config.tagDeleted,
+          let day = snapshot.day(for: entry.date) else {
+        return (nil, [])
+    }
+    let feedbacks = PhoneWidgetStore.activeFeedbacks(at: entry.date)
+        .filter { $0.logicalDay == day.logicalDay && matchesConfig($0.entry, config: config) }
+    var rows: [HomeRow] = []
+    var placedFeedbackIDs: Set<UUID> = []
+    for item in day.entries where matchesConfig(item, config: config) {
+        if let feedback = feedbacks.first(where: { $0.entry.id == item.id }) {
+            rows.append(HomeRow(entry: item, feedback: feedback))
+            placedFeedbackIDs.insert(feedback.id)
+        } else if !PhoneWidgetStore.isActed(entryID: item.id, logicalDay: day.logicalDay) {
+            rows.append(HomeRow(entry: item, feedback: nil))
+        }
+    }
+    // The app may already have applied the action and published a
+    // snapshot without the entry; the message still holds its
+    // place (by the row's old position) until it expires.
+    for feedback in feedbacks where !placedFeedbackIDs.contains(feedback.id) {
+        let index = min(max(feedback.entry.sortIndex, 0), rows.count)
+        rows.insert(HomeRow(entry: feedback.entry, feedback: feedback), at: index)
+    }
+    // Rows brought back by undo whose entry is not in the latest
+    // snapshot yet.
+    for restored in PhoneWidgetStore.loadRestoredEntries()
+    where restored.logicalDay == day.logicalDay
+        && matchesConfig(restored.entry, config: config)
+        && !rows.contains(where: { $0.entry.id == restored.entry.id })
+        && !PhoneWidgetStore.isActed(entryID: restored.entry.id, logicalDay: day.logicalDay) {
+        let index = min(max(restored.entry.sortIndex, 0), rows.count)
+        rows.insert(HomeRow(entry: restored.entry, feedback: nil), at: index)
+    }
+    return (day, rows)
 }
 
 // MARK: - Views
@@ -605,7 +719,8 @@ struct HelloWidgetView: View {
 
     private func homeView(day: PhoneWidgetDay?, entries: [PhoneWidgetEntry]) -> some View {
         let limit = family == .systemLarge ? 5 : 3
-        let mediumCharacter = family != .systemLarge && config.showCharacter && !entries.isEmpty && !config.tagDeleted
+        let rows = homeRows(entry: entry, config: config).rows
+        let mediumCharacter = family != .systemLarge && config.showCharacter && !rows.isEmpty && !config.tagDeleted
         return ZStack(alignment: .bottomTrailing) {
             VStack(alignment: .leading, spacing: family == .systemLarge ? 6 : 4) {
                 if config.tagDeleted {
@@ -617,7 +732,7 @@ struct HelloWidgetView: View {
                         .font(.headline.weight(.semibold))
                         .foregroundStyle(theme.onBackgroundColor)
                     Spacer()
-                } else if entries.isEmpty {
+                } else if rows.isEmpty {
                     HStack(spacing: 10) {
                         if config.showCharacter {
                             WidgetCharacterFace(characterID: entry.snapshot?.characterID ?? "bear",
@@ -631,8 +746,12 @@ struct HelloWidgetView: View {
                     }
                     .frame(maxHeight: .infinity)
                 } else {
-                    ForEach(Array(entries.prefix(limit)), id: \.id) { item in
-                        homeRow(item: item, day: day)
+                    ForEach(Array(rows.prefix(limit))) { row in
+                        if let feedback = row.feedback {
+                            feedbackRow(feedback: feedback)
+                        } else {
+                            homeRow(item: row.entry, day: day)
+                        }
                     }
                     if family == .systemLarge {
                         Spacer(minLength: 0)
@@ -654,7 +773,7 @@ struct HelloWidgetView: View {
                     .padding(.bottom, 3)
             }
 
-            if family == .systemLarge, config.showCharacter, !entries.isEmpty, !config.tagDeleted {
+            if family == .systemLarge, config.showCharacter, !rows.isEmpty, !config.tagDeleted {
                 WidgetCharacterFace(characterID: entry.snapshot?.characterID ?? "bear",
                                     sleeping: false, size: 66,
                                     accent: Color(hex: theme.accentHex))
@@ -663,6 +782,38 @@ struct HelloWidgetView: View {
                     .allowsHitTesting(false)
             }
         }
+    }
+
+    /// 「済みにしました　取り消し」 standing in the row's place
+    /// for about ten seconds after a done/skip tap.
+    private func feedbackRow(feedback: PhoneWidgetFeedback) -> some View {
+        let isDone = feedback.action == "done"
+        return HStack(spacing: family == .systemLarge ? 7 : 5) {
+            Image(systemName: isDone ? "pawprint.fill" : "shoeprints.fill")
+                .font(.system(size: 16, weight: .bold))
+                .foregroundStyle(Color(hex: theme.accentHex))
+            Text(isDone ? "済みにしました" : "今日はやらないにしました")
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(rowTextColor)
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
+            Spacer(minLength: 4)
+            Button(intent: HelloWidgetUndoIntent(feedbackID: feedback.id)) {
+                Text("取り消し")
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(Color.white)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .background(Color(hex: theme.accentHex), in: Capsule())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("\(feedback.entry.title)の\(isDone ? "済み" : "今日はやらない")を取り消す")
+        }
+        .padding(.horizontal, family == .systemLarge ? 8 : 6)
+        .padding(.vertical, family == .systemLarge ? 7 : 3)
+        .frame(height: family == .systemLarge ? nil : 42)
+        .background(config.showRowBackground ? Color.white.opacity(0.88) : Color.clear,
+                    in: RoundedRectangle(cornerRadius: 14))
     }
 
     private func homeRow(item: PhoneWidgetEntry, day: PhoneWidgetDay?) -> some View {

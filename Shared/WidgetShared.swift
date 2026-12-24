@@ -388,11 +388,31 @@ struct PhoneWidgetSnapshot: Codable, Equatable {
 struct PhoneWidgetAction: Codable, Equatable, Identifiable {
     var id: UUID
     var entryID: String
-    /// "start", "pause", "done" or "skip".
+    /// "start", "pause", "done", "skip", "undoDone" or "undoSkip".
     var action: String
     /// Start of day of the logical day the widget was showing.
     var logicalDay: Date
     var createdAt: Date
+    /// For undo actions: the moment the entry had been started at
+    /// before done/skip cleared it, so undo can restore it.
+    /// Optional so actions saved by older versions still decode.
+    var restoreStartedAt: Date? = nil
+}
+
+/// A done/skip taken in the home-screen widget, shown in place of
+/// the row for a few seconds with an undo button. Carries the row
+/// itself so the message stays (and undo stays possible) even if
+/// the app applies the action and publishes a snapshot without
+/// the entry in the meantime.
+struct PhoneWidgetFeedback: Codable, Equatable, Identifiable {
+    /// The id of the PhoneWidgetAction it can undo.
+    var id: UUID
+    /// "done" or "skip".
+    var action: String
+    var logicalDay: Date
+    var entry: PhoneWidgetEntry
+    var createdAt: Date
+    var expiresAt: Date
 }
 
 struct PhoneWidgetConfirmation: Codable, Equatable {
@@ -459,6 +479,8 @@ enum PhoneWidgetStore {
     private static let actedKey = "phoneWidget.actedEntries.v1"
     private static let startedKey = "phoneWidget.startedEntries.v1"
     private static let confirmationKey = "phoneWidget.confirmation.v1"
+    private static let feedbackKey = "phoneWidget.feedback.v1"
+    private static let restoredKey = "phoneWidget.restoredEntries.v1"
     private static let processedActionIDsKey = "phoneWidget.processedActionIDs.v1"
 
     private static var defaults: UserDefaults? {
@@ -483,6 +505,7 @@ enum PhoneWidgetStore {
         }
         pruneActedEntries(for: snapshot)
         pruneStartedEntries(for: snapshot)
+        pruneRestoredEntries(for: snapshot)
         defaults?.synchronize()
     }
 
@@ -506,6 +529,8 @@ enum PhoneWidgetStore {
         }
         if action.action == "start" {
             markStarted(entryID: action.entryID, logicalDay: action.logicalDay, at: action.createdAt)
+        } else if action.action.hasPrefix("undo") {
+            unmarkActed(entryID: action.entryID, logicalDay: action.logicalDay)
         } else {
             markActed(entryID: action.entryID, logicalDay: action.logicalDay, at: action.createdAt)
         }
@@ -553,6 +578,12 @@ enum PhoneWidgetStore {
     static func markActed(entryID: String, logicalDay: Date, at date: Date = Date()) {
         var acted = loadActedEntries()
         acted[actedKey(entryID: entryID, logicalDay: logicalDay)] = date
+        saveActedEntries(acted)
+    }
+
+    static func unmarkActed(entryID: String, logicalDay: Date) {
+        var acted = loadActedEntries()
+        acted.removeValue(forKey: actedKey(entryID: entryID, logicalDay: logicalDay))
         saveActedEntries(acted)
     }
 
@@ -630,6 +661,120 @@ enum PhoneWidgetStore {
             return snapshot.generatedAt.timeIntervalSince(actedAt) <= 120
         }
         saveActedEntries(acted)
+    }
+
+    // Done/skip feedback rows (message + undo in the widget)
+
+    static func loadFeedbacks() -> [PhoneWidgetFeedback] {
+        guard let data = defaults?.data(forKey: feedbackKey),
+              let decoded = try? JSONDecoder().decode([PhoneWidgetFeedback].self, from: data) else {
+            return []
+        }
+        return decoded
+    }
+
+    private static func saveFeedbacks(_ feedbacks: [PhoneWidgetFeedback]) {
+        if feedbacks.isEmpty {
+            defaults?.removeObject(forKey: feedbackKey)
+        } else if let data = try? JSONEncoder().encode(feedbacks) {
+            defaults?.set(data, forKey: feedbackKey)
+        }
+        defaults?.synchronize()
+    }
+
+    static func saveFeedback(_ feedback: PhoneWidgetFeedback) {
+        var feedbacks = loadFeedbacks().filter { $0.expiresAt > feedback.createdAt }
+        feedbacks.removeAll { $0.id == feedback.id }
+        feedbacks.append(feedback)
+        saveFeedbacks(feedbacks)
+    }
+
+    /// Feedbacks still inside their display window at `date`.
+    static func activeFeedbacks(at date: Date) -> [PhoneWidgetFeedback] {
+        loadFeedbacks().filter { $0.createdAt <= date && date < $0.expiresAt }
+    }
+
+    /// Undoes the done/skip behind a feedback row. If the app has
+    /// not applied the action yet, the queued action is dropped;
+    /// if it already has, a reverse action is queued for the app
+    /// to revert state, points and history. Either way the row
+    /// stops being optimistically hidden.
+    @discardableResult
+    static func undoFeedback(id: UUID, at now: Date = Date()) -> PhoneWidgetFeedback? {
+        var feedbacks = loadFeedbacks()
+        guard let index = feedbacks.firstIndex(where: { $0.id == id }) else { return nil }
+        let feedback = feedbacks.remove(at: index)
+        saveFeedbacks(feedbacks)
+        var pending = loadPendingActions()
+        if pending.contains(where: { $0.id == id }) {
+            pending.removeAll { $0.id == id }
+            if let data = try? JSONEncoder().encode(pending) {
+                defaults?.set(data, forKey: pendingActionsKey)
+                defaults?.synchronize()
+            }
+            unmarkActed(entryID: feedback.entry.id, logicalDay: feedback.logicalDay)
+        } else {
+            enqueueAction(PhoneWidgetAction(
+                id: UUID(), entryID: feedback.entry.id,
+                action: feedback.action == "done" ? "undoDone" : "undoSkip",
+                logicalDay: feedback.logicalDay, createdAt: now,
+                restoreStartedAt: feedback.entry.startedAt))
+            // The latest snapshot no longer contains the entry, so
+            // keep showing its row until the app applies the undo
+            // and publishes a snapshot with it again.
+            saveRestoredEntry(feedback.entry, logicalDay: feedback.logicalDay, at: now)
+        }
+        return feedback
+    }
+
+    // Rows restored by undo, shown until a fresh snapshot has them
+
+    struct RestoredEntry: Codable, Equatable {
+        var entry: PhoneWidgetEntry
+        var logicalDay: Date
+        var createdAt: Date
+    }
+
+    static func loadRestoredEntries() -> [RestoredEntry] {
+        guard let data = defaults?.data(forKey: restoredKey),
+              let decoded = try? JSONDecoder().decode([RestoredEntry].self, from: data) else {
+            return []
+        }
+        return decoded
+    }
+
+    private static func saveRestoredEntries(_ restored: [RestoredEntry]) {
+        if restored.isEmpty {
+            defaults?.removeObject(forKey: restoredKey)
+        } else if let data = try? JSONEncoder().encode(restored) {
+            defaults?.set(data, forKey: restoredKey)
+        }
+        defaults?.synchronize()
+    }
+
+    static func saveRestoredEntry(_ entry: PhoneWidgetEntry, logicalDay: Date, at date: Date) {
+        var restored = loadRestoredEntries()
+        restored.removeAll { $0.entry.id == entry.id && $0.logicalDay == logicalDay }
+        restored.append(RestoredEntry(entry: entry, logicalDay: logicalDay, createdAt: date))
+        saveRestoredEntries(restored)
+    }
+
+    private static func pruneRestoredEntries(for snapshot: PhoneWidgetSnapshot) {
+        var restored = loadRestoredEntries()
+        guard !restored.isEmpty else { return }
+        let present = Set(snapshot.days.flatMap { day in
+            day.entries.map { actedKey(entryID: $0.id, logicalDay: day.logicalDay) }
+        })
+        restored = restored.filter { item in
+            if present.contains(actedKey(entryID: item.entry.id, logicalDay: item.logicalDay)) {
+                return false
+            }
+            // A snapshot generated well after the undo that still
+            // lacks the entry means the app state wins (for example
+            // the entry was deleted or expired in the app).
+            return snapshot.generatedAt.timeIntervalSince(item.createdAt) <= 120
+        }
+        saveRestoredEntries(restored)
     }
 
     // Two-step confirmation state
