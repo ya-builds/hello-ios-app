@@ -1218,13 +1218,12 @@ final class TaskStore: ObservableObject {
         let categoriesKey = "pocketLink.categories.v1"
         var categories = defaults.stringArray(forKey: categoriesKey) ?? []
         if categories.isEmpty {
-            categories = ["勉強", "ゲーム", "ナレッジ", "タスク"]
+            categories = ["勉強", "ゲーム", "ナレッジ"]
         }
         guard !categories.contains(where: { state.tagKinds[$0] == .task }) else {
             return
         }
         var name = "タスク"
-        if categories.contains(name) { name = "やること" }
         var suffix = 2
         while categories.contains(name) {
             name = "タスク\(suffix)"

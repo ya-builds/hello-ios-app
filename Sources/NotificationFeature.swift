@@ -370,6 +370,16 @@ final class RemainingNotificationStore: ObservableObject {
         }
     }
 
+    /// Settings reset: master switch, snooze and rules return to
+    /// the initial values for this install. The first-launch
+    /// permission flag is local state, so it stays.
+    func resetSettings() {
+        var initial = RemainingNotificationSettings.initial()
+        initial.didRequestFirstLaunchPermission =
+            settings.didRequestFirstLaunchPermission
+        settings = initial
+    }
+
     func setMasterEnabled(_ enabled: Bool) {
         settings.masterEnabled = enabled
     }

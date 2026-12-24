@@ -812,6 +812,19 @@ final class BackupSettingsStore: ObservableObject {
         UserDefaults.standard.data(forKey: "pocketLink.autoBackup.folderBookmark") != nil
     }
 
+    /// Settings reset: folder, generations and weekdays return to
+    /// their initial values. The last-success record stays.
+    func resetSettings() {
+        let defaults = UserDefaults.standard
+        defaults.removeObject(forKey: "pocketLink.autoBackup.folderBookmark")
+        defaults.removeObject(forKey: "pocketLink.autoBackup.folderName")
+        folderName = nil
+        generations = 7
+        weekdays = [1]
+        lastError = nil
+        defaults.removeObject(forKey: "pocketLink.autoBackup.lastError")
+    }
+
     func setFolder(_ url: URL) {
         let accessing = url.startAccessingSecurityScopedResource()
         defer { if accessing { url.stopAccessingSecurityScopedResource() } }
@@ -849,7 +862,7 @@ final class BackupSettingsStore: ObservableObject {
         isRunning = true
         defer { isRunning = false }
         do {
-            let data = try BackgroundBackupBuilder.makeCombinedBackupData()
+            let data = try CombinedBackupBuilder.makeCombinedBackupData()
             try writeAndPrune(data: data)
             lastSuccessAt = Date()
             lastError = nil
@@ -946,12 +959,46 @@ final class BackupSettingsStore: ObservableObject {
     }
 }
 
-/// Builds the same combined backup the 全部 export writes, from
-/// stored data only, so it works without the UI (locked, from a
-/// Shortcut automation).
+/// The one combined-backup builder. The manual 全部 export, the
+/// settings-only export and the automatic backup all go through
+/// here, so they can never drift apart; eventually only the
+/// backup remains. It reads stored data, so it also works without
+/// the UI (locked, from a Shortcut automation). The screen passes
+/// its live stores so in-memory state is what gets written; the
+/// background passes nothing and fresh stores read the same
+/// stored data.
 @MainActor
-enum BackgroundBackupBuilder {
-    static func makeCombinedBackupData() throws -> Data {
+enum CombinedBackupBuilder {
+    static func makeCombinedBackupData(
+        linkStore: LinkStore? = nil,
+        taskStore: TaskStore? = nil,
+        reminderStore: ReminderStore? = nil,
+        notificationStore: RemainingNotificationStore? = nil,
+        rewardPoints: RewardPointsStore? = nil,
+        healthSteps: HealthStepsStore? = nil,
+        weatherTasks: WeatherTaskStore? = nil
+    ) throws -> Data {
+        let combined = makeCombinedBackup(
+            linkStore: linkStore, taskStore: taskStore,
+            reminderStore: reminderStore,
+            notificationStore: notificationStore,
+            rewardPoints: rewardPoints, healthSteps: healthSteps,
+            weatherTasks: weatherTasks)
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        encoder.dateEncodingStrategy = .iso8601
+        return try encoder.encode(combined)
+    }
+
+    static func makeCombinedBackup(
+        linkStore: LinkStore? = nil,
+        taskStore: TaskStore? = nil,
+        reminderStore: ReminderStore? = nil,
+        notificationStore: RemainingNotificationStore? = nil,
+        rewardPoints: RewardPointsStore? = nil,
+        healthSteps: HealthStepsStore? = nil,
+        weatherTasks: WeatherTaskStore? = nil
+    ) -> CombinedBackup {
         let defaults = UserDefaults.standard
         func string(_ key: String, _ fallback: String) -> String {
             defaults.string(forKey: key) ?? fallback
@@ -976,13 +1023,14 @@ enum BackgroundBackupBuilder {
             return try? JSONDecoder().decode([String: T].self, from: data)
         }
 
-        let linkStore = LinkStore()
-        let taskStore = TaskStore()
-        let reminderStore = ReminderStore()
-        let notificationStore = RemainingNotificationStore()
-        let rewardPoints = RewardPointsStore()
-        let healthSteps = HealthStepsStore()
-        let weatherTasks = WeatherTaskStore()
+        let linkStore = linkStore ?? LinkStore()
+        let taskStore = taskStore ?? TaskStore()
+        let reminderStore = reminderStore ?? ReminderStore()
+        let notificationStore = notificationStore
+            ?? RemainingNotificationStore()
+        let rewardPoints = rewardPoints ?? RewardPointsStore()
+        let healthSteps = healthSteps ?? HealthStepsStore()
+        let weatherTasks = weatherTasks ?? WeatherTaskStore()
         let novelStore = NovelStore.shared
         let notificationSettings = notificationStore.settings
         let dayPeriods = DayPeriodStore.load()
@@ -1097,16 +1145,33 @@ enum BackgroundBackupBuilder {
                 shortcutConfirmation: bool(
                     "pocketLink.taskAdd.shortcutConfirmation", true)
             ),
-            appLock: AppLockStore.currentConfig()
+            appLock: AppLockStore.currentConfig(),
+            shareSiteConfirmation: bool(
+                "pocketLink.shareSite.confirmation", false)
         )
 
-        let dayRecords: [String: DayRecord] = {
+        // Today's record and past expired counts are recomputed
+        // exactly like the screen does, even when the app has not
+        // been opened today, and written back so the stored
+        // records and the backup agree.
+        let storedDayRecords: [String: DayRecord] = {
             guard let data = defaults.data(forKey: "pocketLink.dayRecords.v1"),
                   let decoded = try? JSONDecoder().decode(
                     [String: DayRecord].self, from: data)
             else { return [:] }
             return decoded
         }()
+        let dayRecords = DayRecordRefresher.refreshed(
+            existing: storedDayRecords,
+            items: linkStore.items,
+            taskCards: taskStore.targetCards(),
+            occurrences: taskStore.occurrences,
+            badgeTags: BackgroundBadgeTargets.tags(
+                on: DayBoundary.logicalDate(for: Date())))
+        if dayRecords != storedDayRecords,
+           let data = try? JSONEncoder().encode(dayRecords) {
+            defaults.set(data, forKey: "pocketLink.dayRecords.v1")
+        }
         var dailyNotePhotoData: [String: Data] = [:]
         for (key, record) in dayRecords {
             if let data = DailyNotePhotoStore.loadData(
@@ -1115,22 +1180,21 @@ enum BackgroundBackupBuilder {
             }
         }
         let doneHistory = DoneHistoryStore.load()
-        let combined = CombinedBackup(
+        let siteStorage = SavedPageStorageStore.exportAll()
+        return CombinedBackup(
             links: linkStore.items,
             settings: settings,
             dayRecords: dayRecords,
             dailyNotePhotoDataByDayKey: dailyNotePhotoData.isEmpty
                 ? nil : dailyNotePhotoData,
-            doneHistory: doneHistory.isEmpty ? nil : doneHistory)
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        encoder.dateEncodingStrategy = .iso8601
-        return try encoder.encode(combined)
+            doneHistory: doneHistory.isEmpty ? nil : doneHistory,
+            siteStorage: siteStorage.isEmpty ? nil : siteStorage)
     }
 }
 
 /// Backup settings section for the data settings tab.
 struct BackupSettingsSection: View {
+    var onRestore: () -> Void = {}
     @ObservedObject private var store = BackupSettingsStore.shared
     @State private var showingFolderPicker = false
 
@@ -1185,6 +1249,9 @@ struct BackupSettingsSection: View {
                 }
             }
             .disabled(store.isRunning || !store.isConfigured)
+            Button { onRestore() } label: {
+                Label("リストア", systemImage: "arrow.counterclockwise")
+            }
             if let lastSuccessAt = store.lastSuccessAt {
                 Text("最後のバックアップ \(lastSuccessAt.formatted(date: .abbreviated, time: .shortened))")
                     .font(.footnote)

@@ -285,12 +285,80 @@ struct DayRecord: Codable, Equatable {
     }
 }
 
+/// The one place that recomputes day records for "today" (and the
+/// expired counts of past days). The screen, the manual 全部 export
+/// and the automatic backup all go through here, so a backup made
+/// in the background carries the same records as one made by hand.
+enum DayRecordRefresher {
+    static func dayKey(forLogicalDay logicalDay: Date) -> String {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "yyyy-MM-dd"
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        return formatter.string(from: Calendar.current.startOfDay(for: logicalDay))
+    }
+
+    static func refreshed(
+        existing: [String: DayRecord],
+        items: [LinkItem],
+        taskCards: [TaskCardData],
+        occurrences: [TaskOccurrence],
+        badgeTags: Set<String>,
+        now: Date = Date()
+    ) -> [String: DayRecord] {
+        func inScope(_ item: LinkItem) -> Bool {
+            badgeTags.contains("すべて")
+                || (badgeTags.contains("なし") && item.tagNames.isEmpty)
+                || !badgeTags.isDisjoint(with: Set(item.tagNames))
+        }
+        let targets = items.filter {
+            $0.isArchived != true && !$0.isOptionalSite && inScope($0)
+        }
+        let optionalTargets = items.filter {
+            $0.isArchived != true && $0.isOptionalSite && inScope($0)
+        }
+        let taskTargets = taskCards.filter {
+            badgeTags.contains("すべて") || badgeTags.contains($0.definition.tag)
+        }
+        let logicalToday = DayBoundary.logicalDate(for: now)
+        let key = dayKey(forLogicalDay: logicalToday)
+        var records = existing
+        records[key] = DayRecord(
+            doneCount: targets.filter(\.isDoneToday).count
+                + taskTargets.filter(\.isCompleted).count,
+            targetCount: targets.count + taskTargets.count,
+            hasSkipped: targets.contains(where: \.isSkippedToday)
+                || taskTargets.contains(where: \.isSkipped),
+            memo: existing[key]?.memo,
+            bonusCount: optionalTargets.filter(\.isDoneToday).count,
+            dailyPhotoFileName: existing[key]?.dailyPhotoFileName,
+            expiredCount: occurrences.filter {
+                $0.status == .expired && $0.effectiveDay == logicalToday
+            }.count
+        )
+        // Expiry is often only noticed on a later launch, so the
+        // expired count of past days is recomputed from the
+        // occurrences themselves.
+        var expiredByDay: [String: Int] = [:]
+        for occurrence in occurrences where occurrence.status == .expired {
+            expiredByDay[dayKey(forLogicalDay: occurrence.effectiveDay),
+                         default: 0] += 1
+        }
+        for (dayKey, count) in expiredByDay where dayKey != key {
+            if var past = records[dayKey], past.expiredCount != count {
+                past.expiredCount = count
+                records[dayKey] = past
+            }
+        }
+        return records
+    }
+}
+
 @MainActor
 final class LinkStore: ObservableObject {
     @Published var items: [LinkItem] = [] {
         didSet { save() }
     }
-    @Published var categories: [String] = ["勉強", "ゲーム", "ナレッジ", "タスク"] {
+    @Published var categories: [String] = ["勉強", "ゲーム", "ナレッジ"] {
         didSet { saveCategories() }
     }
     @Published var tagColors: [String: String] = [:] {
@@ -407,6 +475,23 @@ final class LinkStore: ObservableObject {
             items[index].tags = tags
             items[index].category = tags.first
         }
+    }
+
+    /// Removes only the given tags from every site, keeping any
+    /// other tags a site has. Used so a site never keeps a task
+    /// tag: task tags are for tasks, not sites.
+    func removeTagsFromSites(_ tags: Set<String>) {
+        guard !tags.isEmpty else { return }
+        var changed = false
+        for index in items.indices {
+            let remaining = items[index].tagNames.filter { !tags.contains($0) }
+            if remaining != items[index].tagNames {
+                items[index].tags = remaining
+                items[index].category = remaining.first
+                changed = true
+            }
+        }
+        if changed { save() }
     }
 
     func applyTags(_ tags: Set<String>, to ids: Set<UUID>) {
@@ -631,7 +716,7 @@ final class LinkStore: ObservableObject {
     /// Restores the initial registered sites and tags. Day records,
     /// stamps and website records are stored elsewhere and are kept.
     func resetToDefaults() {
-        categories = ["勉強", "ゲーム", "ナレッジ", "タスク"]
+        categories = ["勉強", "ゲーム", "ナレッジ"]
         tagColors = [:]
         hiddenFromTagBarTags = []
         items = Self.defaults.map { item in
@@ -697,17 +782,6 @@ final class LinkStore: ObservableObject {
 
     func move(fromOffsets: IndexSet, toOffset: Int) {
         items.move(fromOffsets: fromOffsets, toOffset: toOffset)
-    }
-
-    func exportJSON() -> String { exportJSON(items: items) }
-
-    func exportJSON(items exportItems: [LinkItem]) -> String {
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        encoder.dateEncodingStrategy = .iso8601
-        guard let data = try? encoder.encode(exportItems),
-              let text = String(data: data, encoding: .utf8) else { return "[]" }
-        return text
     }
 
     func decodeImportJSON(_ data: Data) throws -> [LinkItem] {
@@ -921,6 +995,10 @@ struct SettingsBackup: Codable {
     /// decode; imported only when checked (default off), like the
     /// task-add permissions above.
     var appLock: AppLockConfig? = nil
+    /// Share-sheet site-add confirmation screen on/off. Optional
+    /// so older backup files still decode; missing means the
+    /// initial value (no confirmation screen).
+    var shareSiteConfirmation: Bool? = nil
 }
 
 struct CombinedBackup: Codable {
@@ -1189,7 +1267,6 @@ struct ContentView: View {
     @State private var wasAllDone: Bool?
     @State private var lastPrefetchAttempts: [UUID: Date] = [:]
     @State private var pendingBackup: PendingBackup?
-    @State private var exportFileURL: URL?
     @State private var checkAllIDs: Set<UUID> = []
     @State private var checkBatchTargetCount = 0
     @State private var checkBatchSkippedCount = 0
@@ -1602,6 +1679,7 @@ struct ContentView: View {
                 }
                 taskStore.reloadFromDefaults()
                 ensureDefaultTaskTag()
+                stripTaskTagsFromSites()
                 SiteCheckMarkStore.pruneStale()
                 generateTaskOccurrences()
                 lastLogicalDay = DayBoundary.logicalDay(for: Date())
@@ -2039,7 +2117,6 @@ struct ContentView: View {
         .sheet(isPresented: presentedBinding($showingChangelog, fromSettings: false)) { ChangelogView().preferredColorScheme(appearanceColorScheme) }
         .sheet(isPresented: presentedBinding($showingCharacter, fromSettings: false)) { characterSheet.preferredColorScheme(appearanceColorScheme) }
         .sheet(isPresented: presentedBinding($showingArchive, fromSettings: false)) { archiveSheetView }
-        .sheet(item: presentedItemBinding($exportFileURL, fromSettings: false)) { url in ShareSheet(items: [url]) }
         .sheet(isPresented: presentedBinding($showingReminders, fromSettings: false)) { remindersSheetView }
         .sheet(isPresented: presentedBinding($showingBulkTags, fromSettings: false)) { bulkTagsSheetView }
         .sheet(item: presentedItemBinding($pendingBackup, fromSettings: false)) { backup in importBackupSheetView(backup) }
@@ -2172,8 +2249,8 @@ struct ContentView: View {
         }
         .alert("バックアップ", isPresented: $showingBackupPrompt) {
             Button("あとで", role: .cancel) { lastBackupPromptAt = Date().timeIntervalSince1970 }
-            Button("全部書き出す") { prepareCombinedExport() }
-        } message: { Text("最後の書き出しから30日以上たっています。リンクと設定を書き出しておきませんか？") }
+            Button("バックアップする") { settingsTab = 4; showingSettings = true }
+        } message: { Text("最後のバックアップから30日以上たっています。バックアップしておきませんか？") }
         .alert("保存ページを削除しますか？", isPresented: Binding(
             get: { savedPageDeleteItem != nil },
             set: { if !$0 { savedPageDeleteItem = nil } }
@@ -3475,17 +3552,24 @@ struct ContentView: View {
         .preferredColorScheme(appearanceColorScheme)
     }
 
+    /// A site must not carry a task tag. Removes only task tags
+    /// from sites, keeping their other tags. Runs on launch (for
+    /// data saved before this rule), after a tag kind change and
+    /// after an import.
+    private func stripTaskTagsFromSites() {
+        store.removeTagsFromSites(Set(taskCategories))
+    }
+
     /// Gives new users a task tag from the start, and adds one once for
     /// existing users who have none. If the user later deletes it, the
     /// flag keeps it from coming back. An existing normal tag named
-    /// 「タスク」 is never converted behind the user's back; a differently
-    /// named task tag is added instead.
+    /// 「タスク」 is never converted behind the user's back; a numbered
+    /// task tag (「タスク2」 and so on) is added instead.
     private func ensureDefaultTaskTag() {
         guard !defaultTaskTagEnsured else { return }
         defaultTaskTagEnsured = true
         guard taskCategories.isEmpty else { return }
         var name = "タスク"
-        if store.categories.contains(name) { name = "やること" }
         var suffix = 2
         while store.categories.contains(name) {
             name = "タスク\(suffix)"
@@ -3988,7 +4072,7 @@ struct ContentView: View {
         } header: {
             Text("タグとバッジ対象")
         } footer: {
-            Text("ドラッグで並び替えられます。順番はタグバーに反映されます。目のボタンで、一覧のタグ選択に出す／出さないを切り替えられます（出さないタグもここや編集画面では選べます）。各タグの下で、バッジと「今日は済み」の対象にする日を選べます（毎日・通常の日・休みの日・平日・土日・曜日指定）。通常の日／休みの日は土日・祝日と記録カレンダーで登録した期間で決まり、平日・土日は曜日のみです。ここで設定すると、標準のバッジ対象よりこの設定が優先されます。任意サイトは入りません。右の…から対象の日（すべてに合わせるを含む）、名前変更・統合、通常／タスクの種類変更、色、削除、書き出し、最初に表示ができます。")
+            Text("ドラッグで並び替えられます。順番はタグバーに反映されます。目のボタンで、一覧のタグ選択に出す／出さないを切り替えられます（出さないタグもここや編集画面では選べます）。各タグの下で、バッジと「今日は済み」の対象にする日を選べます（毎日・通常の日・休みの日・平日・土日・曜日指定）。通常の日／休みの日は土日・祝日と記録カレンダーで登録した期間で決まり、平日・土日は曜日のみです。ここで設定すると、標準のバッジ対象よりこの設定が優先されます。任意サイトは入りません。右の…から対象の日（すべてに合わせるを含む）、名前変更・統合、通常／タスクの種類変更、色、削除、最初に表示ができます。")
         }
     }
     .environment(\.editMode, .constant(.active))
@@ -4104,6 +4188,7 @@ struct ContentView: View {
                                 pendingTagKindChange = category
                             } else {
                                 taskStore.setKind(taskStore.isTaskTag(category) ? .normal : .task, for: category)
+                                stripTaskTagsFromSites()
                                 refreshNotifications()
                             }
                         } label: {
@@ -4127,7 +4212,6 @@ struct ContentView: View {
                                   systemImage: store.isShownInTagBar(category) ? "eye.slash" : "eye")
                         }
                     }
-                    Button { prepareTagExport(category) } label: { Label("このタグを書き出す", systemImage: "square.and.arrow.up") }
                     if !isPseudo {
                         Button(role: .destructive) {
                             store.deleteCategory(category)
@@ -4337,15 +4421,7 @@ struct ContentView: View {
                     .disabled(reminderStore.shortcutName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
         }
-        Section("書き出し・読み込み") {
-            Menu {
-                Button { prepareExport() } label: { Label("リンクだけ", systemImage: "link") }
-                Button { prepareSettingsExport() } label: { Label("設定だけ", systemImage: "gearshape") }
-                Button { prepareCombinedExport() } label: { Label("全部", systemImage: "square.and.arrow.up.on.square") }
-            } label: { Label("書き出し", systemImage: "square.and.arrow.up") }
-            Button { showingImporter = true } label: { Label("読み込み", systemImage: "square.and.arrow.down") }
-        }
-        BackupSettingsSection()
+        BackupSettingsSection(onRestore: { showingImporter = true })
         Section("その他") {
             Button { browserSession.clearOpened() } label: { Label("開いたサイトを全部閉じる（\(browserSession.openedIDs.count)件）", systemImage: "xmark.circle") }
                 .disabled(browserSession.openedIDs.isEmpty)
@@ -4467,7 +4543,6 @@ struct ContentView: View {
         .sheet(isPresented: presentedBinding($showingChangelog, fromSettings: true)) { ChangelogView().preferredColorScheme(appearanceColorScheme) }
         .sheet(isPresented: presentedBinding($showingArchive, fromSettings: true)) { archiveSheetView }
         .sheet(isPresented: presentedBinding($showingBulkTags, fromSettings: true)) { bulkTagsSheetView }
-        .sheet(item: presentedItemBinding($exportFileURL, fromSettings: true)) { url in ShareSheet(items: [url]) }
         .sheet(item: presentedItemBinding($pendingBackup, fromSettings: true)) { backup in importBackupSheetView(backup) }
         .fileImporter(isPresented: presentedBinding($showingImporter, fromSettings: true), allowedContentTypes: [.json]) { result in
             importFile(result)
@@ -4508,6 +4583,7 @@ struct ContentView: View {
             Button("変更する") {
                 if let category = pendingTagKindChange {
                     taskStore.setKind(taskStore.isTaskTag(category) ? .normal : .task, for: category)
+                    stripTaskTagsFromSites()
                     refreshNotifications()
                 }
                 pendingTagKindChange = nil
@@ -4516,7 +4592,9 @@ struct ContentView: View {
             if let category = pendingTagKindChange {
                 let siteCount = store.items.filter { $0.tagNames.contains(category) }.count
                 let taskCount = taskStore.definitions.filter { $0.tag == category }.count
-                Text("「\(category)」を\(taskStore.isTaskTag(category) ? "通常タグ" : "タスクタグ")にします。登録済みのサイト\(siteCount)件とタスク\(taskCount)件は消えず、そのまま残ります。これから追加するカードの種類が変わります。")
+                Text(taskStore.isTaskTag(category)
+                     ? "「\(category)」を通常タグにします。登録済みのサイト\(siteCount)件とタスク\(taskCount)件は消えず、そのまま残ります。これから追加するカードの種類が変わります。"
+                     : "「\(category)」をタスクタグにします。サイト\(siteCount)件からはこのタグだけ外れます（他のタグは残ります）。タスク\(taskCount)件はそのまま残ります。これから追加するカードの種類が変わります。")
             }
         }
         .alert("アクセスしますか？", isPresented: presentedBinding($showingCheckAllAccessPrompt, fromSettings: true)) {
@@ -6073,9 +6151,14 @@ struct ContentView: View {
         Task { await updateWebsiteDataSize() }
     }
 
-    /// Restores display/behavior/character/novel settings to their
-    /// initial values. Registered sites, reminders, day records,
-    /// stamps and website records are kept.
+    /// Restores every setting to its initial value: display,
+    /// behavior, character, theme, widget/Live Activity, Watch,
+    /// Pomodoro, health, weather, novel, notifications,
+    /// reminders, signing/backup notices, automatic backup,
+    /// permissions and Face ID lock. Records are kept:
+    /// registered sites and tasks, day records, done history,
+    /// stamps, points and unlocks, website records, and the
+    /// last export/backup times.
     private func resetSettingsToDefaults() {
         displayModeRaw = DisplayMode.list.rawValue
         initialCategory = "すべて"
@@ -6097,6 +6180,7 @@ struct ContentView: View {
         linkTaskAddConfirmation = true
         shortcutTaskAddAllowed = false
         shortcutTaskAddConfirmation = true
+        shareSiteConfirmation = false
         appLockEnabled = false
         appLockDelayMinutes = 0
         appLockWidgetDisplayRaw = AppLockWidgetDisplay.show.rawValue
@@ -6127,7 +6211,13 @@ struct ContentView: View {
         customBackgroundScale = 1.0
         customBackgroundOffsetX = 0.0
         customBackgroundOffsetY = 0.0
+        // The background photo itself goes too, so turning the
+        // setting back on cannot bring the old photo back.
+        CustomBackgroundStore.remove()
+        customBackgroundVersion += 1
         tagDisplayOrderRaw = ""
+        watchScopeRaw = "all"
+        watchIncludeOptional = true
         widgetTag = "すべて"
         widgetScopeRaw = "all"
         widgetIncludeOptional = true
@@ -6136,24 +6226,34 @@ struct ContentView: View {
         widgetShowRowBackground = true
         widgetHomeActionModeRaw = "immediate"
         widgetLockActionModeRaw = "displayOnly"
-        // Like the app background photo, the images themselves are
-        // kept; only the placement/enabled state returns to default.
+        // Widget / Live Activity photos go too, placement and
+        // image alike (the App Group copy is cleared by the
+        // snapshot publish below).
         var resetWidgetPhoto = SurfacePhotoSettings()
         resetWidgetPhoto.version = widgetPhotoSettings.version + 1
         widgetPhotoSettings = resetWidgetPhoto
+        SurfacePhotoLocalStore.remove(.widget)
         var resetLiveActivityPhoto = SurfacePhotoSettings()
         resetLiveActivityPhoto.version = liveActivityPhotoSettings.version + 1
         liveActivityPhotoSettings = resetLiveActivityPhoto
+        SurfacePhotoLocalStore.remove(.liveActivity)
         healthSteps.resetSettings()
         weatherTasks.resetSettings()
-        reminderStore.resetBackupReminder()
-        refreshAppLockSurfaces()
-        taskStore.setDayBoundaryMinutes(0)
-        publishWidgetSnapshot()
-        publishWatchSnapshot()
+        // Pomodoro, Live Activity and Dynamic Island settings all
+        // live in PomodoroSettings. A running session is not a
+        // setting, so it keeps running.
+        PomodoroStore.saveSettings(PomodoroSettings())
+        rewardPoints.resetThemeSettings()
+        notificationStore.resetSettings()
+        reminderStore.resetSettings()
+        BackupSettingsStore.shared.resetSettings()
         store.tagColors = [:]
         store.hiddenFromTagBarTags = []
         novelStore.updateSettings { $0 = NovelSettings() }
+        taskStore.setDayBoundaryMinutes(0)
+        refreshAppLockSurfaces()
+        publishWidgetSnapshot()
+        publishWatchSnapshot()
         if UIApplication.shared.supportsAlternateIcons, UIApplication.shared.alternateIconName != nil {
             setAlternateIcon(nil)
         }
@@ -6355,7 +6455,6 @@ struct ContentView: View {
         var tag = taskCategories.first
         if tag == nil {
             var name = "タスク"
-            if store.categories.contains(name) { name = "やること" }
             var suffix = 2
             while store.categories.contains(name) {
                 name = "タスク\(suffix)"
@@ -6396,164 +6495,20 @@ struct ContentView: View {
         open(item)
     }
 
-    private func currentSettingsBackup() -> SettingsBackup {
-        let notificationSettings = notificationStore.settings
-        return SettingsBackup(
-            displayMode: displayModeRaw,
-            initialCategory: initialCategory,
-            globalCheckTiming: globalCheckTimingRaw,
-            sortMode: sortModeRaw,
-            startupMode: startupModeRaw,
-            reminders: reminderStore.items,
-            signingEnabled: reminderStore.signingEnabled,
-            signingHour: reminderStore.signingHour,
-            signingMinute: reminderStore.signingMinute,
-            shortcutName: reminderStore.shortcutName,
-            categories: store.categories,
-            globalPageZoom: globalPageZoom,
-            badgeTarget: badgeTarget,
-            badgeTargetsByWeekday: badgeTargetsByWeekday,
-            swipeSwapped: swipeSwapped,
-            badgeWeekdaysByTag: storedBadgeWeekdaysByTag,
-            badgeDaySelectionsByTag: storedBadgeDaySelectionsByTag,
-            dayPeriodOverrides: dayPeriods.isEmpty ? nil : dayPeriods,
-            badgeCountMode: badgeCountModeRaw,
-            tagDisplayOrder: tagDisplayOrder,
-            tagColors: store.tagColors,
-            hiddenFromTagBarTags: Array(store.hiddenFromTagBarTags).sorted(),
-            novelSettings: novelStore.settings,
-            novelProgress: novelStore.progressByItem,
-            novelEpisodeLists: novelStore.episodeListsByItem,
-            appearance: AppearanceBackup(
-                bearName: bearName,
-                themeColor: themeColorRaw,
-                bearAccessory: bearAccessory,
-                bearScarfColor: bearScarfColorRaw,
-                fontStyle: fontStyleRaw,
-                fontSizeMode: fontSizeModeRaw,
-                character: characterRaw,
-                characterNames: characterNamesRaw,
-                characterDisplayMode: characterDisplayModeRaw,
-                roomBackgroundMode: roomBackgroundModeRaw,
-                appearanceMode: appearanceModeRaw,
-                showPhrase: showPhrase,
-                showDoneProgress: showDoneProgress,
-                showProgressBar: showProgressBar,
-                showTodayDecorations: showTodayDecorations,
-                showDonePraise: showDonePraise,
-                seenUnlockIDs: seenUnlockIDsRaw,
-                unseenUnlockIDs: unseenUnlockIDsRaw,
-                customBackgroundEnabled: customBackgroundEnabled,
-                customBackgroundMode: customBackgroundModeRaw,
-                customBackgroundScale: customBackgroundScale,
-                customBackgroundOffsetX: customBackgroundOffsetX,
-                customBackgroundOffsetY: customBackgroundOffsetY,
-                customBackgroundData: CustomBackgroundStore.loadData(),
-                alternateIconName: UIApplication.shared.alternateIconName ?? "",
-                points: rewardPoints.exportState(),
-                widgetDefaults: widgetDefaults,
-                widgetPhoto: widgetPhotoSettings,
-                widgetPhotoData: SurfacePhotoLocalStore.loadData(.widget),
-                liveActivityPhoto: liveActivityPhotoSettings,
-                liveActivityPhotoData: SurfacePhotoLocalStore.loadData(.liveActivity)
-            ),
-            behavior: BehaviorBackup(
-                siteSettingsSort: siteSettingsSortRaw,
-                watchScope: watchScopeRaw,
-                watchIncludeOptional: watchIncludeOptional,
-                moveDoneToBottom: moveDoneToBottom,
-                hideDoneToday: hideDoneToday,
-                doneDisplayMode: doneDisplayModeRaw,
-                wifiPrefetch: wifiPrefetch,
-                pomodoro: PomodoroStore.loadSettings(),
-                health: healthSteps.exportState(),
-                weather: weatherTasks.exportState()
-            ),
-            tasks: taskStore.exportBackup(),
-            notifications: NotificationBackup(
-                masterEnabled: notificationSettings.masterEnabled,
-                snoozeMinutes: notificationSettings.snoozeMinutes,
-                rules: notificationSettings.rules,
-                signingManualExpiry: reminderStore.manualExpiry,
-                backupEnabled: reminderStore.backupEnabled,
-                backupDays: reminderStore.backupDays,
-                backupHour: reminderStore.backupHour,
-                backupMinute: reminderStore.backupMinute
-            ),
-            taskAddPermissions: TaskAddPermissionBackup(
-                linkAllowed: linkTaskAddAllowed,
-                linkConfirmation: linkTaskAddConfirmation,
-                shortcutAllowed: shortcutTaskAddAllowed,
-                shortcutConfirmation: shortcutTaskAddConfirmation
-            ),
-            appLock: appLockConfigFromSettings
-        )
-    }
-
-    private func prepareSettingsExport() {
-        let formatter = DateFormatter(); formatter.dateFormat = "yyMMdd"
-        let url = FileManager.default.temporaryDirectory.appendingPathComponent("mainichi-chotto-settings-\(formatter.string(from: Date())).json")
-        let encoder = JSONEncoder(); encoder.outputFormatting = [.prettyPrinted, .sortedKeys]; encoder.dateEncodingStrategy = .iso8601
-        do {
-            try encoder.encode(currentSettingsBackup()).write(to: url, options: .atomic)
-            exportFileURL = url
-            recordExport()
-        } catch { message = "設定を書き出せませんでした。" }
-    }
-
-    private func recordExport() {
-        lastExportAt = Date().timeIntervalSince1970
-        lastBackupPromptAt = 0
-        // Restart the backup-reminder countdown from this export
-        // and clear any delivered backup notice.
-        reminderStore.noteExported()
-        refreshNotifications()
-    }
-
     private func checkBackupPrompt() {
         let now = Date().timeIntervalSince1970
-        if lastExportAt == 0 && backupPromptBaseAt == 0 {
+        let lastBackupAt = max(lastExportAt,
+            UserDefaults.standard.double(forKey: "pocketLink.autoBackup.lastSuccessAt"))
+        if lastBackupAt == 0 && backupPromptBaseAt == 0 {
             backupPromptBaseAt = now
             return
         }
-        let base = lastExportAt > 0 ? lastExportAt : backupPromptBaseAt
+        let base = lastBackupAt > 0 ? lastBackupAt : backupPromptBaseAt
         let thirtyDays = 30.0 * 24 * 60 * 60
         let sevenDays = 7.0 * 24 * 60 * 60
         if now - base >= thirtyDays && now - lastBackupPromptAt >= sevenDays {
             showingBackupPrompt = true
         }
-    }
-
-    private func prepareCombinedExport() {
-        let formatter = DateFormatter(); formatter.dateFormat = "yyMMdd"
-        let url = FileManager.default.temporaryDirectory.appendingPathComponent("mainichi-chotto-all-\(formatter.string(from: Date())).json")
-        let encoder = JSONEncoder(); encoder.outputFormatting = [.prettyPrinted, .sortedKeys]; encoder.dateEncodingStrategy = .iso8601
-        do {
-            loadDayRecords()
-            saveTodayRecord()
-            var dailyNotePhotoData: [String: Data] = [:]
-            for (key, record) in dayRecords {
-                if let data = DailyNotePhotoStore.loadData(fileName: record.dailyPhotoFileName) {
-                    dailyNotePhotoData[key] = data
-                }
-            }
-            let doneHistory = DoneHistoryStore.load()
-            let siteStorage = SavedPageStorageStore.exportAll()
-            try encoder.encode(CombinedBackup(links: store.items, settings: currentSettingsBackup(), dayRecords: dayRecords, dailyNotePhotoDataByDayKey: dailyNotePhotoData.isEmpty ? nil : dailyNotePhotoData, doneHistory: doneHistory.isEmpty ? nil : doneHistory, siteStorage: siteStorage.isEmpty ? nil : siteStorage)).write(to: url, options: .atomic)
-            exportFileURL = url
-            recordExport()
-        } catch { message = "書き出せませんでした。" }
-    }
-
-    private func prepareExport() {
-        let formatter = DateFormatter()
-        formatter.dateFormat = "yyMMdd"
-        let url = FileManager.default.temporaryDirectory.appendingPathComponent("mainichi-chotto-\(formatter.string(from: Date())).json")
-        do {
-            try store.exportJSON().write(to: url, atomically: true, encoding: .utf8)
-            exportFileURL = url
-            recordExport()
-        } catch { message = "書き出せませんでした。" }
     }
 
     private func exactReminderDuplicate(_ imported: ReminderItem, backupLinks: [LinkItem]?) -> Bool {
@@ -6634,23 +6589,6 @@ struct ContentView: View {
             preview.recordText = "記録 \(records.count)日分（同じ日 \(conflicts)日）・一言 \(noteCount)日分・写真 \(photoCount)枚・済み履歴 \(backup.doneHistory?.count ?? 0)件・サイト記録 \(backup.siteStorage?.count ?? 0)サイト分・統合後 \(Set(dayRecords.keys).union(records.keys).count)日分／置換後 \(records.count)日分"
         }
         return preview
-    }
-
-    private func prepareTagExport(_ tag: String) {
-        let formatter = DateFormatter()
-        formatter.dateFormat = "yyMMdd"
-        let safeTag = tag.components(separatedBy: CharacterSet(charactersIn: "/\\:?%*|\"<>")).joined(separator: "-")
-        let url = FileManager.default.temporaryDirectory.appendingPathComponent("mainichi-chotto-\(safeTag)-\(formatter.string(from: Date())).json")
-        let exportItems = store.items.filter { item in
-            if tag == "すべて" { return item.isArchived != true }
-            if tag == "なし" { return item.isArchived != true && item.tagNames.isEmpty }
-            return item.tagNames.contains(tag)
-        }
-        do {
-            try store.exportJSON(items: exportItems).write(to: url, atomically: true, encoding: .utf8)
-            exportFileURL = url
-            recordExport()
-        } catch { message = "書き出せませんでした。" }
     }
 
     private func finishImport(_ backup: PendingBackup, options: ImportOptions) {
@@ -6928,6 +6866,9 @@ struct ContentView: View {
             if let byWeekday = settings.badgeTargetsByWeekday { badgeTargetsByWeekday = byWeekday }
             if let mode = settings.badgeCountMode { badgeCountModeRaw = mode }
             if let swapped = settings.swipeSwapped { swipeSwapped = swapped }
+            // Missing in an older backup means the initial value
+            // (no confirmation screen).
+            shareSiteConfirmation = settings.shareSiteConfirmation ?? false
             if let tasks = settings.tasks {
                 taskStore.setDayBoundaryMinutes(tasks.dayBoundaryMinutes)
             }
@@ -7065,6 +7006,9 @@ struct ContentView: View {
             appLockGate.markUnlocked()
         }
 
+        // Imported sites must not end up carrying a task tag,
+        // whatever the backup's tag kinds say.
+        stripTaskTagsFromSites()
         selectedTags = selectedTags.filter { store.categories.contains($0) }
         if selectedTags.contains(where: { !store.isShownInTagBar($0) }) {
             selectedTags = []
@@ -7077,7 +7021,7 @@ struct ContentView: View {
         updateBadge()
         refreshUnlockNotice()
         refreshNotifications()
-        message = "読み込みました。"
+        message = "リストアしました。"
     }
 
     private func checkLinkStatuses() async {
@@ -7508,41 +7452,14 @@ struct ContentView: View {
 
     private func saveTodayRecord() {
         loadDayRecords()
-        let targets = badgeTargetItems
-        let taskTargets = badgeTargetTaskCards
-        let key = Self.dayKey(for: Date())
-        let logicalToday = DayBoundary.logicalDate(for: Date())
-        let record = DayRecord(
-            doneCount: targets.filter(\.isDoneToday).count + taskTargets.filter(\.isCompleted).count,
-            targetCount: targets.count + taskTargets.count,
-            hasSkipped: targets.contains(where: \.isSkippedToday) || taskTargets.contains(where: \.isSkipped),
-            memo: dayRecords[key]?.memo,
-            bonusCount: optionalTargetItems.filter(\.isDoneToday).count,
-            dailyPhotoFileName: dayRecords[key]?.dailyPhotoFileName,
-            expiredCount: taskStore.occurrences.filter {
-                $0.status == .expired && $0.effectiveDay == logicalToday
-            }.count
-        )
-        var changed = false
-        if dayRecords[key] != record {
-            dayRecords[key] = record
-            changed = true
-        }
-        // Expiry is often only noticed on a later launch, so the
-        // expired count of past days is recomputed from the
-        // occurrences themselves.
-        var expiredByDay: [String: Int] = [:]
-        for occurrence in taskStore.occurrences where occurrence.status == .expired {
-            expiredByDay[Self.dayKey(forLogicalDay: occurrence.effectiveDay), default: 0] += 1
-        }
-        for (dayKey, count) in expiredByDay where dayKey != key {
-            if var past = dayRecords[dayKey], past.expiredCount != count {
-                past.expiredCount = count
-                dayRecords[dayKey] = past
-                changed = true
-            }
-        }
-        if changed {
+        let refreshed = DayRecordRefresher.refreshed(
+            existing: dayRecords,
+            items: store.items,
+            taskCards: taskStore.targetCards(),
+            occurrences: taskStore.occurrences,
+            badgeTags: todayBadgeTags)
+        if refreshed != dayRecords {
+            dayRecords = refreshed
             persistDayRecords()
         }
     }
@@ -7814,7 +7731,7 @@ struct ContentView: View {
                 throw CocoaError(.fileReadCorruptFile)
             }
         } catch {
-            message = "読み込めませんでした。書き出したJSONファイルを選んでください。"
+            message = "リストアできませんでした。バックアップのJSONファイルを選んでください。"
         }
     }
 }
@@ -7888,10 +7805,10 @@ struct ImportBackupView: View {
                         if let text = preview.recordText {
                             Text(text).font(.caption).foregroundStyle(.secondary)
                         }
-                        Picker("読み込み方", selection: $options.records) {
+                        Picker("リストアのしかた", selection: $options.records) {
                             Text("統合").tag(ImportMode.add)
                             Text("置換").tag(ImportMode.replace)
-                            Text("読み込まない").tag(ImportMode.skip)
+                            Text("リストアしない").tag(ImportMode.skip)
                         }
                         .pickerStyle(.segmented)
                         if options.records == .add {
@@ -7906,16 +7823,16 @@ struct ImportBackupView: View {
                 }
                 if backup.settings?.taskAddPermissions != nil {
                     Section("タスク追加の許可") {
-                        Toggle("許可設定も読み込む", isOn: $options.taskAddPermissions)
-                        Text("リンクやショートカットからタスクを追加できる許可の設定です。チェックしたときだけ読み込みます。")
+                        Toggle("許可設定もリストアする", isOn: $options.taskAddPermissions)
+                        Text("リンクやショートカットからタスクを追加できる許可の設定です。チェックしたときだけリストアします。")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
                 }
                 if backup.settings?.appLock != nil {
                     Section("Face IDロック") {
-                        Toggle("ロック設定も読み込む", isOn: $options.appLock)
-                        Text("Face IDロックのオン・オフや、ロック中のウィジェット・通知・Apple Watchの表示の設定です。チェックしたときだけ読み込みます。")
+                        Toggle("ロック設定もリストアする", isOn: $options.appLock)
+                        Text("Face IDロックのオン・オフや、ロック中のウィジェット・通知・Apple Watchの表示の設定です。チェックしたときだけリストアします。")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
@@ -7929,14 +7846,14 @@ struct ImportBackupView: View {
                     }
                 }
             }
-            .navigationTitle("読み込み")
+            .navigationTitle("リストア")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("キャンセル") { dismiss() }
                 }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("読み込む") {
+                    Button("リストアする") {
                         onApply(options)
                         dismiss()
                     }
@@ -7946,7 +7863,7 @@ struct ImportBackupView: View {
     }
 
     private func modePicker(selection: Binding<ImportMode>) -> some View {
-        Picker("読み込み方", selection: selection) {
+        Picker("リストアのしかた", selection: selection) {
             ForEach(ImportMode.allCases) { mode in
                 Text(mode.label).tag(mode)
             }
@@ -7999,11 +7916,6 @@ struct BulkTagView: View {
 
 extension URL: @retroactive Identifiable { public var id: String { absoluteString } }
 
-struct ShareSheet: UIViewControllerRepresentable {
-    let items: [Any]
-    func makeUIViewController(context: Context) -> UIActivityViewController { UIActivityViewController(activityItems: items, applicationActivities: nil) }
-    func updateUIViewController(_ controller: UIActivityViewController, context: Context) {}
-}
 
 
 
@@ -8012,6 +7924,7 @@ struct ShareSheet: UIViewControllerRepresentable {
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("6.80", ["バックアップとリストアを見直しました。"]),
         ("6.79", ["バックアップ設定を見直しました。"]),
         ("6.78", ["設定画面を見直しました。"]),
         ("6.77", ["設定画面を見直しました。"]),
@@ -10135,9 +10048,12 @@ final class ReminderStore: ObservableObject {
         return count
     }
 
-    /// Last export time, shared with ContentView's AppStorage.
+    /// Last backup time: the automatic/manual backup success, or
+    /// a legacy manual export from before exports were removed.
     var lastExportDate: Date? {
-        let value = UserDefaults.standard.double(forKey: "pocketLink.lastExportAt")
+        let value = max(
+            UserDefaults.standard.double(forKey: "pocketLink.lastExportAt"),
+            UserDefaults.standard.double(forKey: "pocketLink.autoBackup.lastSuccessAt"))
         return value > 0 ? Date(timeIntervalSince1970: value) : nil
     }
 
@@ -10188,13 +10104,16 @@ final class ReminderStore: ObservableObject {
         backupEnabledAt = nil
     }
 
-    /// An export just happened: the countdown restarts from it
-    /// (the caller updates `pocketLink.lastExportAt` first), and
-    /// any delivered backup notice is cleared.
-    func noteExported() {
-        backupEnabledAt = nil
-        UNUserNotificationCenter.current()
-            .removeDeliveredNotifications(withIdentifiers: ["backup.reminder"])
+    /// Settings reset: reminders, the signing notice and the
+    /// backup reminder return to their initial values.
+    func resetSettings() {
+        items = []
+        signingEnabled = false
+        signingHour = 20
+        signingMinute = 0
+        manualExpiry = nil
+        shortcutName = "SideStore更新"
+        resetBackupReminder()
     }
 
     init() {
@@ -10302,11 +10221,11 @@ final class ReminderStore: ObservableObject {
                 content.title = "毎日ちょっとずつ"
                 content.body = "お知らせがあります"
             } else {
-                content.title = "バックアップを書き出してください"
+                content.title = "バックアップしてください"
                 if lastExportDate == nil {
-                    content.body = "まだ書き出していません。リンクと設定を書き出しておきませんか？"
+                    content.body = "まだバックアップしていません。バックアップしておきませんか？"
                 } else {
-                    content.body = "最後の書き出しから\(backupDays)日以上たっています。リンクと設定を書き出しておきませんか？"
+                    content.body = "最後のバックアップから\(backupDays)日以上たっています。バックアップしておきませんか？"
                 }
             }
             content.sound = .default
@@ -10458,7 +10377,7 @@ struct ReminderListView: View {
                 Section {
                     HStack {
                         VStack(alignment: .leading, spacing: 3) {
-                            Text("バックアップを書き出してください")
+                            Text("バックアップしてください")
                             Text(backupStatusText).font(.caption).foregroundStyle(.secondary)
                         }
                         Spacer()
@@ -10467,7 +10386,7 @@ struct ReminderListView: View {
                             onNotificationsChanged(value)
                         })).labelsHidden()
                     }
-                    Stepper("最後の書き出しから\(store.backupDays)日たったら", value: Binding(
+                    Stepper("最後のバックアップから\(store.backupDays)日たったら", value: Binding(
                         get: { store.backupDays },
                         set: { value in
                             store.backupDays = value
@@ -10477,7 +10396,7 @@ struct ReminderListView: View {
                 } header: {
                     Text("バックアップ")
                 } footer: {
-                    Text("書き出すと数え直します。まだ書き出していない場合は、オンにした日から数えます。通知をタップすると書き出しの画面が開きます。")
+                    Text("バックアップすると数え直します。まだバックアップしていない場合は、オンにした日から数えます。通知をタップするとデータ画面のバックアップ欄が開きます。")
                 }
 
                 Section("リマインダー") {
@@ -10608,9 +10527,9 @@ struct ReminderListView: View {
         formatter.dateFormat = "yy/MM/dd"
         var text: String
         if let lastExport = store.lastExportDate {
-            text = "最後の書き出し \(formatter.string(from: lastExport))"
+            text = "最後のバックアップ \(formatter.string(from: lastExport))"
         } else {
-            text = "まだ書き出していません"
+            text = "まだバックアップしていません"
         }
         if store.backupEnabled, let fireDate = store.backupFireDate() {
             let fireFormatter = DateFormatter()

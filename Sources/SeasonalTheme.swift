@@ -85,6 +85,16 @@ final class RewardPointsStore: ObservableObject {
         save()
     }
 
+    /// Settings reset: theme choice returns to automatic and the
+    /// special background to standard. Points, unlocks, awarded
+    /// keys and the initial free theme are records, so they stay.
+    func resetThemeSettings() {
+        themeMode = "auto"
+        selectedThemeID = initialFreeThemeID
+        specialBackgroundID = "standard"
+        save()
+    }
+
     private func save() {
         if let data = try? JSONEncoder().encode(exportState()) {
             UserDefaults.standard.set(data, forKey: stateKey)
