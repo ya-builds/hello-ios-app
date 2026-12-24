@@ -486,7 +486,7 @@ struct HelloWidgetView: View {
                          || family == .accessoryRectangular
                          || family == .accessoryInline
                          ? Color.primary
-                         : Color(hex: theme.onBackgroundHex))
+                         : theme.onBackgroundColor)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .accessibilityLabel("ロック中")
     }
@@ -523,7 +523,7 @@ struct HelloWidgetView: View {
                     VStack(alignment: .leading, spacing: 2) {
                         Text(count == 0 ? "今日はおしまい" : "残り\(count)件")
                             .font(.title3.weight(.bold))
-                            .foregroundStyle(Color(hex: theme.onBackgroundHex))
+                            .foregroundStyle(theme.onBackgroundColor)
                             .lineLimit(1)
                     }
                     Spacer(minLength: 0)
@@ -615,7 +615,7 @@ struct HelloWidgetView: View {
                          ? "アプリを開いてください"
                          : "共有設定が使えません")
                         .font(.headline.weight(.semibold))
-                        .foregroundStyle(Color(hex: theme.onBackgroundHex))
+                        .foregroundStyle(theme.onBackgroundColor)
                     Spacer()
                 } else if entries.isEmpty {
                     HStack(spacing: 10) {
@@ -626,7 +626,7 @@ struct HelloWidgetView: View {
                         }
                         Text("今日はおしまい")
                             .font(.title3.weight(.bold))
-                            .foregroundStyle(Color(hex: theme.onBackgroundHex))
+                            .foregroundStyle(theme.onBackgroundColor)
                         Spacer()
                     }
                     .frame(maxHeight: .infinity)
@@ -710,10 +710,13 @@ struct HelloWidgetView: View {
     /// Without the white row background the title sits directly on
     /// the widget background, so follow that background's text color.
     private var rowTextColor: Color {
-        if config.showRowBackground || config.background == "simple" {
+        if config.showRowBackground {
             return Color(hex: theme.inkHex)
         }
-        return Color(hex: theme.onBackgroundHex)
+        if config.background == "simple" {
+            return .primary
+        }
+        return theme.onBackgroundColor
     }
 
     private func isStarted(item: PhoneWidgetEntry, day: PhoneWidgetDay?) -> Bool {
@@ -1029,6 +1032,9 @@ private func liveActivityForeground(backgroundHex: [String],
                                     photo: SurfacePhotoSettings?) -> Color {
     if photo?.enabled == true { return .white }
     let theme = SeasonalThemeCatalog.definition(backgroundHex: backgroundHex)
+    // The activity background tint is the theme colour itself
+    // (light grey for "テーマなし") even in dark mode, so keep
+    // the fixed on-background colour here instead of .primary.
     return theme.isPlain ? Color(hex: theme.onBackgroundHex) : .white
 }
 
@@ -1106,6 +1112,16 @@ struct WidgetCharacterFace: View {
         }
         .frame(width: size * 1.12, height: size * 1.08)
         .accessibilityHidden(true)
+    }
+}
+
+extension SeasonalThemeDefinition {
+    /// Text colour on the theme background. "テーマなし" follows
+    /// the system appearance (its background is the system
+    /// background), so dark mode needs light text; solid colours
+    /// and seasonal themes keep their fixed colour.
+    var onBackgroundColor: Color {
+        id == SeasonalThemeCatalog.none.id ? .primary : Color(hex: onBackgroundHex)
     }
 }
 
@@ -1401,7 +1417,7 @@ struct PomodoroWidgetView: View {
             }
             }
         }
-        .foregroundStyle(isAccessory ? Color.primary : inkColor)
+        .foregroundStyle(isAccessory ? Color.primary : (lockDisplay == .hide || !entry.isAppGroupAvailable ? theme.onBackgroundColor : inkColor))
         .widgetURL(URL(string: "mainichi-chotto://pomodoro"))
         .containerBackground(for: .widget) {
             if isAccessory {
@@ -2070,7 +2086,9 @@ struct StandByWidgetView: View {
     }
 
     private var foreground: Color {
-        isNightStyle ? .white : Color(hex: theme.inkHex)
+        if isNightStyle { return .white }
+        if theme.id == SeasonalThemeCatalog.none.id { return .primary }
+        return Color(hex: theme.inkHex)
     }
     private var accent: Color {
         isNightStyle ? .red : Color(hex: theme.accentHex)

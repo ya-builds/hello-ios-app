@@ -192,6 +192,16 @@ final class RewardPointsStore: ObservableObject {
 
 // MARK: - Colours and decorations
 
+extension SeasonalThemeDefinition {
+    /// Text colour on the theme background. "テーマなし" follows
+    /// the system appearance (its background is the system
+    /// background), so dark mode needs light text; solid colours
+    /// and seasonal themes keep their fixed colour.
+    var onBackgroundColor: Color {
+        id == SeasonalThemeCatalog.none.id ? .primary : Color(hex: onBackgroundHex)
+    }
+}
+
 extension Color {
     init(hex: String) {
         self.init(hex: hex, brightness: 1)

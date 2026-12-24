@@ -1,98 +1,5 @@
 import SwiftUI
 
-/// Registered 通常の日 / 休みの日 periods, shown near the record
-/// calendar for now. Only registered periods are listed; unregistered
-/// days follow the calendar (Saturdays, Sundays and Japanese national
-/// holidays are 休みの日, other weekdays are 通常の日).
-struct DayPeriodSection: View {
-    @Binding var periods: [DayPeriodOverride]
-    var themeColor: Color = .teal
-    var onChange: () -> Void = {}
-
-    @State private var editorTarget: DayPeriodEditorTarget?
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 8) {
-                Label("通常の日／休みの日", systemImage: "calendar.badge.clock")
-                    .font(.subheadline.weight(.semibold))
-                Spacer()
-                Button {
-                    editorTarget = DayPeriodEditorTarget(period: nil)
-                } label: {
-                    Label("期間を追加", systemImage: "plus")
-                        .font(.caption.weight(.semibold))
-                }
-            }
-            Text("登録していない日は、土日と祝日が休みの日、それ以外の平日が通常の日です。年末年始など自分の予定に合わせて期間を登録できます。")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-            if periods.isEmpty {
-                Text("登録した期間はありません。")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            } else {
-                ForEach(periods) { period in
-                    HStack(spacing: 8) {
-                        Image(systemName: period.kind == .rest ? "moon.fill" : "sun.max.fill")
-                            .foregroundStyle(period.kind == .rest ? Color.indigo : Color.orange)
-                        VStack(alignment: .leading, spacing: 1) {
-                            Text(dayPeriodRangeText(period))
-                                .font(.subheadline)
-                            Text(period.kind.label)
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                        Spacer(minLength: 0)
-                        Image(systemName: "chevron.right")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 8)
-                    .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 10))
-                    .contentShape(Rectangle())
-                    .onTapGesture {
-                        editorTarget = DayPeriodEditorTarget(period: period)
-                    }
-                    .accessibilityElement(children: .combine)
-                    .accessibilityLabel("\(dayPeriodRangeText(period))、\(period.kind.label)。タップで編集")
-                    .accessibilityAddTraits(.isButton)
-                }
-            }
-        }
-        .padding(12)
-        .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 14))
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .sheet(item: $editorTarget) { target in
-            DayPeriodEditorView(
-                period: target.period,
-                existingPeriods: periods,
-                themeColor: themeColor,
-                onSave: { saved in
-                    if let index = periods.firstIndex(where: { $0.id == saved.id }) {
-                        periods[index] = saved
-                    } else {
-                        periods.append(saved)
-                    }
-                    periods.sort { $0.startDayKey < $1.startDayKey }
-                    onChange()
-                },
-                onDelete: { id in
-                    periods.removeAll { $0.id == id }
-                    onChange()
-                }
-            )
-        }
-    }
-}
-
-struct DayPeriodEditorTarget: Identifiable {
-    let id = UUID()
-    var period: DayPeriodOverride?
-}
-
 func dayPeriodRangeText(_ period: DayPeriodOverride) -> String {
     func text(_ key: String) -> String {
         guard let date = DayTypeCalendar.date(forDayKey: key) else { return key }
@@ -112,18 +19,23 @@ func dayPeriodRangeText(_ period: DayPeriodOverride) -> String {
     return "\(text(period.startDayKey))〜\(text(period.endDayKey))"
 }
 
-/// Picks a span on a month calendar (tap the first day, then the last
-/// day) and whether the span is 通常の日 or 休みの日.
-struct DayPeriodEditorView: View {
+/// 「通常の日／休みの日」 management screen, opened from
+/// 設定→動作→基本動作. Picks a span on a month calendar (tap the
+/// first day, then the last day) and whether the span is 通常の日 or
+/// 休みの日. Registered periods overlapping the displayed month are
+/// listed under the calendar; tapping one switches to editing it.
+/// Adding, changing and deleting keep this screen open. Unregistered
+/// days follow the calendar (Saturdays, Sundays and Japanese national
+/// holidays are 休みの日, other weekdays are 通常の日).
+struct DayPeriodManagementView: View {
     @Environment(\.dismiss) private var dismiss
 
-    let period: DayPeriodOverride?
-    let existingPeriods: [DayPeriodOverride]
+    @Binding var periods: [DayPeriodOverride]
     var themeColor: Color = .teal
-    var onSave: (DayPeriodOverride) -> Void
-    var onDelete: (UUID) -> Void
+    var onChange: () -> Void = {}
 
-    @State private var kind: DayKind
+    @State private var editingID: UUID?
+    @State private var kind: DayKind = .rest
     @State private var startDay: Date
     @State private var endDay: Date
     /// True after the first tap of a new span, waiting for the last day.
@@ -131,36 +43,29 @@ struct DayPeriodEditorView: View {
     @State private var displayedMonth: Date
     @State private var showingDeleteConfirm = false
 
-    init(period: DayPeriodOverride?,
-         existingPeriods: [DayPeriodOverride],
+    init(periods: Binding<[DayPeriodOverride]>,
          themeColor: Color = .teal,
-         onSave: @escaping (DayPeriodOverride) -> Void,
-         onDelete: @escaping (UUID) -> Void) {
-        self.period = period
-        self.existingPeriods = existingPeriods
+         onChange: @escaping () -> Void = {}) {
+        _periods = periods
         self.themeColor = themeColor
-        self.onSave = onSave
-        self.onDelete = onDelete
+        self.onChange = onChange
         let calendar = Calendar.current
         let today = DayBoundary.logicalDate(for: Date())
-        let start = period?.startDay ?? today
-        let end = period?.endDay ?? today
-        _kind = State(initialValue: period?.kind ?? .rest)
-        _startDay = State(initialValue: start)
-        _endDay = State(initialValue: end)
+        _startDay = State(initialValue: today)
+        _endDay = State(initialValue: today)
         _displayedMonth = State(initialValue: calendar.date(
-            from: calendar.dateComponents([.year, .month], from: start)) ?? start)
+            from: calendar.dateComponents([.year, .month], from: today)) ?? today)
     }
 
     private var calendar: Calendar { Calendar.current }
 
     private var draft: DayPeriodOverride {
-        DayPeriodOverride(id: period?.id ?? UUID(),
+        DayPeriodOverride(id: editingID ?? UUID(),
                           startDay: startDay, endDay: endDay, kind: kind)
     }
 
     private var overlapsExisting: Bool {
-        existingPeriods.contains { $0.id != period?.id && $0.overlaps(draft) }
+        periods.contains { $0.id != editingID && $0.overlaps(draft) }
     }
 
     private var daysInMonth: [Date?] {
@@ -176,10 +81,22 @@ struct DayPeriodEditorView: View {
         return days
     }
 
+    /// Registered periods that overlap the displayed month.
+    private var monthPeriods: [DayPeriodOverride] {
+        guard let first = calendar.date(from: calendar.dateComponents([.year, .month], from: displayedMonth)),
+              let range = calendar.range(of: .day, in: .month, for: displayedMonth),
+              let last = calendar.date(byAdding: .day, value: range.count - 1, to: first) else {
+            return []
+        }
+        let firstKey = DayTypeCalendar.dayKey(for: first)
+        let lastKey = DayTypeCalendar.dayKey(for: last)
+        return periods.filter { $0.startDayKey <= lastKey && $0.endDayKey >= firstKey }
+    }
+
     private func registeredKind(on day: Date) -> DayKind? {
         let key = DayTypeCalendar.dayKey(for: day)
-        return existingPeriods.last {
-            $0.id != period?.id && $0.contains(dayKey: key)
+        return periods.last {
+            $0.id != editingID && $0.contains(dayKey: key)
         }?.kind
     }
 
@@ -200,10 +117,52 @@ struct DayPeriodEditorView: View {
         }
     }
 
+    private func load(_ period: DayPeriodOverride) {
+        editingID = period.id
+        kind = period.kind
+        startDay = period.startDay ?? startDay
+        endDay = period.endDay ?? endDay
+        pickingEnd = false
+    }
+
+    /// Back to a fresh span: today when the displayed month is the
+    /// current one, otherwise the first day of the displayed month.
+    private func resetToNew() {
+        editingID = nil
+        pickingEnd = false
+        let today = DayBoundary.logicalDate(for: Date())
+        if calendar.isDate(displayedMonth, equalTo: today, toGranularity: .month) {
+            startDay = today
+            endDay = today
+        } else if let first = calendar.date(from: calendar.dateComponents([.year, .month], from: displayedMonth)) {
+            startDay = first
+            endDay = first
+        }
+    }
+
+    private func save() {
+        guard !overlapsExisting else { return }
+        let saved = draft
+        if let index = periods.firstIndex(where: { $0.id == saved.id }) {
+            periods[index] = saved
+        } else {
+            periods.append(saved)
+        }
+        periods.sort { $0.startDayKey < $1.startDayKey }
+        onChange()
+        resetToNew()
+    }
+
     var body: some View {
         NavigationStack {
             ScrollView {
                 VStack(spacing: 16) {
+                    Text("登録していない日は、土日と祝日が休みの日、それ以外の平日が通常の日です。年末年始など自分の予定に合わせて期間を登録できます。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+
                     Picker("種類", selection: $kind) {
                         ForEach(DayKind.allCases) { kind in
                             Text(kind.label).tag(kind)
@@ -219,7 +178,7 @@ struct DayPeriodEditorView: View {
                         } label: { Image(systemName: "chevron.left") }
                         .accessibilityLabel("前の月")
                         Spacer()
-                        Text("\(calendar.component(.year, from: displayedMonth))年\(calendar.component(.month, from: displayedMonth))月")
+                        Text(verbatim: "\(calendar.component(.year, from: displayedMonth))年\(calendar.component(.month, from: displayedMonth))月")
                             .font(.headline)
                         Spacer()
                         Button {
@@ -264,41 +223,106 @@ struct DayPeriodEditorView: View {
                             .frame(maxWidth: .infinity, alignment: .leading)
                     }
 
+                    Button {
+                        save()
+                    } label: {
+                        Label(editingID == nil ? "この期間を追加" : "変更を保存",
+                              systemImage: editingID == nil ? "plus" : "checkmark")
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(overlapsExisting)
+
+                    if editingID != nil {
+                        HStack(spacing: 12) {
+                            Button {
+                                resetToNew()
+                            } label: {
+                                Label("新規に戻る", systemImage: "arrow.uturn.backward")
+                            }
+                            Spacer()
+                            Button(role: .destructive) {
+                                showingDeleteConfirm = true
+                            } label: {
+                                Label("この期間を削除", systemImage: "trash")
+                            }
+                        }
+                        .font(.subheadline)
+                    }
+
                     Text("色の付いた日は登録済みの期間です（月＝休みの日、太陽＝通常の日）。")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                         .frame(maxWidth: .infinity, alignment: .leading)
 
-                    if period != nil {
-                        Button(role: .destructive) {
-                            showingDeleteConfirm = true
-                        } label: {
-                            Label("この期間を削除", systemImage: "trash")
+                    Divider()
+
+                    Text(verbatim: "\(calendar.component(.month, from: displayedMonth))月の登録")
+                        .font(.subheadline.weight(.semibold))
+                        .frame(maxWidth: .infinity, alignment: .leading)
+
+                    if monthPeriods.isEmpty {
+                        Text("この月にかかる登録はありません。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    } else {
+                        ForEach(monthPeriods) { period in
+                            HStack(spacing: 8) {
+                                Image(systemName: period.kind == .rest ? "moon.fill" : "sun.max.fill")
+                                    .foregroundStyle(period.kind == .rest ? Color.indigo : Color.orange)
+                                VStack(alignment: .leading, spacing: 1) {
+                                    Text(dayPeriodRangeText(period))
+                                        .font(.subheadline)
+                                    Text(period.kind.label)
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
+                                Spacer(minLength: 0)
+                                if period.id == editingID {
+                                    Image(systemName: "checkmark")
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(themeColor)
+                                } else {
+                                    Image(systemName: "chevron.right")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 8)
+                            .background(period.id == editingID
+                                        ? themeColor.opacity(0.12)
+                                        : Color.secondary.opacity(0.08),
+                                        in: RoundedRectangle(cornerRadius: 10))
+                            .contentShape(Rectangle())
+                            .onTapGesture {
+                                load(period)
+                            }
+                            .accessibilityElement(children: .combine)
+                            .accessibilityLabel("\(dayPeriodRangeText(period))、\(period.kind.label)。タップで編集")
+                            .accessibilityAddTraits(.isButton)
                         }
                     }
                 }
                 .padding()
             }
-            .navigationTitle(period == nil ? "期間を追加" : "期間を編集")
+            .navigationTitle("通常の日／休みの日")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("キャンセル") { dismiss() }
-                }
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("保存") {
-                        onSave(draft)
-                        dismiss()
-                    }
-                    .disabled(overlapsExisting)
+                    Button("閉じる") { dismiss() }
                 }
             }
             .confirmationDialog("この期間を削除しますか？",
                                 isPresented: $showingDeleteConfirm,
                                 titleVisibility: .visible) {
                 Button("削除", role: .destructive) {
-                    if let period { onDelete(period.id) }
-                    dismiss()
+                    if let editingID {
+                        periods.removeAll { $0.id == editingID }
+                        onChange()
+                    }
+                    resetToNew()
                 }
                 Button("キャンセル", role: .cancel) {}
             }

@@ -86,6 +86,7 @@ struct PomodoroView: View {
         }
     }
     private var inkColor: Color {
+        if seasonalTheme.id == SeasonalThemeCatalog.none.id { return .primary }
         if seasonalTheme.isPlain { return Color(hex: seasonalTheme.onBackgroundHex) }
         return colorScheme == .dark ? .white : Color(hex: seasonalTheme.inkHex)
     }

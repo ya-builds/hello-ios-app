@@ -473,8 +473,11 @@ struct PhoneWidgetSettingsSection: View {
     }
 
     private var previewRowTextColor: Color {
-        if showRowBackground || background == "simple" {
+        if showRowBackground {
             return Color(hex: theme.inkHex)
+        }
+        if background == "simple" {
+            return .primary
         }
         return previewInkColor
     }
@@ -483,7 +486,7 @@ struct PhoneWidgetSettingsSection: View {
         switch background {
         case "tag", "app": return .white
         case "simple": return .primary
-        default: return Color(hex: theme.onBackgroundHex)
+        default: return theme.onBackgroundColor
         }
     }
 

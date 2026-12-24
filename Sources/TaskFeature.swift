@@ -2628,7 +2628,7 @@ struct TaskDefinitionEditView: View {
                         }
                     }
                     if repeatKind == .normalDays || repeatKind == .restDays {
-                        Text("通常の日／休みの日は、土日・祝日と記録カレンダーで登録した期間で決まります。平日・土日は曜日のみです。")
+                        Text("通常の日／休みの日は、土日・祝日と設定→動作→基本動作で登録した期間で決まります。平日・土日は曜日のみです。")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }

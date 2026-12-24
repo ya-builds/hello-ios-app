@@ -1138,6 +1138,8 @@ struct ContentView: View {
     @State private var notificationRefreshTask: Task<Void, Never>?
     @ObservedObject private var novelStore = NovelStore.shared
     @State private var showingReminders = false
+    @State private var showingDayPeriods = false
+    @State private var showingAppLockSettings = false
     /// Which behavior-settings heading is open (nil = all closed).
     @State private var expandedBehaviorSection: String?
     @State private var pendingHealthSettingsExpansion = false
@@ -1474,69 +1476,65 @@ struct ContentView: View {
         return entries
     }
 
-    @ViewBuilder
-    private var hiddenTodayChip: some View {
-        if hideDoneToday && hiddenTodayCount > 0 {
-            Button {
-                showHiddenToday.toggle()
-            } label: {
-                HStack(spacing: 4) {
-                    Image(systemName: showHiddenToday ? "eye.slash" : "eye")
-                    Text(showHiddenToday ? "今日消した\(hiddenTodayCount)件を隠す" : "今日消した\(hiddenTodayCount)件を表示")
-                }
-                .font(.caption.weight(.semibold))
-            }
-            .buttonStyle(.bordered)
-            .controlSize(.small)
-            .padding(.vertical, 2)
-        }
-    }
-
-    /// Small 「今日の一言＋写真」 row at the top of the list. The
-    /// day is the logical day, so before the day-boundary time it
-    /// still shows (and edits) the previous calendar date's note.
+    /// One-line 「今日の一言＋写真」 row at the top of the list, with
+    /// the 「再表示 n件」 button for today's hidden items at its right
+    /// end when there are any. The day is the logical day, so before
+    /// the day-boundary time it still shows (and edits) the previous
+    /// calendar date's note.
     private var todayDailyNoteStrip: some View {
         let logicalToday = DayBoundary.logicalDate(for: Date())
         let record = dayRecords[Self.dayKey(forLogicalDay: logicalToday)]
         let memo = record?.memo ?? ""
-        return Button {
-            dailyNoteEditorTarget = DailyNoteEditorTarget(logicalDay: logicalToday)
-        } label: {
-            HStack(spacing: 8) {
-                if let fileName = record?.dailyPhotoFileName,
-                   DailyNotePhotoStore.loadImage(fileName: fileName) != nil {
-                    DailyNotePhotoView(fileName: fileName, width: 34, height: 34, cornerRadius: 8)
-                } else {
-                    Image(systemName: "photo.on.rectangle.angled")
-                        .font(.body)
-                        .foregroundStyle(themeColor)
-                        .frame(width: 34, height: 34)
-                        .background(themeColor.opacity(0.12), in: RoundedRectangle(cornerRadius: 8))
-                }
-                VStack(alignment: .leading, spacing: 1) {
-                    Text("今日の一言")
-                        .font(.caption2.weight(.semibold))
-                        .foregroundStyle(.secondary)
-                    Text(memo.isEmpty ? "タップして一言・写真を残す" : memo)
+        return HStack(spacing: 8) {
+            Button {
+                dailyNoteEditorTarget = DailyNoteEditorTarget(logicalDay: logicalToday)
+            } label: {
+                HStack(spacing: 8) {
+                    if let fileName = record?.dailyPhotoFileName,
+                       DailyNotePhotoStore.loadImage(fileName: fileName) != nil {
+                        DailyNotePhotoView(fileName: fileName, width: 24, height: 24, cornerRadius: 6)
+                    } else {
+                        Image(systemName: "photo.on.rectangle.angled")
+                            .font(.caption)
+                            .foregroundStyle(themeColor)
+                            .frame(width: 24, height: 24)
+                            .background(themeColor.opacity(0.12), in: RoundedRectangle(cornerRadius: 6))
+                    }
+                    Text(memo.isEmpty ? "今日の一言＋写真を残す" : memo)
                         .font(.subheadline)
                         .foregroundStyle(memo.isEmpty ? .secondary : .primary)
                         .lineLimit(1)
                         .truncationMode(.tail)
+                    Spacer(minLength: 0)
+                    Image(systemName: "pencil")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
                 }
-                Spacer(minLength: 0)
-                Image(systemName: "pencil")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(.secondary)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 12))
+                .contentShape(Rectangle())
             }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 5)
-            .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 12))
-            .contentShape(Rectangle())
+            .buttonStyle(.plain)
+            .accessibilityLabel(memo.isEmpty ? "今日の一言と写真を追加" : "今日の一言：\(memo)。タップで変更")
+            if hideDoneToday && hiddenTodayCount > 0 {
+                Button {
+                    showHiddenToday.toggle()
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: showHiddenToday ? "eye.slash" : "eye")
+                        Text(showHiddenToday ? "隠す \(hiddenTodayCount)件" : "再表示 \(hiddenTodayCount)件")
+                    }
+                    .font(.caption.weight(.semibold))
+                    .fixedSize()
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .accessibilityLabel(showHiddenToday ? "今日消した\(hiddenTodayCount)件を隠す" : "今日消した\(hiddenTodayCount)件を再表示")
+            }
         }
-        .buttonStyle(.plain)
         .padding(.horizontal, 12)
         .padding(.vertical, 4)
-        .accessibilityLabel(memo.isEmpty ? "今日の一言と写真を追加" : "今日の一言：\(memo)。タップで変更")
     }
 
     /// 「1年前の今日」: last year's note for this logical day, shown
@@ -1629,7 +1627,6 @@ struct ContentView: View {
                     .controlSize(.small)
                     .padding(.vertical, 2)
                 }
-                hiddenTodayChip
                 if !checkAllIDs.isEmpty && !browserSession.checkingIDs.isDisjoint(with: checkAllIDs) {
                     Text("確認中 \(checkAllIDs.count - browserSession.checkingIDs.intersection(checkAllIDs).count)/\(checkAllIDs.count)")
                         .font(.caption)
@@ -2089,13 +2086,6 @@ struct ContentView: View {
                 saveDailyNote(logicalDay: logicalDay, memo: memo, photoData: photoData)
             }, onDeleteDailyNote: { logicalDay in
                 saveDailyNote(logicalDay: logicalDay, memo: "", photoData: nil)
-            }, dayPeriods: $dayPeriods, onDayPeriodsChanged: {
-                DayPeriodStore.save(dayPeriods)
-                taskStore.generateOccurrences()
-                updateBadge()
-                saveTodayRecord()
-                wasAllDone = isAllBadgeTargetsDone
-                refreshNotifications()
             })
             .preferredColorScheme(appearanceColorScheme)
         }
@@ -3837,6 +3827,8 @@ struct ContentView: View {
                         taskStore.setDayBoundaryMinutes((parts.hour ?? 0) * 60 + (parts.minute ?? 0))
                     }
                 ), displayedComponents: .hourAndMinute)
+                Button { showingDayPeriods = true } label: { Label("通常の日／休みの日", systemImage: "calendar.badge.clock") }
+                Button { showingAppLockSettings = true } label: { Label("Face IDロック", systemImage: "faceid") }
                 Button { showingReminders = true } label: { Label("通知設定", systemImage: "bell") }
                 Button { showingPomodoro = true } label: { Label("ポモドーロ", systemImage: "timer") }
             }
@@ -3882,46 +3874,6 @@ struct ContentView: View {
                      : "Safariなどで共有してこのアプリを選ぶと、そのままサイトとして追加されます。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
-            }
-            DisclosureGroup("Face IDロック", isExpanded: behaviorExpansion("appLock")) {
-                Toggle("Face IDロック", isOn: Binding(
-                    get: { appLockEnabled },
-                    set: { on in Task { await setAppLockEnabled(on) } }
-                ))
-                Text("オンにすると、アプリを開くときにFace ID（使えないときはパスコード）で確認します。共有シートやショートカットから追加するときも確認します。最初はオフです。")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                if appLockEnabled {
-                    Picker("ロックするタイミング", selection: $appLockDelayMinutes) {
-                        Text("すぐ").tag(0)
-                        Text("1分").tag(1)
-                        Text("5分").tag(5)
-                    }
-                    .tint(.primary)
-                    .onChange(of: appLockDelayMinutes) { _, _ in
-                        refreshAppLockSurfaces()
-                    }
-                    Picker("ロック中のウィジェット", selection: $appLockWidgetDisplayRaw) {
-                        Text("そのまま表示").tag(AppLockWidgetDisplay.show.rawValue)
-                        Text("件数だけ表示").tag(AppLockWidgetDisplay.countOnly.rawValue)
-                        Text("内容を隠す").tag(AppLockWidgetDisplay.hide.rawValue)
-                    }
-                    .tint(.primary)
-                    .onChange(of: appLockWidgetDisplayRaw) { _, _ in
-                        refreshAppLockSurfaces()
-                    }
-                    Text("Live Activityも同じ表示になります。件数だけ表示・内容を隠すときは、ウィジェットから操作できません。")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    Picker("ロック中の通知", selection: $appLockNotificationDisplayRaw) {
-                        Text("そのまま表示").tag(AppLockNotificationDisplay.show.rawValue)
-                        Text("内容を隠す").tag(AppLockNotificationDisplay.hide.rawValue)
-                    }
-                    .tint(.primary)
-                    .onChange(of: appLockNotificationDisplayRaw) { _, _ in
-                        refreshAppLockSurfaces()
-                    }
-                }
             }
             DisclosureGroup("バッジ", isExpanded: behaviorExpansion("badge")) {
                 Picker("標準のバッジ対象", selection: $badgeTarget) {
@@ -4049,6 +4001,73 @@ struct ContentView: View {
     }
     }
 
+    private var dayPeriodSheetView: some View {
+        DayPeriodManagementView(periods: $dayPeriods, themeColor: themeColor, onChange: {
+            DayPeriodStore.save(dayPeriods)
+            taskStore.generateOccurrences()
+            updateBadge()
+            saveTodayRecord()
+            wasAllDone = isAllBadgeTargetsDone
+            refreshNotifications()
+        })
+        .preferredColorScheme(appearanceColorScheme)
+    }
+
+    private var appLockSettingsSheetView: some View {
+        NavigationStack {
+            Form {
+                Section {
+                Toggle("Face IDロック", isOn: Binding(
+                    get: { appLockEnabled },
+                    set: { on in Task { await setAppLockEnabled(on) } }
+                ))
+                Text("オンにすると、アプリを開くときにFace ID（使えないときはパスコード）で確認します。共有シートやショートカットから追加するときも確認します。最初はオフです。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                if appLockEnabled {
+                    Picker("ロックするタイミング", selection: $appLockDelayMinutes) {
+                        Text("すぐ").tag(0)
+                        Text("1分").tag(1)
+                        Text("5分").tag(5)
+                    }
+                    .tint(.primary)
+                    .onChange(of: appLockDelayMinutes) { _, _ in
+                        refreshAppLockSurfaces()
+                    }
+                    Picker("ロック中のウィジェット", selection: $appLockWidgetDisplayRaw) {
+                        Text("そのまま表示").tag(AppLockWidgetDisplay.show.rawValue)
+                        Text("件数だけ表示").tag(AppLockWidgetDisplay.countOnly.rawValue)
+                        Text("内容を隠す").tag(AppLockWidgetDisplay.hide.rawValue)
+                    }
+                    .tint(.primary)
+                    .onChange(of: appLockWidgetDisplayRaw) { _, _ in
+                        refreshAppLockSurfaces()
+                    }
+                    Text("Live Activityも同じ表示になります。件数だけ表示・内容を隠すときは、ウィジェットから操作できません。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Picker("ロック中の通知", selection: $appLockNotificationDisplayRaw) {
+                        Text("そのまま表示").tag(AppLockNotificationDisplay.show.rawValue)
+                        Text("内容を隠す").tag(AppLockNotificationDisplay.hide.rawValue)
+                    }
+                    .tint(.primary)
+                    .onChange(of: appLockNotificationDisplayRaw) { _, _ in
+                        refreshAppLockSurfaces()
+                    }
+                }
+                }
+            }
+            .navigationTitle("Face IDロック")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("閉じる") { showingAppLockSettings = false }
+                }
+            }
+        }
+        .preferredColorScheme(appearanceColorScheme)
+    }
+
     private var tagSettingsForm: some View {
     Form {
         Section {
@@ -4072,7 +4091,7 @@ struct ContentView: View {
         } header: {
             Text("タグとバッジ対象")
         } footer: {
-            Text("ドラッグで並び替えられます。順番はタグバーに反映されます。目のボタンで、一覧のタグ選択に出す／出さないを切り替えられます（出さないタグもここや編集画面では選べます）。各タグの下で、バッジと「今日は済み」の対象にする日を選べます（毎日・通常の日・休みの日・平日・土日・曜日指定）。通常の日／休みの日は土日・祝日と記録カレンダーで登録した期間で決まり、平日・土日は曜日のみです。ここで設定すると、標準のバッジ対象よりこの設定が優先されます。任意サイトは入りません。右の…から対象の日（すべてに合わせるを含む）、名前変更・統合、通常／タスクの種類変更、色、削除、最初に表示ができます。")
+            Text("ドラッグで並び替えられます。順番はタグバーに反映されます。目のボタンで、一覧のタグ選択に出す／出さないを切り替えられます（出さないタグもここや編集画面では選べます）。各タグの下で、バッジと「今日は済み」の対象にする日を選べます（毎日・通常の日・休みの日・平日・土日・曜日指定）。通常の日／休みの日は土日・祝日と設定→動作→基本動作で登録した期間で決まり、平日・土日は曜日のみです。ここで設定すると、標準のバッジ対象よりこの設定が優先されます。任意サイトは入りません。右の…から対象の日（すべてに合わせるを含む）、名前変更・統合、通常／タスクの種類変更、色、削除、最初に表示ができます。")
         }
     }
     .environment(\.editMode, .constant(.active))
@@ -4538,6 +4557,8 @@ struct ContentView: View {
             Text(appUpdateMessage ?? "")
         }
         .sheet(isPresented: presentedBinding($showingReminders, fromSettings: true)) { remindersSheetView }
+        .sheet(isPresented: presentedBinding($showingDayPeriods, fromSettings: true)) { dayPeriodSheetView }
+        .sheet(isPresented: presentedBinding($showingAppLockSettings, fromSettings: true)) { appLockSettingsSheetView }
         .sheet(isPresented: presentedBinding($showingPomodoro, fromSettings: true)) { PomodoroView().preferredColorScheme(appearanceColorScheme) }
         .sheet(isPresented: presentedBinding($showingCharacter, fromSettings: true)) { characterSheet.preferredColorScheme(appearanceColorScheme) }
         .sheet(isPresented: presentedBinding($showingChangelog, fromSettings: true)) { ChangelogView().preferredColorScheme(appearanceColorScheme) }
@@ -7914,6 +7935,7 @@ extension URL: @retroactive Identifiable { public var id: String { absoluteStrin
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("6.84", ["設定画面と一覧の表示を見直しました。"]),
         ("6.83", ["初期サイトのリンクを見直しました。"]),
         ("6.82", ["共有メニューを見直しました。"]),
         ("6.81", ["アーカイブの共有を見直しました。"]),
@@ -8749,9 +8771,6 @@ struct RecordCalendarView: View {
     /// current compressed photo data (nil = no photo).
     var onSaveDailyNote: (Date, String, Data?) -> Void = { _, _, _ in }
     var onDeleteDailyNote: (Date) -> Void = { _ in }
-    /// Registered 通常の日／休みの日 periods, edited here for now.
-    @Binding var dayPeriods: [DayPeriodOverride]
-    var onDayPeriodsChanged: () -> Void = {}
     @State private var displayedMonth: Date = Calendar.current.date(from: Calendar.current.dateComponents([.year, .month], from: DayBoundary.logicalDate(for: Date()))) ?? Date()
     @State private var selectedDate: Date = DayBoundary.logicalDate(for: Date())
     @State private var weekOffset = 0
@@ -9238,9 +9257,6 @@ struct RecordCalendarView: View {
                 Text(selectedText)
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
-                DayPeriodSection(periods: $dayPeriods,
-                                 themeColor: themeColor,
-                                 onChange: onDayPeriodsChanged)
                 selectedDailyNote
                 collectionCards
                 if !hiddenTodayItems.isEmpty {
