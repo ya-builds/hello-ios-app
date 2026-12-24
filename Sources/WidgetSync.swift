@@ -265,6 +265,9 @@ struct PhoneWidgetSettingsSection: View {
     let theme: SeasonalThemeDefinition
     let specialBackgroundID: String
     let characterID: String
+    /// Character hidden in the app: the preview (like an automatic
+    /// widget) shows no character even if the toggle is on.
+    var characterHidden: Bool = false
     let tagColorRaw: String
     let themeColorRaw: String
     let previewEntries: [PhoneWidgetEntry]
@@ -387,7 +390,7 @@ struct PhoneWidgetSettingsSection: View {
             VStack(alignment: .leading, spacing: 4) {
                 if previewEntries.isEmpty {
                     HStack(spacing: 8) {
-                        if showCharacter {
+                        if showCharacter, !characterHidden {
                             CharacterPortrait(themeColor: Color(hex: theme.accentHex), happy: false,
                                               accessory: "season", sleeping: true,
                                               character: characterID, size: 52)
@@ -450,7 +453,7 @@ struct PhoneWidgetSettingsSection: View {
             }
             .padding(6)
 
-            if showCharacter, !previewEntries.isEmpty {
+            if showCharacter, !characterHidden, !previewEntries.isEmpty {
                 // Match the medium widget: very small, bottom-right.
                 CharacterPortrait(themeColor: Color(hex: theme.accentHex), happy: true,
                                   accessory: "season", sleeping: false,

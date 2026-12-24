@@ -56,6 +56,9 @@ final class WatchStore: NSObject, ObservableObject {
     @Published private(set) var actedEntryIDs: Set<String> = []
     @Published private(set) var startedEntryIDs: Set<String> = []
     @Published private(set) var pausedEntryIDs: Set<String> = []
+    /// Actions tapped before the session finished activating.
+    /// They are flushed on activation instead of being dropped.
+    private var pendingPayloads: [[String: Any]] = []
 
     override init() {
         super.init()
@@ -145,8 +148,18 @@ final class WatchStore: NSObject, ObservableObject {
                                       basePomodoroUpdatedAt: baseUpdatedAt)
         guard WCSession.isSupported(),
               let payload = WatchPayload.encodeAction(watchAction) else { return }
+        deliver(payload: payload)
+    }
+
+    private func deliver(payload: [String: Any]) {
         let session = WCSession.default
-        guard session.activationState == .activated else { return }
+        guard session.activationState == .activated else {
+            pendingPayloads.append(payload)
+            if session.activationState == .notActivated {
+                session.activate()
+            }
+            return
+        }
         session.transferUserInfo(payload)
         if session.isReachable {
             session.sendMessage(payload, replyHandler: nil, errorHandler: nil)
@@ -195,12 +208,7 @@ final class WatchStore: NSObject, ObservableObject {
 
         guard WCSession.isSupported(),
               let payload = WatchPayload.encodeAction(watchAction) else { return }
-        let session = WCSession.default
-        guard session.activationState == .activated else { return }
-        session.transferUserInfo(payload)
-        if session.isReachable {
-            session.sendMessage(payload, replyHandler: nil, errorHandler: nil)
-        }
+        deliver(payload: payload)
     }
 
     private func receive(payload: [String: Any]) {
@@ -223,6 +231,9 @@ extension WatchStore: WCSessionDelegate {
                              error: Error?) {
         guard activationState == .activated else { return }
         Task { @MainActor in
+            let pending = self.pendingPayloads
+            self.pendingPayloads.removeAll()
+            pending.forEach { self.deliver(payload: $0) }
             self.requestSnapshot()
         }
     }

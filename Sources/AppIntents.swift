@@ -548,6 +548,9 @@ struct StartPomodoroPocketLinkIntent: AppIntent {
             // Already running (or paused): leave it alone.
             return .result()
         }
+        // Wait for the Live Activity update so it is not lost when
+        // this background process is stopped right after returning.
+        await PomodoroLiveActivityManager.syncCurrentAndWait()
         WidgetCenter.shared.reloadAllTimelines()
         PocketLinkIntentData.notifyStoredDataChanged()
         return .result()
@@ -565,6 +568,7 @@ struct EndPomodoroPocketLinkIntent: AppIntent {
             return .result()
         }
         _ = PomodoroStore.perform(action: "end")
+        await PomodoroLiveActivityManager.syncCurrentAndWait()
         WidgetCenter.shared.reloadAllTimelines()
         PocketLinkIntentData.notifyStoredDataChanged()
         return .result()

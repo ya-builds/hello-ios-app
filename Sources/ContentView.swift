@@ -935,6 +935,10 @@ struct CombinedBackup: Codable {
     /// so older backup files still decode; missing means the
     /// backup predates done history.
     var doneHistory: [DoneHistoryEntry]? = nil
+    /// Held localStorage entries by origin (site records such as
+    /// study history). Optional so older backup files still
+    /// decode; missing means the backup predates the bridge.
+    var siteStorage: [String: [String: String]]? = nil
 }
 
 
@@ -986,6 +990,7 @@ struct PendingBackup: Identifiable {
     var dayRecords: [String: DayRecord]?
     var dailyNotePhotoDataByDayKey: [String: Data]? = nil
     var doneHistory: [DoneHistoryEntry]? = nil
+    var siteStorage: [String: [String: String]]? = nil
 }
 
 struct ImportPreview {
@@ -1695,6 +1700,9 @@ struct ContentView: View {
                 if !value.isEmpty { applyDoneDisplayMode(value) }
             }
             .onChange(of: scenePhase) { _, phase in
+                if phase != .active {
+                    browserSession.captureAllStorage()
+                }
                 if phase == .active {
                     taskStore.reloadFromDefaults()
                     generateTaskOccurrences()
@@ -3237,7 +3245,9 @@ struct ContentView: View {
                 ?? rewardPoints.resolvedTheme.accentHex,
             inkHex: rewardPoints.resolvedTheme.inkHex,
             backgroundHex: rewardPoints.resolvedTheme.backgroundHex,
-            photo: liveActivityPhotoSettings
+            photo: liveActivityPhotoSettings,
+            appLockDisplayRaw: AppLockStore.currentConfig()
+                .effectiveWidgetDisplay.rawValue
         )
         PomodoroLiveActivityManager.syncCurrent(displayContext: liveActivityContext)
         StartedEntryLiveActivityManager.sync(
@@ -3943,6 +3953,7 @@ struct ContentView: View {
                 theme: rewardPoints.resolvedTheme,
                 specialBackgroundID: rewardPoints.specialBackgroundID,
                 characterID: characterRaw,
+                characterHidden: characterDisplayModeRaw == "hidden",
                 tagColorRaw: store.tagColors[widgetTag] ?? "",
                 themeColorRaw: themeColorRaw,
                 previewEntries: widgetPreviewEntries,
@@ -5123,7 +5134,7 @@ struct ContentView: View {
         return VStack(alignment: .leading, spacing: 5) {
             HStack(alignment: .center, spacing: 8) {
                 if showPhrase {
-                    Text(allDone ? "やったね！" : bearDailyPhrase)
+                    Text(allDone ? (characterDisplayModeRaw == "hidden" ? "今日の分は終わり" : "やったね！") : bearDailyPhrase)
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(ink)
                         .lineLimit(1)
@@ -5134,7 +5145,7 @@ struct ContentView: View {
                         .contentShape(Rectangle())
                         .onTapGesture { showingPhrasePopup = true }
                         .popover(isPresented: $showingPhrasePopup) {
-                            Text(allDone ? "やったね！" : bearDailyPhrase)
+                            Text(allDone ? (characterDisplayModeRaw == "hidden" ? "今日の分は終わり" : "やったね！") : bearDailyPhrase)
                                 .font(.body)
                                 .padding(16)
                                 .frame(maxWidth: 300)
@@ -5164,7 +5175,7 @@ struct ContentView: View {
                 }
                 sequenceButtons
                 if showDoneProgress && allDone {
-                    Label("済", systemImage: "pawprint.fill")
+                    Label("済", systemImage: characterDisplayModeRaw == "hidden" ? "checkmark.circle.fill" : "pawprint.fill")
                         .font(.caption.weight(.bold))
                         .foregroundStyle(Color.red.opacity(0.85))
                         .rotationEffect(.degrees(-8))
@@ -5176,7 +5187,7 @@ struct ContentView: View {
                     Capsule().fill(isDarkAppearance ? Color.white.opacity(0.30) : Color.white.opacity(0.92)).frame(height: 9)
                     Capsule().fill(themeColor).frame(width: max(9, geo.size.width * progress), height: 9)
                     ForEach(0..<4, id: \.self) { i in
-                        Image(systemName: characterSymbol)
+                        Image(systemName: characterDisplayModeRaw == "hidden" ? "circle.fill" : characterSymbol)
                             .font(.system(size: 8, weight: .bold))
                             .foregroundStyle(progress >= Double(i + 1) / 4 ? themeColor : (isDarkAppearance ? Color.white.opacity(0.35) : Color.brown.opacity(0.35)))
                             .offset(x: geo.size.width * Double(i + 1) / 4 - 5, y: i.isMultiple(of: 2) ? 10 : -10)
@@ -6107,6 +6118,9 @@ struct ContentView: View {
     /// Deletes all website data (cache, local storage, cookies, etc.)
     /// after the warning confirmation. Saved pages are kept.
     private func clearWebsiteData() {
+        // The bridge's held localStorage copies are site records
+        // too; without dropping them they would be seeded back.
+        SavedPageStorageStore.removeAll()
         WKWebsiteDataStore.default().removeData(
             ofTypes: WKWebsiteDataStore.allWebsiteDataTypes(),
             modifiedSince: .distantPast
@@ -6600,7 +6614,8 @@ struct ContentView: View {
                 }
             }
             let doneHistory = DoneHistoryStore.load()
-            try encoder.encode(CombinedBackup(links: store.items, settings: currentSettingsBackup(), dayRecords: dayRecords, dailyNotePhotoDataByDayKey: dailyNotePhotoData.isEmpty ? nil : dailyNotePhotoData, doneHistory: doneHistory.isEmpty ? nil : doneHistory)).write(to: url, options: .atomic)
+            let siteStorage = SavedPageStorageStore.exportAll()
+            try encoder.encode(CombinedBackup(links: store.items, settings: currentSettingsBackup(), dayRecords: dayRecords, dailyNotePhotoDataByDayKey: dailyNotePhotoData.isEmpty ? nil : dailyNotePhotoData, doneHistory: doneHistory.isEmpty ? nil : doneHistory, siteStorage: siteStorage.isEmpty ? nil : siteStorage)).write(to: url, options: .atomic)
             exportFileURL = url
             recordExport()
         } catch { message = "書き出せませんでした。" }
@@ -6692,7 +6707,7 @@ struct ContentView: View {
             let conflicts = records.keys.filter { dayRecords[$0] != nil }.count
             let noteCount = records.values.filter(\.hasDailyNote).count
             let photoCount = backup.dailyNotePhotoDataByDayKey?.count ?? 0
-            preview.recordText = "記録 \(records.count)日分（同じ日 \(conflicts)日）・一言 \(noteCount)日分・写真 \(photoCount)枚・済み履歴 \(backup.doneHistory?.count ?? 0)件・統合後 \(Set(dayRecords.keys).union(records.keys).count)日分／置換後 \(records.count)日分"
+            preview.recordText = "記録 \(records.count)日分（同じ日 \(conflicts)日）・一言 \(noteCount)日分・写真 \(photoCount)枚・済み履歴 \(backup.doneHistory?.count ?? 0)件・サイト記録 \(backup.siteStorage?.count ?? 0)サイト分・統合後 \(Set(dayRecords.keys).union(records.keys).count)日分／置換後 \(records.count)日分"
         }
         return preview
     }
@@ -6967,6 +6982,13 @@ struct ContentView: View {
             } else {
                 DoneHistoryStore.merge(currentDoneHistorySeedEntries(),
                                        overwriteConflicts: false)
+            }
+            // Held site records follow the records choice. An
+            // older backup has none; keep the current held copy
+            // rather than erasing it.
+            if let siteStorage = backup.siteStorage {
+                SavedPageStorageStore.importAll(siteStorage,
+                                                replace: options.records == .replace)
             }
         }
 
@@ -7859,7 +7881,7 @@ struct ContentView: View {
             }
             loadDayRecords()
             if let combined = decode(CombinedBackup.self) {
-                pendingBackup = PendingBackup(links: combined.links, settings: combined.settings, dayRecords: combined.dayRecords, dailyNotePhotoDataByDayKey: combined.dailyNotePhotoDataByDayKey, doneHistory: combined.doneHistory)
+                pendingBackup = PendingBackup(links: combined.links, settings: combined.settings, dayRecords: combined.dayRecords, dailyNotePhotoDataByDayKey: combined.dailyNotePhotoDataByDayKey, doneHistory: combined.doneHistory, siteStorage: combined.siteStorage)
             } else if let links = decode([LinkItem].self) {
                 pendingBackup = PendingBackup(links: links, settings: nil, dayRecords: nil)
             } else if let settings = decode(SettingsBackup.self) {
@@ -8066,6 +8088,7 @@ struct ShareSheet: UIViewControllerRepresentable {
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("6.73", ["作業の記録方法を見直しました。"]),
         ("6.72", ["スタンバイ表示とポモドーロのショートカットを追加しました。"]),
         ("6.71", ["Face IDロックを追加しました。"]),
         ("6.70", ["取り消しと文字サイズの設定を追加しました。"]),
@@ -9290,7 +9313,7 @@ struct RecordCalendarView: View {
                     .accessibilityLabel("\(["月", "火", "水", "木", "金", "土", "日"][index])曜日 \(record?.doneCount ?? 0)/\(record?.targetCount ?? 0)件")
                 }
             }
-            Text("\(bearName)：\(weeklyPhrase)")
+            Text(characterDisplayModeRaw == "hidden" ? weeklyPhrase : "\(bearName)：\(weeklyPhrase)")
                 .font(.caption)
                 .foregroundStyle(.secondary)
         }
@@ -9344,14 +9367,14 @@ struct RecordCalendarView: View {
                                         } else if let record = dayRecord, record.targetCount > 0, record.doneCount >= record.targetCount, !record.hasSkipped {
                                             ZStack {
                                                 Circle().stroke(Color.red.opacity(0.7), lineWidth: 1.5)
-                                                Image(systemName: characterSymbol)
+                                                Image(systemName: characterDisplayModeRaw == "hidden" ? "checkmark" : characterSymbol)
                                                     .font(.system(size: 10))
                                                     .foregroundStyle(Color.red.opacity(0.75))
                                             }
                                             .frame(width: 34, height: 34)
                                             .rotationEffect(.degrees(-10))
                                         } else {
-                                            Image(systemName: characterSymbol)
+                                            Image(systemName: characterDisplayModeRaw == "hidden" ? "circle.fill" : characterSymbol)
                                                 .font(.system(size: 9))
                                                 .foregroundStyle(dotColor(for: dayRecord) ?? .clear)
                                                 .frame(width: 34, height: 34)
@@ -10926,6 +10949,15 @@ final class BrowserSession: ObservableObject {
         pages.removeAll()
     }
 
+    /// Pulls every open page's localStorage into the app's held
+    /// copy, e.g. before the app goes to the background, so a
+    /// write inside the capture debounce window still survives.
+    func captureAllStorage() {
+        for page in pages.values {
+            page.captureStorageNow()
+        }
+    }
+
     func open(_ item: LinkItem, globalCheckTiming: CheckTiming, onChecked: @escaping (UUID, Date, CheckFetchKind) -> Void) {
         refreshWiFiJudgement()
         if let existing = pages[item.id], existing.url == item.url {
@@ -10981,7 +11013,10 @@ final class BrowserSession: ObservableObject {
             self.checkingPages[item.id] = nil
         }
         if let page = pages[item.id] {
-            page.loadFromNetwork()
+            // Reloading a page the user has open for an update check
+            // is not a page they opened, so it must not overwrite
+            // the saved copy (novel episode saving included).
+            page.loadFromNetwork(saveArchive: false)
             return
         }
         let timing = item.isUpdateExcludedSite ? .manual : (item.checkTiming.flatMap(CheckTiming.init(rawValue:)) ?? globalCheckTiming)
@@ -11058,6 +11093,9 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
     /// it finishes loading, so later http/https navigations cannot
     /// replace it with a network failure. loadFromNetwork() clears it.
     private var offlineArchiveMode = false
+    /// True while a saved page is shown offline. The novel bar uses
+    /// this to avoid starting a navigation that cannot be served.
+    var isOfflineArchiveMode: Bool { offlineArchiveMode }
     /// The saved archive kept only so its main-resource HTML can be
     /// shown if the archive load itself fails without connectivity.
     private var archiveFallback: (data: Data, pageURL: URL)?
@@ -11090,6 +11128,12 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
         let configuration = WKWebViewConfiguration()
         configuration.websiteDataStore = .default()
         configuration.allowsInlineMediaPlayback = true
+        // Saved-page localStorage bridge: captures writes from both
+        // the live page and the saved page into the app's copy.
+        configuration.userContentController.add(
+            SavedPageStorageMessageHandler(),
+            name: SavedPageStorageBridge.messageHandlerName
+        )
         webView = WKWebView(frame: .zero, configuration: configuration)
         super.init()
         webView.navigationDelegate = self
@@ -11119,8 +11163,10 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
                 archivePageURL = saved.pageURL
                 allowNextLocalArchiveNavigation = true
                 pendingNetworkCheck = false
+                installStorageBridge(for: saved.pageURL)
                 webView.load(saved.data, mimeType: "application/x-webarchive", characterEncodingName: "utf-8", baseURL: saved.pageURL)
             } else {
+                installStorageBridge(for: loadURL)
                 lastNetworkURL = loadURL
                 var request = URLRequest(url: loadURL)
                 switch timing {
@@ -11138,6 +11184,36 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
         }
     }
 
+    /// Installs the localStorage bridge seeded for this page's
+    /// origin. Must run before the load it should seed; the script
+    /// itself checks the origin, so a redirect elsewhere is safe.
+    private func installStorageBridge(for pageURL: URL) {
+        guard allowArchive, let origin = SavedPageStorageStore.origin(of: pageURL) else { return }
+        let controller = webView.configuration.userContentController
+        controller.removeAllUserScripts()
+        controller.addUserScript(SavedPageStorageBridge.userScript(forOrigin: origin))
+    }
+
+    /// Pulls the current page's localStorage into the app's copy
+    /// before switching loads, so writes inside the capture
+    /// debounce window are not lost. Runs the completion either
+    /// way; a page without the bridge simply has nothing to pull.
+    func captureStorageNow() {
+        captureCurrentStorage {}
+    }
+
+    private func captureCurrentStorage(completion: @escaping () -> Void) {
+        guard allowArchive else { completion(); return }
+        webView.evaluateJavaScript(
+            "window.__savedPageStorageSnapshot ? window.__savedPageStorageSnapshot() : null"
+        ) { result, _ in
+            if let result {
+                SavedPageStorageBridge.handleCapture(result)
+            }
+            completion()
+        }
+    }
+
     func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
         isLoading = true
         loadFailed = false
@@ -11150,6 +11226,9 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
            targetURL.scheme == "http" || targetURL.scheme == "https" {
             lastNetworkURL = targetURL
             savedPageFallbackAttempted = false
+            // Re-seed for the destination origin so in-site moves
+            // and cross-origin links keep the storage bridge.
+            installStorageBridge(for: targetURL)
         }
         guard offlineArchiveMode,
               let targetURL = navigationAction.request.url,
@@ -11252,8 +11331,10 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
     /// access at all (for example mobile data disallowed), even
     /// though the page is already saved on the device. In that case
     /// take the main-resource HTML out of the archive and show it
-    /// directly. The base URL stays the original https URL so the
-    /// site's localStorage records remain visible.
+    /// directly. The base URL stays the original https URL, and
+    /// the storage bridge seeds the site's localStorage records,
+    /// which the archive container alone does not reliably share
+    /// with the live site.
     private func showArchiveHTMLFallback() -> Bool {
         guard !archiveFallbackAttempted, let saved = archiveFallback else {
             PageDiagnostic.record("本文取り出し=不可")
@@ -11271,6 +11352,7 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
         isLoading = true
         loadFailed = false
         needsAccessPrompt = false
+        installStorageBridge(for: saved.pageURL)
         webView.loadHTMLString(html, baseURL: saved.pageURL)
         return true
     }
@@ -11314,7 +11396,11 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
         savedPageFallbackMessage = nil
         isLoading = true
         PageDiagnostic.record("保存ページ移動 host=" + (saved.pageURL.host ?? "-"))
-        webView.load(saved.data, mimeType: "application/x-webarchive", characterEncodingName: "utf-8", baseURL: saved.pageURL)
+        captureCurrentStorage { [weak self] in
+            guard let self else { return }
+            self.installStorageBridge(for: saved.pageURL)
+            self.webView.load(saved.data, mimeType: "application/x-webarchive", characterEncodingName: "utf-8", baseURL: saved.pageURL)
+        }
     }
 
     /// A visible page whose network load failed for connectivity
@@ -11356,6 +11442,7 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
             guard let self, self.savedPageFallbackMessageToken == token else { return }
             self.savedPageFallbackMessage = nil
         }
+        installStorageBridge(for: saved.pageURL)
         webView.load(saved.data, mimeType: "application/x-webarchive", characterEncodingName: "utf-8", baseURL: saved.pageURL)
         return true
     }
@@ -11376,9 +11463,13 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
         allowNextLocalArchiveNavigation = false
         mainFrameStatusCode = nil
         pendingNetworkCheck = true
-        var request = URLRequest(url: targetURL)
-        request.cachePolicy = .reloadRevalidatingCacheData
-        webView.load(request)
+        captureCurrentStorage { [weak self] in
+            guard let self else { return }
+            self.installStorageBridge(for: targetURL)
+            var request = URLRequest(url: targetURL)
+            request.cachePolicy = .reloadRevalidatingCacheData
+            self.webView.load(request)
+        }
     }
 
     private static func isConnectivityError(_ code: Int) -> Bool {

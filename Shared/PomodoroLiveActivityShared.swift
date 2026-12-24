@@ -26,6 +26,13 @@ struct PomodoroLiveActivityAttributes: ActivityAttributes {
         /// Optional so activities started by an older version decode;
         /// absent means the default compact Dynamic Island display.
         var dynamicIslandDisplayRaw: String? = nil
+        /// Face ID lock display, same setting as the widgets.
+        /// Optional so activities started by an older version decode.
+        var appLockDisplayRaw: String? = nil
+
+        var appLockDisplay: AppLockWidgetDisplay {
+            AppLockWidgetDisplay(rawValue: appLockDisplayRaw ?? "") ?? .show
+        }
 
         var dynamicIslandDisplay: PomodoroDynamicIslandDisplay {
             PomodoroDynamicIslandDisplay(
@@ -61,6 +68,11 @@ struct PomodoroLiveActivityIntent: LiveActivityIntent {
     }
 
     func perform() async throws -> some IntentResult {
+        // Face ID lock: no blind operation while content is hidden
+        // or count-only, same rule as the other Live Activities.
+        guard AppLockStore.surfaceConfig().allowsWidgetActions else {
+            return .result()
+        }
         _ = PomodoroStore.perform(action: action)
         await PomodoroLiveActivityManager.syncCurrentAndWait()
         WidgetCenter.shared.reloadAllTimelines()
@@ -79,6 +91,7 @@ struct PomodoroLiveActivityDisplayContext: Equatable {
     var inkHex: String = SeasonalThemeCatalog.spring.inkHex
     var backgroundHex: [String] = SeasonalThemeCatalog.spring.backgroundHex
     var photo: SurfacePhotoSettings = SurfacePhotoSettings()
+    var appLockDisplayRaw: String? = nil
 
     static func fromSnapshot(at date: Date = Date()) -> PomodoroLiveActivityDisplayContext {
         guard let snapshot = PhoneWidgetStore.loadSnapshot() else {
@@ -105,7 +118,8 @@ struct PomodoroLiveActivityDisplayContext: Equatable {
             accentHex: themeColorHex(for: snapshot.themeColorRaw) ?? theme.accentHex,
             inkHex: theme.inkHex,
             backgroundHex: theme.backgroundHex,
-            photo: snapshot.defaults.liveActivityPhoto ?? SurfacePhotoSettings()
+            photo: snapshot.defaults.liveActivityPhoto ?? SurfacePhotoSettings(),
+            appLockDisplayRaw: snapshot.appLockDisplayRaw
         )
     }
 
@@ -398,7 +412,10 @@ actor PomodoroLiveActivityManager {
             backgroundHex: context.backgroundHex,
             photo: context.photo,
             dynamicIslandDisplayRaw:
-                settings.pomodoroDynamicIslandDisplay.rawValue
+                settings.pomodoroDynamicIslandDisplay.rawValue,
+            appLockDisplayRaw: context.appLockDisplayRaw
+                ?? AppLockStore.surfaceConfig()
+                    .effectiveWidgetDisplay.rawValue
         )
         let staleDate = state.phase.isRunningPhase && !state.isPaused
             ? state.endsAt

@@ -371,8 +371,12 @@ private func resolveConfig(entry: HelloWidgetEntry, family: WidgetFamily) -> Res
             ? defaults.includeOptional
             : config.includeOptional == .yes,
         background: config.background == .automatic ? defaults.background : config.background.rawValue,
+        // "Automatic" follows the app: the widget character toggle
+        // and the character-hidden setting both apply. Choosing
+        // 表示する on this widget itself is an explicit override.
         showCharacter: config.character == .automatic
             ? defaults.showCharacter
+                && entry.snapshot?.characterDisplayModeRaw != "hidden"
             : config.character == .on,
         showRowBackground: config.rowBackground == .automatic
             ? (defaults.showRowBackground ?? true)
@@ -1163,6 +1167,7 @@ struct PomodoroWidgetIntent: AppIntent {
             return .result()
         }
         _ = PomodoroStore.perform(action: action)
+        await PomodoroLiveActivityManager.syncCurrentAndWait()
         WidgetCenter.shared.reloadAllTimelines()
         return .result()
     }
@@ -1262,9 +1267,27 @@ struct PomodoroWidgetView: View {
             && entry.snapshot?.characterDisplayModeRaw != "hidden"
     }
 
+    private var lockDisplay: AppLockWidgetDisplay {
+        entry.snapshot?.appLockDisplay ?? .show
+    }
+
     var body: some View {
         Group {
-            if !entry.isAppGroupAvailable {
+            if lockDisplay == .hide {
+                if family == .accessoryInline {
+                    Label("ロック中", systemImage: "lock.fill")
+                } else {
+                    VStack(spacing: 4) {
+                        Image(systemName: "lock.fill")
+                            .font(.title3.weight(.bold))
+                        if family != .accessoryCircular {
+                            Text("ロック中")
+                                .font(.headline.weight(.semibold))
+                                .lineLimit(1)
+                        }
+                    }
+                }
+            } else if !entry.isAppGroupAvailable {
                 Text(family == .accessoryInline || family == .accessoryCircular
                      ? "共有不可"
                      : "共有設定が使えません")
@@ -1274,14 +1297,23 @@ struct PomodoroWidgetView: View {
             } else {
             switch family {
             case .accessoryInline:
-                Text("\(inlineDateText(for: entry.date)) \(state.phase.label) \(remainingText)")
+                // Timer text so the remaining time counts down on
+                // the Lock Screen instead of freezing at the entry.
+                if let endsAt = state.endsAt, state.pausedRemainingSeconds == nil,
+                   state.phase.isRunningPhase {
+                    Text("\(inlineDateText(for: entry.date)) \(state.phase.label) ")
+                        + Text(timerInterval: entry.date...max(entry.date, endsAt),
+                               countsDown: true)
+                } else {
+                    Text("\(inlineDateText(for: entry.date)) \(state.phase.label) \(remainingText)")
+                }
             case .accessoryCircular:
                 ZStack {
                     AccessoryWidgetBackground()
                     VStack(spacing: 0) {
                         Image(systemName: "timer")
                             .font(.caption)
-                        Text(remainingText)
+                        accessoryRemainingText
                             .font(.caption.monospacedDigit().weight(.bold))
                             .lineLimit(1)
                             .minimumScaleFactor(0.7)
@@ -1292,7 +1324,7 @@ struct PomodoroWidgetView: View {
                     VStack(alignment: .leading, spacing: 1) {
                         Text(state.phase.label)
                             .font(.subheadline.weight(.bold))
-                        Text(remainingText)
+                        accessoryRemainingText
                             .font(.title2.monospacedDigit().weight(.bold))
                     }
                     Spacer(minLength: 4)
@@ -1417,8 +1449,23 @@ struct PomodoroWidgetView: View {
         return PomodoroStore.formatRemaining(state.remainingSeconds(at: entry.date))
     }
 
+    /// Lock-screen remaining time that iOS counts down itself;
+    /// a plain string would freeze until the next timeline entry.
+    @ViewBuilder
+    private var accessoryRemainingText: some View {
+        if let endsAt = state.endsAt, state.pausedRemainingSeconds == nil,
+           state.phase.isRunningPhase {
+            Text(timerInterval: entry.date...max(entry.date, endsAt),
+                 countsDown: true)
+        } else {
+            Text(remainingText)
+        }
+    }
+
     @ViewBuilder
     private func actionButtons(compact: Bool) -> some View {
+        // Face ID lock count-only: time only, no buttons.
+        if lockDisplay == .show {
         // Compact surfaces stack the buttons: side by side, the
         // labels truncated and each target was narrow.
         let layout = compact
@@ -1438,6 +1485,7 @@ struct PomodoroWidgetView: View {
                              compact: compact)
                 intentButton(action: "end", title: "終わる", icon: "stop.fill", compact: compact)
             }
+        }
         }
     }
 
@@ -2282,8 +2330,8 @@ struct PomodoroLiveActivity: Widget {
                               systemImage: context.state.themeSymbol)
                             .font(.title3.weight(.semibold))
                             .lineLimit(1)
-                        if context.state.completedFocusCount > 0 {
-                            Text("\(context.state.completedFocusCount)回終わり")
+                        if effectiveCompletedCount(context) > 0 {
+                            Text("\(effectiveCompletedCount(context))回終わり")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
@@ -2310,11 +2358,18 @@ struct PomodoroLiveActivity: Widget {
                         .frame(width: 64, alignment: .leading)
                 }
             } compactTrailing: {
-                PomodoroLiveActivityTimer(context: context)
-                    .font(.subheadline.monospacedDigit().weight(.bold))
-                    .frame(width: 52)
+                if context.state.appLockDisplay == .hide {
+                    Image(systemName: "lock.fill")
+                        .font(.subheadline.weight(.bold))
+                        .frame(width: 52)
+                } else {
+                    PomodoroLiveActivityTimer(context: context)
+                        .font(.subheadline.monospacedDigit().weight(.bold))
+                        .frame(width: 52)
+                }
             } minimal: {
-                Image(systemName: context.state.themeSymbol)
+                Image(systemName: context.state.appLockDisplay == .hide
+                      ? "lock.fill" : context.state.themeSymbol)
                     .foregroundStyle(Color(hex: context.state.accentHex))
             }
             .keylineTint(Color(hex: context.state.accentHex))
@@ -2335,6 +2390,15 @@ extension PomodoroLiveActivityAttributes.ContentState {
     }
 }
 
+/// Completed count including a focus phase that ended while the
+/// activity was stale, matching effectivePhase.
+private func effectiveCompletedCount(
+    _ context: ActivityViewContext<PomodoroLiveActivityAttributes>
+) -> Int {
+    context.state.completedFocusCount
+        + (context.isStale && context.state.phase == .focus ? 1 : 0)
+}
+
 private struct PomodoroLiveActivityCharacter: View {
     var context: ActivityViewContext<PomodoroLiveActivityAttributes>
     var size: CGFloat
@@ -2343,7 +2407,7 @@ private struct PomodoroLiveActivityCharacter: View {
         if context.state.showsCharacter {
             WidgetCharacterFace(
                 characterID: context.state.characterID,
-                sleeping: context.state.phase.isBreak,
+                sleeping: context.state.effectivePhase(isStale: context.isStale).isBreak,
                 size: size,
                 accent: Color(hex: context.state.accentHex)
             )
@@ -2381,6 +2445,7 @@ private struct PomodoroLiveActivityButtons: View {
     var context: ActivityViewContext<PomodoroLiveActivityAttributes>
 
     var body: some View {
+        if context.state.appLockDisplay == .show {
         HStack(spacing: 8) {
             switch context.state.effectivePhase(isStale: context.isStale) {
             case .focus, .breakTime, .longBreak:
@@ -2397,6 +2462,7 @@ private struct PomodoroLiveActivityButtons: View {
             case .idle:
                 EmptyView()
             }
+        }
         }
     }
 
@@ -2421,6 +2487,24 @@ private struct PomodoroLiveActivityLockView: View {
     var context: ActivityViewContext<PomodoroLiveActivityAttributes>
 
     var body: some View {
+        if context.state.appLockDisplay == .hide {
+            HStack(spacing: 8) {
+                Image(systemName: "lock.fill")
+                    .font(.title3.weight(.bold))
+                Text("ロック中")
+                    .font(.headline.weight(.semibold))
+                Spacer(minLength: 0)
+            }
+            .padding(14)
+            .foregroundStyle(liveActivityForeground(backgroundHex: context.state.backgroundHex,
+                                                    photo: context.state.photo))
+            .background { LiveActivitySeasonalDecorations(backgroundHex: context.state.backgroundHex) }
+            .liveActivityPhotoBackground(context.state.photo)
+            .activityBackgroundTint(Color(hex: context.state.backgroundHex.last ?? "FFFFFF"))
+            .activitySystemActionForegroundColor(liveActivityForeground(backgroundHex: context.state.backgroundHex,
+                                                                         photo: context.state.photo))
+            .widgetURL(URL(string: "mainichi-chotto://pomodoro"))
+        } else {
         VStack(spacing: 10) {
             HStack(spacing: 12) {
                 PomodoroLiveActivityCharacter(context: context, size: 54)
@@ -2429,8 +2513,8 @@ private struct PomodoroLiveActivityLockView: View {
                           systemImage: context.state.themeSymbol)
                         .font(.title3.weight(.semibold))
                         .lineLimit(1)
-                    if context.state.completedFocusCount > 0 {
-                        Text("\(context.state.completedFocusCount)回終わり")
+                    if effectiveCompletedCount(context) > 0 {
+                        Text("\(effectiveCompletedCount(context))回終わり")
                             .font(.subheadline.weight(.semibold))
                             .opacity(0.88)
                     }
@@ -2471,6 +2555,7 @@ private struct PomodoroLiveActivityLockView: View {
         .activitySystemActionForegroundColor(liveActivityForeground(backgroundHex: context.state.backgroundHex,
                                                                      photo: context.state.photo))
         .widgetURL(URL(string: "mainichi-chotto://pomodoro"))
+        }
     }
 }
 
@@ -2964,10 +3049,23 @@ private struct RemainingLiveActivityTaskRows: View {
 private struct RemainingLiveActivityPomodoroButton: View {
     var context: ActivityViewContext<RemainingLiveActivityAttributes>
 
+    /// Next Pomodoro action, or nil while one is already running
+    /// (the button would do nothing then).
+    private var nextAction: (action: String, title: String, icon: String)? {
+        switch PomodoroStore.loadState().effective().phase {
+        case .idle, .awaitingFocus:
+            return ("startFocus", "ポモドーロ開始", "play.fill")
+        case .awaitingBreak:
+            return ("startBreak", "休憩する", "cup.and.saucer.fill")
+        case .focus, .breakTime, .longBreak:
+            return nil
+        }
+    }
+
     var body: some View {
-        if context.state.appLockDisplay == .show {
-        Button(intent: PomodoroLiveActivityIntent(action: "startFocus")) {
-            Label("ポモドーロ開始", systemImage: "play.fill")
+        if context.state.appLockDisplay == .show, let nextAction {
+        Button(intent: PomodoroLiveActivityIntent(action: nextAction.action)) {
+            Label(nextAction.title, systemImage: nextAction.icon)
                 .font(.headline.weight(.bold))
                 .lineLimit(1)
                 .frame(maxWidth: .infinity)
@@ -2977,7 +3075,7 @@ private struct RemainingLiveActivityPomodoroButton: View {
         .foregroundStyle(Color.white)
         .background(Color(hex: context.state.inkHex), in: Capsule())
         .overlay(Capsule().stroke(Color.white.opacity(0.45), lineWidth: 1))
-        .accessibilityLabel("ポモドーロを開始")
+        .accessibilityLabel(nextAction.title)
         }
     }
 }

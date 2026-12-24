@@ -219,6 +219,12 @@ private struct AppLockCoverView: View {
             Color(.systemBackground)
                 .ignoresSafeArea()
             VStack(spacing: 18) {
+                if defaults.string(forKey: "pocketLink.characterDisplayMode") == "hidden" {
+                    Image(systemName: "lock.fill")
+                        .font(.system(size: 64, weight: .bold))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 240, height: 240)
+                } else {
                 CharacterPortrait(
                     themeColor: themeColor,
                     happy: false,
@@ -228,6 +234,7 @@ private struct AppLockCoverView: View {
                     character: defaults.string(forKey: "pocketLink.character") ?? "bear",
                     size: 240
                 )
+                }
                 if isLocked {
                     Text("タップして開く")
                         .font(.subheadline.weight(.semibold))

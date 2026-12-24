@@ -292,6 +292,50 @@ enum PomodoroPhase: String, Codable, Equatable {
 }
 
 struct PomodoroState: Codable, Equatable {
+    private enum CodingKeys: String, CodingKey {
+        case phase, startedAt, endsAt, pausedRemainingSeconds
+        case phaseDurationSeconds, completedFocusCount, updatedAt
+    }
+
+    /// Tolerant decode: a field added by a newer version must not
+    /// make an older saved session undecodable (which would reset
+    /// it to idle while its notification stayed scheduled).
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        phase = try container.decodeIfPresent(
+            PomodoroPhase.self, forKey: .phase) ?? .idle
+        startedAt = try container.decodeIfPresent(
+            Date.self, forKey: .startedAt)
+        endsAt = try container.decodeIfPresent(
+            Date.self, forKey: .endsAt)
+        pausedRemainingSeconds = try container.decodeIfPresent(
+            Int.self, forKey: .pausedRemainingSeconds)
+        phaseDurationSeconds = try container.decodeIfPresent(
+            Int.self, forKey: .phaseDurationSeconds) ?? 0
+        completedFocusCount = try container.decodeIfPresent(
+            Int.self, forKey: .completedFocusCount) ?? 0
+        updatedAt = try container.decodeIfPresent(
+            Date.self, forKey: .updatedAt) ?? Date()
+    }
+
+    init(
+        phase: PomodoroPhase = .idle,
+        startedAt: Date? = nil,
+        endsAt: Date? = nil,
+        pausedRemainingSeconds: Int? = nil,
+        phaseDurationSeconds: Int = 0,
+        completedFocusCount: Int = 0,
+        updatedAt: Date = Date()
+    ) {
+        self.phase = phase
+        self.startedAt = startedAt
+        self.endsAt = endsAt
+        self.pausedRemainingSeconds = pausedRemainingSeconds
+        self.phaseDurationSeconds = phaseDurationSeconds
+        self.completedFocusCount = completedFocusCount
+        self.updatedAt = updatedAt
+    }
+
     var phase: PomodoroPhase = .idle
     var startedAt: Date?
     var endsAt: Date?

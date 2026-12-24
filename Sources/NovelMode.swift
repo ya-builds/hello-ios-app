@@ -434,6 +434,9 @@ final class NovelStore: ObservableObject {
 
     func clearProgress(for itemID: UUID) {
         progressByItem.removeValue(forKey: itemID.uuidString)
+        // The remembered episode list belongs to the old work too;
+        // leaving it would keep the old work's episodes for jumps.
+        episodeListsByItem.removeValue(forKey: itemID.uuidString)
     }
 
     /// Deletes cached website data for the work's domain. iOS groups website
@@ -795,12 +798,19 @@ final class NovelBrowserController: ObservableObject {
     private var scrollToTopOnScan = false
     private var returnTarget: (url: URL, scrollY: Double)?
     private var pendingRestoreY: Double?
+    /// Reload of the same URL (back online) must be rescanned, and
+    /// the reading position kept if the reload resets the scroll.
+    private var wasLoading = false
+    private var reloadRestoreY: Double?
+    private var scanAttempts = 0
+    private var lastScanAttemptAt = Date.distantPast
+    private var lastTickAt: Date?
 
     func start(item: LinkItem, page: WebPage) {
         if self.item?.id == item.id, self.page === page, task != nil {
             return
         }
-        stop(save: false)
+        stop(save: true)
         self.item = item
         self.page = page
         links = NovelLinkSet(previous: nil, next: nil, tableOfContents: nil)
@@ -818,6 +828,10 @@ final class NovelBrowserController: ObservableObject {
         isAtTop = false
         returnTarget = nil
         pendingRestoreY = nil
+        wasLoading = false
+        reloadRestoreY = nil
+        scanAttempts = 0
+        lastTickAt = nil
         lastSavedY = -1
         lastStyleSignature = ""
         task = Task { [weak self] in
@@ -858,8 +872,8 @@ final class NovelBrowserController: ObservableObject {
         NovelStore.shared.updateSettings { $0.autoSeconds = min(999, max(1, seconds)) }
     }
 
-    func goNext() { returnTarget = nil; navigate(to: links.next) }
-    func goPrevious() { returnTarget = nil; navigate(to: links.previous) }
+    func goNext() { if navigate(to: links.next) { returnTarget = nil } }
+    func goPrevious() { if navigate(to: links.previous) { returnTarget = nil } }
 
     /// TOP is the contents page. Coming from an episode page, remember
     /// that page and its scroll position so the back button can return
@@ -869,19 +883,21 @@ final class NovelBrowserController: ObservableObject {
         if let currentURL, NovelLinkDetector.samePath(currentURL, topURL) {
             return
         }
-        if links.isEpisodePage, let currentURL, let page {
-            returnTarget = (currentURL, Double(page.webView.scrollView.contentOffset.y))
-        } else {
-            returnTarget = nil
+        let target: (url: URL, scrollY: Double)? =
+            (links.isEpisodePage && currentURL != nil && page != nil)
+            ? (currentURL!, Double(page!.webView.scrollView.contentOffset.y))
+            : nil
+        if navigate(to: topURL) {
+            returnTarget = target
         }
-        navigate(to: topURL)
     }
 
     func goBackFromTop() {
         guard let target = returnTarget else { return }
-        returnTarget = nil
-        canReturnFromTop = false
-        navigate(to: target.url, force: true, restoreY: target.scrollY)
+        if navigate(to: target.url, force: true, restoreY: target.scrollY) {
+            returnTarget = nil
+            canReturnFromTop = false
+        }
     }
 
     /// Jump to an episode number. Uses the remembered episode list first;
@@ -896,22 +912,31 @@ final class NovelBrowserController: ObservableObject {
         guard number <= total else {
             return "総ページ数（\(total)話）を超える話数は指定できません。"
         }
-        returnTarget = nil
-        canReturnFromTop = false
+        if number == currentEpisode, links.isEpisodePage {
+            return nil
+        }
         // Saved episode pages first: episode numbers are their
         // first-saved order, and jumping to one also works offline.
         if let item {
             let saved = NovelStore.shared.savedEpisodeURLs(for: item)
             if number <= saved.count {
-                navigate(to: saved[number - 1], force: true)
-                return nil
+                if navigate(to: saved[number - 1], force: true) {
+                    returnTarget = nil
+                    canReturnFromTop = false
+                    return nil
+                }
+                return "その話は保存されていないため、保存ページでは移動できません。"
             }
         }
         // Known episode list next. This also covers jumping while the
         // TOP is shown, where the list comes from the TOP page itself.
         if !episodeURLs.isEmpty, number <= episodeURLs.count {
-            navigate(to: episodeURLs[number - 1], force: true)
-            return nil
+            if navigate(to: episodeURLs[number - 1], force: true) {
+                returnTarget = nil
+                canReturnFromTop = false
+                return nil
+            }
+            return "その話は保存されていないため、保存ページでは移動できません。"
         }
         // Numeric episode URLs can be rewritten directly, including
         // from the TOP by using the remembered reading position.
@@ -920,8 +945,12 @@ final class NovelBrowserController: ObservableObject {
                 .flatMap { URL(string: $0.urlString) }
             ?? episodeURLs.first
         if let template, let target = Self.numericEpisodeURL(template, number: number) {
-            navigate(to: target, force: true)
-            return nil
+            if navigate(to: target, force: true) {
+                returnTarget = nil
+                canReturnFromTop = false
+                return nil
+            }
+            return "その話は保存されていないため、保存ページでは移動できません。"
         }
         if !episodeURLs.isEmpty {
             return "話一覧では\(episodeURLs.count)話までしか確認できません。"
@@ -945,8 +974,12 @@ final class NovelBrowserController: ObservableObject {
             guard number <= episodes.count else {
                 return "話一覧では\(episodes.count)話までしか確認できません。"
             }
-            navigate(to: episodes[number - 1], force: true)
-            return nil
+            if navigate(to: episodes[number - 1], force: true) {
+                returnTarget = nil
+                canReturnFromTop = false
+                return nil
+            }
+            return "その話は保存されていないため、保存ページでは移動できません。"
         } catch {
             return "TOPを取得できませんでした。"
         }
@@ -964,10 +997,19 @@ final class NovelBrowserController: ObservableObject {
         return target
     }
 
-    private func navigate(to url: URL?, force: Bool = false, restoreY: Double? = nil) {
-        guard let url, let page, !page.isLoading else { return }
+    @discardableResult
+    private func navigate(to url: URL?, force: Bool = false, restoreY: Double? = nil) -> Bool {
+        guard let url, let page, !page.isLoading else { return false }
+        // Offline saved-page display can only move to pages that are
+        // saved. Starting the navigation anyway would be cancelled
+        // by the page, and the rescan of the current page would
+        // then scroll it back to the top, losing the reading place.
+        if page.isOfflineArchiveMode, let item,
+           !PageArchiveStore.hasSavedPage(itemID: item.id, pageURL: url) {
+            return false
+        }
         if !force {
-            guard Date().timeIntervalSince(lastAdvanceAt) > 1 else { return }
+            guard Date().timeIntervalSince(lastAdvanceAt) > 1 else { return false }
         }
         lastAdvanceAt = Date()
         saveCurrentProgress(force: true)
@@ -978,9 +1020,12 @@ final class NovelBrowserController: ObservableObject {
         remainingSeconds = nil
         scrollToTopOnScan = restoreY == nil
         pendingRestoreY = restoreY
+        reloadRestoreY = nil
+        scanAttempts = 0
         var request = URLRequest(url: url)
         request.cachePolicy = .useProtocolCachePolicy
         page.webView.load(request)
+        return true
     }
 
     private func tick() async {
@@ -1001,14 +1046,41 @@ final class NovelBrowserController: ObservableObject {
             pendingRestoreY = nil
             countdown = nil
             remainingSeconds = nil
+            wasLoading = false
             return
         }
-        guard !page.isLoading, let url = page.webView.url,
+        if page.isLoading {
+            if !wasLoading, scannedURL != nil, links.isEpisodePage {
+                // A reload (for example back online) of the page
+                // being read: remember the position so the rescan
+                // can put it back if the reload resets the scroll.
+                reloadRestoreY = Double(page.webView.scrollView.contentOffset.y)
+            }
+            wasLoading = true
+            return
+        }
+        guard let url = page.webView.url,
               ["http", "https"].contains(url.scheme?.lowercased() ?? "") else {
             return
         }
+        if wasLoading {
+            wasLoading = false
+            if scannedURL == url {
+                // Same URL reloaded: links may have changed (a new
+                // next episode), so scan again instead of keeping
+                // the stale determination.
+                scannedURL = nil
+                scanAttempts = 0
+            }
+        }
 
         if scannedURL != url {
+            // A failed extraction is retried a few times (links can
+            // appear late), but not on every tick.
+            if scanAttempts > 0, scanAttempts < 5,
+               Date().timeIntervalSince(lastScanAttemptAt) < 1 {
+                return
+            }
             await scan(page: page, item: item, currentURL: url)
             return
         }
@@ -1021,11 +1093,17 @@ final class NovelBrowserController: ObservableObject {
     private func scan(page: WebPage, item: LinkItem, currentURL url: URL) async {
         let store = NovelStore.shared
         // Only inspect the page already being displayed; never crawl ahead.
+        lastScanAttemptAt = Date()
         if let result = try? await page.webView.evaluateJavaScript(NovelLinkDetector.extractScript),
            let json = result as? String {
             links = NovelLinkDetector.classify(json: json, currentURL: url, store: store)
+            scanAttempts = 0
+        } else if scanAttempts < 4 {
+            scanAttempts += 1
+            return
         } else {
             links = NovelLinkSet(previous: nil, next: nil, tableOfContents: nil)
+            scanAttempts = 0
         }
         scannedURL = url
         currentURL = url
@@ -1065,14 +1143,20 @@ final class NovelBrowserController: ObservableObject {
         await applyStyleIfNeeded(page: page, force: true)
         if let restoreY = pendingRestoreY {
             pendingRestoreY = nil
+            reloadRestoreY = nil
             scrollToTopOnScan = false
             await restoreScroll(page: page, currentURL: url, y: restoreY)
+        } else if let reloadY = reloadRestoreY, links.isEpisodePage,
+                  page.webView.scrollView.contentOffset.y < 50, reloadY > 50 {
+            reloadRestoreY = nil
+            await restoreScroll(page: page, currentURL: url, y: reloadY)
         } else if scrollToTopOnScan {
             scrollToTopOnScan = false
             await scrollToTop(page: page, currentURL: url)
         } else if links.isEpisodePage {
             await restoreScrollIfNeeded(page: page, item: item, currentURL: url)
         }
+        reloadRestoreY = nil
         countdown = nil
         remainingSeconds = nil
     }
@@ -1204,8 +1288,15 @@ final class NovelBrowserController: ObservableObject {
         }
         if countdown == nil {
             countdown = Double(settings.autoSeconds)
+            lastTickAt = Date()
         }
-        countdown = (countdown ?? Double(settings.autoSeconds)) - 0.25
+        // Subtract real elapsed time, not a fixed 0.25s: each tick
+        // also spends time scanning/saving, so a fixed step would
+        // make the countdown run slower than the set seconds.
+        let now = Date()
+        let elapsed = lastTickAt.map { now.timeIntervalSince($0) } ?? 0.25
+        lastTickAt = now
+        countdown = (countdown ?? Double(settings.autoSeconds)) - min(max(elapsed, 0), 2)
         remainingSeconds = max(0, Int(ceil(countdown ?? 0)))
         if (countdown ?? 1) <= 0 {
             countdown = nil

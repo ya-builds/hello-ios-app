@@ -17,8 +17,14 @@ final class PomodoroViewModel: ObservableObject {
 
     func refresh() {
         settings = PomodoroStore.loadSettings()
+        let previous = state
         state = PomodoroStore.loadEffectiveState()
-        PomodoroStore.schedulePhaseEndNotification(for: state)
+        // Only reschedule when the state actually changed; this runs
+        // every second while the screen is open, and deleting and
+        // re-adding the notification each time can race its firing.
+        if state != previous {
+            PomodoroStore.schedulePhaseEndNotification(for: state)
+        }
     }
 
     func updateSettings(_ newSettings: PomodoroSettings) {
@@ -103,7 +109,9 @@ struct PomodoroView: View {
             backgroundHex: seasonalTheme.backgroundHex,
             photo: SurfacePhotoStore.loadSettings(.liveActivity)
                 ?? PhoneWidgetStore.loadSnapshot()?.defaults.liveActivityPhoto
-                ?? SurfacePhotoSettings()
+                ?? SurfacePhotoSettings(),
+            appLockDisplayRaw: AppLockStore.currentConfig()
+                .effectiveWidgetDisplay.rawValue
         )
     }
 
