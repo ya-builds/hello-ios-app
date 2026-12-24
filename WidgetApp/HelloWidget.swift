@@ -2492,7 +2492,7 @@ struct PomodoroLiveActivity: Widget {
         } dynamicIsland: { context in
             let pieces = PomodoroDynamicIslandPieces(state: context.state,
                                                      isStale: context.isStale)
-            DynamicIsland {
+            return DynamicIsland {
                 DynamicIslandExpandedRegion(.leading) { pieces.expandedLeading }
                 DynamicIslandExpandedRegion(.center) { pieces.expandedCenter }
                 DynamicIslandExpandedRegion(.trailing) { pieces.expandedTrailing }
@@ -2526,7 +2526,7 @@ struct StartedEntryLiveActivity: Widget {
                 entryID: context.attributes.entryID,
                 kind: context.attributes.kind,
                 isStale: context.isStale)
-            DynamicIsland {
+            return DynamicIsland {
                 DynamicIslandExpandedRegion(.leading) { pieces.expandedLeading }
                 DynamicIslandExpandedRegion(.center) { pieces.expandedCenter }
                 DynamicIslandExpandedRegion(.trailing) { pieces.expandedTrailing }
@@ -2553,7 +2553,7 @@ struct RemainingLiveActivity: Widget {
                 .widgetURL(URL(string: "mainichi-chotto://tag/%E3%81%99%E3%81%B9%E3%81%A6"))
         } dynamicIsland: { context in
             let pieces = RemainingDynamicIslandPieces(state: context.state)
-            DynamicIsland {
+            return DynamicIsland {
                 DynamicIslandExpandedRegion(.leading) { pieces.expandedLeading }
                 DynamicIslandExpandedRegion(.center) { pieces.expandedCenter }
                 DynamicIslandExpandedRegion(.trailing) { pieces.expandedTrailing }
