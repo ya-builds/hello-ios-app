@@ -211,16 +211,127 @@ struct RefreshPocketLinkIntent: AppIntent {
     }
 }
 
+enum PocketLinkTaskDeadline: String, AppEnum {
+    case none
+    case endOfDay
+    case time
+
+    static var typeDisplayRepresentation = TypeDisplayRepresentation(name: "期限")
+    static var caseDisplayRepresentations: [PocketLinkTaskDeadline: DisplayRepresentation] = [
+        .none: "なし",
+        .endOfDay: "その日の終わり",
+        .time: "その日の時刻"
+    ]
+
+    var kind: TaskDeadlineKind {
+        switch self {
+        case .none: return .none
+        case .endOfDay: return .endOfDay
+        case .time: return .time
+        }
+    }
+}
+
+enum PocketLinkTaskRepeat: String, AppEnum {
+    case once
+    case daily
+    case normalDays
+    case restDays
+    case weekdays
+    case weekends
+    case weekly
+    case monthly
+    case everyDays
+    case everyWeeks
+
+    static var typeDisplayRepresentation = TypeDisplayRepresentation(name: "繰り返し")
+    static var caseDisplayRepresentations: [PocketLinkTaskRepeat: DisplayRepresentation] = [
+        .once: "1回だけ",
+        .daily: "毎日",
+        .normalDays: "通常の日",
+        .restDays: "休みの日",
+        .weekdays: "平日（月〜金）",
+        .weekends: "土日",
+        .weekly: "曜日指定",
+        .monthly: "毎月",
+        .everyDays: "○日ごと",
+        .everyWeeks: "○週間ごと"
+    ]
+
+    var kind: TaskRepeatKind {
+        TaskRepeatKind(rawValue: rawValue) ?? .once
+    }
+}
+
 struct AddPocketLinkTaskIntent: AppIntent {
     static var title: LocalizedStringResource = "タスクを追加"
-    static var description = IntentDescription("毎日ちょっとずつの最初のタスクタグに、今日の1回だけのタスクを追加します。アプリを開かなくても追加できます。")
-    static var openAppWhenRun = false
+    static var description = IntentDescription("毎日ちょっとずつにタスクを追加します。普通のタスク追加と同じ項目をパラメータで指定できます。設定でショートカットからの追加を許可している場合だけ追加されます。")
+    // The app opens so the confirmation screen (the ordinary task
+    // editor) can be shown when that setting is on.
+    static var openAppWhenRun = true
 
     @Parameter(title: "タスク名", requestValueDialog: "何を追加しますか？")
     var taskName: String
 
+    @Parameter(title: "メモ")
+    var memo: String?
+
+    @Parameter(title: "目安（分）")
+    var estimateMinutes: Int?
+
+    @Parameter(title: "予定日（空なら今日）")
+    var scheduledDate: Date?
+
+    @Parameter(title: "タグ（空なら最初のタスクタグ）")
+    var tag: PocketLinkTagEntity?
+
+    @Parameter(title: "期限", default: .none)
+    var deadline: PocketLinkTaskDeadline
+
+    @Parameter(title: "期限の時刻（期限が「その日の時刻」のとき）")
+    var deadlineTime: Date?
+
+    @Parameter(title: "期限を過ぎたら自動で終了", default: false)
+    var autoExpire: Bool
+
+    @Parameter(title: "繰り返し", default: .once)
+    var repeatKind: PocketLinkTaskRepeat
+
+    @Parameter(title: "曜日（1=日曜〜7=土曜、曜日指定のとき）")
+    var weekdays: [Int]?
+
+    @Parameter(title: "毎月の日（毎月のとき）")
+    var monthDay: Int?
+
+    @Parameter(title: "間隔（○日ごと・○週間ごとのとき）")
+    var intervalValue: Int?
+
+    @Parameter(title: "終了日")
+    var endDate: Date?
+
+    @Parameter(title: "開始時間（空なら開始時間なし）")
+    var startTime: Date?
+
+    @Parameter(title: "未完了が残っていたら次回分を作らない", default: true)
+    var skipNextIfPending: Bool
+
     static var parameterSummary: some ParameterSummary {
-        Summary("\(\.$taskName)をタスクに追加する")
+        Summary("\(\.$taskName)をタスクに追加する") {
+            \.$memo
+            \.$estimateMinutes
+            \.$scheduledDate
+            \.$tag
+            \.$deadline
+            \.$deadlineTime
+            \.$autoExpire
+            \.$repeatKind
+            \.$weekdays
+            \.$monthDay
+            \.$intervalValue
+            \.$endDate
+            \.$startTime
+            \.$skipNextIfPending
+        }
     }
 
     func perform() async throws -> some IntentResult & ReturnsValue<Bool> & ProvidesDialog {
@@ -228,13 +339,64 @@ struct AddPocketLinkTaskIntent: AppIntent {
         guard !name.isEmpty else {
             return .result(value: false, dialog: "タスク名を入力してください。")
         }
-        switch TaskStore.addShortcutTask(title: name) {
+        guard TaskAddPermission.shortcutAllowed else {
+            return .result(
+                value: false,
+                dialog: "ショートカットからのタスク追加が許可されていません。毎日ちょっとずつの設定（動作タブ）で許可してください。"
+            )
+        }
+        var parameters = TaskAddParameters()
+        parameters.title = name
+        parameters.memo = memo ?? ""
+        parameters.estimateMinutes = estimateMinutes
+        parameters.scheduledDay = scheduledDate.map {
+            DayBoundary.current.logicalDate(for: $0)
+        }
+        parameters.tag = tag?.id
+        parameters.deadlineKind = deadline.kind
+        if let deadlineTime {
+            let parts = Calendar.current.dateComponents([.hour, .minute], from: deadlineTime)
+            parameters.deadlineHour = parts.hour
+            parameters.deadlineMinute = parts.minute
+        }
+        parameters.autoExpire = autoExpire
+        parameters.repeatKind = repeatKind.kind
+        parameters.weekdays = weekdays ?? []
+        parameters.monthDay = monthDay ?? 1
+        parameters.intervalValue = intervalValue ?? 1
+        parameters.endDay = endDate.map {
+            DayBoundary.current.logicalDate(for: $0)
+        }
+        if let startTime {
+            let parts = Calendar.current.dateComponents([.hour, .minute], from: startTime)
+            parameters.startHour = parts.hour
+            parameters.startMinute = parts.minute
+        }
+        parameters.skipNextIfPendingExists = skipNextIfPending
+
+        if TaskAddPermission.shortcutConfirmation {
+            // Hand the filled-in definition to the app, which shows
+            // the ordinary task editor as the confirmation screen.
+            guard let draft = TaskStore.draftDefinition(from: parameters) else {
+                return .result(value: false, dialog: "タスク名を入力してください。")
+            }
+            TaskAddPermission.storePendingConfirmation(draft)
+            NotificationCenter.default.post(
+                name: Notification.Name("pocketLink.pendingTaskConfirmation"),
+                object: nil
+            )
+            return .result(value: true, dialog: "確認画面を開きます。")
+        }
+        switch TaskStore.addTaskFromParameters(parameters) {
         case .added(let tag):
             PocketLinkIntentData.notifyStoredDataChanged()
-            return .result(value: true, dialog: "「\(name)」を\(tag)タグに追加しました。")
-        case .alreadyExists(let tag):
-            PocketLinkIntentData.notifyStoredDataChanged()
-            return .result(value: false, dialog: "「\(name)」はすでに\(tag)タグの今日のタスクにあります。")
+            let whereText = tag.isEmpty ? "タグなし" : "\(tag)タグ"
+            return .result(value: true, dialog: "「\(name)」を\(whereText)に追加しました。")
+        case .notAllowed:
+            return .result(
+                value: false,
+                dialog: "ショートカットからのタスク追加が許可されていません。毎日ちょっとずつの設定（動作タブ）で許可してください。"
+            )
         case nil:
             return .result(value: false, dialog: "タスク名を入力してください。")
         }

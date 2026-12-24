@@ -275,6 +275,10 @@ struct DayRecord: Codable, Equatable {
     /// missing means no photo. The photo data itself travels with
     /// a combined backup in `dailyNotePhotoDataByDayKey`.
     var dailyPhotoFileName: String? = nil
+    /// Tasks that ended as 期限切れ that day, kept apart from
+    /// completed and 「今日はやらない」. Optional so older records
+    /// and backups still decode.
+    var expiredCount: Int? = nil
 
     var hasDailyNote: Bool {
         !(memo ?? "").isEmpty || dailyPhotoFileName != nil
@@ -859,6 +863,16 @@ struct NotificationBackup: Codable {
     var backupMinute: Int? = nil
 }
 
+/// Link / Shortcut task-add permission settings. Exported with the
+/// settings, but imported only when the user checks the box on the
+/// import screen (default off).
+struct TaskAddPermissionBackup: Codable {
+    var linkAllowed: Bool
+    var linkConfirmation: Bool
+    var shortcutAllowed: Bool
+    var shortcutConfirmation: Bool
+}
+
 struct SettingsBackup: Codable {
     var displayMode: String
     var initialCategory: String
@@ -898,6 +912,8 @@ struct SettingsBackup: Codable {
     var behavior: BehaviorBackup?
     var tasks: TaskBackup?
     var notifications: NotificationBackup?
+    /// Optional so older backup files still decode.
+    var taskAddPermissions: TaskAddPermissionBackup? = nil
 }
 
 struct CombinedBackup: Codable {
@@ -950,6 +966,8 @@ struct ImportOptions {
     var records: ImportMode = .add
     var recordsConflict: ImportConflictMode = .keepCurrent
     var appearanceAndBehavior: Bool = true
+    /// Permission settings are imported only when checked here.
+    var taskAddPermissions: Bool = false
 }
 
 struct PendingBackup: Identifiable {
@@ -1068,6 +1086,14 @@ struct ContentView: View {
     @AppStorage("pocketLink.badgeCountMode") private var badgeCountModeRaw = "unopened"
     @AppStorage("pocketLink.siteSettingsSort") private var siteSettingsSortRaw = "name"
     @AppStorage("pocketLink.swipeSwapped") private var swipeSwapped = false
+    @AppStorage("pocketLink.taskAdd.linkAllowed") private var linkTaskAddAllowed = false
+    @AppStorage("pocketLink.taskAdd.linkConfirmation") private var linkTaskAddConfirmation = true
+    @AppStorage("pocketLink.taskAdd.shortcutAllowed") private var shortcutTaskAddAllowed = false
+    @AppStorage("pocketLink.taskAdd.shortcutConfirmation") private var shortcutTaskAddConfirmation = true
+    /// Task waiting on the confirmation screen (from a link or a
+    /// Shortcut), shown in the ordinary task editor.
+    @State private var pendingTaskConfirmation: TaskDefinition?
+    @State private var showingLinkAddNotAllowed = false
     @AppStorage("pocketLink.watchScope") private var watchScopeRaw = "all"
     @AppStorage("pocketLink.watchIncludeOptional") private var watchIncludeOptional = true
     @AppStorage("pocketLink.widgetTag") private var widgetTag = "すべて"
@@ -1301,7 +1327,7 @@ struct ContentView: View {
         var isSkipped: Bool {
             switch self {
             case .site(let item): return item.isSkippedToday
-            case .task(let card): return card.isSkipped
+            case .task(let card): return card.isSkipped || card.isExpired
             }
         }
     }
@@ -1433,7 +1459,7 @@ struct ContentView: View {
     }
 
     private var hiddenTodayCount: Int {
-        hiddenTodayItems.count + taskStore.visibleCards().filter { $0.isCompleted || $0.isSkipped }.count
+        hiddenTodayItems.count + taskStore.visibleCards().filter { $0.isCompleted || $0.isSkipped || $0.isExpired }.count
     }
 
     private func applyDoneDisplayMode(_ value: String) {
@@ -1518,7 +1544,7 @@ struct ContentView: View {
                 }
                 taskStore.reloadFromDefaults()
                 ensureDefaultTaskTag()
-                taskStore.generateOccurrences()
+                generateTaskOccurrences()
                 lastLogicalDay = DayBoundary.logicalDay(for: Date())
                 loadDayRecords()
                 pruneDailyNotePhotos()
@@ -1582,6 +1608,13 @@ struct ContentView: View {
                 refreshNotifications()
             }
             .onReceive(Timer.publish(every: 60, on: .main, in: .common).autoconnect()) { _ in
+                // Deadline expiry is checked every minute while the
+                // app is open; a started task that expires stops the
+                // Pomodoro timer (Live Activities reconcile in
+                // refreshNotifications).
+                if taskStore.expireOverdueTasks() {
+                    PomodoroStore.perform(action: "end")
+                }
                 let day = DayBoundary.logicalDay(for: Date())
                 guard day != lastLogicalDay else { return }
                 lastLogicalDay = day
@@ -1596,6 +1629,7 @@ struct ContentView: View {
                 refreshNotifications()
             }
             .onReceive(NotificationCenter.default.publisher(for: Notification.Name("pocketLink.pendingIntentAction"))) { _ in handlePendingIntentAction() }
+            .onReceive(NotificationCenter.default.publisher(for: Notification.Name("pocketLink.pendingTaskConfirmation"))) { _ in showPendingTaskConfirmation() }
             .onReceive(NotificationCenter.default.publisher(for: Notification.Name("pocketLink.openSettings"))) { _ in openSettingsFromNotification() }
             .onReceive(NotificationCenter.default.publisher(for: Notification.Name("pocketLink.openPomodoro"))) { _ in openPomodoroIfNeeded() }
             .onChange(of: doneDisplayModeRaw) { _, value in
@@ -1604,7 +1638,8 @@ struct ContentView: View {
             .onChange(of: scenePhase) { _, phase in
                 if phase == .active {
                     taskStore.reloadFromDefaults()
-                    taskStore.generateOccurrences()
+                    generateTaskOccurrences()
+                    showPendingTaskConfirmation()
                     lastLogicalDay = DayBoundary.logicalDay(for: Date())
                     updateBadge()
                     saveTodayRecord()
@@ -1976,6 +2011,27 @@ struct ContentView: View {
             }
             .preferredColorScheme(appearanceColorScheme)
         }
+        .sheet(item: $pendingTaskConfirmation) { definition in
+            TaskDefinitionEditView(
+                definition: definition,
+                taskTags: taskCategories,
+                initialTag: definition.tag,
+                onSave: { updated in
+                    saveTaskDefinition(updated)
+                },
+                isConfirmation: true
+            )
+            .preferredColorScheme(appearanceColorScheme)
+        }
+        .alert("タスクを追加できません", isPresented: $showingLinkAddNotAllowed) {
+            Button("やめる", role: .cancel) {}
+            Button("設定を開く") {
+                settingsTab = 1
+                showingSettings = true
+            }
+        } message: {
+            Text("リンクからのタスク追加が許可されていません。設定の動作タブで許可すると、リンクからタスクを追加できるようになります。")
+        }
         .sheet(item: $editingTaskDefinition) { definition in
             TaskDefinitionEditView(definition: definition, taskTags: taskCategories, initialTag: definition.tag, onSave: { updated in
                 saveTaskDefinition(updated)
@@ -1989,6 +2045,9 @@ struct ContentView: View {
                 taskStore.setExtraMemo(memo, for: card)
             }, onPause: {
                 pauseTask(card)
+            }, onPostpone: {
+                taskStore.postponeToTomorrow(card)
+                refreshNotifications()
             }, onEditDefinition: {
                 editingTaskOccurrence = nil
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
@@ -2389,7 +2448,7 @@ struct ContentView: View {
                        tag: card.definition.tag,
                        startedAt: card.occurrence.startedAt,
                        estimateMinutes: card.definition.estimateMinutes,
-                       startTimeText: card.definition.timeText)
+                       startTimeText: card.definition.hasStartTimeValue ? card.definition.timeText : nil)
         }
         let siteEntries = sortedSites.map { item in
             WatchEntry(id: "site-\(item.id.uuidString)",
@@ -2598,11 +2657,22 @@ struct ContentView: View {
                         isOptionalTodayScope: false, sortIndex: entries.count,
                         startedAt: card.occurrence.startedAt,
                         estimateMinutes: card.definition.estimateMinutes,
-                        startTimeText: card.definition.timeText))
+                        startTimeText: card.definition.hasStartTimeValue ? card.definition.timeText : nil))
                 }
             } else {
-                // Unfinished occurrences carry over to future days.
-                for card in taskStore.visibleCards().filter(\.isPending) {
+                // Unfinished occurrences carry over to future days,
+                // except auto-expire tasks past their deadline.
+                for card in taskStore.visibleCards().filter({ card in
+                    guard card.isPending else { return false }
+                    if card.definition.autoExpires,
+                       let deadline = card.definition.deadlineDate(
+                           effectiveDay: card.occurrence.effectiveDay,
+                           boundary: boundary),
+                       deadline <= boundary.actualStart(ofLogicalDay: logicalDay) {
+                        return false
+                    }
+                    return true
+                }) {
                     entries.append(PhoneWidgetEntry(
                         id: "task-\(card.id.uuidString)", kind: "task",
                         title: card.definition.text, memo: card.displayMemo,
@@ -2611,7 +2681,24 @@ struct ContentView: View {
                         isOptionalTodayScope: false, sortIndex: entries.count,
                         startedAt: card.occurrence.startedAt,
                         estimateMinutes: card.definition.estimateMinutes,
-                        startTimeText: card.definition.timeText))
+                        startTimeText: card.definition.hasStartTimeValue ? card.definition.timeText : nil))
+                }
+                // Occurrences postponed to this day.
+                for occurrence in taskStore.occurrences
+                where occurrence.status == .pending
+                    && occurrence.effectiveDay == logicalDay
+                    && !entries.contains(where: { $0.id == "task-\(occurrence.id.uuidString)" }) {
+                    guard let definition = taskStore.definitions.first(
+                        where: { $0.id == occurrence.definitionID }) else { continue }
+                    entries.append(PhoneWidgetEntry(
+                        id: "task-\(occurrence.id.uuidString)", kind: "task",
+                        title: definition.text, memo: definition.memo,
+                        tags: [definition.tag], isOptional: false,
+                        isTodayTarget: badgeTags.contains("すべて") || badgeTags.contains(definition.tag),
+                        isOptionalTodayScope: false, sortIndex: entries.count,
+                        startedAt: occurrence.startedAt,
+                        estimateMinutes: definition.estimateMinutes,
+                        startTimeText: definition.hasStartTimeValue ? definition.timeText : nil))
                 }
                 for definition in taskStore.definitions where definition.isEnabled
                     && TaskStore.isScheduled(definition, on: logicalDay) {
@@ -2629,7 +2716,7 @@ struct ContentView: View {
                             isOptionalTodayScope: false, sortIndex: entries.count,
                             startedAt: existing.startedAt,
                             estimateMinutes: definition.estimateMinutes,
-                            startTimeText: definition.timeText))
+                            startTimeText: definition.hasStartTimeValue ? definition.timeText : nil))
                     } else if (definition.skippedScheduledDays ?? []).contains(where: {
                                   Calendar.current.startOfDay(for: $0) == logicalDay
                               }) {
@@ -2648,7 +2735,7 @@ struct ContentView: View {
                             isTodayTarget: badgeTags.contains("すべて") || badgeTags.contains(definition.tag),
                             isOptionalTodayScope: false, sortIndex: entries.count,
                             estimateMinutes: definition.estimateMinutes,
-                            startTimeText: definition.timeText))
+                            startTimeText: definition.hasStartTimeValue ? definition.timeText : nil))
                     }
                 }
             }
@@ -2874,6 +2961,14 @@ struct ContentView: View {
 
     private func openWidgetURL(_ url: URL) {
         guard url.scheme == "mainichi-chotto" else { return }
+        if url.host == "add-task" {
+            handleAddTaskLink(url)
+            return
+        }
+        if url.host == "add-task-confirm" {
+            showPendingTaskConfirmation()
+            return
+        }
         if url.host == "pomodoro" {
             showingPomodoro = true
             return
@@ -2910,6 +3005,40 @@ struct ContentView: View {
             selectedTags = (tag != "すべて" && store.categories.contains(tag)) ? [tag] : []
         }
         applyPendingWidgetActions()
+    }
+
+    /// A `mainichi-chotto://add-task?title=...` link. Adding from a
+    /// link is permission-controlled in settings (default off);
+    /// with the confirmation screen on, the ordinary task editor
+    /// opens with the parameters filled in, otherwise the task is
+    /// added right away through the same addition as manual entry.
+    private func handleAddTaskLink(_ url: URL) {
+        guard let parameters = TaskAddParameters(url: url) else { return }
+        guard linkTaskAddAllowed else {
+            showingLinkAddNotAllowed = true
+            return
+        }
+        let definition = parameters.makeDefinition(
+            taskTagsInOrder: taskCategories)
+        browsingItem = nil
+        showingSettings = false
+        if linkTaskAddConfirmation {
+            pendingTaskConfirmation = definition
+        } else {
+            saveTaskDefinition(definition)
+            message = "「\(definition.text)」を追加しました。"
+        }
+    }
+
+    /// Shows a task handed over by a Shortcut for confirmation, if
+    /// one is waiting.
+    private func showPendingTaskConfirmation() {
+        guard let draft = TaskAddPermission.takePendingConfirmation() else {
+            return
+        }
+        browsingItem = nil
+        showingSettings = false
+        pendingTaskConfirmation = draft
     }
 
     /// Replenishes all local notifications within iOS's 64 pending-request
@@ -3034,6 +3163,15 @@ struct ContentView: View {
 
     private var selectedTaskTag: String? {
         selectedTags.first { taskStore.isTaskTag($0) }
+    }
+
+    /// Generates occurrences (expiring overdue auto-expire tasks
+    /// first); a started task that expired stops the Pomodoro
+    /// timer, and Live Activities reconcile via refreshNotifications.
+    private func generateTaskOccurrences() {
+        if taskStore.generateOccurrences() {
+            PomodoroStore.perform(action: "end")
+        }
     }
 
     private func saveTaskDefinition(_ definition: TaskDefinition) {
@@ -3506,6 +3644,37 @@ struct ContentView: View {
                 ), displayedComponents: .hourAndMinute)
                 Button { showingReminders = true } label: { Label("通知設定", systemImage: "bell") }
                 Button { showingPomodoro = true } label: { Label("ポモドーロ", systemImage: "timer") }
+            }
+            DisclosureGroup("タスク追加の許可", isExpanded: behaviorExpansion("taskAdd")) {
+                Toggle("リンクからタスクを追加", isOn: $linkTaskAddAllowed)
+                if linkTaskAddAllowed {
+                    Picker("リンク追加の確認画面", selection: $linkTaskAddConfirmation) {
+                        Text("確認画面あり").tag(true)
+                        Text("確認画面なし").tag(false)
+                    }
+                    .tint(.primary)
+                    Text(linkTaskAddConfirmation
+                         ? "リンクをタップすると、内容を確認・編集してから追加できます。"
+                         : "確認画面なしにすると、リンクをタップしただけでタスクが追加されます。知らないリンクでも追加されることがあります。")
+                        .font(.caption)
+                        .foregroundStyle(linkTaskAddConfirmation ? .secondary : .orange)
+                }
+                Toggle("ショートカットからタスクを追加", isOn: $shortcutTaskAddAllowed)
+                if shortcutTaskAddAllowed {
+                    Picker("ショートカット追加の確認画面", selection: $shortcutTaskAddConfirmation) {
+                        Text("確認画面あり").tag(true)
+                        Text("確認画面なし").tag(false)
+                    }
+                    .tint(.primary)
+                    Text(shortcutTaskAddConfirmation
+                         ? "ショートカットを実行すると、内容を確認・編集してから追加できます。"
+                         : "確認画面なしにすると、ショートカットを実行しただけでタスクが追加されます。")
+                        .font(.caption)
+                        .foregroundStyle(shortcutTaskAddConfirmation ? .secondary : .orange)
+                }
+                Text("どちらも最初はオフです。許可したときだけ、リンクやショートカットからタスクを追加できます。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             }
             DisclosureGroup("バッジ", isExpanded: behaviorExpansion("badge")) {
                 Picker("標準のバッジ対象", selection: $badgeTarget) {
@@ -5071,7 +5240,13 @@ struct ContentView: View {
                                         Label("削除", systemImage: "trash")
                                     }
                                 }
-                                .swipeActions(edge: .trailing) {
+                                .swipeActions(edge: .trailing, allowsFullSwipe: true) {
+                                    Button {
+                                        editingTaskDefinition = definition
+                                    } label: {
+                                        Label("編集", systemImage: "pencil")
+                                    }
+                                    .tint(.blue)
                                     Button(role: .destructive) {
                                         taskStore.deleteDefinition(definition)
                                         refreshNotifications()
@@ -5274,7 +5449,12 @@ struct ContentView: View {
         if let day = taskStore.nextScheduledDay(for: definition) {
             parts.append(day.formatted(.dateTime.year(.twoDigits).month(.twoDigits).day(.twoDigits)))
         }
-        parts.append(definition.timeText)
+        if definition.hasStartTimeValue {
+            parts.append(definition.timeText)
+        }
+        if let deadlineText = definition.deadlineText {
+            parts.append(deadlineText)
+        }
         if let estimate = definition.estimateMinutes {
             parts.append("目安\(estimate)分")
         }
@@ -5304,24 +5484,59 @@ struct ContentView: View {
         }
     }
 
+    /// Task-row swipe actions. A short swipe reveals two buttons;
+    /// a long (full) swipe runs the first one. Done side:
+    /// 「完了／明日にする」. Skip side: 「今日はやらない／この回を削除」
+    /// (deletion runs on tap only, with no confirmation or undo).
+    /// The buttons follow the swipe-swap setting.
     @ViewBuilder
     private func taskSwipeButton(_ card: TaskCardData, rightward: Bool) -> some View {
         let isDoneAction = rightward != swipeSwapped
-        Button {
-            performTaskSwipe(card, rightward: rightward)
-        } label: {
-            if isDoneAction {
-                Label(card.isCompleted ? "完了解除" : "完了", systemImage: card.isCompleted ? "arrow.uturn.backward" : "checkmark.circle")
-            } else {
+        if isDoneAction {
+            Button {
+                performTaskSwipe(card, rightward: rightward)
+            } label: {
+                if card.isCompleted {
+                    Label("完了解除", systemImage: "arrow.uturn.backward")
+                } else if card.isExpired {
+                    Label("期限切れ解除", systemImage: "arrow.uturn.backward")
+                } else {
+                    Label("完了", systemImage: "checkmark.circle")
+                }
+            }
+            .tint(card.isCompleted || card.isExpired ? .gray : .green)
+            if card.isPending {
+                Button {
+                    taskStore.postponeToTomorrow(card)
+                    refreshNotifications()
+                } label: {
+                    Label("明日にする", systemImage: "calendar.badge.plus")
+                }
+                .tint(.orange)
+            }
+        } else {
+            Button {
+                performTaskSwipe(card, rightward: rightward)
+            } label: {
                 Label(card.isSkipped ? "やらない解除" : "今日はやらない", systemImage: card.isSkipped ? "arrow.uturn.backward" : "moon.fill")
             }
+            .tint(.indigo)
+            Button(role: .destructive) {
+                taskStore.deleteOccurrence(card)
+                refreshNotifications()
+            } label: {
+                Label("この回を削除", systemImage: "trash")
+            }
         }
-        .tint(isDoneAction ? (card.isCompleted ? .gray : .green) : .indigo)
     }
 
     private func performTaskSwipe(_ card: TaskCardData, rightward: Bool) {
         if rightward != swipeSwapped {
-            if card.isCompleted { taskStore.reopen(card) } else { taskStore.complete(card) }
+            if card.isCompleted || card.isExpired {
+                taskStore.reopen(card)
+            } else {
+                taskStore.complete(card)
+            }
         } else {
             if card.isSkipped { taskStore.reopen(card) } else { taskStore.skip(card) }
         }
@@ -5340,14 +5555,29 @@ struct ContentView: View {
             }
         }
         Button {
-            if card.isCompleted { taskStore.reopen(card) } else { taskStore.complete(card) }
+            if card.isCompleted || card.isExpired {
+                taskStore.reopen(card)
+            } else {
+                taskStore.complete(card)
+            }
         } label: {
-            Label(card.isCompleted ? "完了解除" : "完了", systemImage: card.isCompleted ? "arrow.uturn.backward" : "checkmark.circle")
+            Label(card.isCompleted ? "完了解除"
+                  : (card.isExpired ? "期限切れ解除" : "完了"),
+                  systemImage: card.isCompleted || card.isExpired
+                      ? "arrow.uturn.backward" : "checkmark.circle")
         }
         Button {
             if card.isSkipped { taskStore.reopen(card) } else { taskStore.skip(card) }
         } label: {
             Label(card.isSkipped ? "やらない解除" : "今日はやらない", systemImage: card.isSkipped ? "arrow.uturn.backward" : "moon.fill")
+        }
+        if card.isPending {
+            Button {
+                taskStore.postponeToTomorrow(card)
+                refreshNotifications()
+            } label: {
+                Label("明日にする", systemImage: "calendar.badge.plus")
+            }
         }
         Button {
             editingTaskOccurrence = card
@@ -5556,6 +5786,10 @@ struct ContentView: View {
         siteSettingsSortRaw = "name"
         siteTimingFilterRaw = "all"
         swipeSwapped = false
+        linkTaskAddAllowed = false
+        linkTaskAddConfirmation = true
+        shortcutTaskAddAllowed = false
+        shortcutTaskAddConfirmation = true
         moveDoneToBottom = true
         hideDoneToday = false
         doneDisplayModeRaw = ""
@@ -5927,6 +6161,12 @@ struct ContentView: View {
                 backupDays: reminderStore.backupDays,
                 backupHour: reminderStore.backupHour,
                 backupMinute: reminderStore.backupMinute
+            ),
+            taskAddPermissions: TaskAddPermissionBackup(
+                linkAllowed: linkTaskAddAllowed,
+                linkConfirmation: linkTaskAddConfirmation,
+                shortcutAllowed: shortcutTaskAddAllowed,
+                shortcutConfirmation: shortcutTaskAddConfirmation
             )
         )
     }
@@ -6471,6 +6711,17 @@ struct ContentView: View {
             }
         }
 
+        // Task-add permission settings travel with the backup but
+        // are applied only when the user checked them on the import
+        // screen (default off).
+        if options.taskAddPermissions,
+           let permissions = settings?.taskAddPermissions {
+            linkTaskAddAllowed = permissions.linkAllowed
+            linkTaskAddConfirmation = permissions.linkConfirmation
+            shortcutTaskAddAllowed = permissions.shortcutAllowed
+            shortcutTaskAddConfirmation = permissions.shortcutConfirmation
+        }
+
         selectedTags = selectedTags.filter { store.categories.contains($0) }
         if selectedTags.contains(where: { !store.isShownInTagBar($0) }) {
             selectedTags = []
@@ -6904,17 +7155,40 @@ struct ContentView: View {
         let targets = badgeTargetItems
         let taskTargets = badgeTargetTaskCards
         let key = Self.dayKey(for: Date())
+        let logicalToday = DayBoundary.logicalDate(for: Date())
         let record = DayRecord(
             doneCount: targets.filter(\.isDoneToday).count + taskTargets.filter(\.isCompleted).count,
             targetCount: targets.count + taskTargets.count,
             hasSkipped: targets.contains(where: \.isSkippedToday) || taskTargets.contains(where: \.isSkipped),
             memo: dayRecords[key]?.memo,
             bonusCount: optionalTargetItems.filter(\.isDoneToday).count,
-            dailyPhotoFileName: dayRecords[key]?.dailyPhotoFileName
+            dailyPhotoFileName: dayRecords[key]?.dailyPhotoFileName,
+            expiredCount: taskStore.occurrences.filter {
+                $0.status == .expired && $0.effectiveDay == logicalToday
+            }.count
         )
-        guard dayRecords[key] != record else { return }
-        dayRecords[key] = record
-        persistDayRecords()
+        var changed = false
+        if dayRecords[key] != record {
+            dayRecords[key] = record
+            changed = true
+        }
+        // Expiry is often only noticed on a later launch, so the
+        // expired count of past days is recomputed from the
+        // occurrences themselves.
+        var expiredByDay: [String: Int] = [:]
+        for occurrence in taskStore.occurrences where occurrence.status == .expired {
+            expiredByDay[Self.dayKey(forLogicalDay: occurrence.effectiveDay), default: 0] += 1
+        }
+        for (dayKey, count) in expiredByDay where dayKey != key {
+            if var past = dayRecords[dayKey], past.expiredCount != count {
+                past.expiredCount = count
+                dayRecords[dayKey] = past
+                changed = true
+            }
+        }
+        if changed {
+            persistDayRecords()
+        }
     }
 
     private func prefetchOnWiFi() async {
@@ -7274,6 +7548,14 @@ struct ImportBackupView: View {
                         }
                     }
                 }
+                if backup.settings?.taskAddPermissions != nil {
+                    Section("タスク追加の許可") {
+                        Toggle("許可設定も読み込む", isOn: $options.taskAddPermissions)
+                        Text("リンクやショートカットからタスクを追加できる許可の設定です。チェックしたときだけ読み込みます。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
                 if hasAppearance {
                     Section("見た目・動作設定") {
                         if let text = preview.appearanceText {
@@ -7366,6 +7648,7 @@ struct ShareSheet: UIViewControllerRepresentable {
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("6.67", ["タスクに期限を追加しました。"]),
         ("6.66", ["通常の日と休みの日を設定できるようにしました。"]),
         ("6.65", ["今日の一言を追加しました。"]),
         ("6.64", ["Apple Watchとヘルスケア連携を見直しました。"]),
@@ -8404,11 +8687,12 @@ struct RecordCalendarView: View {
         let day = calendar.component(.day, from: selectedDate)
         let weekday = ["日", "月", "火", "水", "木", "金", "土"][calendar.component(.weekday, from: selectedDate) - 1]
         let dateText = "\(month)月\(day)日（\(weekday)）"
-        guard let record = record(for: selectedDate), record.targetCount > 0 || (record.bonusCount ?? 0) > 0 else {
+        guard let record = record(for: selectedDate), record.targetCount > 0 || (record.bonusCount ?? 0) > 0 || (record.expiredCount ?? 0) > 0 else {
             return "\(dateText)：記録なし"
         }
         var text = record.targetCount > 0 ? "\(dateText)：\(record.targetCount)件中\(record.doneCount)件済み" : "\(dateText)：対象なし"
         if record.hasSkipped { text += "・今日はやらないあり" }
+        if (record.expiredCount ?? 0) > 0 { text += "・期限切れ\(record.expiredCount ?? 0)件" }
         if (record.bonusCount ?? 0) > 0 { text += "・任意ボーナス\(record.bonusCount ?? 0)件" }
         return text
     }
@@ -8519,6 +8803,10 @@ struct RecordCalendarView: View {
         displayedWeekRecords.compactMap { $0 }.reduce(0) { $0 + ($1.bonusCount ?? 0) }
     }
 
+    private var weeklyExpiredCount: Int {
+        displayedWeekRecords.compactMap { $0 }.reduce(0) { $0 + ($1.expiredCount ?? 0) }
+    }
+
     private var weeklyPhrase: String {
         if weeklyStampCount >= 5 { return "今週はたくさん進んだね。" }
         if weeklyStampCount >= 1 { return "今週もちょっとずつ進んだね。" }
@@ -8550,6 +8838,9 @@ struct RecordCalendarView: View {
             HStack(spacing: 12) {
                 Label("スタンプ \(weeklyStampCount)こ", systemImage: "pawprint.fill")
                 Text("済み \(weeklyDoneCount)/\(weeklyTargetCount)件")
+                if weeklyExpiredCount > 0 {
+                    Text("期限切れ \(weeklyExpiredCount)件")
+                }
                 if weeklyBonusCount > 0 {
                     Text("任意ボーナス \(weeklyBonusCount)件")
                 }
