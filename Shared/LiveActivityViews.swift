@@ -680,91 +680,40 @@ extension RemainingLiveActivityAttributes.ContentState {
 /// and skip-today (footprints) buttons.
 struct RemainingLiveActivityTaskRows: View {
     var state: RemainingLiveActivityAttributes.ContentState
-    /// Foreground for the skip button: the computed Lock Screen
-    /// foreground there, and white in Dynamic Island.
     var skipForeground: Color
     var interactive: Bool = true
-
-    var body: some View {
-        if state.appLockDisplay == .show, !state.displayTasks.isEmpty {
-            VStack(spacing: 6) {
-                ForEach(Array(state.displayTasks.enumerated()),
-                        id: \.element.id) { index, task in
-                    HStack(spacing: 6) {
-                        Text(displayTitle(task: task, index: index))
-                            .font(.headline.weight(.semibold))
-                            .lineLimit(1)
-                            .truncationMode(.tail)
-                        Spacer(minLength: 4)
-                        if task.id.hasPrefix("task-"),
-                           !task.id.hasPrefix("task-future-") {
-                            actionButton(task: task, index: index,
-                                         action: task.startedAt == nil ? "start" : "pause")
-                            actionButton(task: task, index: index, action: "done")
-                            actionButton(task: task, index: index, action: "skip")
-                        }
-                    }
-                    .frame(height: 40)
-                }
-            }
-        }
-    }
-
-    private func displayTitle(task: RemainingLiveActivityTask, index: Int) -> String {
-        (state.showsTaskNames ?? true) ? task.title : "タスク\(index + 1)"
-    }
-
-    @ViewBuilder
-    private func actionButton(task: RemainingLiveActivityTask,
-                              index: Int, action: String) -> some View {
-        let isSkip = action == "skip"
-        let icon: String
-        let label: String
-        switch action {
-        case "start":
-            icon = "play.fill"
-            label = "\(displayTitle(task: task, index: index))を開始する"
-        case "pause":
-            icon = "pause.fill"
-            label = "\(displayTitle(task: task, index: index))を一時停止する"
-        case "done":
-            icon = "pawprint.fill"
-            label = "\(displayTitle(task: task, index: index))を済みにする"
-        default:
-            icon = "shoeprints.fill"
-            label = "\(displayTitle(task: task, index: index))を今日はやらない"
-        }
-        let content = Image(systemName: icon)
-            .font(.system(size: 19, weight: .bold))
-            .frame(width: 46, height: 40)
-            .background(
-                isSkip
-                    ? Color(hex: state.inkHex).opacity(0.16)
-                    : Color(hex: state.accentHex),
-                in: Capsule()
-            )
-            .overlay {
-                Capsule().stroke(Color.white.opacity(0.35), lineWidth: 1)
-            }
-            .contentShape(Capsule())
-            .foregroundStyle(isSkip ? skipForeground : Color.white)
-            .accessibilityLabel(label)
-        #if MAIN_APP
-        content
-        #else
-        Button(intent: RemainingTaskLiveActivityIntent(
-            entryID: task.id, action: action
-        )) { content }
-            .buttonStyle(.plain)
-        #endif
-    }
+    var body: some View { EmptyView() }
 }
 
 struct RemainingLiveActivityPomodoroButton: View {
     var state: RemainingLiveActivityAttributes.ContentState
     var interactive: Bool = true
+    /// Preview override; nil reads the real Pomodoro state.
     var previewShowsButton: Bool? = nil
-    var body: some View { EmptyView() }
+
+    private var nextAction: (action: String, title: String, icon: String)? {
+        if let previewShowsButton {
+            return previewShowsButton
+                ? ("startFocus", "ポモドーロ開始", "play.fill") : nil
+        }
+        switch PomodoroStore.loadState().effective().phase {
+        case .idle, .awaitingFocus:
+            return ("startFocus", "ポモドーロ開始", "play.fill")
+        case .awaitingBreak:
+            return ("startBreak", "休憩する", "cup.and.saucer.fill")
+        case .focus, .breakTime, .longBreak:
+            return nil
+        }
+    }
+
+    var body: some View {
+        if state.appLockDisplay == .show, let nextAction {
+            LiveActivityCapsuleButton(
+                title: nextAction.title, icon: nextAction.icon,
+                inkHex: state.inkHex, interactive: interactive, height: 36,
+                action: .pomodoro(nextAction.action))
+        }
+    }
 }
 
 /// Lock Screen content of the remaining-tasks Live Activity.
