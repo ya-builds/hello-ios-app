@@ -1,4 +1,3 @@
-#if false
 #if os(iOS)
 import AppIntents
 import SwiftUI
@@ -952,6 +951,4 @@ struct RemainingDynamicIslandPieces {
         }
     }
 }
-#endif
-
 #endif
