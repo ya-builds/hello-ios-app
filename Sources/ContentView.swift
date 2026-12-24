@@ -1555,7 +1555,7 @@ struct ContentView: View {
                     }
                     Text(memo.isEmpty ? "今日の一言＋写真を残す" : memo)
                         .font(.subheadline)
-                        .foregroundStyle(memo.isEmpty ? .secondary : .primary)
+                        .foregroundStyle(memo.isEmpty ? themePalette.secondary : themePalette.text)
                         .lineLimit(1)
                         .truncationMode(.tail)
                     Spacer(minLength: 0)
@@ -1565,7 +1565,7 @@ struct ContentView: View {
                 }
                 .padding(.horizontal, 10)
                 .padding(.vertical, 6)
-                .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 12))
+                .background(themePalette.card.opacity(0.94), in: RoundedRectangle(cornerRadius: 12))
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -1627,7 +1627,7 @@ struct ContentView: View {
                 }
                 .padding(.horizontal, 10)
                 .padding(.vertical, 4)
-                .background(Color.secondary.opacity(0.05), in: RoundedRectangle(cornerRadius: 12))
+                .background(themePalette.card.opacity(0.94), in: RoundedRectangle(cornerRadius: 12))
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -1653,6 +1653,7 @@ struct ContentView: View {
 
     var body: some View {
         presentations(mainView)
+            .environment(\.themePalette, themePalette)
             .dynamicTypeSize(effectiveDynamicTypeSize)
     }
 
@@ -2063,7 +2064,7 @@ struct ContentView: View {
                 ToolbarItemGroup(placement: .topBarTrailing) {
                     Menu {
                         Button { showingReminders = true } label: { Label("通知設定", systemImage: "bell") }
-                        Button { showingPomodoro = true } label: { Label { Text("ポモドーロ") } icon: { TomatoIcon(size: 20) } }
+                        Button { showingPomodoro = true } label: { Label("ポモドーロ", systemImage: "timer") }
                         Button { requestCheckAll() } label: { Label("すべて最新確認", systemImage: "arrow.clockwise") }
                             .disabled(!browserSession.checkingIDs.isEmpty)
                         Menu {
@@ -2392,6 +2393,10 @@ struct ContentView: View {
     }
 
     private var themeColor: Color { themeColor(for: themeColorRaw) }
+
+    private var themePalette: ThemePalette {
+        rewardPoints.resolvedTheme.palette(darkAppearance: isDarkAppearance)
+    }
 
     private func themeColor(for raw: String) -> Color {
         switch raw {
@@ -5451,10 +5456,16 @@ struct ContentView: View {
                         ? showUntaggedOnly
                         : (!showUntaggedOnly && (category == "すべて" ? selectedTags.isEmpty : selectedTags.contains(category)))
                     Text((isSelected ? "✓ " : "") + (initialCategory == category ? "★ " : "") + category + " " + String(count))
-                        .foregroundStyle(tagTint(category, selected: isSelected))
+                        .fontWeight(isSelected ? .semibold : .regular)
+                        .foregroundStyle(isSelected ? Color.white : themePalette.text)
                         .padding(.horizontal, 12)
                         .padding(.vertical, 7)
-                        .background(tagTint(category, selected: isSelected).opacity(isSelected ? 0.28 : 0.14), in: RoundedRectangle(cornerRadius: 8))
+                        .background(isSelected ? tagTint(category, selected: true)
+                                               : themePalette.card.opacity(0.94),
+                                    in: RoundedRectangle(cornerRadius: 8))
+                        .overlay(RoundedRectangle(cornerRadius: 8)
+                            .stroke(tagTint(category, selected: true).opacity(isSelected ? 0 : 0.55),
+                                    lineWidth: 1))
                         .contentShape(Rectangle())
                         .gesture(
                             LongPressGesture(minimumDuration: 0.45)
@@ -5507,10 +5518,10 @@ struct ContentView: View {
         Button { showingAddCategory = true } label: {
             Image(systemName: "plus")
                 .frame(width: 34, height: 34)
-                .background(Color.secondary.opacity(0.20), in: Circle())
+                .foregroundStyle(themePalette.text)
+                .background(themePalette.card.opacity(0.94), in: Circle())
         }
         .buttonStyle(.plain)
-        .tint(.primary)
         .accessibilityLabel("タグを追加")
         }
         .padding(.trailing)
@@ -5553,7 +5564,7 @@ struct ContentView: View {
                 .background(cardFrameReporter)
                 .listRowBackground(
                     RoundedRectangle(cornerRadius: 14)
-                        .fill((isDarkAppearance ? Color(red: 0.17, green: 0.16, blue: 0.21) : Color(red: 1.0, green: 0.98, blue: 0.93)).opacity(isDarkAppearance ? 0.92 : 0.90))
+                        .fill(themePalette.card.opacity(0.96))
                         .padding(.horizontal, 6)
                         .padding(.vertical, 3)
                 )
@@ -5614,7 +5625,7 @@ struct ContentView: View {
                 }
                 .listRowBackground(
                     RoundedRectangle(cornerRadius: 14)
-                        .fill((isDarkAppearance ? Color(red: 0.17, green: 0.16, blue: 0.21) : Color(red: 1.0, green: 0.98, blue: 0.93)).opacity(isDarkAppearance ? 0.92 : 0.90))
+                        .fill(themePalette.card.opacity(0.96))
                         .padding(.horizontal, 6)
                         .padding(.vertical, 3)
                 )
@@ -8040,6 +8051,7 @@ extension URL: @retroactive Identifiable { public var id: String { absoluteStrin
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("6.92", ["テーマの表示を見直しました。"]),
         ("6.91", ["設定画面を見直しました。"]),
         ("6.90", ["ウィジェットの文字サイズを設定できるようにしました。"]),
         ("6.89", ["カレンダーの操作を見直しました。"]),
@@ -9459,21 +9471,30 @@ struct ArchiveListView: View {
 }
 
 struct TagNamesText: View {
+    @Environment(\.themePalette) private var palette
     let tags: [String]
     let tagColors: [String: String]
     var body: some View {
         HStack(spacing: 4) {
             ForEach(tags, id: \.self) { tag in
                 Text("#" + tag)
-                    .foregroundStyle(TagColor(rawValue: tagColors[tag] ?? "")?.color ?? .teal)
+                    .foregroundStyle(tagColor(tag))
             }
         }
         .font(.caption)
         .lineLimit(1)
     }
+
+    private func tagColor(_ tag: String) -> Color {
+        let color = TagColor(rawValue: tagColors[tag] ?? "")
+        // Grey tags disappear on dark cards; lighten only those.
+        if palette.isDark, color == .gray { return Color(hex: "D1D1D6") }
+        return color?.color ?? .teal
+    }
 }
 
 struct LinkRow: View {
+    @Environment(\.themePalette) private var palette
     let item: LinkItem
     let isChecking: Bool
     let isSimple: Bool
@@ -9494,6 +9515,7 @@ struct LinkRow: View {
                 HStack(spacing: 5) {
                     Text((item.isLinkBroken == true ? "⚠️ " : "") + item.title)
                         .font(.body.weight(.semibold))
+                        .foregroundStyle(palette.text)
                         .lineLimit(2)
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .fixedSize(horizontal: false, vertical: true)
@@ -9510,7 +9532,7 @@ struct LinkRow: View {
                     if item.isPinned {
                         Image(systemName: "pin.fill")
                             .font(.caption)
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(palette.secondary)
                     }
                     if item.isOptionalSite {
                         Text("任意")
@@ -9523,25 +9545,25 @@ struct LinkRow: View {
                 }
                 if !item.tagNames.isEmpty { TagNamesText(tags: item.tagNames, tagColors: tagColors) }
                 if !isSimple {
-                    Text("確認: " + timingLabel).font(.caption2).foregroundStyle(.secondary)
+                    Text("確認: " + timingLabel).font(.caption2).foregroundStyle(palette.secondary)
                 }
             if let memo = item.memo, !memo.isEmpty {
                     Text(memo)
                         .font(.caption)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(palette.secondary)
                         .lineLimit(1)
                 }
                 if let timing = item.timingSummaryText {
                     Text(timing)
                         .font(.caption2)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(palette.secondary)
                         .lineLimit(1)
                 }
                 HStack(spacing: 2) {
                     Text(lastOpenedText(item.lastOpenedAt) + "・")
                         .lineLimit(1)
                     Text(lastCheckedText(item.lastCheckedAt))
-                        .foregroundStyle(isStale(item.lastCheckedAt) ? .orange : .secondary)
+                        .foregroundStyle(isStale(item.lastCheckedAt) ? .orange : palette.secondary)
                         .lineLimit(1)
                     if isSimple {
                         Text("・" + timingLabel)
@@ -9556,7 +9578,7 @@ struct LinkRow: View {
                     }
                 }
                 .font(.caption)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(palette.secondary)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .layoutPriority(1)
@@ -9601,7 +9623,7 @@ struct LinkRow: View {
             Image(systemName: "chevron.right")
                 .fixedSize()
                 .font(.caption.weight(.semibold))
-                .foregroundStyle(.tertiary)
+                .foregroundStyle(palette.secondary)
         }
         .contentShape(Rectangle())
         .padding(.vertical, isSimple ? 1 : 3)
@@ -9613,7 +9635,7 @@ struct LinkRow: View {
 }
 
 struct LinkCard: View {
-    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.themePalette) private var palette
     let item: LinkItem
     let isChecking: Bool
     let isSimple: Bool
@@ -9675,7 +9697,7 @@ struct LinkCard: View {
                 }
                 if item.isPinned {
                     Image(systemName: "pin.fill")
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(palette.secondary)
                 }
                 if item.isOptionalSite {
                     Text("任意")
@@ -9687,10 +9709,11 @@ struct LinkCard: View {
                 }
                 Image(systemName: "chevron.right")
                     .font(.caption.weight(.semibold))
-                    .foregroundStyle(.tertiary)
+                    .foregroundStyle(palette.secondary)
             }
             Text((item.isLinkBroken == true ? "⚠️ " : "") + item.title)
                 .font(.headline)
+                .foregroundStyle(palette.text)
                 .multilineTextAlignment(.leading)
                 .lineLimit(3)
             Spacer(minLength: 0)
@@ -9698,20 +9721,20 @@ struct LinkCard: View {
             if let memo = item.memo, !memo.isEmpty {
                 Text(memo)
                     .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(palette.secondary)
                     .lineLimit(1)
             }
             if let timing = item.timingSummaryText {
                 Text(timing)
                     .font(.caption2)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(palette.secondary)
                     .lineLimit(1)
             }
             HStack(spacing: 2) {
                 Text(lastOpenedText(item.lastOpenedAt) + "・")
                     .lineLimit(1)
                 Text(lastCheckedText(item.lastCheckedAt))
-                    .foregroundStyle(isStale(item.lastCheckedAt) ? .orange : .secondary)
+                    .foregroundStyle(isStale(item.lastCheckedAt) ? .orange : palette.secondary)
                     .lineLimit(1)
                 if let novelProgressText {
                     Spacer(minLength: 6)
@@ -9722,11 +9745,11 @@ struct LinkCard: View {
                 }
             }
             .font(.caption)
-            .foregroundStyle(.secondary)
+            .foregroundStyle(palette.secondary)
         }
         .frame(maxWidth: .infinity, minHeight: isSimple ? 92 : 132, alignment: .leading)
         .padding(14)
-        .background((colorScheme == .dark ? Color(red: 0.17, green: 0.16, blue: 0.21) : Color(red: 1.0, green: 0.98, blue: 0.93)).opacity(colorScheme == .dark ? 0.94 : 0.92), in: RoundedRectangle(cornerRadius: 18))
+        .background(palette.card.opacity(0.96), in: RoundedRectangle(cornerRadius: 18))
         .shadow(color: Color.brown.opacity(0.15), radius: 4, y: 2)
         .opacity(isChecking ? 0.55 : ((item.isDoneToday || item.isSkippedToday) ? 0.5 : 1))
         .overlay {

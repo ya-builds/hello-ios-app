@@ -26,10 +26,61 @@ struct SeasonalThemeDefinition: Codable, Equatable, Identifiable {
     /// Plain themes (no theme / solid colours) carry no decoration
     /// symbols, so every surface can skip decorations for them.
     var isPlain: Bool { decorationSymbols.isEmpty }
-    var isDarkPlain: Bool { ["plainBlack", "plainNavy", "plainDeepGreen"].contains(id) }
+    var isDarkPlain: Bool { ["plainBlack", "plainGray", "plainNavy", "plainDeepGreen"].contains(id) }
     /// Text colour on the theme background itself. `inkHex` stays
     /// dark for the white cards drawn on top of the background.
     var onBackgroundHex: String { isDarkPlain ? "FFFFFF" : inkHex }
+
+    /// Card colours derived from the theme, shared by the app and
+    /// the widget so cards never stay a fixed dark navy (or fixed
+    /// white) against a theme background they clash with.
+    /// `darkAppearance` is the system appearance; plain dark/grey
+    /// themes use dark cards either way, plain white always light,
+    /// "テーマなし" follows the appearance, and seasonal themes
+    /// use white cards in light mode and a darkened theme tint in
+    /// dark mode (matching their darkened background).
+    func cardPaletteHex(darkAppearance: Bool)
+        -> (background: String, text: String, secondary: String, isDark: Bool) {
+        switch id {
+        case SeasonalThemeCatalog.none.id:
+            return darkAppearance
+                ? ("1C1C1E", "FFFFFF", "D1D1D6", true)
+                : ("FFFFFF", "1C1C1E", "48484A", false)
+        case "plainWhite":
+            return ("F2F2F7", "1C1C1E", "48484A", false)
+        case "plainBlack":
+            return ("2C2C2E", "FFFFFF", "D1D1D6", true)
+        case "plainGray":
+            return ("48484A", "FFFFFF", "E5E5EA", true)
+        case "plainNavy":
+            return ("2E4E78", "FFFFFF", "D6E4F5", true)
+        case "plainDeepGreen":
+            return ("1F6B3E", "FFFFFF", "D8F0E0", true)
+        default:
+            if darkAppearance {
+                return (Self.mixHex(backgroundHex.last ?? accentHex,
+                                    toward: "000000", amount: 0.72),
+                        "FFFFFF", "EDEDED", true)
+            }
+            return ("FFFFFF", inkHex,
+                    Self.mixHex(inkHex, toward: "FFFFFF", amount: 0.22), false)
+        }
+    }
+
+    static func mixHex(_ hex: String, toward other: String, amount: Double) -> String {
+        func components(_ value: String) -> (Double, Double, Double) {
+            var number: UInt64 = 0
+            Scanner(string: value).scanHexInt64(&number)
+            return (Double((number >> 16) & 0xFF),
+                    Double((number >> 8) & 0xFF),
+                    Double(number & 0xFF))
+        }
+        let a = components(hex), b = components(other)
+        let mixed = [a.0, a.1, a.2].enumerated().map { index, value in
+            Int((value + ([b.0, b.1, b.2][index] - value) * amount).rounded())
+        }
+        return String(format: "%02X%02X%02X", mixed[0], mixed[1], mixed[2])
+    }
 
     var decorationHexes: [String] {
         if isPlain { return [] }

@@ -585,6 +585,7 @@ private func homeRows(entry: HelloWidgetEntry, config: ResolvedWidgetConfig) -> 
 struct HelloWidgetView: View {
     var entry: HelloWidgetEntry
     @Environment(\.widgetFamily) private var family
+    @Environment(\.colorScheme) private var colorScheme
 
     private var config: ResolvedWidgetConfig { resolveConfig(entry: entry, family: family) }
     private var theme: SeasonalThemeDefinition {
@@ -871,7 +872,7 @@ struct HelloWidgetView: View {
         .padding(.vertical, family == .systemLarge ? 7 : 3)
         .frame(height: family == .systemMedium || family == .systemLarge ? nil : 42)
         .frame(maxHeight: family == .systemMedium ? .infinity : nil)
-        .background(config.showRowBackground ? Color.white.opacity(0.88) : Color.clear,
+        .background(config.showRowBackground ? theme.cardColor(darkAppearance: colorScheme == .dark).opacity(0.96) : Color.clear,
                     in: RoundedRectangle(cornerRadius: 14))
     }
 
@@ -885,7 +886,7 @@ struct HelloWidgetView: View {
                 if !item.memo.isEmpty {
                     Text(item.memo)
                         .font(.caption)
-                        .foregroundStyle(rowTextColor.opacity(0.75))
+                        .foregroundStyle(config.showRowBackground ? theme.cardSecondaryColor(darkAppearance: colorScheme == .dark) : rowTextColor.opacity(0.85))
                         .lineLimit(1)
                 }
             }
@@ -913,7 +914,7 @@ struct HelloWidgetView: View {
         // Medium: rows stretch to fill the widget height evenly.
         .frame(height: family == .systemMedium || family == .systemLarge ? nil : 42)
         .frame(maxHeight: family == .systemMedium ? .infinity : nil)
-        .background(config.showRowBackground ? Color.white.opacity(0.88) : Color.clear,
+        .background(config.showRowBackground ? theme.cardColor(darkAppearance: colorScheme == .dark).opacity(0.96) : Color.clear,
                     in: RoundedRectangle(cornerRadius: 14))
     }
 
@@ -921,7 +922,7 @@ struct HelloWidgetView: View {
     /// the widget background, so follow that background's text color.
     private var rowTextColor: Color {
         if config.showRowBackground {
-            return Color(hex: theme.inkHex)
+            return theme.cardTextColor(darkAppearance: colorScheme == .dark)
         }
         if config.background == "simple" {
             return .primary
@@ -1333,6 +1334,17 @@ extension SeasonalThemeDefinition {
     var onBackgroundColor: Color {
         id == SeasonalThemeCatalog.none.id ? .primary : Color(hex: onBackgroundHex)
     }
+
+    /// Card colours from the shared theme palette, matching the app.
+    func cardColor(darkAppearance: Bool) -> Color {
+        Color(hex: cardPaletteHex(darkAppearance: darkAppearance).background)
+    }
+    func cardTextColor(darkAppearance: Bool) -> Color {
+        Color(hex: cardPaletteHex(darkAppearance: darkAppearance).text)
+    }
+    func cardSecondaryColor(darkAppearance: Bool) -> Color {
+        Color(hex: cardPaletteHex(darkAppearance: darkAppearance).secondary)
+    }
 }
 
 extension Color {
@@ -1468,6 +1480,7 @@ struct PomodoroWidgetProvider: AppIntentTimelineProvider {
 
 struct PomodoroWidgetView: View {
     @Environment(\.widgetFamily) private var family
+    @Environment(\.colorScheme) private var colorScheme
     var entry: PomodoroWidgetEntry
 
     private var state: PomodoroState { entry.state.effective(at: entry.date) }
@@ -1505,7 +1518,7 @@ struct PomodoroWidgetView: View {
         }
     }
 
-    private var inkColor: Color { Color(hex: theme.inkHex) }
+    private var inkColor: Color { theme.cardTextColor(darkAppearance: colorScheme == .dark) }
     private var isAccessory: Bool {
         family == .accessoryCircular || family == .accessoryRectangular || family == .accessoryInline
     }
@@ -1601,7 +1614,7 @@ struct PomodoroWidgetView: View {
                                         if state.completedFocusCount > 0 {
                                             Text("\(state.completedFocusCount)回")
                                                 .font(.caption.weight(.bold))
-                                                .foregroundStyle(inkColor.opacity(0.72))
+                                                .foregroundStyle(theme.cardSecondaryColor(darkAppearance: colorScheme == .dark))
                                         }
                                     }
                                     remainingView
@@ -1630,7 +1643,7 @@ struct PomodoroWidgetView: View {
                                     if state.completedFocusCount > 0 {
                                         Text("\(state.completedFocusCount)回")
                                             .font(.subheadline.weight(.bold))
-                                            .foregroundStyle(inkColor.opacity(0.72))
+                                            .foregroundStyle(theme.cardSecondaryColor(darkAppearance: colorScheme == .dark))
                                     }
                                 }
                                 remainingView
@@ -1641,7 +1654,7 @@ struct PomodoroWidgetView: View {
                     }
                 }
                 .padding(family == .systemSmall ? 10 : 12)
-                .background(Color.white.opacity(0.88), in: RoundedRectangle(cornerRadius: 18))
+                .background(theme.cardColor(darkAppearance: colorScheme == .dark).opacity(0.96), in: RoundedRectangle(cornerRadius: 18))
                 .overlay(RoundedRectangle(cornerRadius: 18).stroke(appColor.opacity(0.45), lineWidth: 1.5))
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
             }
@@ -1749,7 +1762,7 @@ struct PomodoroWidgetView: View {
             .foregroundStyle(Color.white)
             .frame(maxWidth: .infinity)
             .frame(height: compact ? 34 : 40)
-            .background(inkColor, in: Capsule())
+            .background(Color(hex: theme.accentHex), in: Capsule())
             .contentShape(Capsule())
         }
         .buttonStyle(.plain)
@@ -1837,6 +1850,7 @@ struct HealthStepsWidgetProvider: AppIntentTimelineProvider {
 
 struct HealthStepsWidgetView: View {
     @Environment(\.widgetFamily) private var family
+    @Environment(\.colorScheme) private var colorScheme
     var entry: HealthStepsWidgetEntry
 
     private var health: HealthStepsDisplaySnapshot? { entry.health }
@@ -1931,30 +1945,30 @@ struct HealthStepsWidgetView: View {
                 VStack(alignment: .leading, spacing: family == .systemSmall ? 5 : 7) {
                     Label(title, systemImage: "figure.walk")
                         .font(.subheadline.weight(.bold))
-                        .foregroundStyle(Color(hex: theme.inkHex))
+                        .foregroundStyle(theme.cardTextColor(darkAppearance: colorScheme == .dark))
                         .lineLimit(1)
                     Text(mainText)
                         .font(.system(size: family == .systemSmall ? 27 : 34,
                                       weight: .bold, design: .rounded))
-                        .foregroundStyle(Color(hex: theme.inkHex))
+                        .foregroundStyle(theme.cardTextColor(darkAppearance: colorScheme == .dark))
                         .lineLimit(1)
                         .minimumScaleFactor(0.65)
                     ProgressView(value: progress)
                         .tint(Color(hex: theme.accentHex))
                     Text(detailText)
                         .font(.caption.weight(.semibold))
-                        .foregroundStyle(Color(hex: theme.inkHex).opacity(0.78))
+                        .foregroundStyle(theme.cardSecondaryColor(darkAppearance: colorScheme == .dark))
                         .lineLimit(2)
                         .minimumScaleFactor(0.8)
                     if let health, health.enabled, entry.isCurrent {
                         Text("\(health.updatedAt.formatted(date: .omitted, time: .shortened))更新")
                             .font(.caption2)
-                            .foregroundStyle(Color(hex: theme.inkHex).opacity(0.62))
+                            .foregroundStyle(theme.cardSecondaryColor(darkAppearance: colorScheme == .dark))
                     }
                 }
                 .padding(family == .systemSmall ? 11 : 13)
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
-                .background(Color.white.opacity(0.88), in: RoundedRectangle(cornerRadius: 18))
+                .background(theme.cardColor(darkAppearance: colorScheme == .dark).opacity(0.96), in: RoundedRectangle(cornerRadius: 18))
                 .overlay(RoundedRectangle(cornerRadius: 18)
                     .stroke(Color(hex: theme.accentHex).opacity(0.45), lineWidth: 1.5))
             }
@@ -2072,6 +2086,7 @@ struct DailyNoteWidgetProvider: AppIntentTimelineProvider {
 
 struct DailyNoteWidgetView: View {
     @Environment(\.widgetFamily) private var family
+    @Environment(\.colorScheme) private var colorScheme
     var entry: DailyNoteWidgetEntry
 
     private var note: DailyNoteDisplaySnapshot? { entry.note }
@@ -2166,10 +2181,10 @@ struct DailyNoteWidgetView: View {
                     VStack(alignment: .leading, spacing: 6) {
                         Label("今日の一言", systemImage: "text.bubble")
                             .font(.subheadline.weight(.bold))
-                            .foregroundStyle(Color(hex: theme.inkHex))
+                            .foregroundStyle(theme.cardTextColor(darkAppearance: colorScheme == .dark))
                         Text(memoText)
                             .font(.title3.weight(.semibold))
-                            .foregroundStyle(Color(hex: theme.inkHex))
+                            .foregroundStyle(theme.cardTextColor(darkAppearance: colorScheme == .dark))
                             .lineLimit(4)
                             .minimumScaleFactor(0.8)
                         Spacer(minLength: 0)
@@ -2178,14 +2193,14 @@ struct DailyNoteWidgetView: View {
                 }
                 .padding(12)
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
-                .background(Color.white.opacity(0.88), in: RoundedRectangle(cornerRadius: 18))
+                .background(theme.cardColor(darkAppearance: colorScheme == .dark).opacity(0.96), in: RoundedRectangle(cornerRadius: 18))
                 .overlay(RoundedRectangle(cornerRadius: 18)
                     .stroke(Color(hex: theme.accentHex).opacity(0.45), lineWidth: 1.5))
             default:
                 VStack(alignment: .leading, spacing: 6) {
                     Label("今日の一言", systemImage: "text.bubble")
                         .font(.subheadline.weight(.bold))
-                        .foregroundStyle(Color(hex: theme.inkHex))
+                        .foregroundStyle(theme.cardTextColor(darkAppearance: colorScheme == .dark))
                         .lineLimit(1)
                     if let photoImage {
                         Image(uiImage: photoImage)
@@ -2198,14 +2213,14 @@ struct DailyNoteWidgetView: View {
                     }
                     Text(memoText)
                         .font(.headline.weight(.semibold))
-                        .foregroundStyle(Color(hex: theme.inkHex))
+                        .foregroundStyle(theme.cardTextColor(darkAppearance: colorScheme == .dark))
                         .lineLimit(photoImage == nil ? 5 : 2)
                         .minimumScaleFactor(0.8)
                     Spacer(minLength: 0)
                 }
                 .padding(11)
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
-                .background(Color.white.opacity(0.88), in: RoundedRectangle(cornerRadius: 18))
+                .background(theme.cardColor(darkAppearance: colorScheme == .dark).opacity(0.96), in: RoundedRectangle(cornerRadius: 18))
                 .overlay(RoundedRectangle(cornerRadius: 18)
                     .stroke(Color(hex: theme.accentHex).opacity(0.45), lineWidth: 1.5))
             }

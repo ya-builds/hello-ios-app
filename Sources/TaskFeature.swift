@@ -2141,6 +2141,7 @@ private struct TaskStatusMark: View {
 }
 
 struct TaskRow: View {
+    @Environment(\.themePalette) private var palette
     let card: TaskCardData
     var isSimple: Bool = false
     var tagColors: [String: String] = [:]
@@ -2166,6 +2167,7 @@ struct TaskRow: View {
                 HStack(spacing: 5) {
                     Text(card.definition.text)
                         .font(.body.weight(.semibold))
+                        .foregroundStyle(palette.text)
                         .strikethrough(card.isCompleted)
                         .lineLimit(2)
                         .frame(maxWidth: .infinity, alignment: .leading)
@@ -2177,19 +2179,19 @@ struct TaskRow: View {
                     TagNamesText(tags: card.definition.tag.isEmpty ? [] : [card.definition.tag], tagColors: tagColors)
                     Text(taskScheduleText(for: card))
                         .font(.caption)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(palette.secondary)
                         .lineLimit(1)
                 }
                 if !isSimple, !card.displayMemo.isEmpty {
                     Text(card.displayMemo)
                         .font(.caption)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(palette.secondary)
                         .lineLimit(1)
                 }
                 if let timing = taskTimingText(for: card) {
                     Text(timing)
                         .font(.caption2)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(palette.secondary)
                         .lineLimit(1)
                 }
             }
@@ -2224,7 +2226,7 @@ struct TaskRow: View {
             }
             Image(systemName: "chevron.right")
                 .font(.caption.weight(.semibold))
-                .foregroundStyle(.tertiary)
+                .foregroundStyle(palette.secondary)
         }
         .contentShape(Rectangle())
         .padding(.vertical, isSimple ? 1 : 3)
@@ -2233,7 +2235,7 @@ struct TaskRow: View {
 }
 
 struct TaskCard: View {
-    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.themePalette) private var palette
     let card: TaskCardData
     var tagColors: [String: String] = [:]
     var onStart: (() -> Void)? = nil
@@ -2276,7 +2278,7 @@ struct TaskCard: View {
                     .font(.caption)
                 Image(systemName: "chevron.right")
                     .font(.caption.weight(.semibold))
-                    .foregroundStyle(.tertiary)
+                    .foregroundStyle(palette.secondary)
             }
             if card.definition.photoFileName != nil {
                 TaskPhotoView(fileName: card.definition.photoFileName,
@@ -2284,6 +2286,7 @@ struct TaskCard: View {
             }
             Text(card.definition.text)
                 .font(.headline)
+                .foregroundStyle(palette.text)
                 .strikethrough(card.isCompleted)
                 .multilineTextAlignment(.leading)
                 .lineLimit(3)
@@ -2292,25 +2295,23 @@ struct TaskCard: View {
             if !card.displayMemo.isEmpty {
                 Text(card.displayMemo)
                     .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(palette.secondary)
                     .lineLimit(1)
             }
             Text(taskScheduleText(for: card))
                 .font(.caption)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(palette.secondary)
                 .lineLimit(1)
             if let timing = taskTimingText(for: card) {
                 Text(timing)
                     .font(.caption2)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(palette.secondary)
                     .lineLimit(1)
             }
         }
         .frame(maxWidth: .infinity, minHeight: 132, alignment: .leading)
         .padding(14)
-        .background((colorScheme == .dark
-                        ? Color(red: 0.17, green: 0.16, blue: 0.21)
-                        : Color(red: 1.0, green: 0.98, blue: 0.93)).opacity(colorScheme == .dark ? 0.94 : 0.92),
+        .background(palette.card.opacity(0.96),
                     in: RoundedRectangle(cornerRadius: 18))
         .shadow(color: Color.brown.opacity(0.15), radius: 4, y: 2)
         .opacity(card.isPending ? 1 : 0.5)

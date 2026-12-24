@@ -409,7 +409,7 @@ struct PhoneWidgetSettingsSection: View {
                                     .foregroundStyle(previewRowTextColor)
                                 if !entry.memo.isEmpty {
                                     Text(entry.memo).font(.caption)
-                                        .foregroundStyle(previewRowTextColor.opacity(0.75))
+                                        .foregroundStyle(showRowBackground ? theme.palette(darkAppearance: false).secondary : previewRowTextColor.opacity(0.85))
                                         .lineLimit(1)
                                 }
                             }
@@ -446,7 +446,7 @@ struct PhoneWidgetSettingsSection: View {
                         .padding(.vertical, 3)
                         // Match the medium widget's row height.
                         .frame(height: 42)
-                        .background(showRowBackground ? Color.white.opacity(0.88) : Color.clear,
+                        .background(showRowBackground ? theme.palette(darkAppearance: false).card.opacity(0.96) : Color.clear,
                                     in: RoundedRectangle(cornerRadius: 14))
                     }
                 }
@@ -474,7 +474,7 @@ struct PhoneWidgetSettingsSection: View {
 
     private var previewRowTextColor: Color {
         if showRowBackground {
-            return Color(hex: theme.inkHex)
+            return theme.palette(darkAppearance: false).text
         }
         if background == "simple" {
             return .primary

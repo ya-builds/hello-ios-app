@@ -212,6 +212,40 @@ extension SeasonalThemeDefinition {
     var onBackgroundColor: Color {
         id == SeasonalThemeCatalog.none.id ? .primary : Color(hex: onBackgroundHex)
     }
+
+    func palette(darkAppearance: Bool) -> ThemePalette {
+        let hex = cardPaletteHex(darkAppearance: darkAppearance)
+        return ThemePalette(card: Color(hex: hex.background),
+                            text: Color(hex: hex.text),
+                            secondary: Color(hex: hex.secondary),
+                            isDark: hex.isDark)
+    }
+}
+
+/// Card colours for the current theme. Injected once at the root
+/// so list rows, cards and the tag bar all follow the theme
+/// instead of each screen picking its own fixed colours.
+struct ThemePalette: Equatable {
+    var card: Color
+    var text: Color
+    var secondary: Color
+    var isDark: Bool
+
+    static let standard = ThemePalette(card: .white,
+                                       text: Color(hex: "1C1C1E"),
+                                       secondary: Color(hex: "48484A"),
+                                       isDark: false)
+}
+
+private struct ThemePaletteKey: EnvironmentKey {
+    static let defaultValue = ThemePalette.standard
+}
+
+extension EnvironmentValues {
+    var themePalette: ThemePalette {
+        get { self[ThemePaletteKey.self] }
+        set { self[ThemePaletteKey.self] = newValue }
+    }
 }
 
 extension Color {
@@ -289,13 +323,16 @@ struct SeasonalDecorationView: View {
                 : theme.decorationSymbols)
         let colors = theme.decorationHexes
         return Image(systemName: symbols[index % symbols.count])
-            .font(.system(size: 18 + CGFloat(index % 4) * 6, weight: .bold))
-            .foregroundStyle(Color(hex: colors[index % colors.count]).opacity(0.92))
+            .font(.system(size: 10 + CGFloat(index % 4) * 3, weight: .bold))
+            .foregroundStyle(Color(hex: colors[index % colors.count]).opacity(0.50))
             .shadow(color: (dark ? Color.black : Color.white).opacity(0.55),
                     radius: 2, x: 0, y: 1)
             .rotationEffect(.degrees(Double(index % 7) * 18 - 40))
+            // Keep decorations out of the header / tag-bar area at
+            // the top; cards and chips are opaque enough that the
+            // rest sits behind the content.
             .position(x: size.width * (0.04 + 0.92 * seed),
-                      y: size.height * (0.03 + 0.94 * seedY))
+                      y: size.height * (0.20 + 0.78 * seedY))
     }
 }
 
