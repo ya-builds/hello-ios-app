@@ -876,6 +876,13 @@ struct SettingsBackup: Codable {
     var badgeTargetsByWeekday: [String: String]?
     var swipeSwapped: Bool?
     var badgeWeekdaysByTag: [String: [Int]]?
+    /// Unified day selection per target tag. Optional so older backup
+    /// files still decode; missing means the weekday settings above
+    /// are used with their exact legacy meaning.
+    var badgeDaySelectionsByTag: [String: DaySelection]? = nil
+    /// Registered 通常の日／休みの日 periods. Optional so older backup
+    /// files still decode; missing means no registered periods.
+    var dayPeriodOverrides: [DayPeriodOverride]? = nil
     var badgeCountMode: String?
     var tagDisplayOrder: [String]?
     var tagColors: [String: String]?
@@ -1053,6 +1060,11 @@ struct ContentView: View {
     // Empty means "not migrated yet": the tag/weekday view is derived from the
     // legacy standard + weekday-override settings until first edited.
     @AppStorage("pocketLink.badgeWeekdaysByTag") private var badgeWeekdaysByTagRaw = ""
+    // Empty means no unified day selections yet: they are derived from
+    // the weekday settings above until first edited.
+    @AppStorage("pocketLink.badgeDaySelectionsByTag") private var badgeDaySelectionsByTagRaw = ""
+    /// Registered 通常の日／休みの日 periods (DayPeriodStore defaults).
+    @State private var dayPeriods: [DayPeriodOverride] = DayPeriodStore.load()
     @AppStorage("pocketLink.badgeCountMode") private var badgeCountModeRaw = "unopened"
     @AppStorage("pocketLink.siteSettingsSort") private var siteSettingsSortRaw = "name"
     @AppStorage("pocketLink.swipeSwapped") private var swipeSwapped = false
@@ -1676,6 +1688,12 @@ struct ContentView: View {
                 wasAllDone = isAllBadgeTargetsDone
                 refreshNotifications()
             }
+            .onChange(of: badgeDaySelectionsByTagRaw) { _, _ in
+                updateBadge()
+                saveTodayRecord()
+                wasAllDone = isAllBadgeTargetsDone
+                refreshNotifications()
+            }
             .onChange(of: badgeCountModeRaw) { _, _ in
                 updateBadge()
             }
@@ -1899,6 +1917,13 @@ struct ContentView: View {
                 saveDailyNote(logicalDay: logicalDay, memo: memo, photoData: photoData)
             }, onDeleteDailyNote: { logicalDay in
                 saveDailyNote(logicalDay: logicalDay, memo: "", photoData: nil)
+            }, dayPeriods: $dayPeriods, onDayPeriodsChanged: {
+                DayPeriodStore.save(dayPeriods)
+                taskStore.generateOccurrences()
+                updateBadge()
+                saveTodayRecord()
+                wasAllDone = isAllBadgeTargetsDone
+                refreshNotifications()
             })
             .preferredColorScheme(appearanceColorScheme)
         }
@@ -2553,8 +2578,7 @@ struct ContentView: View {
         var days: [PhoneWidgetDay] = []
         for offset in 0...7 {
             guard let logicalDay = calendar.date(byAdding: .day, value: offset, to: logicalToday) else { continue }
-            let weekday = calendar.component(.weekday, from: logicalDay)
-            let badgeTags = Set(badgeWeekdaysByTag.filter { $0.value.contains(weekday) }.keys)
+            let badgeTags = badgeTags(on: logicalDay)
             func inScope(_ item: LinkItem) -> Bool {
                 badgeTags.contains("すべて")
                     || (badgeTags.contains("なし") && item.tagNames.isEmpty)
@@ -2942,6 +2966,8 @@ struct ContentView: View {
         let context = RemainingNotificationContext(
             items: store.items,
             badgeWeekdaysByTag: badgeWeekdaysByTag,
+            badgeDaySelectionsByTag: badgeDaySelectionsByTag,
+            dayPeriodOverrides: dayPeriods,
             taskCards: taskStore.visibleCards(),
             taskDefinitions: taskStore.definitions,
             taskOccurrences: taskStore.occurrences,
@@ -3496,9 +3522,9 @@ struct ContentView: View {
                 }
                 .tint(.primary)
                 .pickerStyle(.menu)
-                Text(storedBadgeWeekdaysByTag == nil
-                     ? "バッジ件数と「今日は済み」の対象です。任意サイトは入りません。曜日ごとの対象はタグタブで設定できます。"
-                     : "タグタブで曜日ごとの対象を設定しているため、そちらが優先されます。標準に戻すにはタグタブで曜日設定をやめてください。")
+                Text(storedBadgeWeekdaysByTag == nil && storedBadgeDaySelectionsByTag == nil
+                     ? "バッジ件数と「今日は済み」の対象です。任意サイトは入りません。対象の日はタグタブで設定できます。"
+                     : "タグタブで対象の日を設定しているため、そちらが優先されます。標準に戻すにはタグタブで対象の日の設定をやめてください。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -3612,15 +3638,18 @@ struct ContentView: View {
                 saveTagDisplayOrder(order)
             }
             Button { showingAddCategory = true } label: { Label("タグを追加", systemImage: "plus") }
-            if storedBadgeWeekdaysByTag != nil {
-                Button(role: .destructive) { badgeWeekdaysByTagRaw = "" } label: {
-                    Label("曜日設定をやめて標準に戻す", systemImage: "arrow.uturn.backward")
+            if storedBadgeWeekdaysByTag != nil || storedBadgeDaySelectionsByTag != nil {
+                Button(role: .destructive) {
+                    badgeWeekdaysByTagRaw = ""
+                    badgeDaySelectionsByTagRaw = ""
+                } label: {
+                    Label("対象の日の設定をやめて標準に戻す", systemImage: "arrow.uturn.backward")
                 }
             }
         } header: {
             Text("タグとバッジ対象")
         } footer: {
-            Text("ドラッグで並び替えられます。順番はタグバーに反映されます。目のボタンで、一覧のタグ選択に出す／出さないを切り替えられます（出さないタグもここや編集画面では選べます）。下の曜日で、バッジと「今日は済み」の対象にする曜日を選べます。ここで設定すると、標準のバッジ対象より曜日ごとの設定が優先されます。任意サイトは入りません。「すべて」と「なし」は色と順序だけ変えられます。右の…からバッジ対象（毎日・すべてに合わせる）、名前変更・統合、通常／タスクの種類変更、色、削除、書き出し、最初に表示ができます。")
+            Text("ドラッグで並び替えられます。順番はタグバーに反映されます。目のボタンで、一覧のタグ選択に出す／出さないを切り替えられます（出さないタグもここや編集画面では選べます）。各タグの下で、バッジと「今日は済み」の対象にする日を選べます（毎日・通常の日・休みの日・平日・土日・曜日指定）。通常の日／休みの日は土日・祝日と記録カレンダーで登録した期間で決まり、平日・土日は曜日のみです。ここで設定すると、標準のバッジ対象よりこの設定が優先されます。任意サイトは入りません。右の…から対象の日（すべてに合わせるを含む）、名前変更・統合、通常／タスクの種類変更、色、削除、書き出し、最初に表示ができます。")
         }
     }
     .environment(\.editMode, .constant(.active))
@@ -3694,9 +3723,21 @@ struct ContentView: View {
                     .font(.caption).foregroundStyle(.secondary)
                 Menu {
                     Menu {
-                        Button { setBadgeWeekdays(tag: category, all: true) } label: { Label("毎日", systemImage: "calendar") }
+                        ForEach(DaySelectionKind.allCases) { kind in
+                            Button {
+                                var selection = badgeSelection(for: category)
+                                selection.kind = kind
+                                setBadgeSelection(tag: category, selection: selection)
+                            } label: {
+                                Label(kind.label,
+                                      systemImage: badgeSelection(for: category).kind == kind
+                                          ? "checkmark.circle.fill" : "circle")
+                            }
+                        }
+                        Divider()
                         Button { matchBadgeWeekdaysToAll(tag: category) } label: { Label("すべてに合わせる", systemImage: "calendar.badge.checkmark") }
-                    } label: { Label("バッジ対象", systemImage: "calendar") }
+                        Button { setBadgeWeekdays(tag: category, all: false) } label: { Label("対象にしない", systemImage: "calendar.badge.minus") }
+                    } label: { Label("対象の日", systemImage: "calendar") }
                     Divider()
                     Button {
                         store.setShownInTagBar(category, shown: true)
@@ -3764,12 +3805,50 @@ struct ContentView: View {
                 }
                 .tint(.primary)
             }
-            WeekdayToggleRowView(
-                tag: category,
-                weekdays: badgeWeekdaysByTag[category] ?? [],
-                tint: tagTint(category, selected: true),
-                onToggle: { weekday in toggleBadgeWeekday(tag: category, weekday: weekday) }
-            )
+            HStack(spacing: 8) {
+                Menu {
+                    ForEach(DaySelectionKind.allCases) { kind in
+                        Button {
+                            var selection = badgeSelection(for: category)
+                            selection.kind = kind
+                            setBadgeSelection(tag: category, selection: selection)
+                        } label: {
+                            Label(kind.label,
+                                  systemImage: badgeSelection(for: category).kind == kind
+                                      ? "checkmark.circle.fill" : "circle")
+                        }
+                    }
+                    Divider()
+                    Button { setBadgeWeekdays(tag: category, all: false) } label: {
+                        Label("対象にしない", systemImage: "calendar.badge.minus")
+                    }
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "calendar")
+                        Text(badgeSelection(for: category).kind == .weekly
+                             && badgeSelection(for: category).weekdays.isEmpty
+                             ? "対象にしない"
+                             : badgeSelection(for: category).label)
+                        Image(systemName: "chevron.up.chevron.down")
+                            .font(.caption2)
+                    }
+                    .font(.caption.weight(.semibold))
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 5)
+                    .background(Color.secondary.opacity(0.12), in: Capsule())
+                }
+                .tint(.primary)
+                .accessibilityLabel("\(category)の対象の日、\(badgeSelection(for: category).label)")
+                Spacer(minLength: 0)
+            }
+            if badgeSelection(for: category).kind == .weekly {
+                WeekdayToggleRowView(
+                    tag: category,
+                    weekdays: Set(badgeSelection(for: category).weekdays),
+                    tint: tagTint(category, selected: true),
+                    onToggle: { weekday in toggleBadgeWeekday(tag: category, weekday: weekday) }
+                )
+            }
         }
         .padding(.vertical, 2)
     }
@@ -5451,6 +5530,7 @@ struct ContentView: View {
         badgeTarget = "すべて"
         badgeTargetsByWeekdayRaw = "{}"
         badgeWeekdaysByTagRaw = ""
+        badgeDaySelectionsByTagRaw = ""
         tagDisplayOrderRaw = ""
         message = "登録サイトを初期状態に戻しました。済み記録やスタンプ、各サイトの記録は消していません。"
         Task { await updateWebsiteDataSize() }
@@ -5469,6 +5549,9 @@ struct ContentView: View {
         badgeTarget = "すべて"
         badgeTargetsByWeekdayRaw = "{}"
         badgeWeekdaysByTagRaw = ""
+        badgeDaySelectionsByTagRaw = ""
+        dayPeriods = []
+        DayPeriodStore.save(dayPeriods)
         badgeCountModeRaw = "unopened"
         siteSettingsSortRaw = "name"
         siteTimingFilterRaw = "all"
@@ -5781,6 +5864,8 @@ struct ContentView: View {
             badgeTargetsByWeekday: badgeTargetsByWeekday,
             swipeSwapped: swipeSwapped,
             badgeWeekdaysByTag: storedBadgeWeekdaysByTag,
+            badgeDaySelectionsByTag: storedBadgeDaySelectionsByTag,
+            dayPeriodOverrides: dayPeriods.isEmpty ? nil : dayPeriods,
             badgeCountMode: badgeCountModeRaw,
             tagDisplayOrder: tagDisplayOrder,
             tagColors: store.tagColors,
@@ -6060,6 +6145,16 @@ struct ContentView: View {
                     if let weekdays = settings.badgeWeekdaysByTag {
                         badgeWeekdaysByTag = Dictionary(uniqueKeysWithValues: weekdays.map { ($0.key, Set($0.value)) })
                     }
+                    if let selections = settings.badgeDaySelectionsByTag {
+                        badgeDaySelectionsByTag = selections
+                    } else {
+                        // Older backup: weekday settings keep their
+                        // exact legacy meaning via derivation.
+                        badgeDaySelectionsByTagRaw = ""
+                    }
+                    // Older backup: no registered periods.
+                    dayPeriods = settings.dayPeriodOverrides ?? []
+                    DayPeriodStore.save(dayPeriods)
                     if let kinds = settings.tasks?.tagKinds {
                         for category in store.categories {
                             taskStore.setKind(kinds[category] ?? .normal, for: category)
@@ -6087,6 +6182,21 @@ struct ContentView: View {
                             merged[tag] = Set(days)
                         }
                         badgeWeekdaysByTag = merged
+                    }
+                    if let selections = settings.badgeDaySelectionsByTag {
+                        var merged = badgeDaySelectionsByTag
+                        for (tag, selection) in selections where merged[tag] == nil {
+                            merged[tag] = selection
+                        }
+                        badgeDaySelectionsByTag = merged
+                    }
+                    if let importedPeriods = settings.dayPeriodOverrides {
+                        for period in importedPeriods
+                        where !dayPeriods.contains(where: { $0.id == period.id || $0.overlaps(period) }) {
+                            dayPeriods.append(period)
+                        }
+                        dayPeriods.sort { $0.startDayKey < $1.startDayKey }
+                        DayPeriodStore.save(dayPeriods)
                     }
                     if let kinds = settings.tasks?.tagKinds {
                         for (tag, kind) in kinds where kind == .task {
@@ -6369,6 +6479,7 @@ struct ContentView: View {
         if !store.isShownInTagBar(initialCategory) { initialCategory = "すべて" }
         previousDoneIDs = Set(store.items.filter(\.isDoneToday).map(\.id))
         previousCompletedTaskIDs = Set(taskStore.occurrences.filter { $0.status == .completed }.map(\.id))
+        taskStore.generateOccurrences()
         updateBadge()
         refreshUnlockNotice()
         refreshNotifications()
@@ -6521,28 +6632,86 @@ struct ContentView: View {
         }
     }
 
+    /// Stored unified day selections. Nil until the user first edits
+    /// a target tag's day selection; until then selections are derived
+    /// from the weekday settings with their exact legacy meaning
+    /// (Mon-Fri stays 平日 including holidays, and so on).
+    private var storedBadgeDaySelectionsByTag: [String: DaySelection]? {
+        guard !badgeDaySelectionsByTagRaw.isEmpty,
+              let data = badgeDaySelectionsByTagRaw.data(using: .utf8),
+              let decoded = try? JSONDecoder().decode([String: DaySelection].self, from: data) else {
+            return nil
+        }
+        return decoded
+    }
+
+    private var badgeDaySelectionsByTag: [String: DaySelection] {
+        get {
+            if let stored = storedBadgeDaySelectionsByTag {
+                return stored
+            }
+            return badgeWeekdaysByTag.mapValues { DaySelection(legacyWeekdays: $0) }
+        }
+        nonmutating set {
+            if let data = try? JSONEncoder().encode(newValue),
+               let text = String(data: data, encoding: .utf8) {
+                badgeDaySelectionsByTagRaw = text
+            }
+            // Keep the legacy weekday view in step so older backups
+            // and readers still see approximately the same targets.
+            badgeWeekdaysByTag = newValue.mapValues { $0.legacyWeekdays }
+        }
+    }
+
+    private func badgeSelection(for tag: String) -> DaySelection {
+        badgeDaySelectionsByTag[tag] ?? DaySelection(kind: .weekly, weekdays: [])
+    }
+
+    private func setBadgeSelection(tag: String, selection: DaySelection) {
+        var dict = badgeDaySelectionsByTag
+        dict[tag] = selection
+        badgeDaySelectionsByTag = dict
+    }
+
     private func toggleBadgeWeekday(tag: String, weekday: Int) {
-        var dict = badgeWeekdaysByTag
-        var days = dict[tag] ?? []
+        var selection = badgeSelection(for: tag)
+        var days = Set(selection.weekdays)
+        if selection.kind != .weekly {
+            days = selection.legacyWeekdays
+        }
         if days.contains(weekday) { days.remove(weekday) } else { days.insert(weekday) }
-        dict[tag] = days
-        badgeWeekdaysByTag = dict
+        selection = DaySelection(kind: .weekly, weekdays: Array(days))
+        setBadgeSelection(tag: tag, selection: selection)
     }
 
     private func setBadgeWeekdays(tag: String, all: Bool) {
-        var dict = badgeWeekdaysByTag
-        dict[tag] = all ? Set(1...7) : []
-        badgeWeekdaysByTag = dict
+        setBadgeSelection(tag: tag,
+                          selection: all ? DaySelection(kind: .daily)
+                                         : DaySelection(kind: .weekly, weekdays: []))
     }
 
     private func matchBadgeWeekdaysToAll(tag: String) {
         guard tag != "すべて" else { return }
-        var dict = badgeWeekdaysByTag
-        dict[tag] = dict["すべて"] ?? []
-        badgeWeekdaysByTag = dict
+        setBadgeSelection(tag: tag, selection: badgeSelection(for: "すべて"))
+    }
+
+    /// Tags counting as targets on `day` under the unified day
+    /// selections and registered periods.
+    private func badgeTags(on day: Date) -> Set<String> {
+        Set(badgeDaySelectionsByTag.filter {
+            $0.value.matches(day, overrides: dayPeriods)
+        }.keys)
     }
 
     private func renameBadgeWeekdayTag(_ old: String, to new: String) {
+        if storedBadgeDaySelectionsByTag != nil {
+            var selections = badgeDaySelectionsByTag
+            if let selection = selections.removeValue(forKey: old), selections[new] == nil {
+                selections[new] = selection
+            }
+            badgeDaySelectionsByTag = selections
+            return
+        }
         guard storedBadgeWeekdaysByTag != nil else { return }
         var dict = badgeWeekdaysByTag
         if let days = dict.removeValue(forKey: old) {
@@ -6555,6 +6724,12 @@ struct ContentView: View {
         var legacy = badgeTargetsByWeekday
         legacy = legacy.filter { $0.value != tag }
         badgeTargetsByWeekday = legacy
+        if storedBadgeDaySelectionsByTag != nil {
+            var selections = badgeDaySelectionsByTag
+            selections.removeValue(forKey: tag)
+            badgeDaySelectionsByTag = selections
+            return
+        }
         guard storedBadgeWeekdaysByTag != nil else { return }
         var dict = badgeWeekdaysByTag
         dict.removeValue(forKey: tag)
@@ -6562,8 +6737,7 @@ struct ContentView: View {
     }
 
     private var todayBadgeTags: Set<String> {
-        let weekday = DayBoundary.weekday(for: Date())
-        return Set(badgeWeekdaysByTag.filter { $0.value.contains(weekday) }.keys)
+        badgeTags(on: DayBoundary.logicalDate(for: Date()))
     }
 
     private func isInTodayBadgeScope(_ item: LinkItem) -> Bool {
@@ -7192,6 +7366,7 @@ struct ShareSheet: UIViewControllerRepresentable {
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("6.66", ["通常の日と休みの日を設定できるようにしました。"]),
         ("6.65", ["今日の一言を追加しました。"]),
         ("6.64", ["Apple Watchとヘルスケア連携を見直しました。"]),
         ("6.63", ["設定画面を見直しました。"]),
@@ -8009,6 +8184,9 @@ struct RecordCalendarView: View {
     /// current compressed photo data (nil = no photo).
     var onSaveDailyNote: (Date, String, Data?) -> Void = { _, _, _ in }
     var onDeleteDailyNote: (Date) -> Void = { _ in }
+    /// Registered 通常の日／休みの日 periods, edited here for now.
+    @Binding var dayPeriods: [DayPeriodOverride]
+    var onDayPeriodsChanged: () -> Void = {}
     @State private var displayedMonth: Date = Calendar.current.date(from: Calendar.current.dateComponents([.year, .month], from: DayBoundary.logicalDate(for: Date()))) ?? Date()
     @State private var selectedDate: Date = DayBoundary.logicalDate(for: Date())
     @State private var weekOffset = 0
@@ -8279,7 +8457,10 @@ struct RecordCalendarView: View {
             }
             .padding(12)
         }
-        .frame(height: 148)
+        // With the character background off there is no room scene to
+        // show, so shrink to just the stamp line instead of leaving
+        // a 148pt empty box above it.
+        .frame(height: showsCharacterBackground ? 148 : nil)
         .shadow(color: Color.brown.opacity(0.18), radius: 6, y: 2)
     }
 
@@ -8484,6 +8665,9 @@ struct RecordCalendarView: View {
                 Text(selectedText)
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
+                DayPeriodSection(periods: $dayPeriods,
+                                 themeColor: themeColor,
+                                 onChange: onDayPeriodsChanged)
                 selectedDailyNote
                 collectionCards
                 if !hiddenTodayItems.isEmpty {

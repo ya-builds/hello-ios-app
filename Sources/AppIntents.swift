@@ -19,7 +19,20 @@ private enum PocketLinkIntentData {
     /// included, optional sites excluded by the caller).
     static var todayTargetTags: Set<String> {
         let defaults = UserDefaults.standard
+        let logicalToday = DayBoundary.logicalDate(for: Date())
         let weekday = DayBoundary.weekday(for: Date())
+        // Unified day selections (毎日／通常の日／休みの日／平日／土日／
+        // 曜日指定) with the registered periods.
+        if let raw = defaults.string(forKey: "pocketLink.badgeDaySelectionsByTag"),
+           !raw.isEmpty,
+           let data = raw.data(using: .utf8),
+           let decoded = try? JSONDecoder().decode([String: DaySelection].self, from: data),
+           !decoded.isEmpty {
+            let overrides = DayPeriodStore.load(defaults: defaults)
+            return Set(decoded.filter {
+                $0.value.matches(logicalToday, overrides: overrides)
+            }.keys)
+        }
         if let raw = defaults.string(forKey: "pocketLink.badgeWeekdaysByTag"),
            !raw.isEmpty,
            let data = raw.data(using: .utf8),

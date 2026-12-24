@@ -1,0 +1,311 @@
+import Foundation
+
+/// Whether a calendar day counts as an ordinary day or a day off.
+/// Without a registered period, Saturdays, Sundays and Japanese
+/// national holidays are days off; other weekdays are ordinary days.
+enum DayKind: String, Codable, CaseIterable, Identifiable, Equatable {
+    case normal
+    case rest
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .normal: return "通常の日"
+        case .rest: return "休みの日"
+        }
+    }
+}
+
+/// A user-registered span of days forced to one `DayKind`, e.g. the
+/// year-end break. Dates are stored as local "yyyy-MM-dd" keys so the
+/// span never shifts with time zones or the logical-day boundary.
+struct DayPeriodOverride: Identifiable, Codable, Equatable {
+    var id: UUID
+    var startDayKey: String
+    var endDayKey: String
+    var kind: DayKind
+
+    init(id: UUID = UUID(), startDay: Date, endDay: Date, kind: DayKind) {
+        self.id = id
+        let start = Calendar.current.startOfDay(for: startDay)
+        let end = Calendar.current.startOfDay(for: endDay)
+        self.startDayKey = DayTypeCalendar.dayKey(for: min(start, end))
+        self.endDayKey = DayTypeCalendar.dayKey(for: max(start, end))
+        self.kind = kind
+    }
+
+    init(id: UUID, startDayKey: String, endDayKey: String, kind: DayKind) {
+        self.id = id
+        self.startDayKey = min(startDayKey, endDayKey)
+        self.endDayKey = max(startDayKey, endDayKey)
+        self.kind = kind
+    }
+
+    var startDay: Date? { DayTypeCalendar.date(forDayKey: startDayKey) }
+    var endDay: Date? { DayTypeCalendar.date(forDayKey: endDayKey) }
+
+    func contains(dayKey: String) -> Bool {
+        startDayKey <= dayKey && dayKey <= endDayKey
+    }
+
+    func overlaps(_ other: DayPeriodOverride) -> Bool {
+        startDayKey <= other.endDayKey && other.startDayKey <= endDayKey
+    }
+}
+
+/// The unified way of choosing which days something applies to, shared
+/// by badge/target tags and task repeats: every day, ordinary days,
+/// days off, weekdays (Mon-Fri, holidays included), weekends
+/// (Sat/Sun), or specific weekdays.
+enum DaySelectionKind: String, Codable, CaseIterable, Identifiable, Equatable {
+    case daily
+    case normalDays
+    case restDays
+    case weekdays
+    case weekends
+    case weekly
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .daily: return "毎日"
+        case .normalDays: return "通常の日"
+        case .restDays: return "休みの日"
+        case .weekdays: return "平日"
+        case .weekends: return "土日"
+        case .weekly: return "曜日指定"
+        }
+    }
+}
+
+struct DaySelection: Codable, Equatable {
+    var kind: DaySelectionKind
+    /// Calendar weekday values (1 = Sunday ... 7 = Saturday), only
+    /// used by `.weekly`. Kept for the other kinds so switching back
+    /// to 曜日指定 restores the previous choice.
+    var weekdays: [Int]
+
+    init(kind: DaySelectionKind, weekdays: [Int] = []) {
+        self.kind = kind
+        self.weekdays = Array(Set(weekdays.filter { (1...7).contains($0) })).sorted()
+    }
+
+    /// The selection equivalent to an existing weekday set, so settings
+    /// saved before day selections existed keep their exact meaning:
+    /// Mon-Fri stays 平日 (holidays included), Sat/Sun stays 土日, and
+    /// anything else stays 曜日指定 with the same weekdays.
+    init(legacyWeekdays weekdays: Set<Int>) {
+        let days = weekdays.filter { (1...7).contains($0) }
+        switch days {
+        case Set(1...7):
+            self.init(kind: .daily, weekdays: Array(days))
+        case Set(2...6):
+            self.init(kind: .weekdays, weekdays: Array(days))
+        case Set([1, 7]):
+            self.init(kind: .weekends, weekdays: Array(days))
+        default:
+            self.init(kind: .weekly, weekdays: Array(days))
+        }
+    }
+
+    var label: String {
+        guard kind == .weekly else { return kind.label }
+        let names = weekdays.sorted().map { ["日", "月", "火", "水", "木", "金", "土"][$0 - 1] }
+        return names.isEmpty ? "曜日指定" : names.joined(separator: "・")
+    }
+
+    /// Weekdays this selection covers on a plain week, used to keep the
+    /// legacy weekday settings in step for older backups/readers.
+    /// 通常の日 / 休みの日 have no fixed weekdays; Mon-Fri / Sat-Sun is
+    /// the closest legacy approximation.
+    var legacyWeekdays: Set<Int> {
+        switch kind {
+        case .daily: return Set(1...7)
+        case .normalDays, .weekdays: return Set(2...6)
+        case .restDays, .weekends: return Set([1, 7])
+        case .weekly: return Set(weekdays)
+        }
+    }
+
+    func matches(_ day: Date, overrides: [DayPeriodOverride]) -> Bool {
+        let calendar = Calendar.current
+        let weekday = calendar.component(.weekday, from: day)
+        switch kind {
+        case .daily:
+            return true
+        case .normalDays:
+            return DayTypeCalendar.kind(for: day, overrides: overrides) == .normal
+        case .restDays:
+            return DayTypeCalendar.kind(for: day, overrides: overrides) == .rest
+        case .weekdays:
+            return (2...6).contains(weekday)
+        case .weekends:
+            return weekday == 1 || weekday == 7
+        case .weekly:
+            return weekdays.contains(weekday)
+        }
+    }
+}
+
+/// Storage for the registered day periods. The main app owns editing;
+/// task scheduling and App Intents read the same defaults key.
+enum DayPeriodStore {
+    static let defaultsKey = "pocketLink.dayPeriodOverrides"
+
+    static func load(defaults: UserDefaults = .standard) -> [DayPeriodOverride] {
+        guard let data = defaults.data(forKey: defaultsKey),
+              let decoded = try? JSONDecoder().decode([DayPeriodOverride].self, from: data) else {
+            return []
+        }
+        return decoded.sorted { $0.startDayKey < $1.startDayKey }
+    }
+
+    static func save(_ periods: [DayPeriodOverride], defaults: UserDefaults = .standard) {
+        let sorted = periods.sorted { $0.startDayKey < $1.startDayKey }
+        if let data = try? JSONEncoder().encode(sorted) {
+            defaults.set(data, forKey: defaultsKey)
+        }
+    }
+}
+
+/// Offline Japanese national-holiday calculation (国民の祝日), including
+/// 振替休日 and 国民の休日. Follows the current law; the one-off
+/// 2019 imperial-transition holidays and the 2020/2021 Olympic shifts
+/// are included so past calendar months also read correctly.
+enum DayTypeCalendar {
+    static func dayKey(for day: Date) -> String {
+        let components = Calendar.current.dateComponents([.year, .month, .day], from: day)
+        return String(format: "%04d-%02d-%02d",
+                      components.year ?? 0, components.month ?? 0, components.day ?? 0)
+    }
+
+    static func date(forDayKey key: String) -> Date? {
+        let parts = key.split(separator: "-").compactMap { Int($0) }
+        guard parts.count == 3 else { return nil }
+        return Calendar.current.date(from: DateComponents(year: parts[0], month: parts[1], day: parts[2]))
+    }
+
+    /// The effective kind of a day: a registered period wins, then
+    /// Saturdays, Sundays and national holidays are days off.
+    static func kind(for day: Date, overrides: [DayPeriodOverride]) -> DayKind {
+        let key = dayKey(for: day)
+        if let period = overrides.last(where: { $0.contains(dayKey: key) }) {
+            return period.kind
+        }
+        let weekday = Calendar.current.component(.weekday, from: day)
+        if weekday == 1 || weekday == 7 || isJapaneseHoliday(day) {
+            return .rest
+        }
+        return .normal
+    }
+
+    static func isJapaneseHoliday(_ day: Date) -> Bool {
+        let calendar = Calendar.current
+        let year = calendar.component(.year, from: day)
+        return holidayDayKeys(year: year).contains(dayKey(for: day))
+    }
+
+    /// All holiday day keys of a year, including substitute and
+    /// citizen's holidays. Cached per year; the calculation is small
+    /// but scheduling checks ask about many days.
+    private static var cache: [Int: Set<String>] = [:]
+    private static let cacheLock = NSLock()
+
+    static func holidayDayKeys(year: Int) -> Set<String> {
+        cacheLock.lock()
+        defer { cacheLock.unlock() }
+        if let cached = cache[year] { return cached }
+        let computed = computeHolidayDayKeys(year: year)
+        cache[year] = computed
+        return computed
+    }
+
+    private static func computeHolidayDayKeys(year: Int) -> Set<String> {
+        let calendar = Calendar.current
+        func date(_ month: Int, _ day: Int) -> Date? {
+            calendar.date(from: DateComponents(year: year, month: month, day: day))
+        }
+        func nthMonday(_ month: Int, _ nth: Int) -> Date? {
+            guard let first = date(month, 1) else { return nil }
+            let weekday = calendar.component(.weekday, from: first)
+            let offsetToMonday = (9 - weekday) % 7
+            return calendar.date(byAdding: .day, value: offsetToMonday + (nth - 1) * 7, to: first)
+        }
+
+        var holidays: [Date] = []
+        func add(_ day: Date?) { if let day { holidays.append(calendar.startOfDay(for: day)) } }
+
+        add(date(1, 1))                    // 元日
+        add(nthMonday(1, 2))               // 成人の日
+        add(date(2, 11))                   // 建国記念の日
+        if year >= 2020 { add(date(2, 23)) } // 天皇誕生日 (2019 had none)
+        add(date(3, vernalEquinoxDay(year: year)))   // 春分の日
+        add(date(4, 29))                   // 昭和の日
+        if year == 2019 { add(date(5, 1)) }          // 即位の日
+        add(date(5, 3))                    // 憲法記念日
+        add(date(5, 4))                    // みどりの日
+        add(date(5, 5))                    // こどもの日
+        switch year {                      // 海の日
+        case 2020: add(date(7, 23))
+        case 2021: add(date(7, 22))
+        default: add(nthMonday(7, 3))
+        }
+        switch year {                      // スポーツの日 (体育の日 before 2020)
+        case 2020: add(date(7, 24))
+        case 2021: add(date(7, 23))
+        default: add(nthMonday(10, 2))
+        }
+        switch year {                      // 山の日
+        case 2020: add(date(8, 10))
+        case 2021: add(date(8, 8))
+        default: add(date(8, 11))
+        }
+        add(nthMonday(9, 3))               // 敬老の日
+        add(date(9, autumnalEquinoxDay(year: year))) // 秋分の日
+        if year == 2019 { add(date(10, 22)) }        // 即位礼正殿の儀
+        add(date(11, 3))                   // 文化の日
+        add(date(11, 23))                  // 勤労感謝の日
+
+        var keys = Set(holidays.map { dayKey(for: $0) })
+
+        // 国民の休日: a day sandwiched between two holidays becomes a
+        // holiday too (unless it is a Sunday).
+        for holiday in holidays {
+            guard let middle = calendar.date(byAdding: .day, value: 1, to: holiday),
+                  let after = calendar.date(byAdding: .day, value: 2, to: holiday),
+                  keys.contains(dayKey(for: after)),
+                  !keys.contains(dayKey(for: middle)),
+                  calendar.component(.weekday, from: middle) != 1 else { continue }
+            keys.insert(dayKey(for: middle))
+        }
+
+        // 振替休日: a holiday falling on Sunday moves to the next day
+        // that is not itself a holiday.
+        for holiday in holidays where calendar.component(.weekday, from: holiday) == 1 {
+            var substitute = holiday
+            repeat {
+                guard let next = calendar.date(byAdding: .day, value: 1, to: substitute) else { break }
+                substitute = next
+            } while keys.contains(dayKey(for: substitute))
+            keys.insert(dayKey(for: substitute))
+        }
+
+        return keys
+    }
+
+    /// Standard approximation for the March equinox day, valid for
+    /// 1980-2099.
+    private static func vernalEquinoxDay(year: Int) -> Int {
+        let base = 20.8431 + 0.242194 * Double(year - 1980)
+        return Int(base) - (year - 1980) / 4
+    }
+
+    /// Standard approximation for the September equinox day, valid for
+    /// 1980-2099.
+    private static func autumnalEquinoxDay(year: Int) -> Int {
+        let base = 23.2488 + 0.242194 * Double(year - 1980)
+        return Int(base) - (year - 1980) / 4
+    }
+}

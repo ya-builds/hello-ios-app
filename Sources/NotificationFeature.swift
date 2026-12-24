@@ -292,7 +292,14 @@ struct RemainingNotificationSettings: Codable, Equatable {
 
 struct RemainingNotificationContext {
     var items: [LinkItem]
-    var badgeWeekdaysByTag: [String: Set<Int>]
+    /// Legacy weekday view, kept for callers that only have weekdays.
+    var badgeWeekdaysByTag: [String: Set<Int>] = [:]
+    /// Unified day selection per target tag (毎日／通常の日／休みの日／
+    /// 平日／土日／曜日指定). When empty, selections are derived from
+    /// `badgeWeekdaysByTag` with their exact legacy meaning.
+    var badgeDaySelectionsByTag: [String: DaySelection] = [:]
+    /// Registered 通常の日／休みの日 periods.
+    var dayPeriodOverrides: [DayPeriodOverride] = []
     /// Task cards currently visible (pending occurrences are the ones that
     /// count as remaining). Defaulted so existing call sites keep working.
     var taskCards: [TaskCardData] = []
@@ -1940,22 +1947,30 @@ final class RemainingNotificationStore: ObservableObject {
         return false
     }
 
-    private func isBadgeTargetTag(_ tag: String, weekday: Int, context: RemainingNotificationContext) -> Bool {
-        context.badgeWeekdaysByTag[tag]?.contains(weekday) == true
-            || context.badgeWeekdaysByTag["すべて"]?.contains(weekday) == true
+    /// Tags counting as targets on `logicalDay`, under the unified
+    /// day selections and registered periods.
+    private func badgeTags(on logicalDay: Date, context: RemainingNotificationContext) -> Set<String> {
+        let selections: [String: DaySelection]
+        if context.badgeDaySelectionsByTag.isEmpty {
+            selections = context.badgeWeekdaysByTag.mapValues { DaySelection(legacyWeekdays: $0) }
+        } else {
+            selections = context.badgeDaySelectionsByTag
+        }
+        return Set(selections.filter {
+            $0.value.matches(logicalDay, overrides: context.dayPeriodOverrides)
+        }.keys)
     }
 
     private func isBadgeTarget(logicalDay: Date, rule: RemainingNotificationRule, context: RemainingNotificationContext) -> Bool {
-        let weekday = Calendar.current.component(.weekday, from: logicalDay)
+        let tags = badgeTags(on: logicalDay, context: context)
         if let tag = rule.tag {
-            return isBadgeTargetTag(tag, weekday: weekday, context: context)
+            return tags.contains(tag) || tags.contains("すべて")
         }
-        return context.badgeWeekdaysByTag.values.contains { $0.contains(weekday) }
+        return !tags.isEmpty
     }
 
     private func scopedItems(rule: RemainingNotificationRule, logicalDay: Date, context: RemainingNotificationContext) -> [LinkItem] {
-        let weekday = Calendar.current.component(.weekday, from: logicalDay)
-        let badgeTags = Set(context.badgeWeekdaysByTag.filter { $0.value.contains(weekday) }.keys)
+        let badgeTags = badgeTags(on: logicalDay, context: context)
         let boundary = DayBoundary(minutes: context.dayBoundaryMinutes)
         let logicalToday = boundary.logicalDate(for: Date())
         return context.items.filter { item in
@@ -1996,8 +2011,7 @@ final class RemainingNotificationStore: ObservableObject {
     ) -> [TaskCardData] {
         guard rule.tag == nil else { return [] }
         let calendar = Calendar.current
-        let weekday = calendar.component(.weekday, from: logicalDay)
-        let badgeTags = Set(context.badgeWeekdaysByTag.filter { $0.value.contains(weekday) }.keys)
+        let badgeTags = badgeTags(on: logicalDay, context: context)
         let tagsWithEnabledRule = Set(settings.rules.compactMap { rule -> String? in
             guard rule.isEnabled, let tag = rule.tag, context.taskTags.contains(tag) else { return nil }
             return tag
@@ -2031,9 +2045,7 @@ final class RemainingNotificationStore: ObservableObject {
             // visible cards yet, but it still counts as remaining then.
             let definitionsByID = Dictionary(context.taskDefinitions.map { ($0.id, $0) },
                                              uniquingKeysWith: { first, _ in first })
-            let futureBadgeTags = Set(context.badgeWeekdaysByTag.filter {
-                $0.value.contains(Calendar.current.component(.weekday, from: logicalDay))
-            }.keys)
+            let futureBadgeTags = badgeTags(on: logicalDay, context: context)
             if rule.tag == nil,
                context.taskOccurrences.contains(where: { occurrence in
                    guard occurrence.status == .pending,
@@ -2049,8 +2061,7 @@ final class RemainingNotificationStore: ObservableObject {
                }) {
                 return true
             }
-            let weekday = Calendar.current.component(.weekday, from: logicalDay)
-            let badgeTags = Set(context.badgeWeekdaysByTag.filter { $0.value.contains(weekday) }.keys)
+            let badgeTags = badgeTags(on: logicalDay, context: context)
             guard rule.tag == nil else { return false }
             let tagsWithEnabledRule = Set(settings.rules.compactMap { rule -> String? in
                 guard rule.isEnabled, let tag = rule.tag, context.taskTags.contains(tag) else { return nil }

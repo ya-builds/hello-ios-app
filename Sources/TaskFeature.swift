@@ -237,6 +237,8 @@ struct DayBoundary: Equatable {
 enum TaskRepeatKind: String, Codable, CaseIterable, Identifiable, Equatable {
     case once
     case daily
+    case normalDays
+    case restDays
     case weekdays
     case weekends
     case weekly
@@ -250,6 +252,8 @@ enum TaskRepeatKind: String, Codable, CaseIterable, Identifiable, Equatable {
         switch self {
         case .once: return "1回だけ"
         case .daily: return "毎日"
+        case .normalDays: return "通常の日"
+        case .restDays: return "休みの日"
         case .weekdays: return "平日（月〜金）"
         case .weekends: return "土日"
         case .weekly: return "曜日指定"
@@ -372,6 +376,10 @@ struct TaskDefinition: Identifiable, Codable, Equatable {
             return "1回だけ"
         case .daily:
             return "毎日"
+        case .normalDays:
+            return "通常の日"
+        case .restDays:
+            return "休みの日"
         case .weekdays:
             return "平日"
         case .weekends:
@@ -553,6 +561,8 @@ struct TaskTemplate: Identifiable, Codable, Equatable {
         switch repeatKind {
         case .once: return "1回だけ"
         case .daily: return "毎日"
+        case .normalDays: return "通常の日"
+        case .restDays: return "休みの日"
         case .weekdays: return "平日"
         case .weekends: return "土日"
         case .weekly:
@@ -1138,6 +1148,10 @@ final class TaskStore: ObservableObject {
             return day == start
         case .daily:
             return true
+        case .normalDays:
+            return DayTypeCalendar.kind(for: day, overrides: DayPeriodStore.load()) == .normal
+        case .restDays:
+            return DayTypeCalendar.kind(for: day, overrides: DayPeriodStore.load()) == .rest
         case .weekdays:
             return (2...6).contains(weekday)
         case .weekends:
@@ -2026,6 +2040,11 @@ struct TaskDefinitionEditView: View {
                         ForEach(TaskRepeatKind.allCases) { kind in
                             Text(kind.label).tag(kind)
                         }
+                    }
+                    if repeatKind == .normalDays || repeatKind == .restDays {
+                        Text("通常の日／休みの日は、土日・祝日と記録カレンダーで登録した期間で決まります。平日・土日は曜日のみです。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
                     }
                     if repeatKind == .weekly {
                         weekdayPicker
