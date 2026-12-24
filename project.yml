@@ -22,7 +22,7 @@ targets:
       - name: Remove stale generated sources
         basedOnDependencyAnalysis: false
         script: |
-          rm -rf "$SRCROOT/HelloApp"
+          rm -rf "$SRCROOT/HelloApp" "$SRCROOT/HelloIOSApp"
       - name: Decode alternate icons
         basedOnDependencyAnalysis: false
         script: |
