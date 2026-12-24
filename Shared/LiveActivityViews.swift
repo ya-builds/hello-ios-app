@@ -445,7 +445,6 @@ struct PomodoroDynamicIslandPieces {
     }
 }
 
-#if false
 // MARK: - Started site/task
 
 extension StartedEntryLiveActivityAttributes.ContentState {
@@ -657,6 +656,7 @@ struct StartedEntryDynamicIslandPieces {
     }
 }
 
+#if false
 // MARK: - Remaining tasks
 
 extension RemainingLiveActivityAttributes.ContentState {

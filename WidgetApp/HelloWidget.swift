@@ -2511,18 +2511,34 @@ struct PomodoroLiveActivity: Widget {
 
 struct StartedEntryLiveActivity: Widget {
     var body: some WidgetConfiguration {
-        ActivityConfiguration(for: StartedEntryLiveActivityAttributes.self) { _ in
-            Text("開始中")
-        } dynamicIsland: { _ in
-            DynamicIsland {
-                DynamicIslandExpandedRegion(.center) { Text("開始中") }
+        ActivityConfiguration(for: StartedEntryLiveActivityAttributes.self) { context in
+            StartedEntryLiveActivityLockContent(
+                state: context.state,
+                entryID: context.attributes.entryID,
+                kind: context.attributes.kind,
+                isStale: context.isStale)
+                .activityBackgroundTint(Color(hex: context.state.backgroundHex.last ?? "FFFFFF"))
+                .activitySystemActionForegroundColor(liveActivityForeground(backgroundHex: context.state.backgroundHex,
+                                                                             photo: context.state.photo))
+        } dynamicIsland: { context in
+            let pieces = StartedEntryDynamicIslandPieces(
+                state: context.state,
+                entryID: context.attributes.entryID,
+                kind: context.attributes.kind,
+                isStale: context.isStale)
+            return DynamicIsland {
+                DynamicIslandExpandedRegion(.leading) { pieces.expandedLeading }
+                DynamicIslandExpandedRegion(.center) { pieces.expandedCenter }
+                DynamicIslandExpandedRegion(.trailing) { pieces.expandedTrailing }
+                DynamicIslandExpandedRegion(.bottom) { pieces.expandedBottom }
             } compactLeading: {
-                Image(systemName: "play.fill")
+                pieces.compactLeading
             } compactTrailing: {
-                Text("0:00")
+                pieces.compactTrailing
             } minimal: {
-                Image(systemName: "play.fill")
+                pieces.minimal
             }
+            .keylineTint(Color(hex: context.state.accentHex))
         }
     }
 }
