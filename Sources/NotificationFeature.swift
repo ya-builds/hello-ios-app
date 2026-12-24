@@ -747,7 +747,7 @@ final class RemainingNotificationStore: ObservableObject {
             let boundary = DayBoundary(minutes: context.dayBoundaryMinutes)
             guard scheduledDay > boundary.logicalDate(for: now),
                   let tag = rule.tag,
-                  isBadgeTargetTag(tag, weekday: calendar.component(.weekday, from: scheduledDay), context: context),
+                  isBadgeTargetTag(tag, on: scheduledDay, context: context),
                   let definition = context.taskDefinitions.first(where: {
                       $0.id == definitionID && $0.tag == tag && $0.isEnabled
                   }) else { return false }
@@ -994,7 +994,7 @@ final class RemainingNotificationStore: ObservableObject {
                     if card.isPending, card.occurrence.startedAt != nil { continue }
                     let scheduledDay = calendar.startOfDay(for: card.occurrence.scheduledDay)
                     guard scheduledDay <= logicalToday,
-                          isBadgeTargetTag(tag, weekday: calendar.component(.weekday, from: scheduledDay), context: context) else {
+                          isBadgeTargetTag(tag, on: scheduledDay, context: context) else {
                         continue
                     }
                     let start = boundary.notificationStart(
@@ -1303,7 +1303,7 @@ final class RemainingNotificationStore: ObservableObject {
         var groups: [[Candidate]] = []
         for chains in chainsByDefinition.values {
             let badgeChains = chains
-                .filter { isBadgeTargetTag(tag, weekday: calendar.component(.weekday, from: $0.scheduledDay), context: context) }
+                .filter { isBadgeTargetTag(tag, on: $0.scheduledDay, context: context) }
                 .sorted { $0.start < $1.start }
             var result: [Candidate] = []
             for (index, chain) in badgeChains.enumerated() {
@@ -1466,7 +1466,7 @@ final class RemainingNotificationStore: ObservableObject {
                     }
                     if let tag = rule.tag,
                        settings.rules.contains(where: { $0.id == rule.id }),
-                       !isBadgeTargetTag(tag, weekday: calendar.component(.weekday, from: logicalDay), context: context) {
+                       !isBadgeTargetTag(tag, on: logicalDay, context: context) {
                         continue
                     }
                     let scheduledStart = boundary.notificationStart(
@@ -1959,6 +1959,10 @@ final class RemainingNotificationStore: ObservableObject {
         return Set(selections.filter {
             $0.value.matches(logicalDay, overrides: context.dayPeriodOverrides)
         }.keys)
+    }
+
+    private func isBadgeTargetTag(_ tag: String, on day: Date, context: RemainingNotificationContext) -> Bool {
+        badgeTags(on: day, context: context).contains(tag)
     }
 
     private func isBadgeTarget(logicalDay: Date, rule: RemainingNotificationRule, context: RemainingNotificationContext) -> Bool {
