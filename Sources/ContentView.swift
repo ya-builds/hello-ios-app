@@ -5904,11 +5904,6 @@ struct ContentView: View {
             } label: {
                 Label("リンクをコピー", systemImage: "doc.on.doc")
             }
-            Button {
-                UIApplication.shared.open(url)
-            } label: {
-                Label("Safariで開く", systemImage: "safari")
-            }
         }
         Button(role: .destructive) {
             savedPageDeleteItem = item
@@ -7924,6 +7919,7 @@ extension URL: @retroactive Identifiable { public var id: String { absoluteStrin
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("6.81", ["アーカイブの共有を見直しました。"]),
         ("6.80", ["バックアップとリストアを見直しました。"]),
         ("6.79", ["バックアップ設定を見直しました。"]),
         ("6.78", ["設定画面を見直しました。"]),
@@ -9310,6 +9306,16 @@ struct ArchiveListView: View {
                     }
                     .contextMenu {
                         Button { onRestore(item) } label: { Label("一覧に戻す", systemImage: "tray.and.arrow.up") }
+                        if let url = item.url {
+                            ShareLink(item: url) {
+                                Label("共有", systemImage: "square.and.arrow.up")
+                            }
+                            Button {
+                                UIPasteboard.general.url = url
+                            } label: {
+                                Label("リンクをコピー", systemImage: "doc.on.doc")
+                            }
+                        }
                         Button(role: .destructive) { onDelete(item) } label: { Label("削除", systemImage: "trash") }
                     }
                     .swipeActions {
@@ -11677,11 +11683,6 @@ struct BrowserView: View {
                                 UIPasteboard.general.url = url
                             } label: {
                                 Label("リンクをコピー", systemImage: "doc.on.doc")
-                            }
-                            Button {
-                                UIApplication.shared.open(url)
-                            } label: {
-                                Label("Safariで開く", systemImage: "safari")
                             }
                             Button(role: .destructive) {
                                 onExitSequence()
