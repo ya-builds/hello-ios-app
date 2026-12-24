@@ -1,5 +1,6 @@
 import AppIntents
 import Foundation
+import WidgetKit
 
 private enum PocketLinkIntentData {
     static var items: [LinkItem] {
@@ -529,6 +530,47 @@ struct BackupPocketLinkIntent: AppIntent {
     }
 }
 
+struct StartPomodoroPocketLinkIntent: AppIntent {
+    static var title: LocalizedStringResource = "ポモドーロを開始する（裏）"
+    static var description = IntentDescription("アプリを開かずにポモドーロを開始します。ロック中でも実行できます。集中時間はアプリの設定に従います。既に動いている場合は何もしません。")
+    static var openAppWhenRun = false
+
+    func perform() async throws -> some IntentResult {
+        let state = PomodoroStore.loadState().effective()
+        switch state.phase {
+        case .idle, .awaitingFocus:
+            _ = PomodoroStore.perform(action: "startFocus")
+        case .awaitingBreak:
+            // Continue with the next phase instead of doing nothing:
+            // the focus session already finished.
+            _ = PomodoroStore.perform(action: "startBreak")
+        case .focus, .breakTime, .longBreak:
+            // Already running (or paused): leave it alone.
+            return .result()
+        }
+        WidgetCenter.shared.reloadAllTimelines()
+        PocketLinkIntentData.notifyStoredDataChanged()
+        return .result()
+    }
+}
+
+struct EndPomodoroPocketLinkIntent: AppIntent {
+    static var title: LocalizedStringResource = "ポモドーロを終了する（裏）"
+    static var description = IntentDescription("アプリを開かずにポモドーロを終了します。ロック中でも実行できます。動いていない場合は何もしません。")
+    static var openAppWhenRun = false
+
+    func perform() async throws -> some IntentResult {
+        let state = PomodoroStore.loadState().effective()
+        guard state.phase != .idle else {
+            return .result()
+        }
+        _ = PomodoroStore.perform(action: "end")
+        WidgetCenter.shared.reloadAllTimelines()
+        PocketLinkIntentData.notifyStoredDataChanged()
+        return .result()
+    }
+}
+
 struct PocketLinkShortcuts: AppShortcutsProvider {
     static var appShortcuts: [AppShortcut] {
         AppShortcut(
@@ -606,13 +648,25 @@ struct PocketLinkShortcuts: AppShortcutsProvider {
             systemImageName: "house"
         )
         AppShortcut(
-            intent: BackupPocketLinkIntent(),
+            intent: StartPomodoroPocketLinkIntent(),
             phrases: [
-                "\(.applicationName)をバックアップする",
-                "\(.applicationName)のバックアップ"
+                "\(.applicationName)のポモドーロを開始する",
+                "\(.applicationName)でポモドーロを開始する"
             ],
-            shortTitle: "バックアップする（裏）",
-            systemImageName: "externaldrive"
+            shortTitle: "ポモドーロを開始する（裏）",
+            systemImageName: "timer"
         )
+        AppShortcut(
+            intent: EndPomodoroPocketLinkIntent(),
+            phrases: [
+                "\(.applicationName)のポモドーロを終了する",
+                "\(.applicationName)でポモドーロを終了する"
+            ],
+            shortTitle: "ポモドーロを終了する（裏）",
+            systemImageName: "stop.circle"
+        )
+        // AppShortcutsProvider holds at most 10 shortcuts, so the
+        // backup action is not listed here; it still appears in the
+        // Shortcuts action list like the others.
     }
 }

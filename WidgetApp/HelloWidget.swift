@@ -1138,6 +1138,7 @@ struct HelloWidgetBundle: WidgetBundle {
         PomodoroWidget()
         HealthStepsWidget()
         DailyNoteWidget()
+        StandByWidget()
         PomodoroLiveActivity()
         StartedEntryLiveActivity()
         RemainingLiveActivity()
@@ -1156,6 +1157,11 @@ struct PomodoroWidgetIntent: AppIntent {
     init(action: String) { self.action = action }
 
     func perform() async throws -> some IntentResult {
+        // Face ID lock: widget actions are allowed only while the
+        // widget display is そのまま表示 (same rule as done/skip).
+        guard AppLockStore.loadSharedConfig().allowsWidgetActions else {
+            return .result()
+        }
         _ = PomodoroStore.perform(action: action)
         WidgetCenter.shared.reloadAllTimelines()
         return .result()
@@ -1888,6 +1894,374 @@ struct DailyNoteWidget: Widget {
         .description("今日の一言と写真を表示します。タップで入力・変更できます。")
         .supportedFamilies([.systemSmall, .systemMedium,
                             .accessoryRectangular, .accessoryCircular, .accessoryInline])
+    }
+}
+
+// MARK: - StandBy widget
+
+/// StandBy (charging, landscape) display. StandBy shows
+/// systemSmall widgets side by side, so this is a small widget
+/// whose kind is chosen when it is placed: Pomodoro, remaining
+/// count, or today's note and photo. It lives in the existing
+/// widget extension, so no new App ID is used.
+enum StandByWidgetKindOption: String, AppEnum {
+    case pomodoro, remaining, dailyNote
+    static var typeDisplayRepresentation = TypeDisplayRepresentation(name: "種類")
+    static var caseDisplayRepresentations: [StandByWidgetKindOption: DisplayRepresentation] = [
+        .pomodoro: "ポモドーロ",
+        .remaining: "残り件数",
+        .dailyNote: "今日の一言と写真"
+    ]
+}
+
+struct StandByConfigurationIntent: WidgetConfigurationIntent {
+    static var title: LocalizedStringResource = "スタンバイ"
+    static var description = IntentDescription("充電中に横向きで置いたときのスタンバイ表示です。ポモドーロ、残り件数、今日の一言と写真から選べます。")
+
+    @Parameter(title: "種類", default: .pomodoro)
+    var kind: StandByWidgetKindOption
+
+    init() {}
+
+    static var parameterSummary: some ParameterSummary {
+        Summary {
+            \.$kind
+        }
+    }
+}
+
+struct StandByEntry: TimelineEntry {
+    var date: Date
+    var configuration: StandByConfigurationIntent
+    var snapshot: PhoneWidgetSnapshot?
+    var settings: PomodoroSettings
+    var state: PomodoroState
+    var isAppGroupAvailable: Bool = true
+}
+
+struct StandByProvider: AppIntentTimelineProvider {
+    func placeholder(in context: Context) -> StandByEntry {
+        makeEntry(at: Date(), configuration: StandByConfigurationIntent())
+    }
+
+    func snapshot(for configuration: StandByConfigurationIntent,
+                  in context: Context) async -> StandByEntry {
+        makeEntry(at: Date(), configuration: configuration)
+    }
+
+    func timeline(for configuration: StandByConfigurationIntent,
+                  in context: Context) async -> Timeline<StandByEntry> {
+        let now = Date()
+        let first = makeEntry(at: now, configuration: configuration)
+        var dates = [now]
+        // Switch to the awaiting-choice display when the phase ends.
+        if let endsAt = first.state.endsAt,
+           first.state.pausedRemainingSeconds == nil, endsAt > now {
+            dates.append(endsAt)
+        }
+        // Remaining count and today's note roll over with the
+        // logical day, even if the app is not opened in between.
+        if let snapshot = first.snapshot {
+            dates += snapshot.days.map(\.validFrom).filter { $0 > now }
+        }
+        let midnight = Calendar.current.date(
+            byAdding: .day, value: 1,
+            to: Calendar.current.startOfDay(for: now)) ?? now.addingTimeInterval(3600)
+        dates.append(midnight)
+        let entries = Array(Set(dates)).sorted().map {
+            makeEntry(at: $0, configuration: configuration)
+        }
+        return Timeline(entries: entries,
+                        policy: .after(max(midnight, now.addingTimeInterval(900))))
+    }
+
+    private func makeEntry(at date: Date,
+                           configuration: StandByConfigurationIntent) -> StandByEntry {
+        StandByEntry(
+            date: date,
+            configuration: configuration,
+            snapshot: PhoneWidgetStore.loadSnapshot(),
+            settings: PomodoroStore.loadSettings(),
+            // Do not persist: future entries must not finish the
+            // timer early in the app.
+            state: PomodoroStore.loadState().effective(at: date),
+            isAppGroupAvailable: PhoneWidgetAppGroup.isAvailable)
+    }
+}
+
+struct StandByWidgetView: View {
+    var entry: StandByEntry
+    @Environment(\.widgetRenderingMode) private var renderingMode
+
+    /// StandBy night mode renders widgets in a vibrant (red-tinted)
+    /// style; follow it with a black background and light text
+    /// instead of the seasonal colours.
+    private var isNightStyle: Bool { renderingMode != .fullColor }
+
+    private var lockDisplay: AppLockWidgetDisplay {
+        entry.snapshot?.appLockDisplay ?? .show
+    }
+    /// Face ID lock: actions only while titles show, as decided
+    /// for the other widgets.
+    private var allowsActions: Bool { lockDisplay == .show }
+
+    private var state: PomodoroState { entry.state.effective(at: entry.date) }
+
+    private var theme: SeasonalThemeDefinition {
+        guard let snapshot = entry.snapshot else { return SeasonalThemeCatalog.spring }
+        if snapshot.themeMode == "manual" {
+            return SeasonalThemeCatalog.definition(id: snapshot.selectedThemeID)
+        }
+        if let event = SeasonalThemeCatalog.eventInPeriod(on: entry.date) {
+            return event
+        }
+        let season = SeasonalThemeCatalog.seasonID(for: entry.date)
+        let available = season == snapshot.initialFreeThemeID
+            || snapshot.unlockedThemeIDs.contains("theme:\(season)")
+        return SeasonalThemeCatalog.definition(id: available ? season : snapshot.initialFreeThemeID)
+    }
+
+    private var foreground: Color {
+        isNightStyle ? .white : Color(hex: theme.inkHex)
+    }
+    private var accent: Color {
+        isNightStyle ? .red : Color(hex: theme.accentHex)
+    }
+
+    var body: some View {
+        Group {
+            if !entry.isAppGroupAvailable {
+                Text("共有設定が使えません")
+                    .font(.subheadline.weight(.bold))
+                    .multilineTextAlignment(.center)
+                    .padding(8)
+            } else if lockDisplay == .hide {
+                lockedView
+            } else {
+                switch entry.configuration.kind {
+                case .pomodoro:
+                    pomodoroView
+                case .remaining:
+                    remainingView
+                case .dailyNote:
+                    dailyNoteView
+                }
+            }
+        }
+        .foregroundStyle(foreground)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .containerBackground(for: .widget) {
+            if isNightStyle {
+                Color.black
+            } else {
+                WidgetSeasonalBackground(
+                    theme: theme,
+                    specialBackgroundID: entry.snapshot?.specialBackgroundID ?? "standard")
+            }
+        }
+    }
+
+    private var lockedView: some View {
+        VStack(spacing: 6) {
+            Image(systemName: "lock.fill")
+                .font(.title.weight(.bold))
+            Text("ロック中")
+                .font(.headline.weight(.semibold))
+        }
+        .accessibilityLabel("ロック中")
+    }
+
+    // MARK: Pomodoro
+
+    private var pomodoroView: some View {
+        VStack(spacing: 8) {
+            HStack(spacing: 5) {
+                Image(systemName: "timer")
+                    .foregroundStyle(accent)
+                Text(state.phase.label)
+                    .font(.headline.weight(.bold))
+                    .lineLimit(1)
+                if state.completedFocusCount > 0 {
+                    Text("\(state.completedFocusCount)回")
+                        .font(.caption.weight(.bold))
+                        .opacity(0.72)
+                }
+            }
+            remainingTimeView
+            if allowsActions {
+                pomodoroButtons
+            }
+        }
+        .padding(12)
+        .widgetURL(URL(string: "mainichi-chotto://pomodoro"))
+    }
+
+    @ViewBuilder
+    private var remainingTimeView: some View {
+        if let endsAt = state.endsAt, state.pausedRemainingSeconds == nil,
+           state.phase.isRunningPhase {
+            Text(timerInterval: entry.date...max(entry.date, endsAt),
+                 countsDown: true)
+                .font(.system(size: 46, weight: .bold, design: .rounded)
+                    .monospacedDigit())
+                .lineLimit(1)
+                .minimumScaleFactor(0.6)
+        } else {
+            Text(remainingText)
+                .font(.system(size: 46, weight: .bold, design: .rounded)
+                    .monospacedDigit())
+                .lineLimit(1)
+                .minimumScaleFactor(0.6)
+        }
+    }
+
+    private var remainingText: String {
+        if state.phase == .idle {
+            return PomodoroStore.formatRemaining(entry.settings.focusMinutes * 60)
+        }
+        return PomodoroStore.formatRemaining(state.remainingSeconds(at: entry.date))
+    }
+
+    @ViewBuilder
+    private var pomodoroButtons: some View {
+        HStack(spacing: 8) {
+            switch state.phase {
+            case .idle, .awaitingFocus:
+                pomodoroButton(action: "startFocus", title: "始める",
+                               icon: "play.fill")
+            case .awaitingBreak:
+                pomodoroButton(action: "startBreak", title: "休憩する",
+                               icon: "cup.and.saucer.fill")
+                pomodoroButton(action: "end", title: "終わる",
+                               icon: "stop.fill")
+            case .focus, .breakTime, .longBreak:
+                pomodoroButton(
+                    action: "togglePause",
+                    title: state.pausedRemainingSeconds == nil ? "一時停止" : "再開",
+                    icon: state.pausedRemainingSeconds == nil ? "pause.fill" : "play.fill")
+                pomodoroButton(action: "end", title: "終わる",
+                               icon: "stop.fill")
+            }
+        }
+    }
+
+    private func pomodoroButton(action: String, title: String,
+                                icon: String) -> some View {
+        Button(intent: PomodoroWidgetIntent(action: action)) {
+            HStack(spacing: 4) {
+                Image(systemName: icon)
+                    .font(.subheadline.weight(.bold))
+                Text(title)
+                    .font(.subheadline.weight(.bold))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
+            }
+            .foregroundStyle(Color.white)
+            .frame(maxWidth: .infinity)
+            .frame(height: 38)
+            .background(isNightStyle ? Color.red.opacity(0.85) : foreground,
+                        in: Capsule())
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(title)
+    }
+
+    // MARK: Remaining count
+
+    private var remainingCount: Int {
+        // Same scope as the main widget with its default settings.
+        let helloEntry = HelloWidgetEntry(
+            date: entry.date, snapshot: entry.snapshot,
+            configuration: HelloWidgetConfigurationIntent())
+        let config = resolveConfig(entry: helloEntry, family: .systemMedium)
+        return visibleEntries(entry: helloEntry, config: config).entries.count
+    }
+
+    private var remainingView: some View {
+        VStack(spacing: 6) {
+            if !isNightStyle,
+               (entry.snapshot?.defaults.showCharacter ?? true),
+               entry.snapshot?.characterDisplayModeRaw != "hidden" {
+                WidgetCharacterFace(
+                    characterID: entry.snapshot?.characterID ?? "bear",
+                    sleeping: remainingCount == 0,
+                    size: 64,
+                    accent: accent)
+            } else {
+                Image(systemName: "pawprint.fill")
+                    .font(.system(size: 34, weight: .bold))
+                    .foregroundStyle(accent)
+            }
+            Text(remainingCount == 0 ? "今日はおしまい" : "残り\(remainingCount)件")
+                .font(.system(size: 30, weight: .bold, design: .rounded))
+                .lineLimit(1)
+                .minimumScaleFactor(0.7)
+        }
+        .padding(12)
+        .accessibilityLabel(remainingCount == 0
+                            ? "今日はおしまい"
+                            : "残り\(remainingCount)件")
+    }
+
+    // MARK: Today's note and photo
+
+    private var note: DailyNoteDisplaySnapshot? {
+        guard let note = entry.snapshot?.dailyNote,
+              note.isCurrent(at: entry.date,
+                             dayBoundaryMinutes: entry.snapshot?.dayBoundaryMinutes ?? 0)
+        else { return nil }
+        return note
+    }
+
+    private var dailyNoteView: some View {
+        VStack(spacing: 6) {
+            Label("今日の一言", systemImage: "text.bubble")
+                .font(.subheadline.weight(.bold))
+                .lineLimit(1)
+            if lockDisplay == .show, note?.hasPhoto == true,
+               let data = DailyNoteWidgetPhotoStore.loadImageData(),
+               let image = UIImage(data: data) {
+                Image(uiImage: image)
+                    .resizable()
+                    .scaledToFill()
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 72)
+                    .clipped()
+                    .clipShape(RoundedRectangle(cornerRadius: 12))
+            }
+            Text(dailyNoteText)
+                .font(.title3.weight(.semibold))
+                .multilineTextAlignment(.center)
+                .lineLimit(3)
+                .minimumScaleFactor(0.8)
+        }
+        .padding(12)
+        .widgetURL(URL(string: "mainichi-chotto://daily-note"))
+    }
+
+    private var dailyNoteText: String {
+        // 件数だけ表示: presence only, no memo or photo.
+        if lockDisplay == .countOnly {
+            return (note?.isEmpty ?? true) ? "まだありません" : "今日の一言があります"
+        }
+        guard let note, !note.isEmpty else {
+            return "タップして一言・写真を残す"
+        }
+        return note.memo.isEmpty ? "今日の写真" : note.memo
+    }
+}
+
+struct StandByWidget: Widget {
+    var body: some WidgetConfiguration {
+        AppIntentConfiguration(kind: "StandByWidget",
+                               intent: StandByConfigurationIntent.self,
+                               provider: StandByProvider()) { entry in
+            StandByWidgetView(entry: entry)
+        }
+        .configurationDisplayName("スタンバイ")
+        .description("充電中に横向きで置いたときのスタンバイ表示です。ポモドーロ、残り件数、今日の一言と写真から選べます。")
+        .supportedFamilies([.systemSmall])
     }
 }
 
