@@ -102,6 +102,53 @@ enum WidgetActionOption: String, AppEnum {
     ]
 }
 
+enum WidgetFontSizeOption: String, AppEnum {
+    case small, standard, large, extraLarge
+    static var typeDisplayRepresentation = TypeDisplayRepresentation(name: "文字サイズ")
+    static var caseDisplayRepresentations: [WidgetFontSizeOption: DisplayRepresentation] = [
+        .small: "小",
+        .standard: "標準",
+        .large: "大",
+        .extraLarge: "特大"
+    ]
+
+    var scale: CGFloat {
+        switch self {
+        case .small: return 0.85
+        case .standard: return 1
+        case .large: return 1.15
+        case .extraLarge: return 1.3
+        }
+    }
+}
+
+/// Scales a home-screen widget's whole content (text, icons and
+/// buttons together) by laying it out in a proportionally smaller
+/// or larger box and scaling that box back to the widget size.
+/// Lock-screen families pass a scale of 1 and are unchanged.
+private struct WidgetFontScaleModifier: ViewModifier {
+    var scale: CGFloat
+
+    func body(content: Content) -> some View {
+        if scale == 1 {
+            content
+        } else {
+            GeometryReader { geometry in
+                content
+                    .frame(width: geometry.size.width / scale,
+                           height: geometry.size.height / scale)
+                    .scaleEffect(scale, anchor: .topLeading)
+            }
+        }
+    }
+}
+
+extension View {
+    func widgetFontScale(_ scale: CGFloat) -> some View {
+        modifier(WidgetFontScaleModifier(scale: scale))
+    }
+}
+
 struct HelloWidgetConfigurationIntent: WidgetConfigurationIntent {
     static var title: LocalizedStringResource = "毎日ちょっとずつ"
     static var description = IntentDescription("表示するタグ、背景、操作の仕方を選べます。")
@@ -127,6 +174,9 @@ struct HelloWidgetConfigurationIntent: WidgetConfigurationIntent {
     @Parameter(title: "操作", default: .automatic)
     var actionMode: WidgetActionOption
 
+    @Parameter(title: "文字サイズ", default: .standard)
+    var fontSize: WidgetFontSizeOption
+
     init() {}
 
     static var parameterSummary: some ParameterSummary {
@@ -138,6 +188,7 @@ struct HelloWidgetConfigurationIntent: WidgetConfigurationIntent {
             \.$character
             \.$rowBackground
             \.$actionMode
+            \.$fontSize
         }
     }
 }
@@ -572,6 +623,8 @@ struct HelloWidgetView: View {
             }
             }
         }
+        .widgetFontScale(family == .systemMedium || family == .systemLarge
+                         ? entry.configuration.fontSize.scale : 1)
         .containerBackground(for: .widget) { backgroundView }
         .widgetURL(tagURL)
     }
@@ -1346,41 +1399,61 @@ struct PomodoroWidgetIntent: AppIntent {
     }
 }
 
+struct PomodoroWidgetConfigurationIntent: WidgetConfigurationIntent {
+    static var title: LocalizedStringResource = "ポモドーロ"
+    static var description = IntentDescription("文字サイズを選べます。")
+
+    @Parameter(title: "文字サイズ", default: .standard)
+    var fontSize: WidgetFontSizeOption
+
+    init() {}
+
+    static var parameterSummary: some ParameterSummary {
+        Summary {
+            \.$fontSize
+        }
+    }
+}
+
 struct PomodoroWidgetEntry: TimelineEntry {
     var date: Date
     var settings: PomodoroSettings
     var state: PomodoroState
     var snapshot: PhoneWidgetSnapshot? = nil
     var isAppGroupAvailable: Bool = true
+    var configuration: PomodoroWidgetConfigurationIntent = PomodoroWidgetConfigurationIntent()
 }
 
-struct PomodoroWidgetProvider: TimelineProvider {
+struct PomodoroWidgetProvider: AppIntentTimelineProvider {
     func placeholder(in context: Context) -> PomodoroWidgetEntry {
         PomodoroWidgetEntry(date: Date(), settings: PomodoroSettings(), state: PomodoroState())
     }
 
-    func getSnapshot(in context: Context, completion: @escaping (PomodoroWidgetEntry) -> Void) {
-        completion(makeEntry(at: Date()))
+    func snapshot(for configuration: PomodoroWidgetConfigurationIntent,
+                  in context: Context) async -> PomodoroWidgetEntry {
+        makeEntry(at: Date(), configuration: configuration)
     }
 
-    func getTimeline(in context: Context, completion: @escaping (Timeline<PomodoroWidgetEntry>) -> Void) {
+    func timeline(for configuration: PomodoroWidgetConfigurationIntent,
+                  in context: Context) async -> Timeline<PomodoroWidgetEntry> {
         let now = Date()
-        var entries = [makeEntry(at: now)]
+        var entries = [makeEntry(at: now, configuration: configuration)]
         let state = entries[0].state
         if let endsAt = state.endsAt, state.pausedRemainingSeconds == nil, endsAt > now {
-            entries.append(makeEntry(at: endsAt))
+            entries.append(makeEntry(at: endsAt, configuration: configuration))
         }
         // Roll the inline date over at midnight.
         let midnight = Calendar.current.date(
             byAdding: .day, value: 1,
             to: Calendar.current.startOfDay(for: now)) ?? now.addingTimeInterval(3600)
         if entries.last.map({ $0.date < midnight }) ?? true {
-            entries.append(makeEntry(at: midnight))
+            entries.append(makeEntry(at: midnight, configuration: configuration))
         }
-        completion(Timeline(entries: entries, policy: .after(midnight)))
+        return Timeline(entries: entries, policy: .after(midnight))
     }
 
-    private func makeEntry(at date: Date) -> PomodoroWidgetEntry {
+    private func makeEntry(at date: Date,
+                           configuration: PomodoroWidgetConfigurationIntent) -> PomodoroWidgetEntry {
         let settings = PomodoroStore.loadSettings()
         // Do not persist here: entries are also built for future dates
         // (phase end, midnight), and persisting their effective state
@@ -1388,7 +1461,8 @@ struct PomodoroWidgetProvider: TimelineProvider {
         let state = PomodoroStore.loadState().effective(at: date)
         return PomodoroWidgetEntry(date: date, settings: settings, state: state,
                                    snapshot: PhoneWidgetStore.loadSnapshot(),
-                                   isAppGroupAvailable: PomodoroStore.isAppGroupAvailable)
+                                   isAppGroupAvailable: PomodoroStore.isAppGroupAvailable,
+                                   configuration: configuration)
     }
 }
 
@@ -1574,6 +1648,7 @@ struct PomodoroWidgetView: View {
             }
         }
         .foregroundStyle(isAccessory ? Color.primary : (lockDisplay == .hide || !entry.isAppGroupAvailable ? theme.onBackgroundColor : inkColor))
+        .widgetFontScale(isAccessory ? 1 : entry.configuration.fontSize.scale)
         .widgetURL(URL(string: "mainichi-chotto://pomodoro"))
         .containerBackground(for: .widget) {
             if isAccessory {
@@ -1684,7 +1759,9 @@ struct PomodoroWidgetView: View {
 
 struct PomodoroWidget: Widget {
     var body: some WidgetConfiguration {
-        StaticConfiguration(kind: "PomodoroWidget", provider: PomodoroWidgetProvider()) { entry in
+        AppIntentConfiguration(kind: "PomodoroWidget",
+                               intent: PomodoroWidgetConfigurationIntent.self,
+                               provider: PomodoroWidgetProvider()) { entry in
             PomodoroWidgetView(entry: entry)
         }
         .configurationDisplayName("ポモドーロ")
@@ -1696,10 +1773,27 @@ struct PomodoroWidget: Widget {
 
 // MARK: - Health steps widget
 
+struct HealthStepsWidgetConfigurationIntent: WidgetConfigurationIntent {
+    static var title: LocalizedStringResource = "歩数"
+    static var description = IntentDescription("文字サイズを選べます。")
+
+    @Parameter(title: "文字サイズ", default: .standard)
+    var fontSize: WidgetFontSizeOption
+
+    init() {}
+
+    static var parameterSummary: some ParameterSummary {
+        Summary {
+            \.$fontSize
+        }
+    }
+}
+
 struct HealthStepsWidgetEntry: TimelineEntry {
     var date: Date
     var snapshot: PhoneWidgetSnapshot?
     var isAppGroupAvailable: Bool = true
+    var configuration: HealthStepsWidgetConfigurationIntent = HealthStepsWidgetConfigurationIntent()
 
     var health: HealthStepsDisplaySnapshot? { snapshot?.healthSteps }
     var dayBoundaryMinutes: Int { snapshot?.dayBoundaryMinutes ?? 0 }
@@ -1708,31 +1802,36 @@ struct HealthStepsWidgetEntry: TimelineEntry {
     }
 }
 
-struct HealthStepsWidgetProvider: TimelineProvider {
+struct HealthStepsWidgetProvider: AppIntentTimelineProvider {
     func placeholder(in context: Context) -> HealthStepsWidgetEntry {
         HealthStepsWidgetEntry(date: Date(), snapshot: nil)
     }
 
-    func getSnapshot(in context: Context, completion: @escaping (HealthStepsWidgetEntry) -> Void) {
-        completion(makeEntry(at: Date()))
+    func snapshot(for configuration: HealthStepsWidgetConfigurationIntent,
+                  in context: Context) async -> HealthStepsWidgetEntry {
+        makeEntry(at: Date(), configuration: configuration)
     }
 
-    func getTimeline(in context: Context, completion: @escaping (Timeline<HealthStepsWidgetEntry>) -> Void) {
+    func timeline(for configuration: HealthStepsWidgetConfigurationIntent,
+                  in context: Context) async -> Timeline<HealthStepsWidgetEntry> {
         let now = Date()
-        let entry = makeEntry(at: now)
+        let entry = makeEntry(at: now, configuration: configuration)
         // No HealthKit access here: the app refreshes the shared copy
         // on launch / foreground / rollover and reloads timelines.
         // Wake at the next logical-day boundary so yesterday's steps
         // stop being presented as today's.
         let next = HealthStepsDisplaySnapshot.nextBoundary(
             after: now, dayBoundaryMinutes: entry.dayBoundaryMinutes)
-        completion(Timeline(entries: [entry, makeEntry(at: next)], policy: .after(next)))
+        return Timeline(entries: [entry, makeEntry(at: next, configuration: configuration)],
+                        policy: .after(next))
     }
 
-    private func makeEntry(at date: Date) -> HealthStepsWidgetEntry {
+    private func makeEntry(at date: Date,
+                           configuration: HealthStepsWidgetConfigurationIntent) -> HealthStepsWidgetEntry {
         HealthStepsWidgetEntry(date: date,
                                snapshot: PhoneWidgetStore.loadSnapshot(),
-                               isAppGroupAvailable: PhoneWidgetAppGroup.isAvailable)
+                               isAppGroupAvailable: PhoneWidgetAppGroup.isAvailable,
+                               configuration: configuration)
     }
 }
 
@@ -1860,6 +1959,7 @@ struct HealthStepsWidgetView: View {
                     .stroke(Color(hex: theme.accentHex).opacity(0.45), lineWidth: 1.5))
             }
         }
+        .widgetFontScale(isAccessory ? 1 : entry.configuration.fontSize.scale)
         .widgetURL(URL(string: "mainichi-chotto://steps"))
         .containerBackground(for: .widget) {
             if isAccessory {
@@ -1891,7 +1991,9 @@ struct HealthStepsWidgetView: View {
 
 struct HealthStepsWidget: Widget {
     var body: some WidgetConfiguration {
-        StaticConfiguration(kind: "HealthStepsWidget", provider: HealthStepsWidgetProvider()) { entry in
+        AppIntentConfiguration(kind: "HealthStepsWidget",
+                               intent: HealthStepsWidgetConfigurationIntent.self,
+                               provider: HealthStepsWidgetProvider()) { entry in
             HealthStepsWidgetView(entry: entry)
         }
         .configurationDisplayName("歩数")
@@ -1903,10 +2005,27 @@ struct HealthStepsWidget: Widget {
 
 // MARK: - Daily note widget
 
+struct DailyNoteWidgetConfigurationIntent: WidgetConfigurationIntent {
+    static var title: LocalizedStringResource = "今日の一言"
+    static var description = IntentDescription("文字サイズを選べます。")
+
+    @Parameter(title: "文字サイズ", default: .standard)
+    var fontSize: WidgetFontSizeOption
+
+    init() {}
+
+    static var parameterSummary: some ParameterSummary {
+        Summary {
+            \.$fontSize
+        }
+    }
+}
+
 struct DailyNoteWidgetEntry: TimelineEntry {
     var date: Date
     var snapshot: PhoneWidgetSnapshot?
     var isAppGroupAvailable: Bool = true
+    var configuration: DailyNoteWidgetConfigurationIntent = DailyNoteWidgetConfigurationIntent()
 
     var dayBoundaryMinutes: Int { snapshot?.dayBoundaryMinutes ?? 0 }
     /// Today's note only: after rollover the shared copy still holds
@@ -1920,29 +2039,34 @@ struct DailyNoteWidgetEntry: TimelineEntry {
     }
 }
 
-struct DailyNoteWidgetProvider: TimelineProvider {
+struct DailyNoteWidgetProvider: AppIntentTimelineProvider {
     func placeholder(in context: Context) -> DailyNoteWidgetEntry {
         DailyNoteWidgetEntry(date: Date(), snapshot: nil)
     }
 
-    func getSnapshot(in context: Context, completion: @escaping (DailyNoteWidgetEntry) -> Void) {
-        completion(makeEntry(at: Date()))
+    func snapshot(for configuration: DailyNoteWidgetConfigurationIntent,
+                  in context: Context) async -> DailyNoteWidgetEntry {
+        makeEntry(at: Date(), configuration: configuration)
     }
 
-    func getTimeline(in context: Context, completion: @escaping (Timeline<DailyNoteWidgetEntry>) -> Void) {
+    func timeline(for configuration: DailyNoteWidgetConfigurationIntent,
+                  in context: Context) async -> Timeline<DailyNoteWidgetEntry> {
         let now = Date()
-        let entry = makeEntry(at: now)
+        let entry = makeEntry(at: now, configuration: configuration)
         // Wake at the next logical-day boundary so yesterday's note
         // switches to the empty guidance without the app opening.
         let next = HealthStepsDisplaySnapshot.nextBoundary(
             after: now, dayBoundaryMinutes: entry.dayBoundaryMinutes)
-        completion(Timeline(entries: [entry, makeEntry(at: next)], policy: .after(next)))
+        return Timeline(entries: [entry, makeEntry(at: next, configuration: configuration)],
+                        policy: .after(next))
     }
 
-    private func makeEntry(at date: Date) -> DailyNoteWidgetEntry {
+    private func makeEntry(at date: Date,
+                           configuration: DailyNoteWidgetConfigurationIntent) -> DailyNoteWidgetEntry {
         DailyNoteWidgetEntry(date: date,
                              snapshot: PhoneWidgetStore.loadSnapshot(),
-                             isAppGroupAvailable: PhoneWidgetAppGroup.isAvailable)
+                             isAppGroupAvailable: PhoneWidgetAppGroup.isAvailable,
+                             configuration: configuration)
     }
 }
 
@@ -2086,6 +2210,7 @@ struct DailyNoteWidgetView: View {
                     .stroke(Color(hex: theme.accentHex).opacity(0.45), lineWidth: 1.5))
             }
         }
+        .widgetFontScale(isAccessory ? 1 : entry.configuration.fontSize.scale)
         .widgetURL(URL(string: "mainichi-chotto://daily-note"))
         .containerBackground(for: .widget) {
             if isAccessory {
@@ -2107,7 +2232,9 @@ struct DailyNoteWidgetView: View {
 
 struct DailyNoteWidget: Widget {
     var body: some WidgetConfiguration {
-        StaticConfiguration(kind: "DailyNoteWidget", provider: DailyNoteWidgetProvider()) { entry in
+        AppIntentConfiguration(kind: "DailyNoteWidget",
+                               intent: DailyNoteWidgetConfigurationIntent.self,
+                               provider: DailyNoteWidgetProvider()) { entry in
             DailyNoteWidgetView(entry: entry)
         }
         .configurationDisplayName("今日の一言")
