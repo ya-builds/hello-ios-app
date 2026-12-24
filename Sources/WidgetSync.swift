@@ -109,14 +109,7 @@ struct LiveActivitySettingsRows: View {
 
     var body: some View {
         Group {
-            LiveActivityPreviewView(
-                settings: pomodoroSettings,
-                theme: theme,
-                characterID: characterID,
-                showsCharacter: showsCharacter,
-                photo: liveActivityPhoto,
-                previewEntries: previewEntries)
-                .listRowInsets(EdgeInsets(top: 8, leading: 12, bottom: 8, trailing: 12))
+            EmptyView()
             Toggle("ポモドーロを表示", isOn: pomodoroLiveActivityBinding)
             Toggle("開始中のサイト／タスクを表示",
                    isOn: startedEntryLiveActivityBinding)
@@ -695,6 +688,7 @@ struct SurfacePhotoSettingsView: View {
     }
 }
 
+#if false
 /// Live Activity / Dynamic Island previews in settings. The
 /// content is the shared drawing from LiveActivityViews.swift with
 /// sample data and the current character, theme, photo and display
@@ -945,3 +939,5 @@ struct IslandPreviewPieces {
         minimal = AnyView(pieces.minimal)
     }
 }
+
+#endif
