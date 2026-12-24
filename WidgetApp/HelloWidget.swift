@@ -2511,61 +2511,36 @@ struct PomodoroLiveActivity: Widget {
 
 struct StartedEntryLiveActivity: Widget {
     var body: some WidgetConfiguration {
-        ActivityConfiguration(for: StartedEntryLiveActivityAttributes.self) { context in
-            StartedEntryLiveActivityLockContent(
-                state: context.state,
-                entryID: context.attributes.entryID,
-                kind: context.attributes.kind,
-                isStale: context.isStale)
-                .activityBackgroundTint(Color(hex: context.state.backgroundHex.last ?? "FFFFFF"))
-                .activitySystemActionForegroundColor(liveActivityForeground(backgroundHex: context.state.backgroundHex,
-                                                                             photo: context.state.photo))
-        } dynamicIsland: { context in
-            let pieces = StartedEntryDynamicIslandPieces(
-                state: context.state,
-                entryID: context.attributes.entryID,
-                kind: context.attributes.kind,
-                isStale: context.isStale)
-            return DynamicIsland {
-                DynamicIslandExpandedRegion(.leading) { pieces.expandedLeading }
-                DynamicIslandExpandedRegion(.center) { pieces.expandedCenter }
-                DynamicIslandExpandedRegion(.trailing) { pieces.expandedTrailing }
-                DynamicIslandExpandedRegion(.bottom) { pieces.expandedBottom }
+        ActivityConfiguration(for: StartedEntryLiveActivityAttributes.self) { _ in
+            Text("開始中")
+        } dynamicIsland: { _ in
+            DynamicIsland {
+                DynamicIslandExpandedRegion(.center) { Text("開始中") }
             } compactLeading: {
-                pieces.compactLeading
+                Image(systemName: "play.fill")
             } compactTrailing: {
-                pieces.compactTrailing
+                Text("0:00")
             } minimal: {
-                pieces.minimal
+                Image(systemName: "play.fill")
             }
-            .keylineTint(Color(hex: context.state.accentHex))
         }
     }
 }
 
 struct RemainingLiveActivity: Widget {
     var body: some WidgetConfiguration {
-        ActivityConfiguration(for: RemainingLiveActivityAttributes.self) { context in
-            RemainingLiveActivityLockContent(state: context.state)
-                .activityBackgroundTint(Color(hex: context.state.backgroundHex.last ?? "FFFFFF"))
-                .activitySystemActionForegroundColor(liveActivityForeground(backgroundHex: context.state.backgroundHex,
-                                                                             photo: context.state.photo))
-                .widgetURL(URL(string: "mainichi-chotto://tag/%E3%81%99%E3%81%B9%E3%81%A6"))
-        } dynamicIsland: { context in
-            let pieces = RemainingDynamicIslandPieces(state: context.state)
-            return DynamicIsland {
-                DynamicIslandExpandedRegion(.leading) { pieces.expandedLeading }
-                DynamicIslandExpandedRegion(.center) { pieces.expandedCenter }
-                DynamicIslandExpandedRegion(.trailing) { pieces.expandedTrailing }
-                DynamicIslandExpandedRegion(.bottom) { pieces.expandedBottom }
+        ActivityConfiguration(for: RemainingLiveActivityAttributes.self) { _ in
+            Text("未完了タスク")
+        } dynamicIsland: { _ in
+            DynamicIsland {
+                DynamicIslandExpandedRegion(.center) { Text("未完了タスク") }
             } compactLeading: {
-                pieces.compactLeading
+                Image(systemName: "pawprint.fill")
             } compactTrailing: {
-                pieces.compactTrailing
+                Text("0件")
             } minimal: {
-                pieces.minimal
+                Text("0")
             }
-            .keylineTint(Color(hex: context.state.accentHex))
         }
     }
 }
