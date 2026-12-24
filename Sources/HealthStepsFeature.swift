@@ -349,7 +349,7 @@ final class HealthStepsStore: ObservableObject {
         var target: Int { mode == .daily ? goal : goal * 7 }
     }
 
-    private static func dayKey(_ logicalDay: Date) -> String {
+    private nonisolated static func dayKey(_ logicalDay: Date) -> String {
         let formatter = DateFormatter()
         formatter.dateFormat = "yyyy-MM-dd"
         formatter.locale = Locale(identifier: "en_US_POSIX")
