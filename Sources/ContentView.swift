@@ -1215,12 +1215,6 @@ struct ContentView: View {
     @AppStorage("pocketLink.sortMode") private var sortModeRaw = "manual"
     @AppStorage("pocketLink.startupMode") private var startupModeRaw = "restore"
     @AppStorage("pocketLink.globalPageZoom") private var globalPageZoom = 1.0
-    @AppStorage("pocketLink.lastExportAt") private var lastExportAt = 0.0
-    @AppStorage("pocketLink.lastBackupPromptAt") private var lastBackupPromptAt = 0.0
-    /// First-launch base for the in-app backup prompt while
-    /// nothing has been exported, kept separate so
-    /// `lastExportAt` only ever means a real export.
-    @AppStorage("pocketLink.backupPromptBaseAt") private var backupPromptBaseAt = 0.0
     @AppStorage("pocketLink.badgeTarget") private var badgeTarget = "すべて"
     @AppStorage("pocketLink.badgeTargetsByWeekday") private var badgeTargetsByWeekdayRaw = "{}"
     // Empty means "not migrated yet": the tag/weekday view is derived from the
@@ -1341,7 +1335,6 @@ struct ContentView: View {
     @State private var sequenceQueue: [SequenceEntry] = []
     @State private var sequenceTaskCard: TaskCardData?
     @State private var cardDragOffsets: [UUID: CGFloat] = [:]
-    @State private var showingBackupPrompt = false
     /// One undoable action (delete / complete / skip). The whole
     /// relevant state is snapshotted before the action, so points,
     /// records and history come back together on undo.
@@ -1791,7 +1784,6 @@ struct ContentView: View {
                 }
                 Task { await prefetchOnWiFi() }
                 Task { await updateWebsiteDataSize() }
-                checkBackupPrompt()
                 refreshNotifications(firstLaunch: true)
                 Task { await checkLinkStatuses() }
             if !didRestoreStartup {
@@ -2117,11 +2109,11 @@ struct ContentView: View {
                             Label("表示形式", systemImage: "list.bullet.rectangle")
                         }
                         Menu {
-                            Picker("取得方法", selection: $globalCheckTimingRaw) {
+                            Picker("取得条件", selection: $globalCheckTimingRaw) {
                                 ForEach(CheckTiming.allCases) { timing in Text(timing.label).tag(timing.rawValue) }
                             }
                         } label: {
-                            Label("取得方法", systemImage: "arrow.down.circle")
+                            Label("取得条件", systemImage: "arrow.down.circle")
                         }
                         Button { browserSession.clearOpened() } label: { Label("開いたサイトを全部閉じる（\(browserSession.openedIDs.count)件）", systemImage: "xmark.circle") }
                             .disabled(browserSession.openedIDs.isEmpty)
@@ -2206,12 +2198,12 @@ struct ContentView: View {
         .sheet(isPresented: presentedBinding($showingBulkTags, fromSettings: false)) { bulkTagsSheetView }
         .sheet(item: presentedItemBinding($pendingBackup, fromSettings: false)) { backup in importBackupSheetView(backup) }
         .sheet(isPresented: $showingAdd) {
-            LinkEditView(item: nil, categories: normalCategories, existingItems: store.items) { store.upsert($0) }
+            LinkEditView(item: nil, categories: normalCategories) { store.upsert($0) }
                 .id("add-link")
                 .preferredColorScheme(appearanceColorScheme)
         }
         .sheet(item: $editingItem) { item in
-            LinkEditView(item: item, categories: normalCategories, existingItems: store.items) { store.upsert($0) }
+            LinkEditView(item: item, categories: normalCategories) { store.upsert($0) }
                 .id(item.id)
                 .preferredColorScheme(appearanceColorScheme)
         }
@@ -2332,10 +2324,6 @@ struct ContentView: View {
                 setCharacterName(name.isEmpty ? defaultCharacterName : name)
             }
         }
-        .alert("バックアップ", isPresented: $showingBackupPrompt) {
-            Button("あとで", role: .cancel) { lastBackupPromptAt = Date().timeIntervalSince1970 }
-            Button("バックアップする") { settingsTab = 4; showingSettings = true }
-        } message: { Text("最後のバックアップから30日以上たっています。バックアップしておきませんか？") }
         .alert("保存ページを削除しますか？", isPresented: Binding(
             get: { savedPageDeleteItem != nil },
             set: { if !$0 { savedPageDeleteItem = nil } }
@@ -3430,6 +3418,7 @@ struct ContentView: View {
     /// remaining notifications use the rest, and the existing scheduler is
     /// then capped to whatever capacity remains.
     private func refreshNotifications(requestPermission: Bool = false, firstLaunch: Bool = false, completion: (() -> Void)? = nil) {
+        SharedDataMirror.mirrorFromStandardDefaults()
         PomodoroStore.saveNotificationEnabled(notificationStore.masterEnabled)
         PomodoroStore.schedulePhaseEndNotification(for: PomodoroStore.loadEffectiveState())
         publishWatchSnapshot()
@@ -3518,16 +3507,22 @@ struct ContentView: View {
     }
 
     /// Manual clear from the notification settings screen: removes every
-    /// pending and delivered notification of this app, but keeps all
-    /// notification settings so they can be recreated afterwards.
+    /// pending and delivered notification of this app except the
+    /// Pomodoro phase-end one (so a running timer still rings), but
+    /// keeps all notification settings so they can be recreated
+    /// afterwards.
     private func clearAllNotifications(completion: @escaping (Int, Int) -> Void) {
         notificationRefreshTask?.cancel()
         Task {
             let center = UNUserNotificationCenter.current()
             let pending = await center.pendingNotificationRequests()
+                .filter { $0.identifier != "pomodoro.phaseEnd" }
             let delivered = await center.deliveredNotifications()
-            center.removeAllPendingNotificationRequests()
-            center.removeAllDeliveredNotifications()
+                .filter { $0.request.identifier != "pomodoro.phaseEnd" }
+            center.removePendingNotificationRequests(
+                withIdentifiers: pending.map(\.identifier))
+            center.removeDeliveredNotifications(
+                withIdentifiers: delivered.map { $0.request.identifier })
             await MainActor.run { completion(pending.count, delivered.count) }
         }
     }
@@ -3752,9 +3747,9 @@ struct ContentView: View {
                 Text("済み1件で1、全部済みで追加2")
                     .font(.caption).foregroundStyle(.secondary)
             }
-            SeasonalThemeSettingsSection(points: rewardPoints, stampProgress: headerRoomProgress) { publishWidgetSnapshot() }
+            SeasonalThemeSettingsSection(points: rewardPoints, stampProgress: headerRoomProgress) { publishWidgetSnapshot(); refreshNotifications() }
                 .seasonalDisclosure
-            SeasonalThemeSettingsSection(points: rewardPoints, stampProgress: headerRoomProgress) { publishWidgetSnapshot() }
+            SeasonalThemeSettingsSection(points: rewardPoints, stampProgress: headerRoomProgress) { publishWidgetSnapshot(); refreshNotifications() }
                 .specialBackgroundDisclosure
             DisclosureGroup("アイコン") { iconMenuRow }
             DisclosureGroup("テーマカラー") { themeColorMenuRow }
@@ -3956,7 +3951,7 @@ struct ContentView: View {
                     Text("今日は消す").tag("hide")
                 }
                 .tint(.primary)
-                Picker("確認タイミング", selection: $globalCheckTimingRaw) {
+                Picker("取得条件", selection: $globalCheckTimingRaw) {
                     ForEach(CheckTiming.allCases) { timing in Text(timing.label).tag(timing.rawValue) }
                 }
                 .tint(.primary)
@@ -4120,20 +4115,22 @@ struct ContentView: View {
                     weatherTasks.setEnabled(on)
                     if on {
                         // Permission is asked only at this moment,
-                        // when the user turns the feature on.
-                        checkWeatherTasks(force: true, askLocationPermission: true)
-                    }
-                },
-                onSourceChange: { source in
-                    weatherTasks.setSource(source)
-                    if weatherTasks.enabled {
-                        checkWeatherTasks(force: true,
-                                          askLocationPermission: source == .current)
+                        // when the user turns the feature on, and only
+                        // when the current location is in the list.
+                        checkWeatherTasks(
+                            force: true,
+                            askLocationPermission: weatherTasks.includesCurrentLocation)
                     }
                 },
                 onPlacesChange: {
                     if weatherTasks.enabled {
-                        checkWeatherTasks(force: true)
+                        // Adding the current location asks for
+                        // permission at that moment; other place
+                        // changes only prompt when it is in the list
+                        // and permission was never decided.
+                        checkWeatherTasks(
+                            force: true,
+                            askLocationPermission: weatherTasks.includesCurrentLocation)
                     }
                 },
                 onCheckNow: { checkWeatherTasks(force: true) },
@@ -4476,7 +4473,7 @@ struct ContentView: View {
         }
         Section {
             if siteSettingsItems.isEmpty {
-                Text(siteTimingFilterRaw == "all" ? "サイトはありません。" : "この更新タイミングのサイトはありません。")
+                Text(siteTimingFilterRaw == "all" ? "サイトはありません。" : "この取得条件のサイトはありません。")
                     .foregroundStyle(.secondary)
             }
             ForEach(siteSettingsItems) { item in
@@ -4511,7 +4508,7 @@ struct ContentView: View {
                 .tint(.primary)
                 .accessibilityLabel("サイトの並び替え")
                 Menu {
-                    Picker("更新タイミング", selection: $siteTimingFilterRaw) {
+                    Picker("取得条件", selection: $siteTimingFilterRaw) {
                         Text("すべて").tag("all")
                         ForEach(CheckTiming.allCases) { timing in Text(timing.label).tag(timing.rawValue) }
                         Text("更新対象外").tag("excluded")
@@ -4523,7 +4520,7 @@ struct ContentView: View {
                         .background((siteTimingFilterRaw == "all" ? Color.secondary.opacity(0.20) : themeColor.opacity(0.35)), in: Circle())
                 }
                 .tint(.primary)
-                .accessibilityLabel("更新タイミングで絞り込む")
+                .accessibilityLabel("取得条件で絞り込む")
             }
             .textCase(nil)
         }
@@ -4544,16 +4541,6 @@ struct ContentView: View {
             Button { showingChangelog = true } label: { Label("更新内容", systemImage: "list.bullet.rectangle") }
             Link(destination: URL(string: "https://github.com/ya-builds/hello-ios-app")!) {
                 Label("マニュアル", systemImage: "book")
-            }
-        }
-        Section("署名更新") {
-            HStack {
-                TextField("ショートカット名", text: $reminderStore.shortcutName)
-                Button("実行") {
-                    restoreSettingsAfterShortcutAt = Date().timeIntervalSince1970
-                    reminderStore.runShortcut()
-                }
-                    .disabled(reminderStore.shortcutName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
         }
         BackupSettingsSection(onRestore: { showingImporter = true })
@@ -6122,12 +6109,12 @@ struct ContentView: View {
         Button {
             store.setOptional(item, !item.isOptionalSite)
         } label: {
-            Label(item.isOptionalSite ? "任意を外す" : "任意サイトにする", systemImage: item.isOptionalSite ? "star.slash" : "star")
+            Label(SiteIndividualSettings.optionalMenuTitle(isOptional: item.isOptionalSite), systemImage: item.isOptionalSite ? "star.slash" : "star")
         }
         Button {
             store.setUpdateExcluded(item, !item.isUpdateExcludedSite)
         } label: {
-            Label(item.isUpdateExcludedSite ? "更新対象に戻す" : "もう更新対象にしない", systemImage: item.isUpdateExcludedSite ? "arrow.clockwise" : "bell.slash")
+            Label(SiteIndividualSettings.updateExcludedMenuTitle(isExcluded: item.isUpdateExcludedSite), systemImage: item.isUpdateExcludedSite ? "arrow.clockwise" : "bell.slash")
         }
         Button {
             requestCheck(item)
@@ -6137,7 +6124,7 @@ struct ContentView: View {
         Button {
             store.togglePin(item)
         } label: {
-            Label(item.isPinned ? "固定を外す" : "上に固定", systemImage: item.isPinned ? "pin.slash" : "pin")
+            Label(SiteIndividualSettings.pinnedMenuTitle(isPinned: item.isPinned), systemImage: item.isPinned ? "pin.slash" : "pin")
         }
         Button {
             editingItem = item
@@ -6504,6 +6491,8 @@ struct ContentView: View {
         if UIApplication.shared.supportsAlternateIcons, UIApplication.shared.alternateIconName != nil {
             setAlternateIcon(nil)
         }
+        updateBadge()
+        refreshNotifications()
         message = "設定を初期値に戻しました。登録サイト、済み記録やスタンプ、各サイトの記録は消していません。"
     }
 
@@ -6709,22 +6698,6 @@ struct ContentView: View {
               let item = store.items.first(where: { $0.id == id }) else { return }
         UserDefaults.standard.removeObject(forKey: "pocketLink.pendingOpenLinkID")
         open(item)
-    }
-
-    private func checkBackupPrompt() {
-        let now = Date().timeIntervalSince1970
-        let lastBackupAt = max(lastExportAt,
-            UserDefaults.standard.double(forKey: "pocketLink.autoBackup.lastSuccessAt"))
-        if lastBackupAt == 0 && backupPromptBaseAt == 0 {
-            backupPromptBaseAt = now
-            return
-        }
-        let base = lastBackupAt > 0 ? lastBackupAt : backupPromptBaseAt
-        let thirtyDays = 30.0 * 24 * 60 * 60
-        let sevenDays = 7.0 * 24 * 60 * 60
-        if now - base >= thirtyDays && now - lastBackupPromptAt >= sevenDays {
-            showingBackupPrompt = true
-        }
     }
 
     private func exactReminderDuplicate(_ imported: ReminderItem, backupLinks: [LinkItem]?) -> Bool {
@@ -7791,6 +7764,17 @@ struct ContentView: View {
         }.count
         let taskCount = badgeCountModeRaw == "none" ? 0 : badgeTargetTaskCards.filter(\.isPending).count
         let count = siteCount + taskCount
+        SurfaceActionReconciler.recordBadge(
+            count: count,
+            entryIDs: badgeCountModeRaw == "none" ? []
+                : badgeTargetItems.filter { item in
+                    guard !item.isDoneToday && !item.isSkippedToday else { return false }
+                    if badgeCountModeRaw == "incomplete" { return true }
+                    return !(item.lastOpenedAt.map { DayBoundary.isSameLogicalDay($0, Date()) } ?? false)
+                }.map { "site-\($0.id.uuidString)" }
+                + badgeTargetTaskCards.filter(\.isPending)
+                    .map { "task-\($0.id.uuidString)" }
+        )
         Task {
             // Permission is requested on a fresh install's first launch or
             // when the user enables a notification feature. Existing users
@@ -8208,6 +8192,7 @@ extension URL: @retroactive Identifiable { public var id: String { absoluteStrin
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("7.05", ["通知とLive Activityの表示を見直しました。"]),
         ("7.04", ["Live ActivityとDynamic Islandの表示を見直しました。"]),
         ("7.03", ["Live ActivityとDynamic Islandの設定を見直しました。"]),
         ("7.02", ["Live Activityの表示を見直しました。"]),
@@ -8421,6 +8406,36 @@ struct WeekdayToggleRowView: View {
     }
 }
 
+/// The one place defining a site's individual settings (取得条件,
+/// 文字サイズ, 任意サイト, もう更新対象にしない, 上に固定): option
+/// lists and labels shared by the edit screen, 設定→サイト, the list
+/// long-press menu and the site screen's … menu, so the entrances
+/// cannot drift apart. Entrances and visible behaviour stay as-is.
+enum SiteIndividualSettings {
+    static let zoomOptions: [(value: Double, label: String)] = [
+        (0.85, "小"), (1.0, "標準"), (1.15, "大"), (1.3, "特大")
+    ]
+    static func zoomLabel(_ zoom: Double?) -> String {
+        guard let zoom else { return "全体" }
+        if let option = zoomOptions.first(where: { $0.value == zoom }) {
+            return option.label
+        }
+        return "\(Int((zoom * 100).rounded()))%"
+    }
+    static let pinnedTitle = "上に固定"
+    static let optionalTitle = "任意サイト"
+    static let updateExcludedTitle = "もう更新対象にしない"
+    static func optionalMenuTitle(isOptional: Bool) -> String {
+        isOptional ? "任意を外す" : "任意サイトにする"
+    }
+    static func updateExcludedMenuTitle(isExcluded: Bool) -> String {
+        isExcluded ? "更新対象に戻す" : updateExcludedTitle
+    }
+    static func pinnedMenuTitle(isPinned: Bool) -> String {
+        isPinned ? "固定を外す" : pinnedTitle
+    }
+}
+
 struct SiteSettingsRowView: View {
     let item: LinkItem
     let globalTimingLabel: String
@@ -8444,14 +8459,7 @@ struct SiteSettingsRowView: View {
     }
 
     private var zoomLabel: String {
-        switch item.pageZoom {
-        case nil: return "全体"
-        case 0.85: return "小"
-        case 1.0: return "標準"
-        case 1.15: return "大"
-        case 1.3: return "特大"
-        case let value?: return "\(Int((value * 100).rounded()))%"
-        }
+        SiteIndividualSettings.zoomLabel(item.pageZoom)
     }
 
     var body: some View {
@@ -8505,12 +8513,12 @@ struct SiteSettingsRowView: View {
                 .buttonStyle(.bordered)
                 .tint(.primary)
                 .controlSize(.small)
-                .accessibilityLabel("更新タイミング：\(timingLabel)")
+                .accessibilityLabel("取得条件：\(timingLabel)")
                 Menu {
                     Button { onZoom(nil) } label: {
                         Label("全体設定に従う", systemImage: item.pageZoom == nil ? "checkmark" : "circle")
                     }
-                    ForEach([(0.85, "小"), (1.0, "標準"), (1.15, "大"), (1.3, "特大")], id: \.0) { value, label in
+                    ForEach(SiteIndividualSettings.zoomOptions, id: \.value) { value, label in
                         Button { onZoom(value) } label: {
                             Label(label, systemImage: item.pageZoom == value ? "checkmark" : "circle")
                         }
@@ -8540,7 +8548,7 @@ struct SiteSettingsRowView: View {
                     .frame(width: 68, height: 31)
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel("もう更新対象にしない")
+                .accessibilityLabel(SiteIndividualSettings.updateExcludedTitle)
                 .accessibilityValue(item.isUpdateExcludedSite ? "オン" : "オフ")
                 Button { onOptional(!item.isOptionalSite) } label: {
                     ZStack(alignment: item.isOptionalSite ? .leading : .trailing) {
@@ -8555,7 +8563,7 @@ struct SiteSettingsRowView: View {
                     .frame(width: 62, height: 31)
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel("任意サイト")
+                .accessibilityLabel(SiteIndividualSettings.optionalTitle)
                 .accessibilityValue(item.isOptionalSite ? "オン" : "オフ")
             }
         }
@@ -9945,14 +9953,12 @@ struct LinkEditView: View {
     @Environment(\.dismiss) private var dismiss
     let original: LinkItem?
     let categories: [String]
-    let existingItems: [LinkItem]
     let onSave: (LinkItem) -> Void
 
     @StateObject private var draft: LinkEditDraft
-    init(item: LinkItem?, categories: [String], existingItems: [LinkItem], onSave: @escaping (LinkItem) -> Void) {
+    init(item: LinkItem?, categories: [String], onSave: @escaping (LinkItem) -> Void) {
         original = item
         self.categories = categories
-        self.existingItems = existingItems
         self.onSave = onSave
         _draft = StateObject(wrappedValue: LinkEditDraft(item: item, categories: categories))
     }
@@ -9992,12 +9998,12 @@ struct LinkEditView: View {
                     }
                 }
                 Section {
-                    Toggle("上に固定", isOn: $draft.isPinned)
-                    Toggle("任意サイト", isOn: $draft.isOptional)
+                    Toggle(SiteIndividualSettings.pinnedTitle, isOn: $draft.isPinned)
+                    Toggle(SiteIndividualSettings.optionalTitle, isOn: $draft.isOptional)
                     Text("任意サイトはバッジ・完了判定・記録の対象に入りません。済みにするとボーナスになります。")
                         .font(.caption)
                         .foregroundStyle(.secondary)
-                    Toggle("もう更新対象にしない", isOn: $draft.isUpdateExcluded)
+                    Toggle(SiteIndividualSettings.updateExcludedTitle, isOn: $draft.isUpdateExcluded)
                     Text("すべて最新確認・先読み・更新確認の対象から外れます。サイトを開くことや、手動の最新確認はできます。")
                         .font(.caption)
                         .foregroundStyle(.secondary)
@@ -10089,8 +10095,8 @@ struct LinkEditView: View {
 
     @ViewBuilder
     private var editTimingSection: some View {
-        Section("更新タイミング") {
-            Picker("更新タイミング", selection: $draft.checkTimingRaw) {
+        Section("取得条件") {
+            Picker("取得条件", selection: $draft.checkTimingRaw) {
                 Text("全体設定に従う").tag("inherit")
                 Text("常時").tag("always")
                 Text("Wi-Fi時のみ").tag("wifiOnly")
@@ -10129,12 +10135,6 @@ struct LinkEditView: View {
             estimateMinutes = estimate
         }
         let startParts = Calendar.current.dateComponents([.hour, .minute], from: draft.startTime)
-        if url.absoluteString != original?.urlString,
-           !NovelStore.shared.isNovelURLString(url.absoluteString),
-           existingItems.contains(where: { $0.id != original?.id && $0.urlString == url.absoluteString }) {
-            draft.errorMessage = "同じURLが既に登録されています。"
-            return
-        }
         let finalTitle = draft.title.trimmingCharacters(in: .whitespacesAndNewlines)
         onSave(LinkItem(
             id: original?.id ?? UUID(),
@@ -10468,27 +10468,10 @@ final class ReminderStore: ObservableObject {
         }
         // Backup reminder, reserved before ordinary reminders
         // like the signing notice.
-        if backupEnabled, scheduled < effectivePendingLimit,
-           let fireDate = backupFireDate(), fireDate > Date() {
-            let content = UNMutableNotificationContent()
-            if AppLockStore.currentConfig().hidesNotificationContent {
-                content.title = "毎日ちょっとずつ"
-                content.body = "お知らせがあります"
-            } else {
-                content.title = "バックアップしてください"
-                if lastExportDate == nil {
-                    content.body = "まだバックアップしていません。バックアップしておきませんか？"
-                } else {
-                    content.body = "最後のバックアップから\(backupDays)日以上たっています。バックアップしておきませんか？"
-                }
-            }
-            content.sound = .default
-            content.userInfo = ["kind": "backup"]
-            let components = Calendar.current.dateComponents(
-                [.year, .month, .day, .hour, .minute], from: fireDate)
-            let trigger = UNCalendarNotificationTrigger(dateMatching: components, repeats: false)
+        if scheduled < effectivePendingLimit,
+           let request = backupReminderRequest() {
             do {
-                try await center.add(UNNotificationRequest(identifier: "backup.reminder", content: content, trigger: trigger))
+                try await center.add(request)
                 scheduled += 1
             } catch {
                 // Leave unscheduled; the next refresh retries.
@@ -10519,6 +10502,53 @@ final class ReminderStore: ObservableObject {
                 }
             }
         }
+    }
+
+    /// The backup-reminder request counted from the last backup,
+    /// or nil when the reminder is off or has no future fire date.
+    private func backupReminderRequest() -> UNNotificationRequest? {
+        guard backupEnabled,
+              let fireDate = backupFireDate(), fireDate > Date()
+        else { return nil }
+        let content = UNMutableNotificationContent()
+        if AppLockStore.currentConfig().hidesNotificationContent {
+            content.title = "毎日ちょっとずつ"
+            content.body = "お知らせがあります"
+        } else {
+            content.title = "バックアップしてください"
+            if lastExportDate == nil {
+                content.body = "まだバックアップしていません。バックアップしておきませんか？"
+            } else {
+                content.body = "最後のバックアップから\(backupDays)日以上たっています。バックアップしておきませんか？"
+            }
+        }
+        content.sound = .default
+        content.userInfo = ["kind": "backup"]
+        let components = Calendar.current.dateComponents(
+            [.year, .month, .day, .hour, .minute], from: fireDate)
+        let trigger = UNCalendarNotificationTrigger(
+            dateMatching: components, repeats: false)
+        return UNNotificationRequest(
+            identifier: "backup.reminder", content: content,
+            trigger: trigger)
+    }
+
+    /// Rebuilds only the backup reminder, counted from the last
+    /// backup. Called right after a backup succeeds (manual button
+    /// and background Shortcut alike) so the old schedule does not
+    /// fire before the app is opened again. Other notification
+    /// kinds are left untouched; when notifications as a whole or
+    /// the backup reminder itself are off, nothing is scheduled.
+    func rescheduleBackupReminder() async {
+        let center = UNUserNotificationCenter.current()
+        center.removePendingNotificationRequests(
+            withIdentifiers: ["backup.reminder"])
+        if let notificationSettings = RemainingNotificationSettings.load() {
+            notificationsEnabled = notificationSettings.masterEnabled
+        }
+        guard notificationsEnabled,
+              let request = backupReminderRequest() else { return }
+        try? await center.add(request)
     }
 
     private func save() {
@@ -10708,7 +10738,7 @@ struct ReminderListView: View {
                 } header: {
                     Text("通知の整理")
                 } footer: {
-                    Text("クリアしても通知設定は消えません。再作成で今の設定から作り直せます。")
+                    Text("クリアしても通知設定は消えません。再作成で今の設定から作り直せます。ポモドーロの通知は消えません。")
                 }
 
                 Section("通知許可") {
@@ -10767,7 +10797,7 @@ struct ReminderListView: View {
                 }
                 Button("キャンセル", role: .cancel) {}
             } message: {
-                Text("通知設定は消えません。あとで「通知を再作成」で作り直せます。")
+                Text("通知設定は消えません。あとで「通知を再作成」で作り直せます。ポモドーロの通知は消えません。")
             }
         }
     }
@@ -11693,7 +11723,9 @@ struct SequenceTaskView: View {
                 }
                 VStack(alignment: .leading, spacing: 8) {
                     Label(card.definition.tag, systemImage: "tag")
-                    Label("開始時刻 \(card.definition.timeText)", systemImage: "clock")
+                    if card.definition.hasStartTimeValue {
+                        Label("開始時刻 \(card.definition.timeText)", systemImage: "clock")
+                    }
                     if let estimate = card.definition.estimateMinutes {
                         Label("目安時間 \(estimate)分", systemImage: "timer")
                     }
@@ -11915,10 +11947,9 @@ struct BrowserView: View {
                                     }
                                 )) {
                                     Text("全体設定に従う").tag(0.0)
-                                    Text("小").tag(0.85)
-                                    Text("標準").tag(1.0)
-                                    Text("大").tag(1.15)
-                                    Text("特大").tag(1.3)
+                                    ForEach(SiteIndividualSettings.zoomOptions, id: \.value) { option in
+                                        Text(option.label).tag(option.value)
+                                    }
                                 }
                                 .tint(.primary)
                             } label: {

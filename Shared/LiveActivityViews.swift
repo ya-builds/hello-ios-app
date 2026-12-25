@@ -22,13 +22,6 @@ func dynamicIslandName(_ title: String, limit: Int) -> String {
     return String(title.prefix(limit)) + "…"
 }
 
-/// Width for that name at footnote size: roughly 13pt per
-/// full-width character plus room for the ellipsis. Used as a
-/// maximum, so a shorter name keeps the island narrower.
-func dynamicIslandNameWidth(limit: Int) -> CGFloat {
-    CGFloat(min(max(limit, 1), 10)) * 13 + 10
-}
-
 /// Small drawn character face for widgets and Live Activities.
 struct WidgetCharacterFace: View {
     var characterID: String = "bear"
@@ -656,10 +649,7 @@ struct StartedEntryDynamicIslandPieces {
                                    limit: state.nameCharacterLimit))
                 .font(.footnote.weight(.semibold))
                 .lineLimit(1)
-                .truncationMode(.tail)
-                .frame(maxWidth: dynamicIslandNameWidth(
-                    limit: state.nameCharacterLimit),
-                       alignment: .leading)
+                .fixedSize(horizontal: true, vertical: false)
                 .accessibilityLabel(state.displayTitle(kind: kind))
         case .timeOnly:
             EmptyView()
@@ -722,6 +712,24 @@ extension RemainingLiveActivityAttributes.ContentState {
         isNearMode ? (nearCount ?? 0) : remainingCount
     }
 
+    /// Count text for the compact Dynamic Island, following the
+    /// chosen pattern. Near mode with 2 near of 3 incomplete
+    /// reads 2/3件 or 残2件 (or nothing for `none`); outside
+    /// near mode it is the incomplete total, with 残 added only
+    /// for that pattern.
+    var compactCountText: String {
+        switch countDisplay {
+        case .none:
+            return ""
+        case .nearAndTotal:
+            return isNearMode
+                ? "\(nearCount ?? 0)/\(remainingCount)件"
+                : "\(remainingCount)件"
+        case .remainingNear:
+            return "残\(headlineCount)件"
+        }
+    }
+
     var compactLeadingTitle: String {
         if appLockDisplay == .hide { return "ロック中" }
         if remainingCount == 0 { return "おしまい" }
@@ -741,16 +749,69 @@ struct RemainingLiveActivityTaskRows: View {
     /// foreground there, and white in Dynamic Island.
     var skipForeground: Color
     var interactive: Bool = true
+    /// Lock Screen sizes; the expanded Dynamic Island keeps the
+    /// standard look.
+    var textSize: RemainingLockTextSize = .standard
+    var buttonSize: RemainingLockButtonSize = .standard
+    /// Row cap for the expanded Dynamic Island, which keeps its
+    /// three-row look regardless of the Lock Screen row count.
+    var rowLimit: Int? = nil
+
+    private var shownTasks: [RemainingLiveActivityTask] {
+        rowLimit.map { Array(state.displayTasks.prefix($0)) }
+            ?? state.displayTasks
+    }
+
+    private var titleFontSize: CGFloat {
+        switch textSize {
+        case .small: return 13
+        case .standard: return 15
+        case .large: return 18
+        }
+    }
+
+    private var captionFontSize: CGFloat {
+        switch textSize {
+        case .small: return 11
+        case .standard: return 12
+        case .large: return 14
+        }
+    }
+
+    private var buttonWidth: CGFloat {
+        switch buttonSize {
+        case .small: return 34
+        case .standard: return 40
+        case .large: return 48
+        }
+    }
+
+    private var buttonHeight: CGFloat {
+        switch buttonSize {
+        case .small: return 28
+        case .standard: return 32
+        case .large: return 38
+        }
+    }
+
+    private var buttonIconSize: CGFloat {
+        switch buttonSize {
+        case .small: return 14
+        case .standard: return 17
+        case .large: return 20
+        }
+    }
 
     var body: some View {
         if state.appLockDisplay == .show, !state.displayTasks.isEmpty {
             VStack(spacing: 4) {
-                ForEach(Array(state.displayTasks.enumerated()),
+                ForEach(Array(shownTasks.enumerated()),
                         id: \.element.id) { index, task in
                     HStack(spacing: 6) {
                         if task.isOverdue() {
                             Text("超過")
-                                .font(.caption.weight(.bold))
+                                .font(.system(size: captionFontSize)
+                                    .weight(.bold))
                                 .foregroundStyle(Color.white)
                                 .padding(.horizontal, 7)
                                 .padding(.vertical, 2)
@@ -759,12 +820,14 @@ struct RemainingLiveActivityTaskRows: View {
                                 .accessibilityLabel("超過しています")
                         }
                         Text(displayTitle(task: task, index: index))
-                            .font(.subheadline.weight(.semibold))
+                            .font(.system(size: titleFontSize)
+                                .weight(.semibold))
                             .lineLimit(1)
                             .truncationMode(.tail)
                         if let startText = startTimeText(task: task) {
                             Text(startText)
-                                .font(.caption.weight(.semibold))
+                                .font(.system(size: captionFontSize)
+                                    .weight(.semibold))
                                 .opacity(0.88)
                                 .lineLimit(1)
                                 .fixedSize()
@@ -778,7 +841,8 @@ struct RemainingLiveActivityTaskRows: View {
                             actionButton(task: task, index: index, action: "skip")
                         }
                     }
-                    .frame(height: 34)
+                    .frame(height: max(34, buttonHeight + 2,
+                                       titleFontSize + 16))
                 }
             }
         }
@@ -835,8 +899,8 @@ struct RemainingLiveActivityTaskRows: View {
     private func buttonContent(icon: String, label: String,
                                isSkip: Bool) -> some View {
         Image(systemName: icon)
-            .font(.system(size: 17, weight: .bold))
-            .frame(width: 40, height: 32)
+            .font(.system(size: buttonIconSize, weight: .bold))
+            .frame(width: buttonWidth, height: buttonHeight)
             .background(
                 isSkip
                     ? Color(hex: state.inkHex).opacity(0.16)
@@ -933,7 +997,9 @@ struct RemainingLiveActivityLockContent: View {
                     state: state,
                     skipForeground: liveActivityForeground(
                         backgroundHex: state.backgroundHex, photo: state.photo),
-                    interactive: interactive
+                    interactive: interactive,
+                    textSize: state.lockTextSize,
+                    buttonSize: state.lockButtonSize
                 )
                 HStack(spacing: 8) {
                     RemainingLiveActivityPomodoroButton(
@@ -941,13 +1007,14 @@ struct RemainingLiveActivityLockContent: View {
                         compactIcon: true,
                         previewShowsButton: previewShowsPomodoroButton)
                     Spacer(minLength: 4)
-                    character(size: 30)
+                    character(size: lockCharacterSize(standard: 30))
                 }
             } else {
                 HStack(spacing: 10) {
-                    character(size: 42)
+                    character(size: lockCharacterSize(standard: 42))
                     Text(state.headerText)
-                        .font(.title3.weight(.semibold))
+                        .font(.system(size: lockHeaderFontSize)
+                            .weight(.semibold))
                         .lineLimit(1)
                     Spacer(minLength: 4)
                     if state.appLockDisplay != .hide {
@@ -972,9 +1039,31 @@ struct RemainingLiveActivityLockContent: View {
         .liveActivityPhotoBackground(state.photo)
     }
 
+    private var lockHeaderFontSize: CGFloat {
+        switch state.lockTextSize {
+        case .small: return 17
+        case .standard: return 20
+        case .large: return 24
+        }
+    }
+
+    /// Character size for the Lock Screen; なし hides it (and the
+    /// paw fallback) entirely. The background photo placement is
+    /// unchanged.
+    private func lockCharacterSize(standard: CGFloat) -> CGFloat {
+        switch state.lockCharacterSize {
+        case .none: return 0
+        case .small: return standard * 0.67
+        case .standard: return standard
+        case .large: return standard * 1.47
+        }
+    }
+
     @ViewBuilder
     private func character(size: CGFloat) -> some View {
-        if state.showsCharacter {
+        if size <= 0 {
+            EmptyView()
+        } else if state.showsCharacter {
             WidgetCharacterFace(
                 characterID: state.characterID,
                 sleeping: state.remainingCount == 0,
@@ -994,6 +1083,21 @@ struct RemainingDynamicIslandPieces {
     var state: RemainingLiveActivityAttributes.ContentState
     var interactive: Bool = true
     var previewShowsPomodoroButton: Bool? = nil
+
+    /// Any shown task past its start time or deadline. The
+    /// compact and minimal items turn bright red then, so the
+    /// overdue state reads at a glance whichever combination
+    /// of items is shown. The character keeps its own colors,
+    /// and the lock-hidden presentation is unchanged.
+    private var hasOverdueTask: Bool {
+        state.appLockDisplay != .hide
+            && state.displayTasks.contains { $0.isOverdue() }
+    }
+
+    private var itemColor: Color {
+        hasOverdueTask ? Color(hex: "FF453A")
+            : Color(hex: state.accentHex)
+    }
 
     @ViewBuilder
     var expandedLeading: some View {
@@ -1029,7 +1133,8 @@ struct RemainingDynamicIslandPieces {
     var expandedBottom: some View {
         VStack(spacing: 8) {
             RemainingLiveActivityTaskRows(state: state, skipForeground: .white,
-                                          interactive: interactive)
+                                          interactive: interactive,
+                                          rowLimit: 3)
             RemainingLiveActivityPomodoroButton(
                 state: state, interactive: interactive,
                 previewShowsButton: previewShowsPomodoroButton)
@@ -1038,68 +1143,71 @@ struct RemainingDynamicIslandPieces {
 
     @ViewBuilder
     var compactLeading: some View {
-        switch state.dynamicIslandDisplay {
-        case .nextTaskAndCount:
+        // Combinable left-side items, shown in icon, character,
+        // task-name order. All off is the なし state.
+        if state.leadingItems.isEmpty {
+            EmptyView()
+        } else {
             HStack(spacing: 4) {
-                Image(systemName: "pawprint.fill")
-                    .font(.footnote.weight(.bold))
-                    .foregroundStyle(Color(hex: state.accentHex))
-                Text(dynamicIslandName(state.compactLeadingTitle,
-                                       limit: state.nameCharacterLimit))
-                    .font(.footnote.weight(.semibold))
-                    .lineLimit(1)
-                    .truncationMode(.tail)
+                if state.leadingItems.contains(.icon) {
+                    if state.appLockDisplay == .hide {
+                        Image(systemName: "lock.fill")
+                            .font(.subheadline.weight(.bold))
+                            .foregroundStyle(Color(hex: state.accentHex))
+                    } else {
+                        Image(systemName: "pawprint.fill")
+                            .font(.subheadline.weight(.bold))
+                            .foregroundStyle(itemColor)
+                    }
+                }
+                if state.leadingItems.contains(.character) {
+                    if state.showsCharacter {
+                        WidgetCharacterFace(
+                            characterID: state.characterID,
+                            sleeping: state.remainingCount == 0,
+                            size: 24,
+                            accent: Color(hex: state.accentHex)
+                        )
+                    } else if !state.leadingItems.contains(.icon) {
+                        // Character hidden falls back to the paw,
+                        // unless the icon already shows it.
+                        Image(systemName: "pawprint.fill")
+                            .font(.subheadline.weight(.bold))
+                            .foregroundStyle(itemColor)
+                            .frame(width: 24, height: 24)
+                    }
+                }
+                if state.leadingItems.contains(.name) {
+                    Text(dynamicIslandName(state.compactLeadingTitle,
+                                           limit: state.nameCharacterLimit))
+                        .font(.footnote.weight(.semibold))
+                        .foregroundStyle(hasOverdueTask
+                                         ? Color(hex: "FF453A") : .white)
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                }
             }
-            .frame(maxWidth: 18 + dynamicIslandNameWidth(
-                limit: state.nameCharacterLimit),
-                   alignment: .leading)
+            .fixedSize(horizontal: true, vertical: false)
             .accessibilityLabel(state.remainingCount == 0
                                 ? "タスクはおしまい"
                                 : "次のタスク、\(state.compactLeadingTitle)")
-        case .countOnly:
-            EmptyView()
-        case .characterAndCount:
-            if state.showsCharacter {
-                WidgetCharacterFace(
-                    characterID: state.characterID,
-                    sleeping: state.remainingCount == 0,
-                    size: 24,
-                    accent: Color(hex: state.accentHex)
-                )
-            } else {
-                Image(systemName: "pawprint.fill")
-                    .font(.subheadline.weight(.bold))
-                    .foregroundStyle(Color(hex: state.accentHex))
-                    .frame(width: 24, height: 24)
-            }
-        case .iconOnly:
-            if state.appLockDisplay == .hide {
-                Image(systemName: "lock.fill")
-                    .font(.subheadline.weight(.bold))
-                    .foregroundStyle(Color(hex: state.accentHex))
-            } else {
-                Image(systemName: "pawprint.fill")
-                    .font(.subheadline.weight(.bold))
-                    .foregroundStyle(Color(hex: state.accentHex))
-            }
         }
     }
 
     @ViewBuilder
     var compactTrailing: some View {
-        if state.dynamicIslandDisplay == .iconOnly {
+        if state.countDisplay == .none {
             EmptyView()
         } else if state.appLockDisplay == .hide {
             Image(systemName: "lock.fill")
                 .font(.subheadline.weight(.bold))
-        } else if state.isNearMode {
-            Text("\(state.nearCount ?? 0)/\(state.remainingCount)件")
+        } else {
+            Text(state.compactCountText)
                 .font(.subheadline.monospacedDigit().weight(.bold))
+                .foregroundStyle(hasOverdueTask
+                                 ? Color(hex: "FF453A") : .white)
                 .lineLimit(1)
                 .minimumScaleFactor(0.7)
-        } else {
-            Text("\(state.remainingCount)件")
-                .font(.subheadline.monospacedDigit().weight(.bold))
         }
     }
 
@@ -1109,14 +1217,14 @@ struct RemainingDynamicIslandPieces {
             Image(systemName: "lock.fill")
                 .font(.subheadline.weight(.bold))
                 .foregroundStyle(Color(hex: state.accentHex))
-        } else if state.dynamicIslandDisplay == .iconOnly {
+        } else if state.leadingItems.contains(.icon) {
             Image(systemName: "pawprint.fill")
                 .font(.subheadline.weight(.bold))
-                .foregroundStyle(Color(hex: state.accentHex))
+                .foregroundStyle(itemColor)
         } else {
             Text("\(state.headlineCount)")
                 .font(.subheadline.monospacedDigit().weight(.bold))
-                .foregroundStyle(Color(hex: state.accentHex))
+                .foregroundStyle(itemColor)
         }
     }
 }

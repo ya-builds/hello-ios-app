@@ -73,6 +73,17 @@ final class WatchSyncManager: NSObject, ObservableObject {
         }
     }
 
+    /// Sends the current Pomodoro state to the Watch right away by
+    /// republishing the last snapshot (publish always attaches the
+    /// fresh Pomodoro state). Used after Pomodoro operations that
+    /// happen outside ContentView (Live Activity, background
+    /// shortcuts), where the changed-notification observer in the
+    /// view may not be alive.
+    func publishPomodoroUpdate() {
+        activate()
+        republishLastSnapshot()
+    }
+
     private func republishLastSnapshot() {
         guard let data = UserDefaults.standard.data(forKey: lastSnapshotKey),
               let snapshot = try? JSONDecoder().decode(WatchSnapshot.self, from: data) else {
@@ -120,6 +131,12 @@ final class WatchSyncManager: NSObject, ObservableObject {
             UserDefaults.standard.set(data, forKey: pendingActionsKey)
         }
         NotificationCenter.default.post(name: Self.actionReceivedNotification, object: nil)
+        // Apply right away in the background and rebuild badge and
+        // notifications, instead of waiting for the next launch.
+        // When the app is active ContentView applies it instead.
+        Task { @MainActor in
+            await BackgroundHomeUpdater.runIfAppNotActive()
+        }
     }
 }
 

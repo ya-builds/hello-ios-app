@@ -186,6 +186,7 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
             )
             StartedEntryLiveActivityActionHandler.syncCurrentStored()
         }
+        await BackgroundHomeUpdater.runIfAppNotActive()
     }
 
     private func handleSiteTimingNotificationAction(userInfo: [AnyHashable: Any], action: String) {
@@ -203,6 +204,7 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
         )
         Task { @MainActor in
             StartedEntryLiveActivityActionHandler.syncCurrentStored()
+            await BackgroundHomeUpdater.runIfAppNotActive()
         }
     }
 }

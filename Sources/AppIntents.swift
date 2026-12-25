@@ -370,7 +370,7 @@ struct AddPocketLinkTaskIntent: AppIntent {
         parameters.autoExpire = autoExpire
         parameters.repeatKind = repeatKind.kind
         parameters.weekdays = weekdays ?? []
-        parameters.monthDay = monthDay ?? 1
+        parameters.monthDay = monthDay
         parameters.intervalValue = intervalValue ?? 1
         parameters.endDay = endDate.map {
             DayBoundary.current.logicalDate(for: $0)
@@ -541,6 +541,7 @@ struct StartPomodoroPocketLinkIntent: AppIntent {
         }
         // Wait for the Live Activity update so it is not lost when
         // this background process is stopped right after returning.
+        await MainActor.run { WatchSyncManager.shared.publishPomodoroUpdate() }
         await PomodoroLiveActivityManager.syncCurrentAndWait()
         WidgetCenter.shared.reloadAllTimelines()
         PocketLinkIntentData.notifyStoredDataChanged()
@@ -559,6 +560,7 @@ struct EndPomodoroPocketLinkIntent: AppIntent {
             return .result()
         }
         _ = PomodoroStore.perform(action: "end")
+        await MainActor.run { WatchSyncManager.shared.publishPomodoroUpdate() }
         await PomodoroLiveActivityManager.syncCurrentAndWait()
         WidgetCenter.shared.reloadAllTimelines()
         PocketLinkIntentData.notifyStoredDataChanged()

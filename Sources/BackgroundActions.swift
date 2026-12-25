@@ -837,6 +837,16 @@ enum WeatherTaskCreator {
 /// plus updateBadge, reading settings from UserDefaults.
 @MainActor
 enum BackgroundHomeUpdater {
+    /// Rebuilds badge/notifications/widget/Watch/Live Activities
+    /// after an action that arrived while the app UI is not alive
+    /// (Watch action, notification action, Live Activity button).
+    /// When the app is active, ContentView's observers do the same
+    /// refresh from the live stores, so this stays out of the way.
+    static func runIfAppNotActive() async {
+        guard UIApplication.shared.applicationState != .active else { return }
+        await run()
+    }
+
     static func run() async {
         let linkStore = LinkStore()
         let taskStore = TaskStore(generateOnInit: false)
@@ -874,6 +884,23 @@ enum BackgroundHomeUpdater {
         }.count
         try? await UNUserNotificationCenter.current()
             .setBadgeCount(siteCount + taskCount)
+        SurfaceActionReconciler.recordBadge(
+            count: siteCount + taskCount,
+            entryIDs: badgeCountMode == "none" ? []
+                : linkStore.items.filter { item in
+                    item.isArchived != true && !item.isOptionalSite && inScope(item)
+                        && !item.isDoneToday && !item.isSkippedToday
+                        && (badgeCountMode == "incomplete"
+                            || !(item.lastOpenedAt.map {
+                                DayBoundary.isSameLogicalDay($0, Date())
+                            } ?? false))
+                }.map { "site-\($0.id.uuidString)" }
+                + taskStore.targetCards().filter {
+                    $0.isPending
+                        && (todayTags.contains("すべて") || todayTags.contains($0.definition.tag))
+                }.map { "task-\($0.id.uuidString)" }
+        )
+        SharedDataMirror.mirrorFromStandardDefaults()
 
         // Widget snapshot
         publishWidgetSnapshot(linkStore: linkStore, taskStore: taskStore)
@@ -1405,6 +1432,10 @@ final class BackupSettingsStore: ObservableObject {
             recordError(error.localizedDescription)
             return
         }
+        // Count the backup reminder from this backup right away,
+        // so the old schedule does not fire before the app is
+        // opened again. Only that one notification is rebuilt.
+        await ReminderStore().rescheduleBackupReminder()
         // Sync copy runs only after the main backup succeeded.
         // Its failure never turns the backup itself into a failure.
         await runSyncCopyIfNeeded()

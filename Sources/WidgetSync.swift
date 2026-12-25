@@ -269,23 +269,90 @@ struct LiveActivitySettingsRows: View {
                     .foregroundStyle(.secondary)
                     .padding(.leading, 16)
             }
-            Picker("Dynamic Islandの表示",
-                   selection: dynamicIslandBinding(
-                       \.remainingDynamicIslandDisplay
-                   )) {
-                Text("直近タスク＋件数")
-                    .tag(RemainingDynamicIslandDisplay.nextTaskAndCount)
-                Text("件数だけ")
-                    .tag(RemainingDynamicIslandDisplay.countOnly)
-                Text("キャラクター＋件数")
-                    .tag(RemainingDynamicIslandDisplay.characterAndCount)
-                Text("アイコンだけ")
-                    .tag(RemainingDynamicIslandDisplay.iconOnly)
+            Text("Dynamic Islandの左側")
+                .disabled(!pomodoroSettings.effectiveRemainingLiveActivityEnabled)
+            Toggle("タスク名",
+                   isOn: remainingLeadingItemBinding(.name))
+                .padding(.leading, 16)
+                .disabled(!pomodoroSettings.effectiveRemainingLiveActivityEnabled)
+            Toggle("キャラクター",
+                   isOn: remainingLeadingItemBinding(.character))
+                .padding(.leading, 16)
+                .disabled(!pomodoroSettings.effectiveRemainingLiveActivityEnabled)
+            Toggle("アイコン",
+                   isOn: remainingLeadingItemBinding(.icon))
+                .padding(.leading, 16)
+                .disabled(!pomodoroSettings.effectiveRemainingLiveActivityEnabled)
+            nameCharacterLimitRow(
+                \.remainingNameCharacterLimit, label: "タスク名の文字数")
+                .padding(.leading, 16)
+                .disabled(!pomodoroSettings.effectiveRemainingLiveActivityEnabled
+                    || !pomodoroSettings
+                        .remainingDynamicIslandLeadingItems.contains(.name))
+            Picker("Dynamic Islandの右側",
+                   selection: remainingCountBinding) {
+                Text("2/3件")
+                    .tag(RemainingCountDisplay.nearAndTotal)
+                Text("残2件")
+                    .tag(RemainingCountDisplay.remainingNear)
+                Text("なし")
+                    .tag(RemainingCountDisplay.none)
             }
             .tint(.primary)
             .disabled(!pomodoroSettings.effectiveRemainingLiveActivityEnabled)
-            nameCharacterLimitRow(\.remainingNameCharacterLimit)
+            if pomodoroSettings.remainingDynamicIslandLeadingItems.isEmpty
+                && pomodoroSettings.remainingCountDisplay == .none {
+                Text("Dynamic Islandには出ません（ロック画面だけに出ます）")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            Text("ロック画面の表示")
                 .disabled(!pomodoroSettings.effectiveRemainingLiveActivityEnabled)
+            HStack(spacing: 6) {
+                Text("表示行数")
+                Spacer(minLength: 8)
+                Text("\(pomodoroSettings.remainingLockRowCount)行")
+                    .foregroundStyle(.secondary)
+                Stepper("", value: dynamicIslandBinding(
+                    \.remainingLockRowCount), in: 1...5)
+                .labelsHidden()
+            }
+            .padding(.leading, 16)
+            .disabled(!pomodoroSettings.effectiveRemainingLiveActivityEnabled)
+            Picker("文字の大きさ",
+                   selection: dynamicIslandBinding(
+                       \.remainingLockTextSize
+                   )) {
+                Text("小").tag(RemainingLockTextSize.small)
+                Text("標準").tag(RemainingLockTextSize.standard)
+                Text("大").tag(RemainingLockTextSize.large)
+            }
+            .tint(.primary)
+            .padding(.leading, 16)
+            .disabled(!pomodoroSettings.effectiveRemainingLiveActivityEnabled)
+            Picker("ボタンの大きさ",
+                   selection: dynamicIslandBinding(
+                       \.remainingLockButtonSize
+                   )) {
+                Text("小").tag(RemainingLockButtonSize.small)
+                Text("標準").tag(RemainingLockButtonSize.standard)
+                Text("大").tag(RemainingLockButtonSize.large)
+            }
+            .tint(.primary)
+            .padding(.leading, 16)
+            .disabled(!pomodoroSettings.effectiveRemainingLiveActivityEnabled)
+            Picker("キャラクターの大きさ",
+                   selection: dynamicIslandBinding(
+                       \.remainingLockCharacterSize
+                   )) {
+                Text("なし").tag(RemainingLockCharacterSize.none)
+                Text("小").tag(RemainingLockCharacterSize.small)
+                Text("標準").tag(RemainingLockCharacterSize.standard)
+                Text("大").tag(RemainingLockCharacterSize.large)
+            }
+            .tint(.primary)
+            .padding(.leading, 16)
+            .disabled(!pomodoroSettings.effectiveRemainingLiveActivityEnabled)
             Text("未完了タスクはタグにかかわらず全件表示し、サイトは含みません。")
                 .font(.caption)
                 .foregroundStyle(.secondary)
@@ -308,10 +375,11 @@ struct LiveActivitySettingsRows: View {
     /// preview above each kind uses the same value, so changing
     /// it shows how the name is cut.
     private func nameCharacterLimitRow(
-        _ keyPath: WritableKeyPath<PomodoroSettings, Int>
+        _ keyPath: WritableKeyPath<PomodoroSettings, Int>,
+        label: String = "名前の文字数"
     ) -> some View {
         HStack(spacing: 6) {
-            Text("名前の文字数")
+            Text(label)
             Spacer(minLength: 8)
             Text("\(pomodoroSettings[keyPath: keyPath])文字")
                 .foregroundStyle(.secondary)
@@ -372,6 +440,41 @@ struct LiveActivitySettingsRows: View {
             return
         }
         nearMinutesBinding.wrappedValue = minutes
+    }
+
+    /// Left/right choices for the remaining-task island. The
+    /// left side is combinable on/off items (all off is なし).
+    /// Both sides empty is allowed: the compact island shows
+    /// nothing and the activity only appears on the Lock Screen.
+    private func remainingLeadingItemBinding(
+        _ item: RemainingDynamicIslandLeadingItems
+    ) -> Binding<Bool> {
+        Binding(
+            get: {
+                pomodoroSettings.remainingDynamicIslandLeadingItems
+                    .contains(item)
+            },
+            set: { enabled in
+                updatePomodoroSettings {
+                    if enabled {
+                        $0.remainingDynamicIslandLeadingItems.insert(item)
+                    } else {
+                        $0.remainingDynamicIslandLeadingItems.remove(item)
+                    }
+                }
+            }
+        )
+    }
+
+    private var remainingCountBinding: Binding<RemainingCountDisplay> {
+        Binding(
+            get: { pomodoroSettings.remainingCountDisplay },
+            set: { value in
+                updatePomodoroSettings {
+                    $0.remainingCountDisplay = value
+                }
+            }
+        )
     }
 
     private func dynamicIslandBinding<Value>(
@@ -919,6 +1022,12 @@ struct LiveActivityPreviewView: View {
                 RemainingDynamicIslandPieces(
                     state: remainingState, interactive: false,
                     previewShowsPomodoroButton: true)))
+            if settings.remainingDynamicIslandLeadingItems.isEmpty
+                && settings.remainingCountDisplay == .none {
+                Text("小さい表示は空っぽです（Dynamic Islandには出ません）")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
         }
     }
 
@@ -973,8 +1082,9 @@ struct LiveActivityPreviewView: View {
         let range = TimeInterval(
             min(max(settings.remainingNearMinutes, 1), 1440) * 60)
         let now = Date()
-        let sampleTitles = ["勉強サイトの続きをやる", "英単語", "散歩"]
-        let pool = (0..<3).map { index -> RemainingLiveActivityTask in
+        let sampleTitles = ["勉強サイトの続きをやる", "英単語", "散歩",
+                            "買い物", "部屋の片付け"]
+        let pool = (0..<5).map { index -> RemainingLiveActivityTask in
             let entry = previewEntries.indices.contains(index)
                 ? previewEntries[index] : nil
             let start: Date?
@@ -1009,12 +1119,23 @@ struct LiveActivityPreviewView: View {
             inkHex: theme.inkHex,
             backgroundHex: theme.backgroundHex,
             photo: photo,
-            dynamicIslandDisplayRaw: settings.remainingDynamicIslandDisplay.rawValue,
+            dynamicIslandDisplayRaw: settings.legacyRemainingDynamicIslandDisplay.rawValue,
             showsTaskNames: settings.liveActivityShowsTaskNames,
             dynamicIslandNameCharacterLimit:
                 settings.remainingNameCharacterLimit,
             nearCount: selection.nearCount,
-            selectionModeRaw: selection.mode.rawValue)
+            selectionModeRaw: selection.mode.rawValue,
+            countDisplayRaw: settings.remainingCountDisplay.rawValue,
+            leadingDisplayRaw: settings
+                .remainingDynamicIslandLeadingItems
+                .approximateSingleChoiceRawValue,
+            leadingItemsRaw: settings
+                .remainingDynamicIslandLeadingItems.rawNames,
+            lockRowCount: settings.remainingLockRowCount,
+            lockTextSizeRaw: settings.remainingLockTextSize.rawValue,
+            lockButtonSizeRaw: settings.remainingLockButtonSize.rawValue,
+            lockCharacterSizeRaw:
+                settings.remainingLockCharacterSize.rawValue)
     }
 
     // MARK: Layout

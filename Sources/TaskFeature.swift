@@ -854,7 +854,9 @@ struct TaskAddParameters {
     var autoExpire: Bool = false
     var repeatKind: TaskRepeatKind = .once
     var weekdays: [Int] = []
-    var monthDay: Int = 1
+    /// Nil means unspecified: the day of the month on which the
+    /// parameters are received is used, like the add screen.
+    var monthDay: Int?
     var intervalValue: Int = 1
     var endDay: Date?
     /// Start time within the scheduled day. Nil means no start time.
@@ -912,7 +914,7 @@ struct TaskAddParameters {
             weekdays = weekdaysRaw.split(separator: ",")
                 .compactMap { Int($0.trimmingCharacters(in: .whitespaces)) }
         }
-        monthDay = values["monthDay"].flatMap(Int.init) ?? 1
+        monthDay = values["monthDay"].flatMap(Int.init)
         intervalValue = values["interval"].flatMap(Int.init) ?? 1
         endDay = values["endDate"].flatMap(Self.parseDay)
         if let startTime = values["startTime"],
@@ -982,7 +984,14 @@ struct TaskAddParameters {
         let validEstimate = estimateMinutes.flatMap {
             (1...10080).contains($0) ? $0 : nil
         }
-        let validWeekdays = Array(Set(weekdays.filter { (1...7).contains($0) })).sorted()
+        var validWeekdays = Array(Set(weekdays.filter { (1...7).contains($0) })).sorted()
+        // Weekday-specified / monthly repeats without a specified
+        // weekday or day use the receipt day, like the add screen,
+        // so no task that never occurs is created.
+        if validWeekdays.isEmpty {
+            validWeekdays = [calendar.component(.weekday, from: today)]
+        }
+        let resolvedMonthDay = monthDay ?? calendar.component(.day, from: today)
         return TaskDefinition(
             tag: resolvedTag,
             text: String(title.trimmingCharacters(in: .whitespacesAndNewlines).prefix(200)),
@@ -991,7 +1000,7 @@ struct TaskAddParameters {
             minute: startMinute.map { min(max($0, 0), 59) } ?? 0,
             repeatKind: repeatKind,
             weekdays: validWeekdays,
-            monthDay: min(max(monthDay, 1), 31),
+            monthDay: min(max(resolvedMonthDay, 1), 31),
             intervalValue: min(max(intervalValue, 1), 365),
             startDay: day,
             endDay: validEndDay,
@@ -1212,8 +1221,8 @@ final class TaskStore: ObservableObject {
     /// This is the same addition as manual entry with the fields
     /// filled in from the parameters: no duplicate check, so
     /// running it again adds another copy. When no task tag exists
-    /// at all and none was specified, one is created the same way
-    /// the app's default task tag is.
+    /// at all and none was specified, the task is added with no
+    /// tag; no default tag is created.
     nonisolated static func addTaskFromParameters(
         _ parameters: TaskAddParameters, at date: Date = Date()
     ) -> ShortcutTaskAddResult? {
@@ -1222,9 +1231,6 @@ final class TaskStore: ObservableObject {
         guard !text.isEmpty else { return nil }
 
         var state = loadState()
-        if parameters.tag == nil, storedTaskTags(state: state).isEmpty {
-            ensureDefaultTaskTagInState(&state)
-        }
         let definition = parameters.makeDefinition(
             taskTagsInOrder: storedTaskTags(state: state), now: date)
         state.definitions.append(definition)
@@ -1244,53 +1250,10 @@ final class TaskStore: ObservableObject {
         let text = parameters.title
             .trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return nil }
-        var state = loadState()
-        if parameters.tag == nil, storedTaskTags(state: state).isEmpty {
-            ensureDefaultTaskTagInState(&state)
-            saveState(state)
-        }
+        let state = loadState()
         return parameters.makeDefinition(
             taskTagsInOrder: storedTaskTags(state: state), now: date)
     }
-
-    /// Creates the default task tag in the stored state/categories
-    /// when none exists, mirroring the in-app default.
-    private nonisolated static func ensureDefaultTaskTagInState(_ state: inout State) {
-        let defaults = UserDefaults.standard
-        let categoriesKey = "pocketLink.categories.v1"
-        var categories = defaults.stringArray(forKey: categoriesKey) ?? []
-        if categories.isEmpty {
-            categories = ["勉強", "ゲーム", "ナレッジ"]
-        }
-        guard !categories.contains(where: { state.tagKinds[$0] == .task }) else {
-            return
-        }
-        var name = "タスク"
-        var suffix = 2
-        while categories.contains(name) {
-            name = "タスク\(suffix)"
-            suffix += 1
-        }
-        categories.insert(name, at: 0)
-        defaults.set(categories, forKey: categoriesKey)
-        state.tagKinds[name] = .task
-        defaults.set(true, forKey: "pocketLink.defaultTaskTagEnsured")
-        // Keep the tag bar order in step: the new task tag goes
-        // right after 「すべて」, matching the in-app default.
-        let orderKey = "pocketLink.tagDisplayOrder"
-        if let raw = defaults.string(forKey: orderKey),
-           let data = raw.data(using: .utf8),
-           var order = try? JSONDecoder().decode([String].self, from: data) {
-            order.removeAll { $0 == name }
-            let insertIndex = (order.firstIndex(of: "すべて") ?? -1) + 1
-            order.insert(name, at: min(insertIndex, order.count))
-            if let encoded = try? JSONEncoder().encode(order),
-               let text = String(data: encoded, encoding: .utf8) {
-                defaults.set(text, forKey: orderKey)
-            }
-        }
-    }
-
     // MARK: Backup
 
     func exportBackup() -> TaskBackup {
@@ -2556,9 +2519,13 @@ struct TaskDefinitionEditView: View {
         _memo = State(initialValue: definition?.memo ?? "")
         let candidateTag = (definition?.tag ?? initialTag ?? "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
+        // An existing / confirmation definition with no tag stays
+        // tagless instead of silently taking the first task tag.
         _selectedTag = State(initialValue: options.contains(candidateTag)
             ? candidateTag
-            : (options.first ?? Self.newTagValue))
+            : (definition != nil && candidateTag.isEmpty
+                ? ""
+                : (options.first ?? Self.newTagValue)))
         _newTag = State(initialValue: "")
         _time = State(initialValue: calendar.date(bySettingHour: definition?.hour ?? 9,
                                                   minute: definition?.minute ?? 0,
@@ -2569,7 +2536,7 @@ struct TaskDefinitionEditView: View {
             ?? [calendar.component(.weekday, from: logicalToday)]))
         _monthDay = State(initialValue: definition?.monthDay
             ?? calendar.component(.day, from: logicalToday))
-        _intervalValue = State(initialValue: definition?.intervalValue ?? 2)
+        _intervalValue = State(initialValue: definition?.intervalValue ?? 1)
         _startDay = State(initialValue: start)
         _hasEndDay = State(initialValue: definition?.endDay != nil)
         _endDay = State(initialValue: definition?.endDay ?? start)
@@ -2612,8 +2579,8 @@ struct TaskDefinitionEditView: View {
         if text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             return "文言を入力してください。"
         }
-        if tagName.isEmpty {
-            return "タグを選ぶか、新しいタグ名を入力してください。"
+        if selectedTag == Self.newTagValue, tagName.isEmpty {
+            return "新しいタグ名を入力してください。"
         }
         if repeatKind == .weekly, weekdays.isEmpty {
             return "曜日を1つ以上選んでください。"
@@ -2701,6 +2668,7 @@ struct TaskDefinitionEditView: View {
                                 Text(tag).tag(tag)
                             }
                             Text("新しいタグ…").tag(Self.newTagValue)
+                            Text("タグなし").tag("")
                         }
                         if selectedTag == Self.newTagValue {
                             TextField("新しいタグ名", text: $newTag)

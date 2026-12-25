@@ -889,6 +889,12 @@ final class RemainingNotificationStore: ObservableObject {
         var revivalEligible: Bool
         var started: Bool
         var checksUsed: Int
+        /// Today's chain start (by the day-boundary logical day) has
+        /// already passed when this chain is first observed, e.g.
+        /// the rule time was just changed to 5:00 in the afternoon:
+        /// notify immediately as today's chain instead of waiting
+        /// for the next checkpoint or tomorrow.
+        var forceImmediate: Bool = false
     }
 
     private static func chainStateKey(rule: RemainingNotificationRule, logicalDay: Date, chainStart: Date) -> String {
@@ -956,6 +962,7 @@ final class RemainingNotificationStore: ObservableObject {
                       chainStart: Date,
                       chainBoundary: Date,
                       remaining: Bool,
+                      isCurrentLogicalDay: Bool = false,
                       allRemainingCreatedAfter: (Date) -> Bool) -> ChainInfo {
             let previous = states[key]
             let effectiveStart = previous?.revivalStartAt ?? chainStart
@@ -984,6 +991,22 @@ final class RemainingNotificationStore: ObservableObject {
                     checksUsed = min(checksUsed, maxCount)
                 }
             }
+            // First observation of today's already-started chain
+            // forces an immediate notification only when it is not
+            // simply a new day: either nothing was ever observed, or
+            // a chain for this rule was observed earlier in this
+            // logical day under a different start (the rule time or
+            // the day boundary was just changed).
+            let observedEarlierToday = states.contains { entry in
+                entry.key.hasPrefix(rule.id.uuidString + "|")
+                    && entry.key != key
+                    && boundary.logicalDate(for: entry.value.lastObservedAt)
+                        == logicalToday
+            }
+            let forceImmediate = remaining && previous == nil
+                && isCurrentLogicalDay && chainStart <= now
+                && now <= chainBoundary
+                && (states.isEmpty || observedEarlierToday)
             return ChainInfo(
                 key: key,
                 groupKey: groupKey,
@@ -996,7 +1019,8 @@ final class RemainingNotificationStore: ObservableObject {
                 nextCheckpoint: checkpoints.next,
                 revivalEligible: revivalEligible && previous?.revivalUsed != true,
                 started: started,
-                checksUsed: checksUsed
+                checksUsed: checksUsed,
+                forceImmediate: forceImmediate
             )
         }
 
@@ -1059,6 +1083,7 @@ final class RemainingNotificationStore: ObservableObject {
                         chainStart: start,
                         chainBoundary: chainBoundary,
                         remaining: card.isPending,
+                        isCurrentLogicalDay: effectiveDay == logicalToday,
                         allRemainingCreatedAfter: { createdAt > $0 }
                     ))
                 }
@@ -1104,6 +1129,7 @@ final class RemainingNotificationStore: ObservableObject {
                 chainStart: current.start,
                 chainBoundary: chainBoundary,
                 remaining: remaining,
+                isCurrentLogicalDay: current.logicalDay == logicalToday,
                 allRemainingCreatedAfter: { checkpoint in
                     let itemDates = scopedRemainingItems.map { $0.createdAt ?? .distantPast }
                     let taskDates = scopedRemainingTasks.map(\.definition.createdAt)
@@ -1122,10 +1148,11 @@ final class RemainingNotificationStore: ObservableObject {
                 guard let next = info.nextCheckpoint else { return false }
                 return next <= endOfLogicalToday
             }
-            guard !hasCheckpointToday else { continue }
             let candidates = group.filter {
-                $0.remaining && $0.revivalEligible && now <= $0.boundary
-                    && $0.pastCheckpointCount > 0
+                $0.remaining && now <= $0.boundary
+                    && ($0.forceImmediate
+                        || (!hasCheckpointToday && $0.revivalEligible
+                            && $0.pastCheckpointCount > 0))
             }
             if let chosen = candidates.max(by: { $0.chainStart < $1.chainStart }) {
                 immediateKeys.insert(chosen.key)

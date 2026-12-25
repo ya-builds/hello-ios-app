@@ -49,6 +49,119 @@ enum RemainingNearPriority: String, Codable, Equatable, CaseIterable {
     case deadline
 }
 
+/// How the compact Dynamic Island writes the remaining-task
+/// count. In near mode with 2 near tasks out of 3 incomplete:
+/// `none` shows no count, `nearAndTotal` reads 2/3件 and
+/// `remainingNear` reads 残2件. Outside near mode the count is
+/// the incomplete total, with 残 added only for `remainingNear`.
+enum RemainingCountDisplay: String, Codable, Equatable, CaseIterable {
+    case nearAndTotal
+    case remainingNear
+    case none
+}
+
+/// Lock Screen sizes for the remaining-task Live Activity. The
+/// activity height follows its content, so there is deliberately
+/// no separate height setting: row count, text, buttons and the
+/// character decide it. Dynamic Island is unaffected.
+enum RemainingLockTextSize: String, Codable, Equatable, CaseIterable {
+    case small
+    case standard
+    case large
+}
+
+enum RemainingLockButtonSize: String, Codable, Equatable, CaseIterable {
+    case small
+    case standard
+    case large
+}
+
+enum RemainingLockCharacterSize: String, Codable, Equatable, CaseIterable {
+    case none
+    case small
+    case standard
+    case large
+}
+
+/// What the left side of the compact Dynamic Island shows for
+/// the remaining-task activity; the right side is the count
+/// (`RemainingCountDisplay`). Each item is an independent
+/// on/off choice, so they can be combined (for example the paw
+/// icon plus the task name, as the old combined choice showed);
+/// all off is the なし state. Displayed in icon, character,
+/// task-name order.
+struct RemainingDynamicIslandLeadingItems:
+    OptionSet, Codable, Equatable, Hashable {
+    let rawValue: Int
+
+    static let icon = RemainingDynamicIslandLeadingItems(rawValue: 1 << 0)
+    static let character = RemainingDynamicIslandLeadingItems(rawValue: 1 << 1)
+    static let name = RemainingDynamicIslandLeadingItems(rawValue: 1 << 2)
+
+    /// The default combination, matching the look before the
+    /// left/right split: paw icon plus task name.
+    static let `default`: RemainingDynamicIslandLeadingItems = [.icon, .name]
+
+    /// Stable string names for settings/backups and Live
+    /// Activity content, in display order.
+    var rawNames: [String] {
+        var names: [String] = []
+        if contains(.icon) { names.append("icon") }
+        if contains(.character) { names.append("character") }
+        if contains(.name) { names.append("name") }
+        return names
+    }
+
+    init(rawValue: Int) {
+        self.rawValue = rawValue
+    }
+
+    init(rawNames: [String]) {
+        var items: RemainingDynamicIslandLeadingItems = []
+        for name in rawNames {
+            switch name {
+            case "icon": items.insert(.icon)
+            case "character": items.insert(.character)
+            case "name": items.insert(.name)
+            default: break
+            }
+        }
+        self = items
+    }
+
+    /// The combination the old combined choice maps to.
+    init(legacy: RemainingDynamicIslandDisplay) {
+        switch legacy {
+        case .nextTaskAndCount: self = [.icon, .name]
+        case .countOnly: self = []
+        case .characterAndCount: self = [.character]
+        case .iconOnly: self = [.icon]
+        }
+    }
+
+    /// The combination the short-lived single-choice left side
+    /// (タスク名 / キャラクター / アイコン / なし) maps to.
+    init(singleChoiceRawValue: String) {
+        switch singleChoiceRawValue {
+        case "name": self = [.name]
+        case "character": self = [.character]
+        case "icon": self = [.icon]
+        case "none": self = []
+        default: self = .default
+        }
+    }
+
+    /// Approximate single-choice value, written so a version
+    /// with the single-choice left side reading a newer backup
+    /// gets a close look.
+    var approximateSingleChoiceRawValue: String {
+        if contains(.name) { return "name" }
+        if contains(.character) { return "character" }
+        if contains(.icon) { return "icon" }
+        return "none"
+    }
+}
+
 /// Which kind of Live Activity is prominent in the compact
 /// Dynamic Island. `automatic` follows the situation (Pomodoro,
 /// then started entries, then remaining tasks). A prioritised kind
@@ -80,9 +193,17 @@ struct PomodoroSettings: Codable, Equatable {
     /// Show all incomplete tasks on the Lock Screen.
     var remainingLiveActivityEnabled: Bool = true
     /// Keep the incomplete-task activity visible even at zero.
-    var remainingLiveActivityKeepWhenZeroEnabled: Bool = true
+    var remainingLiveActivityKeepWhenZeroEnabled: Bool = false
+    /// Legacy combined compact Dynamic Island choice, kept only
+    /// so older settings/backups migrate to the split left/right
+    /// choices below and older versions reading a newer backup
+    /// get an approximate value. Kept in step by `normalized`.
     var remainingDynamicIslandDisplay: RemainingDynamicIslandDisplay =
         .nextTaskAndCount
+    /// Left side of the compact Dynamic Island: any combination
+    /// of アイコン / キャラクター / タスク名, all off for なし.
+    var remainingDynamicIslandLeadingItems:
+        RemainingDynamicIslandLeadingItems = .default
     var pomodoroDynamicIslandDisplay: PomodoroDynamicIslandDisplay =
         .characterAndTime
     var startedEntryDynamicIslandDisplay: StartedEntryDynamicIslandDisplay =
@@ -100,8 +221,8 @@ struct PomodoroSettings: Codable, Equatable {
     var startedEntryNameCharacterLimit: Int = 6
     var remainingNameCharacterLimit: Int = 6
     /// Remaining-task Live Activity selection (上から1件 / 直近).
-    /// Defaults to the long-standing top-of-list behaviour.
-    var remainingTaskSelectionMode: RemainingTaskSelectionMode = .first
+    /// Defaults to near tasks only.
+    var remainingTaskSelectionMode: RemainingTaskSelectionMode = .near
     /// Near range in minutes: a task whose start time or deadline
     /// is at or before now + this range counts as near (past times
     /// always count).
@@ -110,6 +231,16 @@ struct PomodoroSettings: Codable, Equatable {
     /// In near mode with nothing near, show the top task anyway.
     /// Defaults to showing no task (counts only).
     var remainingNearFallbackToFirst: Bool = false
+    /// Count pattern for the compact Dynamic Island (なし /
+    /// 2/3件 / 残2件). Defaults to the near/total form.
+    var remainingCountDisplay: RemainingCountDisplay = .nearAndTotal
+    /// Lock Screen remaining-task display: 1...5 rows and the
+    /// text / button / character sizes. Defaults match the look
+    /// before these settings existed.
+    var remainingLockRowCount: Int = 3
+    var remainingLockTextSize: RemainingLockTextSize = .standard
+    var remainingLockButtonSize: RemainingLockButtonSize = .standard
+    var remainingLockCharacterSize: RemainingLockCharacterSize = .standard
     /// Used only to reconcile the local and App Group copies when
     /// sharing becomes available again. Optional for older backups.
     var updatedAt: Date? = nil
@@ -123,9 +254,11 @@ struct PomodoroSettings: Codable, Equatable {
         pomodoroLiveActivityEnabled: Bool = true,
         startedEntryLiveActivityEnabled: Bool = true,
         remainingLiveActivityEnabled: Bool = true,
-        remainingLiveActivityKeepWhenZeroEnabled: Bool = true,
+        remainingLiveActivityKeepWhenZeroEnabled: Bool = false,
         remainingDynamicIslandDisplay: RemainingDynamicIslandDisplay =
             .nextTaskAndCount,
+        remainingDynamicIslandLeadingItems:
+            RemainingDynamicIslandLeadingItems = .default,
         pomodoroDynamicIslandDisplay: PomodoroDynamicIslandDisplay =
             .characterAndTime,
         startedEntryDynamicIslandDisplay: StartedEntryDynamicIslandDisplay =
@@ -134,10 +267,15 @@ struct PomodoroSettings: Codable, Equatable {
         liveActivityShowsTaskNames: Bool = true,
         startedEntryNameCharacterLimit: Int = 6,
         remainingNameCharacterLimit: Int = 6,
-        remainingTaskSelectionMode: RemainingTaskSelectionMode = .first,
+        remainingTaskSelectionMode: RemainingTaskSelectionMode = .near,
         remainingNearMinutes: Int = 120,
         remainingNearPriority: RemainingNearPriority = .startTime,
         remainingNearFallbackToFirst: Bool = false,
+        remainingCountDisplay: RemainingCountDisplay = .nearAndTotal,
+        remainingLockRowCount: Int = 3,
+        remainingLockTextSize: RemainingLockTextSize = .standard,
+        remainingLockButtonSize: RemainingLockButtonSize = .standard,
+        remainingLockCharacterSize: RemainingLockCharacterSize = .standard,
         updatedAt: Date? = nil
     ) {
         self.focusMinutes = focusMinutes
@@ -151,6 +289,8 @@ struct PomodoroSettings: Codable, Equatable {
         self.remainingLiveActivityKeepWhenZeroEnabled =
             remainingLiveActivityKeepWhenZeroEnabled
         self.remainingDynamicIslandDisplay = remainingDynamicIslandDisplay
+        self.remainingDynamicIslandLeadingItems =
+            remainingDynamicIslandLeadingItems
         self.pomodoroDynamicIslandDisplay = pomodoroDynamicIslandDisplay
         self.startedEntryDynamicIslandDisplay =
             startedEntryDynamicIslandDisplay
@@ -164,6 +304,11 @@ struct PomodoroSettings: Codable, Equatable {
         self.remainingNearMinutes = remainingNearMinutes
         self.remainingNearPriority = remainingNearPriority
         self.remainingNearFallbackToFirst = remainingNearFallbackToFirst
+        self.remainingCountDisplay = remainingCountDisplay
+        self.remainingLockRowCount = remainingLockRowCount
+        self.remainingLockTextSize = remainingLockTextSize
+        self.remainingLockButtonSize = remainingLockButtonSize
+        self.remainingLockCharacterSize = remainingLockCharacterSize
         self.updatedAt = updatedAt
     }
 
@@ -183,6 +328,10 @@ struct PomodoroSettings: Codable, Equatable {
         case remainingLiveActivityEnabled
         case remainingLiveActivityKeepWhenZeroEnabled
         case remainingDynamicIslandDisplay
+        /// Short-lived single-choice left side, decoded for
+        /// migration and still written as an approximation.
+        case remainingDynamicIslandLeadingDisplay
+        case remainingDynamicIslandLeadingItems
         case pomodoroDynamicIslandDisplay
         case startedEntryDynamicIslandDisplay
         case dynamicIslandPriorityMode
@@ -193,6 +342,11 @@ struct PomodoroSettings: Codable, Equatable {
         case remainingNearMinutes
         case remainingNearPriority
         case remainingNearFallbackToFirst
+        case remainingCountDisplay
+        case remainingLockRowCount
+        case remainingLockTextSize
+        case remainingLockButtonSize
+        case remainingLockCharacterSize
         case updatedAt
     }
 
@@ -220,23 +374,49 @@ struct PomodoroSettings: Codable, Equatable {
         startedEntryLiveActivityEnabled = try container.decodeIfPresent(
             Bool.self, forKey: .startedEntryLiveActivityEnabled
         ) ?? legacyLiveActivityEnabled
-        // The legacy remaining switch both enabled the activity and
-        // kept it at zero, so the keep-at-zero switch inherits it.
         remainingLiveActivityEnabled = try container.decodeIfPresent(
             Bool.self, forKey: .remainingLiveActivityEnabled
         ) ?? true
+        // Absent in older settings/backups: do not keep it at zero.
         remainingLiveActivityKeepWhenZeroEnabled =
             try container.decodeIfPresent(
                 Bool.self,
                 forKey: .remainingLiveActivityKeepWhenZeroEnabled
-            ) ?? remainingLiveActivityEnabled
+            ) ?? false
         // Absent in older settings/backups, and decoded through the
         // raw string so an unknown future value falls back to the
         // default instead of failing the whole settings decode.
-        remainingDynamicIslandDisplay = try container.decodeIfPresent(
+        let legacyRemainingDisplay = try container.decodeIfPresent(
             String.self, forKey: .remainingDynamicIslandDisplay
         ).flatMap(RemainingDynamicIslandDisplay.init(rawValue:))
+        remainingDynamicIslandDisplay = legacyRemainingDisplay
             ?? .nextTaskAndCount
+        // Split left/right choices. The left side is a set of
+        // on/off items; settings/backups saved with the
+        // short-lived single choice map to that one item, and
+        // older ones carrying only the combined choice map as
+        // アイコン＋タスク名 / なし / キャラクター / アイコン.
+        let decodedLeadingItems = try container.decodeIfPresent(
+            [String].self, forKey: .remainingDynamicIslandLeadingItems
+        ).map(RemainingDynamicIslandLeadingItems.init(rawNames:))
+        let decodedLeadingSingleChoice = try container.decodeIfPresent(
+            String.self, forKey: .remainingDynamicIslandLeadingDisplay
+        )
+        if let decodedLeadingItems {
+            remainingDynamicIslandLeadingItems = decodedLeadingItems
+        } else if let decodedLeadingSingleChoice,
+                  ["name", "character", "icon", "none"]
+                    .contains(decodedLeadingSingleChoice) {
+            remainingDynamicIslandLeadingItems =
+                RemainingDynamicIslandLeadingItems(
+                    singleChoiceRawValue: decodedLeadingSingleChoice)
+        } else if let legacyRemainingDisplay {
+            remainingDynamicIslandLeadingItems =
+                RemainingDynamicIslandLeadingItems(
+                    legacy: legacyRemainingDisplay)
+        } else {
+            remainingDynamicIslandLeadingItems = .default
+        }
         pomodoroDynamicIslandDisplay = try container.decodeIfPresent(
             String.self, forKey: .pomodoroDynamicIslandDisplay
         ).flatMap(PomodoroDynamicIslandDisplay.init(rawValue:))
@@ -259,11 +439,11 @@ struct PomodoroSettings: Codable, Equatable {
         remainingNameCharacterLimit = try container.decodeIfPresent(
             Int.self, forKey: .remainingNameCharacterLimit
         ) ?? 6
-        // Absent in older settings/backups: top-of-list selection,
+        // Absent in older settings/backups: near selection,
         // 120-minute near range, start-time priority, no fallback.
         remainingTaskSelectionMode = try container.decodeIfPresent(
             String.self, forKey: .remainingTaskSelectionMode
-        ).flatMap(RemainingTaskSelectionMode.init(rawValue:)) ?? .first
+        ).flatMap(RemainingTaskSelectionMode.init(rawValue:)) ?? .near
         remainingNearMinutes = try container.decodeIfPresent(
             Int.self, forKey: .remainingNearMinutes
         ) ?? 120
@@ -273,6 +453,29 @@ struct PomodoroSettings: Codable, Equatable {
         remainingNearFallbackToFirst = try container.decodeIfPresent(
             Bool.self, forKey: .remainingNearFallbackToFirst
         ) ?? false
+        // Absent in older settings/backups: near/total count,
+        // except a migrated アイコンだけ, which showed no count.
+        remainingCountDisplay = try container.decodeIfPresent(
+            String.self, forKey: .remainingCountDisplay
+        ).flatMap(RemainingCountDisplay.init(rawValue:))
+            ?? (decodedLeadingItems == nil
+                && decodedLeadingSingleChoice == nil
+                && legacyRemainingDisplay == .iconOnly
+                ? .none : .nearAndTotal)
+        // Both sides empty is allowed (Lock Screen only).
+        // Absent in older settings/backups: 3 rows, standard sizes.
+        remainingLockRowCount = try container.decodeIfPresent(
+            Int.self, forKey: .remainingLockRowCount
+        ) ?? 3
+        remainingLockTextSize = try container.decodeIfPresent(
+            String.self, forKey: .remainingLockTextSize
+        ).flatMap(RemainingLockTextSize.init(rawValue:)) ?? .standard
+        remainingLockButtonSize = try container.decodeIfPresent(
+            String.self, forKey: .remainingLockButtonSize
+        ).flatMap(RemainingLockButtonSize.init(rawValue:)) ?? .standard
+        remainingLockCharacterSize = try container.decodeIfPresent(
+            String.self, forKey: .remainingLockCharacterSize
+        ).flatMap(RemainingLockCharacterSize.init(rawValue:)) ?? .standard
         updatedAt = try container.decodeIfPresent(Date.self, forKey: .updatedAt)
     }
 
@@ -312,8 +515,17 @@ struct PomodoroSettings: Codable, Equatable {
             forKey: .remainingLiveActivityKeepWhenZeroEnabled
         )
         try container.encode(
-            remainingDynamicIslandDisplay,
+            legacyRemainingDynamicIslandDisplay,
             forKey: .remainingDynamicIslandDisplay
+        )
+        try container.encode(
+            remainingDynamicIslandLeadingItems
+                .approximateSingleChoiceRawValue,
+            forKey: .remainingDynamicIslandLeadingDisplay
+        )
+        try container.encode(
+            remainingDynamicIslandLeadingItems.rawNames,
+            forKey: .remainingDynamicIslandLeadingItems
         )
         try container.encode(
             pomodoroDynamicIslandDisplay,
@@ -355,6 +567,26 @@ struct PomodoroSettings: Codable, Equatable {
             remainingNearFallbackToFirst,
             forKey: .remainingNearFallbackToFirst
         )
+        try container.encode(
+            remainingCountDisplay,
+            forKey: .remainingCountDisplay
+        )
+        try container.encode(
+            remainingLockRowCount,
+            forKey: .remainingLockRowCount
+        )
+        try container.encode(
+            remainingLockTextSize,
+            forKey: .remainingLockTextSize
+        )
+        try container.encode(
+            remainingLockButtonSize,
+            forKey: .remainingLockButtonSize
+        )
+        try container.encode(
+            remainingLockCharacterSize,
+            forKey: .remainingLockCharacterSize
+        )
         try container.encodeIfPresent(updatedAt, forKey: .updatedAt)
     }
 
@@ -381,8 +613,28 @@ struct PomodoroSettings: Codable, Equatable {
                 || remainingLiveActivityKeepWhenZeroEnabled)
     }
 
+    /// Approximate legacy combined choice for older versions
+    /// reading a newer backup.
+    var legacyRemainingDynamicIslandDisplay:
+        RemainingDynamicIslandDisplay {
+        if remainingDynamicIslandLeadingItems.contains(.name) {
+            return .nextTaskAndCount
+        }
+        if remainingDynamicIslandLeadingItems.contains(.character) {
+            return .characterAndCount
+        }
+        if remainingDynamicIslandLeadingItems.contains(.icon) {
+            return remainingCountDisplay == .none
+                ? .iconOnly : .characterAndCount
+        }
+        return .countOnly
+    }
+
     var normalized: PomodoroSettings {
-        PomodoroSettings(
+        // Both sides of the compact Dynamic Island may be empty
+        // (Lock Screen only); keep restored values as they are.
+        let legacyDisplay = legacyRemainingDynamicIslandDisplay
+        return PomodoroSettings(
             focusMinutes: min(max(focusMinutes, 1), 240),
             breakMinutes: min(max(breakMinutes, 1), 120),
             longBreakEvery: min(max(longBreakEvery, 1), 20),
@@ -393,7 +645,9 @@ struct PomodoroSettings: Codable, Equatable {
             remainingLiveActivityEnabled: remainingLiveActivityEnabled,
             remainingLiveActivityKeepWhenZeroEnabled:
                 remainingLiveActivityKeepWhenZeroEnabled,
-            remainingDynamicIslandDisplay: remainingDynamicIslandDisplay,
+            remainingDynamicIslandDisplay: legacyDisplay,
+            remainingDynamicIslandLeadingItems:
+                remainingDynamicIslandLeadingItems,
             pomodoroDynamicIslandDisplay: pomodoroDynamicIslandDisplay,
             startedEntryDynamicIslandDisplay:
                 startedEntryDynamicIslandDisplay,
@@ -407,6 +661,11 @@ struct PomodoroSettings: Codable, Equatable {
             remainingNearMinutes: min(max(remainingNearMinutes, 1), 1440),
             remainingNearPriority: remainingNearPriority,
             remainingNearFallbackToFirst: remainingNearFallbackToFirst,
+            remainingCountDisplay: remainingCountDisplay,
+            remainingLockRowCount: min(max(remainingLockRowCount, 1), 5),
+            remainingLockTextSize: remainingLockTextSize,
+            remainingLockButtonSize: remainingLockButtonSize,
+            remainingLockCharacterSize: remainingLockCharacterSize,
             updatedAt: updatedAt
         )
     }

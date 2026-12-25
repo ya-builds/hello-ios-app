@@ -322,6 +322,7 @@ struct HelloWidgetActionIntent: AppIntent {
         } else if action == "done" || action == "skip" || action == "pause" {
             await StartedEntryLiveActivityManager.shared.end(entryID: entryID)
         }
+        await SurfaceActionReconciler.reconcile(entryID: entryID, action: action)
         await syncRemainingLiveActivity(now: now)
         WidgetCenter.shared.reloadAllTimelines()
         return .result()
@@ -387,6 +388,9 @@ struct HelloWidgetUndoIntent: AppIntent {
                 enabled: PomodoroStore.loadSettings().effectiveStartedEntryLiveActivityEnabled
             )
         }
+        await SurfaceActionReconciler.reconcile(
+            entryID: feedback.entry.id,
+            action: feedback.action == "skip" ? "undoSkip" : "undoDone")
         await syncRemainingLiveActivity(now: now)
         WidgetCenter.shared.reloadAllTimelines()
         return .result()

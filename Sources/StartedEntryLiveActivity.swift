@@ -51,6 +51,9 @@ enum StartedEntryLiveActivityActionHandler {
         )
         WidgetCenter.shared.reloadAllTimelines()
         await syncCurrentStoredAndWait()
+        // Badge and notifications follow in the background too,
+        // without depending on ContentView being alive.
+        await BackgroundHomeUpdater.runIfAppNotActive()
     }
 
     /// Reconciles activities with the persisted started entries. Used

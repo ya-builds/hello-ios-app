@@ -73,7 +73,7 @@ struct RemainingLiveActivitySelection {
         let nextChangeAt = changeCandidates.min()
         guard settings.remainingTaskSelectionMode == .near else {
             return RemainingLiveActivitySelection(
-                displayTasks: Array(pool.prefix(3)),
+                displayTasks: Array(pool.prefix(min(max(settings.remainingLockRowCount, 1), 5))),
                 totalCount: pool.count,
                 nearCount: nil,
                 mode: .first,
@@ -110,9 +110,9 @@ struct RemainingLiveActivitySelection {
         }.map(\.element)
         let displayTasks: [RemainingLiveActivityTask]
         if !orderedNear.isEmpty {
-            displayTasks = Array(orderedNear.prefix(3))
+            displayTasks = Array(orderedNear.prefix(min(max(settings.remainingLockRowCount, 1), 5)))
         } else if settings.remainingNearFallbackToFirst {
-            displayTasks = Array(pool.prefix(3))
+            displayTasks = Array(pool.prefix(min(max(settings.remainingLockRowCount, 1), 5)))
         } else {
             displayTasks = []
         }
@@ -173,7 +173,7 @@ struct RemainingLiveActivitySelection {
 /// tasks. Sites are not included. In Dynamic Island it normally
 /// sits behind Pomodoro and started entries, unless remaining
 /// tasks are prioritised in settings; on the Lock Screen it lists
-/// the next three tasks with their action buttons under them.
+/// the next tasks with their action buttons under them.
 struct RemainingLiveActivityAttributes: ActivityAttributes {
     struct ContentState: Codable, Hashable {
         var remainingCount: Int
@@ -212,6 +212,47 @@ struct RemainingLiveActivityAttributes: ActivityAttributes {
         /// mode below) means the top-of-list display.
         var nearCount: Int? = nil
         var selectionModeRaw: String? = nil
+        /// Count pattern for the compact Dynamic Island. Optional
+        /// so activities started by an older version decode;
+        /// absent means the near/total form.
+        var countDisplayRaw: String? = nil
+        /// Left side of the compact Dynamic Island, split from
+        /// the old combined choice. Optional so activities
+        /// started by an older version decode; absent means the
+        /// left side is derived from `dynamicIslandDisplayRaw`.
+        /// This is the short-lived single-choice form, still
+        /// written as an approximation; `leadingItemsRaw` below
+        /// is the current combinable form.
+        var leadingDisplayRaw: String? = nil
+        /// Combinable left-side items ("icon" / "character" /
+        /// "name"). Optional so activities started by an older
+        /// version decode; absent means the left side is derived
+        /// from `leadingDisplayRaw` or the combined choice.
+        var leadingItemsRaw: [String]? = nil
+        /// Lock Screen row count and sizes. Optional so activities
+        /// started by an older version decode; absent means
+        /// 3 rows and standard sizes.
+        var lockRowCount: Int? = nil
+        var lockTextSizeRaw: String? = nil
+        var lockButtonSizeRaw: String? = nil
+        var lockCharacterSizeRaw: String? = nil
+
+        var lockRows: Int { min(max(lockRowCount ?? 3, 1), 5) }
+
+        var lockTextSize: RemainingLockTextSize {
+            RemainingLockTextSize(rawValue: lockTextSizeRaw ?? "")
+                ?? .standard
+        }
+
+        var lockButtonSize: RemainingLockButtonSize {
+            RemainingLockButtonSize(rawValue: lockButtonSizeRaw ?? "")
+                ?? .standard
+        }
+
+        var lockCharacterSize: RemainingLockCharacterSize {
+            RemainingLockCharacterSize(
+                rawValue: lockCharacterSizeRaw ?? "") ?? .standard
+        }
 
         var selectionMode: RemainingTaskSelectionMode {
             RemainingTaskSelectionMode(rawValue: selectionModeRaw ?? "")
@@ -219,6 +260,32 @@ struct RemainingLiveActivityAttributes: ActivityAttributes {
         }
 
         var isNearMode: Bool { selectionMode == .near && nearCount != nil }
+
+        var countDisplay: RemainingCountDisplay {
+            if let countDisplay = RemainingCountDisplay(
+                rawValue: countDisplayRaw ?? "") {
+                return countDisplay
+            }
+            // Activities started before the count pattern existed:
+            // アイコンだけ showed no count.
+            return dynamicIslandDisplay == .iconOnly
+                ? .none : .nearAndTotal
+        }
+
+        var leadingItems: RemainingDynamicIslandLeadingItems {
+            if let leadingItemsRaw {
+                return RemainingDynamicIslandLeadingItems(
+                    rawNames: leadingItemsRaw)
+            }
+            if let leadingDisplayRaw,
+               ["name", "character", "icon", "none"]
+                .contains(leadingDisplayRaw) {
+                return RemainingDynamicIslandLeadingItems(
+                    singleChoiceRawValue: leadingDisplayRaw)
+            }
+            return RemainingDynamicIslandLeadingItems(
+                legacy: dynamicIslandDisplay)
+        }
 
         var appLockDisplay: AppLockWidgetDisplay {
             AppLockWidgetDisplay(rawValue: appLockDisplayRaw ?? "") ?? .show
@@ -240,11 +307,11 @@ struct RemainingLiveActivityAttributes: ActivityAttributes {
         var displayTasks: [RemainingLiveActivityTask] {
             let tasks = (nextTasks ?? []).filter { !$0.title.isEmpty }
             if !tasks.isEmpty {
-                return Array(tasks.prefix(3))
+                return Array(tasks.prefix(lockRows))
             }
             let titles = (nextTitles ?? []).filter { !$0.isEmpty }
             if !titles.isEmpty {
-                return titles.prefix(3).enumerated().map { index, title in
+                return titles.prefix(lockRows).enumerated().map { index, title in
                     RemainingLiveActivityTask(id: "title-\(index)", title: title, tag: "")
                 }
             }
@@ -378,10 +445,11 @@ actor RemainingLiveActivityManager {
             return
         }
         let context = displayContext ?? .fromSnapshot()
+        let settings = PomodoroStore.loadSettings()
         let normalizedTasks = Array(
             nextTasks
                 .filter { !$0.id.isEmpty && !$0.title.isEmpty }
-                .prefix(3)
+                .prefix(min(max(settings.remainingLockRowCount, 1), 5))
         ).map {
             RemainingLiveActivityTask(
                 id: $0.id,
@@ -396,10 +464,9 @@ actor RemainingLiveActivityManager {
             ? Array(
                 (nextTitles.isEmpty ? [nextTitle] : nextTitles)
                     .filter { !$0.isEmpty }
-                    .prefix(3)
+                    .prefix(min(max(settings.remainingLockRowCount, 1), 5))
             ).map { String($0.prefix(160)) }
             : normalizedTasks.map(\.title)
-        let settings = PomodoroStore.loadSettings()
         let content = RemainingLiveActivityAttributes.ContentState(
             remainingCount: max(0, remainingCount),
             nextTitle: normalizedTitles.first ?? String(nextTitle.prefix(160)),
@@ -413,7 +480,7 @@ actor RemainingLiveActivityManager {
             inkHex: context.inkHex,
             backgroundHex: context.backgroundHex,
             photo: context.photo,
-            dynamicIslandDisplayRaw: settings.remainingDynamicIslandDisplay.rawValue,
+            dynamicIslandDisplayRaw: settings.legacyRemainingDynamicIslandDisplay.rawValue,
             showsTaskNames: settings.liveActivityShowsTaskNames
                 && AppLockStore.surfaceConfig().effectiveWidgetDisplay == .show,
             dynamicIslandNameCharacterLimit:
@@ -422,7 +489,18 @@ actor RemainingLiveActivityManager {
                 .effectiveWidgetDisplay.rawValue,
             nearCount: selectionMode == .near
                 ? max(0, nearCount ?? 0) : nil,
-            selectionModeRaw: selectionMode.rawValue
+            selectionModeRaw: selectionMode.rawValue,
+            countDisplayRaw: settings.remainingCountDisplay.rawValue,
+            leadingDisplayRaw: settings
+                .remainingDynamicIslandLeadingItems
+                .approximateSingleChoiceRawValue,
+            leadingItemsRaw: settings
+                .remainingDynamicIslandLeadingItems.rawNames,
+            lockRowCount: settings.remainingLockRowCount,
+            lockTextSizeRaw: settings.remainingLockTextSize.rawValue,
+            lockButtonSizeRaw: settings.remainingLockButtonSize.rawValue,
+            lockCharacterSizeRaw:
+                settings.remainingLockCharacterSize.rawValue
         )
         let relevanceScore = LiveActivityDynamicIslandPriority
             .remainingScore(mode: settings.dynamicIslandPriorityMode)

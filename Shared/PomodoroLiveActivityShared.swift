@@ -74,6 +74,9 @@ struct PomodoroLiveActivityIntent: LiveActivityIntent {
             return .result()
         }
         _ = PomodoroStore.perform(action: action)
+        #if MAIN_APP
+        await MainActor.run { WatchSyncManager.shared.publishPomodoroUpdate() }
+        #endif
         await PomodoroLiveActivityManager.syncCurrentAndWait()
         WidgetCenter.shared.reloadAllTimelines()
         return .result()
