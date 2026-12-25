@@ -8199,6 +8199,7 @@ extension URL: @retroactive Identifiable { public var id: String { absoluteStrin
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("7.07", ["キャラクターの表示を見直しました。"]),
         ("7.06", ["背景キャラクターとDynamic Islandの表示を見直しました。"]),
         ("7.05", ["通知とLive Activityの表示を見直しました。"]),
         ("7.04", ["Live ActivityとDynamic Islandの表示を見直しました。"]),
@@ -8881,9 +8882,9 @@ struct CharacterPortrait: View {
         case "flower":
             Image(systemName: "camera.macro").font(.system(size: 22)).foregroundStyle(.pink).offset(x: 2, y: 6)
         case "scarf":
-            Capsule().fill(scarfColor).frame(width: size * 0.55, height: 13)
+            Capsule().fill(scarfColor).frame(width: size * 0.38, height: max(10, size * 0.07))
                 .overlay(Capsule().stroke(Color.white.opacity(0.7), lineWidth: 2))
-                .offset(x: -size * 0.22, y: size * 0.62)
+                .offset(x: -size * 0.31, y: size * 0.56)
         case "ribbon":
             Image(systemName: "bowtie").font(.system(size: 30, weight: .bold)).foregroundStyle(.pink).offset(x: -size * 0.18, y: -8)
         case "starPin":
@@ -8908,9 +8909,9 @@ struct CharacterPortrait: View {
         default:
             switch month {
             case 12, 1, 2:
-                Capsule().fill(scarfColor).frame(width: size * 0.55, height: 13)
+                Capsule().fill(scarfColor).frame(width: size * 0.38, height: max(10, size * 0.07))
                     .overlay(Capsule().stroke(Color.white.opacity(0.7), lineWidth: 2))
-                    .offset(x: -size * 0.22, y: size * 0.62)
+                    .offset(x: -size * 0.31, y: size * 0.56)
             case 3, 4, 5:
                 Image(systemName: "camera.macro").font(.system(size: 20)).foregroundStyle(.pink).offset(x: 2, y: 6)
             case 6, 7, 8:
@@ -8958,7 +8959,7 @@ struct BearFigure: View {
         case "flower":
             Image(systemName: "camera.macro").font(.system(size: 27 * u)).foregroundStyle(.pink).offset(x: 34 * u, y: -34 * u)
         case "scarf":
-            Capsule().fill(scarfColor).frame(width: 62 * u, height: 15 * u).offset(y: 30 * u)
+            Capsule().fill(scarfColor).frame(width: 46 * u, height: 13 * u).offset(y: 32 * u)
         case "ribbon":
             Image(systemName: "bowtie").font(.system(size: 36 * u, weight: .bold)).foregroundStyle(.pink).offset(x: 26 * u, y: -38 * u)
         case "starPin":
@@ -8983,7 +8984,7 @@ struct BearFigure: View {
         default:
             switch month {
             case 12, 1, 2:
-                Capsule().fill(scarfColor).frame(width: 62 * u, height: 15 * u).offset(y: 30 * u)
+                Capsule().fill(scarfColor).frame(width: 46 * u, height: 13 * u).offset(y: 32 * u)
             case 3, 4, 5:
                 Image(systemName: "camera.macro").font(.system(size: 25 * u)).foregroundStyle(.pink).offset(x: 34 * u, y: -34 * u)
             case 6, 7, 8:
