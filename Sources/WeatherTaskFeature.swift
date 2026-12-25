@@ -489,6 +489,8 @@ final class WeatherTaskStore: ObservableObject {
         var rainProbability: Int?
         var lowTemperature: Double?
         var highTemperature: Double?
+        /// 出典: "気象庁" or "Open-Meteo" (fallback only).
+        var sourceName: String = "Open-Meteo"
 
         var kinds: [WeatherTaskKind] {
             var result: [WeatherTaskKind] = []
@@ -504,6 +506,7 @@ final class WeatherTaskStore: ObservableObject {
             if let lowTemperature, let highTemperature {
                 parts.append("最低\(Int(lowTemperature.rounded()))℃／最高\(Int(highTemperature.rounded()))℃")
             }
+            if !parts.isEmpty { parts.append(sourceName) }
             return parts.joined(separator: "・")
         }
     }
@@ -566,7 +569,8 @@ final class WeatherTaskStore: ObservableObject {
                 coordinate = nil
             }
             guard let coordinate,
-                  let forecast = await fetchForecast(coordinate: coordinate,
+                  let forecast = await fetchForecast(place: resolvedPlace,
+                                                     coordinate: coordinate,
                                                      logicalDayKey: todayKey) else {
                 anyFailure = true
                 continue
@@ -825,8 +829,225 @@ final class WeatherTaskStore: ObservableObject {
         }
     }
 
-    private func fetchForecast(coordinate: CLLocationCoordinate2D,
+    /// 気象庁 first; Open-Meteo only when JMA cannot be fetched
+    /// or the place cannot be mapped to a JMA region.
+    private func fetchForecast(place: WeatherPlace,
+                               coordinate: CLLocationCoordinate2D,
                                logicalDayKey: String) async -> DailyForecast? {
+        if let forecast = await fetchJMAForecast(
+            place: place, coordinate: coordinate,
+            logicalDayKey: logicalDayKey) {
+            return forecast
+        }
+        return await fetchOpenMeteoForecast(
+            coordinate: coordinate, logicalDayKey: logicalDayKey)
+    }
+
+    // MARK: 気象庁 forecast
+
+    private struct JMAArea: Decodable {
+        struct Node: Decodable {
+            var name: String
+            var parent: String?
+        }
+        var centers: [String: Node]
+        var offices: [String: Node]
+        var class10s: [String: Node]
+        var class15s: [String: Node]
+        var class20s: [String: Node]
+    }
+
+    private var cachedJMAArea: JMAArea?
+
+    private func jmaArea() async -> JMAArea? {
+        if let cachedJMAArea { return cachedJMAArea }
+        guard let url = URL(string: "https://www.jma.go.jp/bosai/common/const/area.json") else { return nil }
+        var request = URLRequest(
+            url: url,
+            timeoutInterval: TimeInterval(TimeoutSettingsStore.parameters(for: currentUpdateMode).weatherSeconds))
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        guard let (data, response) = try? await URLSession.shared.data(for: request),
+              (response as? HTTPURLResponse)?.statusCode == 200,
+              let decoded = try? JSONDecoder().decode(JMAArea.self, from: data)
+        else { return nil }
+        cachedJMAArea = decoded
+        return decoded
+    }
+
+    /// Prefecture + municipality names for the JMA region lookup.
+    /// Registered places use their registered/resolved names;
+    /// the current location (and places without a prefecture in
+    /// the name) are reverse-geocoded from the coordinate.
+    private func placeNames(place: WeatherPlace,
+                            coordinate: CLLocationCoordinate2D)
+        async -> (prefecture: String?, municipalities: [String]) {
+        var prefecture: String?
+        var municipalities: [String] = []
+        if !place.isCurrentLocation {
+            for text in [place.resolvedName, place.inputName].compactMap({ $0 }) {
+                let parsed = Self.parsePlaceInput(text)
+                if prefecture == nil { prefecture = parsed.prefecture }
+                let city = parsed.city
+                    .split(separator: " ").last.map(String.init) ?? parsed.city
+                if !city.isEmpty, !municipalities.contains(city) {
+                    municipalities.append(city)
+                }
+            }
+            if let shortName = place.shortName,
+               !municipalities.contains(shortName) {
+                municipalities.insert(shortName, at: 0)
+            }
+        }
+        if prefecture == nil || municipalities.isEmpty {
+            let location = CLLocation(latitude: coordinate.latitude,
+                                      longitude: coordinate.longitude)
+            let placemarks = try? await CLGeocoder().reverseGeocodeLocation(
+                location, preferredLocale: Locale(identifier: "ja_JP"))
+            if let placemark = placemarks?.first {
+                if prefecture == nil {
+                    prefecture = placemark.administrativeArea
+                }
+                for name in [placemark.locality, placemark.subLocality]
+                .compactMap({ $0 }) where !municipalities.contains(name) {
+                    municipalities.append(name)
+                }
+                if let locality = placemark.locality,
+                   let subLocality = placemark.subLocality {
+                    municipalities.insert(locality + subLocality, at: 0)
+                }
+            }
+        }
+        return (prefecture, municipalities)
+    }
+
+    /// Maps 市区町村 -> class20 -> class15 -> class10 (一次細分区域)
+    /// -> office (府県予報区). Same-name municipalities are
+    /// narrowed by prefecture; a city split into north/south
+    /// regions (横浜市北部など) matches by prefix within the
+    /// prefecture and takes the first region.
+    private func jmaRegion(place: WeatherPlace,
+                           coordinate: CLLocationCoordinate2D)
+        async -> (office: String, class10: String)? {
+        guard let area = await jmaArea() else { return nil }
+        let names = await placeNames(place: place, coordinate: coordinate)
+        func ancestry(_ code20: String) -> (office: String, class10: String)? {
+            guard let class15 = area.class20s[code20]?.parent,
+                  let class10 = area.class15s[class15]?.parent,
+                  let office = area.class10s[class10]?.parent
+            else { return nil }
+            return (office, class10)
+        }
+        func matchesPrefecture(_ office: String) -> Bool {
+            guard let prefecture = names.prefecture else { return true }
+            let core = prefecture
+                .replacingOccurrences(of: "県", with: "")
+                .replacingOccurrences(of: "府", with: "")
+                .replacingOccurrences(of: "都", with: "")
+            if area.offices[office]?.name.contains(core) == true {
+                return true
+            }
+            if let center = area.offices[office]?.parent,
+               area.centers[center]?.name.contains(core) == true {
+                return true
+            }
+            // 北海道・沖縄など office名に県名が無い地域は
+            // 市区町村名の一意性に任せる。
+            return prefecture == "北海道" || prefecture == "沖縄県"
+                || prefecture == "鹿児島県"
+        }
+        for municipality in names.municipalities {
+            let exact = area.class20s.filter { $0.value.name == municipality }
+            let candidates = exact.isEmpty
+                ? area.class20s.filter { $0.value.name.hasPrefix(municipality) }
+                : exact
+            let narrowed = candidates.compactMap { code, _ -> (office: String, class10: String)? in
+                guard let region = ancestry(code),
+                      matchesPrefecture(region.office) else { return nil }
+                return region
+            }
+            if let first = narrowed.sorted(by: { $0.class10 < $1.class10 }).first {
+                return first
+            }
+        }
+        // Prefecture alone: first class10 of its office.
+        if let prefecture = names.prefecture,
+           let office = area.offices.first(where: {
+               $0.value.name == prefecture
+                   || $0.value.name.hasPrefix(prefecture)
+           })?.key,
+           let class10 = area.class10s.first(where: {
+               $0.value.parent == office
+           })?.key {
+            return (office, class10)
+        }
+        return nil
+    }
+
+    private func fetchJMAForecast(place: WeatherPlace,
+                                  coordinate: CLLocationCoordinate2D,
+                                  logicalDayKey: String) async -> DailyForecast? {
+        guard let region = await jmaRegion(place: place, coordinate: coordinate)
+        else { return nil }
+        // 十勝・奄美 have no own forecast file; their data is in
+        // the neighbouring office file.
+        let merged = ["014030": "014100", "460040": "460100"]
+        let office = merged[region.office] ?? region.office
+        guard let url = URL(string: "https://www.jma.go.jp/bosai/forecast/data/forecast/\(office).json")
+        else { return nil }
+        struct Report: Decodable {
+            struct Series: Decodable {
+                struct Area: Decodable {
+                    struct Code: Decodable { var code: String }
+                    var area: Code
+                    var pops: [String]?
+                    var temps: [String]?
+                }
+                var timeDefines: [String]
+                var areas: [Area]
+            }
+            var reportDatetime: String
+            var timeSeries: [Series]
+        }
+        var request = URLRequest(
+            url: url,
+            timeoutInterval: TimeInterval(TimeoutSettingsStore.parameters(for: currentUpdateMode).weatherSeconds))
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        guard let (data, response) = try? await URLSession.shared.data(for: request),
+              (response as? HTTPURLResponse)?.statusCode == 200,
+              let reports = try? JSONDecoder().decode([Report].self, from: data),
+              let report = reports.first else { return nil }
+        // A stale report (updates stopped) is not used.
+        let formatter = ISO8601DateFormatter()
+        if let issued = formatter.date(from: report.reportDatetime),
+           Date().timeIntervalSince(issued) > 14 * 3600 {
+            return nil
+        }
+        // 6時間ごとの降水確率: the day's maximum decides.
+        var rainProbability: Int?
+        for series in report.timeSeries {
+            guard let area = series.areas.first(where: {
+                $0.area.code == region.class10
+            }), let pops = area.pops else { continue }
+            for (index, time) in series.timeDefines.enumerated()
+            where time.hasPrefix(logicalDayKey) {
+                guard pops.indices.contains(index),
+                      let value = Int(pops[index]) else { continue }
+                rainProbability = max(rainProbability ?? value, value)
+            }
+        }
+        guard let rainProbability else { return nil }
+        // Temperatures in the JMA file are per observation
+        // point, not per region, so they are not shown rather
+        // than risking another place's values.
+        return DailyForecast(
+            rainProbability: rainProbability,
+            lowTemperature: nil,
+            highTemperature: nil,
+            sourceName: "気象庁")
+    }
+
+    private func fetchOpenMeteoForecast(coordinate: CLLocationCoordinate2D,
+                                        logicalDayKey: String) async -> DailyForecast? {
         var components = URLComponents(string: "https://api.open-meteo.com/v1/forecast")!
         components.queryItems = [
             URLQueryItem(name: "latitude", value: String(coordinate.latitude)),
@@ -1033,7 +1254,7 @@ struct WeatherTaskSettingsSection: View {
                         .foregroundStyle(.secondary)
                 }
             }
-            Text("朝にアプリを開いたときと、日替わり処理（裏）のときに、その日の予報を確認します。降水確率\(WeatherTaskStore.rainProbabilityThreshold)%以上で「傘を持っていく」をその日だけ出します。期限はその日の終わりで、過ぎたら自動で終了します。場所は複数登録でき、現在地も同じリストに入れられます。条件に当たった場所のうち一番上の場所がタスク名に入ります。現在地は確認のときだけ使い、取得できないときはその場所だけ飛ばします。天気予報：Open-Meteo")
+            Text("朝にアプリを開いたときと、日替わり処理（裏）のときに、その日の予報を確認します。降水確率\(WeatherTaskStore.rainProbabilityThreshold)%以上で「傘を持っていく」をその日だけ出します。期限はその日の終わりで、過ぎたら自動で終了します。場所は複数登録でき、現在地も同じリストに入れられます。条件に当たった場所のうち一番上の場所がタスク名に入ります。現在地は確認のときだけ使い、取得できないときはその場所だけ飛ばします。天気予報：気象庁（取得できないときのみOpen-Meteo）")
                 .font(.caption)
                 .foregroundStyle(.secondary)
         }
