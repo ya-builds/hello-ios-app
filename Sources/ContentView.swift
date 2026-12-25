@@ -10591,10 +10591,11 @@ struct LinkEditView: View {
     var onCardChanged: () -> Void = {}
 
     @StateObject private var draft: LinkEditDraft
-    init(item: LinkItem?, categories: [String], onSave: @escaping (LinkItem) -> Void) {
+    init(item: LinkItem?, categories: [String], onSave: @escaping (LinkItem) -> Void, onCardChanged: @escaping () -> Void = {}) {
         original = item
         self.categories = categories
         self.onSave = onSave
+        self.onCardChanged = onCardChanged
         _draft = StateObject(wrappedValue: LinkEditDraft(item: item, categories: categories))
     }
 
