@@ -3,7 +3,7 @@
   "identifier": "com.example.helloapp.sidestore-source",
   "subtitle": "毎日ちょっとずつの更新用",
   "description": "公開サイトへのリンクを登録して、アプリの中で開ける毎日ちょっとずつの更新用ソースです。",
-  "iconURL": "https://github.com/ya-builds/hello-ios-app/releases/download/v7.00/AppIcon-1024.png",
+  "iconURL": "https://github.com/ya-builds/hello-ios-app/releases/download/v7.01/AppIcon-1024.png",
   "website": "https://github.com/ya-builds/hello-ios-app",
   "featuredApps": [
     "com.example.helloapp"
@@ -15,31 +15,28 @@
       "developerName": "ya-builds",
       "subtitle": "毎日ちょっとずつでもやっていこう",
       "localizedDescription": "公開サイトへのリンクを登録し、一覧とカードを切り替えながらアプリの中で開けます。",
-      "iconURL": "https://github.com/ya-builds/hello-ios-app/releases/download/v7.00/AppIcon-1024.png",
+      "iconURL": "https://github.com/ya-builds/hello-ios-app/releases/download/v7.01/AppIcon-1024.png",
       "tintColor": "14B8A6",
-      "version": "7.00",
-      "buildVersion": "200",
-      "versionDate": "2026-12-25T01:34:20Z",
-      "versionDescription": "毎日ちょっとずつ 7.00",
-      "downloadURL": "https://github.com/ya-builds/hello-ios-app/releases/download/v7.00/HelloApp.ipa",
-      "size": 10050041,
+      "version": "7.01",
+      "buildVersion": "201",
+      "versionDate": "2026-12-25T02:20:33Z",
+      "versionDescription": "毎日ちょっとずつ 7.01",
+      "downloadURL": "https://github.com/ya-builds/hello-ios-app/releases/download/v7.01/HelloApp.ipa",
+      "size": 10120806,
       "versions": [
         {
-          "version": "7.00",
-          "buildVersion": "200",
-          "date": "2026-12-25T01:34:20Z",
-          "localizedDescription": "毎日ちょっとずつ 7.00",
-          "downloadURL": "https://github.com/ya-builds/hello-ios-app/releases/download/v7.00/HelloApp.ipa",
-          "size": 10050041,
-          "sha256": "1c029be6248bf9be1d6b5b06220541a035d5a4d39e6f65bc7496c318eeec013d",
+          "version": "7.01",
+          "buildVersion": "201",
+          "date": "2026-12-25T02:20:33Z",
+          "localizedDescription": "毎日ちょっとずつ 7.01",
+          "downloadURL": "https://github.com/ya-builds/hello-ios-app/releases/download/v7.01/HelloApp.ipa",
+          "size": 10120806,
+          "sha256": "b1058a7465c67742dea1738957188ed37f970783295b32e24de494e86044a796",
           "minOSVersion": "17.0"
         }
       ],
       "appPermissions": {
-        "entitlements": [
-          "com.apple.developer.healthkit",
-          "com.apple.security.application-groups"
-        ],
+        "entitlements": [],
         "privacy": {}
       }
     }
