@@ -8414,6 +8414,7 @@ extension URL: @retroactive Identifiable { public var id: String { absoluteStrin
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("7.13", ["Live ActivityとDynamic Islandの設定を見直しました。"]),
         ("7.12", ["一覧とLive Activityの表示を見直しました。"]),
         ("7.11", ["Dynamic Islandの表示と設定を見直しました。"]),
         ("7.10", ["Live Activityと通知の表示を見直しました。"]),

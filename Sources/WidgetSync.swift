@@ -103,24 +103,27 @@ enum SurfacePhotoLocalStore {
 /// stay in the Live Activity disclosure; Dynamic Island items
 /// (priority, left/right side, name length, count wording,
 /// overdue colour, Pomodoro island display) and the island
-/// previews live on their own pushed screen, so neither screen
-/// is one long scroll and no setting appears in both places.
-/// Both surfaces edit the same stored values through this one
-/// component, so defaults, reset and backup/restore are
-/// unchanged.
+/// previews live in the Dynamic Island disclosure right below
+/// it, opened in place the same way, so no setting appears in
+/// both places. Both surfaces edit the same stored values
+/// through this one component (and share one settings state,
+/// so the display-only switches below stay in step), so
+/// defaults, reset and backup/restore are unchanged.
 enum LiveActivitySettingsSurface {
     case lockScreen
     case dynamicIsland
 }
 
 /// Four sections — 共通 / ポモドーロ / 未完了タスク /
-/// 開始中のサイト・タスク — each with tap-to-expand content.
-/// On the Lock Screen surface the heading also carries the
-/// display switch at its right end; the Dynamic Island screen
-/// has no switches of its own (on/off stays in Live Activity
-/// settings). Started entries and remaining tasks share one
-/// common settings component (same items, separate values);
-/// Pomodoro keeps its own settings.
+/// 開始中のサイト・タスク — each with tap-to-expand content
+/// and the 使用 switch at the heading's right end. On the
+/// Dynamic Island surface those switches are display only
+/// (disabled, showing the Live Activity switches' state):
+/// Lock Screen and Dynamic Island are two faces of one Live
+/// Activity, so they cannot be switched separately. Started
+/// entries and remaining tasks share one common settings
+/// component (same items, separate values); Pomodoro keeps
+/// its own settings.
 struct LiveActivitySettingsRows: View {
     var surface: LiveActivitySettingsSurface = .lockScreen
     @Binding var liveActivityPhoto: SurfacePhotoSettings
@@ -129,7 +132,7 @@ struct LiveActivitySettingsRows: View {
     var showsCharacter: Bool
     var previewEntries: [PhoneWidgetEntry]
     var onPhotoChange: () -> Void = {}
-    @State private var pomodoroSettings = PomodoroStore.loadSettings()
+    @Binding var pomodoroSettings: PomodoroSettings
     @State private var nearMinutesText = "120"
     @State private var expandedSection: String?
     @FocusState private var nearMinutesFocused: Bool
@@ -137,33 +140,33 @@ struct LiveActivitySettingsRows: View {
     var body: some View {
         Group {
             sectionHeader("共通", id: "common",
-                          isOn: surface == .lockScreen
-                              ? binding(\.allLiveActivitiesEnabled) : nil)
+                          isOn: binding(\.allLiveActivitiesEnabled),
+                          switchDisabled: surface == .dynamicIsland)
             if expandedSection == "common" {
                 commonContent
             }
             sectionHeader("ポモドーロ", id: "pomodoro",
-                          isOn: surface == .lockScreen
-                              ? binding(\.pomodoroLiveActivityEnabled) : nil,
+                          isOn: binding(\.pomodoroLiveActivityEnabled),
                           switchDisabled:
-                              !pomodoroSettings.allLiveActivitiesEnabled)
+                              surface == .dynamicIsland
+                              || !pomodoroSettings.allLiveActivitiesEnabled)
             if expandedSection == "pomodoro" {
                 pomodoroContent
             }
             sectionHeader("未完了タスク", id: "remaining",
-                          isOn: surface == .lockScreen
-                              ? binding(\.remainingLiveActivityEnabled) : nil,
+                          isOn: binding(\.remainingLiveActivityEnabled),
                           switchDisabled:
-                              !pomodoroSettings.allLiveActivitiesEnabled)
+                              surface == .dynamicIsland
+                              || !pomodoroSettings.allLiveActivitiesEnabled)
             if expandedSection == "remaining" {
                 remainingContent
             }
             sectionHeader("開始中のサイト／タスク", id: "started",
-                          isOn: surface == .lockScreen
-                              ? binding(
-                                  \.startedEntryLiveActivityEnabled) : nil,
+                          isOn: binding(
+                              \.startedEntryLiveActivityEnabled),
                           switchDisabled:
-                              !pomodoroSettings.allLiveActivitiesEnabled)
+                              surface == .dynamicIsland
+                              || !pomodoroSettings.allLiveActivitiesEnabled)
             if expandedSection == "started" {
                 startedContent
             }
@@ -254,7 +257,7 @@ struct LiveActivitySettingsRows: View {
                 ) { onPhotoChange() }
             }
             .disabled(!pomodoroSettings.allLiveActivitiesEnabled)
-            Text("ロック画面とDynamic Islandに表示します。タスク名を隠すと「タスク1」のような表示になりますが、ボタンはそのまま使えます。Dynamic Islandの表示は、Dynamic Islandの設定で変えられます。")
+            Text("ロック画面とDynamic Islandに表示します。タスク名を隠すと「タスク1」のような表示になりますが、ボタンはそのまま使えます。Dynamic Islandの表示は、下のDynamic Islandで変えられます。")
                 .font(.caption)
                 .foregroundStyle(.secondary)
         }
@@ -315,7 +318,7 @@ struct LiveActivitySettingsRows: View {
         if surface == .lockScreen {
             // Which tasks are shown applies to both surfaces;
             // it stays with the Lock Screen settings so it is
-            // not duplicated on the Dynamic Island screen.
+            // not duplicated in the Dynamic Island disclosure.
             Toggle("0件でも表示し続ける",
                isOn: binding(
                    \.remainingLiveActivityKeepWhenZeroEnabled))
@@ -664,6 +667,11 @@ struct PhoneWidgetSettingsSection: View {
     /// Photo chosen/removed/adjusted: republish and refresh Live
     /// Activities so the new placement shows straight away.
     var onPhotoChange: () -> Void = {}
+    /// Shared by the Live Activity and Dynamic Island rows so
+    /// the Dynamic Island 使用 switches (display only) follow
+    /// the Live Activity switches at once.
+    @State private var pomodoroSettings = PomodoroStore.loadSettings()
+    @State private var dynamicIslandExpanded = false
 
     var body: some View {
         Group {
@@ -740,6 +748,7 @@ struct PhoneWidgetSettingsSection: View {
         }
         DisclosureGroup("Live Activity", isExpanded: $liveActivityExpanded) {
             LiveActivitySettingsRows(
+                pomodoroSettings: $pomodoroSettings,
                 liveActivityPhoto: $liveActivityPhoto,
                 theme: theme,
                 characterID: characterID,
@@ -747,21 +756,17 @@ struct PhoneWidgetSettingsSection: View {
                 previewEntries: previewEntries
             ) { onPhotoChange() }
         }
-        NavigationLink {
-            Form {
-                LiveActivitySettingsRows(
-                    surface: .dynamicIsland,
-                    liveActivityPhoto: $liveActivityPhoto,
-                    theme: theme,
-                    characterID: characterID,
-                    showsCharacter: showCharacter && !characterHidden,
-                    previewEntries: previewEntries
-                ) { onPhotoChange() }
-            }
-            .navigationTitle("Dynamic Island")
-            .navigationBarTitleDisplayMode(.inline)
-        } label: {
-            Text("Dynamic Island")
+        DisclosureGroup("Dynamic Island",
+                        isExpanded: $dynamicIslandExpanded) {
+            LiveActivitySettingsRows(
+                surface: .dynamicIsland,
+                pomodoroSettings: $pomodoroSettings,
+                liveActivityPhoto: $liveActivityPhoto,
+                theme: theme,
+                characterID: characterID,
+                showsCharacter: showCharacter && !characterHidden,
+                previewEntries: previewEntries
+            ) { onPhotoChange() }
         }
         }
         .onChange(of: tag) { _, _ in onChange() }
@@ -1101,7 +1106,7 @@ struct LiveActivityPreviewView: View {
 
     let kind: Kind
     /// Lock Screen preview on the Live Activity screen, island
-    /// preview on the Dynamic Island screen.
+    /// preview on the Dynamic Island surface.
     var surface: LiveActivitySettingsSurface = .lockScreen
     let settings: PomodoroSettings
     let theme: SeasonalThemeDefinition
