@@ -17,6 +17,8 @@ enum PageArchiveStore {
         /// When this page was first saved. Saved-page order (and so
         /// episode numbers) follows this, not the latest refresh.
         var firstSavedAt: Date?
+        var etag: String?
+        var lastModified: String?
     }
 
     private static let maxBytes = 20 * 1024 * 1024
@@ -118,7 +120,8 @@ enum PageArchiveStore {
     /// Writes the archive for this page atomically, replacing only
     /// the same page's previous archive. Failures are ignored so
     /// display and records are never broken.
-    static func save(itemID: UUID, pageURL: URL, data: Data) {
+    static func save(itemID: UUID, pageURL: URL, data: Data,
+                     etag: String? = nil, lastModified: String? = nil) {
         guard !data.isEmpty, data.count <= maxBytes,
               let itemDir = itemDirectory(for: itemID),
               let archiveURL = archiveURL(for: itemID, pageURL: pageURL),
@@ -129,12 +132,18 @@ enum PageArchiveStore {
         do {
             try FileManager.default.createDirectory(at: itemDir, withIntermediateDirectories: true)
             var firstSavedAt = Date()
+            var keptETag = etag
+            var keptLastModified = lastModified
             if let existingData = try? Data(contentsOf: metadataURL),
                let existing = try? JSONDecoder().decode(Metadata.self, from: existingData) {
                 firstSavedAt = existing.firstSavedAt ?? existing.savedAt
+                if keptETag == nil { keptETag = existing.etag }
+                if keptLastModified == nil { keptLastModified = existing.lastModified }
             }
             try data.write(to: archiveURL, options: .atomic)
-            let metadata = Metadata(url: pageURL.absoluteString, savedAt: Date(), firstSavedAt: firstSavedAt)
+            let metadata = Metadata(url: pageURL.absoluteString, savedAt: Date(),
+                                    firstSavedAt: firstSavedAt,
+                                    etag: keptETag, lastModified: keptLastModified)
             if let encoded = try? JSONEncoder().encode(metadata) {
                 try? encoded.write(to: metadataURL, options: .atomic)
             }
@@ -203,6 +212,44 @@ enum PageArchiveStore {
         defer { lock.unlock() }
         let key = normalizedPageKey(pageURL)
         return savedPagesLocked(itemID: itemID).contains { normalizedPageKey($0.pageURL) == key }
+    }
+
+    static func validators(itemID: UUID, pageURL: URL) -> (etag: String?, lastModified: String?) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let metadataURL = metadataURL(for: itemID, pageURL: pageURL),
+              let data = try? Data(contentsOf: metadataURL),
+              let metadata = try? JSONDecoder().decode(Metadata.self, from: data),
+              normalizedPageKey(URL(string: metadata.url) ?? pageURL) == normalizedPageKey(pageURL)
+        else { return (nil, nil) }
+        return (metadata.etag, metadata.lastModified)
+    }
+
+    /// Main-resource HTML of a saved page, for next-link lookup and
+    /// unchanged comparison during prefetch.
+    static func savedHTML(itemID: UUID, pageURL: URL) -> String? {
+        guard let saved = load(itemID: itemID, expectedURL: pageURL),
+              normalizedPageKey(saved.pageURL) == normalizedPageKey(pageURL),
+              let plist = try? PropertyListSerialization.propertyList(
+                  from: saved.data, options: [], format: nil),
+              let archive = plist as? [String: Any],
+              let main = archive["WebMainResource"] as? [String: Any],
+              let htmlData = main["WebResourceData"] as? Data else { return nil }
+        return String(decoding: htmlData, as: UTF8.self)
+    }
+
+    /// Removes only the named saved pages of a site.
+    static func removePages(itemID: UUID, pageURLs: [URL]) {
+        lock.lock()
+        defer { lock.unlock() }
+        for pageURL in pageURLs {
+            if let archiveURL = archiveURL(for: itemID, pageURL: pageURL) {
+                try? FileManager.default.removeItem(at: archiveURL)
+            }
+            if let metadataURL = metadataURL(for: itemID, pageURL: pageURL) {
+                try? FileManager.default.removeItem(at: metadataURL)
+            }
+        }
     }
 
     static func remove(itemID: UUID) {

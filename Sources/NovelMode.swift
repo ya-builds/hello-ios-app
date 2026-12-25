@@ -1,11 +1,35 @@
 import SwiftUI
-import WebKit
 
 // MARK: - Novel mode models
+
+struct NovelDomainSettings: Codable, Equatable {
+    var maxConcurrent: Int = 1
+    var waitSeconds: Int = 1
+    var prefetchCount: Int = 10
+    var prefetchBasis: String = "current" // current / loaded
+
+    init() {}
+    enum CodingKeys: String, CodingKey { case maxConcurrent, waitSeconds, prefetchCount, prefetchBasis }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        maxConcurrent = min(3, max(1, try c.decodeIfPresent(Int.self, forKey: .maxConcurrent) ?? 1))
+        waitSeconds = min(10, max(1, try c.decodeIfPresent(Int.self, forKey: .waitSeconds) ?? 1))
+        let count = try c.decodeIfPresent(Int.self, forKey: .prefetchCount) ?? 10
+        prefetchCount = [0, 1, 5, 10, 20].contains(count) ? count : 10
+        prefetchBasis = (try c.decodeIfPresent(String.self, forKey: .prefetchBasis)) == "loaded" ? "loaded" : "current"
+    }
+    mutating func normalized() {
+        maxConcurrent = min(3, max(1, maxConcurrent))
+        waitSeconds = min(10, max(1, waitSeconds))
+        if ![0, 1, 5, 10, 20].contains(prefetchCount) { prefetchCount = 10 }
+        if prefetchBasis != "loaded" { prefetchBasis = "current" }
+    }
+}
 
 struct NovelSettings: Codable, Equatable {
     var enabled: Bool = true
     var domains: [String] = ["kakuyomu.jp", "ncode.syosetu.com"]
+    var domainSettings: [String: NovelDomainSettings] = [:]
     var barPosition: String = "bottom" // bottom / top
     var autoMode: String = "off" // off / page / time
     var autoSeconds: Int = 30
@@ -15,13 +39,14 @@ struct NovelSettings: Codable, Equatable {
     init() {}
 
     enum CodingKeys: String, CodingKey {
-        case enabled, domains, barPosition, autoMode, autoSeconds, fontScale, background
+        case enabled, domains, domainSettings, barPosition, autoMode, autoSeconds, fontScale, background
     }
 
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         enabled = try container.decodeIfPresent(Bool.self, forKey: .enabled) ?? true
         domains = try container.decodeIfPresent([String].self, forKey: .domains) ?? ["kakuyomu.jp", "ncode.syosetu.com"]
+        domainSettings = try container.decodeIfPresent([String: NovelDomainSettings].self, forKey: .domainSettings) ?? [:]
         barPosition = try container.decodeIfPresent(String.self, forKey: .barPosition) ?? "bottom"
         autoMode = try container.decodeIfPresent(String.self, forKey: .autoMode) ?? "off"
         autoSeconds = min(999, max(1, try container.decodeIfPresent(Int.self, forKey: .autoSeconds) ?? 30))
@@ -164,6 +189,12 @@ final class NovelStore: ObservableObject {
         next.domains = next.domains.compactMap(Self.normalizedDomain).reduce(into: [String]()) { result, domain in
             if !result.contains(domain) { result.append(domain) }
         }
+        // Domain settings belong to the domain list: deleting a
+        // domain deletes its settings, deleting a site does not.
+        next.domainSettings = next.domainSettings.filter { next.domains.contains($0.key) }
+        for key in Array(next.domainSettings.keys) {
+            next.domainSettings[key]?.normalized()
+        }
         if next != settings { settings = next }
     }
 
@@ -250,6 +281,17 @@ final class NovelStore: ObservableObject {
 
     func isNovelURLString(_ urlString: String) -> Bool {
         matchesDomain(URL(string: urlString))
+    }
+
+    /// Settings for one host. Subdomains are separate hosts, so
+    /// only an exact host match uses stored settings.
+    func domainSettings(forHost host: String?) -> NovelDomainSettings {
+        guard let host = host?.lowercased() else { return NovelDomainSettings() }
+        return settings.domainSettings[host] ?? NovelDomainSettings()
+    }
+
+    func domainSettings(for item: LinkItem) -> NovelDomainSettings {
+        domainSettings(forHost: item.url?.host)
     }
 
     func progress(for item: LinkItem) -> NovelProgress? {
@@ -401,6 +443,12 @@ final class NovelStore: ObservableObject {
             candidate = NovelBrowserController.numericEpisodeURL(currentURL, number: current + 1)
         }
         var exists: Bool?
+        let gateHost = currentURL.host ?? ""
+        let gateSettings = domainSettings(forHost: gateHost)
+        let gateToken = await NovelDomainGate.acquire(
+            host: gateHost, settings: gateSettings, priority: .update)
+        defer { NovelDomainGate.release(host: gateHost, token: gateToken) }
+        guard gateToken != nil else { return }
         if let candidate {
             var request = URLRequest(url: candidate)
             request.httpMethod = "HEAD"
@@ -439,35 +487,6 @@ final class NovelStore: ObservableObject {
         episodeListsByItem.removeValue(forKey: itemID.uuidString)
     }
 
-    /// Deletes cached website data for the work's domain. iOS groups website
-    /// data by domain, so other works on the same domain share the deletion;
-    /// local storage / records are not touched.
-    func clearCache(forURLString urlString: String) async {
-        guard let host = URL(string: urlString)?.host?.lowercased() else { return }
-        let types: Set<String> = [
-            WKWebsiteDataTypeDiskCache,
-            WKWebsiteDataTypeMemoryCache,
-            WKWebsiteDataTypeFetchCache,
-            WKWebsiteDataTypeOfflineWebApplicationCache
-        ]
-        let store = WKWebsiteDataStore.default()
-        let records: [WKWebsiteDataRecord] = await withCheckedContinuation { continuation in
-            store.fetchDataRecords(ofTypes: types) { records in
-                continuation.resume(returning: records)
-            }
-        }
-        let matching = records.filter { record in
-            let name = record.displayName.lowercased()
-            return host == name || host.hasSuffix("." + name) || name.hasSuffix("." + host)
-        }
-        if !matching.isEmpty {
-            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-                store.removeData(ofTypes: types, for: matching) {
-                    continuation.resume()
-                }
-            }
-        }
-    }
 }
 
 // MARK: - Link detection (generic, DOM only; no crawling or prefetching)
@@ -904,8 +923,30 @@ final class NovelBrowserController: ObservableObject {
     /// for numeric URLs it rewrites the number; otherwise it reads the
     /// contents page once (cache first) in the background. Episode bodies
     /// are never prefetched. Returns an error message, or nil on success.
-    func goToEpisode(_ number: Int) async -> String? {
+    /// Original episode numbers: the remembered episode list, or
+    /// the largest episode reached. Saved-page order can differ
+    /// after read pages are deleted.
+    var originalTotalEpisodes: Int? {
+        let listCount = episodeURLs.count
+        let remembered = item.flatMap { NovelStore.shared.progress(for: $0)?.maxEpisode } ?? 0
+        let total = max(listCount, remembered)
+        return total > 0 ? total : nil
+    }
+
+    var originalCurrentEpisode: Int? {
+        guard let currentURL, links.isEpisodePage, let item else { return nil }
+        if let index = episodeURLs.firstIndex(where: { NovelLinkDetector.samePath($0, currentURL) }) {
+            return index + 1
+        }
+        return NovelStore.shared.derivedEpisode(itemID: item.id, url: currentURL)
+            ?? NovelStore.shared.progress(for: item)?.currentEpisode
+    }
+
+    func goToEpisode(_ number: Int, originalNumber: Bool = false) async -> String? {
         guard number >= 1 else { return "話数は1以上で指定してください。" }
+        if originalNumber {
+            return await goToOriginalEpisode(number)
+        }
         guard let total = totalEpisodes else {
             return "総ページ数が分からないため指定できません。"
         }
@@ -973,6 +1014,64 @@ final class NovelBrowserController: ObservableObject {
             updateCurrentEpisode()
             guard number <= episodes.count else {
                 return "話一覧では\(episodes.count)話までしか確認できません。"
+            }
+            if navigate(to: episodes[number - 1], force: true) {
+                returnTarget = nil
+                canReturnFromTop = false
+                return nil
+            }
+            return "その話は保存されていないため、保存ページでは移動できません。"
+        } catch {
+            return "TOPを取得できませんでした。"
+        }
+    }
+
+    private func goToOriginalEpisode(_ number: Int) async -> String? {
+        if number == originalCurrentEpisode, links.isEpisodePage {
+            return nil
+        }
+        if let total = originalTotalEpisodes, number > total,
+           episodeURLs.count >= total {
+            return "元の話数では\(total)話までしか確認できません。"
+        }
+        if number <= episodeURLs.count {
+            if navigate(to: episodeURLs[number - 1], force: true) {
+                returnTarget = nil
+                canReturnFromTop = false
+                return nil
+            }
+            return "その話は保存されていないため、保存ページでは移動できません。"
+        }
+        let template = (links.isEpisodePage ? currentURL : nil)
+            ?? item.flatMap { NovelStore.shared.progress(for: $0) }
+                .flatMap { URL(string: $0.urlString) }
+            ?? episodeURLs.first
+        if let template, let target = Self.numericEpisodeURL(template, number: number) {
+            if navigate(to: target, force: true) {
+                returnTarget = nil
+                canReturnFromTop = false
+                return nil
+            }
+            return "その話は保存されていないため、保存ページでは移動できません。"
+        }
+        guard let contentsURL = item?.url else {
+            return "TOPが分からないため移動できません。"
+        }
+        var request = URLRequest(url: contentsURL)
+        request.cachePolicy = .returnCacheDataElseLoad
+        request.timeoutInterval = 15
+        do {
+            let (data, _) = try await URLSession.shared.data(for: request)
+            let html = String(decoding: data, as: UTF8.self)
+            let episodes = NovelLinkDetector.episodeURLs(fromHTML: html, contentsURL: contentsURL)
+            guard !episodes.isEmpty else {
+                return "TOPから話一覧を取得できませんでした。"
+            }
+            episodeURLs = episodes
+            if let item { NovelStore.shared.saveEpisodeList(itemID: item.id, urls: episodes) }
+            updateCurrentEpisode()
+            guard number <= episodes.count else {
+                return "元の話数では\(episodes.count)話までしか確認できません。"
             }
             if navigate(to: episodes[number - 1], force: true) {
                 returnTarget = nil
@@ -1317,6 +1416,7 @@ struct NovelBarView: View {
     @State private var episodeSliderValue = 1.0
     @State private var jumpError: String?
     @State private var isJumping = false
+    @State private var jumpOriginalNumber = false
 
     private var autoOn: Bool { controller.isAutoRunning }
 
@@ -1470,13 +1570,27 @@ struct NovelBarView: View {
                         .multilineTextAlignment(.trailing)
                         .frame(width: 90)
                         .onChange(of: episodeText) { _, newValue in
-                            guard let total = controller.totalEpisodes,
+                            guard let total = jumpOriginalNumber ? controller.originalTotalEpisodes : controller.totalEpisodes,
                                   let number = Int(newValue.trimmingCharacters(in: .whitespaces)) else { return }
                             episodeSliderValue = Double(min(max(number, 1), max(total, 1)))
                         }
                     Text("話")
                 }
-                if let total = controller.totalEpisodes {
+                Picker("話数の数え方", selection: $jumpOriginalNumber) {
+                    Text("表示ページ数").tag(false)
+                    Text("元の話数").tag(true)
+                }
+                .pickerStyle(.segmented)
+                .onChange(of: jumpOriginalNumber) { _, original in
+                    let total = original ? controller.originalTotalEpisodes : controller.totalEpisodes
+                    let current = original ? controller.originalCurrentEpisode : controller.currentEpisode
+                    if let total {
+                        let selected = min(max(current ?? 1, 1), max(total, 1))
+                        episodeText = String(selected)
+                        episodeSliderValue = Double(selected)
+                    }
+                }
+                if let total = jumpOriginalNumber ? controller.originalTotalEpisodes : controller.totalEpisodes {
                     VStack(spacing: 2) {
                         Slider(
                             value: Binding(
@@ -1501,7 +1615,7 @@ struct NovelBarView: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
                     }
-                    Text("進んだ最大\(total)話").font(.caption).foregroundStyle(.secondary)
+                    Text(jumpOriginalNumber ? "元の話数で最大\(total)話" : "進んだ最大\(total)話").font(.caption).foregroundStyle(.secondary)
                 }
                 if let jumpError {
                     Text(jumpError).font(.caption).foregroundStyle(.red)
@@ -1521,7 +1635,7 @@ struct NovelBarView: View {
                         }
                         isJumping = true
                         Task {
-                            let error = await controller.goToEpisode(number)
+                            let error = await controller.goToEpisode(number, originalNumber: jumpOriginalNumber)
                             isJumping = false
                             if let error {
                                 jumpError = error
@@ -1534,7 +1648,7 @@ struct NovelBarView: View {
                 }
             }
         }
-        .presentationDetents([.height(280)])
+        .presentationDetents([.height(340)])
     }
 
     private func barButton(title: String, systemImage: String, enabled: Bool, action: @escaping () -> Void) -> some View {
@@ -1554,12 +1668,324 @@ struct NovelBarView: View {
     }
 }
 
+
+// MARK: - Novel domain gate and prefetch
+
+enum NovelFetchPriority {
+    case manual, update, prefetch
+}
+
+/// Per-host fetch slots shared through the App Group, so the
+/// foreground screen, a background Shortcut action and prefetch
+/// together never exceed the domain's simultaneous-access limit.
+/// Leases expire, so a process that stops mid-fetch cannot hold a
+/// slot forever. The wait time runs from the last finished fetch
+/// on the host to the next start.
+enum NovelDomainGate {
+    private struct HostState: Codable {
+        var leases: [String: Double] = [:] // token -> expiry
+        var lastFinishedAt: Double = 0
+        var manualWaiting: [String: Double] = [:] // token -> expiry
+    }
+    private static let key = "novelDomainGate.v1"
+    private static let lock = NSLock()
+    private static let leaseSeconds: TimeInterval = 90
+
+    private static var defaults: UserDefaults {
+        PhoneWidgetAppGroup.defaults ?? .standard
+    }
+
+    private static func loadLocked() -> [String: HostState] {
+        guard let data = defaults.data(forKey: key),
+              let decoded = try? JSONDecoder().decode([String: HostState].self, from: data)
+        else { return [:] }
+        return decoded
+    }
+
+    private static func saveLocked(_ states: [String: HostState]) {
+        if let data = try? JSONEncoder().encode(states) {
+            defaults.set(data, forKey: key)
+        }
+    }
+
+    private static func pruned(_ state: HostState, now: Date) -> HostState {
+        var next = state
+        let t = now.timeIntervalSince1970
+        next.leases = next.leases.filter { $0.value > t }
+        next.manualWaiting = next.manualWaiting.filter { $0.value > t }
+        return next
+    }
+
+    /// Waits for a slot on the host. Manual opens register as
+    /// waiting first, and prefetch yields to them. Returns the
+    /// lease token to pass to release, or nil when cancelled.
+    static func acquire(host: String, settings: NovelDomainSettings,
+                        priority: NovelFetchPriority) async -> String? {
+        let host = host.lowercased()
+        let token = UUID().uuidString
+        if priority == .manual {
+            lock.lock()
+            var states = loadLocked()
+            var state = pruned(states[host] ?? HostState(), now: Date())
+            state.manualWaiting[token] = Date().timeIntervalSince1970 + 60
+            states[host] = state
+            saveLocked(states)
+            lock.unlock()
+        }
+        defer {
+            if priority == .manual {
+                lock.lock()
+                var states = loadLocked()
+                states[host]?.manualWaiting[token] = nil
+                saveLocked(states)
+                lock.unlock()
+            }
+        }
+        while !Task.isCancelled {
+            let now = Date()
+            lock.lock()
+            var states = loadLocked()
+            var state = pruned(states[host] ?? HostState(), now: now)
+            let waitUntil = state.lastFinishedAt + Double(settings.waitSeconds)
+            let manualAhead = priority == .prefetch && !state.manualWaiting.isEmpty
+            if state.leases.count < settings.maxConcurrent,
+               now.timeIntervalSince1970 >= waitUntil, !manualAhead {
+                state.leases[token] = now.timeIntervalSince1970 + leaseSeconds
+                states[host] = state
+                saveLocked(states)
+                lock.unlock()
+                return token
+            }
+            states[host] = state
+            saveLocked(states)
+            lock.unlock()
+            try? await Task.sleep(for: .milliseconds(200))
+        }
+        return nil
+    }
+
+    static func release(host: String, token: String?) {
+        guard let token else { return }
+        let host = host.lowercased()
+        lock.lock()
+        defer { lock.unlock() }
+        var states = loadLocked()
+        var state = pruned(states[host] ?? HostState(), now: Date())
+        if state.leases.removeValue(forKey: token) != nil {
+            state.lastFinishedAt = Date().timeIntervalSince1970
+        }
+        states[host] = state
+        saveLocked(states)
+    }
+}
+
+struct NovelPrefetchProgress: Equatable {
+    var done: Int
+    var total: Int
+}
+
+/// Prefetches the next episodes after an update check. Same-host
+/// works run in list order; different hosts run in parallel and
+/// the domain gate still caps each host. A failure or a login-like
+/// page stops that work until the next update; pages are never
+/// skipped. Nothing here runs on reading progress alone.
+@MainActor
+final class NovelPrefetchCoordinator: ObservableObject {
+    static let shared = NovelPrefetchCoordinator()
+    @Published private(set) var progress: [UUID: NovelPrefetchProgress] = [:]
+    private var cancelledIDs: Set<UUID> = []
+    private var runningIDs: Set<UUID> = []
+    private var manualPauseCount = 0
+
+    func cancel(_ id: UUID) { cancelledIDs.insert(id) }
+    func cancelAll() { cancelledIDs.formUnion(runningIDs) }
+    func beginManualOpen() { manualPauseCount += 1 }
+    func endManualOpen() { manualPauseCount = max(0, manualPauseCount - 1) }
+
+    func run(items: [LinkItem], deadline: Date? = nil) async {
+        let novels = items.filter { NovelStore.shared.isNovel($0) }
+        guard !novels.isEmpty else { return }
+        var hosts: [String] = []
+        var byHost: [String: [LinkItem]] = [:]
+        for item in novels {
+            let host = item.url?.host?.lowercased() ?? ""
+            if byHost[host] == nil { hosts.append(host) }
+            byHost[host, default: []].append(item)
+        }
+        await withTaskGroup(of: Void.self) { group in
+            for host in hosts {
+                let works = byHost[host] ?? []
+                group.addTask { @MainActor in
+                    for item in works {
+                        await self.prefetchOne(item, deadline: deadline)
+                    }
+                }
+            }
+        }
+    }
+
+    private func prefetchOne(_ item: LinkItem, deadline: Date?) async {
+        let store = NovelStore.shared
+        let settings = store.domainSettings(for: item)
+        guard settings.prefetchCount > 0, let host = item.url?.host else { return }
+        cancelledIDs.remove(item.id)
+        runningIDs.insert(item.id)
+        progress[item.id] = NovelPrefetchProgress(done: 0, total: settings.prefetchCount)
+        defer {
+            runningIDs.remove(item.id)
+            progress[item.id] = nil
+        }
+        var currentURL: URL?
+        if settings.prefetchBasis == "loaded" {
+            currentURL = store.savedEpisodeURLs(for: item).last
+                ?? store.progress(for: item).flatMap { URL(string: $0.urlString) }
+                ?? item.url
+        } else {
+            currentURL = store.progress(for: item).flatMap { URL(string: $0.urlString) }
+                ?? item.url
+        }
+        var done = 0
+        while done < settings.prefetchCount {
+            if cancelledIDs.contains(item.id) || Task.isCancelled { return }
+            if let deadline, Date() >= deadline { return }
+            while manualPauseCount > 0 {
+                if cancelledIDs.contains(item.id) { return }
+                try? await Task.sleep(for: .milliseconds(250))
+            }
+            guard let base = currentURL,
+                  let next = await candidateNext(after: base, item: item, host: host,
+                                                 settings: settings) else { return }
+            guard let html = await fetchAndSave(next, item: item, host: host,
+                                                settings: settings) else { return }
+            _ = html
+            currentURL = next
+            done += 1
+            progress[item.id] = NovelPrefetchProgress(done: done, total: settings.prefetchCount)
+        }
+    }
+
+    /// Next episode URL after `base`, from the remembered list, the
+    /// saved page's next link, a numeric URL, or one fetch of the
+    /// base page itself (TOP / unsaved current page).
+    private func candidateNext(after base: URL, item: LinkItem, host: String,
+                               settings: NovelDomainSettings) async -> URL? {
+        let store = NovelStore.shared
+        let list = store.episodeList(for: item.id)
+        if let index = list.firstIndex(where: { NovelLinkDetector.samePath($0, base) }),
+           index + 1 < list.count {
+            return list[index + 1]
+        }
+        if let html = PageArchiveStore.savedHTML(itemID: item.id, pageURL: base) {
+            if let next = NovelLinkDetector.nextURL(fromHTML: html, currentURL: base, store: store) {
+                return next
+            }
+            let episodes = NovelLinkDetector.episodeURLs(fromHTML: html, contentsURL: base)
+            if let first = episodes.first, item.url.map({ NovelLinkDetector.samePath(base, $0) }) == true {
+                return first
+            }
+        }
+        if item.url.map({ !NovelLinkDetector.samePath(base, $0) }) == true,
+           let episode = store.derivedEpisode(itemID: item.id, url: base),
+           let numeric = NovelBrowserController.numericEpisodeURL(base, number: episode + 1) {
+            return numeric
+        }
+        guard let html = await fetchHTML(base, item: item, host: host,
+                                         settings: settings, save: false) else { return nil }
+        if item.url.map({ NovelLinkDetector.samePath(base, $0) }) == true {
+            let episodes = NovelLinkDetector.episodeURLs(fromHTML: html, contentsURL: base)
+            if episodes.count >= 2 {
+                store.saveEpisodeList(itemID: item.id, urls: episodes)
+            }
+            return episodes.first
+        }
+        return NovelLinkDetector.nextURL(fromHTML: html, currentURL: base, store: store)
+    }
+
+    private func fetchAndSave(_ url: URL, item: LinkItem, host: String,
+                              settings: NovelDomainSettings) async -> String? {
+        await fetchHTML(url, item: item, host: host, settings: settings, save: true)
+    }
+
+    /// One gated conditional fetch. Unchanged saved pages are
+    /// skipped (304, or identical HTML when the server sends no
+    /// validator); changed pages are saved again. Login-like
+    /// pages and failures return nil without saving.
+    private func fetchHTML(_ url: URL, item: LinkItem, host: String,
+                           settings: NovelDomainSettings, save: Bool) async -> String? {
+        guard let token = await NovelDomainGate.acquire(
+            host: host, settings: settings, priority: .prefetch) else { return nil }
+        defer { NovelDomainGate.release(host: host, token: token) }
+        if cancelledIDs.contains(item.id) { return nil }
+        var request = URLRequest(url: url, timeoutInterval: 20)
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        let validators = PageArchiveStore.validators(itemID: item.id, pageURL: url)
+        if let etag = validators.etag {
+            request.setValue(etag, forHTTPHeaderField: "If-None-Match")
+        }
+        if let lastModified = validators.lastModified {
+            request.setValue(lastModified, forHTTPHeaderField: "If-Modified-Since")
+        }
+        guard let (data, response) = try? await URLSession.shared.data(for: request),
+              let http = response as? HTTPURLResponse else { return nil }
+        if http.statusCode == 304 {
+            return PageArchiveStore.savedHTML(itemID: item.id, pageURL: url)
+        }
+        guard (200..<300).contains(http.statusCode) else { return nil }
+        let finalURL = http.url ?? url
+        let html = String(data: data, encoding: .utf8)
+            ?? String(data: data, encoding: .shiftJIS)
+            ?? String(data: data, encoding: .japaneseEUC)
+            ?? String(decoding: data, as: UTF8.self)
+        if Self.looksLikeLogin(finalURL: finalURL, html: html) { return nil }
+        if save {
+            let unchanged = PageArchiveStore.savedHTML(itemID: item.id, pageURL: url) == html
+            if !unchanged || validators.etag == nil && validators.lastModified == nil {
+                if let archive = Self.webArchiveData(url: finalURL, html: html) {
+                    PageArchiveStore.save(
+                        itemID: item.id, pageURL: url, data: archive,
+                        etag: http.value(forHTTPHeaderField: "ETag"),
+                        lastModified: http.value(forHTTPHeaderField: "Last-Modified"))
+                }
+            }
+        }
+        return html
+    }
+
+    private static func looksLikeLogin(finalURL: URL, html: String) -> Bool {
+        let path = finalURL.path.lowercased()
+        if path.contains("login") || path.contains("signin")
+            || path.contains("sign-in") || path.contains("/auth") {
+            return true
+        }
+        let lower = html.lowercased()
+        return lower.contains("type=\"password\"")
+            && (lower.contains("ログイン") || lower.contains("login"))
+    }
+
+    private static func webArchiveData(url: URL, html: String) -> Data? {
+        let main: [String: Any] = [
+            "WebResourceURL": url.absoluteString,
+            "WebResourceMIMEType": "text/html",
+            "WebResourceTextEncodingName": "UTF-8",
+            "WebResourceData": Data(html.utf8),
+            "WebResourceFrameName": "",
+        ]
+        let archive: [String: Any] = [
+            "WebMainResource": main,
+            "WebSubresources": [[String: Any]](),
+        ]
+        return try? PropertyListSerialization.data(
+            fromPropertyList: archive, format: .binary, options: 0)
+    }
+}
+
 // MARK: - Novel settings section
 
 struct NovelSettingsSection: View {
     @Binding var isExpanded: Bool
     @ObservedObject private var store = NovelStore.shared
     @State private var newDomain = ""
+    @State private var editingDomain: String?
 
     var body: some View {
         DisclosureGroup("小説", isExpanded: $isExpanded) {
@@ -1605,8 +2031,20 @@ struct NovelSettingsSection: View {
                     .font(.subheadline.weight(.semibold))
                 ForEach(store.settings.domains, id: \.self) { domain in
                     HStack {
-                        Text(domain).font(.subheadline)
-                        Spacer()
+                        Button {
+                            editingDomain = domain
+                        } label: {
+                            HStack {
+                                Text(domain).font(.subheadline)
+                                Spacer()
+                                Image(systemName: "chevron.right")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("\(domain)の小説ドメイン設定")
                         Button(role: .destructive) {
                             store.updateSettings { $0.domains.removeAll { $0 == domain } }
                         } label: {
@@ -1616,6 +2054,9 @@ struct NovelSettingsSection: View {
                         .accessibilityLabel("\(domain)を削除")
                     }
                 }
+                Text("ドメインをタップすると、同時アクセス・待ち時間・先取りを設定できます。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
                 HStack {
                     TextField("example.com", text: $newDomain)
                         .keyboardType(.URL)
@@ -1635,12 +2076,98 @@ struct NovelSettingsSection: View {
                 }
             }
         }
+        .sheet(item: Binding(
+            get: { editingDomain.map { NovelDomainSheetItem(domain: $0) } },
+            set: { editingDomain = $0?.domain }
+        )) { item in
+            NovelDomainSettingsView(domain: item.domain)
+        }
     }
 
     private func binding<Value>(_ keyPath: WritableKeyPath<NovelSettings, Value>) -> Binding<Value> {
         Binding(
             get: { store.settings[keyPath: keyPath] },
             set: { value in store.updateSettings { $0[keyPath: keyPath] = value } }
+        )
+    }
+}
+
+
+struct NovelDomainSheetItem: Identifiable {
+    let domain: String
+    var id: String { domain }
+}
+
+/// Per-domain fetch settings, opened by tapping a domain in the
+/// novel domain list.
+struct NovelDomainSettingsView: View {
+    @Environment(\.dismiss) private var dismiss
+    @ObservedObject private var store = NovelStore.shared
+    let domain: String
+
+    private var settings: NovelDomainSettings {
+        store.domainSettings(forHost: domain)
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("取得") {
+                    Picker("同時アクセス最大数", selection: binding(\.maxConcurrent)) {
+                        Text("1").tag(1)
+                        Text("2").tag(2)
+                        Text("3").tag(3)
+                    }
+                    .tint(.primary)
+                    Picker("待ち時間", selection: binding(\.waitSeconds)) {
+                        ForEach(1...10, id: \.self) { seconds in
+                            Text("\(seconds)秒").tag(seconds)
+                        }
+                    }
+                    .tint(.primary)
+                    Text("前景の更新、裏の全更新、先取りの全部に効きます。1ページ取って次へ行く前に待ちます。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Section("先取り") {
+                    Picker("先取り件数", selection: binding(\.prefetchCount)) {
+                        Text("0件").tag(0)
+                        Text("1件").tag(1)
+                        Text("5件").tag(5)
+                        Text("10件").tag(10)
+                        Text("20件").tag(20)
+                    }
+                    .tint(.primary)
+                    Picker("先取りの基準", selection: binding(\.prefetchBasis)) {
+                        Text("現在のページ").tag("current")
+                        Text("読込済のページ").tag("loaded")
+                    }
+                    .tint(.primary)
+                    Text("更新したときに、次のページを裏で取って保存します。現在のページが基準なら現在から先の分だけを保ち、読込済のページが基準なら更新のたびに増えていきます。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .navigationTitle(domain)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("完了") { dismiss() }
+                }
+            }
+        }
+    }
+
+    private func binding<Value>(_ keyPath: WritableKeyPath<NovelDomainSettings, Value>) -> Binding<Value> {
+        Binding(
+            get: { settings[keyPath: keyPath] },
+            set: { value in
+                store.updateSettings { all in
+                    var next = all.domainSettings[domain] ?? NovelDomainSettings()
+                    next[keyPath: keyPath] = value
+                    all.domainSettings[domain] = next
+                }
+            }
         )
     }
 }

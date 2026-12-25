@@ -35,8 +35,10 @@ struct LinkItem: Identifiable, Codable, Equatable {
     var startedAt: Date?
     /// Previous actual duration in seconds. Never changes the estimate.
     var lastActualSeconds: Int?
+    /// Saved-page deletion scope: nil/never (default), all, read.
+    var savedPageDeleteMode: String?
 
-    init(id: UUID = UUID(), title: String, urlString: String, isPinned: Bool = false, lastOpenedAt: Date? = nil, category: String? = "勉強", tags: [String]? = nil, checkTiming: String? = nil, lastCheckedAt: Date? = nil, pageZoom: Double? = nil, memo: String? = nil, isLinkBroken: Bool? = nil, createdAt: Date? = nil, isArchived: Bool? = nil, doneAt: Date? = nil, skippedAt: Date? = nil, isOptional: Bool? = nil, isUpdateExcluded: Bool? = nil, startHour: Int? = nil, startMinute: Int? = nil, estimateMinutes: Int? = nil, startedAt: Date? = nil, lastActualSeconds: Int? = nil) {
+    init(id: UUID = UUID(), title: String, urlString: String, isPinned: Bool = false, lastOpenedAt: Date? = nil, category: String? = "勉強", tags: [String]? = nil, checkTiming: String? = nil, lastCheckedAt: Date? = nil, pageZoom: Double? = nil, memo: String? = nil, isLinkBroken: Bool? = nil, createdAt: Date? = nil, isArchived: Bool? = nil, doneAt: Date? = nil, skippedAt: Date? = nil, isOptional: Bool? = nil, isUpdateExcluded: Bool? = nil, startHour: Int? = nil, startMinute: Int? = nil, estimateMinutes: Int? = nil, startedAt: Date? = nil, lastActualSeconds: Int? = nil, savedPageDeleteMode: String? = nil) {
         self.id = id
         self.title = title
         self.urlString = urlString
@@ -60,6 +62,7 @@ struct LinkItem: Identifiable, Codable, Equatable {
         self.estimateMinutes = estimateMinutes.map { min(max($0, 1), 1440) }
         self.startedAt = startedAt
         self.lastActualSeconds = lastActualSeconds
+        self.savedPageDeleteMode = savedPageDeleteMode
     }
 
     var tagNames: [String] {
@@ -76,6 +79,10 @@ struct LinkItem: Identifiable, Codable, Equatable {
     var isDoneToday: Bool { doneAt.map { DayBoundary.isSameLogicalDay($0, Date()) } ?? false }
     var isSkippedToday: Bool { skippedAt.map { DayBoundary.isSameLogicalDay($0, Date()) } ?? false }
     var isOptionalSite: Bool { isOptional == true }
+    var savedPageDeleteScope: String {
+        savedPageDeleteMode == "read" || savedPageDeleteMode == "all"
+            ? savedPageDeleteMode! : "never"
+    }
     var isUpdateExcludedSite: Bool { isUpdateExcluded == true }
     var hasStartTime: Bool { startHour != nil && startMinute != nil }
     var startTimeText: String? {
@@ -1201,6 +1208,7 @@ struct ContentView: View {
     @State private var linkAddAuthInProgress = false
     @State private var notificationRefreshTask: Task<Void, Never>?
     @ObservedObject private var novelStore = NovelStore.shared
+    @ObservedObject private var novelPrefetch = NovelPrefetchCoordinator.shared
     @State private var showingReminders = false
     @State private var showingDayPeriods = false
     @State private var showingAppLockSettings = false
@@ -1418,6 +1426,10 @@ struct ContentView: View {
     /// area can let taps through where a card is underneath.
     @State private var cardFrames: [CGRect] = []
     @State private var savedPageDeleteItem: LinkItem?
+    @State private var stopCheckItem: LinkItem?
+    @State private var checkBatchItems: [LinkItem] = []
+    @State private var checkBatchPrefetchStarted = false
+    @State private var stoppedCheckIDs: Set<UUID> = []
     @State private var showingTodayRemainingOnly = false
     @State private var showingPomodoro = false
     @State private var expandedFutureTasks = false
@@ -2417,14 +2429,32 @@ struct ContentView: View {
             Button("キャンセル", role: .cancel) { savedPageDeleteItem = nil }
             Button("削除", role: .destructive) {
                 if let item = savedPageDeleteItem {
-                    PageArchiveStore.remove(itemID: item.id)
-                    message = "「\(item.title)」の保存ページを削除しました。"
+                    deleteSavedPages(item)
+                    message = item.savedPageDeleteScope == "read"
+                        ? "「\(item.title)」の既読の保存ページを削除しました。"
+                        : "「\(item.title)」の保存ページを削除しました。"
                 }
                 savedPageDeleteItem = nil
                 Task { await updateWebsiteDataSize() }
             }
         } message: {
-            Text("このサイトの保存ページだけを削除します。登録や記録は消えません。")
+            Text(savedPageDeleteItem?.savedPageDeleteScope == "read"
+                 ? "現在のページより前の保存ページだけを削除します。登録や記録は消えません。"
+                 : "このサイトの保存ページだけを削除します。登録や記録は消えません。")
+        }
+        .confirmationDialog("更新を止めますか？", isPresented: Binding(
+            get: { stopCheckItem != nil },
+            set: { if !$0 { stopCheckItem = nil } }
+        ), titleVisibility: .visible) {
+            Button("このサイトだけ止める") {
+                if let item = stopCheckItem { stopChecking(item) }
+                stopCheckItem = nil
+            }
+            Button("全部止める", role: .destructive) {
+                stopAllChecking()
+                stopCheckItem = nil
+            }
+            Button("キャンセル", role: .cancel) { stopCheckItem = nil }
         }
         .alert("テンプレートに保存", isPresented: Binding(
             get: { templateSaveDefinition != nil },
@@ -5862,7 +5892,7 @@ struct ContentView: View {
                         Button {
                             open(item)
                         } label: {
-                            LinkRow(item: item, isChecking: browserSession.checkingIDs.contains(item.id), isSimple: displayMode == .simple, timingLabel: timingLabel(for: item), tagColors: store.tagColors, novelDifference: novelStore.unreadDifference(item), novelProgressText: novelStore.episodeProgressText(item), overdueIconColor: overdueIconColor(isOverdue: siteIsOverdue(item)), onStart: startAction(for: item), onComplete: completeAction(for: item)) { requestCheck(item) }
+                            LinkRow(item: item, isChecking: browserSession.checkingIDs.contains(item.id), isSimple: displayMode == .simple, timingLabel: timingLabel(for: item), tagColors: store.tagColors, novelDifference: novelStore.unreadDifference(item), novelProgressText: novelStore.episodeProgressText(item), overdueIconColor: overdueIconColor(isOverdue: siteIsOverdue(item)), onStart: startAction(for: item), onComplete: completeAction(for: item), prefetchProgressText: prefetchProgressText(for: item), onStopChecking: { stopCheckItem = item }) { requestCheck(item) }
                         }
                         .contextMenu { itemMenu(item) }
                     case .task(let card):
@@ -5990,7 +6020,7 @@ struct ContentView: View {
                             Button {
                                 open(item)
                             } label: {
-                                LinkCard(item: item, isChecking: browserSession.checkingIDs.contains(item.id), isSimple: false, timingLabel: timingLabel(for: item), tagColors: store.tagColors, novelDifference: novelStore.unreadDifference(item), novelProgressText: novelStore.episodeProgressText(item), overdueIconColor: overdueIconColor(isOverdue: siteIsOverdue(item)), onStart: startAction(for: item), onComplete: completeAction(for: item)) { requestCheck(item) }
+                                LinkCard(item: item, isChecking: browserSession.checkingIDs.contains(item.id), isSimple: false, timingLabel: timingLabel(for: item), tagColors: store.tagColors, novelDifference: novelStore.unreadDifference(item), novelProgressText: novelStore.episodeProgressText(item), overdueIconColor: overdueIconColor(isOverdue: siteIsOverdue(item)), onStart: startAction(for: item), onComplete: completeAction(for: item), prefetchProgressText: prefetchProgressText(for: item), onStopChecking: { stopCheckItem = item }) { requestCheck(item) }
                             }
                             .offset(x: cardDragOffsets[item.id] ?? 0)
                             .simultaneousGesture(
@@ -6459,8 +6489,11 @@ struct ContentView: View {
         Button(role: .destructive) {
             savedPageDeleteItem = item
         } label: {
-            Label("保存ページを削除", systemImage: "trash.slash")
+            Label(item.savedPageDeleteScope == "read"
+                  ? "既読の保存ページを削除" : "保存ページを削除",
+                  systemImage: "trash.slash")
         }
+        .disabled(item.savedPageDeleteScope == "never")
         Button {
             browserSession.close(item.id)
             store.setArchived(item, true)
@@ -6858,6 +6891,63 @@ struct ContentView: View {
         }
     }
 
+    /// Deletes saved pages in the site's chosen scope. Read scope
+    /// keeps the TOP and the current page onward. Never called
+    /// automatically.
+    private func deleteSavedPages(_ item: LinkItem) {
+        switch item.savedPageDeleteScope {
+        case "never":
+            return
+        case "read":
+            let saved = novelStore.savedEpisodeURLs(for: item)
+            let currentURL = novelStore.progress(for: item)
+                .flatMap { URL(string: $0.urlString) }
+            let readPages: [URL]
+            if let currentURL,
+               let index = saved.firstIndex(where: {
+                   PageArchiveStore.normalizedPageKey($0)
+                       == PageArchiveStore.normalizedPageKey(currentURL)
+               }) {
+                readPages = Array(saved[..<index])
+            } else {
+                readPages = []
+            }
+            PageArchiveStore.removePages(itemID: item.id, pageURLs: readPages)
+        default:
+            PageArchiveStore.remove(itemID: item.id)
+        }
+    }
+
+    private func prefetchProgressText(for item: LinkItem) -> String? {
+        guard let progress = novelPrefetch.progress[item.id] else { return nil }
+        return "\(progress.done)/\(progress.total)"
+    }
+
+    private func stopChecking(_ item: LinkItem) {
+        stoppedCheckIDs.insert(item.id)
+        novelPrefetch.cancel(item.id)
+        browserSession.cancelCheck(item.id)
+    }
+
+    private func stopAllChecking() {
+        stoppedCheckIDs.formUnion(browserSession.checkingIDs)
+        novelPrefetch.cancelAll()
+        for id in Array(browserSession.checkingIDs) {
+            browserSession.cancelCheck(id)
+        }
+    }
+
+    private func prefetchEligible(_ item: LinkItem) -> Bool {
+        guard novelStore.isNovel(item),
+              novelStore.domainSettings(for: item).prefetchCount > 0 else { return false }
+        let timing = item.checkTiming.flatMap(CheckTiming.init(rawValue:)) ?? globalCheckTiming
+        switch timing {
+        case .always: return true
+        case .wifiOnly: return browserSession.isWiFi
+        case .cache, .manual: return false
+        }
+    }
+
     private func timingLabel(for item: LinkItem) -> String {
         if item.isUpdateExcludedSite { return "更新対象外" }
         return (item.checkTiming.flatMap(CheckTiming.init(rawValue:)) ?? globalCheckTiming).label
@@ -6925,6 +7015,8 @@ struct ContentView: View {
     }
 
     private func beginCheckBatch(targets: [LinkItem], skippedCount: Int) {
+        checkBatchItems = targets
+        checkBatchPrefetchStarted = false
         checkAllIDs = Set(targets.map(\.id))
         checkBatchTargetCount = targets.count + skippedCount
         checkBatchSkippedCount = skippedCount
@@ -6948,6 +7040,8 @@ struct ContentView: View {
         }
         successfulCheckIDs.subtract(checkAllIDs)
         checkAllIDs = []
+        checkBatchItems = []
+        checkBatchPrefetchStarted = false
         checkBatchTargetCount = 0
         checkBatchSkippedCount = 0
         checkBatchSuccessIDs = []
@@ -7601,6 +7695,7 @@ struct ContentView: View {
     }
 
     private func performCheck(_ item: LinkItem, individual: Bool = true) {
+        stoppedCheckIDs.remove(item.id)
         // Shared with background checks: never check the same site
         // twice at once. A stale mark (60s+) is ignored.
         guard SiteCheckMarkStore.claim(item.id) else {
@@ -7629,6 +7724,13 @@ struct ContentView: View {
         if isNovel {
             Task {
                 await novelStore.checkNextEpisode(item)
+                // Individual update: prefetch right after this
+                // site's update is settled. Batch updates prefetch
+                // only after every update check has settled.
+                if individual, !stoppedCheckIDs.contains(item.id),
+                   prefetchEligible(item) {
+                    await novelPrefetch.run(items: [item])
+                }
                 browserSession.releaseChecking(item.id)
             }
         }
@@ -7670,8 +7772,26 @@ struct ContentView: View {
         }
         for id in removed { individualCheckKinds[id] = nil }
         if !checkAllIDs.isEmpty && browserSession.checkingIDs.isDisjoint(with: checkAllIDs) {
-            if !checkBatchSuccessIDs.intersection(checkAllIDs).isEmpty { shouldHaptic = true }
-            finishCheckBatch()
+            let prefetchItems = checkBatchItems.filter {
+                checkBatchSuccessIDs.contains($0.id)
+                    && !stoppedCheckIDs.contains($0.id)
+                    && prefetchEligible($0)
+            }
+            if !checkBatchPrefetchStarted, !prefetchItems.isEmpty {
+                checkBatchPrefetchStarted = true
+                for item in prefetchItems {
+                    browserSession.retainChecking(item.id)
+                }
+                Task {
+                    await novelPrefetch.run(items: prefetchItems)
+                    for item in prefetchItems {
+                        browserSession.releaseChecking(item.id)
+                    }
+                }
+            } else {
+                if !checkBatchSuccessIDs.intersection(checkAllIDs).isEmpty { shouldHaptic = true }
+                finishCheckBatch()
+            }
         }
         if shouldHaptic {
             UINotificationFeedbackGenerator().notificationOccurred(.success)
@@ -8516,6 +8636,7 @@ extension URL: @retroactive Identifiable { public var id: String { absoluteStrin
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("7.15", ["小説の先取りと保存ページの消し方を見直しました。"]),
         ("7.14", ["Live Activityと一覧の表示を見直しました。"]),
         ("7.13", ["Live ActivityとDynamic Islandの設定を見直しました。"]),
         ("7.12", ["一覧とLive Activityの表示を見直しました。"]),
@@ -9953,6 +10074,8 @@ struct LinkRow: View {
     var overdueIconColor: Color? = nil
     var onStart: (() -> Void)? = nil
     var onComplete: (() -> Void)? = nil
+    var prefetchProgressText: String? = nil
+    var onStopChecking: (() -> Void)? = nil
     let onCheck: () -> Void
 
     var body: some View {
@@ -10078,7 +10201,22 @@ struct LinkRow: View {
         .padding(.vertical, isSimple ? 1 : 3)
         .opacity(isChecking ? 0.55 : ((item.isDoneToday || item.isSkippedToday) ? 0.5 : 1))
         .overlay {
-            if isChecking { ProgressView() }
+            if isChecking {
+                VStack(spacing: 2) {
+                    ProgressView()
+                    if let prefetchProgressText {
+                        Text(prefetchProgressText)
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .padding(10)
+                .contentShape(Rectangle())
+                .simultaneousGesture(TapGesture().onEnded {
+                    onStopChecking?()
+                })
+                .accessibilityLabel("更新中。タップで止める")
+            }
         }
     }
 }
@@ -10096,6 +10234,8 @@ struct LinkCard: View {
     var overdueIconColor: Color? = nil
     var onStart: (() -> Void)? = nil
     var onComplete: (() -> Void)? = nil
+    var prefetchProgressText: String? = nil
+    var onStopChecking: (() -> Void)? = nil
     let onCheck: () -> Void
 
     var body: some View {
@@ -10204,7 +10344,22 @@ struct LinkCard: View {
         .shadow(color: Color.brown.opacity(0.15), radius: 4, y: 2)
         .opacity(isChecking ? 0.55 : ((item.isDoneToday || item.isSkippedToday) ? 0.5 : 1))
         .overlay {
-            if isChecking { ProgressView() }
+            if isChecking {
+                VStack(spacing: 2) {
+                    ProgressView()
+                    if let prefetchProgressText {
+                        Text(prefetchProgressText)
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .padding(10)
+                .contentShape(Rectangle())
+                .simultaneousGesture(TapGesture().onEnded {
+                    onStopChecking?()
+                })
+                .accessibilityLabel("更新中。タップで止める")
+            }
         }
     }
 }
@@ -10276,6 +10431,7 @@ final class LinkEditDraft: ObservableObject {
     @Published var isFetchingTitle = false
     @Published var errorMessage: String?
     @Published var novelCacheCleared = false
+    @Published var savedPageDeleteMode: String
 
     init(item: LinkItem?, categories: [String]) {
         title = item?.title ?? ""
@@ -10294,6 +10450,7 @@ final class LinkEditDraft: ObservableObject {
             of: Date()) ?? Date()
         hasEstimate = item?.estimateMinutes != nil
         estimateText = String(item?.estimateMinutes ?? 10)
+        savedPageDeleteMode = item?.savedPageDeleteScope ?? "never"
     }
 }
 
@@ -10379,18 +10536,46 @@ struct LinkEditView: View {
                     }
                 }
                 editTimingSection
-                if original != nil, NovelStore.shared.isNovelURLString(draft.urlString) {
+                Section("保存ページ") {
+                    Picker("保存ページの消し方", selection: $draft.savedPageDeleteMode) {
+                        Text("全部消せる").tag("all")
+                        Text("既読は消せる").tag("read")
+                        Text("消さない").tag("never")
+                    }
+                    .tint(.primary)
+                    .pickerStyle(.menu)
+                    Text("自動では消えません。既読は現在のページより前だけを消します。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                if let original, NovelStore.shared.isNovelURLString(draft.urlString) {
                     Section("小説モード") {
                         Button(role: .destructive) {
-                            Task {
-                                await NovelStore.shared.clearCache(forURLString: draft.urlString)
-                                draft.novelCacheCleared = true
+                            var target = original
+                            target.savedPageDeleteMode = draft.savedPageDeleteMode
+                            if target.savedPageDeleteScope == "read" {
+                                let saved = NovelStore.shared.savedEpisodeURLs(for: target)
+                                let currentURL = NovelStore.shared.progress(for: target)
+                                    .flatMap { URL(string: $0.urlString) }
+                                if let currentURL,
+                                   let index = saved.firstIndex(where: {
+                                       PageArchiveStore.normalizedPageKey($0)
+                                           == PageArchiveStore.normalizedPageKey(currentURL)
+                                   }) {
+                                    PageArchiveStore.removePages(
+                                        itemID: target.id,
+                                        pageURLs: Array(saved[..<index]))
+                                }
+                            } else {
+                                PageArchiveStore.remove(itemID: target.id)
                             }
+                            draft.novelCacheCleared = true
                         } label: {
-                            Label("この作品のキャッシュを消す", systemImage: "trash")
+                            Label("保存ページをクリア", systemImage: "trash")
                         }
+                        .disabled(draft.savedPageDeleteMode == "never")
                         if draft.novelCacheCleared {
-                            Text("キャッシュを消しました。続き位置は残っています。")
+                            Text("保存ページを消しました。続き位置は残っています。")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
@@ -10507,7 +10692,8 @@ struct LinkEditView: View {
                 startMinute: draft.hasStartTime ? startParts.minute : nil,
                 estimateMinutes: estimateMinutes,
                 startedAt: original?.startedAt,
-                lastActualSeconds: original?.lastActualSeconds
+                lastActualSeconds: original?.lastActualSeconds,
+                savedPageDeleteMode: draft.savedPageDeleteMode
         ))
         dismiss()
     }
@@ -11354,6 +11540,7 @@ final class BrowserSession: ObservableObject {
     /// Generation per item so a previous check's timeout cannot end a
     /// newer check for the same item.
     private var checkGenerations: [UUID: Int] = [:]
+    private var checkGateLeases: [UUID: (host: String, token: String)] = [:]
     private let maxOpened = 5
     private let pathMonitor = NWPathMonitor()
     private let wifiPathMonitor = NWPathMonitor(requiredInterfaceType: .wifi)
@@ -11479,9 +11666,25 @@ final class BrowserSession: ObservableObject {
     }
 
     private func finishChecking(_ id: UUID) {
+        if let lease = checkGateLeases.removeValue(forKey: id) {
+            NovelDomainGate.release(host: lease.host, token: lease.token)
+        }
         if (checkRetainCounts[id] ?? 0) <= 0 {
             checkingIDs.remove(id)
         }
+    }
+
+    /// Stops a check / prefetch spinner for one site.
+    func cancelCheck(_ id: UUID) {
+        checkGenerations[id] = (checkGenerations[id] ?? 0) + 1
+        checkingPages[id]?.webView.stopLoading()
+        checkingPages[id] = nil
+        pages[id]?.webView.stopLoading()
+        checkRetainCounts[id] = nil
+        if let lease = checkGateLeases.removeValue(forKey: id) {
+            NovelDomainGate.release(host: lease.host, token: lease.token)
+        }
+        checkingIDs.remove(id)
     }
 
     func check(_ item: LinkItem, globalCheckTiming: CheckTiming, onChecked: @escaping (UUID, Date, CheckFetchKind) -> Void) {
@@ -11499,7 +11702,9 @@ final class BrowserSession: ObservableObject {
             // Reloading a page the user has open for an update check
             // is not a page they opened, so it must not overwrite
             // the saved copy (novel episode saving included).
-            page.loadFromNetwork(saveArchive: false)
+            startGatedCheckLoad(item: item, generation: generation) {
+                page.loadFromNetwork(saveArchive: false)
+            }
             return
         }
         let timing = item.isUpdateExcludedSite ? .manual : (item.checkTiming.flatMap(CheckTiming.init(rawValue:)) ?? globalCheckTiming)
@@ -11517,7 +11722,34 @@ final class BrowserSession: ObservableObject {
             self?.checkingPages[id] = nil
         })
         checkingPages[item.id] = page
-        page.loadFromNetwork()
+        startGatedCheckLoad(item: item, generation: generation) {
+            page.loadFromNetwork()
+        }
+    }
+
+    /// Novel update checks take a domain slot before loading, so
+    /// foreground checks share the limit with background checks
+    /// and prefetch. Other sites load immediately as before.
+    private func startGatedCheckLoad(item: LinkItem, generation: Int,
+                                     load: @escaping () -> Void) {
+        guard NovelStore.shared.isNovel(item), let host = item.url?.host else {
+            load()
+            return
+        }
+        let settings = NovelStore.shared.domainSettings(forHost: host)
+        Task { @MainActor [weak self] in
+            let token = await NovelDomainGate.acquire(
+                host: host, settings: settings, priority: .update)
+            guard let self, let token,
+                  self.checkGenerations[item.id] == generation else {
+                if let token {
+                    NovelDomainGate.release(host: host, token: token)
+                }
+                return
+            }
+            self.checkGateLeases[item.id] = (host, token)
+            load()
+        }
     }
 
     func close(_ id: UUID) {
@@ -11544,7 +11776,7 @@ final class BrowserSession: ObservableObject {
             page.webView.pageZoom = item.pageZoom ?? globalPageZoom
             return page
         }
-        let page = WebPage(item: item, timing: timing, isWiFi: isWiFi, globalPageZoom: globalPageZoom, initialURL: NovelStore.shared.resumeURL(for: item) ?? item.url, allowArchive: true, onChecked: { [weak self] id, date, kind in
+        let page = WebPage(item: item, timing: timing, isWiFi: isWiFi, globalPageZoom: globalPageZoom, initialURL: NovelStore.shared.resumeURL(for: item) ?? item.url, allowArchive: true, novelGateHost: NovelStore.shared.isNovel(item) ? item.url?.host : nil, onChecked: { [weak self] id, date, kind in
             onChecked(id, date, kind)
             self?.finishChecking(id)
         }, onCheckEnded: { [weak self] id in
@@ -11598,10 +11830,18 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
     private var lastNetworkURL: URL?
     private var savedPageFallbackAttempted = false
     private var savedPageFallbackMessageToken = UUID()
+    /// Novel host whose manual online loads take a domain slot
+    /// with priority over prefetch. Nil for other sites and for
+    /// checking-only pages (gated by BrowserSession instead).
+    private let novelGateHost: String?
+    private var manualGateToken: String?
+    private var manualGateBypass = false
+    private var manualPauseActive = false
 
-    init(item: LinkItem, timing: CheckTiming, isWiFi: Bool, globalPageZoom: Double = 1, initialURL: URL? = nil, allowArchive: Bool = true, deferInitialLoad: Bool = false, onChecked: @escaping (UUID, Date, CheckFetchKind) -> Void, onCheckEnded: @escaping (UUID) -> Void = { _ in }) {
+    init(item: LinkItem, timing: CheckTiming, isWiFi: Bool, globalPageZoom: Double = 1, initialURL: URL? = nil, allowArchive: Bool = true, deferInitialLoad: Bool = false, novelGateHost: String? = nil, onChecked: @escaping (UUID, Date, CheckFetchKind) -> Void, onCheckEnded: @escaping (UUID) -> Void = { _ in }) {
         itemID = item.id
         self.allowArchive = allowArchive
+        self.novelGateHost = novelGateHost
         allowsSavedPageFallback = !deferInitialLoad
         self.onChecked = onChecked
         self.onCheckEnded = onCheckEnded
@@ -11660,10 +11900,53 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
                 case .cache, .manual:
                     request.cachePolicy = .returnCacheDataDontLoad
                 }
-                webView.load(request)
+                loadManualGated(request)
             }
         } else {
             isLoading = false
+        }
+    }
+
+    /// Manual online load of a novel page: take a domain slot
+    /// first (priority over prefetch, which also pauses), then
+    /// load. Saved pages never come through here.
+    private func loadManualGated(_ request: URLRequest) {
+        guard let host = novelGateHost,
+              request.url?.host?.lowercased() == host.lowercased() else {
+            webView.load(request)
+            return
+        }
+        isLoading = true
+        if !manualPauseActive {
+            manualPauseActive = true
+            NovelPrefetchCoordinator.shared.beginManualOpen()
+        }
+        let settings = NovelStore.shared.domainSettings(forHost: host)
+        Task { @MainActor [weak self] in
+            let token = await NovelDomainGate.acquire(
+                host: host, settings: settings, priority: .manual)
+            guard let self else { return }
+            guard let token else {
+                self.endManualGate()
+                self.isLoading = false
+                self.loadFailed = true
+                return
+            }
+            self.manualGateToken = token
+            self.manualGateBypass = true
+            self.webView.load(request)
+        }
+    }
+
+    private func endManualGate() {
+        manualGateBypass = false
+        if let host = novelGateHost, let token = manualGateToken {
+            NovelDomainGate.release(host: host, token: token)
+        }
+        manualGateToken = nil
+        if manualPauseActive {
+            manualPauseActive = false
+            NovelPrefetchCoordinator.shared.endManualOpen()
         }
     }
 
@@ -11713,6 +11996,17 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
             // and cross-origin links keep the storage bridge.
             installStorageBridge(for: targetURL)
         }
+        if !offlineArchiveMode, !manualGateBypass,
+           let host = novelGateHost,
+           navigationAction.targetFrame?.isMainFrame == true,
+           let targetURL = navigationAction.request.url,
+           targetURL.scheme == "http" || targetURL.scheme == "https",
+           targetURL.host?.lowercased() == host.lowercased(),
+           navigationAction.navigationType != .backForward {
+            decisionHandler(.cancel)
+            loadManualGated(navigationAction.request)
+            return
+        }
         guard offlineArchiveMode,
               let targetURL = navigationAction.request.url,
               targetURL.scheme == "http" || targetURL.scheme == "https" else {
@@ -11755,6 +12049,7 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        endManualGate()
         isLoading = false
         loadFailed = false
         canGoBack = webView.canGoBack
@@ -11951,7 +12246,7 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
             self.installStorageBridge(for: targetURL)
             var request = URLRequest(url: targetURL)
             request.cachePolicy = .reloadRevalidatingCacheData
-            self.webView.load(request)
+            self.loadManualGated(request)
         }
     }
 
@@ -11969,6 +12264,7 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
         // A cancelled navigation was superseded by a newer load; it
         // must not end the current check.
         if (error as NSError).code == NSURLErrorCancelled { return }
+        endManualGate()
         let nsError = error as NSError
         PageDiagnostic.record("表示失敗 error=" + nsError.domain + " " + String(nsError.code) + " 保存ページ読み込み中=" + String(loadedFromArchive))
         if Self.isConnectivityError(nsError.code),
@@ -11995,6 +12291,7 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
         let code = (error as NSError).code
         if code == NSURLErrorCancelled { return }
+        endManualGate()
         PageDiagnostic.record("読み込み失敗 error=" + (error as NSError).domain + " " + String(code) + " 保存ページ読み込み中=" + String(loadedFromArchive))
         // A saved page that cannot load because there is no usable
         // network is shown from its main-resource HTML instead of

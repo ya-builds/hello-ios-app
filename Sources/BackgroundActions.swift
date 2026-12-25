@@ -163,6 +163,22 @@ enum BackgroundSiteChecker {
                 startNext()
             }
         }
+        // Prefetch only after every update check has settled, in
+        // registered (list) order, within the same time budget.
+        let targetIDs = Set(targets.map(\.id))
+        let prefetchItems = items.filter { item in
+            guard targetIDs.contains(item.id) else { return false }
+            let timing = item.checkTiming.flatMap(CheckTiming.init(rawValue:)) ?? globalTiming
+            switch timing {
+            case .always: return true
+            case .wifiOnly: return isWiFi
+            case .cache, .manual: return false
+            }
+        }
+        if !prefetchItems.isEmpty, Date() < deadline {
+            await NovelPrefetchCoordinator.shared.run(
+                items: prefetchItems, deadline: deadline)
+        }
         NotificationCenter.default.post(
             name: Notification.Name("pocketLink.notificationsChanged"),
             object: nil
@@ -201,6 +217,21 @@ enum BackgroundSiteChecker {
     /// the latest stored items are re-read right before saving so
     /// foreground state (opened / read progress) is never clobbered.
     private static func performCheck(item: LinkItem, url: URL) async -> Bool? {
+        let isNovel = await MainActor.run { NovelStore.shared.isNovel(item) }
+        var gateToken: String?
+        if isNovel, let host = url.host {
+            let settings = await MainActor.run {
+                NovelStore.shared.domainSettings(forHost: host)
+            }
+            gateToken = await NovelDomainGate.acquire(
+                host: host, settings: settings, priority: .update)
+            guard gateToken != nil else { return nil }
+        }
+        defer {
+            if let host = url.host {
+                NovelDomainGate.release(host: host, token: gateToken)
+            }
+        }
         var request = URLRequest(url: url, timeoutInterval: perSiteTimeout)
         request.httpMethod = "HEAD"
         request.cachePolicy = .reloadIgnoringLocalCacheData
@@ -224,7 +255,6 @@ enum BackgroundSiteChecker {
         applyResult(itemID: item.id, checkedAt: Date(), broken: broken)
         clearFailure(item.id)
         // Novel next-episode state is part of the check result.
-        let isNovel = await MainActor.run { NovelStore.shared.isNovel(item) }
         if isNovel {
             await NovelStore.shared.checkNextEpisode(item)
         }
