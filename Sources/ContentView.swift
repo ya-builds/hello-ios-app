@@ -2267,6 +2267,10 @@ struct ContentView: View {
                 }
 
     private func presentations<V: View>(_ content: V) -> some View {
+        alertPresentations(sheetPresentations(content))
+    }
+
+    private func sheetPresentations<V: View>(_ content: V) -> some View {
         content
         .sheet(isPresented: $showingRecords) {
             RecordCalendarView(records: dayRecords, doneHistory: DoneHistoryStore.load(), themeColor: themeColor, bearName: characterName, accessory: bearAccessory, scarfColor: bearScarfColor, character: characterRaw, characterSymbol: characterSymbol, hiddenTodayItems: hiddenTodayItems, onRestoreToday: { item in
@@ -2385,6 +2389,10 @@ struct ContentView: View {
                 .interactiveDismissDisabled(true)
                 .preferredColorScheme(appearanceColorScheme)
         }
+    }
+
+    private func alertPresentations<V: View>(_ content: V) -> some View {
+        content
         .alert("タグを追加", isPresented: presentedBinding($showingAddCategory, fromSettings: false)) {
             TextField("タグ名", text: $newCategory)
             Picker("種類", selection: $newCategoryKind) {
@@ -4195,104 +4203,8 @@ struct ContentView: View {
     private var behaviorSettingsForm: some View {
     Form {
         Section {
-            DisclosureGroup("基本動作", isExpanded: behaviorExpansion("basic")) {
-                Picker("起動時", selection: $startupModeRaw) {
-                    Text("一覧").tag("list")
-                    Text("最後のサイト").tag("last")
-                    Text("一覧＋前回復元").tag("restore")
-                }
-                .tint(.primary)
-                Toggle("スワイプ左右を入れ替え", isOn: $swipeSwapped)
-                Picker("済み・やらないの表示", selection: $doneDisplayModeRaw) {
-                    Text("そのまま").tag("stay")
-                    Text("下へ移動").tag("bottom")
-                    Text("今日は消す").tag("hide")
-                }
-                .tint(.primary)
-                Picker("取得条件", selection: $globalCheckTimingRaw) {
-                    ForEach(CheckTiming.allCases) { timing in Text(timing.label).tag(timing.rawValue) }
-                }
-                .tint(.primary)
-                Toggle("Wi-Fi先読み", isOn: $wifiPrefetch)
-                DatePicker("日替わり時刻", selection: Binding(
-                    get: {
-                        Calendar.current.date(bySettingHour: taskStore.dayBoundaryMinutes / 60, minute: taskStore.dayBoundaryMinutes % 60, second: 0, of: Date()) ?? Date()
-                    },
-                    set: { date in
-                        let parts = Calendar.current.dateComponents([.hour, .minute], from: date)
-                        taskStore.setDayBoundaryMinutes((parts.hour ?? 0) * 60 + (parts.minute ?? 0))
-                    }
-                ), displayedComponents: .hourAndMinute)
-                Button { showingDayPeriods = true } label: { Label("通常の日／休みの日", systemImage: "calendar.badge.clock") }
-                Button { showingAppLockSettings = true } label: { Label("Face IDロック", systemImage: "faceid") }
-                Button { showingReminders = true } label: { Label("通知設定", systemImage: "bell") }
-                Button { showingPomodoro = true } label: { Label { Text("ポモドーロ") } icon: { TomatoIcon(size: 20) } }
-                Button { showingTimeouts = true } label: { Label("タイムアウト", systemImage: "timer") }
-            }
-            DisclosureGroup("タスク追加の許可", isExpanded: behaviorExpansion("taskAdd")) {
-                Toggle("リンクからタスクを追加", isOn: $linkTaskAddAllowed)
-                if linkTaskAddAllowed {
-                    Picker("リンク追加の確認画面", selection: $linkTaskAddConfirmation) {
-                        Text("確認画面あり").tag(true)
-                        Text("確認画面なし").tag(false)
-                    }
-                    .tint(.primary)
-                    Text(linkTaskAddConfirmation
-                         ? "リンクをタップすると、内容を確認・編集してから追加できます。"
-                         : "確認画面なしにすると、リンクをタップしただけでタスクが追加されます。知らないリンクでも追加されることがあります。")
-                        .font(.caption)
-                        .foregroundStyle(linkTaskAddConfirmation ? Color.secondary : Color.orange)
-                }
-                Toggle("ショートカットからタスクを追加", isOn: $shortcutTaskAddAllowed)
-                if shortcutTaskAddAllowed {
-                    Picker("ショートカット追加の確認画面", selection: $shortcutTaskAddConfirmation) {
-                        Text("確認画面あり").tag(true)
-                        Text("確認画面なし").tag(false)
-                    }
-                    .tint(.primary)
-                    Text(shortcutTaskAddConfirmation
-                         ? "ショートカットを実行すると、内容を確認・編集してから追加できます。"
-                         : "確認画面なしにすると、ショートカットを実行しただけでタスクが追加されます。")
-                        .font(.caption)
-                        .foregroundStyle(shortcutTaskAddConfirmation ? Color.secondary : Color.orange)
-                }
-                Text("どちらも最初はオフです。許可したときだけ、リンクやショートカットからタスクを追加できます。リンクからの追加は1分間に3件までです。確認画面を開いている間は次のリンクを受け付けません。ショートカットからの追加も同じく1分間に3件までです。")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
-            DisclosureGroup("共有シート", isExpanded: behaviorExpansion("shareSite")) {
-                Picker("共有シート追加の確認画面", selection: $shareSiteConfirmation) {
-                    Text("確認画面なし").tag(false)
-                    Text("確認画面あり").tag(true)
-                }
-                .tint(.primary)
-                Text(shareSiteConfirmation
-                     ? "Safariなどで共有してこのアプリを選ぶと、タイトルとタグを確認してからサイトを追加できます。"
-                     : "Safariなどで共有してこのアプリを選ぶと、そのままサイトとして追加されます。")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
-            DisclosureGroup("バッジ", isExpanded: behaviorExpansion("badge")) {
-                Picker("標準のバッジ対象", selection: $badgeTarget) {
-                    Text("すべて").tag("すべて")
-                    ForEach(store.categories, id: \.self) { tag in Text(tag).tag(tag) }
-                    Text("なし").tag("なし")
-                }
-                .tint(.primary)
-                .pickerStyle(.menu)
-                Picker("バッジの数", selection: $badgeCountModeRaw) {
-                    Text("今日開いていない数").tag("unopened")
-                    Text("未完了の数").tag("incomplete")
-                    Text("なし").tag("none")
-                }
-                .tint(.primary)
-                .pickerStyle(.menu)
-                Text(storedBadgeWeekdaysByTag == nil && storedBadgeDaySelectionsByTag == nil
-                     ? "バッジ件数と「今日は済み」の対象です。任意サイトは入りません。対象の日はタグタブで設定できます。"
-                     : "タグタブで対象の日を設定しているため、そちらが優先されます。標準に戻すにはタグタブで対象の日の設定をやめてください。")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
+            basicBehaviorGroup
+            permissionBehaviorGroups
             PhoneWidgetSettingsSection(
                 isExpanded: behaviorExpansion("widget"),
                 liveActivityExpanded: behaviorExpansion("liveActivity"),
@@ -4400,6 +4312,112 @@ struct ContentView: View {
             NovelSettingsSection(isExpanded: behaviorExpansion("novel"))
         }
     }
+    }
+
+    private var basicBehaviorGroup: some View {
+            DisclosureGroup("基本動作", isExpanded: behaviorExpansion("basic")) {
+                Picker("起動時", selection: $startupModeRaw) {
+                    Text("一覧").tag("list")
+                    Text("最後のサイト").tag("last")
+                    Text("一覧＋前回復元").tag("restore")
+                }
+                .tint(.primary)
+                Toggle("スワイプ左右を入れ替え", isOn: $swipeSwapped)
+                Picker("済み・やらないの表示", selection: $doneDisplayModeRaw) {
+                    Text("そのまま").tag("stay")
+                    Text("下へ移動").tag("bottom")
+                    Text("今日は消す").tag("hide")
+                }
+                .tint(.primary)
+                Picker("取得条件", selection: $globalCheckTimingRaw) {
+                    ForEach(CheckTiming.allCases) { timing in Text(timing.label).tag(timing.rawValue) }
+                }
+                .tint(.primary)
+                Toggle("Wi-Fi先読み", isOn: $wifiPrefetch)
+                DatePicker("日替わり時刻", selection: Binding(
+                    get: {
+                        Calendar.current.date(bySettingHour: taskStore.dayBoundaryMinutes / 60, minute: taskStore.dayBoundaryMinutes % 60, second: 0, of: Date()) ?? Date()
+                    },
+                    set: { date in
+                        let parts = Calendar.current.dateComponents([.hour, .minute], from: date)
+                        taskStore.setDayBoundaryMinutes((parts.hour ?? 0) * 60 + (parts.minute ?? 0))
+                    }
+                ), displayedComponents: .hourAndMinute)
+                Button { showingDayPeriods = true } label: { Label("通常の日／休みの日", systemImage: "calendar.badge.clock") }
+                Button { showingAppLockSettings = true } label: { Label("Face IDロック", systemImage: "faceid") }
+                Button { showingReminders = true } label: { Label("通知設定", systemImage: "bell") }
+                Button { showingPomodoro = true } label: { Label { Text("ポモドーロ") } icon: { TomatoIcon(size: 20) } }
+                Button { showingTimeouts = true } label: { Label("タイムアウト", systemImage: "timer") }
+            }
+    }
+
+    private var permissionBehaviorGroups: some View {
+        Group {
+            DisclosureGroup("タスク追加の許可", isExpanded: behaviorExpansion("taskAdd")) {
+                Toggle("リンクからタスクを追加", isOn: $linkTaskAddAllowed)
+                if linkTaskAddAllowed {
+                    Picker("リンク追加の確認画面", selection: $linkTaskAddConfirmation) {
+                        Text("確認画面あり").tag(true)
+                        Text("確認画面なし").tag(false)
+                    }
+                    .tint(.primary)
+                    Text(linkTaskAddConfirmation
+                         ? "リンクをタップすると、内容を確認・編集してから追加できます。"
+                         : "確認画面なしにすると、リンクをタップしただけでタスクが追加されます。知らないリンクでも追加されることがあります。")
+                        .font(.caption)
+                        .foregroundStyle(linkTaskAddConfirmation ? Color.secondary : Color.orange)
+                }
+                Toggle("ショートカットからタスクを追加", isOn: $shortcutTaskAddAllowed)
+                if shortcutTaskAddAllowed {
+                    Picker("ショートカット追加の確認画面", selection: $shortcutTaskAddConfirmation) {
+                        Text("確認画面あり").tag(true)
+                        Text("確認画面なし").tag(false)
+                    }
+                    .tint(.primary)
+                    Text(shortcutTaskAddConfirmation
+                         ? "ショートカットを実行すると、内容を確認・編集してから追加できます。"
+                         : "確認画面なしにすると、ショートカットを実行しただけでタスクが追加されます。")
+                        .font(.caption)
+                        .foregroundStyle(shortcutTaskAddConfirmation ? Color.secondary : Color.orange)
+                }
+                Text("どちらも最初はオフです。許可したときだけ、リンクやショートカットからタスクを追加できます。リンクからの追加は1分間に3件までです。確認画面を開いている間は次のリンクを受け付けません。ショートカットからの追加も同じく1分間に3件までです。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            DisclosureGroup("共有シート", isExpanded: behaviorExpansion("shareSite")) {
+                Picker("共有シート追加の確認画面", selection: $shareSiteConfirmation) {
+                    Text("確認画面なし").tag(false)
+                    Text("確認画面あり").tag(true)
+                }
+                .tint(.primary)
+                Text(shareSiteConfirmation
+                     ? "Safariなどで共有してこのアプリを選ぶと、タイトルとタグを確認してからサイトを追加できます。"
+                     : "Safariなどで共有してこのアプリを選ぶと、そのままサイトとして追加されます。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            DisclosureGroup("バッジ", isExpanded: behaviorExpansion("badge")) {
+                Picker("標準のバッジ対象", selection: $badgeTarget) {
+                    Text("すべて").tag("すべて")
+                    ForEach(store.categories, id: \.self) { tag in Text(tag).tag(tag) }
+                    Text("なし").tag("なし")
+                }
+                .tint(.primary)
+                .pickerStyle(.menu)
+                Picker("バッジの数", selection: $badgeCountModeRaw) {
+                    Text("今日開いていない数").tag("unopened")
+                    Text("未完了の数").tag("incomplete")
+                    Text("なし").tag("none")
+                }
+                .tint(.primary)
+                .pickerStyle(.menu)
+                Text(storedBadgeWeekdaysByTag == nil && storedBadgeDaySelectionsByTag == nil
+                     ? "バッジ件数と「今日は済み」の対象です。任意サイトは入りません。対象の日はタグタブで設定できます。"
+                     : "タグタブで対象の日を設定しているため、そちらが優先されます。標準に戻すにはタグタブで対象の日の設定をやめてください。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
     }
 
     private var dayPeriodSheetView: some View {
@@ -4876,6 +4894,10 @@ struct ContentView: View {
     }
 
     private var settingsSheet: some View {
+        settingsPresentations(settingsTabs)
+    }
+
+    private var settingsTabs: some View {
         NavigationStack {
             TabView(selection: $settingsTab) {
                 displaySettingsForm
@@ -4908,6 +4930,10 @@ struct ContentView: View {
             }
             .toolbar { ToolbarItem(placement: .cancellationAction) { Button("閉じる") { showingSettings = false } } }
         }
+    }
+
+    private func settingsPresentations<V: View>(_ content: V) -> some View {
+        content
         // Completion messages (cache clearing etc.) are presented from
         // inside settings so the sheet is not dismissed by an alert
         // attached to the underlying view.
