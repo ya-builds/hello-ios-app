@@ -448,6 +448,7 @@ actor RemainingLiveActivityManager {
                 )
             }
             lastAppliedRelevanceScore = nil
+            LiveActivityLastAppliedContent.remaining = nil
             if !activities.isEmpty {
                 await LiveActivityDynamicIslandPriority.refreshAllWhileLocked()
             }
@@ -531,6 +532,7 @@ actor RemainingLiveActivityManager {
                 return
             }
             await activity.update(activityContent)
+            LiveActivityLastAppliedContent.remaining = content
             lastAppliedRelevanceScore = relevanceScore
             await LiveActivityDynamicIslandPriority.refreshAllWhileLocked()
             return
@@ -546,6 +548,7 @@ actor RemainingLiveActivityManager {
                 content: activityContent,
                 pushType: nil
             )
+            LiveActivityLastAppliedContent.remaining = content
             lastAppliedRelevanceScore = relevanceScore
         } catch {
             // Reattached on the next app launch/foreground/notification

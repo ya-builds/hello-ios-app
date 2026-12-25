@@ -286,7 +286,7 @@ struct PomodoroView: View {
                 Button {
                     model.perform("togglePause")
                 } label: {
-                    HStack(spacing: 6) { Image(systemName: model.state.isPaused ? "play.fill" : "pause.fill"); Text(model.state.isPaused ? "再開" : "一時停止") }
+                    HStack(spacing: 6) { Image(systemName: model.state.isPaused ? "play.fill" : "pause.fill"); Text(model.state.isPaused ? "再開" : "停止") }
                 }
                 .buttonStyle(.bordered)
                 Button(role: .destructive) {

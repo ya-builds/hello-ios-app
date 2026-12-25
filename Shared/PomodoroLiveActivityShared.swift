@@ -71,13 +71,17 @@ struct PomodoroLiveActivityIntent: LiveActivityIntent {
         // Face ID lock: no blind operation while content is hidden
         // or count-only, same rule as the other Live Activities.
         guard AppLockStore.surfaceConfig().allowsWidgetActions else {
+            PomodoroDiagnostic.record("LAボタン \(action) ロック中のため無視")
             return .result()
         }
+        PomodoroDiagnostic.record("LAボタン \(action) 受付")
         _ = PomodoroStore.perform(action: action)
         #if MAIN_APP
         await MainActor.run { WatchSyncManager.shared.publishPomodoroUpdate() }
         #endif
-        await PomodoroLiveActivityManager.syncCurrentAndWait()
+        PomodoroDiagnostic.record("同期開始待ち LAボタン経由")
+        await PomodoroLiveActivityManager.syncCurrentAndWait(source: "LAボタン経由")
+        PomodoroDiagnostic.record("LAボタン \(action) 完了")
         WidgetCenter.shared.reloadAllTimelines()
         return .result()
     }
@@ -229,7 +233,13 @@ enum LiveActivityDynamicIslandPriority {
     static func refreshAllWhileLocked() async {
         let mode = PomodoroStore.loadSettings().dynamicIslandPriorityMode
         for activity in Activity<PomodoroLiveActivityAttributes>.activities {
-            let state = activity.content.state
+            let state = LiveActivityLastAppliedContent.pomodoro
+                ?? activity.content.state
+            PomodoroDiagnostic.recordIfChanged(
+                key: "refreshAll",
+                "優先順位の再送 ポモドーロ=\(state.phaseRaw)"
+                + "/\(state.isPaused ? "停止中" : "実行中")"
+                + "/終了\(state.endsAt.map { ISO8601DateFormatter().string(from: $0) } ?? "なし")")
             await activity.update(ActivityContent(
                 state: state,
                 staleDate: activity.content.staleDate,
@@ -249,19 +259,37 @@ enum LiveActivityDynamicIslandPriority {
             }
         for (rank, activity) in started.enumerated() {
             await activity.update(ActivityContent(
-                state: activity.content.state,
+                state: LiveActivityLastAppliedContent
+                    .startedByEntryID[activity.attributes.entryID]
+                    ?? activity.content.state,
                 staleDate: activity.content.staleDate,
                 relevanceScore: startedScore(mode: mode, rank: rank)
             ))
         }
         for activity in Activity<RemainingLiveActivityAttributes>.activities {
             await activity.update(ActivityContent(
-                state: activity.content.state,
+                state: LiveActivityLastAppliedContent.remaining
+                    ?? activity.content.state,
                 staleDate: activity.content.staleDate,
                 relevanceScore: remainingScore(mode: mode)
             ))
         }
     }
+}
+
+/// The content each manager last applied to its activity.
+/// `activity.content.state` can still hold the previous state
+/// right after an update, so re-sending it (the relevance
+/// refresh below) would put the old display back — a changed
+/// name character limit or a paused Pomodoro looked unchanged.
+/// The refresh therefore re-sends the last applied content.
+/// All access happens under `LiveActivitySyncGate`, except the
+/// managers recording what they just applied inside the gate.
+enum LiveActivityLastAppliedContent {
+    static var pomodoro: PomodoroLiveActivityAttributes.ContentState?
+    static var startedByEntryID:
+        [String: StartedEntryLiveActivityAttributes.ContentState] = [:]
+    static var remaining: RemainingLiveActivityAttributes.ContentState?
 }
 
 /// Serialises Live Activity reconciliation across the three
@@ -317,13 +345,15 @@ actor PomodoroLiveActivityManager {
     static func sync(
         state: PomodoroState,
         settings: PomodoroSettings,
-        displayContext: PomodoroLiveActivityDisplayContext? = nil
+        displayContext: PomodoroLiveActivityDisplayContext? = nil,
+        source: String = "その他"
     ) {
         Task {
             await shared.syncNow(
                 state: state,
                 settings: settings,
-                displayContext: displayContext
+                displayContext: displayContext,
+                source: source
             )
         }
     }
@@ -344,25 +374,29 @@ actor PomodoroLiveActivityManager {
     /// Awaited variant for Live Activity intents, so the update or
     /// dismissal finishes before the intent returns.
     static func syncCurrentAndWait(
-        displayContext: PomodoroLiveActivityDisplayContext? = nil
+        displayContext: PomodoroLiveActivityDisplayContext? = nil,
+        source: String = "その他"
     ) async {
         await shared.syncNow(
             state: PomodoroStore.loadEffectiveState(),
             settings: PomodoroStore.loadSettings(),
-            displayContext: displayContext
+            displayContext: displayContext,
+            source: source
         )
     }
 
     private func syncNow(
         state: PomodoroState,
         settings: PomodoroSettings,
-        displayContext: PomodoroLiveActivityDisplayContext?
+        displayContext: PomodoroLiveActivityDisplayContext?,
+        source: String
     ) async {
         await LiveActivitySyncGate.shared.acquire()
         await syncNowWhileLocked(
             state: state,
             settings: settings,
-            displayContext: displayContext
+            displayContext: displayContext,
+            source: source
         )
         await LiveActivitySyncGate.shared.release()
     }
@@ -370,12 +404,22 @@ actor PomodoroLiveActivityManager {
     private func syncNowWhileLocked(
         state: PomodoroState,
         settings: PomodoroSettings,
-        displayContext: PomodoroLiveActivityDisplayContext?
+        displayContext: PomodoroLiveActivityDisplayContext?,
+        source: String
     ) async {
+        // The in-app screen syncs every second; log only operation
+        // sources and actual changes so the log stays readable.
+        let isOperationSource = source != "その他"
+        if isOperationSource || state.updatedAt != lastAppliedStateUpdatedAt {
+            PomodoroDiagnostic.record(
+                "同期 \(source) 状態=\(PomodoroDiagnostic.summary(state))")
+        }
         // Fire-and-forget sync tasks can be scheduled out of order.
         // Never let an older idle/ended state end a newer session.
         if let lastAppliedStateUpdatedAt,
            state.updatedAt < lastAppliedStateUpdatedAt {
+            PomodoroDiagnostic.record(
+                "同期見送り \(source) 古い状態のため")
             return
         }
         lastAppliedStateUpdatedAt = state.updatedAt
@@ -385,12 +429,17 @@ actor PomodoroLiveActivityManager {
             lastAppliedContent = nil
             lastAppliedEnabled = settings.effectivePomodoroLiveActivityEnabled
             lastAppliedRelevanceScore = nil
+            if !activities.isEmpty {
+                PomodoroDiagnostic.record(
+                    "同期 \(source) Live Activity終了 \(activities.count)件")
+            }
             for activity in activities {
                 await activity.end(
                     ActivityContent(state: activity.content.state, staleDate: nil),
                     dismissalPolicy: .immediate
                 )
             }
+            LiveActivityLastAppliedContent.pomodoro = nil
             if !activities.isEmpty {
                 // Pomodoro ended: the next kind in the current
                 // priority order moves to the front automatically.
@@ -446,9 +495,22 @@ actor PomodoroLiveActivityManager {
                     || lastAppliedContent != content
                     || lastAppliedRelevanceScore != relevanceScore
                     || activity.content.state != content else {
+                if isOperationSource {
+                    PomodoroDiagnostic.record(
+                        "同期見送り \(source) 内容が同じため"
+                        + " 表示中=\(activity.content.state.phaseRaw)"
+                        + "/\(activity.content.state.isPaused ? "停止中" : "実行中")")
+                }
                 return
             }
+            PomodoroDiagnostic.record(
+                "同期 \(source) Live Activity更新"
+                + " 表示中=\(activity.content.state.phaseRaw)"
+                + "/\(activity.content.state.isPaused ? "停止中" : "実行中")"
+                + " → \(content.phaseRaw)"
+                + "/\(content.isPaused ? "停止中" : "実行中")")
             await activity.update(activityContent)
+            LiveActivityLastAppliedContent.pomodoro = content
             lastAppliedContent = content
             lastAppliedEnabled = true
             lastAppliedRelevanceScore = relevanceScore
@@ -470,10 +532,15 @@ actor PomodoroLiveActivityManager {
                 content: activityContent,
                 pushType: nil
             )
+            LiveActivityLastAppliedContent.pomodoro = content
             lastAppliedContent = content
             lastAppliedEnabled = true
             lastAppliedRelevanceScore = relevanceScore
+            PomodoroDiagnostic.record(
+                "同期 \(source) Live Activity開始 \(content.phaseRaw)")
         } catch {
+            PomodoroDiagnostic.record(
+                "同期 \(source) Live Activity開始失敗 \(error)")
             // A widget extension may not be allowed to start the
             // activity. Leave lastAppliedContent unset so opening the
             // app retries with the same Pomodoro state.

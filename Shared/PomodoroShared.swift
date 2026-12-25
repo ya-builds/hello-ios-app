@@ -58,6 +58,36 @@ enum RemainingCountDisplay: String, Codable, Equatable, CaseIterable {
     case nearAndTotal
     case remainingNear
     case none
+    /// Right side shows the next task's start time instead of a
+    /// count. Added when the started-entry and remaining-task
+    /// settings were unified into one common screen.
+    case time
+}
+
+/// What the right side of the compact Dynamic Island shows, set
+/// separately for started entries and remaining tasks through the
+/// same common settings screen.
+enum LiveActivityRightDisplay: String, Codable, Equatable, CaseIterable {
+    case count
+    case time
+    case none
+}
+
+/// The display settings started entries and remaining tasks share:
+/// same items, separate values per kind. The settings screen is
+/// one common component bound to this value for each kind.
+struct LiveActivityKindDisplaySettings: Equatable {
+    var leadingItems: RemainingDynamicIslandLeadingItems
+    var rightDisplay: LiveActivityRightDisplay
+    /// Count pattern, used only when `rightDisplay` is `.count`
+    /// (remaining tasks; started entries show a plain count).
+    var countDisplay: RemainingCountDisplay
+    var nameCharacterLimit: Int
+    var overdueColor: RemainingOverdueColor
+    var lockRowCount: Int
+    var lockTextSize: RemainingLockTextSize
+    var lockButtonSize: RemainingLockButtonSize
+    var lockCharacterSize: RemainingLockCharacterSize
 }
 
 /// Lock Screen sizes for the remaining-task Live Activity. The
@@ -266,6 +296,20 @@ struct PomodoroSettings: Codable, Equatable {
     /// overdue. Defaults to a light red, softer than the bright
     /// red used before this setting existed.
     var remainingOverdueColor: RemainingOverdueColor = .lightRed
+    /// Started-entry counterparts of the remaining-task display
+    /// settings above, so both kinds share one settings screen
+    /// with separate values. Defaults reproduce the started-entry
+    /// look from before the unification: character on the left,
+    /// elapsed/estimate time on the right, no overdue color,
+    /// standard Lock Screen sizes.
+    var startedLeadingItems: RemainingDynamicIslandLeadingItems =
+        [.character]
+    var startedRightDisplay: LiveActivityRightDisplay = .time
+    var startedOverdueColor: RemainingOverdueColor = .none
+    var startedLockRowCount: Int = 3
+    var startedLockTextSize: RemainingLockTextSize = .standard
+    var startedLockButtonSize: RemainingLockButtonSize = .standard
+    var startedLockCharacterSize: RemainingLockCharacterSize = .standard
     /// Used only to reconcile the local and App Group copies when
     /// sharing becomes available again. Optional for older backups.
     var updatedAt: Date? = nil
@@ -302,6 +346,14 @@ struct PomodoroSettings: Codable, Equatable {
         remainingLockButtonSize: RemainingLockButtonSize = .standard,
         remainingLockCharacterSize: RemainingLockCharacterSize = .standard,
         remainingOverdueColor: RemainingOverdueColor = .lightRed,
+        startedLeadingItems: RemainingDynamicIslandLeadingItems =
+            [.character],
+        startedRightDisplay: LiveActivityRightDisplay = .time,
+        startedOverdueColor: RemainingOverdueColor = .none,
+        startedLockRowCount: Int = 3,
+        startedLockTextSize: RemainingLockTextSize = .standard,
+        startedLockButtonSize: RemainingLockButtonSize = .standard,
+        startedLockCharacterSize: RemainingLockCharacterSize = .standard,
         updatedAt: Date? = nil
     ) {
         self.focusMinutes = focusMinutes
@@ -336,6 +388,13 @@ struct PomodoroSettings: Codable, Equatable {
         self.remainingLockButtonSize = remainingLockButtonSize
         self.remainingLockCharacterSize = remainingLockCharacterSize
         self.remainingOverdueColor = remainingOverdueColor
+        self.startedLeadingItems = startedLeadingItems
+        self.startedRightDisplay = startedRightDisplay
+        self.startedOverdueColor = startedOverdueColor
+        self.startedLockRowCount = startedLockRowCount
+        self.startedLockTextSize = startedLockTextSize
+        self.startedLockButtonSize = startedLockButtonSize
+        self.startedLockCharacterSize = startedLockCharacterSize
         self.updatedAt = updatedAt
     }
 
@@ -375,6 +434,13 @@ struct PomodoroSettings: Codable, Equatable {
         case remainingLockButtonSize
         case remainingLockCharacterSize
         case remainingOverdueColor
+        case startedLeadingItems
+        case startedRightDisplay
+        case startedOverdueColor
+        case startedLockRowCount
+        case startedLockTextSize
+        case startedLockButtonSize
+        case startedLockCharacterSize
         case updatedAt
     }
 
@@ -508,6 +574,43 @@ struct PomodoroSettings: Codable, Equatable {
         remainingOverdueColor = try container.decodeIfPresent(
             String.self, forKey: .remainingOverdueColor
         ).flatMap(RemainingOverdueColor.init(rawValue:)) ?? .lightRed
+        // Started-entry display settings. Absent in older
+        // settings/backups: derive the left/right sides from the
+        // old combined choice so the look does not change, and
+        // default the rest (no overdue color, standard sizes).
+        if let decodedStartedLeading = try container.decodeIfPresent(
+            [String].self, forKey: .startedLeadingItems
+        ) {
+            startedLeadingItems = RemainingDynamicIslandLeadingItems(
+                rawNames: decodedStartedLeading)
+        } else {
+            switch startedEntryDynamicIslandDisplay {
+            case .titleAndTime: startedLeadingItems = [.name]
+            case .timeOnly: startedLeadingItems = []
+            case .characterAndTime: startedLeadingItems = [.character]
+            case .iconOnly: startedLeadingItems = [.icon]
+            }
+        }
+        startedRightDisplay = try container.decodeIfPresent(
+            String.self, forKey: .startedRightDisplay
+        ).flatMap(LiveActivityRightDisplay.init(rawValue:))
+            ?? (startedEntryDynamicIslandDisplay == .iconOnly
+                ? .none : .time)
+        startedOverdueColor = try container.decodeIfPresent(
+            String.self, forKey: .startedOverdueColor
+        ).flatMap(RemainingOverdueColor.init(rawValue:)) ?? .none
+        startedLockRowCount = try container.decodeIfPresent(
+            Int.self, forKey: .startedLockRowCount
+        ) ?? 3
+        startedLockTextSize = try container.decodeIfPresent(
+            String.self, forKey: .startedLockTextSize
+        ).flatMap(RemainingLockTextSize.init(rawValue:)) ?? .standard
+        startedLockButtonSize = try container.decodeIfPresent(
+            String.self, forKey: .startedLockButtonSize
+        ).flatMap(RemainingLockButtonSize.init(rawValue:)) ?? .standard
+        startedLockCharacterSize = try container.decodeIfPresent(
+            String.self, forKey: .startedLockCharacterSize
+        ).flatMap(RemainingLockCharacterSize.init(rawValue:)) ?? .standard
         updatedAt = try container.decodeIfPresent(Date.self, forKey: .updatedAt)
     }
 
@@ -623,6 +726,34 @@ struct PomodoroSettings: Codable, Equatable {
             remainingOverdueColor,
             forKey: .remainingOverdueColor
         )
+        try container.encode(
+            startedLeadingItems.rawNames,
+            forKey: .startedLeadingItems
+        )
+        try container.encode(
+            startedRightDisplay,
+            forKey: .startedRightDisplay
+        )
+        try container.encode(
+            startedOverdueColor,
+            forKey: .startedOverdueColor
+        )
+        try container.encode(
+            startedLockRowCount,
+            forKey: .startedLockRowCount
+        )
+        try container.encode(
+            startedLockTextSize,
+            forKey: .startedLockTextSize
+        )
+        try container.encode(
+            startedLockButtonSize,
+            forKey: .startedLockButtonSize
+        )
+        try container.encode(
+            startedLockCharacterSize,
+            forKey: .startedLockCharacterSize
+        )
         try container.encodeIfPresent(updatedAt, forKey: .updatedAt)
     }
 
@@ -666,6 +797,88 @@ struct PomodoroSettings: Codable, Equatable {
         return .countOnly
     }
 
+    /// Approximate legacy combined started-entry choice for older
+    /// versions reading a newer backup.
+    var legacyStartedEntryDynamicIslandDisplay:
+        StartedEntryDynamicIslandDisplay {
+        if startedLeadingItems.contains(.name) { return .titleAndTime }
+        if startedLeadingItems.contains(.character) {
+            return .characterAndTime
+        }
+        if startedLeadingItems.contains(.icon) { return .iconOnly }
+        return .timeOnly
+    }
+
+    /// Started-entry display settings as the common value the
+    /// shared settings screen edits.
+    var startedDisplaySettings: LiveActivityKindDisplaySettings {
+        get {
+            LiveActivityKindDisplaySettings(
+                leadingItems: startedLeadingItems,
+                rightDisplay: startedRightDisplay,
+                countDisplay: .nearAndTotal,
+                nameCharacterLimit: startedEntryNameCharacterLimit,
+                overdueColor: startedOverdueColor,
+                lockRowCount: startedLockRowCount,
+                lockTextSize: startedLockTextSize,
+                lockButtonSize: startedLockButtonSize,
+                lockCharacterSize: startedLockCharacterSize)
+        }
+        set {
+            startedLeadingItems = newValue.leadingItems
+            startedRightDisplay = newValue.rightDisplay
+            startedEntryNameCharacterLimit =
+                newValue.nameCharacterLimit
+            startedOverdueColor = newValue.overdueColor
+            startedLockRowCount = newValue.lockRowCount
+            startedLockTextSize = newValue.lockTextSize
+            startedLockButtonSize = newValue.lockButtonSize
+            startedLockCharacterSize = newValue.lockCharacterSize
+        }
+    }
+
+    /// Remaining-task display settings as the same common value.
+    /// The right side maps onto the count pattern: 件数 keeps the
+    /// chosen pattern, 時間 and なし are their own patterns.
+    var remainingDisplaySettings: LiveActivityKindDisplaySettings {
+        get {
+            LiveActivityKindDisplaySettings(
+                leadingItems: remainingDynamicIslandLeadingItems,
+                rightDisplay: remainingCountDisplay == .none
+                    ? .none
+                    : (remainingCountDisplay == .time ? .time : .count),
+                countDisplay: remainingCountDisplay == .none
+                    || remainingCountDisplay == .time
+                    ? .nearAndTotal : remainingCountDisplay,
+                nameCharacterLimit: remainingNameCharacterLimit,
+                overdueColor: remainingOverdueColor,
+                lockRowCount: remainingLockRowCount,
+                lockTextSize: remainingLockTextSize,
+                lockButtonSize: remainingLockButtonSize,
+                lockCharacterSize: remainingLockCharacterSize)
+        }
+        set {
+            remainingDynamicIslandLeadingItems = newValue.leadingItems
+            switch newValue.rightDisplay {
+            case .count:
+                remainingCountDisplay =
+                    newValue.countDisplay == .none
+                    || newValue.countDisplay == .time
+                    ? .nearAndTotal : newValue.countDisplay
+            case .time:
+                remainingCountDisplay = .time
+            case .none:
+                remainingCountDisplay = .none
+            }
+            remainingNameCharacterLimit = newValue.nameCharacterLimit
+            remainingOverdueColor = newValue.overdueColor
+            remainingLockRowCount = newValue.lockRowCount
+            remainingLockTextSize = newValue.lockTextSize
+            remainingLockButtonSize = newValue.lockButtonSize
+            remainingLockCharacterSize = newValue.lockCharacterSize
+        }
+    }
+
     var normalized: PomodoroSettings {
         // Both sides of the compact Dynamic Island may be empty
         // (Lock Screen only); keep restored values as they are.
@@ -686,7 +899,7 @@ struct PomodoroSettings: Codable, Equatable {
                 remainingDynamicIslandLeadingItems,
             pomodoroDynamicIslandDisplay: pomodoroDynamicIslandDisplay,
             startedEntryDynamicIslandDisplay:
-                startedEntryDynamicIslandDisplay,
+                legacyStartedEntryDynamicIslandDisplay,
             dynamicIslandPriorityMode: dynamicIslandPriorityMode,
             liveActivityShowsTaskNames: liveActivityShowsTaskNames,
             startedEntryNameCharacterLimit:
@@ -703,6 +916,13 @@ struct PomodoroSettings: Codable, Equatable {
             remainingLockButtonSize: remainingLockButtonSize,
             remainingLockCharacterSize: remainingLockCharacterSize,
             remainingOverdueColor: remainingOverdueColor,
+            startedLeadingItems: startedLeadingItems,
+            startedRightDisplay: startedRightDisplay,
+            startedOverdueColor: startedOverdueColor,
+            startedLockRowCount: min(max(startedLockRowCount, 1), 5),
+            startedLockTextSize: startedLockTextSize,
+            startedLockButtonSize: startedLockButtonSize,
+            startedLockCharacterSize: startedLockCharacterSize,
             updatedAt: updatedAt
         )
     }
@@ -862,6 +1082,88 @@ struct PomodoroState: Codable, Equatable {
 
     mutating func end(at date: Date = Date()) {
         self = PomodoroState(updatedAt: date)
+    }
+}
+
+
+/// On-device diagnostic log for Pomodoro operations, shown in
+/// Settings -> Data -> 診断 together with the page diagnostic.
+/// Kept in the App Group (and mirrored locally in the app process)
+/// so widget/Live Activity operations are recorded too. Only the
+/// most recent lines are kept.
+enum PomodoroDiagnostic {
+    private static let key = "pomodoro.diagnostic.v1"
+    private static let sequenceKey = "pomodoro.diagnostic.sequence.v1"
+    private static let maxLines = 80
+    private static let lock = NSLock()
+
+    private static var stores: [UserDefaults] {
+        var result: [UserDefaults] = []
+        if let shared = PhoneWidgetAppGroup.defaults {
+            result.append(shared)
+        }
+        if Bundle.main.bundleURL.pathExtension != "appex" {
+            result.append(.standard)
+        }
+        return result
+    }
+
+    static var text: String {
+        // The copy with the most lines is the newest; both copies
+        // are written together whenever the App Group is available.
+        let candidates = stores.compactMap { $0.string(forKey: key) }
+        return candidates.max(by: { $0.count < $1.count })
+            ?? "まだありません。"
+    }
+
+    static func record(_ line: String) {
+        lock.lock()
+        defer { lock.unlock() }
+        let formatter = DateFormatter()
+        formatter.dateFormat = "HH:mm:ss.SSS"
+        let stores = stores
+        let sequence = (stores.map { $0.integer(forKey: sequenceKey) }
+            .max() ?? 0) + 1
+        var lines = (stores.compactMap { $0.string(forKey: key) }
+            .max(by: { $0.count < $1.count }) ?? "")
+            .split(separator: "\n").map(String.init)
+        lines.append(
+            "\(formatter.string(from: Date())) #\(sequence) \(line)")
+        if lines.count > maxLines {
+            lines.removeFirst(lines.count - maxLines)
+        }
+        let joined = lines.joined(separator: "\n")
+        for store in stores {
+            store.set(joined, forKey: key)
+            store.set(sequence, forKey: sequenceKey)
+            store.synchronize()
+        }
+    }
+
+    private static var lastLineByKey: [String: String] = [:]
+
+    /// Records only when the line differs from the previous one
+    /// for the same key, so repeated relevance re-sends do not
+    /// push operation lines out of the log.
+    static func recordIfChanged(key: String, _ line: String) {
+        lock.lock()
+        let changed = lastLineByKey[key] != line
+        if changed { lastLineByKey[key] = line }
+        lock.unlock()
+        if changed { record(line) }
+    }
+
+    /// Compact state summary for one log line, e.g.
+    /// `focus/実行中/残り24:31/更新17:01:02.123`.
+    static func summary(_ state: PomodoroState) -> String {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "HH:mm:ss.SSS"
+        let running = state.phase.isRunningPhase && !state.isPaused
+        let status = state.isPaused ? "停止中"
+            : (running ? "実行中" : "停止中")
+        return "\(state.phase.rawValue)/\(status)"
+            + "/残り\(PomodoroStore.formatRemaining(state.remainingSeconds()))"
+            + "/更新\(formatter.string(from: state.updatedAt))"
     }
 }
 
@@ -1032,6 +1334,7 @@ enum PomodoroStore {
     static func perform(action: String, at date: Date = Date()) -> PomodoroState {
         let settings = loadSettings()
         var state = loadEffectiveState(at: date)
+        let before = state
         switch action {
         case "startFocus":
             if state.phase == .idle || state.phase == .awaitingFocus {
@@ -1059,9 +1362,15 @@ enum PomodoroStore {
         saveState(state)
         let saved = loadStoredState()
         let result = (saved?.updatedAt ?? .distantPast) > state.updatedAt ? saved! : state
+        PomodoroDiagnostic.record(
+            "操作 \(action) 前=\(PomodoroDiagnostic.summary(before))"
+            + " 後=\(PomodoroDiagnostic.summary(result))"
+            + (result.updatedAt > state.updatedAt ? " 保存済みの新しい状態を採用" : ""))
         schedulePhaseEndNotification(for: result)
         #if os(iOS)
-        PomodoroLiveActivityManager.sync(state: result, settings: settings)
+        PomodoroDiagnostic.record("同期予約 操作経由 状態=\(PomodoroDiagnostic.summary(result))")
+        PomodoroLiveActivityManager.sync(
+            state: result, settings: settings, source: "操作経由")
         #endif
         return result
     }

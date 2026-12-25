@@ -2,6 +2,21 @@ import PhotosUI
 import SwiftUI
 import UIKit
 
+/// Runs a Shortcuts shortcut by name, the same way the signing
+/// refresh shortcut is run. Used from a task's long-press menu.
+enum TaskShortcutLauncher {
+    static func run(name: String) {
+        let name = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty,
+              let encoded = name.addingPercentEncoding(
+                  withAllowedCharacters: .urlQueryAllowed),
+              let url = URL(
+                  string: "shortcuts://run-shortcut?name=\(encoded)")
+        else { return }
+        UIApplication.shared.open(url)
+    }
+}
+
 // MARK: - Tag kind
 
 /// Whether a tag holds sites (normal) or recurring tasks (task).
@@ -469,6 +484,10 @@ struct TaskDefinition: Identifiable, Codable, Equatable {
     /// backups) decode as having no photo. The photo belongs to the
     /// definition, so every occurrence of a repeating task shows it.
     var photoFileName: String?
+    /// Name of a Shortcuts shortcut run from this task's
+    /// long-press menu. Optional so definitions saved before this
+    /// existed (and old backups) decode as having none.
+    var shortcutName: String?
 
     init(id: UUID = UUID(),
          tag: String,
@@ -494,7 +513,8 @@ struct TaskDefinition: Identifiable, Codable, Equatable {
          deadlineKind: TaskDeadlineKind = .none,
          deadlineHour: Int? = nil,
          deadlineMinute: Int? = nil,
-         autoExpire: Bool? = nil) {
+         autoExpire: Bool? = nil,
+         shortcutName: String? = nil) {
         self.id = id
         self.tag = tag
         self.text = text
@@ -522,6 +542,10 @@ struct TaskDefinition: Identifiable, Codable, Equatable {
         self.deadlineHour = deadlineHour.map { min(max($0, 0), 23) }
         self.deadlineMinute = deadlineMinute.map { min(max($0, 0), 59) }
         self.autoExpire = autoExpire
+        let trimmedShortcut = shortcutName?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        self.shortcutName = (trimmedShortcut?.isEmpty ?? true)
+            ? nil : trimmedShortcut
     }
 
     /// Existing definitions without the stored setting default to on.
@@ -732,6 +756,9 @@ struct TaskTemplate: Identifiable, Codable, Equatable {
     /// shares the task's photo file; pruning keeps files referenced
     /// by either a definition or a template.
     var photoFileName: String?
+    /// Shortcut name carried like the other task fields.
+    /// Optional so older templates decode as having none.
+    var shortcutName: String?
     var createdAt: Date
 
     init(id: UUID = UUID(),
@@ -753,7 +780,8 @@ struct TaskTemplate: Identifiable, Codable, Equatable {
          deadlineKind: TaskDeadlineKind = .none,
          deadlineHour: Int? = nil,
          deadlineMinute: Int? = nil,
-         autoExpire: Bool? = nil) {
+         autoExpire: Bool? = nil,
+         shortcutName: String? = nil) {
         self.id = id
         self.name = name
         self.tag = tag
@@ -774,6 +802,10 @@ struct TaskTemplate: Identifiable, Codable, Equatable {
         self.deadlineHour = deadlineHour.map { min(max($0, 0), 23) }
         self.deadlineMinute = deadlineMinute.map { min(max($0, 0), 59) }
         self.autoExpire = autoExpire
+        let trimmedShortcut = shortcutName?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        self.shortcutName = (trimmedShortcut?.isEmpty ?? true)
+            ? nil : trimmedShortcut
     }
 
     init(name: String, from definition: TaskDefinition) {
@@ -795,7 +827,8 @@ struct TaskTemplate: Identifiable, Codable, Equatable {
             deadlineKind: definition.deadlineKind,
             deadlineHour: definition.deadlineHour,
             deadlineMinute: definition.deadlineMinute,
-            autoExpire: definition.autoExpire
+            autoExpire: definition.autoExpire,
+            shortcutName: definition.shortcutName
         )
     }
 
@@ -2084,7 +2117,8 @@ final class TaskStore: ObservableObject {
             deadlineKind: definition.deadlineKind,
             deadlineHour: definition.deadlineHour,
             deadlineMinute: definition.deadlineMinute,
-            autoExpire: definition.autoExpire
+            autoExpire: definition.autoExpire,
+            shortcutName: definition.shortcutName
         )
         state.definitions.append(remainingDefinition)
         state.occurrences.append(TaskOccurrence(
@@ -2427,6 +2461,7 @@ struct TaskDefinitionEditView: View {
 
     @State private var text: String
     @State private var memo: String
+    @State private var shortcutName: String
     @State private var selectedTag: String
     @State private var newTag: String
     @State private var time: Date
@@ -2499,7 +2534,8 @@ struct TaskDefinitionEditView: View {
                 deadlineKind: template.deadlineKind,
                 deadlineHour: template.deadlineHour,
                 deadlineMinute: template.deadlineMinute,
-                autoExpire: template.autoExpire
+                autoExpire: template.autoExpire,
+                shortcutName: template.shortcutName
             )
         } ?? definition
         self.definition = definition
@@ -2517,6 +2553,7 @@ struct TaskDefinitionEditView: View {
         let start = definition?.startDay ?? logicalToday
         _text = State(initialValue: definition?.text ?? "")
         _memo = State(initialValue: definition?.memo ?? "")
+        _shortcutName = State(initialValue: definition?.shortcutName ?? "")
         let candidateTag = (definition?.tag ?? initialTag ?? "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
         // An existing / confirmation definition with no tag stays
@@ -2614,6 +2651,7 @@ struct TaskDefinitionEditView: View {
                     TextField("文言", text: $text)
                     TextField("メモ（任意）", text: $memo, axis: .vertical)
                         .lineLimit(1...3)
+                    TextField("ショートカット名（任意）", text: $shortcutName)
                 }
                 Section("写真") {
                     if let photoData, let image = UIImage(data: photoData) {
@@ -2944,6 +2982,8 @@ struct TaskDefinitionEditView: View {
         let logicalToday = DayBoundary.current.logicalDate(for: Date())
         text = template.text
         memo = template.memo
+        shortcutName = template.shortcutName ?? ""
+
         if tagOptions.contains(template.tag) {
             selectedTag = template.tag
         } else {
@@ -3097,7 +3137,8 @@ struct TaskDefinitionEditView: View {
             deadlineKind: deadlineKind,
             deadlineHour: calendar.component(.hour, from: deadlineTime),
             deadlineMinute: calendar.component(.minute, from: deadlineTime),
-            autoExpire: deadlineKind == .none ? false : autoExpire
+            autoExpire: deadlineKind == .none ? false : autoExpire,
+            shortcutName: shortcutName
         )
         onSave(saved)
         dismiss()
@@ -3143,7 +3184,8 @@ struct TaskDefinitionEditView: View {
             deadlineKind: deadlineKind,
             deadlineHour: calendar.component(.hour, from: deadlineTime),
             deadlineMinute: calendar.component(.minute, from: deadlineTime),
-            autoExpire: deadlineKind == .none ? false : autoExpire
+            autoExpire: deadlineKind == .none ? false : autoExpire,
+            shortcutName: shortcutName
         )
         onUpsertTemplate?(saved)
         dismiss()

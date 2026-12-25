@@ -1209,8 +1209,9 @@ struct PomodoroWidgetIntent: AppIntent {
         guard AppLockStore.loadSharedConfig().allowsWidgetActions else {
             return .result()
         }
+        PomodoroDiagnostic.record("ウィジェットボタン \(action) 受付")
         _ = PomodoroStore.perform(action: action)
-        await PomodoroLiveActivityManager.syncCurrentAndWait()
+        await PomodoroLiveActivityManager.syncCurrentAndWait(source: "ウィジェット経由")
         WidgetCenter.shared.reloadAllTimelines()
         return .result()
     }
@@ -1533,7 +1534,7 @@ struct PomodoroWidgetView: View {
                 intentButton(action: "end", title: "終わる", icon: "stop.fill", compact: compact)
             case .focus, .breakTime, .longBreak:
                 intentButton(action: "togglePause",
-                             title: state.pausedRemainingSeconds == nil ? "一時停止" : "再開",
+                             title: state.pausedRemainingSeconds == nil ? "停止" : "再開",
                              icon: state.pausedRemainingSeconds == nil ? "pause.fill" : "play.fill",
                              compact: compact)
                 intentButton(action: "end", title: "終わる", icon: "stop.fill", compact: compact)
@@ -2312,7 +2313,7 @@ struct StandByWidgetView: View {
             case .focus, .breakTime, .longBreak:
                 pomodoroButton(
                     action: "togglePause",
-                    title: state.pausedRemainingSeconds == nil ? "一時停止" : "再開",
+                    title: state.pausedRemainingSeconds == nil ? "停止" : "再開",
                     icon: state.pausedRemainingSeconds == nil ? "pause.fill" : "play.fill")
                 pomodoroButton(action: "end", title: "終わる",
                                icon: "stop.fill")

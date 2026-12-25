@@ -44,6 +44,68 @@ struct StartedEntryLiveActivityAttributes: ActivityAttributes {
         /// following the widget setting. Optional so activities
         /// started by an older version decode; absent means show.
         var appLockDisplayRaw: String? = nil
+        /// Common display settings shared with remaining tasks.
+        /// Optional so activities started by an older version
+        /// decode; absent means the old combined choice decides
+        /// the left/right sides and sizes stay standard.
+        var leadingItemsRaw: [String]? = nil
+        var rightDisplayRaw: String? = nil
+        var overdueColorRaw: String? = nil
+        var lockRowCount: Int? = nil
+        var lockTextSizeRaw: String? = nil
+        var lockButtonSizeRaw: String? = nil
+        var lockCharacterSizeRaw: String? = nil
+        /// How many entries are started in total, for the count
+        /// right side. Optional; absent means one.
+        var startedCount: Int? = nil
+
+        var leadingItems: RemainingDynamicIslandLeadingItems {
+            if let leadingItemsRaw {
+                return RemainingDynamicIslandLeadingItems(
+                    rawNames: leadingItemsRaw)
+            }
+            switch dynamicIslandDisplay {
+            case .titleAndTime: return [.name]
+            case .timeOnly: return []
+            case .characterAndTime: return [.character]
+            case .iconOnly: return [.icon]
+            }
+        }
+
+        var rightDisplay: LiveActivityRightDisplay {
+            if let right = LiveActivityRightDisplay(
+                rawValue: rightDisplayRaw ?? "") {
+                return right
+            }
+            return dynamicIslandDisplay == .iconOnly ? .none : .time
+        }
+
+        var overdueColor: RemainingOverdueColor {
+            RemainingOverdueColor(rawValue: overdueColorRaw ?? "")
+                ?? .none
+        }
+
+        /// Past the estimate end, when an estimate is set.
+        var isOverdue: Bool {
+            estimateEndsAt.map { $0 <= Date() } ?? false
+        }
+
+        var lockRows: Int { min(max(lockRowCount ?? 3, 1), 5) }
+
+        var lockTextSize: RemainingLockTextSize {
+            RemainingLockTextSize(rawValue: lockTextSizeRaw ?? "")
+                ?? .standard
+        }
+
+        var lockButtonSize: RemainingLockButtonSize {
+            RemainingLockButtonSize(rawValue: lockButtonSizeRaw ?? "")
+                ?? .standard
+        }
+
+        var lockCharacterSize: RemainingLockCharacterSize {
+            RemainingLockCharacterSize(
+                rawValue: lockCharacterSizeRaw ?? "") ?? .standard
+        }
 
         var appLockDisplay: AppLockWidgetDisplay {
             AppLockWidgetDisplay(rawValue: appLockDisplayRaw ?? "") ?? .show
@@ -210,6 +272,7 @@ actor StartedEntryLiveActivityManager {
             )
         }
         lastAppliedRelevanceByEntryID[entryID] = nil
+        LiveActivityLastAppliedContent.startedByEntryID[entryID] = nil
         if !matching.isEmpty {
             await LiveActivityDynamicIslandPriority.refreshAllWhileLocked()
         }
@@ -243,6 +306,7 @@ actor StartedEntryLiveActivityManager {
                 )
             }
             lastAppliedRelevanceByEntryID = [:]
+            LiveActivityLastAppliedContent.startedByEntryID = [:]
             if !activities.isEmpty {
                 await LiveActivityDynamicIslandPriority.refreshAllWhileLocked()
             }
@@ -274,7 +338,8 @@ actor StartedEntryLiveActivityManager {
                 enabled: true,
                 displayContext: displayContext,
                 relevanceScore: LiveActivityDynamicIslandPriority
-                    .startedScore(mode: mode, rank: rank)
+                    .startedScore(mode: mode, rank: rank),
+                startedCount: ordered.count
             )
             changed = changed || itemChanged
         }
@@ -305,7 +370,8 @@ actor StartedEntryLiveActivityManager {
             enabled: enabled,
             displayContext: displayContext,
             relevanceScore: LiveActivityDynamicIslandPriority
-                .startedScore(mode: mode, rank: rank)
+                .startedScore(mode: mode, rank: rank),
+            startedCount: others.count + 1
         )
         if changed {
             await LiveActivityDynamicIslandPriority.refreshAllWhileLocked()
@@ -318,7 +384,8 @@ actor StartedEntryLiveActivityManager {
         item: StartedEntryLiveActivityItem,
         enabled: Bool,
         displayContext: PomodoroLiveActivityDisplayContext?,
-        relevanceScore: Double
+        relevanceScore: Double,
+        startedCount: Int = 1
     ) async -> Bool {
         guard enabled else {
             let existed = Activity<StartedEntryLiveActivityAttributes>.activities
@@ -342,13 +409,22 @@ actor StartedEntryLiveActivityManager {
             backgroundHex: context.backgroundHex,
             photo: context.photo,
             dynamicIslandDisplayRaw: settings
-                .startedEntryDynamicIslandDisplay.rawValue,
+                .legacyStartedEntryDynamicIslandDisplay.rawValue,
             showsTaskNames: settings.liveActivityShowsTaskNames
                 && AppLockStore.surfaceConfig().effectiveWidgetDisplay == .show,
             dynamicIslandNameCharacterLimit:
                 settings.startedEntryNameCharacterLimit,
             appLockDisplayRaw: AppLockStore.surfaceConfig()
-                .effectiveWidgetDisplay.rawValue
+                .effectiveWidgetDisplay.rawValue,
+            leadingItemsRaw: settings.startedLeadingItems.rawNames,
+            rightDisplayRaw: settings.startedRightDisplay.rawValue,
+            overdueColorRaw: settings.startedOverdueColor.rawValue,
+            lockRowCount: settings.startedLockRowCount,
+            lockTextSizeRaw: settings.startedLockTextSize.rawValue,
+            lockButtonSizeRaw: settings.startedLockButtonSize.rawValue,
+            lockCharacterSizeRaw:
+                settings.startedLockCharacterSize.rawValue,
+            startedCount: max(1, startedCount)
         )
         let activityContent = ActivityContent(
             state: content,
@@ -370,6 +446,8 @@ actor StartedEntryLiveActivityManager {
                 return false
             }
             await activity.update(activityContent)
+            LiveActivityLastAppliedContent
+                .startedByEntryID[item.entryID] = content
             lastAppliedRelevanceByEntryID[item.entryID] = relevanceScore
             return true
         }
@@ -385,6 +463,8 @@ actor StartedEntryLiveActivityManager {
                 content: activityContent,
                 pushType: nil
             )
+            LiveActivityLastAppliedContent
+                .startedByEntryID[item.entryID] = content
             lastAppliedRelevanceByEntryID[item.entryID] = relevanceScore
             return true
         } catch {

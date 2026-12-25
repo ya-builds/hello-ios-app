@@ -283,7 +283,7 @@ struct PomodoroLiveActivityButtons: View {
                 switch state.effectivePhase(isStale: isStale) {
                 case .focus, .breakTime, .longBreak:
                     button(action: "togglePause",
-                           title: state.isPaused ? "再開" : "一時停止",
+                           title: state.isPaused ? "再開" : "停止",
                            icon: state.isPaused ? "play.fill" : "pause.fill")
                     button(action: "end", title: "終わる", icon: "stop.fill")
                 case .awaitingBreak:
@@ -343,7 +343,7 @@ struct PomodoroLiveActivityLockContent: View {
                                 .opacity(0.88)
                         }
                         if state.isPaused {
-                            Text("一時停止中")
+                            Text("停止中")
                                 .font(.subheadline.weight(.semibold))
                                 .opacity(0.88)
                         }
@@ -416,42 +416,83 @@ struct PomodoroDynamicIslandPieces {
                                     interactive: interactive)
     }
 
+    /// Past the estimate, the shown items take the chosen
+    /// overdue color (none by default, the previous look). The
+    /// character keeps its own colors, like remaining tasks.
+    private var overdueColor: Color? {
+        guard state.appLockDisplay != .hide, state.isOverdue,
+              let hex = state.overdueColor.hex else { return nil }
+        return Color(hex: hex)
+    }
+
+    private var itemColor: Color {
+        overdueColor ?? Color(hex: state.accentHex)
+    }
+
     @ViewBuilder
     var compactLeading: some View {
-        switch state.dynamicIslandDisplay {
-        case .characterAndTime:
-            PomodoroLiveActivityCharacter(state: state, isStale: isStale, size: 24)
-        case .tomatoAndTime:
-            TomatoIcon(size: 20)
-        case .timeOnly:
+        // Combinable left-side items in icon, character, name
+        // order, the same combination as remaining tasks. All
+        // off is the なし state.
+        if state.leadingItems.isEmpty {
             EmptyView()
-        case .phaseAndTime:
-            Text(state.effectivePhase(isStale: isStale).label)
-                .font(.subheadline.weight(.semibold))
-                .lineLimit(1)
-                .frame(width: 64, alignment: .leading)
-        case .iconOnly:
-            if state.appLockDisplay == .hide {
-                Image(systemName: "lock.fill")
-                    .foregroundStyle(Color(hex: state.accentHex))
-            } else {
-                TomatoIcon(size: 20)
+        } else {
+            HStack(spacing: 4) {
+                if state.leadingItems.contains(.icon) {
+                    if state.appLockDisplay == .hide {
+                        Image(systemName: "lock.fill")
+                            .foregroundStyle(Color(hex: state.accentHex))
+                    } else {
+                        Image(systemName: kind == "task"
+                              ? "checklist" : state.themeSymbol)
+                            .foregroundStyle(itemColor)
+                    }
+                }
+                if state.leadingItems.contains(.character) {
+                    StartedEntryLiveActivityCharacter(
+                        state: state, kind: kind, size: 24)
+                }
+                if state.leadingItems.contains(.name) {
+                    Text(dynamicIslandName(
+                        state.displayTitle(kind: kind),
+                        limit: state.nameCharacterLimit))
+                        .font(.footnote.weight(.semibold))
+                        .foregroundStyle(overdueColor ?? .white)
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                }
             }
+            .fixedSize(horizontal: true, vertical: false)
+            .accessibilityLabel(state.displayTitle(kind: kind))
         }
     }
 
     @ViewBuilder
     var compactTrailing: some View {
-        if state.dynamicIslandDisplay == .iconOnly {
+        switch state.rightDisplay {
+        case .none:
             EmptyView()
-        } else if state.appLockDisplay == .hide {
-            Image(systemName: "lock.fill")
-                .font(.subheadline.weight(.bold))
-                .frame(width: 52)
-        } else {
-            PomodoroLiveActivityTimer(state: state, isStale: isStale)
-                .font(.subheadline.monospacedDigit().weight(.bold))
-                .frame(width: 52)
+        case .count:
+            if state.appLockDisplay == .hide {
+                Image(systemName: "lock.fill")
+                    .font(.subheadline.weight(.bold))
+            } else {
+                Text("\(max(1, state.startedCount ?? 1))件")
+                    .font(.subheadline.monospacedDigit().weight(.bold))
+                    .foregroundStyle(overdueColor ?? .white)
+                    .lineLimit(1)
+            }
+        case .time:
+            if state.appLockDisplay == .hide {
+                Image(systemName: "lock.fill")
+                    .font(.subheadline.weight(.bold))
+                    .frame(width: 52)
+            } else {
+                StartedEntryLiveActivityTimer(state: state, isStale: isStale)
+                    .font(.subheadline.monospacedDigit().weight(.bold))
+                    .foregroundStyle(overdueColor ?? .white)
+                    .frame(width: 52)
+            }
         }
     }
 
@@ -460,235 +501,13 @@ struct PomodoroDynamicIslandPieces {
         if state.appLockDisplay == .hide {
             Image(systemName: "lock.fill")
                 .foregroundStyle(Color(hex: state.accentHex))
-        } else {
-            TomatoIcon(size: 20)
-        }
-    }
-}
-
-// MARK: - Started site/task
-
-extension StartedEntryLiveActivityAttributes.ContentState {
-    /// Title honouring the hide-names setting.
-    func displayTitle(kind: String) -> String {
-        if appLockDisplay == .hide { return "ロック中" }
-        if showsTaskNames ?? true { return title }
-        return kind == "task" ? "タスク" : "サイト"
-    }
-}
-
-struct StartedEntryLiveActivityCharacter: View {
-    var state: StartedEntryLiveActivityAttributes.ContentState
-    var kind: String
-    var size: CGFloat
-
-    var body: some View {
-        if state.showsCharacter {
-            WidgetCharacterFace(
-                characterID: state.characterID,
-                sleeping: false,
-                size: size,
-                accent: Color(hex: state.accentHex)
-            )
-        } else {
+        } else if state.leadingItems.contains(.icon) {
             Image(systemName: kind == "task" ? "checklist" : state.themeSymbol)
-                .font(.system(size: size * 0.55, weight: .bold))
-                .foregroundStyle(Color(hex: state.accentHex))
-                .frame(width: size, height: size)
-        }
-    }
-}
-
-struct StartedEntryLiveActivityTimer: View {
-    var state: StartedEntryLiveActivityAttributes.ContentState
-    var isStale: Bool = false
-
-    var body: some View {
-        if let endsAt = state.estimateEndsAt,
-           endsAt > Date(), !isStale {
-            Text(timerInterval: Date()...endsAt, countsDown: true)
-                .lineLimit(1)
-                .minimumScaleFactor(0.7)
+                .foregroundStyle(itemColor)
         } else {
-            Text(state.startedAt, style: .timer)
-                .lineLimit(1)
-                .minimumScaleFactor(0.7)
-        }
-    }
-}
-
-struct StartedEntryLiveActivityButtons: View {
-    var state: StartedEntryLiveActivityAttributes.ContentState
-    var entryID: String
-    var kind: String
-    var interactive: Bool = true
-
-    var body: some View {
-        if state.appLockDisplay == .show {
-            HStack(spacing: 8) {
-                button(action: "complete", title: "完了", icon: "checkmark.circle.fill")
-                button(action: "pause", title: "一時停止", icon: "pause.fill")
-                button(action: "skip", title: "今日はやらない", icon: "moon.fill")
-            }
-        }
-    }
-
-    private func button(action: String, title: String, icon: String) -> some View {
-        LiveActivityCapsuleButton(
-            title: title, icon: icon, inkHex: state.inkHex,
-            interactive: interactive,
-            action: .started(entryID: entryID, action: action))
-            .accessibilityLabel("\(state.displayTitle(kind: kind))を\(title)")
-    }
-}
-
-/// Lock Screen content of a started site/task Live Activity.
-struct StartedEntryLiveActivityLockContent: View {
-    var state: StartedEntryLiveActivityAttributes.ContentState
-    var entryID: String
-    var kind: String
-    var isStale: Bool = false
-    var interactive: Bool = true
-
-    private var estimateText: String? {
-        guard let estimate = state.estimateMinutes else { return nil }
-        if isStale { return "目安\(estimate)分を過ぎています" }
-        return "目安\(estimate)分"
-    }
-
-    var body: some View {
-        VStack(spacing: 10) {
-            HStack(spacing: 12) {
-                StartedEntryLiveActivityCharacter(state: state, kind: kind, size: 54)
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(state.displayTitle(kind: kind))
-                        .font(.title3.weight(.semibold))
-                        .lineLimit(2)
-                    HStack(spacing: 6) {
-                        if state.appLockDisplay == .show, !state.tag.isEmpty {
-                            Text(state.tag)
-                        }
-                        if state.appLockDisplay != .hide, let estimateText {
-                            Text(estimateText)
-                        }
-                    }
-                    .font(.subheadline.weight(.semibold))
-                    .opacity(0.88)
-                    .lineLimit(1)
-                    if (state.showsTaskNames ?? true), !state.memo.isEmpty {
-                        Text(state.memo)
-                            .font(.subheadline)
-                            .opacity(0.88)
-                            .lineLimit(1)
-                    }
-                }
-                Spacer(minLength: 8)
-                if state.appLockDisplay != .hide {
-                    VStack(alignment: .trailing, spacing: 2) {
-                        StartedEntryLiveActivityTimer(state: state, isStale: isStale)
-                            .font(.system(size: 38, weight: .bold, design: .rounded).monospacedDigit())
-                        Text(state.estimateEndsAt != nil && !isStale
-                             ? "目安まで" : "経過")
-                            .font(.caption.weight(.semibold))
-                            .opacity(0.88)
-                    }
-                }
-            }
-            StartedEntryLiveActivityButtons(state: state, entryID: entryID,
-                                            kind: kind, interactive: interactive)
-        }
-        .padding(14)
-        .foregroundStyle(liveActivityForeground(backgroundHex: state.backgroundHex,
-                                                photo: state.photo))
-        .background { LiveActivitySeasonalDecorations(backgroundHex: state.backgroundHex) }
-        .liveActivityPhotoBackground(state.photo)
-    }
-}
-
-/// Dynamic Island pieces for a started entry activity.
-struct StartedEntryDynamicIslandPieces {
-    var state: StartedEntryLiveActivityAttributes.ContentState
-    var entryID: String
-    var kind: String
-    var isStale: Bool = false
-    var interactive: Bool = true
-
-    var expandedLeading: some View {
-        StartedEntryLiveActivityCharacter(state: state, kind: kind, size: 44)
-    }
-
-    var expandedCenter: some View {
-        VStack(spacing: 2) {
-            Text(state.displayTitle(kind: kind))
-                .font(.title3.weight(.semibold))
-                .lineLimit(2)
-            if !state.tag.isEmpty {
-                Text(state.tag)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-            }
-        }
-    }
-
-    var expandedTrailing: some View {
-        StartedEntryLiveActivityTimer(state: state, isStale: isStale)
-            .font(.title2.monospacedDigit().weight(.bold))
-    }
-
-    var expandedBottom: some View {
-        StartedEntryLiveActivityButtons(state: state, entryID: entryID,
-                                        kind: kind, interactive: interactive)
-    }
-
-    @ViewBuilder
-    var compactLeading: some View {
-        switch state.dynamicIslandDisplay {
-        case .titleAndTime:
-            Text(dynamicIslandName(state.displayTitle(kind: kind),
-                                   limit: state.nameCharacterLimit))
-                .font(.footnote.weight(.semibold))
-                .lineLimit(1)
-                .fixedSize(horizontal: true, vertical: false)
-                .accessibilityLabel(state.displayTitle(kind: kind))
-        case .timeOnly:
-            EmptyView()
-        case .characterAndTime:
-            StartedEntryLiveActivityCharacter(state: state, kind: kind, size: 24)
-        case .iconOnly:
-            if state.appLockDisplay == .hide {
-                Image(systemName: "lock.fill")
-                    .foregroundStyle(Color(hex: state.accentHex))
-            } else {
-                Image(systemName: kind == "task" ? "checklist" : state.themeSymbol)
-                    .foregroundStyle(Color(hex: state.accentHex))
-            }
-        }
-    }
-
-    @ViewBuilder
-    var compactTrailing: some View {
-        if state.dynamicIslandDisplay == .iconOnly {
-            EmptyView()
-        } else if state.appLockDisplay == .hide {
-            Image(systemName: "lock.fill")
-                .font(.subheadline.weight(.bold))
-                .frame(width: 52)
-        } else {
-            StartedEntryLiveActivityTimer(state: state, isStale: isStale)
+            Text("\(max(1, state.startedCount ?? 1))")
                 .font(.subheadline.monospacedDigit().weight(.bold))
-                .frame(width: 52)
-        }
-    }
-
-    @ViewBuilder
-    var minimal: some View {
-        if state.appLockDisplay == .hide {
-            Image(systemName: "lock.fill")
-                .foregroundStyle(Color(hex: state.accentHex))
-        } else {
-            Image(systemName: kind == "task" ? "checklist" : state.themeSymbol)
-                .foregroundStyle(Color(hex: state.accentHex))
+                .foregroundStyle(itemColor)
         }
     }
 }
@@ -717,10 +536,24 @@ extension RemainingLiveActivityAttributes.ContentState {
     /// reads 2/3件 or 残2件 (or nothing for `none`); outside
     /// near mode it is the incomplete total, with 残 added only
     /// for that pattern.
+    /// Next shown task's start time for the 時間 right side,
+    /// e.g. "9:00". Empty when no shown task has a start time.
+    var compactTimeText: String {
+        guard let start = displayTasks.compactMap(\.scheduledStartAt)
+            .min() else { return "" }
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "ja_JP")
+        formatter.dateFormat = Calendar.current.isDateInToday(start)
+            ? "H:mm" : "M/d H:mm"
+        return formatter.string(from: start)
+    }
+
     var compactCountText: String {
         switch countDisplay {
         case .none:
             return ""
+        case .time:
+            return compactTimeText
         case .nearAndTotal:
             return isNearMode
                 ? "\(nearCount ?? 0)/\(remainingCount)件"
@@ -1203,7 +1036,9 @@ struct RemainingDynamicIslandPieces {
 
     @ViewBuilder
     var compactTrailing: some View {
-        if state.countDisplay == .none {
+        if state.countDisplay == .none
+            || (state.countDisplay == .time
+                && state.compactTimeText.isEmpty) {
             EmptyView()
         } else if state.appLockDisplay == .hide {
             Image(systemName: "lock.fill")

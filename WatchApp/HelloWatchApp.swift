@@ -522,7 +522,7 @@ struct WatchPomodoroRow: View {
                 TomatoIcon(size: 18)
                 if let pomodoro = store.pomodoro {
                     let state = pomodoro.state.effective(at: context.date)
-                    Text(state.isPaused ? "\(state.phase.label)・一時停止中" : state.phase.label)
+                    Text(state.isPaused ? "\(state.phase.label)・停止中" : state.phase.label)
                         .lineLimit(1)
                     Spacer()
                     WatchPomodoroTimeText(pomodoro: pomodoro, now: context.date)
@@ -569,7 +569,7 @@ struct WatchPomodoroView: View {
                         let state = pomodoro.state.effective(at: context.date)
                         VStack(spacing: 10) {
                             PomodoroTomatoLabel(
-                                text: state.isPaused ? "\(state.phase.label)・一時停止中" : state.phase.label,
+                                text: state.isPaused ? "\(state.phase.label)・停止中" : state.phase.label,
                                 iconSize: 20)
                                 .font(.headline)
                             WatchPomodoroTimeText(pomodoro: pomodoro, now: context.date)
@@ -626,7 +626,7 @@ struct WatchPomodoroView: View {
                 Button {
                     store.sendPomodoro(action: "pause")
                 } label: {
-                    Label("一時停止", systemImage: "pause.fill")
+                    Label("停止", systemImage: "pause.fill")
                         .frame(maxWidth: .infinity)
                 }
                 .buttonStyle(.bordered)

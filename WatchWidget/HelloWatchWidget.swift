@@ -135,7 +135,7 @@ struct PomodoroComplicationView: View {
     private var phaseLabel: String {
         guard let state else { return "ポモドーロ" }
         if state.phase == .idle { return "待機" }
-        return state.isPaused ? "\(state.phase.label)・一時停止" : state.phase.label
+        return state.isPaused ? "\(state.phase.label)・停止" : state.phase.label
     }
 
     @ViewBuilder

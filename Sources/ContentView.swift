@@ -1200,6 +1200,9 @@ struct ContentView: View {
     @State private var editingItem: LinkItem?
     @State private var showingAdd = false
     @State private var showingAddTask = false
+    @State private var showingPasteLink = false
+    @State private var pastedLinkText = ""
+    @State private var pastedLinkMessage: String?
     @State private var editingTaskDefinition: TaskDefinition?
     @State private var editingTaskOccurrence: TaskCardData?
     /// Task whose settings are being saved as a template (name alert).
@@ -2223,6 +2226,10 @@ struct ContentView: View {
                 saveTaskDefinition(definition)
             }
             .preferredColorScheme(appearanceColorScheme)
+        }
+        .sheet(isPresented: $showingPasteLink) {
+            pasteLinkSheet
+                .preferredColorScheme(appearanceColorScheme)
         }
         .sheet(item: $pendingTaskConfirmation) { definition in
             TaskDefinitionEditView(
@@ -3294,17 +3301,75 @@ struct ContentView: View {
         applyPendingWidgetActions()
     }
 
+    /// Paste a `mainichi-chotto://add-task?...` link copied from
+    /// elsewhere (for example the morning digest) and run it
+    /// through the same addition as a tapped link.
+    private var pasteLinkSheet: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    TextField("mainichi-chotto://add-task?…",
+                              text: $pastedLinkText, axis: .vertical)
+                        .lineLimit(2...4)
+                        .autocorrectionDisabled()
+                        .textInputAutocapitalization(.never)
+                    Button {
+                        pastedLinkText = UIPasteboard.general.string ?? ""
+                        pastedLinkMessage = nil
+                    } label: {
+                        Label("貼り付け", systemImage: "doc.on.clipboard")
+                    }
+                }
+                if let pastedLinkMessage {
+                    Section {
+                        Text(pastedLinkMessage)
+                            .font(.caption)
+                            .foregroundStyle(.orange)
+                    }
+                }
+            }
+            .navigationTitle("リンクを貼って追加")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("キャンセル") { showingPasteLink = false }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("実行") { runPastedLink() }
+                        .disabled(pastedLinkText
+                            .trimmingCharacters(
+                                in: .whitespacesAndNewlines).isEmpty)
+                }
+            }
+        }
+    }
+
+    private func runPastedLink() {
+        let text = pastedLinkText
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let url = URL(string: text),
+              TaskAddParameters(url: url) != nil else {
+            pastedLinkMessage =
+                "タスク追加リンクの形になっていません。"
+            return
+        }
+        showingPasteLink = false
+        handleAddTaskLink(url, fromPaste: true)
+    }
+
     /// A `mainichi-chotto://add-task?title=...` link. Adding from a
     /// link is permission-controlled in settings (default off);
     /// with the confirmation screen on, the ordinary task editor
     /// opens with the parameters filled in, otherwise the task is
     /// added right away through the same addition as manual entry.
-    private func handleAddTaskLink(_ url: URL) {
+    private func handleAddTaskLink(_ url: URL, fromPaste: Bool = false) {
         guard let parameters = TaskAddParameters(url: url) else { return }
         // Permission off: ignore silently. Showing a warning each
         // time would let a page that repeatedly opens the link
         // stack warnings and interrupt whatever the user is doing.
-        guard linkTaskAddAllowed else { return }
+        // A link pasted by hand inside the app is the user's own
+        // action, so the external-link permission does not apply.
+        guard fromPaste || linkTaskAddAllowed else { return }
         // While a confirmation screen is open, further links are
         // not accepted, so confirmations cannot pile up.
         guard pendingTaskConfirmation == nil else { return }
@@ -3319,7 +3384,7 @@ struct ContentView: View {
                     reason: "リンクからタスクを追加します")
             linkAddAuthInProgress = false
             guard authenticated else { return }
-            if !linkTaskAddConfirmation {
+            if !linkTaskAddConfirmation, !fromPaste {
                 // At most 3 link additions per minute; further
                 // links are ignored silently.
                 guard TaskAddPermission.claimRateLimitSlot(source: "link")
@@ -4599,6 +4664,7 @@ struct ContentView: View {
     }
     .onAppear {
         lastDiagnosticText = PageDiagnostic.text
+            + "\n--- ポモドーロ ---\n" + PomodoroDiagnostic.text
         Task { await updateWebsiteDataSize() }
     }
     }
@@ -5496,6 +5562,11 @@ struct ContentView: View {
             Menu {
                 Button { showingAdd = true } label: { Label("サイトを追加", systemImage: "link") }
                 Button { showingAddTask = true } label: { Label("タスクを追加", systemImage: "checklist") }
+                Button {
+                    pastedLinkText = ""
+                    pastedLinkMessage = nil
+                    showingPasteLink = true
+                } label: { Label("リンクを貼って追加", systemImage: "doc.on.clipboard") }
             } label: {
                 Image(systemName: "plus")
                     .font(.system(size: 16, weight: .semibold))
@@ -5706,6 +5777,13 @@ struct ContentView: View {
                                     Button { editingTaskDefinition = definition } label: {
                                         Label("編集", systemImage: "pencil")
                                     }
+                                    if let shortcutName = definition.shortcutName {
+                                        Button {
+                                            TaskShortcutLauncher.run(name: shortcutName)
+                                        } label: {
+                                            Label("ショートカットを実行", systemImage: "bolt.circle")
+                                        }
+                                    }
                                     Button {
                                         templateSaveName = definition.text
                                         templateSaveDefinition = definition
@@ -5826,6 +5904,13 @@ struct ContentView: View {
                                 .contextMenu {
                                     Button { editingTaskDefinition = definition } label: {
                                         Label("編集", systemImage: "pencil")
+                                    }
+                                    if let shortcutName = definition.shortcutName {
+                                        Button {
+                                            TaskShortcutLauncher.run(name: shortcutName)
+                                        } label: {
+                                            Label("ショートカットを実行", systemImage: "bolt.circle")
+                                        }
                                     }
                                     Button {
                                         templateSaveName = definition.text
@@ -6079,6 +6164,13 @@ struct ContentView: View {
             editingTaskDefinition = card.definition
         } label: {
             Label("繰り返し設定", systemImage: "repeat")
+        }
+        if let shortcutName = card.definition.shortcutName {
+            Button {
+                TaskShortcutLauncher.run(name: shortcutName)
+            } label: {
+                Label("ショートカットを実行", systemImage: "bolt.circle")
+            }
         }
         Button {
             templateSaveName = card.definition.text
@@ -8199,6 +8291,7 @@ extension URL: @retroactive Identifiable { public var id: String { absoluteStrin
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("7.08", ["Live Activityの設定とタスクの操作を見直しました。"]),
         ("7.07", ["キャラクターの表示を見直しました。"]),
         ("7.06", ["背景キャラクターとDynamic Islandの表示を見直しました。"]),
         ("7.05", ["通知とLive Activityの表示を見直しました。"]),
