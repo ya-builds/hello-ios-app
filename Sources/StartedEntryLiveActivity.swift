@@ -58,7 +58,10 @@ enum StartedEntryLiveActivityActionHandler {
 
     /// Reconciles activities with the persisted started entries. Used
     /// after notification/Live Activity actions and on app foreground.
-    static func syncCurrentStored(
+    /// Nonisolated so synchronous callers (for example settings
+    /// binding setters) can request a sync; the work itself still
+    /// runs on the main actor.
+    nonisolated static func syncCurrentStored(
         displayContext: PomodoroLiveActivityDisplayContext? = nil
     ) {
         Task { @MainActor in
