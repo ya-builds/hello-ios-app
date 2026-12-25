@@ -891,8 +891,8 @@ struct RemainingLiveActivityLockContent: View {
                 HStack(spacing: 8) {
                     RemainingLiveActivityPomodoroButton(
                         state: state, interactive: interactive,
-                        previewShowsButton: previewShowsPomodoroButton,
-                        compactIcon: true)
+                        compactIcon: true,
+                        previewShowsButton: previewShowsPomodoroButton)
                     Spacer(minLength: 4)
                     character(size: 30)
                 }
@@ -911,8 +911,8 @@ struct RemainingLiveActivityLockContent: View {
                 HStack(spacing: 8) {
                     RemainingLiveActivityPomodoroButton(
                         state: state, interactive: interactive,
-                        previewShowsButton: previewShowsPomodoroButton,
-                        compactIcon: true)
+                        compactIcon: true,
+                        previewShowsButton: previewShowsPomodoroButton)
                     Spacer(minLength: 4)
                 }
             }

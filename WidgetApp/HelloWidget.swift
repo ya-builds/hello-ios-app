@@ -316,7 +316,7 @@ struct HelloWidgetActionIntent: AppIntent {
                         startedAt: entry.startedAt ?? now,
                         estimateMinutes: entry.estimateMinutes
                     ),
-                    enabled: PomodoroStore.loadSettings().startedEntryLiveActivityEnabled
+                    enabled: PomodoroStore.loadSettings().effectiveStartedEntryLiveActivityEnabled
                 )
             }
         } else if action == "done" || action == "skip" || action == "pause" {
@@ -384,7 +384,7 @@ struct HelloWidgetUndoIntent: AppIntent {
                     startedAt: startedAt,
                     estimateMinutes: feedback.entry.estimateMinutes
                 ),
-                enabled: PomodoroStore.loadSettings().startedEntryLiveActivityEnabled
+                enabled: PomodoroStore.loadSettings().effectiveStartedEntryLiveActivityEnabled
             )
         }
         await syncRemainingLiveActivity(now: now)

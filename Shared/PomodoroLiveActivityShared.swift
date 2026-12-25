@@ -378,9 +378,9 @@ actor PomodoroLiveActivityManager {
         lastAppliedStateUpdatedAt = state.updatedAt
         let activities = Activity<PomodoroLiveActivityAttributes>.activities
 
-        guard settings.pomodoroLiveActivityEnabled, state.phase != .idle else {
+        guard settings.effectivePomodoroLiveActivityEnabled, state.phase != .idle else {
             lastAppliedContent = nil
-            lastAppliedEnabled = settings.pomodoroLiveActivityEnabled
+            lastAppliedEnabled = settings.effectivePomodoroLiveActivityEnabled
             lastAppliedRelevanceScore = nil
             for activity in activities {
                 await activity.end(

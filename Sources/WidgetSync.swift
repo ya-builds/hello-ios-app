@@ -111,6 +111,8 @@ struct LiveActivitySettingsRows: View {
 
     var body: some View {
         Group {
+            Toggle("Live Activityを表示",
+                   isOn: binding(\.allLiveActivitiesEnabled))
             LiveActivityPreviewView(
                 settings: pomodoroSettings,
                 theme: theme,
@@ -120,13 +122,16 @@ struct LiveActivitySettingsRows: View {
                 previewEntries: previewEntries)
                 .listRowInsets(EdgeInsets(top: 8, leading: 12, bottom: 8, trailing: 12))
             Toggle("ポモドーロを表示", isOn: pomodoroLiveActivityBinding)
+                .disabled(!pomodoroSettings.allLiveActivitiesEnabled)
             Toggle("開始中のサイト／タスクを表示",
                    isOn: startedEntryLiveActivityBinding)
+                .disabled(!pomodoroSettings.allLiveActivitiesEnabled)
             Toggle("未完了タスクを表示", isOn: remainingLiveActivityBinding)
+                .disabled(!pomodoroSettings.allLiveActivitiesEnabled)
             Toggle("0件でも表示し続ける",
                    isOn: remainingKeepWhenZeroBinding)
                 .padding(.leading, 16)
-                .disabled(!pomodoroSettings.remainingLiveActivityEnabled)
+                .disabled(!pomodoroSettings.effectiveRemainingLiveActivityEnabled)
             Picker("表示するタスク",
                    selection: dynamicIslandBinding(
                        \.remainingTaskSelectionMode
@@ -138,7 +143,7 @@ struct LiveActivitySettingsRows: View {
             }
             .tint(.primary)
             .padding(.leading, 16)
-            .disabled(!pomodoroSettings.remainingLiveActivityEnabled)
+            .disabled(!pomodoroSettings.effectiveRemainingLiveActivityEnabled)
             if pomodoroSettings.remainingTaskSelectionMode == .near {
                 HStack(spacing: 6) {
                     Text("直近の範囲")
@@ -159,7 +164,7 @@ struct LiveActivitySettingsRows: View {
                         .labelsHidden()
                 }
                 .padding(.leading, 16)
-                .disabled(!pomodoroSettings.remainingLiveActivityEnabled)
+                .disabled(!pomodoroSettings.effectiveRemainingLiveActivityEnabled)
                 Picker("直近の優先",
                        selection: dynamicIslandBinding(
                            \.remainingNearPriority
@@ -171,7 +176,7 @@ struct LiveActivitySettingsRows: View {
                 }
                 .tint(.primary)
                 .padding(.leading, 16)
-                .disabled(!pomodoroSettings.remainingLiveActivityEnabled)
+                .disabled(!pomodoroSettings.effectiveRemainingLiveActivityEnabled)
                 Picker("直近がないとき",
                        selection: binding(
                            \.remainingNearFallbackToFirst
@@ -181,7 +186,7 @@ struct LiveActivitySettingsRows: View {
                 }
                 .tint(.primary)
                 .padding(.leading, 16)
-                .disabled(!pomodoroSettings.remainingLiveActivityEnabled)
+                .disabled(!pomodoroSettings.effectiveRemainingLiveActivityEnabled)
                 Text("開始時刻か期限が範囲内（過ぎたものも含む）のタスクを、近い順に出します。開始中のタスクは別の表示に出るため、件数にも入りません。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
@@ -203,8 +208,10 @@ struct LiveActivitySettingsRows: View {
                     .tag(DynamicIslandPriorityMode.remainingTasks)
             }
             .tint(.primary)
+            .disabled(!pomodoroSettings.allLiveActivitiesEnabled)
             Toggle("タスク名を表示",
                    isOn: binding(\.liveActivityShowsTaskNames))
+                .disabled(!pomodoroSettings.allLiveActivitiesEnabled)
             Picker("ポモドーロ",
                    selection: dynamicIslandBinding(
                        \.pomodoroDynamicIslandDisplay
@@ -217,7 +224,7 @@ struct LiveActivitySettingsRows: View {
                     .tag(PomodoroDynamicIslandDisplay.phaseAndTime)
             }
             .tint(.primary)
-            .disabled(!pomodoroSettings.pomodoroLiveActivityEnabled)
+            .disabled(!pomodoroSettings.effectivePomodoroLiveActivityEnabled)
             Picker("開始中のサイト／タスク",
                    selection: dynamicIslandBinding(
                        \.startedEntryDynamicIslandDisplay
@@ -230,7 +237,7 @@ struct LiveActivitySettingsRows: View {
                     .tag(StartedEntryDynamicIslandDisplay.characterAndTime)
             }
             .tint(.primary)
-            .disabled(!pomodoroSettings.startedEntryLiveActivityEnabled)
+            .disabled(!pomodoroSettings.effectiveStartedEntryLiveActivityEnabled)
             Picker("未完了タスク",
                    selection: dynamicIslandBinding(
                        \.remainingDynamicIslandDisplay
@@ -243,7 +250,7 @@ struct LiveActivitySettingsRows: View {
                     .tag(RemainingDynamicIslandDisplay.characterAndCount)
             }
             .tint(.primary)
-            .disabled(!pomodoroSettings.remainingLiveActivityEnabled)
+            .disabled(!pomodoroSettings.effectiveRemainingLiveActivityEnabled)
             Text("ロック画面とDynamic Islandに表示します。未完了タスクはタグにかかわらず全件表示し、サイトは含みません。タスク名を隠すと「タスク1」のような表示になりますが、ボタンはそのまま使えます。")
                 .font(.caption)
                 .foregroundStyle(.secondary)
@@ -804,7 +811,7 @@ struct LiveActivityPreviewView: View {
 
     private var pomodoroPreview: some View {
         previewBlock(title: "ポモドーロ",
-                     enabled: settings.pomodoroLiveActivityEnabled) {
+                     enabled: settings.effectivePomodoroLiveActivityEnabled) {
             lockPreview(backgroundHex: pomodoroState.backgroundHex) {
                 PomodoroLiveActivityLockContent(state: pomodoroState,
                                                 interactive: false)
@@ -817,7 +824,7 @@ struct LiveActivityPreviewView: View {
 
     private var startedPreview: some View {
         previewBlock(title: "開始中のサイト／タスク",
-                     enabled: settings.startedEntryLiveActivityEnabled) {
+                     enabled: settings.effectiveStartedEntryLiveActivityEnabled) {
             lockPreview(backgroundHex: startedState.backgroundHex) {
                 StartedEntryLiveActivityLockContent(
                     state: startedState, entryID: "task-preview",
@@ -832,7 +839,7 @@ struct LiveActivityPreviewView: View {
 
     private var remainingPreview: some View {
         previewBlock(title: "未完了タスク",
-                     enabled: settings.remainingLiveActivityEnabled) {
+                     enabled: settings.effectiveRemainingLiveActivityEnabled) {
             lockPreview(backgroundHex: remainingState.backgroundHex) {
                 RemainingLiveActivityLockContent(
                     state: remainingState, interactive: false,

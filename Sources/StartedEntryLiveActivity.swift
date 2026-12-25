@@ -71,7 +71,7 @@ enum StartedEntryLiveActivityActionHandler {
         let settings = PomodoroStore.loadSettings()
         await StartedEntryLiveActivityManager.syncAndWait(
             items: startedItems(linkStore: linkStore, taskStore: taskStore),
-            enabled: settings.startedEntryLiveActivityEnabled,
+            enabled: settings.effectiveStartedEntryLiveActivityEnabled,
             displayContext: displayContext
         )
         let remaining = remainingSummary(taskStore: taskStore)

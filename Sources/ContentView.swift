@@ -3456,7 +3456,7 @@ struct ContentView: View {
                 linkStore: store,
                 taskStore: taskStore
             ),
-            enabled: PomodoroStore.loadSettings().startedEntryLiveActivityEnabled,
+            enabled: PomodoroStore.loadSettings().effectiveStartedEntryLiveActivityEnabled,
             displayContext: liveActivityContext
         )
         let remaining = StartedEntryLiveActivityActionHandler.remainingSummary(
