@@ -2586,13 +2586,6 @@ struct StandByWidget: Widget {
 /// Wraps content in a deep link when a destination exists, and
 /// leaves it plain otherwise (sites, counts with no task).
 ///
-/// `fixedWidth` is for the compact / minimal Dynamic Island
-/// regions: a plain `Link` accepts the island's full width
-/// proposal, so the island stayed wide even when the shown name
-/// was one character. Pinning the label to its measured width
-/// lets the island follow the actual content again. Expanded
-/// regions keep the flexible layout.
-///
 /// In the compact regions only the leading side is linked, and
 /// only when it actually shows something: wrapping an empty
 /// side in a `Link` makes the system keep a blank region for
@@ -2605,17 +2598,14 @@ struct StandByWidget: Widget {
 @ViewBuilder
 func destinationLink<Content: View>(
     url: URL?,
-    fixedWidth: Bool = false,
     @ViewBuilder content: () -> Content
 ) -> some View {
+    // Width is left to the system, including in the compact
+    // and minimal Dynamic Island regions.
     if let url {
-        Link(destination: url) {
-            content()
-                .fixedSize(horizontal: fixedWidth, vertical: false)
-        }
+        Link(destination: url) { content() }
     } else {
         content()
-            .fixedSize(horizontal: fixedWidth, vertical: false)
     }
 }
 
@@ -2650,13 +2640,11 @@ struct PomodoroLiveActivity: Widget {
                 DynamicIslandExpandedRegion(.bottom) { pieces.expandedBottom }
             } compactLeading: {
                 destinationLink(
-                    url: pieces.compactLeadingIsEmpty ? nil : url,
-                    fixedWidth: true) { pieces.compactLeading }
+                    url: pieces.compactLeadingIsEmpty ? nil : url) { pieces.compactLeading }
             } compactTrailing: {
                 pieces.compactTrailing
-                    .fixedSize(horizontal: true, vertical: false)
             } minimal: {
-                destinationLink(url: url, fixedWidth: true) { pieces.minimal }
+                destinationLink(url: url) { pieces.minimal }
             }
             .keylineTint(Color(hex: context.state.accentHex))
         }
@@ -2701,13 +2689,11 @@ struct StartedEntryLiveActivity: Widget {
                 DynamicIslandExpandedRegion(.bottom) { pieces.expandedBottom }
             } compactLeading: {
                 destinationLink(
-                    url: pieces.compactLeadingIsEmpty ? nil : url,
-                    fixedWidth: true) { pieces.compactLeading }
+                    url: pieces.compactLeadingIsEmpty ? nil : url) { pieces.compactLeading }
             } compactTrailing: {
                 pieces.compactTrailing
-                    .fixedSize(horizontal: true, vertical: false)
             } minimal: {
-                destinationLink(url: url, fixedWidth: true) { pieces.minimal }
+                destinationLink(url: url) { pieces.minimal }
             }
             .keylineTint(Color(hex: context.state.accentHex))
         }
@@ -2743,13 +2729,11 @@ struct RemainingLiveActivity: Widget {
                 DynamicIslandExpandedRegion(.bottom) { pieces.expandedBottom }
             } compactLeading: {
                 destinationLink(
-                    url: pieces.compactLeadingIsEmpty ? nil : url,
-                    fixedWidth: true) { pieces.compactLeading }
+                    url: pieces.compactLeadingIsEmpty ? nil : url) { pieces.compactLeading }
             } compactTrailing: {
                 pieces.compactTrailing
-                    .fixedSize(horizontal: true, vertical: false)
             } minimal: {
-                destinationLink(url: url, fixedWidth: true) { pieces.minimal }
+                destinationLink(url: url) { pieces.minimal }
             }
             .keylineTint(Color(hex: context.state.accentHex))
         }

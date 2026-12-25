@@ -22,25 +22,10 @@ func dynamicIslandName(_ title: String, limit: Int) -> String {
     return String(title.prefix(limit)) + "…"
 }
 
-/// Measured width of compact Dynamic Island text. Giving the
-/// compact leading/trailing views this explicit width (instead
-/// of leaving their size to the island's proposal) is what makes
-/// the island actually narrow when the shown name is short;
-/// with only `fixedSize` the island kept the wide layout even
-/// for a one-character name.
-func dynamicIslandTextWidth(_ text: String,
-                            textStyle: UIFont.TextStyle,
-                            weight: UIFont.Weight) -> CGFloat {
-    let base = UIFont.preferredFont(forTextStyle: textStyle)
-    let font = UIFont.systemFont(ofSize: base.pointSize, weight: weight)
-    let width = (text as NSString)
-        .size(withAttributes: [.font: font]).width
-    return ceil(width) + 2
-}
-
-/// Compact Dynamic Island name at its measured width, shared by
-/// the started-entry and remaining-tasks islands so both narrow
-/// the same way when the name is short.
+/// Compact Dynamic Island name, shared by the started-entry
+/// and remaining-tasks islands. Width is left to the system:
+/// no fixed or measured width is specified, only the
+/// user-chosen character count cuts the name.
 struct DynamicIslandCompactName: View {
     let text: String
     var color: Color = .white
@@ -50,24 +35,14 @@ struct DynamicIslandCompactName: View {
             .font(.footnote.weight(.semibold))
             .foregroundStyle(color)
             .lineLimit(1)
-            .fixedSize(horizontal: true, vertical: false)
-            .frame(width: dynamicIslandTextWidth(
-                text, textStyle: .footnote, weight: .semibold),
-                   alignment: .leading)
     }
 }
 
 /// Compact Dynamic Island leading side, shared by the
 /// started-entry and remaining-tasks islands: the combinable
-/// icon, character and name items, each at a fixed width, with
-/// the whole row framed at the sum of those widths.
-///
-/// The explicit total matters. An `HStack` of an SF Symbol, the
-/// drawn character (a `ZStack` of flexible shapes) and the name
-/// accepted the island's full width proposal, so the island
-/// stayed wide even when the name was cut to one character;
-/// name-only narrowed correctly. Pinning every item and the
-/// row itself makes the island follow the name length again.
+/// icon, character and name items. Width is left to the
+/// system; the name length follows the character-count
+/// setting only.
 struct DynamicIslandCompactLeading: View {
     /// SF Symbol for the icon item, nil when it is off.
     var iconSystemName: String? = nil
@@ -79,49 +54,20 @@ struct DynamicIslandCompactLeading: View {
     var name: String? = nil
     var nameColor: Color = .white
 
-    static let iconWidth: CGFloat = 20
-    static let characterWidth: CGFloat = 27
-    static let itemSpacing: CGFloat = 4
-    static let itemHeight: CGFloat = 27
-
-    private var nameWidth: CGFloat {
-        guard let name else { return 0 }
-        return dynamicIslandTextWidth(
-            name, textStyle: .footnote, weight: .semibold)
-    }
-
-    private var totalWidth: CGFloat {
-        var widths: [CGFloat] = []
-        if iconSystemName != nil { widths.append(Self.iconWidth) }
-        if character != nil { widths.append(Self.characterWidth) }
-        if name != nil { widths.append(nameWidth) }
-        guard !widths.isEmpty else { return 0 }
-        return widths.reduce(0, +)
-            + Self.itemSpacing * CGFloat(widths.count - 1)
-    }
-
     var body: some View {
-        HStack(spacing: Self.itemSpacing) {
+        HStack(spacing: 4) {
             if let iconSystemName {
                 Image(systemName: iconSystemName)
                     .font(.subheadline.weight(.bold))
                     .foregroundStyle(iconColor)
-                    .frame(width: Self.iconWidth,
-                           height: Self.itemHeight)
             }
             if let character {
                 character
-                    .frame(width: Self.characterWidth,
-                           height: Self.itemHeight)
-                    .clipped()
             }
             if let name {
                 DynamicIslandCompactName(text: name, color: nameColor)
             }
         }
-        .frame(width: totalWidth, height: Self.itemHeight,
-               alignment: .leading)
-        .fixedSize(horizontal: true, vertical: false)
     }
 }
 
@@ -568,11 +514,6 @@ struct PomodoroDynamicIslandPieces {
             Text(state.effectivePhase(isStale: isStale).label)
                 .font(.subheadline.weight(.semibold))
                 .lineLimit(1)
-                .fixedSize(horizontal: true, vertical: false)
-                .frame(width: dynamicIslandTextWidth(
-                    state.effectivePhase(isStale: isStale).label,
-                    textStyle: .subheadline, weight: .semibold),
-                       alignment: .leading)
         case .iconOnly:
             if state.appLockDisplay == .hide {
                 Image(systemName: "lock.fill")
@@ -590,11 +531,9 @@ struct PomodoroDynamicIslandPieces {
         } else if state.appLockDisplay == .hide {
             Image(systemName: "lock.fill")
                 .font(.subheadline.weight(.bold))
-                .frame(width: 52)
         } else {
             PomodoroLiveActivityTimer(state: state, isStale: isStale)
                 .font(.subheadline.monospacedDigit().weight(.bold))
-                .frame(width: 52)
         }
     }
 
@@ -1092,29 +1031,20 @@ struct StartedEntryDynamicIslandPieces {
             if state.appLockDisplay == .hide {
                 Image(systemName: "lock.fill")
                     .font(.subheadline.weight(.bold))
-                    .frame(width: DynamicIslandCompactLeading.iconWidth)
-                    .fixedSize(horizontal: true, vertical: false)
             } else {
                 Text(compactCountText)
                     .font(.subheadline.monospacedDigit().weight(.bold))
                     .foregroundStyle(overdueColor ?? .white)
                     .lineLimit(1)
-                    .fixedSize(horizontal: true, vertical: false)
-                    .frame(width: dynamicIslandTextWidth(
-                        compactCountText,
-                        textStyle: .subheadline, weight: .bold),
-                           alignment: .trailing)
             }
         case .time:
             if state.appLockDisplay == .hide {
                 Image(systemName: "lock.fill")
                     .font(.subheadline.weight(.bold))
-                    .frame(width: 52)
             } else {
                 StartedEntryLiveActivityTimer(state: state, isStale: isStale)
                     .font(.subheadline.monospacedDigit().weight(.bold))
                     .foregroundStyle(overdueColor ?? .white)
-                    .frame(width: 52)
             }
         }
     }
@@ -1855,18 +1785,11 @@ struct RemainingDynamicIslandPieces {
         } else if state.appLockDisplay == .hide {
             Image(systemName: "lock.fill")
                 .font(.subheadline.weight(.bold))
-                .frame(width: DynamicIslandCompactLeading.iconWidth)
-                .fixedSize(horizontal: true, vertical: false)
         } else {
             Text(state.compactCountText)
                 .font(.subheadline.monospacedDigit().weight(.bold))
                 .foregroundStyle(overdueColor ?? .white)
                 .lineLimit(1)
-                .fixedSize(horizontal: true, vertical: false)
-                .frame(width: dynamicIslandTextWidth(
-                    state.compactCountText,
-                    textStyle: .subheadline, weight: .bold),
-                       alignment: .trailing)
         }
     }
 
