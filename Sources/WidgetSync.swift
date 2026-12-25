@@ -300,6 +300,17 @@ struct LiveActivitySettingsRows: View {
             }
             .tint(.primary)
             .disabled(!pomodoroSettings.effectiveRemainingLiveActivityEnabled)
+            Picker("超過の色",
+                   selection: dynamicIslandBinding(
+                       \.remainingOverdueColor
+                   )) {
+                Text("薄い赤").tag(RemainingOverdueColor.lightRed)
+                Text("赤").tag(RemainingOverdueColor.red)
+                Text("オレンジ").tag(RemainingOverdueColor.orange)
+                Text("色なし").tag(RemainingOverdueColor.none)
+            }
+            .tint(.primary)
+            .disabled(!pomodoroSettings.effectiveRemainingLiveActivityEnabled)
             if pomodoroSettings.remainingDynamicIslandLeadingItems.isEmpty
                 && pomodoroSettings.remainingCountDisplay == .none {
                 Text("Dynamic Islandには出ません（ロック画面だけに出ます）")
@@ -1135,7 +1146,8 @@ struct LiveActivityPreviewView: View {
             lockTextSizeRaw: settings.remainingLockTextSize.rawValue,
             lockButtonSizeRaw: settings.remainingLockButtonSize.rawValue,
             lockCharacterSizeRaw:
-                settings.remainingLockCharacterSize.rawValue)
+                settings.remainingLockCharacterSize.rawValue,
+            overdueColorRaw: settings.remainingOverdueColor.rawValue)
     }
 
     // MARK: Layout

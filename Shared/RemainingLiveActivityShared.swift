@@ -236,6 +236,10 @@ struct RemainingLiveActivityAttributes: ActivityAttributes {
         var lockTextSizeRaw: String? = nil
         var lockButtonSizeRaw: String? = nil
         var lockCharacterSizeRaw: String? = nil
+        /// Compact Dynamic Island overdue color. Optional so
+        /// activities started by an older version decode; absent
+        /// means the light-red default.
+        var overdueColorRaw: String? = nil
 
         var lockRows: Int { min(max(lockRowCount ?? 3, 1), 5) }
 
@@ -252,6 +256,11 @@ struct RemainingLiveActivityAttributes: ActivityAttributes {
         var lockCharacterSize: RemainingLockCharacterSize {
             RemainingLockCharacterSize(
                 rawValue: lockCharacterSizeRaw ?? "") ?? .standard
+        }
+
+        var overdueColor: RemainingOverdueColor {
+            RemainingOverdueColor(rawValue: overdueColorRaw ?? "")
+                ?? .lightRed
         }
 
         var selectionMode: RemainingTaskSelectionMode {
@@ -500,7 +509,8 @@ actor RemainingLiveActivityManager {
             lockTextSizeRaw: settings.remainingLockTextSize.rawValue,
             lockButtonSizeRaw: settings.remainingLockButtonSize.rawValue,
             lockCharacterSizeRaw:
-                settings.remainingLockCharacterSize.rawValue
+                settings.remainingLockCharacterSize.rawValue,
+            overdueColorRaw: settings.remainingOverdueColor.rawValue
         )
         let relevanceScore = LiveActivityDynamicIslandPriority
             .remainingScore(mode: settings.dynamicIslandPriorityMode)

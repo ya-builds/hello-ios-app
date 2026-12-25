@@ -1085,7 +1085,8 @@ struct RemainingDynamicIslandPieces {
     var previewShowsPomodoroButton: Bool? = nil
 
     /// Any shown task past its start time or deadline. The
-    /// compact and minimal items turn bright red then, so the
+    /// compact and minimal items then take the chosen overdue
+    /// color (light red by default, or no change), so the
     /// overdue state reads at a glance whichever combination
     /// of items is shown. The character keeps its own colors,
     /// and the lock-hidden presentation is unchanged.
@@ -1094,9 +1095,16 @@ struct RemainingDynamicIslandPieces {
             && state.displayTasks.contains { $0.isOverdue() }
     }
 
+    /// The overdue color to apply, or nil to keep the usual
+    /// colors (not overdue, or 色なし chosen).
+    private var overdueColor: Color? {
+        guard hasOverdueTask, let hex = state.overdueColor.hex
+        else { return nil }
+        return Color(hex: hex)
+    }
+
     private var itemColor: Color {
-        hasOverdueTask ? Color(hex: "FF453A")
-            : Color(hex: state.accentHex)
+        overdueColor ?? Color(hex: state.accentHex)
     }
 
     @ViewBuilder
@@ -1181,8 +1189,7 @@ struct RemainingDynamicIslandPieces {
                     Text(dynamicIslandName(state.compactLeadingTitle,
                                            limit: state.nameCharacterLimit))
                         .font(.footnote.weight(.semibold))
-                        .foregroundStyle(hasOverdueTask
-                                         ? Color(hex: "FF453A") : .white)
+                        .foregroundStyle(overdueColor ?? .white)
                         .lineLimit(1)
                         .fixedSize(horizontal: true, vertical: false)
                 }
@@ -1204,8 +1211,7 @@ struct RemainingDynamicIslandPieces {
         } else {
             Text(state.compactCountText)
                 .font(.subheadline.monospacedDigit().weight(.bold))
-                .foregroundStyle(hasOverdueTask
-                                 ? Color(hex: "FF453A") : .white)
+                .foregroundStyle(overdueColor ?? .white)
                 .lineLimit(1)
                 .minimumScaleFactor(0.7)
         }

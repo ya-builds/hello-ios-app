@@ -83,6 +83,27 @@ enum RemainingLockCharacterSize: String, Codable, Equatable, CaseIterable {
     case large
 }
 
+/// Color of the shown compact Dynamic Island items (paw icon,
+/// task name, count, and the minimal icon/count) while a shown
+/// remaining task is overdue. `none` keeps the usual colors.
+/// The Lock Screen / expanded 超過 badge is unaffected.
+enum RemainingOverdueColor: String, Codable, Equatable, CaseIterable {
+    case lightRed
+    case red
+    case orange
+    case none
+
+    /// Hex for the colored choices; nil for 色なし.
+    var hex: String? {
+        switch self {
+        case .lightRed: return "FF9E99"
+        case .red: return "FF453A"
+        case .orange: return "FF9F0A"
+        case .none: return nil
+        }
+    }
+}
+
 /// What the left side of the compact Dynamic Island shows for
 /// the remaining-task activity; the right side is the count
 /// (`RemainingCountDisplay`). Each item is an independent
@@ -241,6 +262,10 @@ struct PomodoroSettings: Codable, Equatable {
     var remainingLockTextSize: RemainingLockTextSize = .standard
     var remainingLockButtonSize: RemainingLockButtonSize = .standard
     var remainingLockCharacterSize: RemainingLockCharacterSize = .standard
+    /// Compact Dynamic Island color while a shown task is
+    /// overdue. Defaults to a light red, softer than the bright
+    /// red used before this setting existed.
+    var remainingOverdueColor: RemainingOverdueColor = .lightRed
     /// Used only to reconcile the local and App Group copies when
     /// sharing becomes available again. Optional for older backups.
     var updatedAt: Date? = nil
@@ -276,6 +301,7 @@ struct PomodoroSettings: Codable, Equatable {
         remainingLockTextSize: RemainingLockTextSize = .standard,
         remainingLockButtonSize: RemainingLockButtonSize = .standard,
         remainingLockCharacterSize: RemainingLockCharacterSize = .standard,
+        remainingOverdueColor: RemainingOverdueColor = .lightRed,
         updatedAt: Date? = nil
     ) {
         self.focusMinutes = focusMinutes
@@ -309,6 +335,7 @@ struct PomodoroSettings: Codable, Equatable {
         self.remainingLockTextSize = remainingLockTextSize
         self.remainingLockButtonSize = remainingLockButtonSize
         self.remainingLockCharacterSize = remainingLockCharacterSize
+        self.remainingOverdueColor = remainingOverdueColor
         self.updatedAt = updatedAt
     }
 
@@ -347,6 +374,7 @@ struct PomodoroSettings: Codable, Equatable {
         case remainingLockTextSize
         case remainingLockButtonSize
         case remainingLockCharacterSize
+        case remainingOverdueColor
         case updatedAt
     }
 
@@ -476,6 +504,10 @@ struct PomodoroSettings: Codable, Equatable {
         remainingLockCharacterSize = try container.decodeIfPresent(
             String.self, forKey: .remainingLockCharacterSize
         ).flatMap(RemainingLockCharacterSize.init(rawValue:)) ?? .standard
+        // Absent in older settings/backups: light red.
+        remainingOverdueColor = try container.decodeIfPresent(
+            String.self, forKey: .remainingOverdueColor
+        ).flatMap(RemainingOverdueColor.init(rawValue:)) ?? .lightRed
         updatedAt = try container.decodeIfPresent(Date.self, forKey: .updatedAt)
     }
 
@@ -587,6 +619,10 @@ struct PomodoroSettings: Codable, Equatable {
             remainingLockCharacterSize,
             forKey: .remainingLockCharacterSize
         )
+        try container.encode(
+            remainingOverdueColor,
+            forKey: .remainingOverdueColor
+        )
         try container.encodeIfPresent(updatedAt, forKey: .updatedAt)
     }
 
@@ -666,6 +702,7 @@ struct PomodoroSettings: Codable, Equatable {
             remainingLockTextSize: remainingLockTextSize,
             remainingLockButtonSize: remainingLockButtonSize,
             remainingLockCharacterSize: remainingLockCharacterSize,
+            remainingOverdueColor: remainingOverdueColor,
             updatedAt: updatedAt
         )
     }

@@ -5318,21 +5318,28 @@ struct ContentView: View {
         let taskTargets = badgeTargetTaskCards
         let allDone = isAllBadgeTargetsDone
         let sleeping = allDone || ((!targets.isEmpty || !taskTargets.isEmpty) && targets.allSatisfy(\.isSkippedToday) && taskTargets.allSatisfy(\.isSkipped))
-        return VStack {
-            Spacer()
-            HStack {
-                Spacer()
-                CharacterPortrait(themeColor: themeColor, happy: allDone, accessory: bearAccessory, scarfColor: bearScarfColor, sleeping: sleeping, character: characterRaw, size: characterDisplayModeRaw == "small" ? 180 : 280)
-                    .offset(y: bearBounce ? -10 : 0)
-                    .animation(.spring(response: 0.28, dampingFraction: 0.45), value: bearBounce)
-                    .opacity(roomBackgroundModeRaw == "light" ? 0.92 : 1)
-            }
+        // Pin the placement to the bottom-trailing corner with an
+        // explicit full-size frame. A Spacer-based stack inside the
+        // background ZStack takes its size from its siblings, so a
+        // sibling layout change (refresh, theme, decorations) could
+        // shrink the stack and drag the character across the screen,
+        // with the sway/bounce animations amplifying the move.
+        return CharacterPortrait(themeColor: themeColor, happy: allDone, accessory: bearAccessory, scarfColor: bearScarfColor, sleeping: sleeping, character: characterRaw, size: characterDisplayModeRaw == "small" ? 180 : 280)
+            .offset(y: bearBounce ? -10 : 0)
+            .animation(.spring(response: 0.28, dampingFraction: 0.45), value: bearBounce)
+            .opacity(roomBackgroundModeRaw == "light" ? 0.92 : 1)
             .padding(.trailing, 28)
             .padding(.bottom, 64)
-        }
-        .ignoresSafeArea()
-        .allowsHitTesting(false)
-        .accessibilityHidden(true)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
+            .transaction(value: sleeping) { transaction in
+                transaction.animation = nil
+            }
+            .transaction(value: characterDisplayModeRaw) { transaction in
+                transaction.animation = nil
+            }
+            .ignoresSafeArea()
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
     }
 
     private var bearProgressBar: some View {
@@ -8192,6 +8199,7 @@ extension URL: @retroactive Identifiable { public var id: String { absoluteStrin
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("7.06", ["背景キャラクターとDynamic Islandの表示を見直しました。"]),
         ("7.05", ["通知とLive Activityの表示を見直しました。"]),
         ("7.04", ["Live ActivityとDynamic Islandの表示を見直しました。"]),
         ("7.03", ["Live ActivityとDynamic Islandの設定を見直しました。"]),
@@ -8813,7 +8821,6 @@ struct CharacterPortrait: View {
     var character: String = "bear"
     var size: CGFloat = 118
     private var month: Int { Calendar.current.component(.month, from: Date()) }
-    @State private var sway = false
     @Environment(\.colorScheme) private var colorScheme
     private var dark: Bool { colorScheme == .dark }
     var body: some View {
@@ -8839,11 +8846,20 @@ struct CharacterPortrait: View {
                     .shadow(color: Color.brown.opacity(0.25), radius: 5, y: 3)
             }
             }
-            .rotationEffect(.degrees(sleeping ? -20 : (sway ? 2 : -2)), anchor: .bottom)
             .scaleEffect(x: sleeping ? 1.08 : 1, y: sleeping ? 0.86 : 1, anchor: .bottom)
             .offset(y: sleeping ? size * 0.10 : 0)
-            .animation(.easeInOut(duration: 1.6).repeatForever(autoreverses: true), value: sway)
-            .onAppear { sway = true }
+            // Sway only the rotation (±2 degrees, 1.6s each way, as
+            // before). A repeatForever .animation modifier on the
+            // whole portrait also animates later layout changes
+            // (position/size from the parent), which made the
+            // character fly across the screen on refreshes.
+            // phaseAnimator animates just the angle in this closure;
+            // sleeping pose changes apply without animation.
+            .phaseAnimator([-2.0, 2.0]) { content, angle in
+                content.rotationEffect(.degrees(sleeping ? -20 : angle), anchor: .bottom)
+            } animation: { _ in
+                .easeInOut(duration: 1.6)
+            }
             accessoryBadge
             if happy {
                 Image(systemName: "heart.fill").font(.system(size: 18)).foregroundStyle(.pink)
