@@ -282,7 +282,7 @@ struct HelloWidgetActionIntent: AppIntent {
         let actionID = UUID()
         PhoneWidgetStore.enqueueAction(
             PhoneWidgetAction(id: actionID, entryID: entryID, action: action,
-                              logicalDay: logicalDay, createdAt: now)
+                              createdAt: now)
         )
         // Done/skip leaves a message with an undo button in the
         // row's place for about ten seconds (home-screen widget).

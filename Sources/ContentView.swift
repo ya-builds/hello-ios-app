@@ -187,10 +187,11 @@ enum CheckValidatorStore {
         }
     }
 
-    static func check(itemID: UUID, url: URL) async -> CheckFetchKind {
+    static func check(itemID: UUID, url: URL, mode: UpdateMode = .screen) async -> CheckFetchKind {
+        let timeout = TimeInterval(TimeoutSettingsStore.parameters(for: mode).updateCheckSeconds)
         let stored = load()[itemID.uuidString]
         let validator = (stored?.url == url.absoluteString) ? stored : nil
-        guard let http = await conditionalCheck(url: url, validator: validator, includeETag: true) else { return .fresh }
+        guard let http = await conditionalCheck(url: url, validator: validator, includeETag: true, timeout: timeout) else { return .fresh }
         if http.statusCode == 304 {
             // Explicitly unchanged. Refresh the stored validator if the
             // response carries newer header values.
@@ -201,7 +202,7 @@ enum CheckValidatorStore {
         // between edge copies, so If-None-Match can miss even when the
         // page is unchanged. Retry once with Last-Modified only.
         if validator?.etag != nil, validator?.lastModified != nil,
-           let retry = await conditionalCheck(url: url, validator: validator, includeETag: false) {
+           let retry = await conditionalCheck(url: url, validator: validator, includeETag: false, timeout: timeout) {
             if retry.statusCode == 304 {
                 update(itemID: itemID, url: url, http: retry, keepExistingIfNoHeaders: true)
                 return .cache
@@ -213,17 +214,17 @@ enum CheckValidatorStore {
         return .fresh
     }
 
-    private static func conditionalCheck(url: URL, validator: Record?, includeETag: Bool) async -> HTTPURLResponse? {
-        var response = await conditionalRequest(url: url, method: "HEAD", validator: validator, includeETag: includeETag)
+    private static func conditionalCheck(url: URL, validator: Record?, includeETag: Bool, timeout: TimeInterval) async -> HTTPURLResponse? {
+        var response = await conditionalRequest(url: url, method: "HEAD", validator: validator, includeETag: includeETag, timeout: timeout)
         if response?.statusCode == 405 || response?.statusCode == 501 {
             // Some servers refuse HEAD; fall back to a conditional GET.
-            response = await conditionalRequest(url: url, method: "GET", validator: validator, includeETag: includeETag)
+            response = await conditionalRequest(url: url, method: "GET", validator: validator, includeETag: includeETag, timeout: timeout)
         }
         return response
     }
 
-    private static func conditionalRequest(url: URL, method: String, validator: Record?, includeETag: Bool) async -> HTTPURLResponse? {
-        var request = URLRequest(url: url, timeoutInterval: 10)
+    private static func conditionalRequest(url: URL, method: String, validator: Record?, includeETag: Bool, timeout: TimeInterval) async -> HTTPURLResponse? {
+        var request = URLRequest(url: url, timeoutInterval: timeout)
         request.httpMethod = method
         request.cachePolicy = .reloadIgnoringLocalCacheData
         if includeETag, let etag = validator?.etag {
@@ -941,6 +942,9 @@ struct BehaviorBackup: Codable {
     /// Weather tasks (umbrella). Optional so older backups
     /// still decode; missing means the feature is off.
     var weather: WeatherTaskState? = nil
+    /// Timeout table (screen / batch). Optional so older backups
+    /// still decode; missing means the initial values.
+    var timeouts: TimeoutSettings? = nil
 }
 
 struct TaskBackup: Codable {
@@ -1215,6 +1219,7 @@ struct ContentView: View {
     /// Which behavior-settings heading is open (nil = all closed).
     @State private var expandedBehaviorSection: String?
     @State private var pendingHealthSettingsExpansion = false
+    @State private var pendingBehaviorSettingsExpansion: String?
     @AppStorage("pocketLink.displayMode") private var displayModeRaw = DisplayMode.list.rawValue
     @State private var searchText = ""
     @FocusState private var searchFocused: Bool
@@ -1429,9 +1434,17 @@ struct ContentView: View {
     @State private var stopCheckItem: LinkItem?
     @State private var checkBatchItems: [LinkItem] = []
     @State private var checkBatchPrefetchStarted = false
+    /// Batch targets not started yet (並列数) and the batch's
+    /// overall deadline (更新全体の制限).
+    @State private var checkBatchQueue: [LinkItem] = []
+    @State private var checkBatchDeadline: Date?
+    @State private var checkBatchGeneration = 0
     @State private var stoppedCheckIDs: Set<UUID> = []
     @State private var showingTodayRemainingOnly = false
     @State private var showingPomodoro = false
+    @State private var showingTimeouts = false
+    @State private var showingAppGroupWarning = false
+    @State private var didCheckAppGroup = false
     @State private var expandedFutureTasks = false
     @State private var dailyNoteEditorTarget: DailyNoteEditorTarget?
 
@@ -1906,6 +1919,7 @@ struct ContentView: View {
                 checkHealthSteps()
                 checkWeatherTasks()
                 publishWidgetSnapshot()
+                if !appLockGate.isLocked { checkAppGroupAtLaunch() }
             }
             .onOpenURL { url in openWidgetURL(url) }
             .onReceive(NotificationCenter.default.publisher(for: Notification.Name("pocketLink.openPendingLink"))) { _ in if !appLockGate.isLocked { openPendingLinkIfNeeded() } }
@@ -1983,12 +1997,11 @@ struct ContentView: View {
             .onChange(of: store.items) { _, newItems in
                 publishShareSiteCatalog()
                 reconcilePoints()
-                updateBadge()
                 saveTodayRecord()
                 checkCompletionToast()
                 handleDoneReward(newItems: newItems)
                 refreshUnlockNotice()
-                refreshNotifications()
+                cardDidChange()
             }
             .onChange(of: store.categories) { _, _ in
                 publishShareSiteCatalog()
@@ -2005,18 +2018,16 @@ struct ContentView: View {
             .onChange(of: themeColorRaw) { _, _ in publishWidgetSnapshot(); refreshNotifications() }
             .onChange(of: bearAccessory) { _, _ in publishWidgetSnapshot(); refreshNotifications() }
             .onChange(of: taskStore.definitions) { _, _ in
-                updateBadge()
                 saveTodayRecord()
                 checkCompletionToast()
-                refreshNotifications()
+                cardDidChange()
             }
             .onChange(of: taskStore.occurrences) { _, newOccurrences in
                 reconcilePoints()
-                updateBadge()
                 saveTodayRecord()
                 checkCompletionToast()
                 handleTaskDoneReward(newOccurrences: newOccurrences)
-                refreshNotifications()
+                cardDidChange()
             }
             .onChange(of: taskStore.dayBoundaryMinutes) { _, _ in
                 lastLogicalDay = DayBoundary.logicalDay(for: Date())
@@ -2295,7 +2306,9 @@ struct ContentView: View {
                 .preferredColorScheme(appearanceColorScheme)
         }
         .sheet(item: $editingItem) { item in
-            LinkEditView(item: item, categories: normalCategories) { store.upsert($0) }
+            LinkEditView(item: item, categories: normalCategories,
+                         onSave: { store.upsert($0) },
+                         onCardChanged: { cardDidChange() })
                 .id(item.id)
                 .preferredColorScheme(appearanceColorScheme)
         }
@@ -2471,6 +2484,16 @@ struct ContentView: View {
             }
         } message: {
             Text("タグ・繰り返し・開始時刻・目安時間・メモ・写真を保存します。")
+        }
+        .alert("共有エリアが使えません", isPresented: $showingAppGroupWarning) {
+            Button("OK", role: .cancel) {}
+            Button("設定で確認") {
+                settingsTab = 1
+                pendingBehaviorSettingsExpansion = "widget"
+                showingSettings = true
+            }
+        } message: {
+            Text("ウィジェットやポモドーロ、共有シートからの追加が連動しません。署名プロファイルにApp Groupが含まれていない可能性があります。")
         }
         .alert("毎日ちょっとずつ", isPresented: Binding(
             get: { message != nil && !showingSettings },
@@ -3187,41 +3210,18 @@ struct ContentView: View {
     /// for its duplicate check, tag names for its confirmation
     /// screen, and the confirmation on/off setting.
     private func publishShareSiteCatalog() {
-        ShareSiteStore.saveCatalog(ShareSiteCatalog(
-            urls: store.items.map(\.urlString),
-            tags: store.categories,
-            confirmation: shareSiteConfirmation,
-            updatedAt: Date(),
-            lockEnabled: appLockEnabled
-        ))
+        ShareSiteImporter.publishCatalog(
+            linkStore: store, confirmation: shareSiteConfirmation,
+            lockEnabled: appLockEnabled)
     }
 
     /// Imports sites added through the share sheet. The inbox in
     /// the App Group is the source of truth; this runs on launch
     /// and whenever the app comes to the foreground.
     private func importShareSiteInbox() {
-        let entries = ShareSiteStore.loadInbox()
-        guard !entries.isEmpty else {
-            publishShareSiteCatalog()
-            return
-        }
-        var known = Set(store.items.map { ShareSiteStore.normalizedURLString($0.urlString) })
-        for entry in entries.sorted(by: { $0.createdAt < $1.createdAt }) {
-            let normalized = ShareSiteStore.normalizedURLString(entry.urlString)
-            guard !known.contains(normalized),
-                  let url = URL(string: entry.urlString),
-                  ShareSiteStore.isSupportedScheme(url) else { continue }
-            known.insert(normalized)
-            store.upsert(LinkItem(
-                title: entry.title,
-                urlString: entry.urlString,
-                category: entry.tags.first,
-                tags: entry.tags,
-                createdAt: entry.createdAt
-            ))
-        }
-        ShareSiteStore.removeFromInbox(ids: Set(entries.map(\.id)))
-        publishShareSiteCatalog()
+        ShareSiteImporter.importInbox(
+            linkStore: store, confirmation: shareSiteConfirmation,
+            lockEnabled: appLockEnabled)
     }
 
     private func publishWidgetSnapshot() {
@@ -3265,18 +3265,21 @@ struct ContentView: View {
         let boundary = DayBoundary(minutes: taskStore.dayBoundaryMinutes)
         let logicalToday = boundary.logicalDate(for: Date())
         for action in actions.sorted(by: { $0.createdAt < $1.createdAt }) {
+            // Logical day is derived here, once, from the
+            // operation time and the current day-boundary setting.
+            let actionDay = boundary.logicalDate(for: action.createdAt)
             let awardable = (action.action == "done"
                              || (action.action == "pause" && action.entryID.hasPrefix("task-")))
                 && action.createdAt >= rewardPoints.activatedAt
-                && action.logicalDay <= logicalToday
+                && actionDay <= logicalToday
             if action.entryID.hasPrefix("site-"),
                let id = UUID(uuidString: String(action.entryID.dropFirst(5))),
                let item = store.items.first(where: { $0.id == id }) {
                 if action.action == "start" {
-                    if action.logicalDay == logicalToday {
+                    if actionDay == logicalToday {
                         store.startToday(item, at: action.createdAt)
                     }
-                } else if action.logicalDay == logicalToday {
+                } else if actionDay == logicalToday {
                     if action.action == "done" { store.setDoneToday(item, true, at: action.createdAt) }
                     else if action.action == "skip" { store.setSkippedToday(item, true, at: action.createdAt) }
                     else if action.action == "pause" { _ = store.pauseToday(item, at: action.createdAt) }
@@ -3287,7 +3290,7 @@ struct ContentView: View {
                         if action.action == "undoDone" {
                             store.setDoneToday(item, false, at: action.createdAt)
                             rewardPoints.revoke(
-                                key: "\(Self.dayKey(for: action.logicalDay))|site-\(id.uuidString)|done",
+                                key: "\(Self.dayKey(forLogicalDay: actionDay))|site-\(id.uuidString)|done",
                                 points: 1)
                         } else {
                             store.setSkippedToday(item, false)
@@ -3298,7 +3301,7 @@ struct ContentView: View {
                     }
                 }
                 if awardable {
-                    rewardPoints.award(key: "\(Self.dayKey(for: action.logicalDay))|site-\(id.uuidString)|done",
+                    rewardPoints.award(key: "\(Self.dayKey(forLogicalDay: actionDay))|site-\(id.uuidString)|done",
                                        points: 1)
                 }
             } else if action.entryID.hasPrefix("task-future-") {
@@ -3570,7 +3573,19 @@ struct ContentView: View {
     /// External actions that arrived while the Face ID lock was on
     /// wait here; their pending flags/queues are untouched until
     /// the app unlocks.
+    /// Once per launch: if the signing profile did not grant the
+    /// App Group, say so instead of letting the widget, Pomodoro
+    /// and share-sheet additions silently stop linking up.
+    private func checkAppGroupAtLaunch() {
+        guard !didCheckAppGroup else { return }
+        didCheckAppGroup = true
+        if !PhoneWidgetAppGroup.isAvailable {
+            showingAppGroupWarning = true
+        }
+    }
+
     private func processDeferredAfterUnlock() {
+        checkAppGroupAtLaunch()
         openPendingLinkIfNeeded()
         if UserDefaults.standard.bool(forKey: "pocketLink.pendingOpenSettings") {
             openSettingsFromNotification()
@@ -3721,7 +3736,13 @@ struct ContentView: View {
             }
             guard !Task.isCancelled else { return }
             reminderStore.notificationsEnabled = notificationStore.masterEnabled
+            let pendingNow = await UNUserNotificationCenter.current()
+                .pendingNotificationRequests()
+            let pomodoroCount = pendingNow.filter {
+                $0.identifier == "pomodoro.phaseEnd"
+            }.count
             let existingCount = reminderStore.estimatedPendingCount
+                + pomodoroCount
             let remainingBudget = max(0, 64 - existingCount)
             let scheduledRemaining = await notificationStore.schedule(
                 context: context,
@@ -3729,7 +3750,8 @@ struct ContentView: View {
                 requestPermission: requestPermission
             )
             guard !Task.isCancelled else { return }
-            reminderStore.pendingLimit = max(0, 64 - scheduledRemaining)
+            reminderStore.pendingLimit = max(
+                0, 64 - scheduledRemaining - pomodoroCount)
             reminderStore.notificationsEnabled = notificationStore.masterEnabled
             await reminderStore.scheduleAll(requestPermission: requestPermission && notificationStore.masterEnabled)
             await notificationStore.refreshAuthorization()
@@ -4205,6 +4227,7 @@ struct ContentView: View {
                 Button { showingAppLockSettings = true } label: { Label("Face IDロック", systemImage: "faceid") }
                 Button { showingReminders = true } label: { Label("通知設定", systemImage: "bell") }
                 Button { showingPomodoro = true } label: { Label { Text("ポモドーロ") } icon: { TomatoIcon(size: 20) } }
+                Button { showingTimeouts = true } label: { Label("タイムアウト", systemImage: "timer") }
             }
             DisclosureGroup("タスク追加の許可", isExpanded: behaviorExpansion("taskAdd")) {
                 Toggle("リンクからタスクを追加", isOn: $linkTaskAddAllowed)
@@ -4878,8 +4901,10 @@ struct ContentView: View {
             .navigationTitle(settingsTabTitle)
             .navigationBarTitleDisplayMode(.inline)
             .onAppear {
-                expandedBehaviorSection = pendingHealthSettingsExpansion ? "health" : nil
+                expandedBehaviorSection = pendingHealthSettingsExpansion
+                    ? "health" : pendingBehaviorSettingsExpansion
                 pendingHealthSettingsExpansion = false
+                pendingBehaviorSettingsExpansion = nil
             }
             .toolbar { ToolbarItem(placement: .cancellationAction) { Button("閉じる") { showingSettings = false } } }
         }
@@ -4903,6 +4928,7 @@ struct ContentView: View {
         .sheet(isPresented: presentedBinding($showingDayPeriods, fromSettings: true)) { dayPeriodSheetView }
         .sheet(isPresented: presentedBinding($showingAppLockSettings, fromSettings: true)) { appLockSettingsSheetView }
         .sheet(isPresented: presentedBinding($showingPomodoro, fromSettings: true)) { PomodoroView().preferredColorScheme(appearanceColorScheme) }
+        .sheet(isPresented: $showingTimeouts) { TimeoutSettingsView().preferredColorScheme(appearanceColorScheme) }
         .sheet(isPresented: presentedBinding($showingCharacter, fromSettings: true)) { characterSheet.preferredColorScheme(appearanceColorScheme) }
         .sheet(isPresented: presentedBinding($showingChangelog, fromSettings: true)) { ChangelogView().preferredColorScheme(appearanceColorScheme) }
         .sheet(isPresented: presentedBinding($showingArchive, fromSettings: true)) { archiveSheetView }
@@ -6830,6 +6856,7 @@ struct ContentView: View {
         notificationStore.resetSettings()
         reminderStore.resetSettings()
         BackupSettingsStore.shared.resetSettings()
+        TimeoutSettingsStore.reset()
         store.tagColors = [:]
         store.hiddenFromTagBarTags = []
         novelStore.updateSettings { $0 = NovelSettings() }
@@ -6845,8 +6872,19 @@ struct ContentView: View {
         message = "設定を初期値に戻しました。登録サイト、済み記録やスタンプ、各サイトの記録は消していません。"
     }
 
+    /// Card-unit sync: a card (site/task) changed, so every
+    /// surface re-syncs from current state. Start, complete,
+    /// skip, delete and saved-page deletion all funnel here
+    /// (store changes reach it through the onChange observers),
+    /// instead of each entrance adding its own re-sync.
+    private func cardDidChange() {
+        updateBadge()
+        refreshNotifications()
+    }
+
     private func clearSavedPages() {
         PageArchiveStore.removeAll()
+        cardDidChange()
         message = "保存したページを消しました。各サイトの記録は消していません。"
         Task { await updateWebsiteDataSize() }
     }
@@ -6916,6 +6954,7 @@ struct ContentView: View {
         default:
             PageArchiveStore.remove(itemID: item.id)
         }
+        cardDidChange()
     }
 
     private func prefetchProgressText(for item: LinkItem) -> String? {
@@ -7014,8 +7053,18 @@ struct ContentView: View {
         beginCheckBatch(targets: targets, skippedCount: skipped)
     }
 
+    /// One update = site checks, then prefetch, then one
+    /// re-notification at the very end (finishCheckBatch).
+    /// Screen parameters cap how many checks run at once and
+    /// how long the whole update may take.
     private func beginCheckBatch(targets: [LinkItem], skippedCount: Int) {
+        let parameters = TimeoutSettingsStore.parameters(for: .screen)
+        checkBatchGeneration += 1
+        let generation = checkBatchGeneration
         checkBatchItems = targets
+        checkBatchQueue = targets
+        checkBatchDeadline = Date().addingTimeInterval(
+            TimeInterval(parameters.overallSeconds))
         checkBatchPrefetchStarted = false
         checkAllIDs = Set(targets.map(\.id))
         checkBatchTargetCount = targets.count + skippedCount
@@ -7028,7 +7077,41 @@ struct ContentView: View {
             finishCheckBatch()
             return
         }
-        for item in targets { performCheck(item, individual: false) }
+        startQueuedChecks()
+        Task { @MainActor in
+            try? await Task.sleep(
+                for: .seconds(parameters.overallSeconds))
+            guard checkBatchGeneration == generation,
+                  !checkAllIDs.isEmpty else { return }
+            // Overall limit reached: drop what has not started
+            // and stop the rest; the next update retries them.
+            checkBatchSkippedCount += checkBatchQueue.count
+            checkBatchQueue = []
+            for id in Array(browserSession.checkingIDs
+                .intersection(checkAllIDs)) {
+                stoppedCheckIDs.insert(id)
+                novelPrefetch.cancel(id)
+                browserSession.cancelCheck(id)
+            }
+            if browserSession.checkingIDs.isDisjoint(with: checkAllIDs) {
+                finishCheckBatch()
+            }
+        }
+    }
+
+    private func startQueuedChecks() {
+        let parameters = TimeoutSettingsStore.parameters(for: .screen)
+        if let checkBatchDeadline, Date() >= checkBatchDeadline {
+            checkBatchSkippedCount += checkBatchQueue.count
+            checkBatchQueue = []
+            return
+        }
+        while !checkBatchQueue.isEmpty,
+              browserSession.checkingIDs.intersection(checkAllIDs).count
+                < max(1, parameters.parallelCount) {
+            let item = checkBatchQueue.removeFirst()
+            performCheck(item, individual: false)
+        }
     }
 
     private func finishCheckBatch() {
@@ -7041,6 +7124,8 @@ struct ContentView: View {
         successfulCheckIDs.subtract(checkAllIDs)
         checkAllIDs = []
         checkBatchItems = []
+        checkBatchQueue = []
+        checkBatchDeadline = nil
         checkBatchPrefetchStarted = false
         checkBatchTargetCount = 0
         checkBatchSkippedCount = 0
@@ -7048,6 +7133,9 @@ struct ContentView: View {
         checkBatchFreshIDs = []
         checkBatchCacheIDs = []
         Task { await updateWebsiteDataSize() }
+        // The update (site checks + prefetch) is over: one
+        // re-notification for everything it changed.
+        cardDidChange()
     }
 
     private func checkHealthSteps() {
@@ -7505,9 +7593,12 @@ struct ContentView: View {
                 // Missing in an older backup means off.
                 healthSteps.importState(behavior.health)
                 weatherTasks.importState(behavior.weather)
+                // Missing in an older backup means initial values.
+                TimeoutSettingsStore.save(behavior.timeouts ?? TimeoutSettings())
             } else {
                 healthSteps.importState(nil)
                 weatherTasks.importState(nil)
+                TimeoutSettingsStore.reset()
             }
             if initialCategory != "すべて", initialCategory != "なし" {
                 store.addCategory(initialCategory)
@@ -7671,7 +7762,7 @@ struct ContentView: View {
         guard browserSession.isWiFi else { return }
         for item in store.items {
             guard !item.isUpdateExcludedSite, let url = item.url else { continue }
-            var request = URLRequest(url: url, timeoutInterval: 10)
+            var request = URLRequest(url: url, timeoutInterval: TimeInterval(TimeoutSettingsStore.parameters(for: .screen).updateCheckSeconds))
             request.httpMethod = "HEAD"
             do {
                 let (_, response) = try await URLSession.shared.data(for: request)
@@ -7702,7 +7793,9 @@ struct ContentView: View {
             if !individual {
                 checkAllIDs.remove(item.id)
                 checkBatchSkippedCount += 1
-                if browserSession.checkingIDs.isDisjoint(with: checkAllIDs) {
+                startQueuedChecks()
+                if checkBatchQueue.isEmpty,
+                   browserSession.checkingIDs.isDisjoint(with: checkAllIDs) {
                     finishCheckBatch()
                 }
             }
@@ -7729,7 +7822,7 @@ struct ContentView: View {
                 // only after every update check has settled.
                 if individual, !stoppedCheckIDs.contains(item.id),
                    prefetchEligible(item) {
-                    await novelPrefetch.run(items: [item])
+                    await novelPrefetch.run(items: [item], mode: .screen)
                 }
                 browserSession.releaseChecking(item.id)
             }
@@ -7769,9 +7862,15 @@ struct ContentView: View {
             let failed = max(0, finishedIndividualIDs.count - fresh - cache)
             showCheckResult("更新 対象\(finishedIndividualIDs.count)・新規取得\(fresh)・キャッシュ\(cache)・失敗\(failed)・見送り0")
             Task { await updateWebsiteDataSize() }
+            // Individual update (check + prefetch) ended.
+            cardDidChange()
         }
         for id in removed { individualCheckKinds[id] = nil }
-        if !checkAllIDs.isEmpty && browserSession.checkingIDs.isDisjoint(with: checkAllIDs) {
+        if !checkAllIDs.isEmpty {
+            startQueuedChecks()
+        }
+        if !checkAllIDs.isEmpty && checkBatchQueue.isEmpty
+            && browserSession.checkingIDs.isDisjoint(with: checkAllIDs) {
             let prefetchItems = checkBatchItems.filter {
                 checkBatchSuccessIDs.contains($0.id)
                     && !stoppedCheckIDs.contains($0.id)
@@ -7782,8 +7881,11 @@ struct ContentView: View {
                 for item in prefetchItems {
                     browserSession.retainChecking(item.id)
                 }
+                let deadline = checkBatchDeadline
                 Task {
-                    await novelPrefetch.run(items: prefetchItems)
+                    await novelPrefetch.run(
+                        items: prefetchItems, mode: .screen,
+                        deadline: deadline)
                     for item in prefetchItems {
                         browserSession.releaseChecking(item.id)
                     }
@@ -8636,6 +8738,7 @@ extension URL: @retroactive Identifiable { public var id: String { absoluteStrin
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("7.16", ["更新と同期の仕組みを見直しました。"]),
         ("7.15", ["小説の先取りと保存ページの消し方を見直しました。"]),
         ("7.14", ["Live Activityと一覧の表示を見直しました。"]),
         ("7.13", ["Live ActivityとDynamic Islandの設定を見直しました。"]),
@@ -10459,6 +10562,7 @@ struct LinkEditView: View {
     let original: LinkItem?
     let categories: [String]
     let onSave: (LinkItem) -> Void
+    var onCardChanged: () -> Void = {}
 
     @StateObject private var draft: LinkEditDraft
     init(item: LinkItem?, categories: [String], onSave: @escaping (LinkItem) -> Void) {
@@ -10570,6 +10674,7 @@ struct LinkEditView: View {
                                 PageArchiveStore.remove(itemID: target.id)
                             }
                             draft.novelCacheCleared = true
+                            onCardChanged()
                         } label: {
                             Label("保存ページをクリア", systemImage: "trash")
                         }
@@ -10704,7 +10809,7 @@ struct LinkEditView: View {
         defer { draft.isFetchingTitle = false }
         do {
             var request = URLRequest(url: url)
-            request.timeoutInterval = 10
+            request.timeoutInterval = TimeInterval(TimeoutSettingsStore.parameters(for: .screen).updateCheckSeconds)
             let (data, _) = try await URLSession.shared.data(for: request)
             let html = String(decoding: data.prefix(200_000), as: UTF8.self)
             if let fetched = Self.extractTitle(from: html), !fetched.isEmpty {
@@ -10961,7 +11066,12 @@ final class ReminderStore: ObservableObject {
             notificationsEnabled = notificationSettings.masterEnabled
         }
         let remainingPendingCount = pending.filter { $0.identifier.hasPrefix("remaining.") }.count
-        let effectivePendingLimit = min(pendingLimit, max(0, 64 - remainingPendingCount))
+        let pomodoroPendingCount = pending.filter {
+            $0.identifier == "pomodoro.phaseEnd"
+        }.count
+        let effectivePendingLimit = min(
+            pendingLimit,
+            max(0, 64 - remainingPendingCount - pomodoroPendingCount))
         guard notificationsEnabled, effectivePendingLimit > 0 else { return }
         let needsPermission = signingEnabled || backupEnabled || items.contains(where: \.isEnabled)
         guard needsPermission else { return }
@@ -10993,8 +11103,9 @@ final class ReminderStore: ObservableObject {
                 if !name.isEmpty { content.userInfo = ["shortcutName": name] }
                 let trigger = UNCalendarNotificationTrigger(dateMatching: components, repeats: false)
                 do {
-                    try await center.add(UNNotificationRequest(identifier: "signing.\(daysBefore)", content: content, trigger: trigger))
-                    scheduled += 1
+                    if await NotificationBudget.add(UNNotificationRequest(identifier: "signing.\(daysBefore)", content: content, trigger: trigger)) {
+                        scheduled += 1
+                    }
                 } catch {
                     continue
                 }
@@ -11004,11 +11115,8 @@ final class ReminderStore: ObservableObject {
         // like the signing notice.
         if scheduled < effectivePendingLimit,
            let request = backupReminderRequest() {
-            do {
-                try await center.add(request)
+            if await NotificationBudget.add(request) {
                 scheduled += 1
-            } catch {
-                // Leave unscheduled; the next refresh retries.
             }
         }
         for item in items where item.isEnabled {
@@ -11028,11 +11136,8 @@ final class ReminderStore: ObservableObject {
                 }
                 let trigger = UNCalendarNotificationTrigger(dateMatching: components, repeats: item.repeatRule != .once)
                 let suffix = weekday.map(String.init) ?? "all"
-                do {
-                    try await center.add(UNNotificationRequest(identifier: "reminder.\(item.id.uuidString).\(suffix)", content: content, trigger: trigger))
+                if await NotificationBudget.add(UNNotificationRequest(identifier: "reminder.\(item.id.uuidString).\(suffix)", content: content, trigger: trigger)) {
                     scheduled += 1
-                } catch {
-                    continue
                 }
             }
         }
@@ -11082,7 +11187,7 @@ final class ReminderStore: ObservableObject {
         }
         guard notificationsEnabled,
               let request = backupReminderRequest() else { return }
-        try? await center.add(request)
+        await NotificationBudget.add(request)
     }
 
     private func save() {
@@ -11113,6 +11218,7 @@ struct ReminderListView: View {
     @State private var maintenanceResult: String?
     @State private var maintenanceWorking = false
     @State private var showingClearConfirm = false
+    @State private var showingNotificationList = false
     @State private var editingItem: ReminderItem?
     @State private var showingAdd = false
     @State private var editingRule: RemainingNotificationRule?
@@ -11246,6 +11352,9 @@ struct ReminderListView: View {
                 }
 
                 Section {
+                    Button { showingNotificationList = true } label: {
+                        Label("通知を確認", systemImage: "list.bullet")
+                    }
                     HStack {
                         Button(role: .destructive) { showingClearConfirm = true } label: {
                             Label("通知をクリア", systemImage: "bell.slash")
@@ -11322,7 +11431,10 @@ struct ReminderListView: View {
             .onAppear {
                 Task { await notificationStore.refreshAuthorization() }
             }
-            .confirmationDialog("予約中の通知と表示済みの通知をすべて消しますか？", isPresented: $showingClearConfirm, titleVisibility: .visible) {
+            .sheet(isPresented: $showingNotificationList) {
+                NotificationListView()
+            }
+            .alert("予約中の通知と表示済みの通知をすべて消しますか？", isPresented: $showingClearConfirm) {
                 Button("通知をクリア", role: .destructive) {
                     maintenanceWorking = true
                     maintenanceResult = nil
@@ -11693,7 +11805,9 @@ final class BrowserSession: ObservableObject {
         let generation = (checkGenerations[item.id] ?? 0) + 1
         checkGenerations[item.id] = generation
         Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .seconds(60))
+            try? await Task.sleep(for: .seconds(
+                TimeoutSettingsStore.parameters(for: .screen)
+                    .updateCheckSeconds))
             guard let self, self.checkGenerations[item.id] == generation else { return }
             self.finishChecking(item.id)
             self.checkingPages[item.id] = nil
@@ -12093,16 +12207,9 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
     }
 
     private func saveArchiveIfNeeded(pageURL: URL?, statusCode: Int?) async {
-        guard allowArchive, let pageURL,
-              pageURL.scheme == "http" || pageURL.scheme == "https" else { return }
-        if let statusCode, statusCode >= 400 { return }
-        let data: Data? = await withCheckedContinuation { continuation in
-            webView.createWebArchiveData { result in
-                continuation.resume(returning: try? result.get())
-            }
-        }
-        guard let data, webView.url == pageURL else { return }
-        PageArchiveStore.save(itemID: itemID, pageURL: pageURL, data: data)
+        guard allowArchive, let pageURL else { return }
+        await PageSaver.save(webView: webView, itemID: itemID,
+                             pageURL: pageURL, statusCode: statusCode)
     }
 
     /// The archive load itself can fail when the app has no network
@@ -12675,5 +12782,122 @@ struct LoadingIndicator: View {
             ProgressView()
                 .padding(.top, 8)
         }
+    }
+}
+
+// MARK: - Notification list (通知の整理→通知を確認)
+
+/// Read-only list of what is actually reserved right now:
+/// total against the 64 budget, delivered count, and every
+/// pending request in fire-time order. Opening it never
+/// re-allocates anything.
+struct NotificationListView: View {
+    @Environment(\.dismiss) private var dismiss
+    @State private var pending: [UNNotificationRequest] = []
+    @State private var deliveredCount = 0
+    @State private var loaded = false
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section {
+                    LabeledContent("予約中", value: "\(pending.count)/64件")
+                    LabeledContent("表示済み", value: "\(deliveredCount)件")
+                    ForEach(kindCounts, id: \.kind) { row in
+                        LabeledContent(row.kind, value: "\(row.count)件")
+                    }
+                } footer: {
+                    Text("ポモドーロの通知は総数に含まれますが、通知をクリアでは消えません。")
+                }
+                Section("予約中の通知（時刻順）") {
+                    if loaded, pending.isEmpty {
+                        Text("予約中の通知はありません")
+                            .foregroundStyle(.secondary)
+                    }
+                    ForEach(sortedPending, id: \.identifier) { request in
+                        VStack(alignment: .leading, spacing: 3) {
+                            HStack {
+                                Text(request.content.title)
+                                    .font(.subheadline.weight(.semibold))
+                                    .lineLimit(2)
+                                Spacer()
+                                Text(kind(of: request))
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                            if !request.content.body.isEmpty {
+                                Text(request.content.body)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(3)
+                            }
+                            Text(fireText(of: request))
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        .padding(.vertical, 2)
+                    }
+                }
+            }
+            .navigationTitle("通知の確認")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("閉じる") { dismiss() }
+                }
+                ToolbarItem(placement: .primaryAction) {
+                    Button("再読み込み") { Task { await load() } }
+                }
+            }
+            .task { await load() }
+        }
+    }
+
+    private var sortedPending: [UNNotificationRequest] {
+        pending.sorted {
+            NotificationBudget.fireDate(of: $0)
+                < NotificationBudget.fireDate(of: $1)
+        }
+    }
+
+    private var kindCounts: [(kind: String, count: Int)] {
+        var counts: [String: Int] = [:]
+        for request in pending {
+            counts[kind(of: request), default: 0] += 1
+        }
+        return counts.map { (kind: $0.key, count: $0.value) }
+            .sorted { $0.kind < $1.kind }
+    }
+
+    private func kind(of request: UNNotificationRequest) -> String {
+        let id = request.identifier
+        if id.hasPrefix("remaining.snooze.") { return "あとで知らせる" }
+        if id.hasPrefix("remaining.") { return "未完了・タスク" }
+        if id.hasPrefix("reminder.") { return "リマインダー" }
+        if id.hasPrefix("signing.") { return "署名" }
+        if id == "backup.reminder" { return "バックアップ" }
+        if id == "pomodoro.phaseEnd" { return "ポモドーロ" }
+        return "その他"
+    }
+
+    private func fireText(of request: UNNotificationRequest) -> String {
+        let date = NotificationBudget.fireDate(of: request)
+        if date == .distantFuture { return "予定時刻不明" }
+        let formatter = DateFormatter()
+        formatter.dateFormat = "M/d HH:mm"
+        formatter.locale = Locale(identifier: "ja_JP")
+        var text = formatter.string(from: date)
+        if let trigger = request.trigger as? UNCalendarNotificationTrigger,
+           trigger.repeats {
+            text += "（繰り返し）"
+        }
+        return text
+    }
+
+    private func load() async {
+        let center = UNUserNotificationCenter.current()
+        pending = await center.pendingNotificationRequests()
+        deliveredCount = await center.deliveredNotifications().count
+        loaded = true
     }
 }

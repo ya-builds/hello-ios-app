@@ -308,3 +308,177 @@ enum PageArchiveStore {
         }
     }
 }
+
+// MARK: - Shared page saving
+
+import WebKit
+
+/// The one place that turns a loaded page into a saved page.
+/// A page the user opens and a page prefetch loads in the
+/// background both go through here, so the saved copy (images
+/// and other subresources included, via the web archive) is the
+/// same either way. If login-page handling is ever added, it
+/// belongs in `shouldSave` below and nowhere else.
+@MainActor
+enum PageSaver {
+    /// Whether this loaded page may be saved. Login pages are
+    /// not treated specially today: an opened page is always
+    /// saved, and prefetch does the same.
+    static func shouldSave(finalURL: URL, html: String?) -> Bool {
+        finalURL.scheme == "http" || finalURL.scheme == "https"
+    }
+
+    /// Saves the page currently shown in `webView` (the manual
+    /// open path). Error pages are not saved.
+    static func save(webView: WKWebView, itemID: UUID,
+                     pageURL: URL, statusCode: Int?,
+                     acceptResult: () -> Bool = { true }) async {
+        guard shouldSave(finalURL: pageURL, html: nil) else { return }
+        if let statusCode, statusCode >= 400 { return }
+        let data: Data? = await withCheckedContinuation { continuation in
+            webView.createWebArchiveData { result in
+                continuation.resume(returning: try? result.get())
+            }
+        }
+        guard let data, webView.url == pageURL, acceptResult() else { return }
+        PageArchiveStore.save(itemID: itemID, pageURL: pageURL, data: data)
+    }
+
+    struct LoadedPage {
+        var html: String
+        var finalURL: URL
+        var statusCode: Int?
+    }
+
+    /// Loads `url` in an off-screen browser exactly like opening
+    /// it, then saves it through the same path when `save` is
+    /// true. Returns nil on failure or when `timeout` passes;
+    /// a timed-out load is stopped and its result discarded, so
+    /// the next update retries it. `acceptResult` is checked
+    /// after the load and before saving, so a caller whose
+    /// domain lease expired mid-load can discard the result.
+    static func load(itemID: UUID, url: URL, timeout: TimeInterval,
+                     save: Bool,
+                     acceptResult: @escaping () -> Bool = { true })
+        async -> LoadedPage? {
+        let loader = PageLoader(itemID: itemID)
+        return await loader.load(url: url, timeout: timeout,
+                                 save: save, acceptResult: acceptResult)
+    }
+}
+
+/// One off-screen load. Kept alive by the awaiting call; the
+/// web view is discarded with it.
+@MainActor
+private final class PageLoader: NSObject, WKNavigationDelegate {
+    private let itemID: UUID
+    private var webView: WKWebView?
+    private var continuation: CheckedContinuation<PageSaver.LoadedPage?, Never>?
+    private var statusCode: Int?
+    private var finished = false
+    private var save = true
+    private var acceptResult: () -> Bool = { true }
+
+    init(itemID: UUID) {
+        self.itemID = itemID
+    }
+
+    func load(url: URL, timeout: TimeInterval, save: Bool,
+              acceptResult: @escaping () -> Bool)
+        async -> PageSaver.LoadedPage? {
+        self.save = save
+        self.acceptResult = acceptResult
+        let configuration = WKWebViewConfiguration()
+        configuration.websiteDataStore = .default()
+        configuration.allowsInlineMediaPlayback = true
+        configuration.userContentController.add(
+            SavedPageStorageMessageHandler(),
+            name: SavedPageStorageBridge.messageHandlerName)
+        if let origin = SavedPageStorageStore.origin(of: url) {
+            configuration.userContentController.addUserScript(
+                SavedPageStorageBridge.userScript(forOrigin: origin))
+        }
+        let webView = WKWebView(
+            frame: CGRect(x: 0, y: 0, width: 390, height: 844),
+            configuration: configuration)
+        webView.navigationDelegate = self
+        self.webView = webView
+        var request = URLRequest(url: url, timeoutInterval: timeout)
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        return await withCheckedContinuation { continuation in
+            self.continuation = continuation
+            webView.load(request)
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .seconds(timeout))
+                self?.finish(nil)
+            }
+        }
+    }
+
+    private func finish(_ page: PageSaver.LoadedPage?) {
+        guard !finished else { return }
+        finished = true
+        webView?.stopLoading()
+        webView?.navigationDelegate = nil
+        webView = nil
+        continuation?.resume(returning: page)
+        continuation = nil
+    }
+
+    func webView(_ webView: WKWebView,
+                 decidePolicyFor navigationResponse: WKNavigationResponse,
+                 decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void) {
+        if navigationResponse.isForMainFrame,
+           let http = navigationResponse.response as? HTTPURLResponse {
+            statusCode = http.statusCode
+        }
+        decisionHandler(.allow)
+    }
+
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        guard let finalURL = webView.url else {
+            finish(nil)
+            return
+        }
+        if let statusCode, statusCode >= 400 {
+            finish(nil)
+            return
+        }
+        let status = statusCode
+        webView.evaluateJavaScript(
+            "document.documentElement ? document.documentElement.outerHTML : ''"
+        ) { [weak self] result, _ in
+            Task { @MainActor [weak self] in
+                guard let self, !self.finished else { return }
+                let html = result as? String ?? ""
+                guard PageSaver.shouldSave(finalURL: finalURL, html: html),
+                      self.acceptResult() else {
+                    self.finish(nil)
+                    return
+                }
+                if self.save {
+                    await PageSaver.save(
+                        webView: webView, itemID: self.itemID,
+                        pageURL: finalURL, statusCode: status,
+                        acceptResult: { [weak self] in
+                            guard let self, !self.finished else { return false }
+                            return self.acceptResult()
+                        })
+                }
+                self.finish(PageSaver.LoadedPage(
+                    html: html, finalURL: finalURL, statusCode: status))
+            }
+        }
+    }
+
+    func webView(_ webView: WKWebView,
+                 didFail navigation: WKNavigation!, withError error: Error) {
+        finish(nil)
+    }
+
+    func webView(_ webView: WKWebView,
+                 didFailProvisionalNavigation navigation: WKNavigation!,
+                 withError error: Error) {
+        finish(nil)
+    }
+}

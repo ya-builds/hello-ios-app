@@ -660,7 +660,6 @@ struct RemainingTaskLiveActivityIntent: LiveActivityIntent {
                 id: UUID(),
                 entryID: entryID,
                 action: action,
-                logicalDay: logicalDay,
                 createdAt: now
             )
         )

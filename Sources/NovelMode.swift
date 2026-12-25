@@ -429,7 +429,8 @@ final class NovelStore: ObservableObject {
     /// the current one. The next episode body is never fetched or
     /// saved; at most a HEAD request to the candidate next URL, or
     /// reading the current page's links when the next URL is unknown.
-    func checkNextEpisode(_ item: LinkItem) async {
+    func checkNextEpisode(_ item: LinkItem, mode: UpdateMode = .screen) async {
+        let timeout = TimeInterval(TimeoutSettingsStore.parameters(for: mode).nextEpisodeSeconds)
         guard isNovel(item), let progress = progress(for: item),
               let currentURL = URL(string: progress.urlString),
               let topURL = item.url,
@@ -446,13 +447,14 @@ final class NovelStore: ObservableObject {
         let gateHost = currentURL.host ?? ""
         let gateSettings = domainSettings(forHost: gateHost)
         let gateToken = await NovelDomainGate.acquire(
-            host: gateHost, settings: gateSettings, priority: .update)
+            host: gateHost, settings: gateSettings, priority: .update,
+            mode: mode)
         defer { NovelDomainGate.release(host: gateHost, token: gateToken) }
         guard gateToken != nil else { return }
         if let candidate {
             var request = URLRequest(url: candidate)
             request.httpMethod = "HEAD"
-            request.timeoutInterval = 10
+            request.timeoutInterval = timeout
             if let (_, response) = try? await URLSession.shared.data(for: request),
                let http = response as? HTTPURLResponse {
                 if (200..<400).contains(http.statusCode) {
@@ -464,7 +466,7 @@ final class NovelStore: ObservableObject {
         } else {
             var request = URLRequest(url: currentURL)
             request.cachePolicy = .reloadRevalidatingCacheData
-            request.timeoutInterval = 15
+            request.timeoutInterval = timeout
             if let (data, _) = try? await URLSession.shared.data(for: request) {
                 let html = String(decoding: data, as: UTF8.self)
                 exists = NovelLinkDetector.nextURL(fromHTML: html, currentURL: currentURL, store: self) != nil
@@ -1001,7 +1003,7 @@ final class NovelBrowserController: ObservableObject {
         }
         var request = URLRequest(url: contentsURL)
         request.cachePolicy = .returnCacheDataElseLoad
-        request.timeoutInterval = 15
+        request.timeoutInterval = TimeInterval(TimeoutSettingsStore.parameters(for: .screen).nextEpisodeSeconds)
         do {
             let (data, _) = try await URLSession.shared.data(for: request)
             let html = String(decoding: data, as: UTF8.self)
@@ -1059,7 +1061,7 @@ final class NovelBrowserController: ObservableObject {
         }
         var request = URLRequest(url: contentsURL)
         request.cachePolicy = .returnCacheDataElseLoad
-        request.timeoutInterval = 15
+        request.timeoutInterval = TimeInterval(TimeoutSettingsStore.parameters(for: .screen).nextEpisodeSeconds)
         do {
             let (data, _) = try await URLSession.shared.data(for: request)
             let html = String(decoding: data, as: UTF8.self)
@@ -1689,7 +1691,6 @@ enum NovelDomainGate {
     }
     private static let key = "novelDomainGate.v1"
     private static let lock = NSLock()
-    private static let leaseSeconds: TimeInterval = 90
 
     private static var defaults: UserDefaults {
         PhoneWidgetAppGroup.defaults ?? .standard
@@ -1720,7 +1721,10 @@ enum NovelDomainGate {
     /// waiting first, and prefetch yields to them. Returns the
     /// lease token to pass to release, or nil when cancelled.
     static func acquire(host: String, settings: NovelDomainSettings,
-                        priority: NovelFetchPriority) async -> String? {
+                        priority: NovelFetchPriority,
+                        mode: UpdateMode = .screen) async -> String? {
+        let leaseSeconds = TimeInterval(
+            TimeoutSettingsStore.parameters(for: mode).domainLeaseSeconds)
         let host = host.lowercased()
         let token = UUID().uuidString
         if priority == .manual {
@@ -1764,6 +1768,17 @@ enum NovelDomainGate {
         return nil
     }
 
+    /// Whether this lease is still inside its期限. A fetch that
+    /// outlives it discards its result instead of saving it.
+    static func isLeaseValid(host: String, token: String?) -> Bool {
+        guard let token else { return false }
+        lock.lock()
+        defer { lock.unlock() }
+        let state = pruned(loadLocked()[host.lowercased()] ?? HostState(),
+                           now: Date())
+        return state.leases[token] != nil
+    }
+
     static func release(host: String, token: String?) {
         guard let token else { return }
         let host = host.lowercased()
@@ -1786,9 +1801,9 @@ struct NovelPrefetchProgress: Equatable {
 
 /// Prefetches the next episodes after an update check. Same-host
 /// works run in list order; different hosts run in parallel and
-/// the domain gate still caps each host. A failure or a login-like
-/// page stops that work until the next update; pages are never
-/// skipped. Nothing here runs on reading progress alone.
+/// the domain gate still caps each host. A failure stops that
+/// work until the next update; pages are never skipped. Nothing
+/// here runs on reading progress alone.
 @MainActor
 final class NovelPrefetchCoordinator: ObservableObject {
     static let shared = NovelPrefetchCoordinator()
@@ -1802,7 +1817,11 @@ final class NovelPrefetchCoordinator: ObservableObject {
     func beginManualOpen() { manualPauseCount += 1 }
     func endManualOpen() { manualPauseCount = max(0, manualPauseCount - 1) }
 
-    func run(items: [LinkItem], deadline: Date? = nil) async {
+    func run(items: [LinkItem], mode: UpdateMode = .screen,
+             deadline: Date? = nil) async {
+        let parameters = TimeoutSettingsStore.parameters(for: mode)
+        let deadline = deadline ?? Date().addingTimeInterval(
+            TimeInterval(parameters.overallSeconds))
         let novels = items.filter { NovelStore.shared.isNovel($0) }
         guard !novels.isEmpty else { return }
         var hosts: [String] = []
@@ -1812,19 +1831,34 @@ final class NovelPrefetchCoordinator: ObservableObject {
             if byHost[host] == nil { hosts.append(host) }
             byHost[host, default: []].append(item)
         }
+        // Same-host works in list order, hosts in parallel up to
+        // the configured並列数; the domain gate caps each host.
         await withTaskGroup(of: Void.self) { group in
-            for host in hosts {
-                let works = byHost[host] ?? []
-                group.addTask { @MainActor in
-                    for item in works {
-                        await self.prefetchOne(item, deadline: deadline)
+            var nextHost = 0
+            var running = 0
+            while nextHost < hosts.count || running > 0 {
+                while nextHost < hosts.count,
+                      running < max(1, parameters.parallelCount) {
+                    let works = byHost[hosts[nextHost]] ?? []
+                    nextHost += 1
+                    running += 1
+                    group.addTask { @MainActor in
+                        for item in works {
+                            await self.prefetchOne(
+                                item, mode: mode, deadline: deadline)
+                        }
                     }
+                }
+                if running > 0 {
+                    await group.next()
+                    running -= 1
                 }
             }
         }
     }
 
-    private func prefetchOne(_ item: LinkItem, deadline: Date?) async {
+    private func prefetchOne(_ item: LinkItem, mode: UpdateMode,
+                             deadline: Date) async {
         let store = NovelStore.shared
         let settings = store.domainSettings(for: item)
         guard settings.prefetchCount > 0, let host = item.url?.host else { return }
@@ -1847,28 +1881,30 @@ final class NovelPrefetchCoordinator: ObservableObject {
         var done = 0
         while done < settings.prefetchCount {
             if cancelledIDs.contains(item.id) || Task.isCancelled { return }
-            if let deadline, Date() >= deadline { return }
+            if Date() >= deadline { return }
             while manualPauseCount > 0 {
                 if cancelledIDs.contains(item.id) { return }
                 try? await Task.sleep(for: .milliseconds(250))
             }
             guard let base = currentURL,
-                  let next = await candidateNext(after: base, item: item, host: host,
-                                                 settings: settings) else { return }
-            guard let html = await fetchAndSave(next, item: item, host: host,
-                                                settings: settings) else { return }
-            _ = html
-            currentURL = next
+                  let next = await candidateNext(
+                    after: base, item: item, host: host,
+                    settings: settings, mode: mode) else { return }
+            guard let loaded = await fetchAndSave(
+                next, item: item, host: host, settings: settings,
+                mode: mode) else { return }
+            currentURL = loaded.finalURL
             done += 1
             progress[item.id] = NovelPrefetchProgress(done: done, total: settings.prefetchCount)
         }
     }
 
     /// Next episode URL after `base`, from the remembered list, the
-    /// saved page's next link, a numeric URL, or one fetch of the
+    /// saved page's next link, a numeric URL, or one load of the
     /// base page itself (TOP / unsaved current page).
     private func candidateNext(after base: URL, item: LinkItem, host: String,
-                               settings: NovelDomainSettings) async -> URL? {
+                               settings: NovelDomainSettings,
+                               mode: UpdateMode) async -> URL? {
         let store = NovelStore.shared
         let list = store.episodeList(for: item.id)
         if let index = list.firstIndex(where: { NovelLinkDetector.samePath($0, base) }),
@@ -1889,8 +1925,10 @@ final class NovelPrefetchCoordinator: ObservableObject {
            let numeric = NovelBrowserController.numericEpisodeURL(base, number: episode + 1) {
             return numeric
         }
-        guard let html = await fetchHTML(base, item: item, host: host,
-                                         settings: settings, save: false) else { return nil }
+        guard let loaded = await fetchPage(
+            base, item: item, host: host, settings: settings,
+            mode: mode, save: false) else { return nil }
+        let html = loaded.html
         if item.url.map({ NovelLinkDetector.samePath(base, $0) }) == true {
             let episodes = NovelLinkDetector.episodeURLs(fromHTML: html, contentsURL: base)
             if episodes.count >= 2 {
@@ -1902,80 +1940,57 @@ final class NovelPrefetchCoordinator: ObservableObject {
     }
 
     private func fetchAndSave(_ url: URL, item: LinkItem, host: String,
-                              settings: NovelDomainSettings) async -> String? {
-        await fetchHTML(url, item: item, host: host, settings: settings, save: true)
+                              settings: NovelDomainSettings,
+                              mode: UpdateMode) async -> PageSaver.LoadedPage? {
+        await fetchPage(url, item: item, host: host, settings: settings,
+                        mode: mode, save: true)
     }
 
-    /// One gated conditional fetch. Unchanged saved pages are
-    /// skipped (304, or identical HTML when the server sends no
-    /// validator); changed pages are saved again. Login-like
-    /// pages and failures return nil without saving.
-    private func fetchHTML(_ url: URL, item: LinkItem, host: String,
-                           settings: NovelDomainSettings, save: Bool) async -> String? {
+    /// One gated load through the shared page saver: the page is
+    /// opened in a browser and saved exactly like a page the user
+    /// opens, images included. An unchanged saved page (304) is
+    /// skipped. Failures, timeouts and loads that outlive the
+    /// domain lease return nil without saving, so the next update
+    /// retries the same page.
+    private func fetchPage(_ url: URL, item: LinkItem, host: String,
+                           settings: NovelDomainSettings,
+                           mode: UpdateMode,
+                           save: Bool) async -> PageSaver.LoadedPage? {
+        let parameters = TimeoutSettingsStore.parameters(for: mode)
         guard let token = await NovelDomainGate.acquire(
-            host: host, settings: settings, priority: .prefetch) else { return nil }
+            host: host, settings: settings, priority: .prefetch,
+            mode: mode) else { return nil }
         defer { NovelDomainGate.release(host: host, token: token) }
         if cancelledIDs.contains(item.id) { return nil }
-        var request = URLRequest(url: url, timeoutInterval: 20)
-        request.cachePolicy = .reloadIgnoringLocalCacheData
+        let timeout = TimeInterval(parameters.prefetchSeconds)
+        // Unchanged check first, so a saved page that has not
+        // changed is not loaded and saved all over again.
         let validators = PageArchiveStore.validators(itemID: item.id, pageURL: url)
-        if let etag = validators.etag {
-            request.setValue(etag, forHTTPHeaderField: "If-None-Match")
-        }
-        if let lastModified = validators.lastModified {
-            request.setValue(lastModified, forHTTPHeaderField: "If-Modified-Since")
-        }
-        guard let (data, response) = try? await URLSession.shared.data(for: request),
-              let http = response as? HTTPURLResponse else { return nil }
-        if http.statusCode == 304 {
-            return PageArchiveStore.savedHTML(itemID: item.id, pageURL: url)
-        }
-        guard (200..<300).contains(http.statusCode) else { return nil }
-        let finalURL = http.url ?? url
-        let html = String(data: data, encoding: .utf8)
-            ?? String(data: data, encoding: .shiftJIS)
-            ?? String(data: data, encoding: .japaneseEUC)
-            ?? String(decoding: data, as: UTF8.self)
-        if Self.looksLikeLogin(finalURL: finalURL, html: html) { return nil }
-        if save {
-            let unchanged = PageArchiveStore.savedHTML(itemID: item.id, pageURL: url) == html
-            if !unchanged || validators.etag == nil && validators.lastModified == nil {
-                if let archive = Self.webArchiveData(url: finalURL, html: html) {
-                    PageArchiveStore.save(
-                        itemID: item.id, pageURL: url, data: archive,
-                        etag: http.value(forHTTPHeaderField: "ETag"),
-                        lastModified: http.value(forHTTPHeaderField: "Last-Modified"))
-                }
+        if validators.etag != nil || validators.lastModified != nil {
+            var request = URLRequest(url: url, timeoutInterval: timeout)
+            request.httpMethod = "HEAD"
+            request.cachePolicy = .reloadIgnoringLocalCacheData
+            if let etag = validators.etag {
+                request.setValue(etag, forHTTPHeaderField: "If-None-Match")
             }
+            if let lastModified = validators.lastModified {
+                request.setValue(lastModified, forHTTPHeaderField: "If-Modified-Since")
+            }
+            if let (_, response) = try? await URLSession.shared.data(for: request),
+               (response as? HTTPURLResponse)?.statusCode == 304,
+               let html = PageArchiveStore.savedHTML(itemID: item.id, pageURL: url) {
+                return PageSaver.LoadedPage(
+                    html: html, finalURL: url, statusCode: 304)
+            }
+            if cancelledIDs.contains(item.id) { return nil }
+            guard NovelDomainGate.isLeaseValid(host: host, token: token)
+            else { return nil }
         }
-        return html
-    }
-
-    private static func looksLikeLogin(finalURL: URL, html: String) -> Bool {
-        let path = finalURL.path.lowercased()
-        if path.contains("login") || path.contains("signin")
-            || path.contains("sign-in") || path.contains("/auth") {
-            return true
-        }
-        let lower = html.lowercased()
-        return lower.contains("type=\"password\"")
-            && (lower.contains("ログイン") || lower.contains("login"))
-    }
-
-    private static func webArchiveData(url: URL, html: String) -> Data? {
-        let main: [String: Any] = [
-            "WebResourceURL": url.absoluteString,
-            "WebResourceMIMEType": "text/html",
-            "WebResourceTextEncodingName": "UTF-8",
-            "WebResourceData": Data(html.utf8),
-            "WebResourceFrameName": "",
-        ]
-        let archive: [String: Any] = [
-            "WebMainResource": main,
-            "WebSubresources": [[String: Any]](),
-        ]
-        return try? PropertyListSerialization.data(
-            fromPropertyList: archive, format: .binary, options: 0)
+        return await PageSaver.load(
+            itemID: item.id, url: url, timeout: timeout, save: save,
+            acceptResult: {
+                NovelDomainGate.isLeaseValid(host: host, token: token)
+            })
     }
 }
 

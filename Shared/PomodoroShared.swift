@@ -1701,7 +1701,8 @@ enum PomodoroStore {
         let components = Calendar.current.dateComponents(
             [.year, .month, .day, .hour, .minute, .second], from: endsAt)
         let trigger = UNCalendarNotificationTrigger(dateMatching: components, repeats: false)
-        center.add(UNNotificationRequest(identifier: identifier, content: content, trigger: trigger))
+        let request = UNNotificationRequest(identifier: identifier, content: content, trigger: trigger)
+        Task { await NotificationBudget.add(request) }
         #endif
     }
 }

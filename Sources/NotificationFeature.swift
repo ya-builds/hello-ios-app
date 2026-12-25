@@ -552,9 +552,14 @@ final class RemainingNotificationStore: ObservableObject {
         }
 
         let now = Date()
-        let preservedSnoozes = remainingPending.filter {
+        // Snoozes count in the 64 budget too: keep the nearest
+        // ones when they alone would exceed it.
+        let preservedSnoozes = Array(remainingPending.filter {
             isPreservedSnooze($0, context: context, now: now)
-        }
+        }.sorted {
+            NotificationBudget.fireDate(of: $0)
+                < NotificationBudget.fireDate(of: $1)
+        }.prefix(max(0, budget)))
         let preservedIDs = Set(preservedSnoozes.map(\.identifier))
         center.removePendingNotificationRequests(withIdentifiers: remainingPending.map(\.identifier).filter { !preservedIDs.contains($0) })
 
@@ -2563,7 +2568,7 @@ enum RemainingNotificationActionHandler {
         } else {
             identifier = "remaining.snooze.\(ruleID)"
         }
-        try? await UNUserNotificationCenter.current().add(
+        await NotificationBudget.add(
             UNNotificationRequest(identifier: identifier, content: snoozed, trigger: trigger)
         )
         await MainActor.run {

@@ -529,8 +529,12 @@ struct PhoneWidgetAction: Codable, Equatable, Identifiable {
     var entryID: String
     /// "start", "pause", "done", "skip", "undoDone" or "undoSkip".
     var action: String
-    /// Start of day of the logical day the widget was showing.
-    var logicalDay: Date
+    /// Legacy: older versions pinned the logical day here. New
+    /// actions record only the operation time; the side that
+    /// processes the action derives the logical day from
+    /// `createdAt` and the day-boundary setting at that moment,
+    /// exactly once. Optional so old queued actions still decode.
+    var logicalDay: Date? = nil
     var createdAt: Date
     /// For undo actions: the moment the entry had been started at
     /// before done/skip cleared it, so undo can restore it.
@@ -666,12 +670,18 @@ enum PhoneWidgetStore {
             defaults?.set(data, forKey: pendingActionsKey)
             defaults?.synchronize()
         }
+        // Optimistic display only: derive the day from the
+        // operation time and the snapshot's boundary. The app
+        // re-derives it when processing; points never use this.
+        let displayDay = HealthStepsDisplaySnapshot.logicalDay(
+            for: action.createdAt,
+            dayBoundaryMinutes: loadSnapshot()?.dayBoundaryMinutes ?? 0)
         if action.action == "start" {
-            markStarted(entryID: action.entryID, logicalDay: action.logicalDay, at: action.createdAt)
+            markStarted(entryID: action.entryID, logicalDay: displayDay, at: action.createdAt)
         } else if action.action.hasPrefix("undo") {
-            unmarkActed(entryID: action.entryID, logicalDay: action.logicalDay)
+            unmarkActed(entryID: action.entryID, logicalDay: displayDay)
         } else {
-            markActed(entryID: action.entryID, logicalDay: action.logicalDay, at: action.createdAt)
+            markActed(entryID: action.entryID, logicalDay: displayDay, at: action.createdAt)
         }
     }
 
@@ -856,7 +866,7 @@ enum PhoneWidgetStore {
             enqueueAction(PhoneWidgetAction(
                 id: UUID(), entryID: feedback.entry.id,
                 action: feedback.action == "done" ? "undoDone" : "undoSkip",
-                logicalDay: feedback.logicalDay, createdAt: now,
+                createdAt: now,
                 restoreStartedAt: feedback.entry.startedAt))
             // The latest snapshot no longer contains the entry, so
             // keep showing its row until the app applies the undo

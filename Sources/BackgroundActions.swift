@@ -88,15 +88,27 @@ enum BackgroundSiteChecker {
     /// used for target/ordering decisions, never shown.
     private static let failureKey = "pocketLink.backgroundCheckFailures.v1"
     private static let failureLock = NSLock()
-    /// Internal per-site cap so one unresponsive site cannot stall
-    /// the whole run. Not a user setting.
-    private static let perSiteTimeout: TimeInterval = 12
-    private static let overallBudget: TimeInterval = 24
-    private static let maxConcurrent = 4
+    /// Batch parameters from the timeout table (画面/バッチ).
+    private static var parameters: UpdateParameters {
+        TimeoutSettingsStore.parameters(for: .batch)
+    }
+    private static var perSiteTimeout: TimeInterval {
+        TimeInterval(parameters.updateCheckSeconds)
+    }
 
     static func run(tag: String?, minAgeHours: Int,
                     order: BackgroundSiteCheckOrder) async {
         SiteCheckMarkStore.pruneStale()
+        // Shared sites join the list here too, not only when the
+        // app opens.
+        let importedShared = await MainActor.run {
+            ShareSiteImporter.importInboxInBackground(linkStore: LinkStore())
+        }
+        if importedShared {
+            NotificationCenter.default.post(
+                name: Notification.Name("pocketLink.notificationsChanged"),
+                object: nil)
+        }
         let now = Date()
         let defaults = UserDefaults.standard
         let globalTiming = CheckTiming(
@@ -147,7 +159,8 @@ enum BackgroundSiteChecker {
         }
         guard !targets.isEmpty else { return }
 
-        let deadline = now.addingTimeInterval(overallBudget)
+        let deadline = now.addingTimeInterval(
+            TimeInterval(parameters.overallSeconds))
         var index = 0
         await withTaskGroup(of: Void.self) { group in
             func startNext() {
@@ -158,7 +171,8 @@ enum BackgroundSiteChecker {
                     await checkOne(item, deadline: deadline)
                 }
             }
-            for _ in 0..<min(maxConcurrent, targets.count) { startNext() }
+            for _ in 0..<min(max(1, parameters.parallelCount),
+                             targets.count) { startNext() }
             while await group.next() != nil {
                 startNext()
             }
@@ -177,7 +191,7 @@ enum BackgroundSiteChecker {
         }
         if !prefetchItems.isEmpty, Date() < deadline {
             await NovelPrefetchCoordinator.shared.run(
-                items: prefetchItems, deadline: deadline)
+                items: prefetchItems, mode: .batch, deadline: deadline)
         }
         NotificationCenter.default.post(
             name: Notification.Name("pocketLink.notificationsChanged"),
@@ -224,7 +238,8 @@ enum BackgroundSiteChecker {
                 NovelStore.shared.domainSettings(forHost: host)
             }
             gateToken = await NovelDomainGate.acquire(
-                host: host, settings: settings, priority: .update)
+                host: host, settings: settings, priority: .update,
+                mode: .batch)
             guard gateToken != nil else { return nil }
         }
         defer {
@@ -256,7 +271,7 @@ enum BackgroundSiteChecker {
         clearFailure(item.id)
         // Novel next-episode state is part of the check result.
         if isNovel {
-            await NovelStore.shared.checkNextEpisode(item)
+            await NovelStore.shared.checkNextEpisode(item, mode: .batch)
         }
         return true
     }
@@ -518,14 +533,15 @@ enum BackgroundPendingActions {
         let boundary = DayBoundary(minutes: taskStore.dayBoundaryMinutes)
         let logicalToday = boundary.logicalDate(for: Date())
         for action in actions.sorted(by: { $0.createdAt < $1.createdAt }) {
+            let actionDay = boundary.logicalDate(for: action.createdAt)
             if action.entryID.hasPrefix("site-"),
                let id = UUID(uuidString: String(action.entryID.dropFirst(5))),
                let item = linkStore.items.first(where: { $0.id == id }) {
                 if action.action == "start" {
-                    if action.logicalDay == logicalToday {
+                    if actionDay == logicalToday {
                         linkStore.startToday(item, at: action.createdAt)
                     }
-                } else if action.logicalDay == logicalToday {
+                } else if actionDay == logicalToday {
                     if action.action == "done" {
                         linkStore.setDoneToday(item, true, at: action.createdAt)
                     } else if action.action == "skip" {
@@ -886,6 +902,78 @@ enum WeatherTaskCreator {
     }
 }
 
+// MARK: - Share-sheet inbox import (shared)
+
+/// Imports sites added through the share sheet. One component
+/// for the foreground and every background update, so a shared
+/// site appears without waiting for the app to open. With Face
+/// ID lock on, background import waits for unlock like pending
+/// widget actions do.
+@MainActor
+enum ShareSiteImporter {
+    @discardableResult
+    static func importInbox(linkStore: LinkStore,
+                            confirmation: Bool,
+                            lockEnabled: Bool) -> Bool {
+        let entries = ShareSiteStore.loadInbox()
+        guard !entries.isEmpty else {
+            publishCatalog(linkStore: linkStore,
+                           confirmation: confirmation,
+                           lockEnabled: lockEnabled)
+            return false
+        }
+        var known = Set(linkStore.items.map {
+            ShareSiteStore.normalizedURLString($0.urlString)
+        })
+        var imported = false
+        for entry in entries.sorted(by: { $0.createdAt < $1.createdAt }) {
+            let normalized = ShareSiteStore.normalizedURLString(entry.urlString)
+            guard !known.contains(normalized),
+                  let url = URL(string: entry.urlString),
+                  ShareSiteStore.isSupportedScheme(url) else { continue }
+            known.insert(normalized)
+            linkStore.upsert(LinkItem(
+                title: entry.title,
+                urlString: entry.urlString,
+                category: entry.tags.first,
+                tags: entry.tags,
+                createdAt: entry.createdAt
+            ))
+            imported = true
+        }
+        ShareSiteStore.removeFromInbox(ids: Set(entries.map(\.id)))
+        publishCatalog(linkStore: linkStore,
+                       confirmation: confirmation,
+                       lockEnabled: lockEnabled)
+        return imported
+    }
+
+    static func publishCatalog(linkStore: LinkStore,
+                               confirmation: Bool,
+                               lockEnabled: Bool) {
+        ShareSiteStore.saveCatalog(ShareSiteCatalog(
+            urls: linkStore.items.map(\.urlString),
+            tags: linkStore.categories,
+            confirmation: confirmation,
+            updatedAt: Date(),
+            lockEnabled: lockEnabled
+        ))
+    }
+
+    /// Background entry: settings come from stored values.
+    @discardableResult
+    static func importInboxInBackground(linkStore: LinkStore) -> Bool {
+        let lock = AppLockStore.currentConfig()
+        guard !lock.enabled else { return false }
+        let defaults = UserDefaults.standard
+        let confirmation = defaults.bool(
+            forKey: "pocketLink.shareSite.confirmation")
+        return importInbox(linkStore: linkStore,
+                           confirmation: confirmation,
+                           lockEnabled: lock.enabled)
+    }
+}
+
 // MARK: - Home screen update (ホーム画面を更新する（裏）)
 
 /// Refreshes the badge, widget snapshot, notifications and Live
@@ -907,6 +995,7 @@ enum BackgroundHomeUpdater {
     static func run() async {
         let linkStore = LinkStore()
         let taskStore = TaskStore(generateOnInit: false)
+        ShareSiteImporter.importInboxInBackground(linkStore: linkStore)
         // Reflect widget / Watch taps first, then generate today's
         // occurrences, so everything below shows the latest state.
         BackgroundPendingActions.apply(linkStore: linkStore,
@@ -987,10 +1076,15 @@ enum BackgroundHomeUpdater {
             dayBoundaryMinutes: taskStore.dayBoundaryMinutes
         )
         reminderStore.notificationsEnabled = notificationStore.masterEnabled
-        let remainingBudget = max(0, 64 - reminderStore.estimatedPendingCount)
+        let pomodoroCount = await UNUserNotificationCenter.current()
+            .pendingNotificationRequests()
+            .filter { $0.identifier == "pomodoro.phaseEnd" }.count
+        let remainingBudget = max(
+            0, 64 - reminderStore.estimatedPendingCount - pomodoroCount)
         let scheduledRemaining = await notificationStore.schedule(
             context: context, budget: remainingBudget)
-        reminderStore.pendingLimit = max(0, 64 - scheduledRemaining)
+        reminderStore.pendingLimit = max(
+            0, 64 - scheduledRemaining - pomodoroCount)
         reminderStore.notificationsEnabled = notificationStore.masterEnabled
         await reminderStore.scheduleAll(requestPermission: false)
         NotificationCenter.default.post(
@@ -1872,7 +1966,8 @@ enum CombinedBackupBuilder {
                 wifiPrefetch: bool("pocketLink.wifiPrefetch", true),
                 pomodoro: PomodoroStore.loadSettings(),
                 health: healthSteps.exportState(),
-                weather: weatherTasks.exportState()
+                weather: weatherTasks.exportState(),
+                timeouts: TimeoutSettingsStore.load()
             ),
             tasks: taskStore.exportBackup(),
             notifications: NotificationBackup(
@@ -2196,8 +2291,9 @@ struct BackgroundShortcutGuideSection: View {
 /// The day-rollover order agreed with the user: apply pending
 /// widget / Watch actions, expire overdue tasks (stopping the
 /// Pomodoro timer), save yesterday's record, create today's
-/// recurring tasks, then check the weather task. Points, health
-/// steps and the share-sheet inbox stay foreground-only.
+/// recurring tasks, then check the weather task. Points and
+/// health steps stay foreground-only; the share-sheet inbox is
+/// imported here too.
 @MainActor
 enum BackgroundDayRollover {
     static func run() async {
@@ -2207,6 +2303,7 @@ enum BackgroundDayRollover {
         //    there is not treated as expired below. With Face ID
         //    lock on this stays queued until unlock, as in the
         //    foreground.
+        ShareSiteImporter.importInboxInBackground(linkStore: linkStore)
         BackgroundPendingActions.apply(linkStore: linkStore,
                                        taskStore: taskStore)
         // 2. Expire overdue tasks; a started one that expired

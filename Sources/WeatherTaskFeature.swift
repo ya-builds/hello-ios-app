@@ -222,6 +222,8 @@ final class WeatherTaskStore: ObservableObject {
     @Published private(set) var state = WeatherTaskState()
     @Published private(set) var statusText: String?
     @Published private(set) var isChecking = false
+    /// Screen or batch parameters for the fetch in flight.
+    private var currentUpdateMode: UpdateMode = .screen
     @Published private(set) var locationPermissionNeeded = false
     /// Candidates waiting for the user to pick one in settings.
     @Published private(set) var candidates: [WeatherPlaceCandidate] = []
@@ -423,6 +425,7 @@ final class WeatherTaskStore: ObservableObject {
     func searchPlaces(_ text: String) async {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, !isSearchingPlaces else { return }
+        currentUpdateMode = .screen
         isSearchingPlaces = true
         defer { isSearchingPlaces = false }
         candidateInputName = trimmed
@@ -520,6 +523,7 @@ final class WeatherTaskStore: ObservableObject {
                fromBackgroundShortcut: Bool = false,
                createTask: (WeatherTaskKind, Date, String, String) -> Bool) async -> [String] {
         guard state.enabled, !isChecking else { return [] }
+        currentUpdateMode = fromBackgroundShortcut ? .batch : .screen
         let today = boundary.logicalDate(for: Date())
         let todayKey = Self.dayKey(today)
         if !force {
@@ -810,7 +814,7 @@ final class WeatherTaskStore: ObservableObject {
             var results: [GeocodeResult]?
         }
         do {
-            var request = URLRequest(url: url, timeoutInterval: 15)
+            var request = URLRequest(url: url, timeoutInterval: TimeInterval(TimeoutSettingsStore.parameters(for: currentUpdateMode).weatherSeconds))
             request.cachePolicy = .reloadIgnoringLocalCacheData
             let (data, response) = try await URLSession.shared.data(for: request)
             guard (response as? HTTPURLResponse)?.statusCode == 200,
@@ -852,7 +856,7 @@ final class WeatherTaskStore: ObservableObject {
             var daily: Daily?
         }
         do {
-            var request = URLRequest(url: url, timeoutInterval: 15)
+            var request = URLRequest(url: url, timeoutInterval: TimeInterval(TimeoutSettingsStore.parameters(for: currentUpdateMode).weatherSeconds))
             request.cachePolicy = .reloadIgnoringLocalCacheData
             let (data, response) = try await URLSession.shared.data(for: request)
             guard (response as? HTTPURLResponse)?.statusCode == 200,

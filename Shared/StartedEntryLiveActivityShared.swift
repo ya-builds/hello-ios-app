@@ -223,19 +223,11 @@ struct StartedEntryLiveActivityIntent: LiveActivityIntent {
             action: action
         )
         #else
-        let snapshot = PhoneWidgetStore.loadSnapshot()
-        let boundaryMinutes = snapshot?.dayBoundaryMinutes
-            ?? PhoneWidgetAppGroup.defaults?.integer(
-                forKey: "mirror.pocketLink.dayBoundaryMinutes") ?? 0
-        let logicalDay = snapshot?.day(for: Date())?.logicalDay
-            ?? HealthStepsDisplaySnapshot.logicalDay(
-                for: Date(), dayBoundaryMinutes: boundaryMinutes)
         PhoneWidgetStore.enqueueAction(
             PhoneWidgetAction(
                 id: UUID(),
                 entryID: entryID,
                 action: action == "complete" ? "done" : action,
-                logicalDay: logicalDay,
                 createdAt: Date()
             )
         )
@@ -507,7 +499,17 @@ actor StartedEntryLiveActivityManager {
         } else if let previousSelectedID,
                   let oldIndex = previousItems.firstIndex(
                     where: { $0.entryID == previousSelectedID }) {
-            selected = items[min(oldIndex, items.count - 1)]
+            // The chosen entry (and possibly the ones after it)
+            // disappeared together: show the first entry after it
+            // in the old order that is still started, wrapping to
+            // the first. Taking the old index in the new list
+            // would skip one.
+            let remainingIDs = Set(items.map(\.entryID))
+            selected = previousItems.dropFirst(oldIndex + 1)
+                .first { remainingIDs.contains($0.entryID) }
+                .flatMap { next in
+                    items.first { $0.entryID == next.entryID }
+                } ?? items[0]
         } else {
             selected = items[0]
         }
