@@ -1010,6 +1010,21 @@ struct SettingsBackup: Codable {
     /// so older backup files still decode; missing means the
     /// initial value (no confirmation screen).
     var shareSiteConfirmation: Bool? = nil
+    /// Backup iCloud sync-copy settings. Optional so older
+    /// backup files still decode; missing means the initial
+    /// values (no destination, generations same as main,
+    /// Wi-Fi only on).
+    var backupSync: BackupSyncSettings? = nil
+}
+
+/// Backup sync-copy settings: destination folder (name and
+/// security-scoped bookmark), generations (0 = same as the main
+/// backup) and whether sync copy runs only on Wi-Fi.
+struct BackupSyncSettings: Codable {
+    var folderName: String? = nil
+    var folderBookmark: Data? = nil
+    var generations: Int = 0
+    var wifiOnly: Bool = true
 }
 
 struct CombinedBackup: Codable {
@@ -7075,6 +7090,7 @@ struct ContentView: View {
             // Missing in an older backup means the initial value
             // (no confirmation screen).
             shareSiteConfirmation = settings.shareSiteConfirmation ?? false
+            BackupSettingsStore.shared.importSyncSettings(settings.backupSync)
             if let tasks = settings.tasks {
                 taskStore.setDayBoundaryMinutes(tasks.dayBoundaryMinutes)
             }
@@ -8148,6 +8164,7 @@ extension URL: @retroactive Identifiable { public var id: String { absoluteStrin
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("6.96", ["バックアップをiCloudへ同期コピーできるようにしました。"]),
         ("6.95", ["設定画面を見直しました。"]),
         ("6.94", ["ウィジェットの表示を見直しました。"]),
         ("6.93", ["キャラクターを追加しました。"]),
