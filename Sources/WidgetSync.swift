@@ -145,6 +145,7 @@ struct LiveActivitySettingsRows: View {
                     settings: $liveActivityPhoto
                 ) { onPhotoChange() }
             }
+            .disabled(!pomodoroSettings.allLiveActivitiesEnabled)
             Text("ロック画面とDynamic Islandに表示します。タスク名を隠すと「タスク1」のような表示になりますが、ボタンはそのまま使えます。")
                 .font(.caption)
                 .foregroundStyle(.secondary)
@@ -161,10 +162,14 @@ struct LiveActivitySettingsRows: View {
                    )) {
                 Text("キャラクター＋残り時間")
                     .tag(PomodoroDynamicIslandDisplay.characterAndTime)
+                Text("トマト＋残り時間")
+                    .tag(PomodoroDynamicIslandDisplay.tomatoAndTime)
                 Text("残り時間だけ")
                     .tag(PomodoroDynamicIslandDisplay.timeOnly)
                 Text("集中・休憩＋残り時間")
                     .tag(PomodoroDynamicIslandDisplay.phaseAndTime)
+                Text("アイコンだけ")
+                    .tag(PomodoroDynamicIslandDisplay.iconOnly)
             }
             .tint(.primary)
             .disabled(!pomodoroSettings.effectivePomodoroLiveActivityEnabled)
@@ -186,9 +191,13 @@ struct LiveActivitySettingsRows: View {
                     .tag(StartedEntryDynamicIslandDisplay.timeOnly)
                 Text("キャラクター＋時間")
                     .tag(StartedEntryDynamicIslandDisplay.characterAndTime)
+                Text("アイコンだけ")
+                    .tag(StartedEntryDynamicIslandDisplay.iconOnly)
             }
             .tint(.primary)
             .disabled(!pomodoroSettings.effectiveStartedEntryLiveActivityEnabled)
+            nameCharacterLimitRow(\.startedEntryNameCharacterLimit)
+                .disabled(!pomodoroSettings.effectiveStartedEntryLiveActivityEnabled)
 
             sectionHeading("未完了タスク")
             if pomodoroSettings.effectiveRemainingLiveActivityEnabled {
@@ -270,9 +279,13 @@ struct LiveActivitySettingsRows: View {
                     .tag(RemainingDynamicIslandDisplay.countOnly)
                 Text("キャラクター＋件数")
                     .tag(RemainingDynamicIslandDisplay.characterAndCount)
+                Text("アイコンだけ")
+                    .tag(RemainingDynamicIslandDisplay.iconOnly)
             }
             .tint(.primary)
             .disabled(!pomodoroSettings.effectiveRemainingLiveActivityEnabled)
+            nameCharacterLimitRow(\.remainingNameCharacterLimit)
+                .disabled(!pomodoroSettings.effectiveRemainingLiveActivityEnabled)
             Text("未完了タスクはタグにかかわらず全件表示し、サイトは含みません。")
                 .font(.caption)
                 .foregroundStyle(.secondary)
@@ -289,6 +302,23 @@ struct LiveActivitySettingsRows: View {
         Text(title)
             .font(.headline)
             .padding(.top, 8)
+    }
+
+    /// Per-kind name length for the compact Dynamic Island. The
+    /// preview above each kind uses the same value, so changing
+    /// it shows how the name is cut.
+    private func nameCharacterLimitRow(
+        _ keyPath: WritableKeyPath<PomodoroSettings, Int>
+    ) -> some View {
+        HStack(spacing: 6) {
+            Text("名前の文字数")
+            Spacer(minLength: 8)
+            Text("\(pomodoroSettings[keyPath: keyPath])文字")
+                .foregroundStyle(.secondary)
+            Stepper("", value: dynamicIslandBinding(keyPath),
+                    in: 1...10)
+            .labelsHidden()
+        }
     }
 
     private func preview(
@@ -916,7 +946,7 @@ struct LiveActivityPreviewView: View {
     private var startedState: StartedEntryLiveActivityAttributes.ContentState {
         let entry = previewEntries.first
         return .init(
-            title: entry?.title ?? "勉強サイト",
+            title: "勉強サイトの続きをやる",
             memo: entry?.memo ?? "",
             tag: entry?.tags.first ?? "勉強",
             startedAt: Date().addingTimeInterval(-300),
@@ -929,7 +959,9 @@ struct LiveActivityPreviewView: View {
             backgroundHex: theme.backgroundHex,
             photo: photo,
             dynamicIslandDisplayRaw: settings.startedEntryDynamicIslandDisplay.rawValue,
-            showsTaskNames: settings.liveActivityShowsTaskNames)
+            showsTaskNames: settings.liveActivityShowsTaskNames,
+            dynamicIslandNameCharacterLimit:
+                settings.startedEntryNameCharacterLimit)
     }
 
     private var remainingState: RemainingLiveActivityAttributes.ContentState {
@@ -941,7 +973,7 @@ struct LiveActivityPreviewView: View {
         let range = TimeInterval(
             min(max(settings.remainingNearMinutes, 1), 1440) * 60)
         let now = Date()
-        let sampleTitles = ["勉強サイト", "英単語", "散歩"]
+        let sampleTitles = ["勉強サイトの続きをやる", "英単語", "散歩"]
         let pool = (0..<3).map { index -> RemainingLiveActivityTask in
             let entry = previewEntries.indices.contains(index)
                 ? previewEntries[index] : nil
@@ -953,7 +985,8 @@ struct LiveActivityPreviewView: View {
             }
             return RemainingLiveActivityTask(
                 id: "task-preview-\(index)",
-                title: entry?.title ?? sampleTitles[index],
+                title: index == 0 ? sampleTitles[0]
+                    : (entry?.title ?? sampleTitles[index]),
                 tag: entry?.tags.first ?? "勉強",
                 startedAt: nil,
                 scheduledStartAt: start,
@@ -978,6 +1011,8 @@ struct LiveActivityPreviewView: View {
             photo: photo,
             dynamicIslandDisplayRaw: settings.remainingDynamicIslandDisplay.rawValue,
             showsTaskNames: settings.liveActivityShowsTaskNames,
+            dynamicIslandNameCharacterLimit:
+                settings.remainingNameCharacterLimit,
             nearCount: selection.nearCount,
             selectionModeRaw: selection.mode.rawValue)
     }

@@ -200,6 +200,9 @@ struct RemainingLiveActivityAttributes: ActivityAttributes {
         /// Optional so activities started by an older version decode;
         /// absent means names are shown.
         var showsTaskNames: Bool? = nil
+        /// Optional so activities started by an older version decode;
+        /// absent means six characters.
+        var dynamicIslandNameCharacterLimit: Int? = nil
         /// Face ID lock display ("show" / "countOnly" / "hide"),
         /// following the widget setting. Optional so activities
         /// started by an older version decode; absent means show.
@@ -219,6 +222,10 @@ struct RemainingLiveActivityAttributes: ActivityAttributes {
 
         var appLockDisplay: AppLockWidgetDisplay {
             AppLockWidgetDisplay(rawValue: appLockDisplayRaw ?? "") ?? .show
+        }
+
+        var nameCharacterLimit: Int {
+            min(max(dynamicIslandNameCharacterLimit ?? 6, 1), 10)
         }
 
         var dynamicIslandDisplay: RemainingDynamicIslandDisplay {
@@ -409,6 +416,8 @@ actor RemainingLiveActivityManager {
             dynamicIslandDisplayRaw: settings.remainingDynamicIslandDisplay.rawValue,
             showsTaskNames: settings.liveActivityShowsTaskNames
                 && AppLockStore.surfaceConfig().effectiveWidgetDisplay == .show,
+            dynamicIslandNameCharacterLimit:
+                settings.remainingNameCharacterLimit,
             appLockDisplayRaw: AppLockStore.surfaceConfig()
                 .effectiveWidgetDisplay.rawValue,
             nearCount: selectionMode == .near

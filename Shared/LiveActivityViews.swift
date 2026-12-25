@@ -12,6 +12,23 @@ import WidgetKit
 
 // MARK: - Common pieces
 
+/// Compact Dynamic Island name, cut to the user-chosen character
+/// count from the left with an ellipsis. The island width (and
+/// whether iOS hides the clock/battery) depends on the device,
+/// so the count is a setting rather than a fixed width.
+func dynamicIslandName(_ title: String, limit: Int) -> String {
+    let limit = min(max(limit, 1), 10)
+    guard title.count > limit else { return title }
+    return String(title.prefix(limit)) + "…"
+}
+
+/// Width for that name at footnote size: roughly 13pt per
+/// full-width character plus room for the ellipsis. Used as a
+/// maximum, so a shorter name keeps the island narrower.
+func dynamicIslandNameWidth(limit: Int) -> CGFloat {
+    CGFloat(min(max(limit, 1), 10)) * 13 + 10
+}
+
 /// Small drawn character face for widgets and Live Activities.
 struct WidgetCharacterFace: View {
     var characterID: String = "bear"
@@ -411,6 +428,8 @@ struct PomodoroDynamicIslandPieces {
         switch state.dynamicIslandDisplay {
         case .characterAndTime:
             PomodoroLiveActivityCharacter(state: state, isStale: isStale, size: 24)
+        case .tomatoAndTime:
+            TomatoIcon(size: 20)
         case .timeOnly:
             EmptyView()
         case .phaseAndTime:
@@ -418,12 +437,21 @@ struct PomodoroDynamicIslandPieces {
                 .font(.subheadline.weight(.semibold))
                 .lineLimit(1)
                 .frame(width: 64, alignment: .leading)
+        case .iconOnly:
+            if state.appLockDisplay == .hide {
+                Image(systemName: "lock.fill")
+                    .foregroundStyle(Color(hex: state.accentHex))
+            } else {
+                TomatoIcon(size: 20)
+            }
         }
     }
 
     @ViewBuilder
     var compactTrailing: some View {
-        if state.appLockDisplay == .hide {
+        if state.dynamicIslandDisplay == .iconOnly {
+            EmptyView()
+        } else if state.appLockDisplay == .hide {
             Image(systemName: "lock.fill")
                 .font(.subheadline.weight(.bold))
                 .frame(width: 52)
@@ -624,22 +652,35 @@ struct StartedEntryDynamicIslandPieces {
     var compactLeading: some View {
         switch state.dynamicIslandDisplay {
         case .titleAndTime:
-            Text(state.displayTitle(kind: kind))
-                .font(.subheadline.weight(.semibold))
+            Text(dynamicIslandName(state.displayTitle(kind: kind),
+                                   limit: state.nameCharacterLimit))
+                .font(.footnote.weight(.semibold))
                 .lineLimit(1)
                 .truncationMode(.tail)
-                .frame(width: 96, alignment: .leading)
+                .frame(maxWidth: dynamicIslandNameWidth(
+                    limit: state.nameCharacterLimit),
+                       alignment: .leading)
                 .accessibilityLabel(state.displayTitle(kind: kind))
         case .timeOnly:
             EmptyView()
         case .characterAndTime:
             StartedEntryLiveActivityCharacter(state: state, kind: kind, size: 24)
+        case .iconOnly:
+            if state.appLockDisplay == .hide {
+                Image(systemName: "lock.fill")
+                    .foregroundStyle(Color(hex: state.accentHex))
+            } else {
+                Image(systemName: kind == "task" ? "checklist" : state.themeSymbol)
+                    .foregroundStyle(Color(hex: state.accentHex))
+            }
         }
     }
 
     @ViewBuilder
     var compactTrailing: some View {
-        if state.appLockDisplay == .hide {
+        if state.dynamicIslandDisplay == .iconOnly {
+            EmptyView()
+        } else if state.appLockDisplay == .hide {
             Image(systemName: "lock.fill")
                 .font(.subheadline.weight(.bold))
                 .frame(width: 52)
@@ -650,9 +691,15 @@ struct StartedEntryDynamicIslandPieces {
         }
     }
 
+    @ViewBuilder
     var minimal: some View {
-        Image(systemName: kind == "task" ? "checklist" : state.themeSymbol)
-            .foregroundStyle(Color(hex: state.accentHex))
+        if state.appLockDisplay == .hide {
+            Image(systemName: "lock.fill")
+                .foregroundStyle(Color(hex: state.accentHex))
+        } else {
+            Image(systemName: kind == "task" ? "checklist" : state.themeSymbol)
+                .foregroundStyle(Color(hex: state.accentHex))
+        }
     }
 }
 
@@ -995,14 +1042,17 @@ struct RemainingDynamicIslandPieces {
         case .nextTaskAndCount:
             HStack(spacing: 4) {
                 Image(systemName: "pawprint.fill")
-                    .font(.subheadline.weight(.bold))
+                    .font(.footnote.weight(.bold))
                     .foregroundStyle(Color(hex: state.accentHex))
-                Text(state.compactLeadingTitle)
-                    .font(.subheadline.weight(.semibold))
+                Text(dynamicIslandName(state.compactLeadingTitle,
+                                       limit: state.nameCharacterLimit))
+                    .font(.footnote.weight(.semibold))
                     .lineLimit(1)
                     .truncationMode(.tail)
             }
-            .frame(width: 96, alignment: .leading)
+            .frame(maxWidth: 18 + dynamicIslandNameWidth(
+                limit: state.nameCharacterLimit),
+                   alignment: .leading)
             .accessibilityLabel(state.remainingCount == 0
                                 ? "タスクはおしまい"
                                 : "次のタスク、\(state.compactLeadingTitle)")
@@ -1022,12 +1072,24 @@ struct RemainingDynamicIslandPieces {
                     .foregroundStyle(Color(hex: state.accentHex))
                     .frame(width: 24, height: 24)
             }
+        case .iconOnly:
+            if state.appLockDisplay == .hide {
+                Image(systemName: "lock.fill")
+                    .font(.subheadline.weight(.bold))
+                    .foregroundStyle(Color(hex: state.accentHex))
+            } else {
+                Image(systemName: "pawprint.fill")
+                    .font(.subheadline.weight(.bold))
+                    .foregroundStyle(Color(hex: state.accentHex))
+            }
         }
     }
 
     @ViewBuilder
     var compactTrailing: some View {
-        if state.appLockDisplay == .hide {
+        if state.dynamicIslandDisplay == .iconOnly {
+            EmptyView()
+        } else if state.appLockDisplay == .hide {
             Image(systemName: "lock.fill")
                 .font(.subheadline.weight(.bold))
         } else if state.isNearMode {
@@ -1045,6 +1107,10 @@ struct RemainingDynamicIslandPieces {
     var minimal: some View {
         if state.appLockDisplay == .hide {
             Image(systemName: "lock.fill")
+                .font(.subheadline.weight(.bold))
+                .foregroundStyle(Color(hex: state.accentHex))
+        } else if state.dynamicIslandDisplay == .iconOnly {
+            Image(systemName: "pawprint.fill")
                 .font(.subheadline.weight(.bold))
                 .foregroundStyle(Color(hex: state.accentHex))
         } else {

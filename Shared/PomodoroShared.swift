@@ -13,18 +13,24 @@ enum RemainingDynamicIslandDisplay: String, Codable, Equatable, CaseIterable {
     case nextTaskAndCount
     case countOnly
     case characterAndCount
+    /// Smallest footprint: one small icon, no text, so the
+    /// island stays as narrow as possible.
+    case iconOnly
 }
 
 enum PomodoroDynamicIslandDisplay: String, Codable, Equatable, CaseIterable {
     case characterAndTime
+    case tomatoAndTime
     case timeOnly
     case phaseAndTime
+    case iconOnly
 }
 
 enum StartedEntryDynamicIslandDisplay: String, Codable, Equatable, CaseIterable {
     case titleAndTime
     case timeOnly
     case characterAndTime
+    case iconOnly
 }
 
 /// Which incomplete task the remaining-task Live Activity puts
@@ -86,6 +92,13 @@ struct PomodoroSettings: Codable, Equatable {
     /// remaining-task rows read タスク1, タスク2, ... and a started
     /// entry reads タスク or サイト, while the buttons still work.
     var liveActivityShowsTaskNames: Bool = true
+    /// How many leading characters of a name the compact Dynamic
+    /// Island shows before an ellipsis, set separately for the
+    /// started-entry and remaining-task activities. The island
+    /// width (and whether iOS hides the clock/battery) depends
+    /// on the device, so this is adjustable per device.
+    var startedEntryNameCharacterLimit: Int = 6
+    var remainingNameCharacterLimit: Int = 6
     /// Remaining-task Live Activity selection (上から1件 / 直近).
     /// Defaults to the long-standing top-of-list behaviour.
     var remainingTaskSelectionMode: RemainingTaskSelectionMode = .first
@@ -119,6 +132,8 @@ struct PomodoroSettings: Codable, Equatable {
             .characterAndTime,
         dynamicIslandPriorityMode: DynamicIslandPriorityMode = .automatic,
         liveActivityShowsTaskNames: Bool = true,
+        startedEntryNameCharacterLimit: Int = 6,
+        remainingNameCharacterLimit: Int = 6,
         remainingTaskSelectionMode: RemainingTaskSelectionMode = .first,
         remainingNearMinutes: Int = 120,
         remainingNearPriority: RemainingNearPriority = .startTime,
@@ -141,6 +156,10 @@ struct PomodoroSettings: Codable, Equatable {
             startedEntryDynamicIslandDisplay
         self.dynamicIslandPriorityMode = dynamicIslandPriorityMode
         self.liveActivityShowsTaskNames = liveActivityShowsTaskNames
+        self.startedEntryNameCharacterLimit =
+            startedEntryNameCharacterLimit
+        self.remainingNameCharacterLimit =
+            remainingNameCharacterLimit
         self.remainingTaskSelectionMode = remainingTaskSelectionMode
         self.remainingNearMinutes = remainingNearMinutes
         self.remainingNearPriority = remainingNearPriority
@@ -168,6 +187,8 @@ struct PomodoroSettings: Codable, Equatable {
         case startedEntryDynamicIslandDisplay
         case dynamicIslandPriorityMode
         case liveActivityShowsTaskNames
+        case startedEntryNameCharacterLimit
+        case remainingNameCharacterLimit
         case remainingTaskSelectionMode
         case remainingNearMinutes
         case remainingNearPriority
@@ -231,6 +252,13 @@ struct PomodoroSettings: Codable, Equatable {
         liveActivityShowsTaskNames = try container.decodeIfPresent(
             Bool.self, forKey: .liveActivityShowsTaskNames
         ) ?? true
+        // Absent in older settings/backups: six characters each.
+        startedEntryNameCharacterLimit = try container.decodeIfPresent(
+            Int.self, forKey: .startedEntryNameCharacterLimit
+        ) ?? 6
+        remainingNameCharacterLimit = try container.decodeIfPresent(
+            Int.self, forKey: .remainingNameCharacterLimit
+        ) ?? 6
         // Absent in older settings/backups: top-of-list selection,
         // 120-minute near range, start-time priority, no fallback.
         remainingTaskSelectionMode = try container.decodeIfPresent(
@@ -304,6 +332,14 @@ struct PomodoroSettings: Codable, Equatable {
             forKey: .liveActivityShowsTaskNames
         )
         try container.encode(
+            startedEntryNameCharacterLimit,
+            forKey: .startedEntryNameCharacterLimit
+        )
+        try container.encode(
+            remainingNameCharacterLimit,
+            forKey: .remainingNameCharacterLimit
+        )
+        try container.encode(
             remainingTaskSelectionMode,
             forKey: .remainingTaskSelectionMode
         )
@@ -363,6 +399,10 @@ struct PomodoroSettings: Codable, Equatable {
                 startedEntryDynamicIslandDisplay,
             dynamicIslandPriorityMode: dynamicIslandPriorityMode,
             liveActivityShowsTaskNames: liveActivityShowsTaskNames,
+            startedEntryNameCharacterLimit:
+                min(max(startedEntryNameCharacterLimit, 1), 10),
+            remainingNameCharacterLimit:
+                min(max(remainingNameCharacterLimit, 1), 10),
             remainingTaskSelectionMode: remainingTaskSelectionMode,
             remainingNearMinutes: min(max(remainingNearMinutes, 1), 1440),
             remainingNearPriority: remainingNearPriority,
