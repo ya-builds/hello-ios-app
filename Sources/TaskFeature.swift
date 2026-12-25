@@ -3199,23 +3199,61 @@ struct TaskOccurrenceEditView: View {
 
     let card: TaskCardData
     let onSaveMemo: (String) -> Void
+    /// Saves the definition itself; used by the start-time
+    /// fields below for one-off tasks.
+    var onSaveDefinition: ((TaskDefinition) -> Void)? = nil
     var onPause: (() -> Void)? = nil
     var onPostpone: (() -> Void)? = nil
     let onEditDefinition: () -> Void
 
     @State private var extraMemo: String
+    @State private var hasStartTime: Bool
+    @State private var startTime: Date
 
     init(card: TaskCardData,
          onSaveMemo: @escaping (String) -> Void,
+         onSaveDefinition: ((TaskDefinition) -> Void)? = nil,
          onPause: (() -> Void)? = nil,
          onPostpone: (() -> Void)? = nil,
          onEditDefinition: @escaping () -> Void) {
         self.card = card
         self.onSaveMemo = onSaveMemo
+        self.onSaveDefinition = onSaveDefinition
         self.onPause = onPause
         self.onPostpone = onPostpone
         self.onEditDefinition = onEditDefinition
         _extraMemo = State(initialValue: card.occurrence.extraMemo)
+        _hasStartTime = State(
+            initialValue: card.definition.hasStartTimeValue)
+        _startTime = State(initialValue: Calendar.current.date(
+            bySettingHour: card.definition.hour,
+            minute: card.definition.minute,
+            second: 0,
+            of: Date()) ?? Date())
+    }
+
+    /// One-off tasks change their start time right here instead
+    /// of through the repeat settings; a repeating task's time
+    /// belongs to every occurrence, so it stays in the editor
+    /// reached from 繰り返し設定を開く.
+    private var isOneOff: Bool {
+        card.definition.repeatKind == .once
+    }
+
+    private func saveAll() {
+        onSaveMemo(extraMemo.trimmingCharacters(
+            in: .whitespacesAndNewlines))
+        if isOneOff, let onSaveDefinition {
+            var updated = card.definition
+            let parts = Calendar.current.dateComponents(
+                [.hour, .minute], from: startTime)
+            updated.hasStartTime = hasStartTime
+            updated.hour = parts.hour ?? updated.hour
+            updated.minute = parts.minute ?? updated.minute
+            if updated != card.definition {
+                onSaveDefinition(updated)
+            }
+        }
     }
 
     var body: some View {
@@ -3257,6 +3295,15 @@ struct TaskOccurrenceEditView: View {
                     TextEditor(text: $extraMemo)
                         .frame(minHeight: 80)
                 }
+                if isOneOff {
+                    Section {
+                        Toggle("開始時間を設定", isOn: $hasStartTime)
+                        if hasStartTime {
+                            DatePicker("開始時刻", selection: $startTime,
+                                       displayedComponents: .hourAndMinute)
+                        }
+                    }
+                }
                 if card.isPending, card.occurrence.startedAt != nil, let onPause {
                     Section {
                         Button {
@@ -3279,7 +3326,7 @@ struct TaskOccurrenceEditView: View {
                 }
                 Section {
                     Button {
-                        onSaveMemo(extraMemo.trimmingCharacters(in: .whitespacesAndNewlines))
+                        saveAll()
                         dismiss()
                         // Let this sheet close before the caller presents the
                         // definition editor.
@@ -3287,7 +3334,11 @@ struct TaskOccurrenceEditView: View {
                             onEditDefinition()
                         }
                     } label: {
-                        Label("繰り返し設定を開く", systemImage: "repeat")
+                        if isOneOff {
+                            Label("編集を開く", systemImage: "pencil")
+                        } else {
+                            Label("繰り返し設定を開く", systemImage: "repeat")
+                        }
                     }
                 }
             }
@@ -3299,7 +3350,7 @@ struct TaskOccurrenceEditView: View {
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("保存") {
-                        onSaveMemo(extraMemo.trimmingCharacters(in: .whitespacesAndNewlines))
+                        saveAll()
                         dismiss()
                     }
                 }

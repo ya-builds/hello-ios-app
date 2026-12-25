@@ -181,10 +181,15 @@ struct LiveActivitySettingsRows: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            Toggle("", isOn: isOn)
-                .labelsHidden()
-                .disabled(switchDisabled)
-                .accessibilityLabel("\(title)を表示")
+            HStack(spacing: 6) {
+                Text("使用")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                Toggle("", isOn: isOn)
+                    .labelsHidden()
+                    .disabled(switchDisabled)
+                    .accessibilityLabel("\(title)を使用")
+            }
         }
         .padding(.top, 8)
     }

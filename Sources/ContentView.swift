@@ -2254,6 +2254,8 @@ struct ContentView: View {
         .sheet(item: $editingTaskOccurrence) { card in
             TaskOccurrenceEditView(card: card, onSaveMemo: { memo in
                 taskStore.setExtraMemo(memo, for: card)
+            }, onSaveDefinition: { updated in
+                saveTaskDefinition(updated)
             }, onPause: {
                 pauseTask(card)
             }, onPostpone: {
@@ -3264,7 +3266,29 @@ struct ContentView: View {
             return
         }
         if url.host == "pomodoro" {
+            // Directly to the Pomodoro screen, wherever the app
+            // was left (list, settings, a site, records).
+            browsingItem = nil
+            showingSettings = false
+            showingRecords = false
             showingPomodoro = true
+            return
+        }
+        if url.host == "task" {
+            // Directly to that task's screen (the occurrence
+            // view). If it no longer exists, fall back to the
+            // list instead of opening nothing.
+            browsingItem = nil
+            showingSettings = false
+            showingRecords = false
+            showingPomodoro = false
+            let idText = url.pathComponents.dropFirst().first ?? ""
+            if let occurrenceID = UUID(uuidString: idText),
+               let card = taskStore.visibleCards()
+                   .first(where: { $0.id == occurrenceID }) {
+                editingTaskOccurrence = card
+            }
+            applyPendingWidgetActions()
             return
         }
         if url.host == "daily-note" {
@@ -6163,7 +6187,14 @@ struct ContentView: View {
         Button {
             editingTaskDefinition = card.definition
         } label: {
-            Label("繰り返し設定", systemImage: "repeat")
+            // A one-off task has no repeat to set; the same
+            // editor is where its start time changes, so call
+            // it 編集 instead of 繰り返し設定.
+            if card.definition.repeatKind == .once {
+                Label("編集", systemImage: "pencil")
+            } else {
+                Label("繰り返し設定", systemImage: "repeat")
+            }
         }
         if let shortcutName = card.definition.shortcutName {
             Button {
@@ -8291,6 +8322,7 @@ extension URL: @retroactive Identifiable { public var id: String { absoluteStrin
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("7.09", ["Live Activityと通知の表示を見直しました。"]),
         ("7.08", ["Live Activityの設定とタスクの操作を見直しました。"]),
         ("7.07", ["キャラクターの表示を見直しました。"]),
         ("7.06", ["背景キャラクターとDynamic Islandの表示を見直しました。"]),

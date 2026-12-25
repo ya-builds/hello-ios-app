@@ -561,7 +561,21 @@ final class RemainingNotificationStore: ObservableObject {
         let regularBudget = max(0, budget - preservedSnoozes.count)
         guard regularBudget > 0 else { return preservedSnoozes.count }
 
-        let chainDecisions = updateChainStates(context: context, now: now)
+        // Chains that already delivered a notification, so a
+        // chain first observed after its start is not notified
+        // again immediately when the start notification did fire.
+        let delivered = await center.deliveredNotificationRequests()
+        guard generation == scheduleGeneration else { return 0 }
+        let deliveredChainKeys = Set(delivered.compactMap { request -> String? in
+            let info = request.content.userInfo
+            guard let ruleID = info["ruleID"] as? String,
+                  let chainStartText = info["chainStart"] as? String,
+                  let chainStart = Double(chainStartText) else { return nil }
+            return "\(ruleID)|\(Int(chainStart))"
+        })
+        let chainDecisions = updateChainStates(
+            context: context, now: now,
+            deliveredChainKeys: deliveredChainKeys)
 
         // Allocation groups: one group per remaining rule, and one group per
         // task definition for a task-tag rule, so a single task cannot fill
@@ -569,12 +583,13 @@ final class RemainingNotificationStore: ObservableObject {
         var candidateGroups = settings.rules
             .filter { $0.isEnabled && !settings.stoppedRuleIDs.contains($0.id.uuidString) }
             .flatMap { rule -> [[Candidate]] in
-                if isTaskRule(rule, context: context) {
-                    return taskCandidateGroups(for: rule, context: context, now: now, limit: regularBudget, decisions: chainDecisions)
-                }
+                // Task-tag rules are handled with the other task
+                // timing chains below.
+                if isTaskRule(rule, context: context) { return [] }
                 let candidates = remainingCandidates(for: rule, context: context, now: now, limit: regularBudget, decisions: chainDecisions)
                 return candidates.isEmpty ? [] : [candidates]
             }
+        candidateGroups += taskTimingCandidateGroups(context: context, now: now, limit: regularBudget, decisions: chainDecisions)
         candidateGroups += siteTimingCandidateGroups(context: context, now: now, limit: regularBudget)
         candidateGroups = mergeCompletionCandidates(groups: candidateGroups)
         let selected = allocate(groups: candidateGroups, budget: regularBudget, now: now)
@@ -705,6 +720,31 @@ final class RemainingNotificationStore: ObservableObject {
         return context.taskTags.contains(tag)
     }
 
+    /// Task tags with their own enabled notification rule. Tasks
+    /// on other tags take their start/completion timing from the
+    /// overall rule, the same way sites do; before this, a task
+    /// with a start time but no task-tag rule never got a start
+    /// notification and only counted in the overall remaining
+    /// notification at the rule's own time.
+    private func tagsWithEnabledTaskRule(
+        context: RemainingNotificationContext
+    ) -> Set<String> {
+        Set(settings.rules.compactMap { rule -> String? in
+            guard rule.isEnabled,
+                  !settings.stoppedRuleIDs.contains(rule.id.uuidString),
+                  let tag = rule.tag,
+                  context.taskTags.contains(tag) else { return nil }
+            return tag
+        })
+    }
+
+    private var enabledOverallRule: RemainingNotificationRule? {
+        settings.rules.first {
+            $0.isEnabled && $0.tag == nil
+                && !settings.stoppedRuleIDs.contains($0.id.uuidString)
+        }
+    }
+
     private func hasPendingTask(forRepeatOriginID originID: UUID,
                                 context: RemainingNotificationContext) -> Bool {
         let definitionsByID = Dictionary(context.taskDefinitions.map { ($0.id, $0) },
@@ -750,7 +790,7 @@ final class RemainingNotificationStore: ObservableObject {
             let stillPending = context.taskCards.contains { card in
                 card.isPending
                     && card.definition.id == definitionID
-                    && card.definition.tag == rule.tag
+                    && (rule.tag == nil || card.definition.tag == rule.tag)
                     && calendar.startOfDay(for: card.occurrence.scheduledDay) == scheduledDay
                     && (phase != "completion" || card.occurrence.startedAt != nil)
                     && (phase != "start" || card.occurrence.startedAt == nil)
@@ -760,10 +800,13 @@ final class RemainingNotificationStore: ObservableObject {
             // yet: keep it while the definition still schedules that day.
             let boundary = DayBoundary(minutes: context.dayBoundaryMinutes)
             guard scheduledDay > boundary.logicalDate(for: now),
-                  let tag = rule.tag,
-                  isBadgeTargetTag(tag, on: scheduledDay, context: context),
+                  rule.tag.map({
+                      isBadgeTargetTag($0, on: scheduledDay, context: context)
+                  }) ?? true,
                   let definition = context.taskDefinitions.first(where: {
-                      $0.id == definitionID && $0.tag == tag && $0.isEnabled
+                      $0.id == definitionID
+                          && (rule.tag == nil || $0.tag == rule.tag)
+                          && $0.isEnabled
                   }) else { return false }
             let exactPending = context.taskOccurrences.contains {
                 $0.definitionID == definitionID
@@ -946,7 +989,7 @@ final class RemainingNotificationStore: ObservableObject {
     ///
     /// Manual stops are excluded before this point and are never revived
     /// by remaining items returning.
-    private func updateChainStates(context: RemainingNotificationContext, now: Date) -> [String: ChainDecision] {
+    private func updateChainStates(context: RemainingNotificationContext, now: Date, deliveredChainKeys: Set<String> = []) -> [String: ChainDecision] {
         let calendar = Calendar.current
         let boundary = DayBoundary(minutes: context.dayBoundaryMinutes)
         let logicalToday = boundary.logicalDate(for: now)
@@ -991,22 +1034,27 @@ final class RemainingNotificationStore: ObservableObject {
                     checksUsed = min(checksUsed, maxCount)
                 }
             }
-            // First observation of today's already-started chain
-            // forces an immediate notification only when it is not
-            // simply a new day: either nothing was ever observed, or
-            // a chain for this rule was observed earlier in this
-            // logical day under a different start (the rule time or
-            // the day boundary was just changed).
-            let observedEarlierToday = states.contains { entry in
-                entry.key.hasPrefix(rule.id.uuidString + "|")
-                    && entry.key != key
-                    && boundary.logicalDate(for: entry.value.lastObservedAt)
-                        == logicalToday
-            }
-            let forceImmediate = remaining && previous == nil
+            // Today's chain whose start has already passed (by
+            // the day-boundary logical day) starts notifying
+            // immediately when it is first observed in that
+            // state: the rule time or boundary was just changed,
+            // the task was added after its start time, or the app
+            // was not opened before the start. The old condition
+            // also required an empty state store or an earlier
+            // observation today under a different start, so in
+            // the ordinary case (states from yesterday, first
+            // open after the start) nothing was sent and a
+            // no-repeat chain never notified at all. A chain that
+            // already delivered, or was already started/revived,
+            // is not forced again.
+            let deliveredKey =
+                "\(rule.id.uuidString)|\(Int(chainStart.timeIntervalSince1970))"
+            let forceImmediate = remaining
                 && isCurrentLogicalDay && chainStart <= now
                 && now <= chainBoundary
-                && (states.isEmpty || observedEarlierToday)
+                && previous?.started != true
+                && previous?.revivalUsed != true
+                && !deliveredChainKeys.contains(deliveredKey)
             return ChainInfo(
                 key: key,
                 groupKey: groupKey,
@@ -1024,9 +1072,20 @@ final class RemainingNotificationStore: ObservableObject {
             )
         }
 
+        let enabledTaskTags = tagsWithEnabledTaskRule(context: context)
         for rule in settings.rules where rule.isEnabled && !settings.stoppedRuleIDs.contains(rule.id.uuidString) {
-            if isTaskRule(rule, context: context), let tag = rule.tag {
-                for card in context.taskCards where card.definition.tag == tag {
+            // Task timing chains: a task-tag rule covers its tag;
+            // the overall rule covers every other task, like
+            // sites. The overall rule also keeps its remaining
+            // chain below, so it does not continue here.
+            let taskRuleTag = isTaskRule(rule, context: context)
+                ? rule.tag : nil
+            if taskRuleTag != nil
+                || (rule.tag == nil
+                    && rule.id == enabledOverallRule?.id) {
+                for card in context.taskCards where taskRuleTag.map(
+                    { card.definition.tag == $0 })
+                    ?? !enabledTaskTags.contains(card.definition.tag) {
                     // A started occurrence is in its completion phase;
                     // revival observation resumes when it completes/skips.
                     if card.isPending, card.occurrence.startedAt != nil { continue }
@@ -1037,7 +1096,10 @@ final class RemainingNotificationStore: ObservableObject {
                     let scheduledDay = calendar.startOfDay(for: card.occurrence.scheduledDay)
                     let effectiveDay = card.occurrence.effectiveDay
                     guard effectiveDay <= logicalToday,
-                          isBadgeTargetTag(tag, on: effectiveDay, context: context) else {
+                          taskRuleTag.map({
+                              isBadgeTargetTag($0, on: effectiveDay,
+                                               context: context)
+                          }) ?? true else {
                         continue
                     }
                     let start = boundary.notificationStart(
@@ -1078,7 +1140,7 @@ final class RemainingNotificationStore: ObservableObject {
                     let createdAt = card.definition.createdAt
                     infos.append(makeInfo(
                         key: Self.taskChainStateKey(rule: rule, definitionID: card.definition.id, scheduledDay: scheduledDay, chainStart: start),
-                        groupKey: "task|\(tag)|\(card.definition.id.uuidString)|\(Int(scheduledDay.timeIntervalSince1970))",
+                        groupKey: "task|\(card.definition.tag)|\(card.definition.id.uuidString)|\(Int(scheduledDay.timeIntervalSince1970))",
                         rule: rule,
                         chainStart: start,
                         chainBoundary: chainBoundary,
@@ -1090,7 +1152,7 @@ final class RemainingNotificationStore: ObservableObject {
                 // Completed/skipped occurrences above are observed as
                 // zero, so reopening one is recognised as a revival. A
                 // brand-new task is recognised by its creation time.
-                continue
+                if taskRuleTag != nil { continue }
             }
 
             // Current chain: today's chain once it has started, otherwise
@@ -1259,14 +1321,43 @@ final class RemainingNotificationStore: ObservableObject {
         return trimmedCandidates(result, limit: limit, now: now)
     }
 
-    /// Candidates for a task-tag rule, grouped by task definition. Each
-    /// occurrence first has a start phase ("○○の時間です", repeated
-    /// until start is pressed) and, once started, a completion phase
-    /// counted from the actual start tap plus the estimate. Future
-    /// occurrences that have not been generated yet are assumed from
-    /// the definition's repeat schedule.
-    private func taskCandidateGroups(for rule: RemainingNotificationRule, context: RemainingNotificationContext, now: Date, limit: Int, decisions: [String: ChainDecision] = [:]) -> [[Candidate]] {
-        guard let tag = rule.tag else { return [] }
+    /// All task timing chains: each enabled task-tag rule for
+    /// its tag, plus the overall rule for every other task (the
+    /// same fallback sites use), so a task with a start time
+    /// notifies at that time even without a task-tag rule.
+    private func taskTimingCandidateGroups(context: RemainingNotificationContext, now: Date, limit: Int, decisions: [String: ChainDecision] = [:]) -> [[Candidate]] {
+        var groups: [[Candidate]] = []
+        for rule in settings.rules
+        where rule.isEnabled
+            && !settings.stoppedRuleIDs.contains(rule.id.uuidString)
+            && isTaskRule(rule, context: context) {
+            groups += taskCandidateGroups(
+                for: rule, tag: rule.tag, context: context, now: now,
+                limit: limit, decisions: decisions)
+        }
+        if let overall = enabledOverallRule {
+            groups += taskCandidateGroups(
+                for: overall, tag: nil, context: context, now: now,
+                limit: limit, decisions: decisions)
+        }
+        return groups
+    }
+
+    /// Candidates for one task timing rule, grouped by task
+    /// definition. `tag` is the task tag the rule covers; nil is
+    /// the overall rule covering tasks whose tag has no enabled
+    /// task-tag rule. Each occurrence first has a start phase
+    /// ("○○の時間です", repeated until start is pressed) and,
+    /// once started, a completion phase counted from the actual
+    /// start tap plus the estimate. Future occurrences that have
+    /// not been generated yet are assumed from the definition's
+    /// repeat schedule.
+    private func taskCandidateGroups(for rule: RemainingNotificationRule, tag: String?, context: RemainingNotificationContext, now: Date, limit: Int, decisions: [String: ChainDecision] = [:]) -> [[Candidate]] {
+        let enabledTaskTags = tagsWithEnabledTaskRule(context: context)
+        func covers(_ definitionTag: String) -> Bool {
+            tag.map { definitionTag == $0 }
+                ?? !enabledTaskTags.contains(definitionTag)
+        }
         let calendar = Calendar.current
         let boundary = DayBoundary(minutes: context.dayBoundaryMinutes)
         let logicalToday = boundary.logicalDate(for: now)
@@ -1282,7 +1373,7 @@ final class RemainingNotificationStore: ObservableObject {
 
         var chainsByDefinition: [UUID: [Chain]] = [:]
         var existingKeys = Set<String>()
-        for card in context.taskCards where card.definition.tag == tag && card.isPending {
+        for card in context.taskCards where covers(card.definition.tag) && card.isPending {
             let scheduledDay = calendar.startOfDay(for: card.occurrence.scheduledDay)
             existingKeys.insert("\(card.definition.id.uuidString)|\(scheduledDay.timeIntervalSince1970)")
             // No start time and not started: no start notification.
@@ -1311,7 +1402,7 @@ final class RemainingNotificationStore: ObservableObject {
                                          uniquingKeysWith: { first, _ in first })
         for occurrence in context.taskOccurrences where occurrence.status == .pending {
             guard let definition = definitionsByID[occurrence.definitionID],
-                  definition.tag == tag else { continue }
+                  covers(definition.tag) else { continue }
             let scheduledDay = calendar.startOfDay(for: occurrence.scheduledDay)
             let effectiveDay = occurrence.effectiveDay
             guard effectiveDay > logicalToday else { continue }
@@ -1337,7 +1428,7 @@ final class RemainingNotificationStore: ObservableObject {
         }
         if let tomorrow = calendar.date(byAdding: .day, value: 1, to: logicalToday),
            let horizon = calendar.date(byAdding: .day, value: 400, to: logicalToday) {
-            for definition in context.taskDefinitions where definition.tag == tag && definition.isEnabled {
+            for definition in context.taskDefinitions where covers(definition.tag) && definition.isEnabled {
                 for scheduledDay in TaskStore.occurrenceDates(for: definition, from: tomorrow, through: horizon) {
                     let key = "\(definition.id.uuidString)|\(scheduledDay.timeIntervalSince1970)"
                     guard !existingKeys.contains(key) else { continue }
@@ -1374,8 +1465,17 @@ final class RemainingNotificationStore: ObservableObject {
 
         var groups: [[Candidate]] = []
         for chains in chainsByDefinition.values {
+            // A task-tag rule follows its tag's target days; the
+            // overall fallback notifies on the task's own day,
+            // like a site's individual chain under the overall
+            // rule.
             let badgeChains = chains
-                .filter { isBadgeTargetTag(tag, on: $0.effectiveDay, context: context) }
+                .filter { chain in
+                    tag.map {
+                        isBadgeTargetTag($0, on: chain.effectiveDay,
+                                         context: context)
+                    } ?? true
+                }
                 .sorted { $0.start < $1.start }
             var result: [Candidate] = []
             for (index, chain) in badgeChains.enumerated() {
@@ -2093,15 +2193,15 @@ final class RemainingNotificationStore: ObservableObject {
         guard rule.tag == nil else { return [] }
         let calendar = Calendar.current
         let badgeTags = badgeTags(on: logicalDay, context: context)
-        let tagsWithEnabledRule = Set(settings.rules.compactMap { rule -> String? in
-            guard rule.isEnabled, let tag = rule.tag, context.taskTags.contains(tag) else { return nil }
-            return tag
-        })
+        let tagsWithEnabledRule = tagsWithEnabledTaskRule(context: context)
+        let hasOverallRule = enabledOverallRule != nil
         return context.taskCards.filter { card in
-            // A task with a start time is covered by its task-tag
-            // rule; without one (and not started) it has no start
-            // chain, so it counts here instead.
-            let coveredByTaskRule = tagsWithEnabledRule.contains(card.definition.tag)
+            // A task with a start time (or already started) is
+            // covered by its timing chain: its task-tag rule, or
+            // the overall rule as fallback. Without either it
+            // counts here instead.
+            let coveredByTaskRule = (tagsWithEnabledRule.contains(card.definition.tag)
+                    || hasOverallRule)
                 && (card.definition.hasStartTimeValue
                     || card.occurrence.startedAt != nil)
             guard card.isPending,
@@ -2150,13 +2250,12 @@ final class RemainingNotificationStore: ObservableObject {
             }
             let badgeTags = badgeTags(on: logicalDay, context: context)
             guard rule.tag == nil else { return false }
-            let tagsWithEnabledRule = Set(settings.rules.compactMap { rule -> String? in
-                guard rule.isEnabled, let tag = rule.tag, context.taskTags.contains(tag) else { return nil }
-                return tag
-            })
+            let tagsWithEnabledRule = tagsWithEnabledTaskRule(context: context)
+            let hasOverallRule = enabledOverallRule != nil
             return context.taskDefinitions.contains { definition in
                 guard definition.isEnabled,
-                      !(tagsWithEnabledRule.contains(definition.tag)
+                      !((tagsWithEnabledRule.contains(definition.tag)
+                            || hasOverallRule)
                         && definition.hasStartTimeValue) else { return false }
                 if (definition.skippedScheduledDays ?? []).contains(where: {
                     Calendar.current.startOfDay(for: $0) == logicalDay

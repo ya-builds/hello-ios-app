@@ -884,17 +884,23 @@ struct HelloWidgetView: View {
 
     private func homeRow(item: PhoneWidgetEntry, day: PhoneWidgetDay?) -> some View {
         HStack(spacing: family == .systemLarge ? 7 : 5) {
-            VStack(alignment: .leading, spacing: 1) {
-                Text(item.title)
-                    .font(.headline.weight(.semibold))
-                    .foregroundStyle(rowTextColor)
-                    .lineLimit(1)
-                if !item.memo.isEmpty {
-                    Text(item.memo)
-                        .font(.caption)
-                        .foregroundStyle(secondaryTextColor(config.showRowBackground ? theme.cardSecondaryColor(darkAppearance: colorScheme == .dark) : rowTextColor.opacity(0.85)))
+            // A task row opens that task's screen; a site row
+            // keeps the widget-wide tag destination. The action
+            // buttons stay outside the link.
+            destinationLink(url: taskDestinationURL(entryID: item.id)) {
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(item.title)
+                        .font(.headline.weight(.semibold))
+                        .foregroundStyle(rowTextColor)
                         .lineLimit(1)
+                    if !item.memo.isEmpty {
+                        Text(item.memo)
+                            .font(.caption)
+                            .foregroundStyle(secondaryTextColor(config.showRowBackground ? theme.cardSecondaryColor(darkAppearance: colorScheme == .dark) : rowTextColor.opacity(0.85)))
+                            .lineLimit(1)
+                    }
                 }
+                .contentShape(Rectangle())
             }
             Spacer(minLength: 4)
             if isStarted(item: item, day: day) {
@@ -1020,10 +1026,14 @@ struct HelloWidgetView: View {
                 HStack(spacing: 4) {
                     Image(systemName: "pawprint.fill")
                         .font(.subheadline.weight(.bold))
-                    Text(entries[0].title)
-                        .font(.headline.weight(.semibold))
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.8)
+                    destinationLink(
+                        url: taskDestinationURL(entryID: entries[0].id)) {
+                        Text(entries[0].title)
+                            .font(.headline.weight(.semibold))
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.8)
+                            .contentShape(Rectangle())
+                    }
                     Spacer(minLength: 4)
                     Text("\(config.tag) 残り\(entries.count)件")
                         .font(.caption.weight(.semibold))
@@ -2441,6 +2451,20 @@ struct StandByWidget: Widget {
     }
 }
 
+/// Wraps content in a deep link when a destination exists, and
+/// leaves it plain otherwise (sites, counts with no task).
+@ViewBuilder
+func destinationLink<Content: View>(
+    url: URL?,
+    @ViewBuilder content: () -> Content
+) -> some View {
+    if let url {
+        Link(destination: url) { content() }
+    } else {
+        content()
+    }
+}
+
 // MARK: - Live Activities
 //
 // Drawing lives in Shared/LiveActivityViews.swift so the settings
@@ -2458,17 +2482,24 @@ struct PomodoroLiveActivity: Widget {
         } dynamicIsland: { context in
             let pieces = PomodoroDynamicIslandPieces(state: context.state,
                                                      isStale: context.isStale)
+            let url = URL(string: "mainichi-chotto://pomodoro")
             return DynamicIsland {
-                DynamicIslandExpandedRegion(.leading) { pieces.expandedLeading }
-                DynamicIslandExpandedRegion(.center) { pieces.expandedCenter }
-                DynamicIslandExpandedRegion(.trailing) { pieces.expandedTrailing }
+                DynamicIslandExpandedRegion(.leading) {
+                    destinationLink(url: url) { pieces.expandedLeading }
+                }
+                DynamicIslandExpandedRegion(.center) {
+                    destinationLink(url: url) { pieces.expandedCenter }
+                }
+                DynamicIslandExpandedRegion(.trailing) {
+                    destinationLink(url: url) { pieces.expandedTrailing }
+                }
                 DynamicIslandExpandedRegion(.bottom) { pieces.expandedBottom }
             } compactLeading: {
-                pieces.compactLeading
+                destinationLink(url: url) { pieces.compactLeading }
             } compactTrailing: {
-                pieces.compactTrailing
+                destinationLink(url: url) { pieces.compactTrailing }
             } minimal: {
-                pieces.minimal
+                destinationLink(url: url) { pieces.minimal }
             }
             .keylineTint(Color(hex: context.state.accentHex))
         }
@@ -2486,23 +2517,35 @@ struct StartedEntryLiveActivity: Widget {
                 .activityBackgroundTint(Color(hex: context.state.backgroundHex.last ?? "FFFFFF"))
                 .activitySystemActionForegroundColor(liveActivityForeground(backgroundHex: context.state.backgroundHex,
                                                                              photo: context.state.photo))
+                // A started task opens its task screen; a started
+                // site has no direct destination.
+                .widgetURL(taskDestinationURL(
+                    entryID: context.attributes.entryID))
         } dynamicIsland: { context in
             let pieces = StartedEntryDynamicIslandPieces(
                 state: context.state,
                 entryID: context.attributes.entryID,
                 kind: context.attributes.kind,
                 isStale: context.isStale)
+            let url = taskDestinationURL(
+                entryID: context.attributes.entryID)
             return DynamicIsland {
-                DynamicIslandExpandedRegion(.leading) { pieces.expandedLeading }
-                DynamicIslandExpandedRegion(.center) { pieces.expandedCenter }
-                DynamicIslandExpandedRegion(.trailing) { pieces.expandedTrailing }
+                DynamicIslandExpandedRegion(.leading) {
+                    destinationLink(url: url) { pieces.expandedLeading }
+                }
+                DynamicIslandExpandedRegion(.center) {
+                    destinationLink(url: url) { pieces.expandedCenter }
+                }
+                DynamicIslandExpandedRegion(.trailing) {
+                    destinationLink(url: url) { pieces.expandedTrailing }
+                }
                 DynamicIslandExpandedRegion(.bottom) { pieces.expandedBottom }
             } compactLeading: {
-                pieces.compactLeading
+                destinationLink(url: url) { pieces.compactLeading }
             } compactTrailing: {
-                pieces.compactTrailing
+                destinationLink(url: url) { pieces.compactTrailing }
             } minimal: {
-                pieces.minimal
+                destinationLink(url: url) { pieces.minimal }
             }
             .keylineTint(Color(hex: context.state.accentHex))
         }
@@ -2516,20 +2559,32 @@ struct RemainingLiveActivity: Widget {
                 .activityBackgroundTint(Color(hex: context.state.backgroundHex.last ?? "FFFFFF"))
                 .activitySystemActionForegroundColor(liveActivityForeground(backgroundHex: context.state.backgroundHex,
                                                                              photo: context.state.photo))
-                .widgetURL(URL(string: "mainichi-chotto://tag/%E3%81%99%E3%81%B9%E3%81%A6"))
+                // Opens the first shown task; with none shown,
+                // the whole list as before.
+                .widgetURL(context.state.displayTasks.first
+                    .flatMap { taskDestinationURL(entryID: $0.id) }
+                    ?? URL(string: "mainichi-chotto://tag/%E3%81%99%E3%81%B9%E3%81%A6"))
         } dynamicIsland: { context in
             let pieces = RemainingDynamicIslandPieces(state: context.state)
+            let url = context.state.displayTasks.first
+                .flatMap { taskDestinationURL(entryID: $0.id) }
             return DynamicIsland {
-                DynamicIslandExpandedRegion(.leading) { pieces.expandedLeading }
-                DynamicIslandExpandedRegion(.center) { pieces.expandedCenter }
-                DynamicIslandExpandedRegion(.trailing) { pieces.expandedTrailing }
+                DynamicIslandExpandedRegion(.leading) {
+                    destinationLink(url: url) { pieces.expandedLeading }
+                }
+                DynamicIslandExpandedRegion(.center) {
+                    destinationLink(url: url) { pieces.expandedCenter }
+                }
+                DynamicIslandExpandedRegion(.trailing) {
+                    destinationLink(url: url) { pieces.expandedTrailing }
+                }
                 DynamicIslandExpandedRegion(.bottom) { pieces.expandedBottom }
             } compactLeading: {
-                pieces.compactLeading
+                destinationLink(url: url) { pieces.compactLeading }
             } compactTrailing: {
-                pieces.compactTrailing
+                destinationLink(url: url) { pieces.compactTrailing }
             } minimal: {
-                pieces.minimal
+                destinationLink(url: url) { pieces.minimal }
             }
             .keylineTint(Color(hex: context.state.accentHex))
         }

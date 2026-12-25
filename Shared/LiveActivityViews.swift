@@ -173,6 +173,7 @@ struct LiveActivityCapsuleButton: View {
     let inkHex: String
     let interactive: Bool
     var height: CGFloat = 40
+    var fontSize: CGFloat? = nil
     let action: LiveActivityButtonAction
 
     var body: some View {
@@ -205,7 +206,8 @@ struct LiveActivityCapsuleButton: View {
 
     private var label: some View {
         Label(title, systemImage: icon)
-            .font(.headline.weight(.bold))
+            .font(fontSize.map { Font.system(size: $0).weight(.bold) }
+                  ?? .headline.weight(.bold))
             .lineLimit(1)
             .minimumScaleFactor(0.7)
             .frame(maxWidth: .infinity)
@@ -522,6 +524,25 @@ struct StartedEntryLiveActivityButtons: View {
     var entryID: String
     var kind: String
     var interactive: Bool = true
+    /// Lock Screen button size; nil keeps the standard look used
+    /// in the expanded Dynamic Island.
+    var buttonSize: RemainingLockButtonSize? = nil
+
+    private var buttonHeight: CGFloat {
+        switch buttonSize {
+        case .small: return 32
+        case .large: return 48
+        default: return 40
+        }
+    }
+
+    private var buttonFontSize: CGFloat? {
+        switch buttonSize {
+        case .small: return 14
+        case .large: return 19
+        default: return nil
+        }
+    }
 
     var body: some View {
         if state.appLockDisplay == .show {
@@ -536,7 +557,8 @@ struct StartedEntryLiveActivityButtons: View {
     private func button(action: String, title: String, icon: String) -> some View {
         LiveActivityCapsuleButton(
             title: title, icon: icon, inkHex: state.inkHex,
-            interactive: interactive,
+            interactive: interactive, height: buttonHeight,
+            fontSize: buttonFontSize,
             action: .started(entryID: entryID, action: action))
             .accessibilityLabel("\(state.displayTitle(kind: kind))を\(title)")
     }
@@ -556,28 +578,73 @@ struct StartedEntryLiveActivityLockContent: View {
         return "目安\(estimate)分"
     }
 
+    /// Lock Screen sizes from the common display settings, the
+    /// same choices remaining tasks use. The row count limits the
+    /// lines under the title: 3 or more shows tag/estimate and
+    /// memo, 2 drops the memo, 1 is the title only.
+    private var titleFontSize: CGFloat {
+        switch state.lockTextSize {
+        case .small: return 17
+        case .standard: return 20
+        case .large: return 24
+        }
+    }
+
+    private var subFontSize: CGFloat {
+        switch state.lockTextSize {
+        case .small: return 13
+        case .standard: return 15
+        case .large: return 17
+        }
+    }
+
+    private var timerFontSize: CGFloat {
+        switch state.lockTextSize {
+        case .small: return 32
+        case .standard: return 38
+        case .large: return 44
+        }
+    }
+
+    private var characterSize: CGFloat {
+        switch state.lockCharacterSize {
+        case .none: return 0
+        case .small: return 36
+        case .standard: return 54
+        case .large: return 72
+        }
+    }
+
     var body: some View {
         VStack(spacing: 10) {
             HStack(spacing: 12) {
-                StartedEntryLiveActivityCharacter(state: state, kind: kind, size: 54)
+                if characterSize > 0 {
+                    StartedEntryLiveActivityCharacter(
+                        state: state, kind: kind, size: characterSize)
+                }
                 VStack(alignment: .leading, spacing: 3) {
                     Text(state.displayTitle(kind: kind))
-                        .font(.title3.weight(.semibold))
+                        .font(.system(size: titleFontSize)
+                            .weight(.semibold))
                         .lineLimit(2)
-                    HStack(spacing: 6) {
-                        if state.appLockDisplay == .show, !state.tag.isEmpty {
-                            Text(state.tag)
+                    if state.lockRows >= 2 {
+                        HStack(spacing: 6) {
+                            if state.appLockDisplay == .show, !state.tag.isEmpty {
+                                Text(state.tag)
+                            }
+                            if state.appLockDisplay != .hide, let estimateText {
+                                Text(estimateText)
+                            }
                         }
-                        if state.appLockDisplay != .hide, let estimateText {
-                            Text(estimateText)
-                        }
+                        .font(.system(size: subFontSize)
+                            .weight(.semibold))
+                        .opacity(0.88)
+                        .lineLimit(1)
                     }
-                    .font(.subheadline.weight(.semibold))
-                    .opacity(0.88)
-                    .lineLimit(1)
-                    if (state.showsTaskNames ?? true), !state.memo.isEmpty {
+                    if state.lockRows >= 3,
+                       (state.showsTaskNames ?? true), !state.memo.isEmpty {
                         Text(state.memo)
-                            .font(.subheadline)
+                            .font(.system(size: subFontSize))
                             .opacity(0.88)
                             .lineLimit(1)
                     }
@@ -586,7 +653,7 @@ struct StartedEntryLiveActivityLockContent: View {
                 if state.appLockDisplay != .hide {
                     VStack(alignment: .trailing, spacing: 2) {
                         StartedEntryLiveActivityTimer(state: state, isStale: isStale)
-                            .font(.system(size: 38, weight: .bold, design: .rounded).monospacedDigit())
+                            .font(.system(size: timerFontSize, weight: .bold, design: .rounded).monospacedDigit())
                         Text(state.estimateEndsAt != nil && !isStale
                              ? "目安まで" : "経過")
                             .font(.caption.weight(.semibold))
@@ -594,8 +661,10 @@ struct StartedEntryLiveActivityLockContent: View {
                     }
                 }
             }
-            StartedEntryLiveActivityButtons(state: state, entryID: entryID,
-                                            kind: kind, interactive: interactive)
+            StartedEntryLiveActivityButtons(
+                state: state, entryID: entryID, kind: kind,
+                interactive: interactive,
+                buttonSize: state.lockButtonSize)
         }
         .padding(14)
         .foregroundStyle(liveActivityForeground(backgroundHex: state.backgroundHex,
@@ -814,13 +883,19 @@ struct RemainingLiveActivityTaskRows: View {
     /// Row cap for the expanded Dynamic Island, which keeps its
     /// three-row look regardless of the Lock Screen row count.
     var rowLimit: Int? = nil
+    /// Height available to the rows on the Lock Screen. iOS caps
+    /// a Lock Screen Live Activity at about 160pt; without this
+    /// budget three standard rows plus the tomato/character bar
+    /// overflowed and the third row was dropped. Rows scale down
+    /// together so the chosen row count always fits.
+    var heightBudget: CGFloat? = nil
 
     private var shownTasks: [RemainingLiveActivityTask] {
         rowLimit.map { Array(state.displayTasks.prefix($0)) }
             ?? state.displayTasks
     }
 
-    private var titleFontSize: CGFloat {
+    private var baseTitleFontSize: CGFloat {
         switch textSize {
         case .small: return 13
         case .standard: return 15
@@ -828,7 +903,7 @@ struct RemainingLiveActivityTaskRows: View {
         }
     }
 
-    private var captionFontSize: CGFloat {
+    private var baseCaptionFontSize: CGFloat {
         switch textSize {
         case .small: return 11
         case .standard: return 12
@@ -836,7 +911,7 @@ struct RemainingLiveActivityTaskRows: View {
         }
     }
 
-    private var buttonWidth: CGFloat {
+    private var baseButtonWidth: CGFloat {
         switch buttonSize {
         case .small: return 34
         case .standard: return 40
@@ -844,7 +919,7 @@ struct RemainingLiveActivityTaskRows: View {
         }
     }
 
-    private var buttonHeight: CGFloat {
+    private var baseButtonHeight: CGFloat {
         switch buttonSize {
         case .small: return 28
         case .standard: return 32
@@ -852,7 +927,7 @@ struct RemainingLiveActivityTaskRows: View {
         }
     }
 
-    private var buttonIconSize: CGFloat {
+    private var baseButtonIconSize: CGFloat {
         switch buttonSize {
         case .small: return 14
         case .standard: return 17
@@ -860,9 +935,32 @@ struct RemainingLiveActivityTaskRows: View {
         }
     }
 
+    private var baseRowHeight: CGFloat {
+        max(baseButtonHeight + 2, baseTitleFontSize + 14)
+    }
+
+    private var rowSpacing: CGFloat { 4 * scale }
+
+    /// 1 unless the rows would overflow the Lock Screen height
+    /// budget, in which case everything shrinks in proportion
+    /// and the chosen number of rows still shows.
+    private var scale: CGFloat {
+        guard let heightBudget, !shownTasks.isEmpty else { return 1 }
+        let needed = baseRowHeight * CGFloat(shownTasks.count)
+            + 4 * CGFloat(shownTasks.count - 1)
+        guard needed > heightBudget else { return 1 }
+        return max(0.45, heightBudget / needed)
+    }
+
+    private var titleFontSize: CGFloat { baseTitleFontSize * scale }
+    private var captionFontSize: CGFloat { baseCaptionFontSize * scale }
+    private var buttonWidth: CGFloat { baseButtonWidth * scale }
+    private var buttonHeight: CGFloat { baseButtonHeight * scale }
+    private var buttonIconSize: CGFloat { baseButtonIconSize * scale }
+
     var body: some View {
         if state.appLockDisplay == .show, !state.displayTasks.isEmpty {
-            VStack(spacing: 4) {
+            VStack(spacing: rowSpacing) {
                 ForEach(Array(shownTasks.enumerated()),
                         id: \.element.id) { index, task in
                     HStack(spacing: 6) {
@@ -899,8 +997,7 @@ struct RemainingLiveActivityTaskRows: View {
                             actionButton(task: task, index: index, action: "skip")
                         }
                     }
-                    .frame(height: max(34, buttonHeight + 2,
-                                       titleFontSize + 16))
+                    .frame(height: baseRowHeight * scale)
                 }
             }
         }
@@ -1027,7 +1124,7 @@ struct RemainingLiveActivityPomodoroButton: View {
 
     private func tomatoLabel(title: String) -> some View {
         TomatoIcon(size: 22)
-            .frame(width: 46, height: 32)
+            .frame(width: 46, height: 28)
             .background(Color(hex: state.inkHex), in: Capsule())
             .overlay(Capsule().stroke(Color.white.opacity(0.45), lineWidth: 1))
             .contentShape(Capsule())
@@ -1049,7 +1146,7 @@ struct RemainingLiveActivityLockContent: View {
     }
 
     var body: some View {
-        VStack(spacing: 6) {
+        VStack(spacing: 4) {
             if showsRows {
                 RemainingLiveActivityTaskRows(
                     state: state,
@@ -1057,7 +1154,11 @@ struct RemainingLiveActivityLockContent: View {
                         backgroundHex: state.backgroundHex, photo: state.photo),
                     interactive: interactive,
                     textSize: state.lockTextSize,
-                    buttonSize: state.lockButtonSize
+                    buttonSize: state.lockButtonSize,
+                    // 160pt cap minus vertical padding (12), the
+                    // spacing (4) and the tomato/character bar,
+                    // so every chosen row fits.
+                    heightBudget: 144 - bottomBarHeight
                 )
                 HStack(spacing: 8) {
                     RemainingLiveActivityPomodoroButton(
@@ -1065,8 +1166,9 @@ struct RemainingLiveActivityLockContent: View {
                         compactIcon: true,
                         previewShowsButton: previewShowsPomodoroButton)
                     Spacer(minLength: 4)
-                    character(size: lockCharacterSize(standard: 30))
+                    character(size: lockCharacterSize(standard: 26))
                 }
+                .frame(height: bottomBarHeight)
             } else {
                 HStack(spacing: 10) {
                     character(size: lockCharacterSize(standard: 42))
@@ -1090,11 +1192,18 @@ struct RemainingLiveActivityLockContent: View {
             }
         }
         .padding(.horizontal, 14)
-        .padding(.vertical, 10)
+        .padding(.vertical, 6)
         .foregroundStyle(liveActivityForeground(backgroundHex: state.backgroundHex,
                                                 photo: state.photo))
         .background { LiveActivitySeasonalDecorations(backgroundHex: state.backgroundHex) }
         .liveActivityPhotoBackground(state.photo)
+    }
+
+    /// Height of the tomato/character bar under the rows; a
+    /// large character makes it taller and leaves less room
+    /// for the rows, which then scale down instead of dropping.
+    private var bottomBarHeight: CGFloat {
+        max(28, lockCharacterSize(standard: 26) * 1.1)
     }
 
     private var lockHeaderFontSize: CGFloat {

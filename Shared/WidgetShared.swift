@@ -251,6 +251,18 @@ struct PhoneWidgetEntry: Codable, Equatable, Identifiable {
     var deadlineAt: Date? = nil
 }
 
+/// Deep link to one task's screen, shared by the widget rows and
+/// the Live Activities so every surface opens the same place.
+/// Entry IDs are "task-<occurrenceUUID>"; sites have no direct
+/// destination and return nil (the tap opens the list instead).
+func taskDestinationURL(entryID: String) -> URL? {
+    guard entryID.hasPrefix("task-"),
+          !entryID.hasPrefix("task-future-") else { return nil }
+    let id = String(entryID.dropFirst(5))
+    guard UUID(uuidString: id) != nil else { return nil }
+    return URL(string: "mainichi-chotto://task/\(id)")
+}
+
 struct PhoneWidgetDay: Codable, Equatable {
     /// Start of day of the logical day.
     var logicalDay: Date
