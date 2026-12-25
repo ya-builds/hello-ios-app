@@ -283,6 +283,13 @@ struct LiveActivitySettingsRows: View {
         }
             .tint(.primary)
             .disabled(!pomodoroSettings.effectivePomodoroLiveActivityEnabled)
+        } else {
+            // Lock Screen only, like the other kinds' character
+            // size; the island keeps its fixed character.
+            LockCharacterSizePicker(
+                selection: binding(\.pomodoroLockCharacterSize))
+                .disabled(
+                    !pomodoroSettings.effectivePomodoroLiveActivityEnabled)
         }
     }
 
@@ -473,6 +480,42 @@ struct LiveActivitySettingsRows: View {
     }
 }
 
+/// 超過の色（薄い赤 / 赤 / オレンジ / 色なし）, shared by the
+/// Dynamic Island settings and the list display settings. The
+/// values are stored separately per surface; only the choices
+/// and wording are common.
+struct OverdueColorPicker: View {
+    @Binding var selection: RemainingOverdueColor
+
+    var body: some View {
+        Picker("超過の色", selection: $selection) {
+            Text("薄い赤").tag(RemainingOverdueColor.lightRed)
+            Text("赤").tag(RemainingOverdueColor.red)
+            Text("オレンジ").tag(RemainingOverdueColor.orange)
+            Text("色なし").tag(RemainingOverdueColor.none)
+        }
+        .tint(.primary)
+    }
+}
+
+/// キャラクターの大きさ（なし / 小 / 標準 / 大）for a Lock
+/// Screen Live Activity, shared by the Pomodoro section and the
+/// common started-entry / remaining-task rows so the choices and
+/// wording cannot drift apart.
+struct LockCharacterSizePicker: View {
+    @Binding var selection: RemainingLockCharacterSize
+
+    var body: some View {
+        Picker("キャラクターの大きさ", selection: $selection) {
+            Text("なし").tag(RemainingLockCharacterSize.none)
+            Text("小").tag(RemainingLockCharacterSize.small)
+            Text("標準").tag(RemainingLockCharacterSize.standard)
+            Text("大").tag(RemainingLockCharacterSize.large)
+        }
+        .tint(.primary)
+    }
+}
+
 /// The common display settings for one Live Activity kind
 /// (started entries / remaining tasks): same items, separate
 /// values. The Dynamic Island surface shows the left side
@@ -485,7 +528,7 @@ struct LiveActivityKindDisplaySettingsRows: View {
     @Binding var settings: LiveActivityKindDisplaySettings
     var surface: LiveActivitySettingsSurface = .lockScreen
     /// Remaining tasks choose how the count is written (2/3件 /
-    /// 残2件); started entries show a plain count.
+    /// 残2件 / 残2 / 2); started entries show a plain count.
     var showsCountPattern: Bool
     /// "名前" for started entries, "タスク名" for remaining tasks.
     var nameLabel: String
@@ -525,6 +568,10 @@ struct LiveActivityKindDisplaySettingsRows: View {
                         .tag(RemainingCountDisplay.nearAndTotal)
                     Text("残2件")
                         .tag(RemainingCountDisplay.remainingNear)
+                    Text("残2")
+                        .tag(RemainingCountDisplay.remainingShort)
+                    Text("2")
+                        .tag(RemainingCountDisplay.numberOnly)
                 }
                 .tint(.primary)
                 .padding(.leading, 16)
@@ -535,13 +582,7 @@ struct LiveActivityKindDisplaySettingsRows: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
-            Picker("超過の色", selection: $settings.overdueColor) {
-                Text("薄い赤").tag(RemainingOverdueColor.lightRed)
-                Text("赤").tag(RemainingOverdueColor.red)
-                Text("オレンジ").tag(RemainingOverdueColor.orange)
-                Text("色なし").tag(RemainingOverdueColor.none)
-            }
-            .tint(.primary)
+            OverdueColorPicker(selection: $settings.overdueColor)
         }
         } else {
         Group {
@@ -570,15 +611,9 @@ struct LiveActivityKindDisplaySettingsRows: View {
             }
             .tint(.primary)
             .padding(.leading, 16)
-            Picker("キャラクターの大きさ",
-                   selection: $settings.lockCharacterSize) {
-                Text("なし").tag(RemainingLockCharacterSize.none)
-                Text("小").tag(RemainingLockCharacterSize.small)
-                Text("標準").tag(RemainingLockCharacterSize.standard)
-                Text("大").tag(RemainingLockCharacterSize.large)
-            }
-            .tint(.primary)
-            .padding(.leading, 16)
+            LockCharacterSizePicker(
+                selection: $settings.lockCharacterSize)
+                .padding(.leading, 16)
         }
         }
     }
@@ -1161,7 +1196,9 @@ struct LiveActivityPreviewView: View {
             inkHex: theme.inkHex,
             backgroundHex: theme.backgroundHex,
             photo: photo,
-            dynamicIslandDisplayRaw: settings.pomodoroDynamicIslandDisplay.rawValue)
+            dynamicIslandDisplayRaw: settings.pomodoroDynamicIslandDisplay.rawValue,
+            lockCharacterSizeRaw:
+                settings.pomodoroLockCharacterSize.rawValue)
     }
 
     private var startedState: StartedEntryLiveActivityAttributes.ContentState {

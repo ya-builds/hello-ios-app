@@ -51,12 +51,16 @@ enum RemainingNearPriority: String, Codable, Equatable, CaseIterable {
 
 /// How the compact Dynamic Island writes the remaining-task
 /// count. In near mode with 2 near tasks out of 3 incomplete:
-/// `none` shows no count, `nearAndTotal` reads 2/3件 and
-/// `remainingNear` reads 残2件. Outside near mode the count is
-/// the incomplete total, with 残 added only for `remainingNear`.
+/// `none` shows no count, `nearAndTotal` reads 2/3件,
+/// `remainingNear` reads 残2件, `remainingShort` reads 残2 and
+/// `numberOnly` reads 2, so the island can stay narrow. Outside
+/// near mode the count is the incomplete total, with 残 added
+/// only for the two remaining forms.
 enum RemainingCountDisplay: String, Codable, Equatable, CaseIterable {
     case nearAndTotal
     case remainingNear
+    case remainingShort
+    case numberOnly
     case none
     /// Right side shows the next task's start time instead of a
     /// count. Added when the started-entry and remaining-task
@@ -283,7 +287,7 @@ struct PomodoroSettings: Codable, Equatable {
     /// Defaults to showing no task (counts only).
     var remainingNearFallbackToFirst: Bool = false
     /// Count pattern for the compact Dynamic Island (なし /
-    /// 2/3件 / 残2件). Defaults to the near/total form.
+    /// 2/3件 / 残2件 / 残2 / 2). Defaults to the near/total form.
     var remainingCountDisplay: RemainingCountDisplay = .nearAndTotal
     /// Lock Screen remaining-task display: 1...5 rows and the
     /// text / button / character sizes. Defaults match the look
@@ -310,6 +314,11 @@ struct PomodoroSettings: Codable, Equatable {
     var startedLockTextSize: RemainingLockTextSize = .standard
     var startedLockButtonSize: RemainingLockButtonSize = .standard
     var startedLockCharacterSize: RemainingLockCharacterSize = .standard
+    /// Lock Screen Pomodoro character size, the same choices the
+    /// started-entry and remaining-task activities use. Defaults
+    /// to standard, the size shown before this setting existed;
+    /// なし hides the character (and the tomato fallback).
+    var pomodoroLockCharacterSize: RemainingLockCharacterSize = .standard
     /// Used only to reconcile the local and App Group copies when
     /// sharing becomes available again. Optional for older backups.
     var updatedAt: Date? = nil
@@ -354,6 +363,7 @@ struct PomodoroSettings: Codable, Equatable {
         startedLockTextSize: RemainingLockTextSize = .standard,
         startedLockButtonSize: RemainingLockButtonSize = .standard,
         startedLockCharacterSize: RemainingLockCharacterSize = .standard,
+        pomodoroLockCharacterSize: RemainingLockCharacterSize = .standard,
         updatedAt: Date? = nil
     ) {
         self.focusMinutes = focusMinutes
@@ -395,6 +405,7 @@ struct PomodoroSettings: Codable, Equatable {
         self.startedLockTextSize = startedLockTextSize
         self.startedLockButtonSize = startedLockButtonSize
         self.startedLockCharacterSize = startedLockCharacterSize
+        self.pomodoroLockCharacterSize = pomodoroLockCharacterSize
         self.updatedAt = updatedAt
     }
 
@@ -441,6 +452,7 @@ struct PomodoroSettings: Codable, Equatable {
         case startedLockTextSize
         case startedLockButtonSize
         case startedLockCharacterSize
+        case pomodoroLockCharacterSize
         case updatedAt
     }
 
@@ -611,6 +623,11 @@ struct PomodoroSettings: Codable, Equatable {
         startedLockCharacterSize = try container.decodeIfPresent(
             String.self, forKey: .startedLockCharacterSize
         ).flatMap(RemainingLockCharacterSize.init(rawValue:)) ?? .standard
+        // Absent in older settings/backups: standard, the size
+        // shown before this setting existed.
+        pomodoroLockCharacterSize = try container.decodeIfPresent(
+            String.self, forKey: .pomodoroLockCharacterSize
+        ).flatMap(RemainingLockCharacterSize.init(rawValue:)) ?? .standard
         updatedAt = try container.decodeIfPresent(Date.self, forKey: .updatedAt)
     }
 
@@ -753,6 +770,10 @@ struct PomodoroSettings: Codable, Equatable {
         try container.encode(
             startedLockCharacterSize,
             forKey: .startedLockCharacterSize
+        )
+        try container.encode(
+            pomodoroLockCharacterSize,
+            forKey: .pomodoroLockCharacterSize
         )
         try container.encodeIfPresent(updatedAt, forKey: .updatedAt)
     }
@@ -923,6 +944,7 @@ struct PomodoroSettings: Codable, Equatable {
             startedLockTextSize: startedLockTextSize,
             startedLockButtonSize: startedLockButtonSize,
             startedLockCharacterSize: startedLockCharacterSize,
+            pomodoroLockCharacterSize: pomodoroLockCharacterSize,
             updatedAt: updatedAt
         )
     }

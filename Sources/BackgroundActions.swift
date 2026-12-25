@@ -1767,6 +1767,9 @@ enum CombinedBackupBuilder {
                 showProgressBar: bool("pocketLink.showProgressBar", true),
                 showTodayDecorations: bool("pocketLink.showTodayDecorations", true),
                 showDonePraise: bool("pocketLink.showDonePraise", true),
+                listOverdueColor: string(
+                    "pocketLink.listOverdueColor",
+                    RemainingOverdueColor.lightRed.rawValue),
                 seenUnlockIDs: string("pocketLink.seenUnlockIDs", ""),
                 unseenUnlockIDs: string("pocketLink.unseenUnlockIDs", ""),
                 customBackgroundEnabled: bool(

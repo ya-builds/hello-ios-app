@@ -125,6 +125,22 @@ struct DynamicIslandCompactLeading: View {
     }
 }
 
+extension RemainingLockCharacterSize {
+    /// Lock Screen character size in points for a surface whose
+    /// standard size is `standard`; なし is 0, which callers
+    /// treat as hidden (character and fallback alike). Shared by
+    /// the Pomodoro and remaining-task Lock Screen contents so
+    /// 小 / 標準 / 大 mean the same proportion everywhere.
+    func pointSize(standard: CGFloat) -> CGFloat {
+        switch self {
+        case .none: return 0
+        case .small: return standard * 0.67
+        case .standard: return standard
+        case .large: return standard * 1.47
+        }
+    }
+}
+
 /// Small drawn character face for widgets and Live Activities.
 struct WidgetCharacterFace: View {
     var characterID: String = "bear"
@@ -418,6 +434,13 @@ struct PomodoroLiveActivityLockContent: View {
     var isStale: Bool = false
     var interactive: Bool = true
 
+    /// Standard is the 54pt shown before the size setting
+    /// existed; なし is 0 and hides the character (and the
+    /// tomato fallback) entirely.
+    private var characterSize: CGFloat {
+        state.lockCharacterSize.pointSize(standard: 54)
+    }
+
     var body: some View {
         if state.appLockDisplay == .hide {
             HStack(spacing: 8) {
@@ -435,7 +458,11 @@ struct PomodoroLiveActivityLockContent: View {
         } else {
             VStack(spacing: 10) {
                 HStack(spacing: 12) {
-                    PomodoroLiveActivityCharacter(state: state, isStale: isStale, size: 54)
+                    if characterSize > 0 {
+                        PomodoroLiveActivityCharacter(
+                            state: state, isStale: isStale,
+                            size: characterSize)
+                    }
                     VStack(alignment: .leading, spacing: 3) {
                         PomodoroTomatoLabel(
                             text: state.effectivePhase(isStale: isStale).label,
@@ -933,9 +960,9 @@ extension RemainingLiveActivityAttributes.ContentState {
 
     /// Count text for the compact Dynamic Island, following the
     /// chosen pattern. Near mode with 2 near of 3 incomplete
-    /// reads 2/3件 or 残2件 (or nothing for `none`); outside
-    /// near mode it is the incomplete total, with 残 added only
-    /// for that pattern.
+    /// reads 2/3件, 残2件, 残2 or 2 (or nothing for `none`);
+    /// outside near mode it is the incomplete total, with 残
+    /// added only for the two remaining patterns.
     /// Next shown task's start time for the 時間 right side,
     /// e.g. "9:00". Empty when no shown task has a start time.
     var compactTimeText: String {
@@ -960,6 +987,10 @@ extension RemainingLiveActivityAttributes.ContentState {
                 : "\(remainingCount)件"
         case .remainingNear:
             return "残\(headlineCount)件"
+        case .remainingShort:
+            return "残\(headlineCount)"
+        case .numberOnly:
+            return "\(headlineCount)"
         }
     }
 
@@ -1329,12 +1360,7 @@ struct RemainingLiveActivityLockContent: View {
     /// paw fallback) entirely. The background photo placement is
     /// unchanged.
     private func lockCharacterSize(standard: CGFloat) -> CGFloat {
-        switch state.lockCharacterSize {
-        case .none: return 0
-        case .small: return standard * 0.67
-        case .standard: return standard
-        case .large: return standard * 1.47
-        }
+        state.lockCharacterSize.pointSize(standard: standard)
     }
 
     @ViewBuilder

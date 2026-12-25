@@ -29,6 +29,15 @@ struct PomodoroLiveActivityAttributes: ActivityAttributes {
         /// Face ID lock display, same setting as the widgets.
         /// Optional so activities started by an older version decode.
         var appLockDisplayRaw: String? = nil
+        /// Lock Screen character size (なし / 小 / 標準 / 大), the
+        /// same choices as the other kinds. Optional so activities
+        /// started by an older version decode; absent is standard.
+        var lockCharacterSizeRaw: String? = nil
+
+        var lockCharacterSize: RemainingLockCharacterSize {
+            RemainingLockCharacterSize(
+                rawValue: lockCharacterSizeRaw ?? "") ?? .standard
+        }
 
         var appLockDisplay: AppLockWidgetDisplay {
             AppLockWidgetDisplay(rawValue: appLockDisplayRaw ?? "") ?? .show
@@ -467,7 +476,9 @@ actor PomodoroLiveActivityManager {
                 settings.pomodoroDynamicIslandDisplay.rawValue,
             appLockDisplayRaw: context.appLockDisplayRaw
                 ?? AppLockStore.surfaceConfig()
-                    .effectiveWidgetDisplay.rawValue
+                    .effectiveWidgetDisplay.rawValue,
+            lockCharacterSizeRaw:
+                settings.pomodoroLockCharacterSize.rawValue
         )
         let staleDate = state.phase.isRunningPhase && !state.isPaused
             ? state.endsAt

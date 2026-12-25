@@ -881,6 +881,10 @@ struct AppearanceBackup: Codable {
     /// Praise bubble when something is marked done. Optional so
     /// older backup files still decode; missing means on.
     var showDonePraise: Bool?
+    /// List play/pause icon colour while overdue, separate from
+    /// the Dynamic Island 超過の色. Optional so older backup
+    /// files still decode; missing means light red.
+    var listOverdueColor: String? = nil
     var seenUnlockIDs: String
     var unseenUnlockIDs: String
     var customBackgroundEnabled: Bool
@@ -1282,6 +1286,14 @@ struct ContentView: View {
     @AppStorage("pocketLink.showProgressBar") private var showProgressBar = true
     @AppStorage("pocketLink.showTodayDecorations") private var showTodayDecorations = true
     @AppStorage("pocketLink.showDonePraise") private var showDonePraise = true
+    /// List-only 超過の色 for the play/pause icons, kept separate
+    /// from the Dynamic Island one. Defaults to light red.
+    @AppStorage("pocketLink.listOverdueColor")
+    private var listOverdueColorRaw = RemainingOverdueColor.lightRed.rawValue
+    /// Refreshed by the existing once-a-minute timer so an open
+    /// list recolours its play/pause icons when a start time or
+    /// deadline passes, without any new polling.
+    @State private var listNow = Date()
     @AppStorage("pocketLink.seenUnlockIDs") private var seenUnlockIDsRaw = ""
     @AppStorage("pocketLink.unseenUnlockIDs") private var unseenUnlockIDsRaw = ""
     @AppStorage("pocketLink.customBackgroundEnabled") private var customBackgroundEnabled = false
@@ -1837,6 +1849,9 @@ struct ContentView: View {
                 refreshNotifications()
             }
             .onReceive(Timer.publish(every: 60, on: .main, in: .common).autoconnect()) { _ in
+                // Recolour overdue play/pause icons in the open
+                // list; at most about a minute after the moment.
+                listNow = Date()
                 // Deadline expiry is checked every minute while the
                 // app is open; a started task that expires stops the
                 // Pomodoro timer (Live Activities reconcile in
@@ -1871,6 +1886,7 @@ struct ContentView: View {
                 if phase == .active {
                     taskStore.reloadFromDefaults()
                     generateTaskOccurrences()
+                    listNow = Date()
                     lastLogicalDay = DayBoundary.logicalDay(for: Date())
                     updateBadge()
                     saveTodayRecord()
@@ -3903,6 +3919,10 @@ struct ContentView: View {
             }
             .tint(.primary)
             .pickerStyle(.menu)
+            OverdueColorPicker(selection: listOverdueColorBinding)
+            Text("開始時刻や期限を過ぎたとき、一覧の再生・一時停止アイコンの色です。Dynamic Islandの超過の色とは別に設定できます。")
+                .font(.caption)
+                .foregroundStyle(.secondary)
             Toggle("一言を表示", isOn: $showPhrase)
             Toggle("済みの進捗を表示", isOn: $showDoneProgress)
             Toggle("バーを表示", isOn: $showProgressBar)
@@ -5742,14 +5762,14 @@ struct ContentView: View {
                         Button {
                             open(item)
                         } label: {
-                            LinkRow(item: item, isChecking: browserSession.checkingIDs.contains(item.id), isSimple: displayMode == .simple, timingLabel: timingLabel(for: item), tagColors: store.tagColors, novelDifference: novelStore.unreadDifference(item), novelProgressText: novelStore.episodeProgressText(item), onStart: startAction(for: item), onComplete: completeAction(for: item)) { requestCheck(item) }
+                            LinkRow(item: item, isChecking: browserSession.checkingIDs.contains(item.id), isSimple: displayMode == .simple, timingLabel: timingLabel(for: item), tagColors: store.tagColors, novelDifference: novelStore.unreadDifference(item), novelProgressText: novelStore.episodeProgressText(item), overdueIconColor: overdueIconColor(isOverdue: siteIsOverdue(item)), onStart: startAction(for: item), onComplete: completeAction(for: item)) { requestCheck(item) }
                         }
                         .contextMenu { itemMenu(item) }
                     case .task(let card):
                         Button {
                             editingTaskOccurrence = card
                         } label: {
-                            TaskRow(card: card, isSimple: displayMode == .simple, tagColors: store.tagColors, onStart: { startTask(card) }, onComplete: { undoableTaskComplete(card) }, onPause: { pauseTask(card) })
+                            TaskRow(card: card, isSimple: displayMode == .simple, tagColors: store.tagColors, overdueIconColor: overdueIconColor(isOverdue: taskIsOverdue(card)), onStart: { startTask(card) }, onComplete: { undoableTaskComplete(card) }, onPause: { pauseTask(card) })
                         }
                         .contextMenu { taskMenu(card) }
                     }
@@ -5870,7 +5890,7 @@ struct ContentView: View {
                             Button {
                                 open(item)
                             } label: {
-                                LinkCard(item: item, isChecking: browserSession.checkingIDs.contains(item.id), isSimple: false, timingLabel: timingLabel(for: item), tagColors: store.tagColors, novelDifference: novelStore.unreadDifference(item), novelProgressText: novelStore.episodeProgressText(item), onStart: startAction(for: item), onComplete: completeAction(for: item)) { requestCheck(item) }
+                                LinkCard(item: item, isChecking: browserSession.checkingIDs.contains(item.id), isSimple: false, timingLabel: timingLabel(for: item), tagColors: store.tagColors, novelDifference: novelStore.unreadDifference(item), novelProgressText: novelStore.episodeProgressText(item), overdueIconColor: overdueIconColor(isOverdue: siteIsOverdue(item)), onStart: startAction(for: item), onComplete: completeAction(for: item)) { requestCheck(item) }
                             }
                             .offset(x: cardDragOffsets[item.id] ?? 0)
                             .simultaneousGesture(
@@ -5892,7 +5912,7 @@ struct ContentView: View {
                             Button {
                                 editingTaskOccurrence = card
                             } label: {
-                                TaskCard(card: card, tagColors: store.tagColors, onStart: { startTask(card) }, onComplete: { undoableTaskComplete(card) }, onPause: { pauseTask(card) })
+                                TaskCard(card: card, tagColors: store.tagColors, overdueIconColor: overdueIconColor(isOverdue: taskIsOverdue(card)), onStart: { startTask(card) }, onComplete: { undoableTaskComplete(card) }, onPause: { pauseTask(card) })
                             }
                             .offset(x: cardDragOffsets[card.id] ?? 0)
                             .simultaneousGesture(
@@ -5963,6 +5983,71 @@ struct ContentView: View {
             }
         }
         .refreshable { await pullToRefresh() }
+    }
+
+    private var listOverdueColor: RemainingOverdueColor {
+        RemainingOverdueColor(rawValue: listOverdueColorRaw) ?? .lightRed
+    }
+
+    private var listOverdueColorBinding: Binding<RemainingOverdueColor> {
+        Binding(
+            get: { listOverdueColor },
+            set: { listOverdueColorRaw = $0.rawValue }
+        )
+    }
+
+    /// Colour for a list play/pause icon, or nil to keep the
+    /// usual colour (not overdue, or 色なし chosen). Only the
+    /// play/pause icons take this; paw/footprint icons and the
+    /// completion check keep their colours.
+    private func overdueIconColor(isOverdue: Bool) -> Color? {
+        guard isOverdue, let hex = listOverdueColor.hex else {
+            return nil
+        }
+        return Color(hex: hex)
+    }
+
+    /// Same 超過 judgement as the remaining-task Live Activity:
+    /// past the scheduled start or the deadline. A started task
+    /// is judged by its deadline only, so starting early does
+    /// not turn the pause icon red when the start time arrives.
+    private func taskIsOverdue(_ card: TaskCardData) -> Bool {
+        guard card.isPending else { return false }
+        let boundary = DayBoundary(minutes: taskStore.dayBoundaryMinutes)
+        let deadlineAt = card.definition.deadlineDate(
+            effectiveDay: card.occurrence.effectiveDay,
+            boundary: boundary)
+        if card.occurrence.startedAt != nil {
+            return RemainingLiveActivityTask.isOverdue(
+                scheduledStartAt: nil,
+                deadlineAt: deadlineAt,
+                now: listNow)
+        }
+        return RemainingLiveActivityTask.isOverdue(
+            scheduledStartAt: card.definition.scheduledStartDate(
+                effectiveDay: card.occurrence.effectiveDay,
+                boundary: boundary),
+            deadlineAt: deadlineAt,
+            now: listNow)
+    }
+
+    /// A site is overdue once today's start time has passed and
+    /// it is still waiting to be started. Sites have no deadline.
+    private func siteIsOverdue(_ item: LinkItem) -> Bool {
+        guard canStart(item),
+              let startHour = item.startHour,
+              let startMinute = item.startMinute else {
+            return false
+        }
+        let boundary = DayBoundary(minutes: taskStore.dayBoundaryMinutes)
+        let startAt = boundary.notificationStart(
+            scheduledDay: boundary.logicalDate(for: listNow),
+            hour: startHour,
+            minute: startMinute)
+        return RemainingLiveActivityTask.isOverdue(
+            scheduledStartAt: startAt,
+            deadlineAt: nil,
+            now: listNow)
     }
 
     private func canStart(_ item: LinkItem) -> Bool {
@@ -6570,6 +6655,7 @@ struct ContentView: View {
         showProgressBar = true
         showTodayDecorations = true
         showDonePraise = true
+        listOverdueColorRaw = RemainingOverdueColor.lightRed.rawValue
         customBackgroundEnabled = false
         customBackgroundModeRaw = "fill"
         customBackgroundScale = 1.0
@@ -7270,6 +7356,12 @@ struct ContentView: View {
                 showProgressBar = appearance.showProgressBar
                 showTodayDecorations = appearance.showTodayDecorations ?? true
                 showDonePraise = appearance.showDonePraise ?? true
+                // Missing in an older backup means light red.
+                listOverdueColorRaw =
+                    appearance.listOverdueColor
+                        .flatMap(RemainingOverdueColor.init(rawValue:))?
+                        .rawValue
+                    ?? RemainingOverdueColor.lightRed.rawValue
                 seenUnlockIDsRaw = appearance.seenUnlockIDs
                 unseenUnlockIDsRaw = appearance.unseenUnlockIDs
                 customBackgroundModeRaw = appearance.customBackgroundMode
@@ -8322,6 +8414,7 @@ extension URL: @retroactive Identifiable { public var id: String { absoluteStrin
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("7.12", ["一覧とLive Activityの表示を見直しました。"]),
         ("7.11", ["Dynamic Islandの表示と設定を見直しました。"]),
         ("7.10", ["Live Activityと通知の表示を見直しました。"]),
         ("7.09", ["Live Activityと通知の表示を見直しました。"]),
@@ -9752,6 +9845,8 @@ struct LinkRow: View {
     let tagColors: [String: String]
     var novelDifference: Int = 0
     var novelProgressText: String? = nil
+    /// Play icon colour while past the start time; nil keeps teal.
+    var overdueIconColor: Color? = nil
     var onStart: (() -> Void)? = nil
     var onComplete: (() -> Void)? = nil
     let onCheck: () -> Void
@@ -9836,7 +9931,7 @@ struct LinkRow: View {
                 Button { onStart() } label: {
                     Image(systemName: "play.circle.fill")
                         .font(.title3)
-                        .foregroundStyle(.teal)
+                        .foregroundStyle(overdueIconColor ?? .teal)
                 }
                 .buttonStyle(.borderless)
                 .fixedSize()
@@ -9893,6 +9988,8 @@ struct LinkCard: View {
     let tagColors: [String: String]
     var novelDifference: Int = 0
     var novelProgressText: String? = nil
+    /// Play icon colour while past the start time; nil keeps teal.
+    var overdueIconColor: Color? = nil
     var onStart: (() -> Void)? = nil
     var onComplete: (() -> Void)? = nil
     let onCheck: () -> Void
@@ -9907,7 +10004,7 @@ struct LinkCard: View {
                 if let onStart {
                     Button { onStart() } label: {
                         Image(systemName: "play.circle.fill")
-                            .foregroundStyle(.teal)
+                            .foregroundStyle(overdueIconColor ?? .teal)
                     }
                     .buttonStyle(.borderless)
                     .accessibilityLabel("\(item.title)を開始")

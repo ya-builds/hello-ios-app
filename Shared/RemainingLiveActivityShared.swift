@@ -20,8 +20,21 @@ struct RemainingLiveActivityTask: Codable, Hashable, Identifiable {
     /// set. Optional for the same reason.
     var deadlineAt: Date? = nil
 
-    /// Past its start time or its deadline (either one).
+    /// Past its start time or its deadline (either one). The
+    /// list's play/pause icon colour uses this same judgement,
+    /// so 超過 means the same thing on both surfaces.
     func isOverdue(now: Date = Date()) -> Bool {
+        Self.isOverdue(
+            scheduledStartAt: scheduledStartAt,
+            deadlineAt: deadlineAt,
+            now: now)
+    }
+
+    static func isOverdue(
+        scheduledStartAt: Date?,
+        deadlineAt: Date?,
+        now: Date = Date()
+    ) -> Bool {
         (scheduledStartAt.map { $0 <= now } ?? false)
             || (deadlineAt.map { $0 <= now } ?? false)
     }

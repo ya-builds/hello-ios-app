@@ -2272,6 +2272,9 @@ struct TaskRow: View {
     let card: TaskCardData
     var isSimple: Bool = false
     var tagColors: [String: String] = [:]
+    /// Play/pause icon colour while overdue; nil keeps the
+    /// usual teal/orange.
+    var overdueIconColor: Color? = nil
     var onStart: (() -> Void)? = nil
     var onComplete: (() -> Void)? = nil
     var onPause: (() -> Void)? = nil
@@ -2327,7 +2330,7 @@ struct TaskRow: View {
                 Button { onStart() } label: {
                     Image(systemName: "play.circle.fill")
                         .font(.title3)
-                        .foregroundStyle(.teal)
+                        .foregroundStyle(overdueIconColor ?? .teal)
                 }
                 .buttonStyle(.borderless)
                 .accessibilityLabel("\(card.definition.text)を開始")
@@ -2336,7 +2339,7 @@ struct TaskRow: View {
                     Button { onPause() } label: {
                         Image(systemName: "pause.circle.fill")
                             .font(.title3)
-                            .foregroundStyle(.orange)
+                            .foregroundStyle(overdueIconColor ?? .orange)
                     }
                     .buttonStyle(.borderless)
                     .accessibilityLabel("\(card.definition.text)を一時停止")
@@ -2365,6 +2368,9 @@ struct TaskCard: View {
     @Environment(\.themePalette) private var palette
     let card: TaskCardData
     var tagColors: [String: String] = [:]
+    /// Play/pause icon colour while overdue; nil keeps the
+    /// usual teal/orange.
+    var overdueIconColor: Color? = nil
     var onStart: (() -> Void)? = nil
     var onComplete: (() -> Void)? = nil
     var onPause: (() -> Void)? = nil
@@ -2379,7 +2385,7 @@ struct TaskCard: View {
                 if card.isPending, card.occurrence.startedAt == nil, let onStart {
                     Button { onStart() } label: {
                         Image(systemName: "play.circle.fill")
-                            .foregroundStyle(.teal)
+                            .foregroundStyle(overdueIconColor ?? .teal)
                     }
                     .buttonStyle(.borderless)
                     .accessibilityLabel("\(card.definition.text)を開始")
@@ -2387,7 +2393,7 @@ struct TaskCard: View {
                     if let onPause {
                         Button { onPause() } label: {
                             Image(systemName: "pause.circle.fill")
-                                .foregroundStyle(.orange)
+                                .foregroundStyle(overdueIconColor ?? .orange)
                         }
                         .buttonStyle(.borderless)
                         .accessibilityLabel("\(card.definition.text)を一時停止")
