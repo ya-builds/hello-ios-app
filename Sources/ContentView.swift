@@ -5934,6 +5934,13 @@ struct ContentView: View {
         }
     }
 
+    /// Deletion label for a task row: one-off tasks just say
+    /// 「削除」 like everything else; repeating tasks say
+    /// 「この回を削除」 because only this occurrence goes away.
+    private func taskDeleteLabel(_ card: TaskCardData) -> String {
+        card.definition.repeatKind == .once ? "削除" : "この回を削除"
+    }
+
     /// Task-row swipe actions. A short swipe reveals two buttons;
     /// a long (full) swipe runs the first one. Done side:
     /// 「完了／明日にする」. Skip side: 「今日はやらない／この回を削除」
@@ -5974,7 +5981,7 @@ struct ContentView: View {
             Button(role: .destructive) {
                 deleteTaskOccurrenceWithUndo(card)
             } label: {
-                Label("この回を削除", systemImage: "trash")
+                Label(taskDeleteLabel(card), systemImage: "trash")
             }
         }
     }
@@ -6059,7 +6066,7 @@ struct ContentView: View {
         Button(role: .destructive) {
             deleteTaskOccurrenceWithUndo(card)
         } label: {
-            Label("この回を削除", systemImage: "trash")
+            Label(taskDeleteLabel(card), systemImage: "trash")
         }
     }
 
@@ -6281,7 +6288,9 @@ struct ContentView: View {
     }
 
     private func deleteTaskOccurrenceWithUndo(_ card: TaskCardData) {
-        performUndoable(message: "「\(card.definition.text)」のこの回を削除しました") {
+        performUndoable(message: card.definition.repeatKind == .once
+                        ? "「\(card.definition.text)」を削除しました"
+                        : "「\(card.definition.text)」のこの回を削除しました") {
             taskStore.deleteOccurrence(card)
             refreshNotifications()
         }
@@ -8149,6 +8158,7 @@ extension URL: @retroactive Identifiable { public var id: String { absoluteStrin
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("6.99", ["タスクの表示を見直しました。"]),
         ("6.98", ["ショートカットの作り方を見直しました。"]),
         ("6.97", ["日替わり処理とタスクの設定を見直しました。"]),
         ("6.96", ["バックアップをiCloudへ同期コピーできるようにしました。"]),
