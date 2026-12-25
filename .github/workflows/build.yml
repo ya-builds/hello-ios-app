@@ -134,7 +134,7 @@ jobs:
                           }
                       ],
                       "appPermissions": {
-                          "entitlements": [],
+                          "entitlements": ["com.apple.developer.healthkit", "com.apple.security.application-groups"],
                           "privacy": {}
                       }
                   }
