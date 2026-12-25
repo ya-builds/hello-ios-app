@@ -1585,6 +1585,7 @@ struct LiveActivityPreviewView: View {
     /// preview on the Dynamic Island surface.
     var surface: LiveActivitySettingsSurface = .lockScreen
     let settings: PomodoroSettings
+    var overduePreview: Bool = false
     let theme: SeasonalThemeDefinition
     let characterID: String
     let showsCharacter: Bool
