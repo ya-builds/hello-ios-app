@@ -110,7 +110,14 @@ struct RemainingLiveActivitySelection {
         }.map(\.element)
         let displayTasks: [RemainingLiveActivityTask]
         if !orderedNear.isEmpty {
-            displayTasks = Array(orderedNear.prefix(min(max(settings.remainingLockRowCount, 1), 5)))
+            // Near tasks come first, then the remaining rows are
+            // filled from the rest of the pool so the chosen row
+            // count (for example 3) actually shows that many
+            // tasks when enough incomplete tasks exist.
+            let rowCount = min(max(settings.remainingLockRowCount, 1), 5)
+            let nearIDs = Set(orderedNear.map(\.id))
+            let fillers = pool.filter { !nearIDs.contains($0.id) }
+            displayTasks = Array((orderedNear + fillers).prefix(rowCount))
         } else if settings.remainingNearFallbackToFirst {
             displayTasks = Array(pool.prefix(min(max(settings.remainingLockRowCount, 1), 5)))
         } else {

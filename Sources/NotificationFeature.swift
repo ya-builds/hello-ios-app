@@ -1428,7 +1428,7 @@ final class RemainingNotificationStore: ObservableObject {
         }
         if let tomorrow = calendar.date(byAdding: .day, value: 1, to: logicalToday),
            let horizon = calendar.date(byAdding: .day, value: 400, to: logicalToday) {
-            for definition in context.taskDefinitions where covers(definition.tag) && definition.isEnabled {
+            for definition in context.taskDefinitions where covers(definition.tag) && definition.generatesOccurrences {
                 for scheduledDay in TaskStore.occurrenceDates(for: definition, from: tomorrow, through: horizon) {
                     let key = "\(definition.id.uuidString)|\(scheduledDay.timeIntervalSince1970)"
                     guard !existingKeys.contains(key) else { continue }
@@ -2253,7 +2253,7 @@ final class RemainingNotificationStore: ObservableObject {
             let tagsWithEnabledRule = tagsWithEnabledTaskRule(context: context)
             let hasOverallRule = enabledOverallRule != nil
             return context.taskDefinitions.contains { definition in
-                guard definition.isEnabled,
+                guard definition.generatesOccurrences,
                       !((tagsWithEnabledRule.contains(definition.tag)
                             || hasOverallRule)
                         && definition.hasStartTimeValue) else { return false }

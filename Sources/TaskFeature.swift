@@ -618,13 +618,20 @@ struct TaskDefinition: Identifiable, Codable, Equatable {
                        monthDay: monthDay, intervalValue: intervalValue)
     }
 
+    /// Whether occurrences are generated / shown / notified.
+    /// `isEnabled` is the repeat switch: a one-off task keeps it
+    /// off, but still occurs once.
+    var generatesOccurrences: Bool {
+        repeatKind == .once || isEnabled
+    }
+
     var summaryText: String {
         var parts = [repeatText]
         if hasStartTimeValue { parts.append(timeText) }
         if let deadlineText { parts.append(deadlineText) }
         if let estimateMinutes { parts.append("目安\(estimateMinutes)分") }
         var text = parts.joined(separator: "・")
-        if !isEnabled { text += "（停止中）" }
+        if repeatKind != .once, !isEnabled { text += "（停止中）" }
         return text
     }
 
@@ -1037,7 +1044,7 @@ struct TaskAddParameters {
             intervalValue: min(max(intervalValue, 1), 365),
             startDay: day,
             endDay: validEndDay,
-            isEnabled: true,
+            isEnabled: repeatKind != .once,
             createdAt: now,
             estimateMinutes: validEstimate,
             skipNextIfPendingExists: skipNextIfPendingExists,
@@ -1755,7 +1762,7 @@ final class TaskStore: ObservableObject {
         state.occurrences.removeAll { !definitionIDs.contains($0.definitionID) }
         changed = changed || state.occurrences.count != beforeOrphans
 
-        for definition in state.definitions where definition.isEnabled {
+        for definition in state.definitions where definition.generatesOccurrences {
             // Remove future pending occurrences outside the edited schedule.
             // A remaining task from pausing is a one-off definition of its
             // own, so it is not removed by the origin definition's schedule.
@@ -2108,7 +2115,7 @@ final class TaskStore: ObservableObject {
             minute: definition.minute,
             repeatKind: .once,
             startDay: occurrence.effectiveDay,
-            isEnabled: true,
+            isEnabled: false,
             estimateMinutes: remainingMinutes,
             skipNextIfPendingExists: true,
             originDefinitionID: definition.repeatOriginID,
@@ -2577,7 +2584,9 @@ struct TaskDefinitionEditView: View {
         _startDay = State(initialValue: start)
         _hasEndDay = State(initialValue: definition?.endDay != nil)
         _endDay = State(initialValue: definition?.endDay ?? start)
-        _isEnabled = State(initialValue: definition?.isEnabled ?? true)
+        _isEnabled = State(initialValue: (definition?.repeatKind ?? .once) == .once
+            ? false
+            : (definition?.isEnabled ?? true))
         _skipNextIfPendingExists = State(
             initialValue: definition?.skipsNextIfPendingExists ?? true
         )
@@ -2761,6 +2770,7 @@ struct TaskDefinitionEditView: View {
                         }
                     }
                     .onChange(of: repeatKind) { _, kind in
+                        isEnabled = kind != .once
                         if kind == .monthlyWeekday {
                             monthDay = min(max(monthDay, 1), 5)
                             if weekdays.count != 1 {
@@ -2819,6 +2829,7 @@ struct TaskDefinitionEditView: View {
                                 DatePicker("終了日", selection: $endDay, displayedComponents: .date)
                             }
                             Toggle("繰り返し有効", isOn: $isEnabled)
+                                .disabled(repeatKind == .once)
                         }
                         if repeatKind != .once {
                             Toggle("未完了が残っていたら次回分を作らない",
@@ -3001,7 +3012,7 @@ struct TaskDefinitionEditView: View {
         startDay = logicalToday
         hasEndDay = false
         endDay = logicalToday
-        isEnabled = true
+        isEnabled = template.repeatKind != .once
         skipNextIfPendingExists = template.skipsNextIfPendingExists
         hasEstimate = template.estimateMinutes != nil
         estimateText = String(template.estimateMinutes ?? 10)
@@ -3123,7 +3134,7 @@ struct TaskDefinitionEditView: View {
             intervalValue: intervalValue,
             startDay: savedStartDay,
             endDay: hasEndDay ? endDay : nil,
-            isEnabled: isEnabled,
+            isEnabled: repeatKind == .once ? false : isEnabled,
             createdAt: definition?.createdAt ?? Date(),
             estimateMinutes: hasEstimate
                 ? Int(estimateText.trimmingCharacters(in: .whitespacesAndNewlines))

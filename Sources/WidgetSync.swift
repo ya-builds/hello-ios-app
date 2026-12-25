@@ -1205,8 +1205,9 @@ struct LiveActivityPreviewView: View {
             .allowsHitTesting(false)
     }
 
-    /// Dynamic Island expanded, compact and minimal shapes, using
+    /// Dynamic Island expanded and compact shapes, using
     /// the same pieces as the real island on a black island shape.
+    /// The minimal shape is not previewed here.
     private func islandPreview(pieces: IslandPreviewPieces) -> some View {
         VStack(spacing: 6) {
             VStack(spacing: 8) {
@@ -1233,10 +1234,6 @@ struct LiveActivityPreviewView: View {
                 .frame(height: 36)
                 .foregroundStyle(.white)
                 .background(Color.black, in: Capsule())
-                pieces.minimal
-                    .frame(width: 36, height: 36)
-                    .foregroundStyle(.white)
-                    .background(Color.black, in: Circle())
                 Spacer(minLength: 0)
             }
         }
@@ -1252,7 +1249,6 @@ struct IslandPreviewPieces {
     let expandedBottom: AnyView
     let compactLeading: AnyView
     let compactTrailing: AnyView
-    let minimal: AnyView
 
     init(_ pieces: PomodoroDynamicIslandPieces) {
         expandedLeading = AnyView(pieces.expandedLeading)
@@ -1261,7 +1257,6 @@ struct IslandPreviewPieces {
         expandedBottom = AnyView(pieces.expandedBottom)
         compactLeading = AnyView(pieces.compactLeading)
         compactTrailing = AnyView(pieces.compactTrailing)
-        minimal = AnyView(pieces.minimal)
     }
 
     init(_ pieces: StartedEntryDynamicIslandPieces) {
@@ -1271,7 +1266,6 @@ struct IslandPreviewPieces {
         expandedBottom = AnyView(pieces.expandedBottom)
         compactLeading = AnyView(pieces.compactLeading)
         compactTrailing = AnyView(pieces.compactTrailing)
-        minimal = AnyView(pieces.minimal)
     }
 
     init(_ pieces: RemainingDynamicIslandPieces) {
@@ -1281,6 +1275,5 @@ struct IslandPreviewPieces {
         expandedBottom = AnyView(pieces.expandedBottom)
         compactLeading = AnyView(pieces.compactLeading)
         compactTrailing = AnyView(pieces.compactTrailing)
-        minimal = AnyView(pieces.minimal)
     }
 }

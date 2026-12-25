@@ -50,9 +50,78 @@ struct DynamicIslandCompactName: View {
             .font(.footnote.weight(.semibold))
             .foregroundStyle(color)
             .lineLimit(1)
+            .fixedSize(horizontal: true, vertical: false)
             .frame(width: dynamicIslandTextWidth(
                 text, textStyle: .footnote, weight: .semibold),
                    alignment: .leading)
+    }
+}
+
+/// Compact Dynamic Island leading side, shared by the
+/// started-entry and remaining-tasks islands: the combinable
+/// icon, character and name items, each at a fixed width, with
+/// the whole row framed at the sum of those widths.
+///
+/// The explicit total matters. An `HStack` of an SF Symbol, the
+/// drawn character (a `ZStack` of flexible shapes) and the name
+/// accepted the island's full width proposal, so the island
+/// stayed wide even when the name was cut to one character;
+/// name-only narrowed correctly. Pinning every item and the
+/// row itself makes the island follow the name length again.
+struct DynamicIslandCompactLeading: View {
+    /// SF Symbol for the icon item, nil when it is off.
+    var iconSystemName: String? = nil
+    var iconColor: Color = .white
+    /// Character item, already drawn at compact size, nil when
+    /// it is off.
+    var character: AnyView? = nil
+    /// Name item, nil when it is off.
+    var name: String? = nil
+    var nameColor: Color = .white
+
+    static let iconWidth: CGFloat = 20
+    static let characterWidth: CGFloat = 27
+    static let itemSpacing: CGFloat = 4
+    static let itemHeight: CGFloat = 27
+
+    private var nameWidth: CGFloat {
+        guard let name else { return 0 }
+        return dynamicIslandTextWidth(
+            name, textStyle: .footnote, weight: .semibold)
+    }
+
+    private var totalWidth: CGFloat {
+        var widths: [CGFloat] = []
+        if iconSystemName != nil { widths.append(Self.iconWidth) }
+        if character != nil { widths.append(Self.characterWidth) }
+        if name != nil { widths.append(nameWidth) }
+        guard !widths.isEmpty else { return 0 }
+        return widths.reduce(0, +)
+            + Self.itemSpacing * CGFloat(widths.count - 1)
+    }
+
+    var body: some View {
+        HStack(spacing: Self.itemSpacing) {
+            if let iconSystemName {
+                Image(systemName: iconSystemName)
+                    .font(.subheadline.weight(.bold))
+                    .foregroundStyle(iconColor)
+                    .frame(width: Self.iconWidth,
+                           height: Self.itemHeight)
+            }
+            if let character {
+                character
+                    .frame(width: Self.characterWidth,
+                           height: Self.itemHeight)
+                    .clipped()
+            }
+            if let name {
+                DynamicIslandCompactName(text: name, color: nameColor)
+            }
+        }
+        .frame(width: totalWidth, height: Self.itemHeight,
+               alignment: .leading)
+        .fixedSize(horizontal: true, vertical: false)
     }
 }
 
@@ -765,29 +834,24 @@ struct StartedEntryDynamicIslandPieces {
         if state.leadingItems.isEmpty {
             EmptyView()
         } else {
-            HStack(spacing: 4) {
-                if state.leadingItems.contains(.icon) {
-                    if state.appLockDisplay == .hide {
-                        Image(systemName: "lock.fill")
-                            .foregroundStyle(Color(hex: state.accentHex))
-                    } else {
-                        Image(systemName: kind == "task"
-                              ? "checklist" : state.themeSymbol)
-                            .foregroundStyle(itemColor)
-                    }
-                }
-                if state.leadingItems.contains(.character) {
-                    StartedEntryLiveActivityCharacter(
-                        state: state, kind: kind, size: 24)
-                }
-                if state.leadingItems.contains(.name) {
-                    DynamicIslandCompactName(
-                        text: dynamicIslandName(
-                            state.displayTitle(kind: kind),
-                            limit: state.nameCharacterLimit),
-                        color: overdueColor ?? .white)
-                }
-            }
+            DynamicIslandCompactLeading(
+                iconSystemName: state.leadingItems.contains(.icon)
+                    ? (state.appLockDisplay == .hide
+                       ? "lock.fill"
+                       : (kind == "task" ? "checklist" : state.themeSymbol))
+                    : nil,
+                iconColor: state.appLockDisplay == .hide
+                    ? Color(hex: state.accentHex) : itemColor,
+                character: state.leadingItems.contains(.character)
+                    ? AnyView(StartedEntryLiveActivityCharacter(
+                        state: state, kind: kind, size: 24))
+                    : nil,
+                name: state.leadingItems.contains(.name)
+                    ? dynamicIslandName(
+                        state.displayTitle(kind: kind),
+                        limit: state.nameCharacterLimit)
+                    : nil,
+                nameColor: overdueColor ?? .white)
             .accessibilityLabel(state.displayTitle(kind: kind))
         }
     }
@@ -801,11 +865,14 @@ struct StartedEntryDynamicIslandPieces {
             if state.appLockDisplay == .hide {
                 Image(systemName: "lock.fill")
                     .font(.subheadline.weight(.bold))
+                    .frame(width: DynamicIslandCompactLeading.iconWidth)
+                    .fixedSize(horizontal: true, vertical: false)
             } else {
                 Text("\(max(1, state.startedCount ?? 1))件")
                     .font(.subheadline.monospacedDigit().weight(.bold))
                     .foregroundStyle(overdueColor ?? .white)
                     .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
                     .frame(width: dynamicIslandTextWidth(
                         "\(max(1, state.startedCount ?? 1))件",
                         textStyle: .subheadline, weight: .bold),
@@ -1353,6 +1420,24 @@ struct RemainingDynamicIslandPieces {
         }
     }
 
+    /// Character item for the compact leading side. Character
+    /// hidden falls back to the paw, unless the icon already
+    /// shows it.
+    private var compactCharacter: AnyView? {
+        guard state.leadingItems.contains(.character) else { return nil }
+        if state.showsCharacter {
+            return AnyView(WidgetCharacterFace(
+                characterID: state.characterID,
+                sleeping: state.remainingCount == 0,
+                size: 24,
+                accent: Color(hex: state.accentHex)))
+        }
+        guard !state.leadingItems.contains(.icon) else { return nil }
+        return AnyView(Image(systemName: "pawprint.fill")
+            .font(.subheadline.weight(.bold))
+            .foregroundStyle(itemColor))
+    }
+
     @ViewBuilder
     var compactLeading: some View {
         // Combinable left-side items, shown in icon, character,
@@ -1360,43 +1445,20 @@ struct RemainingDynamicIslandPieces {
         if state.leadingItems.isEmpty {
             EmptyView()
         } else {
-            HStack(spacing: 4) {
-                if state.leadingItems.contains(.icon) {
-                    if state.appLockDisplay == .hide {
-                        Image(systemName: "lock.fill")
-                            .font(.subheadline.weight(.bold))
-                            .foregroundStyle(Color(hex: state.accentHex))
-                    } else {
-                        Image(systemName: "pawprint.fill")
-                            .font(.subheadline.weight(.bold))
-                            .foregroundStyle(itemColor)
-                    }
-                }
-                if state.leadingItems.contains(.character) {
-                    if state.showsCharacter {
-                        WidgetCharacterFace(
-                            characterID: state.characterID,
-                            sleeping: state.remainingCount == 0,
-                            size: 24,
-                            accent: Color(hex: state.accentHex)
-                        )
-                    } else if !state.leadingItems.contains(.icon) {
-                        // Character hidden falls back to the paw,
-                        // unless the icon already shows it.
-                        Image(systemName: "pawprint.fill")
-                            .font(.subheadline.weight(.bold))
-                            .foregroundStyle(itemColor)
-                            .frame(width: 24, height: 24)
-                    }
-                }
-                if state.leadingItems.contains(.name) {
-                    DynamicIslandCompactName(
-                        text: dynamicIslandName(
-                            state.compactLeadingTitle,
-                            limit: state.nameCharacterLimit),
-                        color: overdueColor ?? .white)
-                }
-            }
+            DynamicIslandCompactLeading(
+                iconSystemName: state.leadingItems.contains(.icon)
+                    ? (state.appLockDisplay == .hide
+                       ? "lock.fill" : "pawprint.fill")
+                    : nil,
+                iconColor: state.appLockDisplay == .hide
+                    ? Color(hex: state.accentHex) : itemColor,
+                character: compactCharacter,
+                name: state.leadingItems.contains(.name)
+                    ? dynamicIslandName(
+                        state.compactLeadingTitle,
+                        limit: state.nameCharacterLimit)
+                    : nil,
+                nameColor: overdueColor ?? .white)
             .accessibilityLabel(state.remainingCount == 0
                                 ? "タスクはおしまい"
                                 : "次のタスク、\(state.compactLeadingTitle)")
@@ -1412,11 +1474,14 @@ struct RemainingDynamicIslandPieces {
         } else if state.appLockDisplay == .hide {
             Image(systemName: "lock.fill")
                 .font(.subheadline.weight(.bold))
+                .frame(width: DynamicIslandCompactLeading.iconWidth)
+                .fixedSize(horizontal: true, vertical: false)
         } else {
             Text(state.compactCountText)
                 .font(.subheadline.monospacedDigit().weight(.bold))
                 .foregroundStyle(overdueColor ?? .white)
                 .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
                 .frame(width: dynamicIslandTextWidth(
                     state.compactCountText,
                     textStyle: .subheadline, weight: .bold),

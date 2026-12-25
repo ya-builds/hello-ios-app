@@ -822,6 +822,7 @@ enum WeatherTaskCreator {
             repeatKind: .once,
             startDay: day,
             endDay: day,
+            isEnabled: false,
             hasStartTime: weather.startTimeEnabled,
             deadlineKind: .endOfDay,
             autoExpire: true))
@@ -1066,7 +1067,7 @@ enum BackgroundHomeUpdater {
                         startTimeText: definition.hasStartTimeValue
                             ? definition.timeText : nil))
                 }
-                for definition in taskStore.definitions where definition.isEnabled
+                for definition in taskStore.definitions where definition.generatesOccurrences
                     && TaskStore.isScheduled(definition, on: logicalDay) {
                     let existing = taskStore.occurrences.first {
                         $0.definitionID == definition.id

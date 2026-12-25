@@ -2915,7 +2915,7 @@ struct ContentView: View {
                         estimateMinutes: definition.estimateMinutes,
                         startTimeText: definition.hasStartTimeValue ? definition.timeText : nil))
                 }
-                for definition in taskStore.definitions where definition.isEnabled
+                for definition in taskStore.definitions where definition.generatesOccurrences
                     && TaskStore.isScheduled(definition, on: logicalDay) {
                     let existing = taskStore.occurrences.first {
                         $0.definitionID == definition.id
@@ -8322,6 +8322,7 @@ extension URL: @retroactive Identifiable { public var id: String { absoluteStrin
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("7.10", ["Live Activityと通知の表示を見直しました。"]),
         ("7.09", ["Live Activityと通知の表示を見直しました。"]),
         ("7.08", ["Live Activityの設定とタスクの操作を見直しました。"]),
         ("7.07", ["キャラクターの表示を見直しました。"]),
@@ -10858,6 +10859,7 @@ struct ReminderListView: View {
                         Button(role: .destructive) { showingClearConfirm = true } label: {
                             Label("通知をクリア", systemImage: "bell.slash")
                         }
+                        .buttonStyle(.borderless)
                         .disabled(maintenanceWorking)
                         Spacer()
                         Button {
@@ -10870,6 +10872,7 @@ struct ReminderListView: View {
                         } label: {
                             Label("通知を再作成", systemImage: "arrow.clockwise")
                         }
+                        .buttonStyle(.borderless)
                         .disabled(maintenanceWorking)
                     }
                     if maintenanceWorking {
