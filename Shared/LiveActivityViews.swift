@@ -634,7 +634,7 @@ struct StartedEntryLiveActivityCharacter: View {
                 accent: Color(hex: state.accentHex)
             )
         } else {
-            Image(systemName: kind == "task" ? "checklist" : state.themeSymbol)
+            Image(systemName: effectiveKind == "task" ? "checklist" : state.themeSymbol)
                 .font(.system(size: size * 0.55, weight: .bold))
                 .foregroundStyle(Color(hex: state.accentHex))
                 .frame(width: size, height: size)
@@ -646,17 +646,54 @@ struct StartedEntryLiveActivityTimer: View {
     var state: StartedEntryLiveActivityAttributes.ContentState
     var isStale: Bool = false
 
+    /// Always the elapsed time, whether or not an estimate is
+    /// set and whether it has passed.
     var body: some View {
-        if let endsAt = state.estimateEndsAt,
-           endsAt > Date(), !isStale {
-            Text(timerInterval: Date()...endsAt, countsDown: true)
-                .lineLimit(1)
-                .minimumScaleFactor(0.7)
-        } else {
-            Text(state.startedAt, style: .timer)
-                .lineLimit(1)
-                .minimumScaleFactor(0.7)
+        Text(state.startedAt, style: .timer)
+            .lineLimit(1)
+            .minimumScaleFactor(0.7)
+    }
+}
+
+/// The "1/3 ›" cycle button at the title row's right end.
+/// In the settings preview it is shown but does not cycle.
+struct StartedEntrySwitchButton: View {
+    var state: StartedEntryLiveActivityAttributes.ContentState
+    var interactive: Bool = true
+    var foreground: Color
+
+    var body: some View {
+        if state.appLockDisplay == .show,
+           let switchText = state.switchText {
+            Group {
+                #if MAIN_APP
+                label(switchText)
+                #else
+                if interactive {
+                    Button(intent: StartedEntryCycleLiveActivityIntent()) {
+                        label(switchText)
+                    }
+                    .buttonStyle(.plain)
+                } else {
+                    label(switchText)
+                }
+                #endif
+            }
+            .accessibilityLabel(
+                "開始中の表示を切り替える、\(state.selectedIndex + 1)/\(state.allItems.count)")
         }
+    }
+
+    private func label(_ switchText: String) -> some View {
+        Text(switchText)
+            .font(.caption.weight(.bold).monospacedDigit())
+            .foregroundStyle(foreground)
+            .lineLimit(1)
+            .fixedSize()
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4)
+            .background(foreground.opacity(0.14), in: Capsule())
+            .contentShape(Capsule())
     }
 }
 
@@ -668,13 +705,16 @@ struct StartedEntryLiveActivityButtons: View {
     /// Lock Screen button size; nil keeps the standard look used
     /// in the expanded Dynamic Island.
     var buttonSize: RemainingLockButtonSize? = nil
+    /// Expanded Dynamic Island cap, so the large size still fits.
+    var maxButtonHeight: CGFloat? = nil
 
     private var buttonHeight: CGFloat {
-        switch buttonSize {
-        case .small: return 32
-        case .large: return 48
-        default: return 40
+        let height: CGFloat = switch buttonSize {
+        case .small: 32
+        case .large: 48
+        default: 40
         }
+        return maxButtonHeight.map { min(height, $0) } ?? height
     }
 
     private var buttonFontSize: CGFloat? {
@@ -683,6 +723,14 @@ struct StartedEntryLiveActivityButtons: View {
         case .large: return 19
         default: return nil
         }
+    }
+
+    private var effectiveEntryID: String {
+        state.selectedEntryID ?? entryID
+    }
+
+    private var effectiveKind: String {
+        state.items == nil ? kind : state.selectedItem.kind
     }
 
     var body: some View {
@@ -700,12 +748,15 @@ struct StartedEntryLiveActivityButtons: View {
             title: title, icon: icon, inkHex: state.inkHex,
             interactive: interactive, height: buttonHeight,
             fontSize: buttonFontSize,
-            action: .started(entryID: entryID, action: action))
-            .accessibilityLabel("\(state.displayTitle(kind: kind))を\(title)")
+            action: .started(entryID: effectiveEntryID, action: action))
+            .accessibilityLabel("\(state.displayTitle(kind: effectiveKind))を\(title)")
     }
 }
 
-/// Lock Screen content of a started site/task Live Activity.
+/// Lock Screen content of the started-entry Live Activity:
+/// one entry large, with the cycle button when several are
+/// started. Content items and sizes follow the common display
+/// settings, shared with the expanded Dynamic Island.
 struct StartedEntryLiveActivityLockContent: View {
     var state: StartedEntryLiveActivityAttributes.ContentState
     var entryID: String
@@ -713,16 +764,24 @@ struct StartedEntryLiveActivityLockContent: View {
     var isStale: Bool = false
     var interactive: Bool = true
 
+    private var effectiveKind: String {
+        state.items == nil ? kind : state.selectedItem.kind
+    }
+
+    private var foreground: Color {
+        liveActivityForeground(
+            backgroundHex: state.backgroundHex, photo: state.photo)
+    }
+
     private var estimateText: String? {
-        guard let estimate = state.estimateMinutes else { return nil }
-        if isStale { return "目安\(estimate)分を過ぎています" }
+        guard state.displayContent.contains(.estimate),
+              let estimate = state.estimateMinutes else { return nil }
+        if isStale && state.isOverdue {
+            return "目安\(estimate)分を過ぎています"
+        }
         return "目安\(estimate)分"
     }
 
-    /// Lock Screen sizes from the common display settings, the
-    /// same choices remaining tasks use. The row count limits the
-    /// lines under the title: 3 or more shows tag/estimate and
-    /// memo, 2 drops the memo, 1 is the title only.
     private var titleFontSize: CGFloat {
         switch state.lockTextSize {
         case .small: return 17
@@ -756,50 +815,77 @@ struct StartedEntryLiveActivityLockContent: View {
         }
     }
 
+    /// Past the estimate, the title takes the chosen 超過の色
+    /// (the same common setting as Dynamic Island and the
+    /// widget); nil keeps the usual colour.
+    private var overdueTitleColor: Color? {
+        guard state.appLockDisplay == .show, state.isOverdue,
+              let hex = state.overdueColor.hex else { return nil }
+        return Color(hex: hex)
+    }
+
     var body: some View {
         VStack(spacing: 10) {
-            HStack(spacing: 12) {
+            HStack(alignment: .top, spacing: 12) {
                 if characterSize > 0 {
                     StartedEntryLiveActivityCharacter(
-                        state: state, kind: kind, size: characterSize)
+                        state: state, kind: effectiveKind,
+                        size: characterSize)
                 }
                 VStack(alignment: .leading, spacing: 3) {
-                    Text(state.displayTitle(kind: kind))
-                        .font(.system(size: titleFontSize)
-                            .weight(.semibold))
-                        .lineLimit(2)
-                    if state.lockRows >= 2 {
+                    HStack(spacing: 6) {
+                        Text(state.displayTitle(kind: effectiveKind))
+                            .font(.system(size: titleFontSize)
+                                .weight(.semibold))
+                            .foregroundStyle(
+                                overdueTitleColor ?? foreground)
+                            .lineLimit(2)
+                            .truncationMode(.tail)
+                        Spacer(minLength: 4)
+                        StartedEntrySwitchButton(
+                            state: state, interactive: interactive,
+                            foreground: foreground)
+                    }
+                    if showsSubLine {
                         HStack(spacing: 6) {
-                            if state.appLockDisplay == .show, !state.tag.isEmpty {
-                                Text(state.tag)
+                            if state.displayContent.contains(.tag),
+                               state.appLockDisplay == .show,
+                               !state.tag.isEmpty {
+                                Text(state.tag).lineLimit(1)
                             }
-                            if state.appLockDisplay != .hide, let estimateText {
-                                Text(estimateText)
+                            if let estimateText {
+                                Text(estimateText).lineLimit(1)
                             }
                         }
                         .font(.system(size: subFontSize)
                             .weight(.semibold))
                         .opacity(0.88)
-                        .lineLimit(1)
                     }
-                    if state.lockRows >= 3,
-                       (state.showsTaskNames ?? true), !state.memo.isEmpty {
+                    if state.displayContent.contains(.memo),
+                       (state.showsTaskNames ?? true),
+                       !state.memo.isEmpty {
                         Text(state.memo)
                             .font(.system(size: subFontSize))
                             .opacity(0.88)
                             .lineLimit(1)
+                            .truncationMode(.tail)
                     }
                 }
-                Spacer(minLength: 8)
-                if state.appLockDisplay != .hide {
+                if state.displayContent.contains(.time),
+                   state.appLockDisplay != .hide {
                     VStack(alignment: .trailing, spacing: 2) {
-                        StartedEntryLiveActivityTimer(state: state, isStale: isStale)
-                            .font(.system(size: timerFontSize, weight: .bold, design: .rounded).monospacedDigit())
-                        Text(state.estimateEndsAt != nil && !isStale
-                             ? "目安まで" : "経過")
+                        StartedEntryLiveActivityTimer(
+                            state: state, isStale: isStale)
+                            .font(.system(
+                                size: timerFontSize, weight: .bold,
+                                design: .rounded).monospacedDigit())
+                            .foregroundStyle(
+                                overdueTitleColor ?? foreground)
+                        Text("経過")
                             .font(.caption.weight(.semibold))
                             .opacity(0.88)
                     }
+                    .fixedSize(horizontal: true, vertical: false)
                 }
             }
             StartedEntryLiveActivityButtons(
@@ -808,10 +894,15 @@ struct StartedEntryLiveActivityLockContent: View {
                 buttonSize: state.lockButtonSize)
         }
         .padding(14)
-        .foregroundStyle(liveActivityForeground(backgroundHex: state.backgroundHex,
-                                                photo: state.photo))
+        .foregroundStyle(foreground)
         .background { LiveActivitySeasonalDecorations(backgroundHex: state.backgroundHex) }
         .liveActivityPhotoBackground(state.photo)
+    }
+
+    private var showsSubLine: Bool {
+        (state.displayContent.contains(.tag)
+            && state.appLockDisplay == .show && !state.tag.isEmpty)
+            || estimateText != nil
     }
 }
 
@@ -823,32 +914,110 @@ struct StartedEntryDynamicIslandPieces {
     var isStale: Bool = false
     var interactive: Bool = true
 
+    private var effectiveKind: String {
+        state.items == nil ? kind : state.selectedItem.kind
+    }
+
+    /// Expanded sizes follow the same settings as the Lock
+    /// Screen, capped so everything fits the island height.
+    private var expandedTitleSize: CGFloat {
+        switch state.lockTextSize {
+        case .small: return 16
+        case .standard: return 19
+        case .large: return 22
+        }
+    }
+
+    private var expandedSubSize: CGFloat {
+        switch state.lockTextSize {
+        case .small: return 11
+        case .standard: return 12
+        case .large: return 14
+        }
+    }
+
+    private var expandedCharacterSize: CGFloat {
+        switch state.lockCharacterSize {
+        case .none: return 0
+        case .small: return 32
+        case .standard: return 44
+        case .large: return 52
+        }
+    }
+
+    @ViewBuilder
     var expandedLeading: some View {
-        StartedEntryLiveActivityCharacter(state: state, kind: kind, size: 44)
+        if expandedCharacterSize > 0 {
+            StartedEntryLiveActivityCharacter(
+                state: state, kind: effectiveKind,
+                size: expandedCharacterSize)
+        }
     }
 
     var expandedCenter: some View {
-        VStack(spacing: 2) {
-            Text(state.displayTitle(kind: kind))
-                .font(.title3.weight(.semibold))
-                .lineLimit(2)
-            if !state.tag.isEmpty {
-                Text(state.tag)
-                    .font(.caption)
+        VStack(alignment: .leading, spacing: 2) {
+            HStack(spacing: 6) {
+                Text(state.displayTitle(kind: effectiveKind))
+                    .font(.system(size: expandedTitleSize)
+                        .weight(.semibold))
+                    .foregroundStyle(overdueColor ?? .white)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                StartedEntrySwitchButton(
+                    state: state, interactive: interactive,
+                    foreground: .white)
+            }
+            if showsExpandedSubLine {
+                HStack(spacing: 6) {
+                    if state.displayContent.contains(.tag),
+                       state.appLockDisplay == .show,
+                       !state.tag.isEmpty {
+                        Text(state.tag).lineLimit(1)
+                    }
+                    if state.displayContent.contains(.estimate),
+                       let estimate = state.estimateMinutes {
+                        Text("目安\(estimate)分").lineLimit(1)
+                    }
+                }
+                .font(.system(size: expandedSubSize))
+                .foregroundStyle(.secondary)
+            }
+            if state.displayContent.contains(.memo),
+               (state.showsTaskNames ?? true), !state.memo.isEmpty {
+                Text(state.memo)
+                    .font(.system(size: expandedSubSize))
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
+                    .truncationMode(.tail)
             }
         }
     }
 
+    private var showsExpandedSubLine: Bool {
+        (state.displayContent.contains(.tag)
+            && state.appLockDisplay == .show && !state.tag.isEmpty)
+            || (state.displayContent.contains(.estimate)
+                && state.estimateMinutes != nil)
+    }
+
+    @ViewBuilder
     var expandedTrailing: some View {
-        StartedEntryLiveActivityTimer(state: state, isStale: isStale)
-            .font(.title2.monospacedDigit().weight(.bold))
+        if state.displayContent.contains(.time),
+           state.appLockDisplay != .hide {
+            StartedEntryLiveActivityTimer(state: state, isStale: isStale)
+                .font(.system(
+                    size: expandedTitleSize + 3, weight: .bold,
+                    design: .rounded).monospacedDigit())
+                .foregroundStyle(overdueColor ?? .white)
+        }
     }
 
     var expandedBottom: some View {
-        StartedEntryLiveActivityButtons(state: state, entryID: entryID,
-                                        kind: kind, interactive: interactive)
+        StartedEntryLiveActivityButtons(
+            state: state, entryID: entryID, kind: kind,
+            interactive: interactive,
+            buttonSize: state.lockButtonSize,
+            maxButtonHeight: 40)
     }
 
     /// Past the estimate, the shown items take the chosen
@@ -883,21 +1052,34 @@ struct StartedEntryDynamicIslandPieces {
                 iconSystemName: state.leadingItems.contains(.icon)
                     ? (state.appLockDisplay == .hide
                        ? "lock.fill"
-                       : (kind == "task" ? "checklist" : state.themeSymbol))
+                       : (effectiveKind == "task" ? "checklist" : state.themeSymbol))
                     : nil,
                 iconColor: state.appLockDisplay == .hide
                     ? Color(hex: state.accentHex) : itemColor,
                 character: state.leadingItems.contains(.character)
                     ? AnyView(StartedEntryLiveActivityCharacter(
-                        state: state, kind: kind, size: 24))
+                        state: state, kind: effectiveKind, size: 24))
                     : nil,
                 name: state.leadingItems.contains(.name)
                     ? dynamicIslandName(
-                        state.displayTitle(kind: kind),
+                        state.displayTitle(kind: effectiveKind),
                         limit: state.nameCharacterLimit)
                     : nil,
                 nameColor: overdueColor ?? .white)
-            .accessibilityLabel(state.displayTitle(kind: kind))
+            .accessibilityLabel(state.displayTitle(kind: effectiveKind))
+        }
+    }
+
+    /// Shared count pattern: started count over the shared
+    /// denominator, so starting an entry keeps "1/3件" as it was.
+    private var compactCountText: String {
+        let started = max(1, state.startedCount ?? state.allItems.count)
+        let total = max(state.totalCount ?? started, started)
+        switch state.countDisplay {
+        case .nearAndTotal: return "\(started)/\(total)件"
+        case .remainingNear: return "残\(started)件"
+        case .remainingShort: return "残\(started)"
+        case .numberOnly, .none, .time: return "\(started)"
         }
     }
 
@@ -913,13 +1095,13 @@ struct StartedEntryDynamicIslandPieces {
                     .frame(width: DynamicIslandCompactLeading.iconWidth)
                     .fixedSize(horizontal: true, vertical: false)
             } else {
-                Text("\(max(1, state.startedCount ?? 1))件")
+                Text(compactCountText)
                     .font(.subheadline.monospacedDigit().weight(.bold))
                     .foregroundStyle(overdueColor ?? .white)
                     .lineLimit(1)
                     .fixedSize(horizontal: true, vertical: false)
                     .frame(width: dynamicIslandTextWidth(
-                        "\(max(1, state.startedCount ?? 1))件",
+                        compactCountText,
                         textStyle: .subheadline, weight: .bold),
                            alignment: .trailing)
             }
@@ -943,7 +1125,7 @@ struct StartedEntryDynamicIslandPieces {
             Image(systemName: "lock.fill")
                 .foregroundStyle(Color(hex: state.accentHex))
         } else if state.leadingItems.contains(.icon) {
-            Image(systemName: kind == "task" ? "checklist" : state.themeSymbol)
+            Image(systemName: effectiveKind == "task" ? "checklist" : state.themeSymbol)
                 .foregroundStyle(itemColor)
         } else {
             Text("\(max(1, state.startedCount ?? 1))")
@@ -958,11 +1140,11 @@ struct StartedEntryDynamicIslandPieces {
 extension RemainingLiveActivityAttributes.ContentState {
     var headerText: String {
         if appLockDisplay == .hide { return "ロック中" }
-        if remainingCount == 0 { return "タスクはおしまい" }
+        if remainingCount == 0 { return "おしまい" }
         if isNearMode {
             return "直近\(nearCount ?? 0)件／全\(remainingCount)件"
         }
-        return "未完了タスク \(remainingCount)件"
+        return "未完了のサイト／タスク \(remainingCount)件"
     }
 
     /// The large number beside the header: the near count in
@@ -978,14 +1160,14 @@ extension RemainingLiveActivityAttributes.ContentState {
     /// outside near mode it is the incomplete total, with 残
     /// added only for the two remaining patterns.
     /// Next shown task's start time for the 時間 right side,
-    /// e.g. "9:00". Empty when no shown task has a start time.
+    /// e.g. "9:00" (time only; there is no room for a date).
+    /// Empty when no shown task has a start time.
     var compactTimeText: String {
         guard let start = displayTasks.compactMap(\.scheduledStartAt)
             .min() else { return "" }
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "ja_JP")
-        formatter.dateFormat = Calendar.current.isDateInToday(start)
-            ? "H:mm" : "M/d H:mm"
+        formatter.dateFormat = "H:mm"
         return formatter.string(from: start)
     }
 
@@ -1056,7 +1238,14 @@ struct RemainingLiveActivityTaskRows: View {
     }
 
     private var baseTitleFontSize: CGFloat {
-        if compactRows { return 13 }
+        if compactRows {
+            // Expanded island: same size setting, capped to fit.
+            switch textSize {
+            case .small: return 11.5
+            case .standard: return 13
+            case .large: return 14.5
+            }
+        }
         switch textSize {
         case .small: return 13
         case .standard: return 15
@@ -1065,7 +1254,13 @@ struct RemainingLiveActivityTaskRows: View {
     }
 
     private var baseCaptionFontSize: CGFloat {
-        if compactRows { return 10.5 }
+        if compactRows {
+            switch textSize {
+            case .small: return 9.5
+            case .standard: return 10.5
+            case .large: return 11.5
+            }
+        }
         switch textSize {
         case .small: return 11
         case .standard: return 12
@@ -1074,7 +1269,13 @@ struct RemainingLiveActivityTaskRows: View {
     }
 
     private var baseButtonWidth: CGFloat {
-        if compactRows { return 32 }
+        if compactRows {
+            switch buttonSize {
+            case .small: return 28
+            case .standard: return 32
+            case .large: return 36
+            }
+        }
         switch buttonSize {
         case .small: return 34
         case .standard: return 40
@@ -1083,7 +1284,13 @@ struct RemainingLiveActivityTaskRows: View {
     }
 
     private var baseButtonHeight: CGFloat {
-        if compactRows { return 22 }
+        if compactRows {
+            switch buttonSize {
+            case .small: return 20
+            case .standard: return 22
+            case .large: return 24
+            }
+        }
         switch buttonSize {
         case .small: return 28
         case .standard: return 32
@@ -1092,7 +1299,13 @@ struct RemainingLiveActivityTaskRows: View {
     }
 
     private var baseButtonIconSize: CGFloat {
-        if compactRows { return 12 }
+        if compactRows {
+            switch buttonSize {
+            case .small: return 11
+            case .standard: return 12
+            case .large: return 13
+            }
+        }
         switch buttonSize {
         case .small: return 14
         case .standard: return 17
@@ -1133,33 +1346,47 @@ struct RemainingLiveActivityTaskRows: View {
                 ForEach(Array(shownTasks.enumerated()),
                         id: \.element.id) { index, task in
                     HStack(spacing: 6) {
-                        if task.isOverdue() {
-                            Text("超過")
-                                .font(.system(size: captionFontSize)
-                                    .weight(.bold))
-                                .foregroundStyle(Color.white)
-                                .padding(.horizontal, 7)
-                                .padding(.vertical, 2)
-                                .background(Color.red, in: Capsule())
-                                .fixedSize()
-                                .accessibilityLabel("超過しています")
-                        }
+                        // No 超過 badge: it took the width the
+                        // name needs. An overdue row takes the
+                        // chosen 超過の色 on its text instead, on
+                        // the Lock Screen and in the expanded
+                        // island alike. The time is fixed at the
+                        // right; the name truncates before it, and
+                        // tag/estimate/memo give up width first.
                         Text(displayTitle(task: task, index: index))
                             .font(.system(size: titleFontSize)
                                 .weight(.semibold))
+                            .foregroundStyle(
+                                overdueTextColor(task: task)
+                                    ?? skipForeground)
                             .lineLimit(1)
                             .truncationMode(.tail)
-                        if let startText = startTimeText(task: task) {
+                            .layoutPriority(2)
+                            .accessibilityLabel(
+                                task.isOverdue()
+                                    ? "\(displayTitle(task: task, index: index))、超過しています"
+                                    : displayTitle(task: task, index: index))
+                        captionText(tagText(task: task), task: task)
+                        captionText(estimateText(task: task), task: task)
+                        captionText(memoText(task: task), task: task)
+                        Spacer(minLength: 4)
+                        if state.displayContent.contains(.time),
+                           let startText = startTimeText(task: task) {
                             Text(startText)
                                 .font(.system(size: captionFontSize)
                                     .weight(.semibold))
-                                .opacity(0.88)
+                                .foregroundStyle(
+                                    overdueTextColor(task: task)
+                                        ?? skipForeground)
+                                .opacity(
+                                    overdueTextColor(task: task) == nil
+                                        ? 0.88 : 1)
                                 .lineLimit(1)
                                 .fixedSize()
                         }
-                        Spacer(minLength: 4)
-                        if task.id.hasPrefix("task-"),
-                           !task.id.hasPrefix("task-future-") {
+                        if (task.id.hasPrefix("task-")
+                            && !task.id.hasPrefix("task-future-"))
+                            || task.id.hasPrefix("site-") {
                             actionButton(task: task, index: index,
                                          action: task.startedAt == nil ? "start" : "pause")
                             actionButton(task: task, index: index, action: "done")
@@ -1173,18 +1400,65 @@ struct RemainingLiveActivityTaskRows: View {
     }
 
     private func displayTitle(task: RemainingLiveActivityTask, index: Int) -> String {
-        (state.showsTaskNames ?? true) ? task.title : "タスク\(index + 1)"
+        if state.showsTaskNames ?? true { return task.title }
+        return task.id.hasPrefix("site-")
+            ? "サイト\(index + 1)" : "タスク\(index + 1)"
     }
 
-    /// "開始 9:00", with the date when it is not today, so an
-    /// overdue task from yesterday does not read as this morning.
+    @ViewBuilder
+    private func captionText(
+        _ text: String?, task: RemainingLiveActivityTask
+    ) -> some View {
+        if let text, !text.isEmpty {
+            Text(text)
+                .font(.system(size: captionFontSize).weight(.semibold))
+                .foregroundStyle(
+                    overdueTextColor(task: task) ?? skipForeground)
+                .opacity(overdueTextColor(task: task) == nil ? 0.88 : 1)
+                .lineLimit(1)
+                .truncationMode(.tail)
+                .layoutPriority(0)
+        }
+    }
+
+    private func tagText(task: RemainingLiveActivityTask) -> String? {
+        guard state.displayContent.contains(.tag),
+              !task.tag.isEmpty else { return nil }
+        return task.tag
+    }
+
+    private func estimateText(task: RemainingLiveActivityTask) -> String? {
+        guard state.displayContent.contains(.estimate),
+              let estimate = task.estimateMinutes, estimate > 0
+        else { return nil }
+        return "目安\(estimate)分"
+    }
+
+    private func memoText(task: RemainingLiveActivityTask) -> String? {
+        guard state.displayContent.contains(.memo),
+              state.showsTaskNames ?? true,
+              let memo = task.memo, !memo.isEmpty else { return nil }
+        return memo
+    }
+
+    /// "9:00" (time only; there is no room for a date, and the
+    /// ordering already accounts for the actual date).
     private func startTimeText(task: RemainingLiveActivityTask) -> String? {
         guard let start = task.scheduledStartAt else { return nil }
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "ja_JP")
-        formatter.dateFormat = Calendar.current.isDateInToday(start)
-            ? "開始 H:mm" : "開始 M/d H:mm"
+        formatter.dateFormat = "H:mm"
         return formatter.string(from: start)
+    }
+
+    /// The chosen 超過の色 for an overdue row's text, or nil to
+    /// keep the usual colour (not overdue, or 色なし chosen).
+    private func overdueTextColor(
+        task: RemainingLiveActivityTask
+    ) -> Color? {
+        guard task.isOverdue(),
+              let hex = state.overdueColor.hex else { return nil }
+        return Color(hex: hex)
     }
 
     private func actionButton(task: RemainingLiveActivityTask,
@@ -1450,19 +1724,28 @@ struct RemainingDynamicIslandPieces {
 
     @ViewBuilder
     var expandedLeading: some View {
-        // Kept within the camera row's height (about 37pt) so
-        // the header does not eat into the bottom region: the
-        // expanded island is at most 160pt tall in total.
-        if state.showsCharacter {
-            WidgetCharacterFace(
-                characterID: state.characterID,
-                sleeping: state.remainingCount == 0,
-                size: 32,
-                accent: Color(hex: state.accentHex)
-            )
-        } else {
-            Image(systemName: "pawprint.fill")
-                .foregroundStyle(Color(hex: state.accentHex))
+        // Character size follows the same setting as the Lock
+        // Screen, capped within the camera row's height (about
+        // 37pt) so the header does not eat into the bottom
+        // region: the expanded island is at most 160pt tall.
+        let size: CGFloat = switch state.lockCharacterSize {
+        case .none: 0
+        case .small: 26
+        case .standard: 32
+        case .large: 36
+        }
+        if size > 0 {
+            if state.showsCharacter {
+                WidgetCharacterFace(
+                    characterID: state.characterID,
+                    sleeping: state.remainingCount == 0,
+                    size: size,
+                    accent: Color(hex: state.accentHex)
+                )
+            } else {
+                Image(systemName: "pawprint.fill")
+                    .foregroundStyle(Color(hex: state.accentHex))
+            }
         }
     }
 
@@ -1498,6 +1781,8 @@ struct RemainingDynamicIslandPieces {
         VStack(spacing: 4) {
             RemainingLiveActivityTaskRows(state: state, skipForeground: .white,
                                           interactive: interactive,
+                                          textSize: state.lockTextSize,
+                                          buttonSize: state.lockButtonSize,
                                           rowLimit: 3,
                                           heightBudget: 76,
                                           compactRows: true)

@@ -4,13 +4,16 @@ import AppIntents
 import Foundation
 import WidgetKit
 
-/// One upcoming task shown in the remaining-task Live Activity.
-/// The id is the same "task-<occurrenceUUID>" used by the widget
-/// snapshot, so row buttons can apply to the exact occurrence.
+/// One upcoming site/task shown in the remaining Live Activity.
+/// The id is the same "task-<occurrenceUUID>" / "site-<uuid>"
+/// used by the widget snapshot, so row buttons can apply to the
+/// exact entry. Sites join only when they have a start time.
 struct RemainingLiveActivityTask: Codable, Hashable, Identifiable {
     var id: String
     var title: String
     var tag: String
+    var memo: String? = nil
+    var estimateMinutes: Int? = nil
     var startedAt: Date? = nil
     /// Scheduled start moment for this occurrence, when a start
     /// time is set. Optional so activities started by an older
@@ -40,13 +43,17 @@ struct RemainingLiveActivityTask: Codable, Hashable, Identifiable {
     }
 }
 
-/// The result of choosing which incomplete tasks the remaining
-/// Live Activity shows. `totalCount` is every incomplete task
-/// that is not started (started ones have their own activity);
+/// The result of choosing which incomplete sites/tasks the
+/// remaining Live Activity shows. `totalCount` is the shared
+/// denominator: every incomplete task, started tasks, waiting
+/// sites with a start time and started sites. `poolCount` is
+/// the waiting pool the rows are chosen from (whether the
+/// activity shows at all follows the pool, not the denominator).
 /// `nearCount` is only set in near mode.
 struct RemainingLiveActivitySelection {
     var displayTasks: [RemainingLiveActivityTask]
     var totalCount: Int
+    var poolCount: Int
     var nearCount: Int?
     var mode: RemainingTaskSelectionMode
     /// Earliest future moment at which the selection or an
@@ -59,13 +66,16 @@ struct RemainingLiveActivitySelection {
     var nextTitles: [String] { displayTasks.map(\.title) }
     var nextTag: String { displayTasks.first?.tag ?? "" }
 
-    /// Chooses from the pool of incomplete, not-yet-started tasks
-    /// in list order. Started tasks are filtered out here as well
-    /// so no caller can accidentally include them.
+    /// Chooses from the pool of incomplete, not-yet-started
+    /// tasks and start-timed sites in list order. Started
+    /// entries are filtered out here as well so no caller can
+    /// accidentally include them. `totalCount` overrides the
+    /// denominator when started entries also count towards it.
     static func select(
         pool: [RemainingLiveActivityTask],
         settings: PomodoroSettings,
-        now: Date = Date()
+        now: Date = Date(),
+        totalCount: Int? = nil
     ) -> RemainingLiveActivitySelection {
         let pool = pool.filter { $0.startedAt == nil }
         let range = TimeInterval(
@@ -87,40 +97,24 @@ struct RemainingLiveActivitySelection {
         guard settings.remainingTaskSelectionMode == .near else {
             return RemainingLiveActivitySelection(
                 displayTasks: Array(pool.prefix(min(max(settings.remainingLockRowCount, 1), 5))),
-                totalCount: pool.count,
+                totalCount: totalCount ?? pool.count,
+                poolCount: pool.count,
                 nearCount: nil,
                 mode: .first,
                 nextChangeAt: nextChangeAt)
         }
-        let horizon = now.addingTimeInterval(range)
-        let near = pool.enumerated().filter { _, task in
-            [task.scheduledStartAt, task.deadlineAt]
-                .compactMap { $0 }
-                .contains { $0 <= horizon }
-        }
-        let priorityIsStart =
-            settings.remainingNearPriority == .startTime
-        func priorityTime(_ task: RemainingLiveActivityTask) -> Date? {
-            priorityIsStart ? task.scheduledStartAt : task.deadlineAt
-        }
-        func otherTime(_ task: RemainingLiveActivityTask) -> Date? {
-            priorityIsStart ? task.deadlineAt : task.scheduledStartAt
-        }
-        let orderedNear = near.sorted { lhs, rhs in
-            switch (priorityTime(lhs.element), priorityTime(rhs.element)) {
-            case let (left?, right?):
-                if left != right { return left < right }
-            case (_?, nil):
-                return true
-            case (nil, _?):
-                return false
-            case (nil, nil):
-                let left = otherTime(lhs.element) ?? .distantFuture
-                let right = otherTime(rhs.element) ?? .distantFuture
-                if left != right { return left < right }
-            }
-            return lhs.offset < rhs.offset
-        }.map(\.element)
+        // The shared 直近 rule; every pool entry is a candidate
+        // here (started entries were filtered out above, and
+        // sites only enter the pool with a start time).
+        let parts = NearOrdering.partition(
+            pool,
+            rangeMinutes: settings.remainingNearMinutes,
+            priority: settings.remainingNearPriority,
+            now: now,
+            isCandidate: { _ in true },
+            scheduledStartAt: { $0.scheduledStartAt },
+            deadlineAt: { $0.deadlineAt })
+        let orderedNear = parts.near
         let displayTasks: [RemainingLiveActivityTask]
         if !orderedNear.isEmpty {
             // Near tasks come first, then the remaining rows are
@@ -128,9 +122,7 @@ struct RemainingLiveActivitySelection {
             // count (for example 3) actually shows that many
             // tasks when enough incomplete tasks exist.
             let rowCount = min(max(settings.remainingLockRowCount, 1), 5)
-            let nearIDs = Set(orderedNear.map(\.id))
-            let fillers = pool.filter { !nearIDs.contains($0.id) }
-            displayTasks = Array((orderedNear + fillers).prefix(rowCount))
+            displayTasks = Array((orderedNear + parts.rest).prefix(rowCount))
         } else if settings.remainingNearFallbackToFirst {
             displayTasks = Array(pool.prefix(min(max(settings.remainingLockRowCount, 1), 5)))
         } else {
@@ -138,7 +130,8 @@ struct RemainingLiveActivitySelection {
         }
         return RemainingLiveActivitySelection(
             displayTasks: displayTasks,
-            totalCount: pool.count,
+            totalCount: totalCount ?? pool.count,
+            poolCount: pool.count,
             nearCount: orderedNear.count,
             mode: .near,
             nextChangeAt: nextChangeAt)
@@ -158,22 +151,46 @@ struct RemainingLiveActivitySelection {
         let pausedTaskIDs = Set(PhoneWidgetStore.loadPendingActions()
             .filter { $0.action == "pause" && $0.entryID.hasPrefix("task-") }
             .map(\.entryID))
+        let pendingActions = PhoneWidgetStore.loadPendingActions()
+        let pendingStartIDs = Set(pendingActions
+            .filter { $0.action == "start" }
+            .map(\.entryID))
+        func effectiveStartedAt(_ entry: PhoneWidgetEntry) -> Date? {
+            if pausedTaskIDs.contains(entry.id) { return nil }
+            if pendingStartIDs.contains(entry.id) {
+                return entry.startedAt ?? now
+            }
+            return entry.startedAt
+                ?? PhoneWidgetStore.startedAt(
+                    entryID: entry.id, logicalDay: day.logicalDay)
+        }
+        var denominator = 0
         let pool = day.entries.compactMap { entry
             -> RemainingLiveActivityTask? in
-            guard entry.kind == "task" else { return nil }
             let isPaused = pausedTaskIDs.contains(entry.id)
-            guard !PhoneWidgetStore.isActed(
+            let acted = PhoneWidgetStore.isActed(
                 entryID: entry.id, logicalDay: day.logicalDay)
-                || isPaused else { return nil }
-            let startedAt = isPaused ? nil
-                : entry.startedAt
-                    ?? PhoneWidgetStore.startedAt(
-                        entryID: entry.id, logicalDay: day.logicalDay)
+                && !isPaused
+            if acted { return nil }
+            let startedAt = effectiveStartedAt(entry)
+            // Denominator: every incomplete task, waiting sites
+            // with a start time, and started sites. Started
+            // tasks are incomplete tasks, so they count once.
+            if entry.kind == "task" || startedAt != nil
+                || entry.scheduledStartAt != nil {
+                denominator += 1
+            }
             guard startedAt == nil else { return nil }
+            // Waiting sites join the pool only with a start time.
+            if entry.kind == "site", entry.scheduledStartAt == nil {
+                return nil
+            }
             return RemainingLiveActivityTask(
                 id: entry.id,
                 title: entry.title,
                 tag: entry.tags.first ?? "",
+                memo: entry.memo,
+                estimateMinutes: entry.estimateMinutes,
                 startedAt: nil,
                 scheduledStartAt: entry.scheduledStartAt,
                 deadlineAt: entry.deadlineAt)
@@ -181,7 +198,8 @@ struct RemainingLiveActivitySelection {
         let selection = select(
             pool: pool,
             settings: PomodoroStore.loadSettings(),
-            now: now)
+            now: now,
+            totalCount: denominator)
         let dayStale = snapshot.days.first { $0.validFrom > now }?.validFrom
         let staleDate = [dayStale, selection.nextChangeAt]
             .compactMap { $0 }.min()
@@ -260,6 +278,16 @@ struct RemainingLiveActivityAttributes: ActivityAttributes {
         /// activities started by an older version decode; absent
         /// means the light-red default.
         var overdueColorRaw: String? = nil
+        /// Display content items ("name" / "time" / "tag" /
+        /// "estimate" / "memo"). Optional so activities started
+        /// by an older version decode; absent means name + time.
+        var displayContentRaw: [String]? = nil
+
+        var displayContent: LiveActivityDisplayContent {
+            displayContentRaw.map(
+                LiveActivityDisplayContent.init(rawNames:))
+                ?? .remainingDefault
+        }
 
         var lockRows: Int { min(max(lockRowCount ?? 3, 1), 5) }
 
@@ -485,6 +513,8 @@ actor RemainingLiveActivityManager {
                 id: $0.id,
                 title: String($0.title.prefix(160)),
                 tag: String($0.tag.prefix(60)),
+                memo: $0.memo.map { String($0.prefix(160)) },
+                estimateMinutes: $0.estimateMinutes,
                 startedAt: $0.startedAt,
                 scheduledStartAt: $0.scheduledStartAt,
                 deadlineAt: $0.deadlineAt
@@ -520,7 +550,9 @@ actor RemainingLiveActivityManager {
             nearCount: selectionMode == .near
                 ? max(0, nearCount ?? 0) : nil,
             selectionModeRaw: selectionMode.rawValue,
-            countDisplayRaw: settings.remainingCountDisplay.rawValue,
+            countDisplayRaw: settings.remainingRightDisplay == .count
+                ? settings.liveActivityCountDisplay.rawValue
+                : settings.remainingRightDisplay.rawValue,
             leadingDisplayRaw: settings
                 .remainingDynamicIslandLeadingItems
                 .approximateSingleChoiceRawValue,
@@ -531,7 +563,8 @@ actor RemainingLiveActivityManager {
             lockButtonSizeRaw: settings.remainingLockButtonSize.rawValue,
             lockCharacterSizeRaw:
                 settings.remainingLockCharacterSize.rawValue,
-            overdueColorRaw: settings.remainingOverdueColor.rawValue
+            overdueColorRaw: settings.remainingOverdueColor.rawValue,
+            displayContentRaw: settings.remainingDisplayContent.rawNames
         )
         let relevanceScore = LiveActivityDynamicIslandPriority
             .remainingScore(mode: settings.dynamicIslandPriorityMode)
@@ -588,7 +621,7 @@ actor RemainingLiveActivityManager {
 /// place. The extension copy queues the same widget action and
 /// optimistically re-syncs from the snapshot as a fallback.
 struct RemainingTaskLiveActivityIntent: LiveActivityIntent {
-    static var title: LocalizedStringResource = "未完了タスクを操作"
+    static var title: LocalizedStringResource = "未完了のサイト／タスクを操作"
     static var isDiscoverable = false
 
     @Parameter(title: "項目")
@@ -661,7 +694,7 @@ struct RemainingTaskLiveActivityIntent: LiveActivityIntent {
                 selectionMode: selection.mode,
                 enabled: PomodoroStore.loadSettings()
                     .showsRemainingLiveActivity(
-                        remainingCount: selection.totalCount),
+                        remainingCount: selection.poolCount),
                 staleDate: staleDate
             )
         }

@@ -75,12 +75,14 @@ enum StartedEntryLiveActivityActionHandler {
         let linkStore = LinkStore()
         let taskStore = TaskStore()
         let settings = PomodoroStore.loadSettings()
+        let remaining = remainingSummary(
+            linkStore: linkStore, taskStore: taskStore)
         await StartedEntryLiveActivityManager.syncAndWait(
             items: startedItems(linkStore: linkStore, taskStore: taskStore),
+            totalCount: remaining.count,
             enabled: settings.effectiveStartedEntryLiveActivityEnabled,
             displayContext: displayContext
         )
-        let remaining = remainingSummary(taskStore: taskStore)
         let boundary = DayBoundary.current
         let nextLogicalDay = Calendar.current.date(
             byAdding: .day, value: 1,
@@ -94,7 +96,7 @@ enum StartedEntryLiveActivityActionHandler {
             nextTag: remaining.nextTag,
             nearCount: remaining.nearCount,
             selectionMode: remaining.mode,
-            enabled: settings.showsRemainingLiveActivity(remainingCount: remaining.count),
+            enabled: settings.showsRemainingLiveActivity(remainingCount: remaining.poolCount),
             // Stale at the next logical day, or sooner when a
             // task enters the near range / passes its start or
             // deadline. Nothing polls; the next existing sync
@@ -106,28 +108,34 @@ enum StartedEntryLiveActivityActionHandler {
         )
     }
 
-    /// All currently incomplete tasks, regardless of tag or badge
-    /// target. Sites are deliberately excluded. Future tasks that
-    /// are not due yet are not in `visibleCards()` and stay
-    /// excluded. Started tasks are excluded too: they have their
-    /// own Live Activity. Which of the rest is shown first (top
-    /// of the list, or nearest start/deadline) follows the
-    /// settings, through the shared selection.
+    /// Waiting pool and shared denominator for the remaining
+    /// and started Live Activities. The pool is incomplete
+    /// not-yet-started tasks plus waiting sites with a start
+    /// time, in list order (tasks, then sites). The denominator
+    /// (`count`) also includes started entries, so starting one
+    /// does not change it and completing one reduces it.
+    /// `poolCount` decides whether the remaining activity shows.
     static func remainingSummary(
+        linkStore: LinkStore,
         taskStore: TaskStore,
         now: Date = Date()
-    ) -> (count: Int, nextTitle: String, nextTitles: [String],
+    ) -> (count: Int, poolCount: Int, nextTitle: String,
+          nextTitles: [String],
           nextTasks: [RemainingLiveActivityTask], nextTag: String,
           nearCount: Int?, mode: RemainingTaskSelectionMode,
           nextChangeAt: Date?) {
         let boundary = DayBoundary(minutes: taskStore.dayBoundaryMinutes)
-        let pool = taskStore.visibleCards()
-            .filter { $0.isPending && $0.occurrence.startedAt == nil }
+        let logicalToday = boundary.logicalDate(for: now)
+        let cards = taskStore.visibleCards().filter(\.isPending)
+        var pool = cards
+            .filter { $0.occurrence.startedAt == nil }
             .map { card in
                 RemainingLiveActivityTask(
                     id: "task-\(card.id.uuidString)",
                     title: card.definition.text,
                     tag: card.definition.tag,
+                    memo: card.displayMemo,
+                    estimateMinutes: card.definition.estimateMinutes,
                     startedAt: nil,
                     scheduledStartAt: card.definition.scheduledStartDate(
                         effectiveDay: card.occurrence.effectiveDay,
@@ -137,12 +145,40 @@ enum StartedEntryLiveActivityActionHandler {
                         boundary: boundary)
                 )
             }
+        let waitingSites = linkStore.items.filter { item in
+            item.isArchived != true
+                && !item.isDoneToday && !item.isSkippedToday
+                && !item.isStartedToday
+                && item.hasStartTime
+        }
+        pool += waitingSites.map { item in
+            RemainingLiveActivityTask(
+                id: "site-\(item.id.uuidString)",
+                title: item.title,
+                tag: item.tagNames.first ?? "",
+                memo: item.memo ?? "",
+                estimateMinutes: item.estimateMinutes,
+                startedAt: nil,
+                scheduledStartAt: item.scheduledStart(
+                    on: logicalToday, boundary: boundary),
+                deadlineAt: nil)
+        }
+        let startedSites = linkStore.items.filter { item in
+            item.isArchived != true && item.isStartedToday
+                && !item.isDoneToday && !item.isSkippedToday
+        }
+        // Every incomplete task (started ones included) plus
+        // start-timed waiting sites plus started sites.
+        let denominator = cards.count + waitingSites.count
+            + startedSites.count
         let selection = RemainingLiveActivitySelection.select(
             pool: pool,
             settings: PomodoroStore.loadSettings(),
-            now: now)
+            now: now,
+            totalCount: denominator)
         return (
             selection.totalCount,
+            selection.poolCount,
             selection.nextTitle,
             selection.nextTitles,
             selection.displayTasks,
@@ -188,7 +224,9 @@ enum StartedEntryLiveActivityActionHandler {
                     estimateMinutes: item.estimateMinutes
                 )
             }
-        return (taskItems + siteItems).sorted { $0.startedAt < $1.startedAt }
+        // List order (tasks, then sites), the order the cycle
+        // button moves through.
+        return taskItems + siteItems
     }
 
     private static func award(key: String, at date: Date) {

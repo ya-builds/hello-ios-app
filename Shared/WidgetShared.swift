@@ -251,6 +251,76 @@ struct PhoneWidgetEntry: Codable, Equatable, Identifiable {
     var deadlineAt: Date? = nil
 }
 
+extension PhoneWidgetEntry {
+    /// 超過 judgement shared by the widget and its settings
+    /// preview: a waiting entry is overdue past its scheduled
+    /// start or deadline; a started entry is overdue only past
+    /// its estimate end, matching its Live Activity. Without an
+    /// estimate a started entry never takes the colour, even
+    /// past a deadline. Sites follow the same rule.
+    func isOverdue(startedAt effectiveStartedAt: Date?, now: Date) -> Bool {
+        if let effectiveStartedAt {
+            guard let estimateMinutes, estimateMinutes > 0 else {
+                return false
+            }
+            return effectiveStartedAt.addingTimeInterval(
+                TimeInterval(estimateMinutes * 60)) <= now
+        }
+        if let deadlineAt, deadlineAt <= now { return true }
+        guard let scheduledStartAt else { return false }
+        return scheduledStartAt <= now
+    }
+
+    /// Estimate end for a started entry, when it has one.
+    func estimateEndsAt(startedAt effectiveStartedAt: Date?) -> Date? {
+        guard let effectiveStartedAt, let estimateMinutes,
+              estimateMinutes > 0 else { return nil }
+        return effectiveStartedAt.addingTimeInterval(
+            TimeInterval(estimateMinutes * 60))
+    }
+
+    /// Scheduled start as "9:00" (time only; there is no room
+    /// for a date). Nil without a start time.
+    func startTimeDisplayText(on day: Date) -> String? {
+        guard let scheduledStartAt else { return nil }
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "ja_JP")
+        formatter.dateFormat = "H:mm"
+        return formatter.string(from: scheduledStartAt)
+    }
+}
+
+extension Array where Element == PhoneWidgetEntry {
+    /// Widget order with 直近 first, using the same rule as the
+    /// remaining Live Activity: waiting tasks and waiting sites
+    /// with a start time whose start/deadline is within the
+    /// range (past times included) come first in priority-time
+    /// order; everything else keeps its list order behind them.
+    /// Sites without a start time are never near, and with the
+    /// deadline priority they go behind entries that have a
+    /// deadline. Started entries are not near candidates. When
+    /// nothing is near the list order is returned unchanged.
+    func nearOrdered(
+        isStarted: (PhoneWidgetEntry) -> Bool,
+        rangeMinutes: Int,
+        priority: RemainingNearPriority,
+        now: Date
+    ) -> [PhoneWidgetEntry] {
+        NearOrdering.ordered(
+            self,
+            rangeMinutes: rangeMinutes,
+            priority: priority,
+            now: now,
+            isCandidate: { entry in
+                !isStarted(entry)
+                    && (entry.kind != "site"
+                        || entry.scheduledStartAt != nil)
+            },
+            scheduledStartAt: { $0.scheduledStartAt },
+            deadlineAt: { $0.deadlineAt })
+    }
+}
+
 /// Deep link to one task's screen, shared by the widget rows and
 /// the Live Activities so every surface opens the same place.
 /// Entry IDs are "task-<occurrenceUUID>"; sites have no direct

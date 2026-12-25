@@ -100,10 +100,10 @@ enum SurfacePhotoLocalStore {
 /// defaults and export/import keep working unchanged.
 ///
 /// 共通 and ポモドーロ stay in the Live Activity disclosure.
-/// 未完了タスク and 開始中のサイト／タスク share one separate
-/// screen, where each kind shows its Live Activity (Lock
-/// Screen) settings and its Dynamic Island settings as one set,
-/// with both previews. Settings that affect both surfaces
+/// 未完了のサイト／タスク and 開始中のサイト／タスク share
+/// one settings screen; each entry shows only that kind's set,
+/// with the same items in the same places. Settings that
+/// affect both surfaces
 /// (for example 直近の範囲) sit in the common place above the
 /// two surface sections on that screen; only items that exist
 /// on one surface go in that surface's section, so no setting
@@ -223,17 +223,20 @@ struct LiveActivityPreviewRow: View {
     let kind: LiveActivityPreviewView.Kind
     var surface: LiveActivitySettingsSurface = .lockScreen
     let settings: PomodoroSettings
+    var overduePreview: Bool = false
     let theme: SeasonalThemeDefinition
     let characterID: String
     let showsCharacter: Bool
     let photo: SurfacePhotoSettings
     let previewEntries: [PhoneWidgetEntry]
+    var overduePreview: Bool = false
 
     var body: some View {
         LiveActivityPreviewView(
             kind: kind,
             surface: surface,
             settings: settings,
+            overduePreview: overduePreview,
             theme: theme,
             characterID: characterID,
             showsCharacter: showsCharacter,
@@ -244,8 +247,37 @@ struct LiveActivityPreviewRow: View {
     }
 }
 
+/// Which kind the shared remaining/started settings screen
+/// is editing. The screen is the same; only the values differ.
+enum RemainingStartedKind {
+    case remaining
+    case started
+
+    var title: String {
+        switch self {
+        case .remaining: return "未完了のサイト／タスク"
+        case .started: return "開始中のサイト／タスク"
+        }
+    }
+
+    var previewKind: LiveActivityPreviewView.Kind {
+        switch self {
+        case .remaining: return .remaining
+        case .started: return .started
+        }
+    }
+
+    var rightTimeLabel: String {
+        switch self {
+        case .remaining: return "開始時刻"
+        case .started: return "経過時間"
+        }
+    }
+}
+
 /// 共通 / ポモドーロ in the Live Activity disclosure, plus the
-/// entry to the separate 未完了・開始中 screen.
+/// two entries to the shared 未完了・開始中 screen. Each entry
+/// opens the same screen showing only that kind.
 struct LiveActivitySettingsRows: View {
     @Binding var liveActivityPhoto: SurfacePhotoSettings
     var theme: SeasonalThemeDefinition
@@ -271,22 +303,31 @@ struct LiveActivitySettingsRows: View {
                 previewEntries: previewEntries,
                 pomodoroSettings: $pomodoroSettings,
                 isExpanded: expansionBinding("pomodoro"))
-            NavigationLink {
-                RemainingStartedLiveActivitySettingsScreen(
-                    liveActivityPhoto: liveActivityPhoto,
-                    theme: theme,
-                    characterID: characterID,
-                    showsCharacter: showsCharacter,
-                    previewEntries: previewEntries,
-                    pomodoroSettings: $pomodoroSettings)
-            } label: {
-                Text("未完了タスク・開始中のサイト／タスク")
-            }
+            remainingStartedEntry(kind: .remaining)
+            remainingStartedEntry(kind: .started)
         }
         .onAppear {
             // Pick up values restored by import or changed
             // elsewhere while this screen was not shown.
             pomodoroSettings = PomodoroStore.loadSettings()
+        }
+    }
+
+    /// One entry row to the shared screen, showing that kind.
+    private func remainingStartedEntry(
+        kind: RemainingStartedKind
+    ) -> some View {
+        NavigationLink {
+            RemainingStartedLiveActivitySettingsScreen(
+                kind: kind,
+                liveActivityPhoto: liveActivityPhoto,
+                theme: theme,
+                characterID: characterID,
+                showsCharacter: showsCharacter,
+                previewEntries: previewEntries,
+                pomodoroSettings: $pomodoroSettings)
+        } label: {
+            Text(kind.title)
         }
     }
 
@@ -328,7 +369,7 @@ struct LiveActivityCommonSettingsSection: View {
                         .tag(DynamicIslandPriorityMode.pomodoro)
                     Text("開始中を優先")
                         .tag(DynamicIslandPriorityMode.startedEntry)
-                    Text("未完了タスクを優先")
+                    Text("未完了のサイト／タスクを優先")
                         .tag(DynamicIslandPriorityMode.remainingTasks)
                 }
                 .tint(.primary)
@@ -347,7 +388,7 @@ struct LiveActivityCommonSettingsSection: View {
                     ) { onPhotoChange() }
                 }
                 .disabled(!pomodoroSettings.allLiveActivitiesEnabled)
-                Text("ロック画面とDynamic Islandに表示します。タスク名を隠すと「タスク1」のような表示になりますが、ボタンはそのまま使えます。未完了タスクと開始中の表示は、下の入口から設定できます。")
+                Text("ロック画面とDynamic Islandに表示します。タスク名を隠すと「タスク1」のような表示になりますが、ボタンはそのまま使えます。未完了と開始中の表示は、下の2つの入口から設定できます。どちらも同じ設定画面で、選んだ方だけを表示します。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -433,37 +474,42 @@ struct LiveActivityPomodoroSettingsSection: View {
     }
 }
 
-/// 未完了タスク and 開始中のサイト／タスク on one screen.
-/// Each kind is one set: common items (both surfaces) first,
-/// then the Live Activity section and the Dynamic Island
-/// section, each with its preview. The two kinds share the
-/// same components with separate stored values.
+/// The shared remaining/started settings screen. It shows only
+/// the kind chosen at the entry, with the same items in the
+/// same places for both kinds: 共通, ロック画面・Live Activity,
+/// Dynamic Island（小さい表示）, ウィジェット. Items that exist
+/// for one kind only stay in place, fixed off and unchangeable,
+/// for the other kind.
 struct RemainingStartedLiveActivitySettingsScreen: View {
+    var kind: RemainingStartedKind
     var liveActivityPhoto: SurfacePhotoSettings
     var theme: SeasonalThemeDefinition
     var characterID: String
     var showsCharacter: Bool
     var previewEntries: [PhoneWidgetEntry]
     @Binding var pomodoroSettings: PomodoroSettings
+    @State private var overduePreview = false
 
     var body: some View {
         List {
-            RemainingLiveActivitySettingsSection(
+            Section {
+                Picker("表示例", selection: $overduePreview) {
+                    Text("通常").tag(false)
+                    Text("超過").tag(true)
+                }
+                .pickerStyle(.segmented)
+            }
+            RemainingStartedKindSettingsSection(
+                kind: kind,
                 liveActivityPhoto: liveActivityPhoto,
                 theme: theme,
                 characterID: characterID,
                 showsCharacter: showsCharacter,
                 previewEntries: previewEntries,
-                pomodoroSettings: $pomodoroSettings)
-            StartedLiveActivitySettingsSection(
-                liveActivityPhoto: liveActivityPhoto,
-                theme: theme,
-                characterID: characterID,
-                showsCharacter: showsCharacter,
-                previewEntries: previewEntries,
+                overduePreview: overduePreview,
                 pomodoroSettings: $pomodoroSettings)
         }
-        .navigationTitle("未完了タスク・開始中")
+        .navigationTitle(kind.title)
         .navigationBarTitleDisplayMode(.inline)
         .onAppear {
             pomodoroSettings = PomodoroStore.loadSettings()
@@ -471,95 +517,184 @@ struct RemainingStartedLiveActivitySettingsScreen: View {
     }
 }
 
-/// 未完了タスク: which tasks are shown （直近の範囲 and the
-/// rest) applies to both surfaces, so it sits in the common
-/// place above the two surface sections.
-struct RemainingLiveActivitySettingsSection: View {
+struct RemainingStartedKindSettingsSection: View {
+    var kind: RemainingStartedKind
     var liveActivityPhoto: SurfacePhotoSettings
     var theme: SeasonalThemeDefinition
     var characterID: String
     var showsCharacter: Bool
     var previewEntries: [PhoneWidgetEntry]
+    var overduePreview: Bool
     @Binding var pomodoroSettings: PomodoroSettings
-    @State private var nearMinutesText = "120"
-    @FocusState private var nearMinutesFocused: Bool
 
     private var isEnabled: Bool {
-        pomodoroSettings.effectiveRemainingLiveActivityEnabled
+        switch kind {
+        case .remaining:
+            return pomodoroSettings
+                .effectiveRemainingLiveActivityEnabled
+        case .started:
+            return pomodoroSettings
+                .effectiveStartedEntryLiveActivityEnabled
+        }
+    }
+
+    private var enabledBinding: Binding<Bool> {
+        switch kind {
+        case .remaining:
+            return liveActivitySettingsBinding(
+                $pomodoroSettings, \.remainingLiveActivityEnabled)
+        case .started:
+            return liveActivitySettingsBinding(
+                $pomodoroSettings, \.startedEntryLiveActivityEnabled)
+        }
+    }
+
+    private var kindDisplayBinding:
+        Binding<LiveActivityKindDisplaySettings> {
+        switch kind {
+        case .remaining:
+            return liveActivitySettingsBinding(
+                $pomodoroSettings, \.remainingDisplaySettings)
+        case .started:
+            return liveActivitySettingsBinding(
+                $pomodoroSettings, \.startedDisplaySettings)
+        }
+    }
+
+    private var overdueColorBinding: Binding<RemainingOverdueColor> {
+        switch kind {
+        case .remaining:
+            return liveActivitySettingsBinding(
+                $pomodoroSettings, \.remainingOverdueColor)
+        case .started:
+            return liveActivitySettingsBinding(
+                $pomodoroSettings, \.startedOverdueColor)
+        }
+    }
+
+    private var widgetShowsTimeBinding: Binding<Bool> {
+        switch kind {
+        case .remaining:
+            return liveActivitySettingsBinding(
+                $pomodoroSettings, \.remainingWidgetShowsTime)
+        case .started:
+            return liveActivitySettingsBinding(
+                $pomodoroSettings, \.startedWidgetShowsTime)
+        }
     }
 
     var body: some View {
         Section {
             LiveActivitySectionHeader(
-                title: "未完了タスク",
-                isOn: liveActivitySettingsBinding(
-                    $pomodoroSettings,
-                    \.remainingLiveActivityEnabled),
+                title: kind.title,
+                isOn: enabledBinding,
                 switchDisabled:
                     !pomodoroSettings.allLiveActivitiesEnabled)
             LiveActivitySubheading(title: "共通")
-            commonRows
-            LiveActivitySubheading(title: "Live Activity")
+            RemainingStartedCommonRows(
+                kind: kind,
+                isEnabled: isEnabled,
+                overdueColor: overdueColorBinding,
+                pomodoroSettings: $pomodoroSettings)
+            LiveActivitySubheading(title: "ロック画面・Live Activity")
             if isEnabled {
                 LiveActivityPreviewRow(
-                    kind: .remaining,
+                    kind: kind.previewKind,
                     settings: pomodoroSettings,
                     theme: theme,
                     characterID: characterID,
                     showsCharacter: showsCharacter,
                     photo: liveActivityPhoto,
-                    previewEntries: previewEntries)
+                    previewEntries: previewEntries,
+                    overduePreview: overduePreview)
             }
-            LiveActivityKindDisplaySettingsRows(
-                settings: kindDisplayBinding,
-                surface: .lockScreen,
-                showsCountPattern: true,
-                nameLabel: "タスク名")
+            LiveActivityLockSettingsRows(
+                kind: kind, settings: kindDisplayBinding)
                 .disabled(!isEnabled)
-            LiveActivitySubheading(title: "Dynamic Island")
+            LiveActivitySubheading(
+                title: "Dynamic Island（小さい表示）")
             if isEnabled {
                 LiveActivityPreviewRow(
-                    kind: .remaining,
+                    kind: kind.previewKind,
                     surface: .dynamicIsland,
                     settings: pomodoroSettings,
                     theme: theme,
                     characterID: characterID,
                     showsCharacter: showsCharacter,
                     photo: liveActivityPhoto,
-                    previewEntries: previewEntries)
+                    previewEntries: previewEntries,
+                    overduePreview: overduePreview)
             }
-            LiveActivityKindDisplaySettingsRows(
+            LiveActivityDynamicIslandSettingsRows(
                 settings: kindDisplayBinding,
-                surface: .dynamicIsland,
-                showsCountPattern: true,
-                nameLabel: "タスク名")
+                rightTimeLabel: kind.rightTimeLabel)
                 .disabled(!isEnabled)
-        }
-        .onAppear {
-            nearMinutesText = String(
-                pomodoroSettings.remainingNearMinutes)
+            LiveActivitySubheading(title: "ウィジェット")
+            WidgetKindPreview(
+                kind: kind, settings: pomodoroSettings,
+                overduePreview: overduePreview)
+                .listRowInsets(EdgeInsets(
+                    top: 8, leading: 12, bottom: 8, trailing: 12))
+            WidgetKindSettingsRows(
+                kind: kind, showsTime: widgetShowsTimeBinding)
         }
     }
+}
 
-    @ViewBuilder
-    private var commonRows: some View {
-        Toggle("0件でも表示し続ける",
-               isOn: liveActivitySettingsBinding(
-                   $pomodoroSettings,
-                   \.remainingLiveActivityKeepWhenZeroEnabled))
-            .disabled(!isEnabled)
-        Picker("表示するタスク",
-               selection: liveActivitySettingsBinding(
-                   $pomodoroSettings,
-                   \.remainingTaskSelectionMode)) {
-            Text("上から1件")
-                .tag(RemainingTaskSelectionMode.first)
-            Text("直近")
-                .tag(RemainingTaskSelectionMode.near)
-        }
-        .tint(.primary)
-        .disabled(!isEnabled)
-        if pomodoroSettings.remainingTaskSelectionMode == .near {
+/// 共通 rows: items that affect every surface. 直近 and
+/// 0件でも表示し続ける belong to the remaining kind; for the
+/// started kind they stay in place, fixed off and disabled.
+struct RemainingStartedCommonRows: View {
+    var kind: RemainingStartedKind
+    var isEnabled: Bool
+    @Binding var overdueColor: RemainingOverdueColor
+    @Binding var pomodoroSettings: PomodoroSettings
+    @State private var nearMinutesText = "120"
+    @FocusState private var nearMinutesFocused: Bool
+
+    private var isRemaining: Bool { kind == .remaining }
+    private var nearEnabled: Bool {
+        isRemaining && isEnabled
+            && pomodoroSettings.remainingTaskSelectionMode == .near
+    }
+
+    var body: some View {
+        Group {
+            if isRemaining {
+                Toggle("0件でも表示し続ける",
+                       isOn: liveActivitySettingsBinding(
+                           $pomodoroSettings,
+                           \.remainingLiveActivityKeepWhenZeroEnabled))
+                    .disabled(!isEnabled)
+            } else {
+                Toggle("0件でも表示し続ける",
+                       isOn: .constant(false))
+                    .disabled(true)
+            }
+            if isRemaining {
+                Picker("表示するもの",
+                       selection: liveActivitySettingsBinding(
+                           $pomodoroSettings,
+                           \.remainingTaskSelectionMode)) {
+                    Text("上から1件")
+                        .tag(RemainingTaskSelectionMode.first)
+                    Text("直近")
+                        .tag(RemainingTaskSelectionMode.near)
+                }
+                .tint(.primary)
+                .disabled(!isEnabled)
+            } else {
+                Picker("表示するもの",
+                       selection: .constant(
+                           RemainingTaskSelectionMode.near)) {
+                    Text("上から1件")
+                        .tag(RemainingTaskSelectionMode.first)
+                    Text("直近")
+                        .tag(RemainingTaskSelectionMode.near)
+                }
+                .tint(.primary)
+                .disabled(true)
+            }
             HStack(spacing: 6) {
                 Text("直近の範囲")
                 Spacer(minLength: 8)
@@ -578,7 +713,7 @@ struct RemainingLiveActivitySettingsSection: View {
                         in: 1...1440, step: 10)
                     .labelsHidden()
             }
-            .disabled(!isEnabled)
+            .disabled(!nearEnabled)
             Picker("直近の優先",
                    selection: liveActivitySettingsBinding(
                        $pomodoroSettings,
@@ -589,7 +724,7 @@ struct RemainingLiveActivitySettingsSection: View {
                     .tag(RemainingNearPriority.deadline)
             }
             .tint(.primary)
-            .disabled(!isEnabled)
+            .disabled(!nearEnabled)
             Picker("直近がないとき",
                    selection: liveActivitySettingsBinding(
                        $pomodoroSettings,
@@ -598,20 +733,28 @@ struct RemainingLiveActivitySettingsSection: View {
                 Text("上から1件を出す").tag(true)
             }
             .tint(.primary)
-            .disabled(!isEnabled)
-            Text("開始時刻か期限が範囲内（過ぎたものも含む）のタスクを、近い順に出します。開始中のタスクは別の表示に出るため、件数にも入りません。")
+            .disabled(!nearEnabled)
+            Text("開始時刻か期限が範囲内（過ぎたものも含む）のタスクと、開始時刻のあるサイトを近い順に出します。優先する時刻がないものは後ろに回ります。ウィジェットでも同じ並びになります。")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            OverdueColorPicker(selection: $overdueColor)
+            Text(commonExplanation)
                 .font(.caption)
                 .foregroundStyle(.secondary)
         }
-        Text("未完了タスクはタグにかかわらず全件表示し、サイトは含みません。")
-            .font(.caption)
-            .foregroundStyle(.secondary)
+        .onAppear {
+            nearMinutesText = String(
+                pomodoroSettings.remainingNearMinutes)
+        }
     }
 
-    private var kindDisplayBinding:
-        Binding<LiveActivityKindDisplaySettings> {
-        liveActivitySettingsBinding(
-            $pomodoroSettings, \.remainingDisplaySettings)
+    private var commonExplanation: String {
+        switch kind {
+        case .remaining:
+            return "タグにかかわらず全件が対象です。開始時刻のないサイトは直近の対象になりません。超過の色はロック画面・Dynamic Island・ウィジェットに効きます。"
+        case .started:
+            return "目安時間を過ぎると、ロック画面・Dynamic Island・ウィジェットで超過の色になります。目安がないものは色が変わりません。"
+        }
     }
 
     private var nearMinutesBinding: Binding<Int> {
@@ -628,9 +771,10 @@ struct RemainingLiveActivitySettingsSection: View {
     }
 
     private func commitNearMinutes() {
-        guard let minutes = Int(
-            nearMinutesText.trimmingCharacters(in: .whitespaces)
-        ) else {
+        guard isRemaining,
+              let minutes = Int(
+                nearMinutesText.trimmingCharacters(in: .whitespaces))
+        else {
             nearMinutesText = String(
                 pomodoroSettings.remainingNearMinutes)
             return
@@ -639,78 +783,106 @@ struct RemainingLiveActivitySettingsSection: View {
     }
 }
 
-/// 開始中のサイト／タスク: no item applies to both surfaces,
-/// so the set is just the two surface sections.
-struct StartedLiveActivitySettingsSection: View {
-    var liveActivityPhoto: SurfacePhotoSettings
-    var theme: SeasonalThemeDefinition
-    var characterID: String
-    var showsCharacter: Bool
-    var previewEntries: [PhoneWidgetEntry]
-    @Binding var pomodoroSettings: PomodoroSettings
-
-    private var isEnabled: Bool {
-        pomodoroSettings.effectiveStartedEntryLiveActivityEnabled
-    }
+/// ウィジェット section of one kind's set: the same item for
+/// both kinds, separate values. App settings only; the
+/// long-press widget configuration does not carry this.
+struct WidgetKindSettingsRows: View {
+    var kind: RemainingStartedKind
+    @Binding var showsTime: Bool
 
     var body: some View {
-        Section {
-            LiveActivitySectionHeader(
-                title: "開始中のサイト／タスク",
-                isOn: liveActivitySettingsBinding(
-                    $pomodoroSettings,
-                    \.startedEntryLiveActivityEnabled),
-                switchDisabled:
-                    !pomodoroSettings.allLiveActivitiesEnabled)
-            LiveActivitySubheading(title: "Live Activity")
-            if isEnabled {
-                LiveActivityPreviewRow(
-                    kind: .started,
-                    settings: pomodoroSettings,
-                    theme: theme,
-                    characterID: characterID,
-                    showsCharacter: showsCharacter,
-                    photo: liveActivityPhoto,
-                    previewEntries: previewEntries)
-            }
-            LiveActivityKindDisplaySettingsRows(
-                settings: kindDisplayBinding,
-                surface: .lockScreen,
-                showsCountPattern: false,
-                nameLabel: "名前")
-                .disabled(!isEnabled)
-            LiveActivitySubheading(title: "Dynamic Island")
-            if isEnabled {
-                LiveActivityPreviewRow(
-                    kind: .started,
-                    surface: .dynamicIsland,
-                    settings: pomodoroSettings,
-                    theme: theme,
-                    characterID: characterID,
-                    showsCharacter: showsCharacter,
-                    photo: liveActivityPhoto,
-                    previewEntries: previewEntries)
-            }
-            LiveActivityKindDisplaySettingsRows(
-                settings: kindDisplayBinding,
-                surface: .dynamicIsland,
-                showsCountPattern: false,
-                nameLabel: "名前")
-                .disabled(!isEnabled)
-        }
-    }
-
-    private var kindDisplayBinding:
-        Binding<LiveActivityKindDisplaySettings> {
-        liveActivitySettingsBinding(
-            $pomodoroSettings, \.startedDisplaySettings)
+        Toggle("時刻を表示", isOn: $showsTime)
+        Text("開始時刻があるものは、名前の横に「9:00」のように出ます。開始時刻のないサイトもウィジェットには出ますが、直近の対象にはなりません。")
+            .font(.caption)
+            .foregroundStyle(.secondary)
     }
 }
 
-/// 超過の色（薄い赤 / 赤 / オレンジ / 色なし）, shared by the
-/// Dynamic Island settings and the list display settings. The
-/// values are stored separately per surface; only the choices
-/// and wording are common.
+/// Widget preview for one kind, following 時刻を表示 and
+/// 超過の色, with the 通常／超過 switch applied to the first row.
+struct WidgetKindPreview: View {
+    var kind: RemainingStartedKind
+    var settings: PomodoroSettings
+    var overduePreview: Bool
+
+    private var rows: [(title: String, time: String?)] {
+        switch kind {
+        case .remaining:
+            return [("勉強サイトの続きをやる", "9:00"),
+                    ("英単語", "10:00"),
+                    ("散歩", nil)]
+        case .started:
+            return [("勉強サイトの続きをやる", "9:00"),
+                    ("英単語", "9:30")]
+        }
+    }
+
+    private var showsTime: Bool {
+        kind == .remaining
+            ? settings.remainingWidgetShowsTime
+            : settings.startedWidgetShowsTime
+    }
+
+    private var overdueColor: Color? {
+        guard overduePreview else { return nil }
+        let color = kind == .remaining
+            ? settings.remainingOverdueColor
+            : settings.startedOverdueColor
+        return color.hex.map { Color(hex: $0) }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            ForEach(Array(rows.enumerated()), id: \.offset) {
+                index, row in
+                HStack(spacing: 5) {
+                    Text(row.title)
+                        .font(.headline.weight(.semibold))
+                        .foregroundStyle(
+                            index == 0 ? (overdueColor ?? .primary)
+                                : .primary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                    if showsTime, let time = row.time {
+                        Text(time)
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(
+                                index == 0
+                                    ? (overdueColor ?? .secondary)
+                                    : .secondary)
+                            .lineLimit(1)
+                            .fixedSize()
+                    }
+                    Spacer(minLength: 4)
+                    Image(systemName: kind == .started
+                          ? "pause.fill" : "play.fill")
+                        .font(.system(size: 14, weight: .bold))
+                        .foregroundStyle(.white)
+                        .frame(width: 32, height: 32)
+                        .background(Color.accentColor, in: Circle())
+                    Image(systemName: "pawprint.fill")
+                        .font(.system(size: 16, weight: .bold))
+                        .foregroundStyle(.white)
+                        .frame(width: 32, height: 32)
+                        .background(Color.accentColor, in: Circle())
+                }
+                .padding(.horizontal, 6)
+                .padding(.vertical, 3)
+                .frame(height: 42)
+                .background(
+                    Color.secondary.opacity(0.12),
+                    in: RoundedRectangle(cornerRadius: 14))
+            }
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("ウィジェットの表示例")
+    }
+}
+
+/// 超過の色（薄い赤 / 赤 / オレンジ / 色なし）, shared by each
+/// kind's common settings and the list display settings. The
+/// values are stored separately per kind (and for the list);
+/// only the choices and wording are common.
 struct OverdueColorPicker: View {
     @Binding var selection: RemainingOverdueColor
 
@@ -743,85 +915,39 @@ struct LockCharacterSizePicker: View {
     }
 }
 
-/// The display settings for one Live Activity kind (started
-/// entries / remaining tasks) on one surface: same items,
-/// separate values per kind. The Dynamic Island surface shows
-/// the left side (name / character / icon, combinable), right
-/// side (count / time / none), name character limit and
-/// overdue colour (which only colours the island); the Lock
-/// Screen surface shows the row count and sizes. Items that
-/// apply to both surfaces are not here; they sit in the common
-/// place above the two sections. One component, so the two
-/// kinds cannot drift apart or duplicate a setting.
-struct LiveActivityKindDisplaySettingsRows: View {
+/// ロック画面・Live Activity rows for one kind: display
+/// content, row count and sizes. The same items for both
+/// kinds with separate values; the started row count is fixed
+/// at one and cannot be changed. Sizes also apply to the
+/// expanded Dynamic Island, capped to fit there.
+struct LiveActivityLockSettingsRows: View {
+    var kind: RemainingStartedKind
     @Binding var settings: LiveActivityKindDisplaySettings
-    var surface: LiveActivitySettingsSurface = .lockScreen
-    /// Remaining tasks choose how the count is written (2/3件 /
-    /// 残2件 / 残2 / 2); started entries show a plain count.
-    var showsCountPattern: Bool
-    /// "名前" for started entries, "タスク名" for remaining tasks.
-    var nameLabel: String
 
     var body: some View {
-        if surface == .dynamicIsland {
         Group {
-            Text("Dynamic Islandの左側")
-            Toggle(nameLabel, isOn: leadingItemBinding(.name))
+            Text("表示内容")
+            Toggle("名前", isOn: .constant(true))
                 .padding(.leading, 16)
-            Toggle("キャラクター", isOn: leadingItemBinding(.character))
-                .padding(.leading, 16)
-            Toggle("アイコン", isOn: leadingItemBinding(.icon))
-                .padding(.leading, 16)
-            HStack(spacing: 6) {
-                Text("\(nameLabel)の文字数")
-                Spacer(minLength: 8)
-                Text("\(settings.nameCharacterLimit)文字")
-                    .foregroundStyle(.secondary)
-                Stepper("", value: $settings.nameCharacterLimit,
-                        in: 1...10)
-                .labelsHidden()
-            }
-            .padding(.leading, 16)
-            .disabled(!settings.leadingItems.contains(.name))
-            Picker("Dynamic Islandの右側",
-                   selection: $settings.rightDisplay) {
-                Text("件数").tag(LiveActivityRightDisplay.count)
-                Text("時間").tag(LiveActivityRightDisplay.time)
-                Text("なし").tag(LiveActivityRightDisplay.none)
-            }
-            .tint(.primary)
-            if showsCountPattern, settings.rightDisplay == .count {
-                Picker("件数の書き方",
-                       selection: $settings.countDisplay) {
-                    Text("2/3件")
-                        .tag(RemainingCountDisplay.nearAndTotal)
-                    Text("残2件")
-                        .tag(RemainingCountDisplay.remainingNear)
-                    Text("残2")
-                        .tag(RemainingCountDisplay.remainingShort)
-                    Text("2")
-                        .tag(RemainingCountDisplay.numberOnly)
-                }
-                .tint(.primary)
-                .padding(.leading, 16)
-            }
-            if settings.leadingItems.isEmpty
-                && settings.rightDisplay == .none {
-                Text("Dynamic Islandには出ません（ロック画面だけに出ます）")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
-            OverdueColorPicker(selection: $settings.overdueColor)
-        }
-        } else {
-        Group {
+                .disabled(true)
+            contentToggle("時刻", .time)
+            contentToggle("タグ", .tag)
+            contentToggle("目安", .estimate)
+            contentToggle("メモ", .memo)
             HStack(spacing: 6) {
                 Text("表示行数")
                 Spacer(minLength: 8)
-                Text("\(settings.lockRowCount)行")
+                Text("\(kind == .started ? 1 : settings.lockRowCount)行")
                     .foregroundStyle(.secondary)
-                Stepper("", value: $settings.lockRowCount, in: 1...5)
-                .labelsHidden()
+                if kind == .started {
+                    Stepper("", value: .constant(1), in: 1...5)
+                        .labelsHidden()
+                        .disabled(true)
+                } else {
+                    Stepper("", value: $settings.lockRowCount,
+                            in: 1...5)
+                        .labelsHidden()
+                }
             }
             .padding(.leading, 16)
             Picker("文字の大きさ", selection: $settings.lockTextSize) {
@@ -843,6 +969,82 @@ struct LiveActivityKindDisplaySettingsRows: View {
                 selection: $settings.lockCharacterSize)
                 .padding(.leading, 16)
         }
+    }
+
+    private func contentToggle(
+        _ title: String, _ item: LiveActivityDisplayContent
+    ) -> some View {
+        Toggle(title, isOn: Binding(
+            get: { settings.displayContent.contains(item) },
+            set: { enabled in
+                if enabled {
+                    settings.displayContent.insert(item)
+                } else {
+                    settings.displayContent.remove(item)
+                }
+                settings.displayContent.insert(.name)
+            }))
+            .padding(.leading, 16)
+    }
+}
+
+/// Dynamic Island（小さい表示）rows for one kind: left side
+/// (name / character / icon, combinable), 表示する文字数,
+/// right side (count / time / none) and the shared count
+/// pattern. The same items for both kinds, separate values
+/// except the count pattern, which is shared.
+struct LiveActivityDynamicIslandSettingsRows: View {
+    @Binding var settings: LiveActivityKindDisplaySettings
+    /// 開始時刻 for remaining, 経過時間 for started.
+    var rightTimeLabel: String
+
+    var body: some View {
+        Group {
+            Text("Dynamic Islandの左側")
+            Toggle("名前", isOn: leadingItemBinding(.name))
+                .padding(.leading, 16)
+            Toggle("キャラクター", isOn: leadingItemBinding(.character))
+                .padding(.leading, 16)
+            Toggle("アイコン", isOn: leadingItemBinding(.icon))
+                .padding(.leading, 16)
+            HStack(spacing: 6) {
+                Text("表示する文字数")
+                Spacer(minLength: 8)
+                Text("\(settings.nameCharacterLimit)文字")
+                    .foregroundStyle(.secondary)
+                Stepper("", value: $settings.nameCharacterLimit,
+                        in: 1...10)
+                    .labelsHidden()
+            }
+            .padding(.leading, 16)
+            .disabled(!settings.leadingItems.contains(.name))
+            Picker("Dynamic Islandの右側",
+                   selection: $settings.rightDisplay) {
+                Text("件数").tag(LiveActivityRightDisplay.count)
+                Text(rightTimeLabel).tag(LiveActivityRightDisplay.time)
+                Text("なし").tag(LiveActivityRightDisplay.none)
+            }
+            .tint(.primary)
+            Picker("件数の書き方",
+                   selection: $settings.countDisplay) {
+                Text("2/3件")
+                    .tag(RemainingCountDisplay.nearAndTotal)
+                Text("残2件")
+                    .tag(RemainingCountDisplay.remainingNear)
+                Text("残2")
+                    .tag(RemainingCountDisplay.remainingShort)
+                Text("2")
+                    .tag(RemainingCountDisplay.numberOnly)
+            }
+            .tint(.primary)
+            .padding(.leading, 16)
+            .disabled(settings.rightDisplay != .count)
+            if settings.leadingItems.isEmpty
+                && settings.rightDisplay == .none {
+                Text("Dynamic Islandには出ません（ロック画面だけに出ます）")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
         }
     }
 
@@ -1030,11 +1232,20 @@ struct PhoneWidgetSettingsSection: View {
                     }
                     .frame(maxHeight: .infinity)
                 } else {
-                    ForEach(Array(previewEntries.prefix(3)), id: \.id) { entry in
+                    ForEach(Array(orderedPreviewEntries.prefix(3)), id: \.id) { entry in
                         HStack(spacing: 5) {
                             VStack(alignment: .leading, spacing: 1) {
-                                Text(entry.title).font(.headline.weight(.semibold)).lineLimit(1)
-                                    .foregroundStyle(previewRowTextColor)
+                                HStack(spacing: 5) {
+                                    Text(entry.title).font(.headline.weight(.semibold)).lineLimit(1)
+                                        .foregroundStyle(previewOverdueColor(entry) ?? previewRowTextColor)
+                                    if let timeText = previewTimeText(entry) {
+                                        Text(timeText)
+                                            .font(.subheadline.weight(.semibold))
+                                            .foregroundStyle(previewOverdueColor(entry) ?? previewRowTextColor.opacity(0.85))
+                                            .lineLimit(1)
+                                            .fixedSize()
+                                    }
+                                }
                                 if !entry.memo.isEmpty {
                                     Text(entry.memo).font(.caption)
                                         .foregroundStyle(showRowBackground ? theme.palette(darkAppearance: false).secondary : previewRowTextColor.opacity(0.85))
@@ -1094,9 +1305,43 @@ struct PhoneWidgetSettingsSection: View {
         }
         .frame(height: 168)
         .clipShape(RoundedRectangle(cornerRadius: 22))
-        .id("\(tag)|\(scope)|\(includeOptional)|\(background)|\(showCharacter)|\(showRowBackground)|\(homeActionMode)|\(lockActionMode)|\(widgetPhoto.version)|\(widgetPhoto.enabled)|\(widgetPhoto.mode)|\(widgetPhoto.scale)|\(widgetPhoto.offsetX)|\(widgetPhoto.offsetY)|\(previewEntries.map(\.id).joined(separator: ","))")
+        .id("\(tag)|\(scope)|\(includeOptional)|\(background)|\(showCharacter)|\(showRowBackground)|\(homeActionMode)|\(lockActionMode)|\(widgetPhoto.version)|\(widgetPhoto.enabled)|\(widgetPhoto.mode)|\(widgetPhoto.scale)|\(widgetPhoto.offsetX)|\(widgetPhoto.offsetY)|\(previewEntries.map(\.id).joined(separator: ","))|\(pomodoroSettings.remainingWidgetShowsTime)|\(pomodoroSettings.startedWidgetShowsTime)|\(pomodoroSettings.remainingOverdueColor.rawValue)|\(pomodoroSettings.startedOverdueColor.rawValue)")
         .accessibilityElement(children: .contain)
         .accessibilityLabel("ウィジェットの見本")
+    }
+
+    /// The preview follows the widget's 直近 order inside the
+    /// chosen tag/scope filter.
+    private var orderedPreviewEntries: [PhoneWidgetEntry] {
+        guard pomodoroSettings.remainingTaskSelectionMode == .near
+        else { return previewEntries }
+        return previewEntries.nearOrdered(
+            isStarted: { $0.startedAt != nil },
+            rangeMinutes: pomodoroSettings.remainingNearMinutes,
+            priority: pomodoroSettings.remainingNearPriority,
+            now: Date())
+    }
+
+    /// The preview follows the same per-kind 時刻を表示 /
+    /// 超過の色 settings as the widget itself.
+    private func previewTimeText(_ entry: PhoneWidgetEntry) -> String? {
+        let started = entry.startedAt != nil
+        let shows = started
+            ? pomodoroSettings.startedWidgetShowsTime
+            : pomodoroSettings.remainingWidgetShowsTime
+        guard shows else { return nil }
+        return entry.startTimeDisplayText(on: Date())
+    }
+
+    private func previewOverdueColor(_ entry: PhoneWidgetEntry) -> Color? {
+        let started = entry.startedAt != nil
+        guard entry.isOverdue(
+            startedAt: started ? entry.startedAt : nil, now: Date())
+        else { return nil }
+        let color = started ? pomodoroSettings.startedOverdueColor
+            : pomodoroSettings.remainingOverdueColor
+        guard let hex = color.hex else { return nil }
+        return Color(hex: hex)
     }
 
     private var previewRowTextColor: Color {
@@ -1359,13 +1604,13 @@ struct LiveActivityPreviewView: View {
             if surface == .lockScreen {
                 lockPreview(backgroundHex: startedState.backgroundHex) {
                     StartedEntryLiveActivityLockContent(
-                        state: startedState, entryID: "task-preview",
+                        state: startedState, entryID: "task-preview-0",
                         kind: "task", interactive: false)
                 }
             } else {
                 islandPreview(pieces: IslandPreviewPieces(
                     StartedEntryDynamicIslandPieces(
-                        state: startedState, entryID: "task-preview",
+                        state: startedState, entryID: "task-preview-0",
                         kind: "task", interactive: false)))
             }
         }
@@ -1387,7 +1632,7 @@ struct LiveActivityPreviewView: View {
             }
             if surface == .dynamicIsland,
                settings.remainingDynamicIslandLeadingItems.isEmpty
-                && settings.remainingCountDisplay == .none {
+                && settings.remainingRightDisplay == .none {
                 Text("小さい表示は空っぽです（Dynamic Islandには出ません）")
                     .font(.caption)
                     .foregroundStyle(.secondary)
@@ -1420,12 +1665,35 @@ struct LiveActivityPreviewView: View {
 
     private var startedState: StartedEntryLiveActivityAttributes.ContentState {
         let entry = previewEntries.first
+        let now = Date()
+        // 通常: 5 minutes into a 30-minute estimate.
+        // 超過: 35 minutes in, past the estimate.
+        let startedAt = now.addingTimeInterval(
+            overduePreview ? -2100 : -300)
+        let items = [
+            StartedEntryLiveActivityItem(
+                entryID: "task-preview-0", kind: "task",
+                title: "勉強サイトの続きをやる",
+                memo: entry?.memo ?? "メモの例",
+                tag: entry?.tags.first ?? "勉強",
+                startedAt: startedAt, estimateMinutes: 30),
+            StartedEntryLiveActivityItem(
+                entryID: "task-preview-1", kind: "task",
+                title: "英単語", memo: "", tag: "勉強",
+                startedAt: now.addingTimeInterval(-600),
+                estimateMinutes: 20),
+            StartedEntryLiveActivityItem(
+                entryID: "site-preview-2", kind: "site",
+                title: "散歩", memo: "", tag: "生活",
+                startedAt: now.addingTimeInterval(-900),
+                estimateMinutes: nil),
+        ]
         return .init(
-            title: "勉強サイトの続きをやる",
-            memo: entry?.memo ?? "",
-            tag: entry?.tags.first ?? "勉強",
-            startedAt: Date().addingTimeInterval(-300),
-            estimateMinutes: entry?.estimateMinutes ?? 30,
+            title: items[0].title,
+            memo: items[0].memo,
+            tag: items[0].tag,
+            startedAt: startedAt,
+            estimateMinutes: 30,
             characterID: characterID,
             showsCharacter: showsCharacter,
             themeSymbol: theme.symbol,
@@ -1441,20 +1709,26 @@ struct LiveActivityPreviewView: View {
             leadingItemsRaw: settings.startedLeadingItems.rawNames,
             rightDisplayRaw: settings.startedRightDisplay.rawValue,
             overdueColorRaw: settings.startedOverdueColor.rawValue,
-            lockRowCount: settings.startedLockRowCount,
+            lockRowCount: 1,
             lockTextSizeRaw: settings.startedLockTextSize.rawValue,
             lockButtonSizeRaw: settings.startedLockButtonSize.rawValue,
             lockCharacterSizeRaw:
                 settings.startedLockCharacterSize.rawValue,
-            startedCount: 2)
+            startedCount: items.count,
+            items: items,
+            selectedEntryID: items[0].entryID,
+            totalCount: 3,
+            countDisplayRaw: settings.liveActivityCountDisplay.rawValue,
+            displayContentRaw: settings.startedDisplayContent.rawNames)
     }
 
     private var remainingState: RemainingLiveActivityAttributes.ContentState {
-        // Sample pool with start times, so the preview shows the
-        // overdue badge, the start time and (in near mode) the
-        // near/total counts at the chosen range: the first task
-        // is overdue, the second starts within the range, and
-        // the third is outside it.
+        // Sample pool with start times, so the preview shows
+        // the start time and (in near mode) the near/total
+        // counts at the chosen range. In the 超過 preview the
+        // first entry is past its start time; otherwise it
+        // starts soon. The second starts within the range and
+        // the rest are outside it.
         let range = TimeInterval(
             min(max(settings.remainingNearMinutes, 1), 1440) * 60)
         let now = Date()
@@ -1465,7 +1739,9 @@ struct LiveActivityPreviewView: View {
                 ? previewEntries[index] : nil
             let start: Date?
             switch index {
-            case 0: start = now.addingTimeInterval(-1800)
+            case 0:
+                start = now.addingTimeInterval(
+                    overduePreview ? -1800 : 1800)
             case 1: start = now.addingTimeInterval(range / 2)
             default: start = now.addingTimeInterval(range * 2)
             }
@@ -1474,6 +1750,8 @@ struct LiveActivityPreviewView: View {
                 title: index == 0 ? sampleTitles[0]
                     : (entry?.title ?? sampleTitles[index]),
                 tag: entry?.tags.first ?? "勉強",
+                memo: entry?.memo ?? "メモの例",
+                estimateMinutes: entry?.estimateMinutes ?? 30,
                 startedAt: nil,
                 scheduledStartAt: start,
                 deadlineAt: nil)
@@ -1481,9 +1759,7 @@ struct LiveActivityPreviewView: View {
         let selection = RemainingLiveActivitySelection.select(
             pool: pool, settings: settings, now: now)
         return .init(
-            remainingCount: settings.remainingTaskSelectionMode == .near
-                ? selection.totalCount
-                : max(previewEntries.count, pool.count),
+            remainingCount: selection.totalCount,
             nextTitle: selection.nextTitle,
             nextTitles: selection.nextTitles,
             nextTasks: selection.displayTasks,
@@ -1501,7 +1777,9 @@ struct LiveActivityPreviewView: View {
                 settings.remainingNameCharacterLimit,
             nearCount: selection.nearCount,
             selectionModeRaw: selection.mode.rawValue,
-            countDisplayRaw: settings.remainingCountDisplay.rawValue,
+            countDisplayRaw: settings.remainingRightDisplay == .count
+                ? settings.liveActivityCountDisplay.rawValue
+                : settings.remainingRightDisplay.rawValue,
             leadingDisplayRaw: settings
                 .remainingDynamicIslandLeadingItems
                 .approximateSingleChoiceRawValue,
@@ -1512,7 +1790,8 @@ struct LiveActivityPreviewView: View {
             lockButtonSizeRaw: settings.remainingLockButtonSize.rawValue,
             lockCharacterSizeRaw:
                 settings.remainingLockCharacterSize.rawValue,
-            overdueColorRaw: settings.remainingOverdueColor.rawValue)
+            overdueColorRaw: settings.remainingOverdueColor.rawValue,
+            displayContentRaw: settings.remainingDisplayContent.rawNames)
     }
 
     // MARK: Layout

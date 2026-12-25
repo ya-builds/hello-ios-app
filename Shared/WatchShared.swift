@@ -17,6 +17,38 @@ struct WatchEntry: Codable, Identifiable, Equatable {
     var startTimeText: String? = nil
 }
 
+/// One Watch entry plus the times the iPhone used to order it.
+/// The times themselves are not sent to the Watch; only the
+/// resulting order travels in the snapshot.
+struct WatchEntryOrderingCandidate {
+    var entry: WatchEntry
+    var scheduledStartAt: Date?
+    var deadlineAt: Date?
+    var isCandidate: Bool
+}
+
+enum WatchEntryOrdering {
+    /// 直近順 for the Watch list, using the same shared rule as
+    /// the iPhone list: near entries first in priority-time
+    /// order, everything else in its incoming order behind them.
+    static func nearOrdered(
+        _ candidates: [WatchEntryOrderingCandidate],
+        rangeMinutes: Int,
+        priority: RemainingNearPriority,
+        now: Date = Date()
+    ) -> [WatchEntry] {
+        NearOrdering.ordered(
+            candidates,
+            rangeMinutes: rangeMinutes,
+            priority: priority,
+            now: now,
+            isCandidate: { $0.isCandidate },
+            scheduledStartAt: { $0.scheduledStartAt },
+            deadlineAt: { $0.deadlineAt })
+            .map(\.entry)
+    }
+}
+
 /// Pomodoro state/settings as last published by the iPhone. The
 /// iPhone remains the source of truth; the Watch applies its own tap
 /// optimistically and the next iPhone snapshot replaces this copy.

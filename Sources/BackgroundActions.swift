@@ -707,29 +707,55 @@ enum BackgroundWatchPublisher {
             !todayOnly || badgeTags.contains("すべて")
                 || badgeTags.contains(card.definition.tag)
         }
-        let taskEntries = taskPool.filter(\.isPending).map { card in
-            WatchEntry(id: "task-\(card.id.uuidString)",
-                       kind: "task",
-                       title: card.definition.text,
-                       memo: card.displayMemo,
-                       tag: card.definition.tag,
-                       startedAt: card.occurrence.startedAt,
-                       estimateMinutes: card.definition.estimateMinutes,
-                       startTimeText: card.definition.hasStartTimeValue
-                           ? card.definition.timeText : nil)
-        }
-        let siteEntries = sortedSites.map { item in
-            WatchEntry(id: "site-\(item.id.uuidString)",
-                       kind: "site",
-                       title: item.title,
-                       memo: item.memo ?? "",
-                       tag: item.tagNames.first ?? "",
-                       startedAt: item.isStartedToday ? item.startedAt : nil,
-                       estimateMinutes: item.estimateMinutes,
-                       startTimeText: item.startTimeText)
-        }
         let boundary = DayBoundary(minutes: taskStore.dayBoundaryMinutes)
         let logicalToday = boundary.logicalDate(for: Date())
+        let taskCandidates = taskPool.filter(\.isPending).map { card in
+            WatchEntryOrderingCandidate(
+                entry: WatchEntry(
+                    id: "task-\(card.id.uuidString)",
+                    kind: "task",
+                    title: card.definition.text,
+                    memo: card.displayMemo,
+                    tag: card.definition.tag,
+                    startedAt: card.occurrence.startedAt,
+                    estimateMinutes: card.definition.estimateMinutes,
+                    startTimeText: card.definition.hasStartTimeValue
+                        ? card.definition.timeText : nil),
+                scheduledStartAt: card.definition.scheduledStartDate(
+                    effectiveDay: card.occurrence.effectiveDay,
+                    boundary: boundary),
+                deadlineAt: card.definition.deadlineDate(
+                    effectiveDay: card.occurrence.effectiveDay,
+                    boundary: boundary),
+                isCandidate: card.occurrence.startedAt == nil)
+        }
+        let siteCandidates = sortedSites.map { item in
+            WatchEntryOrderingCandidate(
+                entry: WatchEntry(
+                    id: "site-\(item.id.uuidString)",
+                    kind: "site",
+                    title: item.title,
+                    memo: item.memo ?? "",
+                    tag: item.tagNames.first ?? "",
+                    startedAt: item.isStartedToday ? item.startedAt : nil,
+                    estimateMinutes: item.estimateMinutes,
+                    startTimeText: item.startTimeText),
+                scheduledStartAt: item.scheduledStart(
+                    on: logicalToday, boundary: boundary),
+                deadlineAt: nil,
+                isCandidate: !item.isStartedToday && item.hasStartTime)
+        }
+        let candidates = taskCandidates + siteCandidates
+        let entries: [WatchEntry]
+        if sortMode == "near" {
+            let settings = PomodoroStore.loadSettings()
+            entries = WatchEntryOrdering.nearOrdered(
+                candidates,
+                rangeMinutes: settings.remainingNearMinutes,
+                priority: settings.remainingNearPriority)
+        } else {
+            entries = candidates.map(\.entry)
+        }
         var dayRecords: [String: DayRecord] = [:]
         if let data = defaults.data(forKey: "pocketLink.dayRecords.v1"),
            let decoded = try? JSONDecoder().decode(
@@ -759,7 +785,7 @@ enum BackgroundWatchPublisher {
             generatedAt: Date(),
             scope: todayOnly ? "today" : "all",
             includeOptional: includeOptional,
-            entries: taskEntries + siteEntries,
+            entries: entries,
             pomodoro: WatchPomodoroSnapshot(
                 state: PomodoroStore.loadEffectiveState(),
                 settings: PomodoroStore.loadSettings()),
@@ -1123,7 +1149,9 @@ enum BackgroundHomeUpdater {
                     sortIndex: entries.count,
                     startedAt: offset == 0 && item.isStartedToday ? item.startedAt : nil,
                     estimateMinutes: item.estimateMinutes,
-                    startTimeText: item.startTimeText))
+                    startTimeText: item.startTimeText,
+                    scheduledStartAt: item.scheduledStart(
+                        on: logicalDay, boundary: boundary)))
             }
             days.append(PhoneWidgetDay(
                 logicalDay: logicalDay,

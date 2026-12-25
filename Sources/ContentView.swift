@@ -82,6 +82,15 @@ struct LinkItem: Identifiable, Codable, Equatable {
         guard let startHour, let startMinute else { return nil }
         return String(format: "%d:%02d", startHour, startMinute)
     }
+    /// The scheduled start moment on a logical day, for the
+    /// widget snapshot's time display and overdue colour.
+    func scheduledStart(on logicalDay: Date,
+                        boundary: DayBoundary) -> Date? {
+        guard let startHour, let startMinute else { return nil }
+        return boundary.notificationStart(
+            scheduledDay: logicalDay,
+            hour: startHour, minute: startMinute)
+    }
     var isStartedToday: Bool {
         startedAt.map { DayBoundary.isSameLogicalDay($0, Date()) } ?? false
     }
@@ -1569,6 +1578,58 @@ struct ContentView: View {
 
     private var visibleEntries: [VisibleEntry] {
         var entries = visibleTaskCards.map(VisibleEntry.task) + visibleItems.map(VisibleEntry.site)
+        if sortModeRaw == "near" {
+            // 直近順 mixes tasks and sites, using the same
+            // range/priority rule as the Live Activity and the
+            // widget. Started, done and skipped entries and
+            // sites without a start time are not candidates;
+            // they keep their current order behind the near
+            // entries (tasks first, then sites).
+            let settings = PomodoroStore.loadSettings()
+            let boundary = DayBoundary(
+                minutes: taskStore.dayBoundaryMinutes)
+            let logicalToday = boundary.logicalDate(for: Date())
+            func scheduledStartAt(_ entry: VisibleEntry) -> Date? {
+                switch entry {
+                case .task(let card):
+                    return card.definition.scheduledStartDate(
+                        effectiveDay: card.occurrence.effectiveDay,
+                        boundary: boundary)
+                case .site(let item):
+                    return item.scheduledStart(
+                        on: logicalToday, boundary: boundary)
+                }
+            }
+            func deadlineAt(_ entry: VisibleEntry) -> Date? {
+                switch entry {
+                case .task(let card):
+                    return card.definition.deadlineDate(
+                        effectiveDay: card.occurrence.effectiveDay,
+                        boundary: boundary)
+                case .site:
+                    return nil
+                }
+            }
+            entries = NearOrdering.ordered(
+                entries,
+                rangeMinutes: settings.remainingNearMinutes,
+                priority: settings.remainingNearPriority,
+                now: Date(),
+                isCandidate: { entry in
+                    switch entry {
+                    case .task(let card):
+                        return card.isPending
+                            && card.occurrence.startedAt == nil
+                    case .site(let item):
+                        return !item.isDoneToday
+                            && !item.isSkippedToday
+                            && !item.isStartedToday
+                            && item.hasStartTime
+                    }
+                },
+                scheduledStartAt: scheduledStartAt,
+                deadlineAt: deadlineAt)
+        }
         if hideDoneToday && !showHiddenToday {
             entries = entries.filter { !$0.isDone && !$0.isSkipped }
         } else if moveDoneToBottom {
@@ -2630,8 +2691,9 @@ struct ContentView: View {
     // MARK: - Apple Watch sync
 
     /// Remaining sites/tasks for the Watch, in the same order as the
-    /// iPhone list (tasks first, then sites in the current sort mode),
-    /// limited to the Apple Watch settings scope.
+    /// iPhone list (tasks first, then sites in the current sort mode;
+    /// 直近順 mixes tasks and sites), limited to the Apple Watch
+    /// settings scope.
     private var watchSnapshot: WatchSnapshot {
         let todayOnly = watchScopeRaw == "today"
         let sitePool: [LinkItem]
@@ -2670,30 +2732,60 @@ struct ContentView: View {
             sortedSites = remainingSites.sorted { (order[$0.id] ?? 0) < (order[$1.id] ?? 0) }
         }
         let taskPool = todayOnly ? badgeTargetTaskCards : taskStore.visibleCards()
-        let taskEntries = taskPool.filter(\.isPending).map { card in
-            WatchEntry(id: "task-\(card.id.uuidString)",
-                       kind: "task",
-                       title: card.definition.text,
-                       memo: card.displayMemo,
-                       tag: card.definition.tag,
-                       startedAt: card.occurrence.startedAt,
-                       estimateMinutes: card.definition.estimateMinutes,
-                       startTimeText: card.definition.hasStartTimeValue ? card.definition.timeText : nil)
+        let boundary = DayBoundary(
+            minutes: taskStore.dayBoundaryMinutes)
+        let logicalToday = boundary.logicalDate(for: Date())
+        let taskCandidates = taskPool.filter(\.isPending).map { card in
+            WatchEntryOrderingCandidate(
+                entry: WatchEntry(
+                    id: "task-\(card.id.uuidString)",
+                    kind: "task",
+                    title: card.definition.text,
+                    memo: card.displayMemo,
+                    tag: card.definition.tag,
+                    startedAt: card.occurrence.startedAt,
+                    estimateMinutes: card.definition.estimateMinutes,
+                    startTimeText: card.definition.hasStartTimeValue
+                        ? card.definition.timeText : nil),
+                scheduledStartAt: card.definition.scheduledStartDate(
+                    effectiveDay: card.occurrence.effectiveDay,
+                    boundary: boundary),
+                deadlineAt: card.definition.deadlineDate(
+                    effectiveDay: card.occurrence.effectiveDay,
+                    boundary: boundary),
+                isCandidate: card.occurrence.startedAt == nil)
         }
-        let siteEntries = sortedSites.map { item in
-            WatchEntry(id: "site-\(item.id.uuidString)",
-                       kind: "site",
-                       title: item.title,
-                       memo: item.memo ?? "",
-                       tag: item.tagNames.first ?? "",
-                       startedAt: item.isStartedToday ? item.startedAt : nil,
-                       estimateMinutes: item.estimateMinutes,
-                       startTimeText: item.startTimeText)
+        let siteCandidates = sortedSites.map { item in
+            WatchEntryOrderingCandidate(
+                entry: WatchEntry(
+                    id: "site-\(item.id.uuidString)",
+                    kind: "site",
+                    title: item.title,
+                    memo: item.memo ?? "",
+                    tag: item.tagNames.first ?? "",
+                    startedAt: item.isStartedToday ? item.startedAt : nil,
+                    estimateMinutes: item.estimateMinutes,
+                    startTimeText: item.startTimeText),
+                scheduledStartAt: item.scheduledStart(
+                    on: logicalToday, boundary: boundary),
+                deadlineAt: nil,
+                isCandidate: !item.isStartedToday && item.hasStartTime)
+        }
+        let candidates = taskCandidates + siteCandidates
+        let entries: [WatchEntry]
+        if sortModeRaw == "near" {
+            let settings = PomodoroStore.loadSettings()
+            entries = WatchEntryOrdering.nearOrdered(
+                candidates,
+                rangeMinutes: settings.remainingNearMinutes,
+                priority: settings.remainingNearPriority)
+        } else {
+            entries = candidates.map(\.entry)
         }
         return WatchSnapshot(generatedAt: Date(),
                              scope: todayOnly ? "today" : "all",
                              includeOptional: watchIncludeOptional,
-                             entries: taskEntries + siteEntries,
+                             entries: entries,
                              pomodoro: WatchPomodoroSnapshot(
                                  state: PomodoroStore.loadEffectiveState(),
                                  settings: PomodoroStore.loadSettings()),
@@ -2985,7 +3077,9 @@ struct ContentView: View {
                     sortIndex: entries.count,
                     startedAt: offset == 0 && item.isStartedToday ? item.startedAt : nil,
                     estimateMinutes: item.estimateMinutes,
-                    startTimeText: item.startTimeText))
+                    startTimeText: item.startTimeText,
+                    scheduledStartAt: item.scheduledStart(
+                        on: logicalDay, boundary: boundary)))
             }
 
             days.append(PhoneWidgetDay(
@@ -3545,16 +3639,18 @@ struct ContentView: View {
                 .effectiveWidgetDisplay.rawValue
         )
         PomodoroLiveActivityManager.syncCurrent(displayContext: liveActivityContext)
+        let remaining = StartedEntryLiveActivityActionHandler.remainingSummary(
+            linkStore: store,
+            taskStore: taskStore
+        )
         StartedEntryLiveActivityManager.sync(
             items: StartedEntryLiveActivityActionHandler.startedItems(
                 linkStore: store,
                 taskStore: taskStore
             ),
+            totalCount: remaining.count,
             enabled: PomodoroStore.loadSettings().effectiveStartedEntryLiveActivityEnabled,
             displayContext: liveActivityContext
-        )
-        let remaining = StartedEntryLiveActivityActionHandler.remainingSummary(
-            taskStore: taskStore
         )
         RemainingLiveActivityManager.sync(
             remainingCount: remaining.count,
@@ -3564,7 +3660,7 @@ struct ContentView: View {
             nextTag: remaining.nextTag,
             nearCount: remaining.nearCount,
             selectionMode: remaining.mode,
-            enabled: PomodoroStore.loadSettings().showsRemainingLiveActivity(remainingCount: remaining.count),
+            enabled: PomodoroStore.loadSettings().showsRemainingLiveActivity(remainingCount: remaining.poolCount),
             // Stale at the next logical day, or sooner when a
             // task enters the near range / passes its start or
             // deadline; the next existing sync recomputes.
@@ -3902,6 +3998,7 @@ struct ContentView: View {
                 Text("最終確認が古い順").tag("oldestChecked")
                 Text("名前順").tag("name")
                 Text("追加日順").tag("added")
+                Text("直近順").tag("near")
             }
             .tint(.primary)
             Picker("サイトの文字サイズ", selection: $globalPageZoom) {
@@ -3920,7 +4017,7 @@ struct ContentView: View {
             .tint(.primary)
             .pickerStyle(.menu)
             OverdueColorPicker(selection: listOverdueColorBinding)
-            Text("開始時刻や期限を過ぎたとき、一覧の再生・一時停止アイコンの色です。Dynamic Islandの超過の色とは別に設定できます。")
+            Text("開始時刻や期限を過ぎたとき、一覧の再生・一時停止アイコンの色です。ロック画面・Dynamic Island・ウィジェットの超過の色とは別に設定できます。")
                 .font(.caption)
                 .foregroundStyle(.secondary)
             Toggle("一言を表示", isOn: $showPhrase)
@@ -4566,7 +4663,9 @@ struct ContentView: View {
     private var uncheckedTodayItems: [LinkItem] {
         store.items.filter {
             $0.isArchived != true && !$0.isUpdateExcludedSite &&
-            !($0.lastCheckedAt.map { Calendar.current.isDateInToday($0) } ?? false)
+            !($0.lastCheckedAt.map {
+                DayBoundary.isSameLogicalDay($0, Date())
+            } ?? false)
         }
     }
 
@@ -5595,6 +5694,7 @@ struct ContentView: View {
                     Text("最終確認が古い順").tag("oldestChecked")
                     Text("名前順").tag("name")
                     Text("追加日順").tag("added")
+                    Text("直近順").tag("near")
                 }
                 .tint(.primary)
             } label: {
@@ -7952,7 +8052,9 @@ struct ContentView: View {
         browserSession.refreshWiFiJudgement()
         let eligible = store.items.filter { item in
             guard item.isArchived != true, !item.isUpdateExcludedSite,
-                  !(item.lastCheckedAt.map { Calendar.current.isDateInToday($0) } ?? false) else { return false }
+                  !(item.lastCheckedAt.map {
+                      DayBoundary.isSameLogicalDay($0, Date())
+                  } ?? false) else { return false }
             let timing = item.checkTiming.flatMap(CheckTiming.init(rawValue:)) ?? globalCheckTiming
             return timing == .always || timing == .wifiOnly
         }
@@ -8414,6 +8516,7 @@ extension URL: @retroactive Identifiable { public var id: String { absoluteStrin
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("7.14", ["Live Activityと一覧の表示を見直しました。"]),
         ("7.13", ["Live ActivityとDynamic Islandの設定を見直しました。"]),
         ("7.12", ["一覧とLive Activityの表示を見直しました。"]),
         ("7.11", ["Dynamic Islandの表示と設定を見直しました。"]),
@@ -10127,7 +10230,7 @@ struct LinkIcon: View {
 
 func isStale(_ date: Date?) -> Bool {
     guard let date else { return true }
-    return !Calendar.current.isDateInToday(date)
+    return !DayBoundary.isSameLogicalDay(date, Date())
 }
 
 func lastCheckedText(_ date: Date?) -> String {
@@ -10142,9 +10245,12 @@ func lastCheckedText(_ date: Date?) -> String {
 func lastOpenedText(_ date: Date?) -> String {
     guard let date else { return "未開封" }
     let calendar = Calendar.current
-    if calendar.isDateInToday(date) { return "今日開いた" }
-    if calendar.isDateInYesterday(date) { return "昨日開いた" }
-    let days = calendar.dateComponents([.day], from: calendar.startOfDay(for: date), to: calendar.startOfDay(for: Date())).day ?? 0
+    let logicalDay = DayBoundary.logicalDate(for: date)
+    let logicalToday = DayBoundary.logicalDate(for: Date())
+    let days = calendar.dateComponents(
+        [.day], from: logicalDay, to: logicalToday).day ?? 0
+    if days == 0 { return "今日開いた" }
+    if days == 1 { return "昨日開いた" }
     if days > 0 && days < 30 { return "\(days)日前に開いた" }
     return date.formatted(date: .abbreviated, time: .omitted) + "に開いた"
 }

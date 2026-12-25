@@ -330,9 +330,8 @@ struct HelloWidgetActionIntent: AppIntent {
 }
 
 /// Keeps the remaining-task Live Activity in step with widget
-/// actions, using the shared snapshot selection (every pending,
-/// not-yet-started task in the snapshot minus the ones already
-/// acted on; sites are excluded).
+/// actions, using the shared snapshot selection (waiting tasks
+/// and start-timed sites minus the ones already acted on).
 private func syncRemainingLiveActivity(now: Date) async {
     if let (selection, staleDate) =
         RemainingLiveActivitySelection.fromSnapshot(now: now) {
@@ -346,7 +345,7 @@ private func syncRemainingLiveActivity(now: Date) async {
             selectionMode: selection.mode,
             enabled: PomodoroStore.loadSettings()
                 .showsRemainingLiveActivity(
-                    remainingCount: selection.totalCount),
+                    remainingCount: selection.poolCount),
             staleDate: staleDate
         )
     }
@@ -459,7 +458,33 @@ struct HelloWidgetProvider: AppIntentTimelineProvider {
         // Feedback rows disappear (and the next row slides up)
         // when their ten seconds run out.
         dates += PhoneWidgetStore.loadFeedbacks().map(\.expiresAt).filter { $0 > now }
-        let entries = Array(Set(dates)).sorted().map {
+        // Rows take the 超過の色 once their start time or
+        // deadline passes, started rows once their estimate
+        // passes, and 直近 order changes when an entry enters
+        // the near range, even if the app is not opened.
+        if let day = snapshot?.day(for: now) {
+            let settings = PomodoroStore.loadSettings()
+            let range = TimeInterval(
+                min(max(settings.remainingNearMinutes, 1), 1440) * 60)
+            dates += day.entries.flatMap { entry -> [Date] in
+                var moments = [entry.scheduledStartAt, entry.deadlineAt]
+                    .compactMap { $0 }
+                if settings.remainingTaskSelectionMode == .near {
+                    moments += moments.map { $0.addingTimeInterval(-range) }
+                }
+                if let estimateEnd = entry.estimateEndsAt(
+                    startedAt: entry.startedAt
+                        ?? PhoneWidgetStore.startedAt(
+                            entryID: entry.id,
+                            logicalDay: day.logicalDay)) {
+                    moments.append(estimateEnd)
+                }
+                return moments
+            }.filter { $0 > now }
+        }
+        // Cap the timeline: near-entry and estimate moments
+        // added above can otherwise multiply the entry count.
+        let entries = Array(Set(dates)).sorted().prefix(64).map {
             HelloWidgetEntry(date: $0, snapshot: snapshot, configuration: configuration)
         }
         return Timeline(entries: entries, policy: .after(max(refresh, now.addingTimeInterval(900))))
@@ -535,7 +560,7 @@ private func visibleEntries(entry: HelloWidgetEntry, config: ResolvedWidgetConfi
         matchesConfig(item, config: config)
             && !PhoneWidgetStore.isActed(entryID: item.id, logicalDay: day.logicalDay)
     }
-    return (day, filtered)
+    return (day, nearOrdered(filtered, day: day, at: entry.date))
 }
 
 /// One home-screen row: a normal entry, or the feedback message
@@ -580,7 +605,35 @@ private func homeRows(entry: HelloWidgetEntry, config: ResolvedWidgetConfig) -> 
         let index = min(max(restored.entry.sortIndex, 0), rows.count)
         rows.insert(HomeRow(entry: restored.entry, feedback: nil), at: index)
     }
+    let orderedIDs = nearOrdered(
+        rows.map(\.entry), day: day, at: entry.date).map(\.id)
+    let order = Dictionary(
+        uniqueKeysWithValues: orderedIDs.enumerated().map { ($1, $0) })
+    rows.sort {
+        (order[$0.entry.id] ?? 0) < (order[$1.entry.id] ?? 0)
+    }
     return (day, rows)
+}
+
+/// 直近 order inside the widget's own tag/scope filter, using
+/// the same rule as the remaining Live Activity. In 上から1件
+/// mode, and when nothing is near, the list order is kept.
+private func nearOrdered(
+    _ entries: [PhoneWidgetEntry], day: PhoneWidgetDay, at date: Date
+) -> [PhoneWidgetEntry] {
+    let settings = PomodoroStore.loadSettings()
+    guard settings.remainingTaskSelectionMode == .near else {
+        return entries
+    }
+    return entries.nearOrdered(
+        isStarted: { item in
+            item.startedAt != nil
+                || PhoneWidgetStore.startedAt(
+                    entryID: item.id, logicalDay: day.logicalDay) != nil
+        },
+        rangeMinutes: settings.remainingNearMinutes,
+        priority: settings.remainingNearPriority,
+        now: date)
 }
 
 // MARK: - Views
@@ -889,10 +942,29 @@ struct HelloWidgetView: View {
             // buttons stay outside the link.
             destinationLink(url: taskDestinationURL(entryID: item.id)) {
                 VStack(alignment: .leading, spacing: 1) {
-                    Text(item.title)
-                        .font(.headline.weight(.semibold))
-                        .foregroundStyle(rowTextColor)
-                        .lineLimit(1)
+                    HStack(spacing: 5) {
+                        Text(item.title)
+                            .font(.headline.weight(.semibold))
+                            .foregroundStyle(
+                                overdueTextColor(
+                                    item: item,
+                                    started: isStarted(item: item, day: day))
+                                    ?? rowTextColor)
+                            .lineLimit(1)
+                        if let timeText = startTimeText(
+                            item: item,
+                            started: isStarted(item: item, day: day)) {
+                            Text(timeText)
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(
+                                    overdueTextColor(
+                                        item: item,
+                                        started: isStarted(item: item, day: day))
+                                        ?? secondaryTextColor(rowTextColor.opacity(0.85)))
+                                .lineLimit(1)
+                                .fixedSize()
+                        }
+                    }
                     if !item.memo.isEmpty {
                         Text(item.memo)
                             .font(.caption)
@@ -948,6 +1020,46 @@ struct HelloWidgetView: View {
         if item.startedAt != nil { return true }
         guard let day else { return false }
         return PhoneWidgetStore.startedAt(entryID: item.id, logicalDay: day.logicalDay) != nil
+    }
+
+    /// Per-kind widget settings from the common settings sets:
+    /// 時刻を表示 and 超過の色, read from the shared settings
+    /// so a change in the app reaches the widget on reload.
+    private var kindSettings: PomodoroSettings {
+        PomodoroStore.loadSettings()
+    }
+
+    private func widgetShowsTime(started: Bool) -> Bool {
+        started ? kindSettings.startedWidgetShowsTime
+            : kindSettings.remainingWidgetShowsTime
+    }
+
+    /// The chosen 超過の色 for an overdue row's name/time text,
+    /// or nil to keep the usual colour.
+    private func overdueTextColor(
+        item: PhoneWidgetEntry, started: Bool
+    ) -> Color? {
+        let startedAt = started
+            ? item.startedAt ?? PhoneWidgetStore.loadSnapshot()
+                .flatMap { $0.day(for: entry.date) }
+                .flatMap {
+                    PhoneWidgetStore.startedAt(
+                        entryID: item.id, logicalDay: $0.logicalDay)
+                }
+            : nil
+        guard item.isOverdue(startedAt: startedAt, now: entry.date)
+        else { return nil }
+        let color = started ? kindSettings.startedOverdueColor
+            : kindSettings.remainingOverdueColor
+        guard let hex = color.hex else { return nil }
+        return Color(hex: hex)
+    }
+
+    private func startTimeText(
+        item: PhoneWidgetEntry, started: Bool
+    ) -> String? {
+        guard widgetShowsTime(started: started) else { return nil }
+        return item.startTimeDisplayText(on: entry.date)
     }
 
     private func actionButton(item: PhoneWidgetEntry, day: PhoneWidgetDay, action: String) -> some View {
@@ -1028,11 +1140,31 @@ struct HelloWidgetView: View {
                         .font(.subheadline.weight(.bold))
                     destinationLink(
                         url: taskDestinationURL(entryID: entries[0].id)) {
-                        Text(entries[0].title)
-                            .font(.headline.weight(.semibold))
-                            .lineLimit(1)
-                            .minimumScaleFactor(0.8)
-                            .contentShape(Rectangle())
+                        HStack(spacing: 5) {
+                            Text(entries[0].title)
+                                .font(.headline.weight(.semibold))
+                                .foregroundStyle(
+                                    overdueTextColor(
+                                        item: entries[0],
+                                        started: isStarted(item: entries[0], day: day))
+                                        ?? Color.primary)
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.8)
+                            if let timeText = startTimeText(
+                                item: entries[0],
+                                started: isStarted(item: entries[0], day: day)) {
+                                Text(timeText)
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(
+                                        overdueTextColor(
+                                            item: entries[0],
+                                            started: isStarted(item: entries[0], day: day))
+                                            ?? Color.secondary)
+                                    .lineLimit(1)
+                                    .fixedSize()
+                            }
+                        }
+                        .contentShape(Rectangle())
                     }
                     Spacer(minLength: 4)
                     Text("\(config.tag) 残り\(entries.count)件")
@@ -2545,7 +2677,8 @@ struct StartedEntryLiveActivity: Widget {
                 // A started task opens its task screen; a started
                 // site has no direct destination.
                 .widgetURL(taskDestinationURL(
-                    entryID: context.attributes.entryID))
+                    entryID: context.state.selectedEntryID
+                        ?? context.attributes.entryID))
         } dynamicIsland: { context in
             let pieces = StartedEntryDynamicIslandPieces(
                 state: context.state,
@@ -2553,7 +2686,8 @@ struct StartedEntryLiveActivity: Widget {
                 kind: context.attributes.kind,
                 isStale: context.isStale)
             let url = taskDestinationURL(
-                entryID: context.attributes.entryID)
+                entryID: context.state.selectedEntryID
+                    ?? context.attributes.entryID)
             return DynamicIsland {
                 DynamicIslandExpandedRegion(.leading) {
                     destinationLink(url: url) { pieces.expandedLeading }
