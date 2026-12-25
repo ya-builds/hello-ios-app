@@ -548,6 +548,13 @@ struct PomodoroDynamicIslandPieces {
                                     interactive: interactive)
     }
 
+    /// 残り時間だけ shows nothing on the left; the widget
+    /// must not wrap that empty side in a link, or the island
+    /// keeps a blank region for it.
+    var compactLeadingIsEmpty: Bool {
+        state.dynamicIslandDisplay == .timeOnly
+    }
+
     @ViewBuilder
     var compactLeading: some View {
         switch state.dynamicIslandDisplay {
@@ -857,6 +864,13 @@ struct StartedEntryDynamicIslandPieces {
         overdueColor ?? Color(hex: state.accentHex)
     }
 
+    /// All left-side items off is the なし state; the widget
+    /// must not wrap that empty side in a link, or the island
+    /// keeps a blank region for it.
+    var compactLeadingIsEmpty: Bool {
+        state.leadingItems.isEmpty
+    }
+
     @ViewBuilder
     var compactLeading: some View {
         // Combinable left-side items in icon, character, name
@@ -1026,6 +1040,15 @@ struct RemainingLiveActivityTaskRows: View {
     /// overflowed and the third row was dropped. Rows scale down
     /// together so the chosen row count always fits.
     var heightBudget: CGFloat? = nil
+    /// Expanded Dynamic Island metrics. The expanded island is
+    /// at most 160pt tall in total, and the header row around
+    /// the camera plus the Pomodoro button leave only about
+    /// 106pt for the bottom region; standard rows scaled into
+    /// that would shrink the title to about 8pt. Compact rows
+    /// (13pt title, 24pt row) fit three rows plus the button
+    /// at full size instead. The Lock Screen keeps the standard
+    /// metrics and its chosen sizes.
+    var compactRows: Bool = false
 
     private var shownTasks: [RemainingLiveActivityTask] {
         rowLimit.map { Array(state.displayTasks.prefix($0)) }
@@ -1033,22 +1056,25 @@ struct RemainingLiveActivityTaskRows: View {
     }
 
     private var baseTitleFontSize: CGFloat {
+        if compactRows { return 13 }
         switch textSize {
         case .small: return 13
         case .standard: return 15
-        case .large: return 18
+        case .large: return 20
         }
     }
 
     private var baseCaptionFontSize: CGFloat {
+        if compactRows { return 10.5 }
         switch textSize {
         case .small: return 11
         case .standard: return 12
-        case .large: return 14
+        case .large: return 16
         }
     }
 
     private var baseButtonWidth: CGFloat {
+        if compactRows { return 32 }
         switch buttonSize {
         case .small: return 34
         case .standard: return 40
@@ -1057,6 +1083,7 @@ struct RemainingLiveActivityTaskRows: View {
     }
 
     private var baseButtonHeight: CGFloat {
+        if compactRows { return 22 }
         switch buttonSize {
         case .small: return 28
         case .standard: return 32
@@ -1065,6 +1092,7 @@ struct RemainingLiveActivityTaskRows: View {
     }
 
     private var baseButtonIconSize: CGFloat {
+        if compactRows { return 12 }
         switch buttonSize {
         case .small: return 14
         case .standard: return 17
@@ -1073,10 +1101,14 @@ struct RemainingLiveActivityTaskRows: View {
     }
 
     private var baseRowHeight: CGFloat {
-        max(baseButtonHeight + 2, baseTitleFontSize + 14)
+        compactRows
+            ? 24
+            : max(baseButtonHeight + 2, baseTitleFontSize + 14)
     }
 
-    private var rowSpacing: CGFloat { 4 * scale }
+    private var baseRowSpacing: CGFloat { compactRows ? 2 : 4 }
+
+    private var rowSpacing: CGFloat { baseRowSpacing * scale }
 
     /// 1 unless the rows would overflow the Lock Screen height
     /// budget, in which case everything shrinks in proportion
@@ -1084,7 +1116,7 @@ struct RemainingLiveActivityTaskRows: View {
     private var scale: CGFloat {
         guard let heightBudget, !shownTasks.isEmpty else { return 1 }
         let needed = baseRowHeight * CGFloat(shownTasks.count)
-            + 4 * CGFloat(shownTasks.count - 1)
+            + baseRowSpacing * CGFloat(shownTasks.count - 1)
         guard needed > heightBudget else { return 1 }
         return max(0.45, heightBudget / needed)
     }
@@ -1218,6 +1250,10 @@ struct RemainingLiveActivityPomodoroButton: View {
     /// Island passes a shorter one so three task rows plus this
     /// button fit its height.
     var fullButtonHeight: CGFloat = 36
+    /// Label size for the full button; nil keeps the headline
+    /// size. The expanded island passes a smaller one to match
+    /// its shorter button.
+    var fullButtonFontSize: CGFloat? = nil
     /// Preview override; nil reads the real Pomodoro state.
     var previewShowsButton: Bool? = nil
 
@@ -1259,6 +1295,7 @@ struct RemainingLiveActivityPomodoroButton: View {
                     title: nextAction.title, icon: nextAction.icon,
                     inkHex: state.inkHex, interactive: interactive,
                     height: fullButtonHeight,
+                    fontSize: fullButtonFontSize,
                     action: .pomodoro(nextAction.action))
             }
         }
@@ -1413,11 +1450,14 @@ struct RemainingDynamicIslandPieces {
 
     @ViewBuilder
     var expandedLeading: some View {
+        // Kept within the camera row's height (about 37pt) so
+        // the header does not eat into the bottom region: the
+        // expanded island is at most 160pt tall in total.
         if state.showsCharacter {
             WidgetCharacterFace(
                 characterID: state.characterID,
                 sleeping: state.remainingCount == 0,
-                size: 40,
+                size: 32,
                 accent: Color(hex: state.accentHex)
             )
         } else {
@@ -1428,7 +1468,7 @@ struct RemainingDynamicIslandPieces {
 
     var expandedCenter: some View {
         Text(state.headerText)
-            .font(.title3.weight(.semibold))
+            .font(.headline.weight(.semibold))
             .lineLimit(1)
     }
 
@@ -1445,21 +1485,26 @@ struct RemainingDynamicIslandPieces {
     }
 
     var expandedBottom: some View {
-        // Same height-budget shrinking as the Lock Screen rows:
-        // at standard size three rows (about 110pt) plus the
-        // Pomodoro button overflowed the expanded island and the
-        // third row was cut off. The rows scale down together
-        // into the budget and the button is a little shorter, so
-        // all three rows and the button fit. The Lock Screen
-        // layout is unchanged.
-        VStack(spacing: 6) {
+        // The expanded island is at most 160pt tall in total.
+        // The header row around the camera takes about 37pt and
+        // the system insets and region spacing about 14pt, which
+        // leaves about 109pt here. The previous layout asked for
+        // 82 (rows) + 6 (spacing) + 30 (button) = 118pt, so the
+        // Pomodoro button fell outside and never showed. Compact
+        // rows are 24pt with 2pt spacing: 3 rows = 76pt, plus
+        // 4pt spacing and a 26pt button = 106pt, which fits
+        // with the 13pt title unscaled. The Lock Screen layout
+        // is unchanged.
+        VStack(spacing: 4) {
             RemainingLiveActivityTaskRows(state: state, skipForeground: .white,
                                           interactive: interactive,
                                           rowLimit: 3,
-                                          heightBudget: 82)
+                                          heightBudget: 76,
+                                          compactRows: true)
             RemainingLiveActivityPomodoroButton(
                 state: state, interactive: interactive,
-                fullButtonHeight: 30,
+                fullButtonHeight: 26,
+                fullButtonFontSize: 14,
                 previewShowsButton: previewShowsPomodoroButton)
         }
     }
@@ -1480,6 +1525,13 @@ struct RemainingDynamicIslandPieces {
         return AnyView(Image(systemName: "pawprint.fill")
             .font(.subheadline.weight(.bold))
             .foregroundStyle(itemColor))
+    }
+
+    /// All left-side items off is the なし state; the widget
+    /// must not wrap that empty side in a link, or the island
+    /// keeps a blank region for it.
+    var compactLeadingIsEmpty: Bool {
+        state.leadingItems.isEmpty
     }
 
     @ViewBuilder
