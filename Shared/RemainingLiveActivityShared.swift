@@ -12,6 +12,161 @@ struct RemainingLiveActivityTask: Codable, Hashable, Identifiable {
     var title: String
     var tag: String
     var startedAt: Date? = nil
+    /// Scheduled start moment for this occurrence, when a start
+    /// time is set. Optional so activities started by an older
+    /// version decode; absent means no start time is shown.
+    var scheduledStartAt: Date? = nil
+    /// Deadline moment for this occurrence, when a deadline is
+    /// set. Optional for the same reason.
+    var deadlineAt: Date? = nil
+
+    /// Past its start time or its deadline (either one).
+    func isOverdue(now: Date = Date()) -> Bool {
+        (scheduledStartAt.map { $0 <= now } ?? false)
+            || (deadlineAt.map { $0 <= now } ?? false)
+    }
+}
+
+/// The result of choosing which incomplete tasks the remaining
+/// Live Activity shows. `totalCount` is every incomplete task
+/// that is not started (started ones have their own activity);
+/// `nearCount` is only set in near mode.
+struct RemainingLiveActivitySelection {
+    var displayTasks: [RemainingLiveActivityTask]
+    var totalCount: Int
+    var nearCount: Int?
+    var mode: RemainingTaskSelectionMode
+    /// Earliest future moment at which the selection or an
+    /// overdue badge could change (a task entering the near
+    /// range, or a start/deadline passing). Used as the
+    /// activity stale date; nothing polls for it.
+    var nextChangeAt: Date?
+
+    var nextTitle: String { displayTasks.first?.title ?? "" }
+    var nextTitles: [String] { displayTasks.map(\.title) }
+    var nextTag: String { displayTasks.first?.tag ?? "" }
+
+    /// Chooses from the pool of incomplete, not-yet-started tasks
+    /// in list order. Started tasks are filtered out here as well
+    /// so no caller can accidentally include them.
+    static func select(
+        pool: [RemainingLiveActivityTask],
+        settings: PomodoroSettings,
+        now: Date = Date()
+    ) -> RemainingLiveActivitySelection {
+        let pool = pool.filter { $0.startedAt == nil }
+        let range = TimeInterval(
+            min(max(settings.remainingNearMinutes, 1), 1440) * 60)
+        var changeCandidates: [Date] = []
+        for task in pool {
+            for time in [task.scheduledStartAt, task.deadlineAt]
+                .compactMap({ $0 }) {
+                if time > now {
+                    changeCandidates.append(time)
+                }
+                let entersNear = time.addingTimeInterval(-range)
+                if entersNear > now {
+                    changeCandidates.append(entersNear)
+                }
+            }
+        }
+        let nextChangeAt = changeCandidates.min()
+        guard settings.remainingTaskSelectionMode == .near else {
+            return RemainingLiveActivitySelection(
+                displayTasks: Array(pool.prefix(3)),
+                totalCount: pool.count,
+                nearCount: nil,
+                mode: .first,
+                nextChangeAt: nextChangeAt)
+        }
+        let horizon = now.addingTimeInterval(range)
+        let near = pool.enumerated().filter { _, task in
+            [task.scheduledStartAt, task.deadlineAt]
+                .compactMap { $0 }
+                .contains { $0 <= horizon }
+        }
+        let priorityIsStart =
+            settings.remainingNearPriority == .startTime
+        func priorityTime(_ task: RemainingLiveActivityTask) -> Date? {
+            priorityIsStart ? task.scheduledStartAt : task.deadlineAt
+        }
+        func otherTime(_ task: RemainingLiveActivityTask) -> Date? {
+            priorityIsStart ? task.deadlineAt : task.scheduledStartAt
+        }
+        let orderedNear = near.sorted { lhs, rhs in
+            switch (priorityTime(lhs.element), priorityTime(rhs.element)) {
+            case let (left?, right?):
+                if left != right { return left < right }
+            case (_?, nil):
+                return true
+            case (nil, _?):
+                return false
+            case (nil, nil):
+                let left = otherTime(lhs.element) ?? .distantFuture
+                let right = otherTime(rhs.element) ?? .distantFuture
+                if left != right { return left < right }
+            }
+            return lhs.offset < rhs.offset
+        }.map(\.element)
+        let displayTasks: [RemainingLiveActivityTask]
+        if !orderedNear.isEmpty {
+            displayTasks = Array(orderedNear.prefix(3))
+        } else if settings.remainingNearFallbackToFirst {
+            displayTasks = Array(pool.prefix(3))
+        } else {
+            displayTasks = []
+        }
+        return RemainingLiveActivitySelection(
+            displayTasks: displayTasks,
+            totalCount: pool.count,
+            nearCount: orderedNear.count,
+            mode: .near,
+            nextChangeAt: nextChangeAt)
+    }
+
+    /// Selection from the widget snapshot, for the extension-side
+    /// fallbacks (widget buttons and the Live Activity intent).
+    /// Acted-on tasks drop out, except a pending pause, which
+    /// becomes an incomplete task again once the app applies it;
+    /// started tasks drop out because they have their own
+    /// activity. Returns nil when there is no snapshot day.
+    static func fromSnapshot(
+        now: Date = Date()
+    ) -> (selection: RemainingLiveActivitySelection, staleDate: Date?)? {
+        guard let snapshot = PhoneWidgetStore.loadSnapshot(),
+              let day = snapshot.day(for: now) else { return nil }
+        let pausedTaskIDs = Set(PhoneWidgetStore.loadPendingActions()
+            .filter { $0.action == "pause" && $0.entryID.hasPrefix("task-") }
+            .map(\.entryID))
+        let pool = day.entries.compactMap { entry
+            -> RemainingLiveActivityTask? in
+            guard entry.kind == "task" else { return nil }
+            let isPaused = pausedTaskIDs.contains(entry.id)
+            guard !PhoneWidgetStore.isActed(
+                entryID: entry.id, logicalDay: day.logicalDay)
+                || isPaused else { return nil }
+            let startedAt = isPaused ? nil
+                : entry.startedAt
+                    ?? PhoneWidgetStore.startedAt(
+                        entryID: entry.id, logicalDay: day.logicalDay)
+            guard startedAt == nil else { return nil }
+            return RemainingLiveActivityTask(
+                id: entry.id,
+                title: entry.title,
+                tag: entry.tags.first ?? "",
+                startedAt: nil,
+                scheduledStartAt: entry.scheduledStartAt,
+                deadlineAt: entry.deadlineAt)
+        }
+        let selection = select(
+            pool: pool,
+            settings: PomodoroStore.loadSettings(),
+            now: now)
+        let dayStale = snapshot.days.first { $0.validFrom > now }?.validFrom
+        let staleDate = [dayStale, selection.nextChangeAt]
+            .compactMap { $0 }.min()
+        return (selection, staleDate)
+    }
 }
 
 /// Always-on (while enabled) Live Activity for all incomplete
@@ -49,6 +204,18 @@ struct RemainingLiveActivityAttributes: ActivityAttributes {
         /// following the widget setting. Optional so activities
         /// started by an older version decode; absent means show.
         var appLockDisplayRaw: String? = nil
+        /// Near-task count in near mode. Optional so activities
+        /// started by an older version decode; absent (with the
+        /// mode below) means the top-of-list display.
+        var nearCount: Int? = nil
+        var selectionModeRaw: String? = nil
+
+        var selectionMode: RemainingTaskSelectionMode {
+            RemainingTaskSelectionMode(rawValue: selectionModeRaw ?? "")
+                ?? .first
+        }
+
+        var isNearMode: Bool { selectionMode == .near && nearCount != nil }
 
         var appLockDisplay: AppLockWidgetDisplay {
             AppLockWidgetDisplay(rawValue: appLockDisplayRaw ?? "") ?? .show
@@ -101,6 +268,8 @@ actor RemainingLiveActivityManager {
         nextTitles: [String] = [],
         nextTasks: [RemainingLiveActivityTask] = [],
         nextTag: String = "",
+        nearCount: Int? = nil,
+        selectionMode: RemainingTaskSelectionMode = .first,
         enabled: Bool,
         staleDate: Date? = nil,
         displayContext: PomodoroLiveActivityDisplayContext? = nil
@@ -112,6 +281,8 @@ actor RemainingLiveActivityManager {
                 nextTitles: nextTitles,
                 nextTasks: nextTasks,
                 nextTag: nextTag,
+                nearCount: nearCount,
+                selectionMode: selectionMode,
                 enabled: enabled,
                 staleDate: staleDate,
                 displayContext: displayContext
@@ -125,6 +296,8 @@ actor RemainingLiveActivityManager {
         nextTitles: [String] = [],
         nextTasks: [RemainingLiveActivityTask] = [],
         nextTag: String = "",
+        nearCount: Int? = nil,
+        selectionMode: RemainingTaskSelectionMode = .first,
         enabled: Bool,
         staleDate: Date? = nil,
         displayContext: PomodoroLiveActivityDisplayContext? = nil
@@ -135,6 +308,8 @@ actor RemainingLiveActivityManager {
             nextTitles: nextTitles,
             nextTasks: nextTasks,
             nextTag: nextTag,
+            nearCount: nearCount,
+            selectionMode: selectionMode,
             enabled: enabled,
             staleDate: staleDate,
             displayContext: displayContext
@@ -147,6 +322,8 @@ actor RemainingLiveActivityManager {
         nextTitles: [String],
         nextTasks: [RemainingLiveActivityTask],
         nextTag: String,
+        nearCount: Int?,
+        selectionMode: RemainingTaskSelectionMode,
         enabled: Bool,
         staleDate: Date?,
         displayContext: PomodoroLiveActivityDisplayContext?
@@ -158,6 +335,8 @@ actor RemainingLiveActivityManager {
             nextTitles: nextTitles,
             nextTasks: nextTasks,
             nextTag: nextTag,
+            nearCount: nearCount,
+            selectionMode: selectionMode,
             enabled: enabled,
             staleDate: staleDate,
             displayContext: displayContext
@@ -171,6 +350,8 @@ actor RemainingLiveActivityManager {
         nextTitles: [String],
         nextTasks: [RemainingLiveActivityTask],
         nextTag: String,
+        nearCount: Int?,
+        selectionMode: RemainingTaskSelectionMode,
         enabled: Bool,
         staleDate: Date?,
         displayContext: PomodoroLiveActivityDisplayContext?
@@ -199,7 +380,9 @@ actor RemainingLiveActivityManager {
                 id: $0.id,
                 title: String($0.title.prefix(160)),
                 tag: String($0.tag.prefix(60)),
-                startedAt: $0.startedAt
+                startedAt: $0.startedAt,
+                scheduledStartAt: $0.scheduledStartAt,
+                deadlineAt: $0.deadlineAt
             )
         }
         let normalizedTitles = normalizedTasks.isEmpty
@@ -227,7 +410,10 @@ actor RemainingLiveActivityManager {
             showsTaskNames: settings.liveActivityShowsTaskNames
                 && AppLockStore.surfaceConfig().effectiveWidgetDisplay == .show,
             appLockDisplayRaw: AppLockStore.surfaceConfig()
-                .effectiveWidgetDisplay.rawValue
+                .effectiveWidgetDisplay.rawValue,
+            nearCount: selectionMode == .near
+                ? max(0, nearCount ?? 0) : nil,
+            selectionModeRaw: selectionMode.rawValue
         )
         let relevanceScore = LiveActivityDynamicIslandPriority
             .remainingScore(mode: settings.dynamicIslandPriorityMode)
@@ -343,37 +529,20 @@ struct RemainingTaskLiveActivityIntent: LiveActivityIntent {
         } else if action == "done" || action == "skip" || action == "pause" {
             await StartedEntryLiveActivityManager.shared.end(entryID: entryID)
         }
-        if let snapshot, let day {
-            let pausedTaskIDs = Set(PhoneWidgetStore.loadPendingActions()
-                .filter { $0.action == "pause" && $0.entryID.hasPrefix("task-") }
-                .map(\.entryID))
-            let orderedRemaining = day.entries.filter {
-                $0.kind == "task"
-                    && (!PhoneWidgetStore.isActed(entryID: $0.id, logicalDay: day.logicalDay)
-                        || pausedTaskIDs.contains($0.id))
-            }
+        if let (selection, staleDate) =
+            RemainingLiveActivitySelection.fromSnapshot(now: now) {
             await RemainingLiveActivityManager.syncAndWait(
-                remainingCount: orderedRemaining.count,
-                nextTitle: orderedRemaining.first?.title ?? "",
-                nextTitles: orderedRemaining.prefix(3).map(\.title),
-                nextTasks: orderedRemaining.prefix(3).map { entry in
-                    RemainingLiveActivityTask(
-                        id: entry.id,
-                        title: entry.title,
-                        tag: entry.tags.first ?? "",
-                        startedAt: pausedTaskIDs.contains(entry.id)
-                            ? nil
-                            : entry.startedAt
-                                ?? PhoneWidgetStore.startedAt(
-                                    entryID: entry.id,
-                                    logicalDay: day.logicalDay
-                                )
-                    )
-                },
-                nextTag: orderedRemaining.first?.tags.first ?? "",
+                remainingCount: selection.totalCount,
+                nextTitle: selection.nextTitle,
+                nextTitles: selection.nextTitles,
+                nextTasks: selection.displayTasks,
+                nextTag: selection.nextTag,
+                nearCount: selection.nearCount,
+                selectionMode: selection.mode,
                 enabled: PomodoroStore.loadSettings()
-                    .showsRemainingLiveActivity(remainingCount: orderedRemaining.count),
-                staleDate: snapshot.days.first { $0.validFrom > now }?.validFrom
+                    .showsRemainingLiveActivity(
+                        remainingCount: selection.totalCount),
+                staleDate: staleDate
             )
         }
         #endif

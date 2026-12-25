@@ -661,15 +661,25 @@ struct StartedEntryDynamicIslandPieces {
 extension RemainingLiveActivityAttributes.ContentState {
     var headerText: String {
         if appLockDisplay == .hide { return "ロック中" }
-        return remainingCount == 0
-            ? "タスクはおしまい"
-            : "未完了タスク \(remainingCount)件"
+        if remainingCount == 0 { return "タスクはおしまい" }
+        if isNearMode {
+            return "直近\(nearCount ?? 0)件／全\(remainingCount)件"
+        }
+        return "未完了タスク \(remainingCount)件"
+    }
+
+    /// The large number beside the header: the near count in
+    /// near mode (the header already spells out both counts),
+    /// the total otherwise.
+    var headlineCount: Int {
+        isNearMode ? (nearCount ?? 0) : remainingCount
     }
 
     var compactLeadingTitle: String {
         if appLockDisplay == .hide { return "ロック中" }
         if remainingCount == 0 { return "おしまい" }
         if appLockDisplay == .countOnly { return "タスク" }
+        if isNearMode, displayTasks.isEmpty { return "直近なし" }
         if !(showsTaskNames ?? true) { return "タスク1" }
         let title = displayTasks.first?.title ?? nextTitle
         return title.isEmpty ? "タスク" : title
@@ -691,10 +701,27 @@ struct RemainingLiveActivityTaskRows: View {
                 ForEach(Array(state.displayTasks.enumerated()),
                         id: \.element.id) { index, task in
                     HStack(spacing: 6) {
+                        if task.isOverdue() {
+                            Text("超過")
+                                .font(.caption.weight(.bold))
+                                .foregroundStyle(Color.white)
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 2)
+                                .background(Color.red, in: Capsule())
+                                .fixedSize()
+                                .accessibilityLabel("超過しています")
+                        }
                         Text(displayTitle(task: task, index: index))
                             .font(.headline.weight(.semibold))
                             .lineLimit(1)
                             .truncationMode(.tail)
+                        if let startText = startTimeText(task: task) {
+                            Text(startText)
+                                .font(.caption.weight(.semibold))
+                                .opacity(0.88)
+                                .lineLimit(1)
+                                .fixedSize()
+                        }
                         Spacer(minLength: 4)
                         if task.id.hasPrefix("task-"),
                            !task.id.hasPrefix("task-future-") {
@@ -712,6 +739,17 @@ struct RemainingLiveActivityTaskRows: View {
 
     private func displayTitle(task: RemainingLiveActivityTask, index: Int) -> String {
         (state.showsTaskNames ?? true) ? task.title : "タスク\(index + 1)"
+    }
+
+    /// "開始 9:00", with the date when it is not today, so an
+    /// overdue task from yesterday does not read as this morning.
+    private func startTimeText(task: RemainingLiveActivityTask) -> String? {
+        guard let start = task.scheduledStartAt else { return nil }
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "ja_JP")
+        formatter.dateFormat = Calendar.current.isDateInToday(start)
+            ? "開始 H:mm" : "開始 M/d H:mm"
+        return formatter.string(from: start)
     }
 
     private func actionButton(task: RemainingLiveActivityTask,
@@ -824,7 +862,7 @@ struct RemainingLiveActivityLockContent: View {
                     .lineLimit(1)
                 Spacer(minLength: 4)
                 if state.appLockDisplay != .hide {
-                    Text("\(state.remainingCount)")
+                    Text("\(state.headlineCount)")
                         .font(.system(size: 34, weight: .bold, design: .rounded).monospacedDigit())
                 }
             }
@@ -879,7 +917,7 @@ struct RemainingDynamicIslandPieces {
         if state.appLockDisplay == .hide {
             Image(systemName: "lock.fill")
         } else {
-            Text("\(state.remainingCount)")
+            Text("\(state.headlineCount)")
                 .font(.title2.monospacedDigit().weight(.bold))
         }
     }
@@ -935,6 +973,11 @@ struct RemainingDynamicIslandPieces {
         if state.appLockDisplay == .hide {
             Image(systemName: "lock.fill")
                 .font(.subheadline.weight(.bold))
+        } else if state.isNearMode {
+            Text("\(state.nearCount ?? 0)/\(state.remainingCount)件")
+                .font(.subheadline.monospacedDigit().weight(.bold))
+                .lineLimit(1)
+                .minimumScaleFactor(0.7)
         } else {
             Text("\(state.remainingCount)件")
                 .font(.subheadline.monospacedDigit().weight(.bold))
@@ -948,7 +991,7 @@ struct RemainingDynamicIslandPieces {
                 .font(.subheadline.weight(.bold))
                 .foregroundStyle(Color(hex: state.accentHex))
         } else {
-            Text("\(state.remainingCount)")
+            Text("\(state.headlineCount)")
                 .font(.subheadline.monospacedDigit().weight(.bold))
                 .foregroundStyle(Color(hex: state.accentHex))
         }

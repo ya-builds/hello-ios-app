@@ -329,57 +329,24 @@ struct HelloWidgetActionIntent: AppIntent {
 }
 
 /// Keeps the remaining-task Live Activity in step with widget
-/// actions, using every pending task in the snapshot minus the
-/// ones already acted on. Sites are excluded.
+/// actions, using the shared snapshot selection (every pending,
+/// not-yet-started task in the snapshot minus the ones already
+/// acted on; sites are excluded).
 private func syncRemainingLiveActivity(now: Date) async {
-    // Keep the remaining-task activity in step with widget
-    // actions too, using every pending task in the snapshot
-    // minus the ones already acted on. Sites are excluded.
-    if let snapshot = PhoneWidgetStore.loadSnapshot(),
-       let day = snapshot.day(for: now) {
-        let remaining = day.entries.filter {
-            $0.kind == "task"
-                && !PhoneWidgetStore.isActed(entryID: $0.id, logicalDay: day.logicalDay)
-        }
-        // Pausing a task completes that occurrence and creates a
-        // remaining task when the app applies the action, so each
-        // pending pause still counts as one incomplete task.
-        let pausedTaskIDs = Set(PhoneWidgetStore.loadPendingActions()
-            .filter { $0.action == "pause" && $0.entryID.hasPrefix("task-") }
-            .map(\.entryID))
-        let pausedTasks = day.entries.filter {
-            $0.kind == "task" && pausedTaskIDs.contains($0.id)
-        }
-        let remainingCount = remaining.count + pausedTasks.count
-        // Keep the snapshot order so a paused task stays in its
-        // original place among the next three names.
-        let orderedRemaining = day.entries.filter {
-            $0.kind == "task"
-                && (!PhoneWidgetStore.isActed(entryID: $0.id, logicalDay: day.logicalDay)
-                    || pausedTaskIDs.contains($0.id))
-        }
+    if let (selection, staleDate) =
+        RemainingLiveActivitySelection.fromSnapshot(now: now) {
         await RemainingLiveActivityManager.syncAndWait(
-            remainingCount: remainingCount,
-            nextTitle: orderedRemaining.first?.title ?? "",
-            nextTitles: orderedRemaining.prefix(3).map(\.title),
-            nextTasks: orderedRemaining.prefix(3).map { entry in
-                RemainingLiveActivityTask(
-                    id: entry.id,
-                    title: entry.title,
-                    tag: entry.tags.first ?? "",
-                    startedAt: pausedTaskIDs.contains(entry.id)
-                        ? nil
-                        : entry.startedAt
-                            ?? PhoneWidgetStore.startedAt(
-                                entryID: entry.id,
-                                logicalDay: day.logicalDay
-                            )
-                )
-            },
-            nextTag: orderedRemaining.first?.tags.first ?? "",
+            remainingCount: selection.totalCount,
+            nextTitle: selection.nextTitle,
+            nextTitles: selection.nextTitles,
+            nextTasks: selection.displayTasks,
+            nextTag: selection.nextTag,
+            nearCount: selection.nearCount,
+            selectionMode: selection.mode,
             enabled: PomodoroStore.loadSettings()
-                .showsRemainingLiveActivity(remainingCount: remainingCount),
-            staleDate: snapshot.days.first { $0.validFrom > now }?.validFrom
+                .showsRemainingLiveActivity(
+                    remainingCount: selection.totalCount),
+            staleDate: staleDate
         )
     }
 }

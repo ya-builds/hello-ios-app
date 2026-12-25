@@ -4,6 +4,7 @@ import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
 import UserNotifications
+import WebKit
 import WidgetKit
 
 // MARK: - Site check marks (shared by the screen and background checks)
@@ -1099,7 +1100,8 @@ enum BackgroundHomeUpdater {
             days.append(PhoneWidgetDay(
                 logicalDay: logicalDay,
                 validFrom: boundary.actualStart(ofLogicalDay: logicalDay),
-                entries: entries))
+                entries: taskStore.enrichWidgetEntries(
+                    entries, logicalDay: logicalDay, boundary: boundary)))
         }
 
         let rewardPoints = RewardPointsStore()
@@ -1230,6 +1232,15 @@ final class BackupSettingsStore: ObservableObject {
     }
     @Published private(set) var lastSyncAt: Date?
     @Published private(set) var lastSyncError: String?
+    /// Include the in-app browser's cookies (login state) in
+    /// backups. Defaults to off; the settings screen warns that
+    /// a leaked file would let someone reuse the logins.
+    @Published var includeCookies: Bool {
+        didSet {
+            UserDefaults.standard.set(
+                includeCookies, forKey: "pocketLink.autoBackup.includeCookies")
+        }
+    }
 
     private init() {
         let defaults = UserDefaults.standard
@@ -1260,6 +1271,8 @@ final class BackupSettingsStore: ObservableObject {
         let lastSync = defaults.double(forKey: "pocketLink.autoBackup.lastSyncAt")
         lastSyncAt = lastSync > 0 ? Date(timeIntervalSince1970: lastSync) : nil
         lastSyncError = defaults.string(forKey: "pocketLink.autoBackup.lastSyncError")
+        includeCookies = defaults.bool(
+            forKey: "pocketLink.autoBackup.includeCookies")
     }
 
     var isSyncConfigured: Bool {
@@ -1291,6 +1304,7 @@ final class BackupSettingsStore: ObservableObject {
         syncFolderName = nil
         syncGenerations = 0
         syncWifiOnly = true
+        includeCookies = false
         lastSyncError = nil
         defaults.removeObject(forKey: "pocketLink.autoBackup.lastSyncError")
     }
@@ -1312,6 +1326,12 @@ final class BackupSettingsStore: ObservableObject {
         }
         syncGenerations = settings?.generations ?? 0
         syncWifiOnly = settings?.wifiOnly ?? true
+    }
+
+    /// Applies the include-cookies setting restored from a
+    /// backup. A nil value (older backup) means off.
+    func importIncludeCookies(_ include: Bool?) {
+        includeCookies = include ?? false
     }
 
     func setSyncFolder(_ url: URL) {
@@ -1372,7 +1392,8 @@ final class BackupSettingsStore: ObservableObject {
         isRunning = true
         defer { isRunning = false }
         do {
-            let data = try CombinedBackupBuilder.makeCombinedBackupData()
+            let data = try await CombinedBackupBuilder
+                .makeCombinedBackupData()
             try writeAndPrune(data: data)
             lastSuccessAt = Date()
             lastError = nil
@@ -1593,8 +1614,8 @@ enum CombinedBackupBuilder {
         rewardPoints: RewardPointsStore? = nil,
         healthSteps: HealthStepsStore? = nil,
         weatherTasks: WeatherTaskStore? = nil
-    ) throws -> Data {
-        let combined = makeCombinedBackup(
+    ) async throws -> Data {
+        let combined = await makeCombinedBackup(
             linkStore: linkStore, taskStore: taskStore,
             reminderStore: reminderStore,
             notificationStore: notificationStore,
@@ -1614,7 +1635,7 @@ enum CombinedBackupBuilder {
         rewardPoints: RewardPointsStore? = nil,
         healthSteps: HealthStepsStore? = nil,
         weatherTasks: WeatherTaskStore? = nil
-    ) -> CombinedBackup {
+    ) async -> CombinedBackup {
         let defaults = UserDefaults.standard
         func string(_ key: String, _ fallback: String) -> String {
             defaults.string(forKey: key) ?? fallback
@@ -1788,7 +1809,9 @@ enum CombinedBackupBuilder {
                     forKey: "pocketLink.autoBackup.syncFolderBookmark"),
                 generations: defaults.integer(
                     forKey: "pocketLink.autoBackup.syncGenerations"),
-                wifiOnly: bool("pocketLink.autoBackup.syncWifiOnly", true))
+                wifiOnly: bool("pocketLink.autoBackup.syncWifiOnly", true)),
+            backupIncludeCookies: bool(
+                "pocketLink.autoBackup.includeCookies", false)
         )
 
         // Today's record and past expired counts are recomputed
@@ -1822,6 +1845,13 @@ enum CombinedBackupBuilder {
         }
         let doneHistory = DoneHistoryStore.load()
         let siteStorage = SavedPageStorageStore.exportAll()
+        // Cookies only when the user opted in. An empty array
+        // (opted in, but none stored) stays distinct from nil
+        // (not included), so restore can tell them apart.
+        let cookies: [BackupCookie]? =
+            bool("pocketLink.autoBackup.includeCookies", false)
+                ? await BackupCookieStore.exportCookies()
+                : nil
         return CombinedBackup(
             links: linkStore.items,
             settings: settings,
@@ -1829,7 +1859,74 @@ enum CombinedBackupBuilder {
             dailyNotePhotoDataByDayKey: dailyNotePhotoData.isEmpty
                 ? nil : dailyNotePhotoData,
             doneHistory: doneHistory.isEmpty ? nil : doneHistory,
-            siteStorage: siteStorage.isEmpty ? nil : siteStorage)
+            siteStorage: siteStorage.isEmpty ? nil : siteStorage,
+            cookies: cookies)
+    }
+}
+
+/// Export / import of the in-app browser's cookies
+/// (WKWebsiteDataStore.default(), the same store the saved-page
+/// browser uses) for backups. Only used when the user opted in
+/// with the include-cookies setting.
+@MainActor
+enum BackupCookieStore {
+    static func exportCookies() async -> [BackupCookie] {
+        let cookies: [HTTPCookie] = await withCheckedContinuation {
+            continuation in
+            WKWebsiteDataStore.default().httpCookieStore
+                .getAllCookies { continuation.resume(returning: $0) }
+        }
+        return cookies.map { cookie in
+            BackupCookie(
+                name: cookie.name,
+                value: cookie.value,
+                domain: cookie.domain,
+                path: cookie.path,
+                expiresAt: cookie.expiresDate,
+                isSecure: cookie.isSecure,
+                isHTTPOnly: cookie.isHTTPOnly)
+        }
+    }
+
+    /// Restores cookies from a backup. Replace deletes every
+    /// current cookie first; add keeps current ones and
+    /// overwrites same name/domain/path ones. Note: HTTPCookie
+    /// created from properties cannot be marked HttpOnly, so a
+    /// restored cookie that was HttpOnly becomes readable from
+    /// page scripts until the site sets it again.
+    static func importCookies(_ cookies: [BackupCookie],
+                              replace: Bool) async {
+        let store = WKWebsiteDataStore.default().httpCookieStore
+        if replace {
+            let current: [HTTPCookie] = await withCheckedContinuation {
+                continuation in
+                store.getAllCookies { continuation.resume(returning: $0) }
+            }
+            for cookie in current {
+                await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                    store.delete(cookie) { continuation.resume() }
+                }
+            }
+        }
+        for backup in cookies {
+            var properties: [HTTPCookiePropertyKey: Any] = [
+                .name: backup.name,
+                .value: backup.value,
+                .domain: backup.domain,
+                .path: backup.path.isEmpty ? "/" : backup.path,
+            ]
+            if let expiresAt = backup.expiresAt {
+                properties[.expires] = expiresAt
+            }
+            if backup.isSecure {
+                properties[.secure] = "TRUE"
+            }
+            guard let cookie = HTTPCookie(properties: properties)
+            else { continue }
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                store.setCookie(cookie) { continuation.resume() }
+            }
+        }
     }
 }
 
@@ -1883,6 +1980,12 @@ struct BackupSettingsSection: View {
             .disabled(store.isRunning || !store.isConfigured)
             Button { onRestore() } label: {
                 Label("リストア", systemImage: "arrow.counterclockwise")
+            }
+            Toggle("Cookieを含める", isOn: $store.includeCookies)
+            if store.includeCookies {
+                Text("サイトにログインした状態（Cookie）がバックアップファイルに入ります。ファイルが漏れると、ログインを乗っ取られる危険があります。")
+                    .font(.footnote)
+                    .foregroundStyle(.orange)
             }
             if let lastSuccessAt = store.lastSuccessAt {
                 Text("最後のバックアップ \(lastSuccessAt.formatted(date: .abbreviated, time: .shortened))")

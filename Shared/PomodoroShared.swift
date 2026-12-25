@@ -27,6 +27,22 @@ enum StartedEntryDynamicIslandDisplay: String, Codable, Equatable, CaseIterable 
     case characterAndTime
 }
 
+/// Which incomplete task the remaining-task Live Activity puts
+/// first: the top of the list, or the nearest start time /
+/// deadline within the configured range.
+enum RemainingTaskSelectionMode: String, Codable, Equatable, CaseIterable {
+    case first
+    case near
+}
+
+/// In near mode, which time orders the near tasks. Tasks without
+/// the priority time go after the ones that have it, ordered by
+/// their other time.
+enum RemainingNearPriority: String, Codable, Equatable, CaseIterable {
+    case startTime
+    case deadline
+}
+
 /// Which kind of Live Activity is prominent in the compact
 /// Dynamic Island. `automatic` follows the situation (Pomodoro,
 /// then started entries, then remaining tasks). A prioritised kind
@@ -65,6 +81,17 @@ struct PomodoroSettings: Codable, Equatable {
     /// remaining-task rows read タスク1, タスク2, ... and a started
     /// entry reads タスク or サイト, while the buttons still work.
     var liveActivityShowsTaskNames: Bool = true
+    /// Remaining-task Live Activity selection (上から1件 / 直近).
+    /// Defaults to the long-standing top-of-list behaviour.
+    var remainingTaskSelectionMode: RemainingTaskSelectionMode = .first
+    /// Near range in minutes: a task whose start time or deadline
+    /// is at or before now + this range counts as near (past times
+    /// always count).
+    var remainingNearMinutes: Int = 120
+    var remainingNearPriority: RemainingNearPriority = .startTime
+    /// In near mode with nothing near, show the top task anyway.
+    /// Defaults to showing no task (counts only).
+    var remainingNearFallbackToFirst: Bool = false
     /// Used only to reconcile the local and App Group copies when
     /// sharing becomes available again. Optional for older backups.
     var updatedAt: Date? = nil
@@ -86,6 +113,10 @@ struct PomodoroSettings: Codable, Equatable {
             .characterAndTime,
         dynamicIslandPriorityMode: DynamicIslandPriorityMode = .automatic,
         liveActivityShowsTaskNames: Bool = true,
+        remainingTaskSelectionMode: RemainingTaskSelectionMode = .first,
+        remainingNearMinutes: Int = 120,
+        remainingNearPriority: RemainingNearPriority = .startTime,
+        remainingNearFallbackToFirst: Bool = false,
         updatedAt: Date? = nil
     ) {
         self.focusMinutes = focusMinutes
@@ -103,6 +134,10 @@ struct PomodoroSettings: Codable, Equatable {
             startedEntryDynamicIslandDisplay
         self.dynamicIslandPriorityMode = dynamicIslandPriorityMode
         self.liveActivityShowsTaskNames = liveActivityShowsTaskNames
+        self.remainingTaskSelectionMode = remainingTaskSelectionMode
+        self.remainingNearMinutes = remainingNearMinutes
+        self.remainingNearPriority = remainingNearPriority
+        self.remainingNearFallbackToFirst = remainingNearFallbackToFirst
         self.updatedAt = updatedAt
     }
 
@@ -125,6 +160,10 @@ struct PomodoroSettings: Codable, Equatable {
         case startedEntryDynamicIslandDisplay
         case dynamicIslandPriorityMode
         case liveActivityShowsTaskNames
+        case remainingTaskSelectionMode
+        case remainingNearMinutes
+        case remainingNearPriority
+        case remainingNearFallbackToFirst
         case updatedAt
     }
 
@@ -179,6 +218,20 @@ struct PomodoroSettings: Codable, Equatable {
         liveActivityShowsTaskNames = try container.decodeIfPresent(
             Bool.self, forKey: .liveActivityShowsTaskNames
         ) ?? true
+        // Absent in older settings/backups: top-of-list selection,
+        // 120-minute near range, start-time priority, no fallback.
+        remainingTaskSelectionMode = try container.decodeIfPresent(
+            String.self, forKey: .remainingTaskSelectionMode
+        ).flatMap(RemainingTaskSelectionMode.init(rawValue:)) ?? .first
+        remainingNearMinutes = try container.decodeIfPresent(
+            Int.self, forKey: .remainingNearMinutes
+        ) ?? 120
+        remainingNearPriority = try container.decodeIfPresent(
+            String.self, forKey: .remainingNearPriority
+        ).flatMap(RemainingNearPriority.init(rawValue:)) ?? .startTime
+        remainingNearFallbackToFirst = try container.decodeIfPresent(
+            Bool.self, forKey: .remainingNearFallbackToFirst
+        ) ?? false
         updatedAt = try container.decodeIfPresent(Date.self, forKey: .updatedAt)
     }
 
@@ -230,6 +283,22 @@ struct PomodoroSettings: Codable, Equatable {
             liveActivityShowsTaskNames,
             forKey: .liveActivityShowsTaskNames
         )
+        try container.encode(
+            remainingTaskSelectionMode,
+            forKey: .remainingTaskSelectionMode
+        )
+        try container.encode(
+            remainingNearMinutes,
+            forKey: .remainingNearMinutes
+        )
+        try container.encode(
+            remainingNearPriority,
+            forKey: .remainingNearPriority
+        )
+        try container.encode(
+            remainingNearFallbackToFirst,
+            forKey: .remainingNearFallbackToFirst
+        )
         try container.encodeIfPresent(updatedAt, forKey: .updatedAt)
     }
 
@@ -258,6 +327,10 @@ struct PomodoroSettings: Codable, Equatable {
                 startedEntryDynamicIslandDisplay,
             dynamicIslandPriorityMode: dynamicIslandPriorityMode,
             liveActivityShowsTaskNames: liveActivityShowsTaskNames,
+            remainingTaskSelectionMode: remainingTaskSelectionMode,
+            remainingNearMinutes: min(max(remainingNearMinutes, 1), 1440),
+            remainingNearPriority: remainingNearPriority,
+            remainingNearFallbackToFirst: remainingNearFallbackToFirst,
             updatedAt: updatedAt
         )
     }

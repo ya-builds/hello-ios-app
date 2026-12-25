@@ -243,6 +243,12 @@ struct PhoneWidgetEntry: Codable, Equatable, Identifiable {
     var startedAt: Date? = nil
     var estimateMinutes: Int? = nil
     var startTimeText: String? = nil
+    /// Scheduled start / deadline moments for a task occurrence,
+    /// so the widget extension can run the same remaining-task
+    /// Live Activity selection as the app. Optional so snapshots
+    /// saved by older versions still decode.
+    var scheduledStartAt: Date? = nil
+    var deadlineAt: Date? = nil
 }
 
 struct PhoneWidgetDay: Codable, Equatable {

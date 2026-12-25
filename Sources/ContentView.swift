@@ -1015,6 +1015,24 @@ struct SettingsBackup: Codable {
     /// values (no destination, generations same as main,
     /// Wi-Fi only on).
     var backupSync: BackupSyncSettings? = nil
+    /// Whether backups include the in-app browser's cookies
+    /// (login state). Optional so older backup files still
+    /// decode; missing means off.
+    var backupIncludeCookies: Bool? = nil
+}
+
+/// One cookie from the in-app browser, as stored in a backup
+/// when the user opted in. This is login state: anyone with the
+/// file can reuse it, which the settings screen warns about.
+struct BackupCookie: Codable {
+    var name: String
+    var value: String
+    var domain: String
+    var path: String
+    /// Nil for a session cookie.
+    var expiresAt: Date? = nil
+    var isSecure: Bool = false
+    var isHTTPOnly: Bool = false
 }
 
 /// Backup sync-copy settings: destination folder (name and
@@ -1043,6 +1061,12 @@ struct CombinedBackup: Codable {
     /// study history). Optional so older backup files still
     /// decode; missing means the backup predates the bridge.
     var siteStorage: [String: [String: String]]? = nil
+    /// In-app browser cookies, only when the user opted in on
+    /// the exporting device. Optional so older backup files
+    /// still decode; missing means no cookies were included
+    /// (restore then leaves the current cookies alone). An
+    /// empty array means included, but there were none.
+    var cookies: [BackupCookie]? = nil
 }
 
 
@@ -1095,6 +1119,7 @@ struct PendingBackup: Identifiable {
     var dailyNotePhotoDataByDayKey: [String: Data]? = nil
     var doneHistory: [DoneHistoryEntry]? = nil
     var siteStorage: [String: [String: String]]? = nil
+    var cookies: [BackupCookie]? = nil
 }
 
 struct ImportPreview {
@@ -2950,9 +2975,11 @@ struct ContentView: View {
                     startTimeText: item.startTimeText))
             }
 
-            days.append(PhoneWidgetDay(logicalDay: logicalDay,
-                                       validFrom: boundary.actualStart(ofLogicalDay: logicalDay),
-                                       entries: entries))
+            days.append(PhoneWidgetDay(
+                logicalDay: logicalDay,
+                validFrom: boundary.actualStart(ofLogicalDay: logicalDay),
+                entries: taskStore.enrichWidgetEntries(
+                    entries, logicalDay: logicalDay, boundary: boundary)))
         }
         return PhoneWidgetSnapshot(
             generatedAt: Date(),
@@ -3441,13 +3468,18 @@ struct ContentView: View {
             nextTitles: remaining.nextTitles,
             nextTasks: remaining.nextTasks,
             nextTag: remaining.nextTag,
+            nearCount: remaining.nearCount,
+            selectionMode: remaining.mode,
             enabled: PomodoroStore.loadSettings().showsRemainingLiveActivity(remainingCount: remaining.count),
-            staleDate: DayBoundary(minutes: taskStore.dayBoundaryMinutes).actualStart(
+            // Stale at the next logical day, or sooner when a
+            // task enters the near range / passes its start or
+            // deadline; the next existing sync recomputes.
+            staleDate: [DayBoundary(minutes: taskStore.dayBoundaryMinutes).actualStart(
                 ofLogicalDay: Calendar.current.date(
                     byAdding: .day, value: 1,
                     to: DayBoundary(minutes: taskStore.dayBoundaryMinutes).logicalDate(for: Date())
                 ) ?? Date()
-            ),
+            ), remaining.nextChangeAt].compactMap { $0 }.min(),
             displayContext: liveActivityContext
         )
         notificationRefreshTask?.cancel()
@@ -6770,7 +6802,10 @@ struct ContentView: View {
             let conflicts = records.keys.filter { dayRecords[$0] != nil }.count
             let noteCount = records.values.filter(\.hasDailyNote).count
             let photoCount = backup.dailyNotePhotoDataByDayKey?.count ?? 0
-            preview.recordText = "記録 \(records.count)日分（同じ日 \(conflicts)日）・一言 \(noteCount)日分・写真 \(photoCount)枚・済み履歴 \(backup.doneHistory?.count ?? 0)件・サイト記録 \(backup.siteStorage?.count ?? 0)サイト分・統合後 \(Set(dayRecords.keys).union(records.keys).count)日分／置換後 \(records.count)日分"
+            let cookieText = backup.cookies.map {
+                "・Cookie \($0.count)件（ログイン状態）"
+            } ?? ""
+            preview.recordText = "記録 \(records.count)日分（同じ日 \(conflicts)日）・一言 \(noteCount)日分・写真 \(photoCount)枚・済み履歴 \(backup.doneHistory?.count ?? 0)件・サイト記録 \(backup.siteStorage?.count ?? 0)サイト分\(cookieText)・統合後 \(Set(dayRecords.keys).union(records.keys).count)日分／置換後 \(records.count)日分"
         }
         return preview
     }
@@ -7036,6 +7071,18 @@ struct ContentView: View {
                 SavedPageStorageStore.importAll(siteStorage,
                                                 replace: options.records == .replace)
             }
+            // Cookies (login state) follow the records choice,
+            // like the held site records above. A backup without
+            // cookies leaves the current ones untouched; with
+            // cookies, replace swaps them all and add overwrites
+            // same name/domain/path ones and keeps the rest.
+            if let cookies = backup.cookies {
+                let replace = options.records == .replace
+                Task { @MainActor in
+                    await BackupCookieStore.importCookies(
+                        cookies, replace: replace)
+                }
+            }
         }
 
         // Appearance and behaviour settings.
@@ -7054,6 +7101,9 @@ struct ContentView: View {
             // (no confirmation screen).
             shareSiteConfirmation = settings.shareSiteConfirmation ?? false
             BackupSettingsStore.shared.importSyncSettings(settings.backupSync)
+            // Missing in an older backup means off.
+            BackupSettingsStore.shared.importIncludeCookies(
+                settings.backupIncludeCookies)
             if let tasks = settings.tasks {
                 taskStore.setDayBoundaryMinutes(tasks.dayBoundaryMinutes)
             }
@@ -7956,7 +8006,7 @@ struct ContentView: View {
             }
             loadDayRecords()
             if let combined = decode(CombinedBackup.self) {
-                pendingBackup = PendingBackup(links: combined.links, settings: combined.settings, dayRecords: combined.dayRecords, dailyNotePhotoDataByDayKey: combined.dailyNotePhotoDataByDayKey, doneHistory: combined.doneHistory, siteStorage: combined.siteStorage)
+                pendingBackup = PendingBackup(links: combined.links, settings: combined.settings, dayRecords: combined.dayRecords, dailyNotePhotoDataByDayKey: combined.dailyNotePhotoDataByDayKey, doneHistory: combined.doneHistory, siteStorage: combined.siteStorage, cookies: combined.cookies)
             } else if let links = decode([LinkItem].self) {
                 pendingBackup = PendingBackup(links: links, settings: nil, dayRecords: nil)
             } else if let settings = decode(SettingsBackup.self) {
@@ -8158,6 +8208,7 @@ extension URL: @retroactive Identifiable { public var id: String { absoluteStrin
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("7.01", ["Live Activityとバックアップを見直しました。"]),
         ("7.00", ["ウィジェットの表示を見直しました。"]),
         ("6.99", ["タスクの表示を見直しました。"]),
         ("6.98", ["ショートカットの作り方を見直しました。"]),

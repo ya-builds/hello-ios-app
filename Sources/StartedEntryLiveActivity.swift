@@ -86,36 +86,64 @@ enum StartedEntryLiveActivityActionHandler {
             nextTitles: remaining.nextTitles,
             nextTasks: remaining.nextTasks,
             nextTag: remaining.nextTag,
+            nearCount: remaining.nearCount,
+            selectionMode: remaining.mode,
             enabled: settings.showsRemainingLiveActivity(remainingCount: remaining.count),
-            staleDate: boundary.actualStart(ofLogicalDay: nextLogicalDay),
+            // Stale at the next logical day, or sooner when a
+            // task enters the near range / passes its start or
+            // deadline. Nothing polls; the next existing sync
+            // (foreground, action, background refresh) recomputes.
+            staleDate: [boundary.actualStart(ofLogicalDay: nextLogicalDay),
+                        remaining.nextChangeAt]
+                .compactMap { $0 }.min(),
             displayContext: displayContext
         )
     }
 
     /// All currently incomplete tasks, regardless of tag or badge
     /// target. Sites are deliberately excluded. Future tasks that
-    /// are not due yet are not in `visibleCards()` and stay excluded.
+    /// are not due yet are not in `visibleCards()` and stay
+    /// excluded. Started tasks are excluded too: they have their
+    /// own Live Activity. Which of the rest is shown first (top
+    /// of the list, or nearest start/deadline) follows the
+    /// settings, through the shared selection.
     static func remainingSummary(
-        taskStore: TaskStore
+        taskStore: TaskStore,
+        now: Date = Date()
     ) -> (count: Int, nextTitle: String, nextTitles: [String],
-          nextTasks: [RemainingLiveActivityTask], nextTag: String) {
-        let pendingTasks = taskStore.visibleCards().filter(\.isPending)
-        guard let next = pendingTasks.first else {
-            return (0, "", [], [], "")
-        }
-        return (
-            pendingTasks.count,
-            next.definition.text,
-            pendingTasks.prefix(3).map(\.definition.text),
-            pendingTasks.prefix(3).map { card in
+          nextTasks: [RemainingLiveActivityTask], nextTag: String,
+          nearCount: Int?, mode: RemainingTaskSelectionMode,
+          nextChangeAt: Date?) {
+        let boundary = DayBoundary(minutes: taskStore.dayBoundaryMinutes)
+        let pool = taskStore.visibleCards()
+            .filter { $0.isPending && $0.occurrence.startedAt == nil }
+            .map { card in
                 RemainingLiveActivityTask(
                     id: "task-\(card.id.uuidString)",
                     title: card.definition.text,
                     tag: card.definition.tag,
-                    startedAt: card.occurrence.startedAt
+                    startedAt: nil,
+                    scheduledStartAt: card.definition.scheduledStartDate(
+                        effectiveDay: card.occurrence.effectiveDay,
+                        boundary: boundary),
+                    deadlineAt: card.definition.deadlineDate(
+                        effectiveDay: card.occurrence.effectiveDay,
+                        boundary: boundary)
                 )
-            },
-            next.definition.tag
+            }
+        let selection = RemainingLiveActivitySelection.select(
+            pool: pool,
+            settings: PomodoroStore.loadSettings(),
+            now: now)
+        return (
+            selection.totalCount,
+            selection.nextTitle,
+            selection.nextTitles,
+            selection.displayTasks,
+            selection.nextTag,
+            selection.nearCount,
+            selection.mode,
+            selection.nextChangeAt
         )
     }
 

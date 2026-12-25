@@ -580,6 +580,15 @@ struct TaskDefinition: Identifiable, Codable, Equatable {
         }
     }
 
+    /// The real moment the scheduled start time for an occurrence
+    /// on `effectiveDay` arrives. Nil when no start time is set.
+    func scheduledStartDate(effectiveDay: Date,
+                            boundary: DayBoundary) -> Date? {
+        guard hasStartTimeValue else { return nil }
+        return boundary.notificationStart(
+            scheduledDay: effectiveDay, hour: hour, minute: minute)
+    }
+
     var repeatText: String {
         taskRepeatText(kind: repeatKind, weekdays: weekdays,
                        monthDay: monthDay, intervalValue: intervalValue)
@@ -1853,6 +1862,52 @@ final class TaskStore: ObservableObject {
     /// Deleted and future occurrences are not shown.
     func visibleCards(now: Date = Date()) -> [TaskCardData] {
         cards(now: now)
+    }
+
+    /// Fills in each task entry's scheduled start / deadline
+    /// moments for the widget snapshot, so the widget extension
+    /// runs the same remaining-task Live Activity selection as
+    /// the app. Carry-over occurrences keep their own effective
+    /// day; future occurrences use the snapshot day.
+    func enrichWidgetEntries(
+        _ entries: [PhoneWidgetEntry],
+        logicalDay: Date,
+        boundary: DayBoundary
+    ) -> [PhoneWidgetEntry] {
+        let definitionsByID = Dictionary(
+            definitions.map { ($0.id, $0) },
+            uniquingKeysWith: { first, _ in first })
+        let occurrencesByID = Dictionary(
+            occurrences.map { ($0.id, $0) },
+            uniquingKeysWith: { first, _ in first })
+        return entries.map { entry in
+            guard entry.kind == "task" else { return entry }
+            var entry = entry
+            let definition: TaskDefinition?
+            let effectiveDay: Date
+            if entry.id.hasPrefix("task-future-") {
+                // "task-future-<definitionUUID>-<epoch>"
+                let rest = entry.id.dropFirst("task-future-".count)
+                let uuidText = rest.prefix(36)
+                definition = UUID(uuidString: String(uuidText))
+                    .flatMap { definitionsByID[$0] }
+                effectiveDay = logicalDay
+            } else if entry.id.hasPrefix("task-"),
+                      let occurrenceID = UUID(
+                        uuidString: String(entry.id.dropFirst(5))),
+                      let occurrence = occurrencesByID[occurrenceID] {
+                definition = definitionsByID[occurrence.definitionID]
+                effectiveDay = occurrence.effectiveDay
+            } else {
+                return entry
+            }
+            guard let definition else { return entry }
+            entry.scheduledStartAt = definition.scheduledStartDate(
+                effectiveDay: effectiveDay, boundary: boundary)
+            entry.deadlineAt = definition.deadlineDate(
+                effectiveDay: effectiveDay, boundary: boundary)
+            return entry
+        }
     }
 
     /// Same set as `visibleCards(now:)`; whether each card counts towards a

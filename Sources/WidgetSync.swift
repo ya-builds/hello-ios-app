@@ -106,6 +106,8 @@ struct LiveActivitySettingsRows: View {
     var previewEntries: [PhoneWidgetEntry]
     var onPhotoChange: () -> Void = {}
     @State private var pomodoroSettings = PomodoroStore.loadSettings()
+    @State private var nearMinutesText = "120"
+    @FocusState private var nearMinutesFocused: Bool
 
     var body: some View {
         Group {
@@ -125,6 +127,66 @@ struct LiveActivitySettingsRows: View {
                    isOn: remainingKeepWhenZeroBinding)
                 .padding(.leading, 16)
                 .disabled(!pomodoroSettings.remainingLiveActivityEnabled)
+            Picker("表示するタスク",
+                   selection: dynamicIslandBinding(
+                       \.remainingTaskSelectionMode
+                   )) {
+                Text("上から1件")
+                    .tag(RemainingTaskSelectionMode.first)
+                Text("直近")
+                    .tag(RemainingTaskSelectionMode.near)
+            }
+            .tint(.primary)
+            .padding(.leading, 16)
+            .disabled(!pomodoroSettings.remainingLiveActivityEnabled)
+            if pomodoroSettings.remainingTaskSelectionMode == .near {
+                HStack(spacing: 6) {
+                    Text("直近の範囲")
+                    Spacer(minLength: 8)
+                    TextField("分", text: $nearMinutesText)
+                        .keyboardType(.numberPad)
+                        .multilineTextAlignment(.trailing)
+                        .frame(width: 64)
+                        .focused($nearMinutesFocused)
+                        .onSubmit { commitNearMinutes() }
+                        .onChange(of: nearMinutesFocused) { _, focused in
+                            if !focused { commitNearMinutes() }
+                        }
+                    Text("分")
+                        .foregroundStyle(.secondary)
+                    Stepper("", value: nearMinutesBinding,
+                            in: 1...1440, step: 10)
+                        .labelsHidden()
+                }
+                .padding(.leading, 16)
+                .disabled(!pomodoroSettings.remainingLiveActivityEnabled)
+                Picker("直近の優先",
+                       selection: dynamicIslandBinding(
+                           \.remainingNearPriority
+                       )) {
+                    Text("開始時刻優先")
+                        .tag(RemainingNearPriority.startTime)
+                    Text("期限優先")
+                        .tag(RemainingNearPriority.deadline)
+                }
+                .tint(.primary)
+                .padding(.leading, 16)
+                .disabled(!pomodoroSettings.remainingLiveActivityEnabled)
+                Picker("直近がないとき",
+                       selection: binding(
+                           \.remainingNearFallbackToFirst
+                       )) {
+                    Text("出さない").tag(false)
+                    Text("上から1件を出す").tag(true)
+                }
+                .tint(.primary)
+                .padding(.leading, 16)
+                .disabled(!pomodoroSettings.remainingLiveActivityEnabled)
+                Text("開始時刻か期限が範囲内（過ぎたものも含む）のタスクを、近い順に出します。開始中のタスクは別の表示に出るため、件数にも入りません。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .padding(.leading, 16)
+            }
             Text("Dynamic Islandの小さい表示")
                 .font(.subheadline.weight(.semibold))
             Picker("前に出すもの",
@@ -198,6 +260,7 @@ struct LiveActivitySettingsRows: View {
             // Pick up values restored by import or changed elsewhere
             // while this settings screen was not shown.
             pomodoroSettings = PomodoroStore.loadSettings()
+            nearMinutesText = String(pomodoroSettings.remainingNearMinutes)
         }
     }
 
@@ -215,6 +278,29 @@ struct LiveActivitySettingsRows: View {
 
     private var remainingKeepWhenZeroBinding: Binding<Bool> {
         binding(\.remainingLiveActivityKeepWhenZeroEnabled)
+    }
+
+    private var nearMinutesBinding: Binding<Int> {
+        Binding(
+            get: { pomodoroSettings.remainingNearMinutes },
+            set: { minutes in
+                let clamped = min(max(minutes, 1), 1440)
+                nearMinutesText = String(clamped)
+                updatePomodoroSettings {
+                    $0.remainingNearMinutes = clamped
+                }
+            }
+        )
+    }
+
+    private func commitNearMinutes() {
+        guard let minutes = Int(
+            nearMinutesText.trimmingCharacters(in: .whitespaces)
+        ) else {
+            nearMinutesText = String(pomodoroSettings.remainingNearMinutes)
+            return
+        }
+        nearMinutesBinding.wrappedValue = minutes
     }
 
     private func dynamicIslandBinding<Value>(
@@ -800,27 +886,42 @@ struct LiveActivityPreviewView: View {
     }
 
     private var remainingState: RemainingLiveActivityAttributes.ContentState {
-        let tasks = previewEntries.prefix(3).enumerated().map { index, entry in
-            RemainingLiveActivityTask(
-                id: "task-preview-\(index)", title: entry.title,
-                tag: entry.tags.first ?? "",
-                startedAt: index == 0 ? Date().addingTimeInterval(-300) : nil)
+        // Sample pool with start times, so the preview shows the
+        // overdue badge, the start time and (in near mode) the
+        // near/total counts at the chosen range: the first task
+        // is overdue, the second starts within the range, and
+        // the third is outside it.
+        let range = TimeInterval(
+            min(max(settings.remainingNearMinutes, 1), 1440) * 60)
+        let now = Date()
+        let sampleTitles = ["勉強サイト", "英単語", "散歩"]
+        let pool = (0..<3).map { index -> RemainingLiveActivityTask in
+            let entry = previewEntries.indices.contains(index)
+                ? previewEntries[index] : nil
+            let start: Date?
+            switch index {
+            case 0: start = now.addingTimeInterval(-1800)
+            case 1: start = now.addingTimeInterval(range / 2)
+            default: start = now.addingTimeInterval(range * 2)
+            }
+            return RemainingLiveActivityTask(
+                id: "task-preview-\(index)",
+                title: entry?.title ?? sampleTitles[index],
+                tag: entry?.tags.first ?? "勉強",
+                startedAt: nil,
+                scheduledStartAt: start,
+                deadlineAt: nil)
         }
-        let sample = tasks.isEmpty ? [
-            RemainingLiveActivityTask(id: "task-preview-0", title: "勉強サイト",
-                                      tag: "勉強",
-                                      startedAt: Date().addingTimeInterval(-300)),
-            RemainingLiveActivityTask(id: "task-preview-1", title: "英単語",
-                                      tag: "勉強"),
-            RemainingLiveActivityTask(id: "task-preview-2", title: "散歩",
-                                      tag: ""),
-        ] : tasks
+        let selection = RemainingLiveActivitySelection.select(
+            pool: pool, settings: settings, now: now)
         return .init(
-            remainingCount: max(previewEntries.count, sample.count),
-            nextTitle: sample.first?.title ?? "",
-            nextTitles: sample.map(\.title),
-            nextTasks: sample,
-            nextTag: sample.first?.tag ?? "",
+            remainingCount: settings.remainingTaskSelectionMode == .near
+                ? selection.totalCount
+                : max(previewEntries.count, pool.count),
+            nextTitle: selection.nextTitle,
+            nextTitles: selection.nextTitles,
+            nextTasks: selection.displayTasks,
+            nextTag: selection.nextTag,
             characterID: characterID,
             showsCharacter: showsCharacter,
             themeSymbol: theme.symbol,
@@ -829,7 +930,9 @@ struct LiveActivityPreviewView: View {
             backgroundHex: theme.backgroundHex,
             photo: photo,
             dynamicIslandDisplayRaw: settings.remainingDynamicIslandDisplay.rawValue,
-            showsTaskNames: settings.liveActivityShowsTaskNames)
+            showsTaskNames: settings.liveActivityShowsTaskNames,
+            nearCount: selection.nearCount,
+            selectionModeRaw: selection.mode.rawValue)
     }
 
     // MARK: Layout
@@ -849,8 +952,16 @@ struct LiveActivityPreviewView: View {
                 }
                 Spacer(minLength: 0)
             }
-            content()
-                .opacity(enabled ? 1 : 0.45)
+            if enabled {
+                content()
+            } else {
+                Label("表示されません", systemImage: "eye.slash")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                Text("表示をオンにすると、ロック画面とDynamic Islandに出ます。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
         }
     }
 
