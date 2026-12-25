@@ -99,13 +99,30 @@ enum SurfacePhotoLocalStore {
 /// widget settings. Stored in the existing Pomodoro settings so
 /// defaults and export/import keep working unchanged.
 ///
+/// Which surface the settings rows are for. Lock Screen items
+/// stay in the Live Activity disclosure; Dynamic Island items
+/// (priority, left/right side, name length, count wording,
+/// overdue colour, Pomodoro island display) and the island
+/// previews live on their own pushed screen, so neither screen
+/// is one long scroll and no setting appears in both places.
+/// Both surfaces edit the same stored values through this one
+/// component, so defaults, reset and backup/restore are
+/// unchanged.
+enum LiveActivitySettingsSurface {
+    case lockScreen
+    case dynamicIsland
+}
+
 /// Four sections — 共通 / ポモドーロ / 未完了タスク /
-/// 開始中のサイト・タスク — each with its display switch at the right end
-/// of the heading and tap-to-expand content, so the screen is
-/// not one long scroll. Started entries and remaining tasks
-/// share one common settings component (same items, separate
-/// values); Pomodoro keeps its own settings.
+/// 開始中のサイト・タスク — each with tap-to-expand content.
+/// On the Lock Screen surface the heading also carries the
+/// display switch at its right end; the Dynamic Island screen
+/// has no switches of its own (on/off stays in Live Activity
+/// settings). Started entries and remaining tasks share one
+/// common settings component (same items, separate values);
+/// Pomodoro keeps its own settings.
 struct LiveActivitySettingsRows: View {
+    var surface: LiveActivitySettingsSurface = .lockScreen
     @Binding var liveActivityPhoto: SurfacePhotoSettings
     var theme: SeasonalThemeDefinition
     var characterID: String
@@ -120,27 +137,31 @@ struct LiveActivitySettingsRows: View {
     var body: some View {
         Group {
             sectionHeader("共通", id: "common",
-                          isOn: binding(\.allLiveActivitiesEnabled))
+                          isOn: surface == .lockScreen
+                              ? binding(\.allLiveActivitiesEnabled) : nil)
             if expandedSection == "common" {
                 commonContent
             }
             sectionHeader("ポモドーロ", id: "pomodoro",
-                          isOn: binding(\.pomodoroLiveActivityEnabled),
+                          isOn: surface == .lockScreen
+                              ? binding(\.pomodoroLiveActivityEnabled) : nil,
                           switchDisabled:
                               !pomodoroSettings.allLiveActivitiesEnabled)
             if expandedSection == "pomodoro" {
                 pomodoroContent
             }
             sectionHeader("未完了タスク", id: "remaining",
-                          isOn: binding(\.remainingLiveActivityEnabled),
+                          isOn: surface == .lockScreen
+                              ? binding(\.remainingLiveActivityEnabled) : nil,
                           switchDisabled:
                               !pomodoroSettings.allLiveActivitiesEnabled)
             if expandedSection == "remaining" {
                 remainingContent
             }
             sectionHeader("開始中のサイト／タスク", id: "started",
-                          isOn: binding(
-                              \.startedEntryLiveActivityEnabled),
+                          isOn: surface == .lockScreen
+                              ? binding(
+                                  \.startedEntryLiveActivityEnabled) : nil,
                           switchDisabled:
                               !pomodoroSettings.allLiveActivitiesEnabled)
             if expandedSection == "started" {
@@ -159,7 +180,7 @@ struct LiveActivitySettingsRows: View {
     /// Tapping the heading expands/collapses the section; the
     /// switch itself only flips the display on/off.
     private func sectionHeader(
-        _ title: String, id: String, isOn: Binding<Bool>,
+        _ title: String, id: String, isOn: Binding<Bool>?,
         switchDisabled: Bool = false
     ) -> some View {
         HStack(spacing: 8) {
@@ -181,14 +202,16 @@ struct LiveActivitySettingsRows: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            HStack(spacing: 6) {
-                Text("使用")
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-                Toggle("", isOn: isOn)
-                    .labelsHidden()
-                    .disabled(switchDisabled)
-                    .accessibilityLabel("\(title)を使用")
+            if let isOn {
+                HStack(spacing: 6) {
+                    Text("使用")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                    Toggle("", isOn: isOn)
+                        .labelsHidden()
+                        .disabled(switchDisabled)
+                        .accessibilityLabel("\(title)を使用")
+                }
             }
         }
         .padding(.top, 8)
@@ -196,39 +219,45 @@ struct LiveActivitySettingsRows: View {
 
     @ViewBuilder
     private var commonContent: some View {
-        Text("Dynamic Islandの小さい表示")
-            .font(.subheadline.weight(.semibold))
+        if surface == .dynamicIsland {
+            // Island-only common item. The overall on/off, task
+            // name visibility and background photo affect both
+            // surfaces and stay in Live Activity settings.
+            Picker("前に出すもの",
+                   selection: dynamicIslandBinding(
+                       \.dynamicIslandPriorityMode
+                   )) {
+                Text("自動（状況で切り替え）")
+                    .tag(DynamicIslandPriorityMode.automatic)
+                Text("ポモドーロを優先")
+                    .tag(DynamicIslandPriorityMode.pomodoro)
+                Text("開始中を優先")
+                    .tag(DynamicIslandPriorityMode.startedEntry)
+                Text("未完了タスクを優先")
+                    .tag(DynamicIslandPriorityMode.remainingTasks)
+            }
+            .tint(.primary)
             .disabled(!pomodoroSettings.allLiveActivitiesEnabled)
-        Picker("前に出すもの",
-               selection: dynamicIslandBinding(
-                   \.dynamicIslandPriorityMode
-               )) {
-            Text("自動（状況で切り替え）")
-                .tag(DynamicIslandPriorityMode.automatic)
-            Text("ポモドーロを優先")
-                .tag(DynamicIslandPriorityMode.pomodoro)
-            Text("開始中を優先")
-                .tag(DynamicIslandPriorityMode.startedEntry)
-            Text("未完了タスクを優先")
-                .tag(DynamicIslandPriorityMode.remainingTasks)
-        }
-        .tint(.primary)
-        .disabled(!pomodoroSettings.allLiveActivitiesEnabled)
-        Toggle("タスク名を表示",
-               isOn: binding(\.liveActivityShowsTaskNames))
+            Text("使用するかどうか、タスク名の表示、背景写真はLive Activityの設定で切り替えます。")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        } else {
+            Toggle("タスク名を表示",
+                   isOn: binding(\.liveActivityShowsTaskNames))
+                .disabled(!pomodoroSettings.allLiveActivitiesEnabled)
+            DisclosureGroup("Live Activityの背景写真") {
+                SurfacePhotoSettingsView(
+                    kind: .liveActivity,
+                    title: "Live Activity用",
+                    aspectRatio: 3.4,
+                    settings: $liveActivityPhoto
+                ) { onPhotoChange() }
+            }
             .disabled(!pomodoroSettings.allLiveActivitiesEnabled)
-        DisclosureGroup("Live Activityの背景写真") {
-            SurfacePhotoSettingsView(
-                kind: .liveActivity,
-                title: "Live Activity用",
-                aspectRatio: 3.4,
-                settings: $liveActivityPhoto
-            ) { onPhotoChange() }
+            Text("ロック画面とDynamic Islandに表示します。タスク名を隠すと「タスク1」のような表示になりますが、ボタンはそのまま使えます。Dynamic Islandの表示は、Dynamic Islandの設定で変えられます。")
+                .font(.caption)
+                .foregroundStyle(.secondary)
         }
-        .disabled(!pomodoroSettings.allLiveActivitiesEnabled)
-        Text("ロック画面とDynamic Islandに表示します。タスク名を隠すと「タスク1」のような表示になりますが、ボタンはそのまま使えます。")
-            .font(.caption)
-            .foregroundStyle(.secondary)
     }
 
     @ViewBuilder
@@ -236,10 +265,11 @@ struct LiveActivitySettingsRows: View {
         if pomodoroSettings.effectivePomodoroLiveActivityEnabled {
             preview(.pomodoro)
         }
-        Picker("Dynamic Islandの表示",
-               selection: dynamicIslandBinding(
-                   \.pomodoroDynamicIslandDisplay
-               )) {
+        if surface == .dynamicIsland {
+            Picker("Dynamic Islandの表示",
+                   selection: dynamicIslandBinding(
+                       \.pomodoroDynamicIslandDisplay
+                   )) {
             Text("キャラクター＋残り時間")
                 .tag(PomodoroDynamicIslandDisplay.characterAndTime)
             Text("トマト＋残り時間")
@@ -251,8 +281,9 @@ struct LiveActivitySettingsRows: View {
             Text("アイコンだけ")
                 .tag(PomodoroDynamicIslandDisplay.iconOnly)
         }
-        .tint(.primary)
-        .disabled(!pomodoroSettings.effectivePomodoroLiveActivityEnabled)
+            .tint(.primary)
+            .disabled(!pomodoroSettings.effectivePomodoroLiveActivityEnabled)
+        }
     }
 
     @ViewBuilder
@@ -262,6 +293,7 @@ struct LiveActivitySettingsRows: View {
         }
         LiveActivityKindDisplaySettingsRows(
             settings: kindDisplayBinding(\.startedDisplaySettings),
+            surface: surface,
             showsCountPattern: false,
             nameLabel: "名前")
             .disabled(
@@ -273,7 +305,11 @@ struct LiveActivitySettingsRows: View {
         if pomodoroSettings.effectiveRemainingLiveActivityEnabled {
             preview(.remaining)
         }
-        Toggle("0件でも表示し続ける",
+        if surface == .lockScreen {
+            // Which tasks are shown applies to both surfaces;
+            // it stays with the Lock Screen settings so it is
+            // not duplicated on the Dynamic Island screen.
+            Toggle("0件でも表示し続ける",
                isOn: binding(
                    \.remainingLiveActivityKeepWhenZeroEnabled))
             .disabled(!pomodoroSettings.effectiveRemainingLiveActivityEnabled)
@@ -331,16 +367,20 @@ struct LiveActivitySettingsRows: View {
             Text("開始時刻か期限が範囲内（過ぎたものも含む）のタスクを、近い順に出します。開始中のタスクは別の表示に出るため、件数にも入りません。")
                 .font(.caption)
                 .foregroundStyle(.secondary)
+            }
         }
         LiveActivityKindDisplaySettingsRows(
             settings: kindDisplayBinding(\.remainingDisplaySettings),
+            surface: surface,
             showsCountPattern: true,
             nameLabel: "タスク名")
             .disabled(
                 !pomodoroSettings.effectiveRemainingLiveActivityEnabled)
-        Text("未完了タスクはタグにかかわらず全件表示し、サイトは含みません。")
-            .font(.caption)
-            .foregroundStyle(.secondary)
+        if surface == .lockScreen {
+            Text("未完了タスクはタグにかかわらず全件表示し、サイトは含みません。")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
     }
 
     private func preview(
@@ -348,6 +388,7 @@ struct LiveActivitySettingsRows: View {
     ) -> some View {
         LiveActivityPreviewView(
             kind: kind,
+            surface: surface,
             settings: pomodoroSettings,
             theme: theme,
             characterID: characterID,
@@ -434,11 +475,15 @@ struct LiveActivitySettingsRows: View {
 
 /// The common display settings for one Live Activity kind
 /// (started entries / remaining tasks): same items, separate
-/// values. Dynamic Island left side (name / character / icon,
-/// combinable), right side (count / time / none), name character
-/// limit, overdue color, and Lock Screen row count and sizes.
+/// values. The Dynamic Island surface shows the left side
+/// (name / character / icon, combinable), right side (count /
+/// time / none), name character limit and overdue colour (which
+/// only colours the island); the Lock Screen surface shows the
+/// row count and sizes. One component, so the two screens
+/// cannot drift apart or duplicate a setting.
 struct LiveActivityKindDisplaySettingsRows: View {
     @Binding var settings: LiveActivityKindDisplaySettings
+    var surface: LiveActivitySettingsSurface = .lockScreen
     /// Remaining tasks choose how the count is written (2/3件 /
     /// 残2件); started entries show a plain count.
     var showsCountPattern: Bool
@@ -446,6 +491,7 @@ struct LiveActivityKindDisplaySettingsRows: View {
     var nameLabel: String
 
     var body: some View {
+        if surface == .dynamicIsland {
         Group {
             Text("Dynamic Islandの左側")
             Toggle(nameLabel, isOn: leadingItemBinding(.name))
@@ -489,8 +535,6 @@ struct LiveActivityKindDisplaySettingsRows: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
-        }
-        Group {
             Picker("超過の色", selection: $settings.overdueColor) {
                 Text("薄い赤").tag(RemainingOverdueColor.lightRed)
                 Text("赤").tag(RemainingOverdueColor.red)
@@ -498,6 +542,9 @@ struct LiveActivityKindDisplaySettingsRows: View {
                 Text("色なし").tag(RemainingOverdueColor.none)
             }
             .tint(.primary)
+        }
+        } else {
+        Group {
             Text("ロック画面の表示")
             HStack(spacing: 6) {
                 Text("表示行数")
@@ -532,6 +579,7 @@ struct LiveActivityKindDisplaySettingsRows: View {
             }
             .tint(.primary)
             .padding(.leading, 16)
+        }
         }
     }
 
@@ -663,6 +711,22 @@ struct PhoneWidgetSettingsSection: View {
                 showsCharacter: showCharacter && !characterHidden,
                 previewEntries: previewEntries
             ) { onPhotoChange() }
+        }
+        NavigationLink {
+            Form {
+                LiveActivitySettingsRows(
+                    surface: .dynamicIsland,
+                    liveActivityPhoto: $liveActivityPhoto,
+                    theme: theme,
+                    characterID: characterID,
+                    showsCharacter: showCharacter && !characterHidden,
+                    previewEntries: previewEntries
+                ) { onPhotoChange() }
+            }
+            .navigationTitle("Dynamic Island")
+            .navigationBarTitleDisplayMode(.inline)
+        } label: {
+            Text("Dynamic Island")
         }
         }
         .onChange(of: tag) { _, _ in onChange() }
@@ -1001,6 +1065,9 @@ struct LiveActivityPreviewView: View {
     }
 
     let kind: Kind
+    /// Lock Screen preview on the Live Activity screen, island
+    /// preview on the Dynamic Island screen.
+    var surface: LiveActivitySettingsSurface = .lockScreen
     let settings: PomodoroSettings
     let theme: SeasonalThemeDefinition
     let characterID: String
@@ -1022,42 +1089,52 @@ struct LiveActivityPreviewView: View {
 
     private var pomodoroPreview: some View {
         previewBlock {
-            lockPreview(backgroundHex: pomodoroState.backgroundHex) {
-                PomodoroLiveActivityLockContent(state: pomodoroState,
-                                                interactive: false)
+            if surface == .lockScreen {
+                lockPreview(backgroundHex: pomodoroState.backgroundHex) {
+                    PomodoroLiveActivityLockContent(state: pomodoroState,
+                                                    interactive: false)
+                }
+            } else {
+                islandPreview(pieces: IslandPreviewPieces(
+                    PomodoroDynamicIslandPieces(state: pomodoroState,
+                                                interactive: false)))
             }
-            islandPreview(pieces: IslandPreviewPieces(
-                PomodoroDynamicIslandPieces(state: pomodoroState,
-                                            interactive: false)))
         }
     }
 
     private var startedPreview: some View {
         previewBlock {
-            lockPreview(backgroundHex: startedState.backgroundHex) {
-                StartedEntryLiveActivityLockContent(
-                    state: startedState, entryID: "task-preview",
-                    kind: "task", interactive: false)
+            if surface == .lockScreen {
+                lockPreview(backgroundHex: startedState.backgroundHex) {
+                    StartedEntryLiveActivityLockContent(
+                        state: startedState, entryID: "task-preview",
+                        kind: "task", interactive: false)
+                }
+            } else {
+                islandPreview(pieces: IslandPreviewPieces(
+                    StartedEntryDynamicIslandPieces(
+                        state: startedState, entryID: "task-preview",
+                        kind: "task", interactive: false)))
             }
-            islandPreview(pieces: IslandPreviewPieces(
-                StartedEntryDynamicIslandPieces(
-                    state: startedState, entryID: "task-preview",
-                    kind: "task", interactive: false)))
         }
     }
 
     private var remainingPreview: some View {
         previewBlock {
-            lockPreview(backgroundHex: remainingState.backgroundHex) {
-                RemainingLiveActivityLockContent(
-                    state: remainingState, interactive: false,
-                    previewShowsPomodoroButton: true)
+            if surface == .lockScreen {
+                lockPreview(backgroundHex: remainingState.backgroundHex) {
+                    RemainingLiveActivityLockContent(
+                        state: remainingState, interactive: false,
+                        previewShowsPomodoroButton: true)
+                }
+            } else {
+                islandPreview(pieces: IslandPreviewPieces(
+                    RemainingDynamicIslandPieces(
+                        state: remainingState, interactive: false,
+                        previewShowsPomodoroButton: true)))
             }
-            islandPreview(pieces: IslandPreviewPieces(
-                RemainingDynamicIslandPieces(
-                    state: remainingState, interactive: false,
-                    previewShowsPomodoroButton: true)))
-            if settings.remainingDynamicIslandLeadingItems.isEmpty
+            if surface == .dynamicIsland,
+               settings.remainingDynamicIslandLeadingItems.isEmpty
                 && settings.remainingCountDisplay == .none {
                 Text("小さい表示は空っぽです（Dynamic Islandには出ません）")
                     .font(.caption)

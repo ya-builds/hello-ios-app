@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 /// Catalog of every selectable character, grouped by family.
 /// One character per family is free from the start; the rest all
@@ -86,7 +87,11 @@ enum CharacterCatalog {
 /// The one shared drawing of every character, used by the app, the
 /// home/lock-screen widgets, Live Activities and Watch so a
 /// character looks the same everywhere. Drawn in a 100x110 design
-/// box and scaled to `size` (the width).
+/// box and scaled to `size` (the width). The bear is the one
+/// exception: it uses the same portrait artwork as the main
+/// screen (`BearPortraitImage`, shared from Shared/) instead of a
+/// simplified drawn bear, so it does not look like a different
+/// character on small surfaces.
 struct CharacterFigureView: View {
     var character: String = "bear"
     var size: CGFloat = 56
@@ -285,6 +290,24 @@ struct CharacterFigureView: View {
     // Animals
 
     private var bear: some View {
+        // Same artwork as the main screen, fitted inside the
+        // design box so small surfaces keep their planned width.
+        // The happy heart / sleeping Zzz overlays in `body` still
+        // apply on top of the image.
+        Group {
+            if let image = BearPortraitImage.image {
+                Image(uiImage: image)
+                    .resizable()
+                    .scaledToFit()
+            } else {
+                drawnBear
+            }
+        }
+        .frame(width: size, height: size * 1.1)
+    }
+
+    /// Fallback if the embedded portrait cannot be decoded.
+    private var drawnBear: some View {
         let body = Color(red: 0.72, green: 0.52, blue: 0.36)
         return ZStack {
             handsAndFeet(body)

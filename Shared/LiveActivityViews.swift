@@ -534,7 +534,11 @@ struct PomodoroDynamicIslandPieces {
             Text(state.effectivePhase(isStale: isStale).label)
                 .font(.subheadline.weight(.semibold))
                 .lineLimit(1)
-                .frame(width: 64, alignment: .leading)
+                .fixedSize(horizontal: true, vertical: false)
+                .frame(width: dynamicIslandTextWidth(
+                    state.effectivePhase(isStale: isStale).label,
+                    textStyle: .subheadline, weight: .semibold),
+                       alignment: .leading)
         case .iconOnly:
             if state.appLockDisplay == .hide {
                 Image(systemName: "lock.fill")
@@ -1179,6 +1183,10 @@ struct RemainingLiveActivityPomodoroButton: View {
     /// Lock Screen: a small tomato-only button at the edge, so
     /// three task rows fit. Dynamic Island keeps the full button.
     var compactIcon: Bool = false
+    /// Height of the full labelled button; the expanded Dynamic
+    /// Island passes a shorter one so three task rows plus this
+    /// button fit its height.
+    var fullButtonHeight: CGFloat = 36
     /// Preview override; nil reads the real Pomodoro state.
     var previewShowsButton: Bool? = nil
 
@@ -1218,7 +1226,8 @@ struct RemainingLiveActivityPomodoroButton: View {
             } else {
                 LiveActivityCapsuleButton(
                     title: nextAction.title, icon: nextAction.icon,
-                    inkHex: state.inkHex, interactive: interactive, height: 36,
+                    inkHex: state.inkHex, interactive: interactive,
+                    height: fullButtonHeight,
                     action: .pomodoro(nextAction.action))
             }
         }
@@ -1410,12 +1419,21 @@ struct RemainingDynamicIslandPieces {
     }
 
     var expandedBottom: some View {
-        VStack(spacing: 8) {
+        // Same height-budget shrinking as the Lock Screen rows:
+        // at standard size three rows (about 110pt) plus the
+        // Pomodoro button overflowed the expanded island and the
+        // third row was cut off. The rows scale down together
+        // into the budget and the button is a little shorter, so
+        // all three rows and the button fit. The Lock Screen
+        // layout is unchanged.
+        VStack(spacing: 6) {
             RemainingLiveActivityTaskRows(state: state, skipForeground: .white,
                                           interactive: interactive,
-                                          rowLimit: 3)
+                                          rowLimit: 3,
+                                          heightBudget: 82)
             RemainingLiveActivityPomodoroButton(
                 state: state, interactive: interactive,
+                fullButtonHeight: 30,
                 previewShowsButton: previewShowsPomodoroButton)
         }
     }
