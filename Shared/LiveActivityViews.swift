@@ -634,7 +634,7 @@ struct StartedEntryLiveActivityCharacter: View {
                 accent: Color(hex: state.accentHex)
             )
         } else {
-            Image(systemName: effectiveKind == "task" ? "checklist" : state.themeSymbol)
+            Image(systemName: kind == "task" ? "checklist" : state.themeSymbol)
                 .font(.system(size: size * 0.55, weight: .bold))
                 .foregroundStyle(Color(hex: state.accentHex))
                 .frame(width: size, height: size)
