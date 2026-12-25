@@ -223,7 +223,6 @@ struct LiveActivityPreviewRow: View {
     let kind: LiveActivityPreviewView.Kind
     var surface: LiveActivitySettingsSurface = .lockScreen
     let settings: PomodoroSettings
-    var overduePreview: Bool = false
     let theme: SeasonalThemeDefinition
     let characterID: String
     let showsCharacter: Bool
@@ -585,59 +584,79 @@ struct RemainingStartedKindSettingsSection: View {
 
     var body: some View {
         Section {
-            LiveActivitySectionHeader(
-                title: kind.title,
-                isOn: enabledBinding,
-                switchDisabled:
-                    !pomodoroSettings.allLiveActivitiesEnabled)
-            LiveActivitySubheading(title: "共通")
-            RemainingStartedCommonRows(
-                kind: kind,
-                isEnabled: isEnabled,
-                overdueColor: overdueColorBinding,
-                pomodoroSettings: $pomodoroSettings)
-            LiveActivitySubheading(title: "ロック画面・Live Activity")
-            if isEnabled {
-                LiveActivityPreviewRow(
-                    kind: kind.previewKind,
-                    settings: pomodoroSettings,
-                    theme: theme,
-                    characterID: characterID,
-                    showsCharacter: showsCharacter,
-                    photo: liveActivityPhoto,
-                    previewEntries: previewEntries,
-                    overduePreview: overduePreview)
-            }
-            LiveActivityLockSettingsRows(
-                kind: kind, settings: kindDisplayBinding)
-                .disabled(!isEnabled)
-            LiveActivitySubheading(
-                title: "Dynamic Island（小さい表示）")
-            if isEnabled {
-                LiveActivityPreviewRow(
-                    kind: kind.previewKind,
-                    surface: .dynamicIsland,
-                    settings: pomodoroSettings,
-                    theme: theme,
-                    characterID: characterID,
-                    showsCharacter: showsCharacter,
-                    photo: liveActivityPhoto,
-                    previewEntries: previewEntries,
-                    overduePreview: overduePreview)
-            }
-            LiveActivityDynamicIslandSettingsRows(
-                settings: kindDisplayBinding,
-                rightTimeLabel: kind.rightTimeLabel)
-                .disabled(!isEnabled)
-            LiveActivitySubheading(title: "ウィジェット")
-            WidgetKindPreview(
-                kind: kind, settings: pomodoroSettings,
-                overduePreview: overduePreview)
-                .listRowInsets(EdgeInsets(
-                    top: 8, leading: 12, bottom: 8, trailing: 12))
-            WidgetKindSettingsRows(
-                kind: kind, showsTime: widgetShowsTimeBinding)
+            headerAndCommonRows
+            lockScreenRows
+            dynamicIslandRows
+            widgetRows
         }
+    }
+
+    @ViewBuilder
+    private var headerAndCommonRows: some View {
+        LiveActivitySectionHeader(
+            title: kind.title,
+            isOn: enabledBinding,
+            switchDisabled:
+                !pomodoroSettings.allLiveActivitiesEnabled)
+        LiveActivitySubheading(title: "共通")
+        RemainingStartedCommonRows(
+            kind: kind,
+            isEnabled: isEnabled,
+            overdueColor: overdueColorBinding,
+            pomodoroSettings: $pomodoroSettings)
+    }
+
+    @ViewBuilder
+    private var lockScreenRows: some View {
+        LiveActivitySubheading(title: "ロック画面・Live Activity")
+        if isEnabled {
+            LiveActivityPreviewRow(
+                kind: kind.previewKind,
+                settings: pomodoroSettings,
+                theme: theme,
+                characterID: characterID,
+                showsCharacter: showsCharacter,
+                photo: liveActivityPhoto,
+                previewEntries: previewEntries,
+                overduePreview: overduePreview)
+        }
+        LiveActivityLockSettingsRows(
+            kind: kind, settings: kindDisplayBinding)
+            .disabled(!isEnabled)
+    }
+
+    @ViewBuilder
+    private var dynamicIslandRows: some View {
+        LiveActivitySubheading(
+            title: "Dynamic Island（小さい表示）")
+        if isEnabled {
+            LiveActivityPreviewRow(
+                kind: kind.previewKind,
+                surface: .dynamicIsland,
+                settings: pomodoroSettings,
+                theme: theme,
+                characterID: characterID,
+                showsCharacter: showsCharacter,
+                photo: liveActivityPhoto,
+                previewEntries: previewEntries,
+                overduePreview: overduePreview)
+        }
+        LiveActivityDynamicIslandSettingsRows(
+            settings: kindDisplayBinding,
+            rightTimeLabel: kind.rightTimeLabel)
+            .disabled(!isEnabled)
+    }
+
+    @ViewBuilder
+    private var widgetRows: some View {
+        LiveActivitySubheading(title: "ウィジェット")
+        WidgetKindPreview(
+            kind: kind, settings: pomodoroSettings,
+            overduePreview: overduePreview)
+            .listRowInsets(EdgeInsets(
+                top: 8, leading: 12, bottom: 8, trailing: 12))
+        WidgetKindSettingsRows(
+            kind: kind, showsTime: widgetShowsTimeBinding)
     }
 }
 
