@@ -697,7 +697,7 @@ struct RemainingLiveActivityTaskRows: View {
 
     var body: some View {
         if state.appLockDisplay == .show, !state.displayTasks.isEmpty {
-            VStack(spacing: 6) {
+            VStack(spacing: 4) {
                 ForEach(Array(state.displayTasks.enumerated()),
                         id: \.element.id) { index, task in
                     HStack(spacing: 6) {
@@ -712,7 +712,7 @@ struct RemainingLiveActivityTaskRows: View {
                                 .accessibilityLabel("超過しています")
                         }
                         Text(displayTitle(task: task, index: index))
-                            .font(.headline.weight(.semibold))
+                            .font(.subheadline.weight(.semibold))
                             .lineLimit(1)
                             .truncationMode(.tail)
                         if let startText = startTimeText(task: task) {
@@ -731,7 +731,7 @@ struct RemainingLiveActivityTaskRows: View {
                             actionButton(task: task, index: index, action: "skip")
                         }
                     }
-                    .frame(height: 40)
+                    .frame(height: 34)
                 }
             }
         }
@@ -788,8 +788,8 @@ struct RemainingLiveActivityTaskRows: View {
     private func buttonContent(icon: String, label: String,
                                isSkip: Bool) -> some View {
         Image(systemName: icon)
-            .font(.system(size: 19, weight: .bold))
-            .frame(width: 46, height: 40)
+            .font(.system(size: 17, weight: .bold))
+            .frame(width: 40, height: 32)
             .background(
                 isSkip
                     ? Color(hex: state.inkHex).opacity(0.16)
@@ -808,6 +808,9 @@ struct RemainingLiveActivityTaskRows: View {
 struct RemainingLiveActivityPomodoroButton: View {
     var state: RemainingLiveActivityAttributes.ContentState
     var interactive: Bool = true
+    /// Lock Screen: a small tomato-only button at the edge, so
+    /// three task rows fit. Dynamic Island keeps the full button.
+    var compactIcon: Bool = false
     /// Preview override; nil reads the real Pomodoro state.
     var previewShowsButton: Bool? = nil
 
@@ -828,53 +831,91 @@ struct RemainingLiveActivityPomodoroButton: View {
 
     var body: some View {
         if state.appLockDisplay == .show, let nextAction {
-            LiveActivityCapsuleButton(
-                title: nextAction.title, icon: nextAction.icon,
-                inkHex: state.inkHex, interactive: interactive, height: 36,
-                action: .pomodoro(nextAction.action))
+            if compactIcon {
+                Group {
+                    #if MAIN_APP
+                    tomatoLabel(title: nextAction.title)
+                    #else
+                    if interactive {
+                        Button(intent: PomodoroLiveActivityIntent(
+                            action: nextAction.action)) {
+                            tomatoLabel(title: nextAction.title)
+                        }
+                    } else {
+                        tomatoLabel(title: nextAction.title)
+                    }
+                    #endif
+                }
+                .buttonStyle(.plain)
+            } else {
+                LiveActivityCapsuleButton(
+                    title: nextAction.title, icon: nextAction.icon,
+                    inkHex: state.inkHex, interactive: interactive, height: 36,
+                    action: .pomodoro(nextAction.action))
+            }
         }
+    }
+
+    private func tomatoLabel(title: String) -> some View {
+        TomatoIcon(size: 22)
+            .frame(width: 46, height: 32)
+            .background(Color(hex: state.inkHex), in: Capsule())
+            .overlay(Capsule().stroke(Color.white.opacity(0.45), lineWidth: 1))
+            .contentShape(Capsule())
+            .accessibilityLabel(title)
     }
 }
 
 /// Lock Screen content of the remaining-tasks Live Activity.
+/// No header/count row (counts live in Dynamic Island): three
+/// compact task rows, a tomato-only Pomodoro button at the left
+/// edge, and the character small at the right edge.
 struct RemainingLiveActivityLockContent: View {
     var state: RemainingLiveActivityAttributes.ContentState
     var interactive: Bool = true
     var previewShowsPomodoroButton: Bool? = nil
 
+    private var showsRows: Bool {
+        state.appLockDisplay == .show && !state.displayTasks.isEmpty
+    }
+
     var body: some View {
-        VStack(spacing: 8) {
-            HStack(spacing: 10) {
-                if state.showsCharacter {
-                    WidgetCharacterFace(
-                        characterID: state.characterID,
-                        sleeping: state.remainingCount == 0,
-                        size: 42,
-                        accent: Color(hex: state.accentHex)
-                    )
-                } else {
-                    Image(systemName: "pawprint.fill")
-                        .font(.title3.weight(.bold))
-                        .foregroundStyle(Color(hex: state.accentHex))
+        VStack(spacing: 6) {
+            if showsRows {
+                RemainingLiveActivityTaskRows(
+                    state: state,
+                    skipForeground: liveActivityForeground(
+                        backgroundHex: state.backgroundHex, photo: state.photo),
+                    interactive: interactive
+                )
+                HStack(spacing: 8) {
+                    RemainingLiveActivityPomodoroButton(
+                        state: state, interactive: interactive,
+                        previewShowsButton: previewShowsPomodoroButton,
+                        compactIcon: true)
+                    Spacer(minLength: 4)
+                    character(size: 30)
                 }
-                Text(state.headerText)
-                    .font(.title3.weight(.semibold))
-                    .lineLimit(1)
-                Spacer(minLength: 4)
-                if state.appLockDisplay != .hide {
-                    Text("\(state.headlineCount)")
-                        .font(.system(size: 34, weight: .bold, design: .rounded).monospacedDigit())
+            } else {
+                HStack(spacing: 10) {
+                    character(size: 42)
+                    Text(state.headerText)
+                        .font(.title3.weight(.semibold))
+                        .lineLimit(1)
+                    Spacer(minLength: 4)
+                    if state.appLockDisplay != .hide {
+                        Text("\(state.headlineCount)")
+                            .font(.system(size: 34, weight: .bold, design: .rounded).monospacedDigit())
+                    }
+                }
+                HStack(spacing: 8) {
+                    RemainingLiveActivityPomodoroButton(
+                        state: state, interactive: interactive,
+                        previewShowsButton: previewShowsPomodoroButton,
+                        compactIcon: true)
+                    Spacer(minLength: 4)
                 }
             }
-            RemainingLiveActivityTaskRows(
-                state: state,
-                skipForeground: liveActivityForeground(
-                    backgroundHex: state.backgroundHex, photo: state.photo),
-                interactive: interactive
-            )
-            RemainingLiveActivityPomodoroButton(
-                state: state, interactive: interactive,
-                previewShowsButton: previewShowsPomodoroButton)
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 10)
@@ -882,6 +923,22 @@ struct RemainingLiveActivityLockContent: View {
                                                 photo: state.photo))
         .background { LiveActivitySeasonalDecorations(backgroundHex: state.backgroundHex) }
         .liveActivityPhotoBackground(state.photo)
+    }
+
+    @ViewBuilder
+    private func character(size: CGFloat) -> some View {
+        if state.showsCharacter {
+            WidgetCharacterFace(
+                characterID: state.characterID,
+                sleeping: state.remainingCount == 0,
+                size: size,
+                accent: Color(hex: state.accentHex)
+            )
+        } else {
+            Image(systemName: "pawprint.fill")
+                .font(.title3.weight(.bold))
+                .foregroundStyle(Color(hex: state.accentHex))
+        }
     }
 }
 
