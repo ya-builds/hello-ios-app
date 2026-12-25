@@ -918,7 +918,7 @@ struct BehaviorBackup: Codable {
     /// HealthKit step goal. Optional so older backups still decode;
     /// missing means the integration is off.
     var health: HealthStepsState? = nil
-    /// Weather tasks (umbrella / coat). Optional so older backups
+    /// Weather tasks (umbrella). Optional so older backups
     /// still decode; missing means the feature is off.
     var weather: WeatherTaskState? = nil
 }
@@ -4082,6 +4082,7 @@ struct ContentView: View {
             )
             WeatherTaskSettingsSection(
                 store: weatherTasks,
+                taskTags: taskCategories,
                 isExpanded: behaviorExpansion("weather"),
                 onToggle: { on in
                     weatherTasks.setEnabled(on)
@@ -4203,7 +4204,7 @@ struct ContentView: View {
         } header: {
             Text("タグとバッジ対象")
         } footer: {
-            Text("ドラッグで並び替えられます。順番はタグバーに反映されます。目のボタンで、一覧のタグ選択に出す／出さないを切り替えられます（出さないタグもここや編集画面では選べます）。各タグの下で、バッジと「今日は済み」の対象にする日を選べます（毎日・通常の日・休みの日・平日・土日・曜日指定）。通常の日／休みの日は土日・祝日と設定→動作→基本動作で登録した期間で決まり、平日・土日は曜日のみです。ここで設定すると、標準のバッジ対象よりこの設定が優先されます。任意サイトは入りません。右の…から対象の日（すべてに合わせるを含む）、名前変更・統合、通常／タスクの種類変更、色、削除、最初に表示ができます。")
+            Text("ドラッグで並び替えられます。順番はタグバーに反映されます。目のボタンで、一覧のタグ選択に出す／出さないを切り替えられます（出さないタグもここや編集画面では選べます）。各タグの下に、バッジと「今日は済み」の対象の日が出ます。変更は右の…の「対象の日」からできます（毎日・通常の日・休みの日・平日・土日・曜日指定）。通常の日／休みの日は土日・祝日と設定→動作→基本動作で登録した期間で決まり、平日・土日は曜日のみです。ここで設定すると、標準のバッジ対象よりこの設定が優先されます。任意サイトは入りません。右の…から対象の日（すべてに合わせるを含む）、名前変更・統合、通常／タスクの種類変更、色、削除、最初に表示ができます。")
         }
     }
     .environment(\.editMode, .constant(.active))
@@ -4241,6 +4242,9 @@ struct ContentView: View {
             HStack(spacing: 8) {
                 Circle().fill(tagTint(category, selected: true)).frame(width: 12, height: 12)
                 Text(category)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .layoutPriority(1)
                 if !isPseudo {
                     Text(taskStore.isTaskTag(category) ? "タスク" : "通常")
                         .font(.caption2.weight(.semibold))
@@ -4248,19 +4252,12 @@ struct ContentView: View {
                         .padding(.horizontal, 5)
                         .padding(.vertical, 1)
                         .background(Color.secondary.opacity(0.15), in: Capsule())
+                        .fixedSize()
                 }
                 if initialCategory == category {
                     Image(systemName: "star.fill").foregroundStyle(.yellow).font(.caption)
                 }
-                if !isPseudo, !store.isShownInTagBar(category) {
-                    Text("タグ選択に出さない")
-                        .font(.caption2.weight(.semibold))
-                        .foregroundStyle(.orange)
-                        .padding(.horizontal, 5)
-                        .padding(.vertical, 1)
-                        .background(Color.orange.opacity(0.15), in: Capsule())
-                }
-                Spacer()
+                Spacer(minLength: 4)
                 if !isPseudo {
                     Button {
                         toggleTagBarVisibility(category)
@@ -4275,22 +4272,21 @@ struct ContentView: View {
                 }
                 Text("\(tagCount(category))件")
                     .font(.caption).foregroundStyle(.secondary)
+                    .fixedSize()
                 Menu {
                     Menu {
                         ForEach(DaySelectionKind.allCases) { kind in
                             Button {
-                                var selection = badgeSelection(for: category)
-                                selection.kind = kind
-                                setBadgeSelection(tag: category, selection: selection)
+                                setBadgeSelectionKind(tag: category, kind: kind)
                             } label: {
                                 Label(kind.label,
-                                      systemImage: badgeSelection(for: category).kind == kind
+                                      systemImage: storedBadgeSelection(for: category)?.kind == kind
                                           ? "checkmark.circle.fill" : "circle")
                             }
                         }
                         Divider()
                         Button { matchBadgeWeekdaysToAll(tag: category) } label: { Label("すべてに合わせる", systemImage: "calendar.badge.checkmark") }
-                        Button { setBadgeWeekdays(tag: category, all: false) } label: { Label("対象にしない", systemImage: "calendar.badge.minus") }
+                        Button { setBadgeWeekdays(tag: category, all: false) } label: { Label("バッジ・今日は済みの対象にしない", systemImage: "calendar.badge.minus") }
                     } label: { Label("対象の日", systemImage: "calendar") }
                     Divider()
                     Button {
@@ -4359,43 +4355,19 @@ struct ContentView: View {
                 }
                 .tint(.primary)
             }
-            HStack(spacing: 8) {
-                Menu {
-                    ForEach(DaySelectionKind.allCases) { kind in
-                        Button {
-                            var selection = badgeSelection(for: category)
-                            selection.kind = kind
-                            setBadgeSelection(tag: category, selection: selection)
-                        } label: {
-                            Label(kind.label,
-                                  systemImage: badgeSelection(for: category).kind == kind
-                                      ? "checkmark.circle.fill" : "circle")
-                        }
-                    }
-                    Divider()
-                    Button { setBadgeWeekdays(tag: category, all: false) } label: {
-                        Label("対象にしない", systemImage: "calendar.badge.minus")
-                    }
-                } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: "calendar")
-                        Text(badgeSelection(for: category).kind == .weekly
-                             && badgeSelection(for: category).weekdays.isEmpty
-                             ? "対象にしない"
-                             : badgeSelection(for: category).label)
-                        Image(systemName: "chevron.up.chevron.down")
-                            .font(.caption2)
-                    }
-                    .font(.caption.weight(.semibold))
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 5)
-                    .background(Color.secondary.opacity(0.12), in: Capsule())
-                }
-                .tint(.primary)
-                .accessibilityLabel("\(category)の対象の日、\(badgeSelection(for: category).label)")
+            HStack(spacing: 4) {
+                Image(systemName: "calendar")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                Text(badgeSelectionDisplayText(for: category))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
                 Spacer(minLength: 0)
             }
-            if badgeSelection(for: category).kind == .weekly {
+            .accessibilityLabel("\(category)の対象の日、\(badgeSelectionDisplayText(for: category))")
+            if storedBadgeSelection(for: category)?.kind == .weekly {
                 WeekdayToggleRowView(
                     tag: category,
                     weekdays: Set(badgeSelection(for: category).weekdays),
@@ -4553,6 +4525,7 @@ struct ContentView: View {
             }
         }
         BackupSettingsSection(onRestore: { showingImporter = true })
+        BackgroundShortcutGuideSection()
         Section("その他") {
             Button { browserSession.clearOpened() } label: { Label("開いたサイトを全部閉じる（\(browserSession.openedIDs.count)件）", systemImage: "xmark.circle") }
                 .disabled(browserSession.openedIDs.isEmpty)
@@ -6018,6 +5991,15 @@ struct ContentView: View {
         }
     }
 
+    /// Text shared from a task row: the task name, then its memo
+    /// (including this occurrence's extra memo) when there is one.
+    private func taskShareText(_ card: TaskCardData) -> String {
+        let memo = card.displayMemo
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return memo.isEmpty ? card.definition.text
+            : "\(card.definition.text)\n\(memo)"
+    }
+
     @ViewBuilder
     private func taskMenu(_ card: TaskCardData) -> some View {
         if card.isPending, card.occurrence.startedAt == nil {
@@ -6070,6 +6052,9 @@ struct ContentView: View {
             templateSaveDefinition = card.definition
         } label: {
             Label("テンプレートに保存", systemImage: "doc.on.doc")
+        }
+        ShareLink(item: taskShareText(card)) {
+            Label("共有", systemImage: "square.and.arrow.up")
         }
         Button(role: .destructive) {
             deleteTaskOccurrenceWithUndo(card)
@@ -6658,44 +6643,13 @@ struct ContentView: View {
         }
     }
 
-    /// Creates today's one-off weather task in the first task tag.
-    /// Returns true when the task exists afterwards, including when
-    /// the same title was already created for the day by hand.
+    /// Creates today's one-off weather task through the shared
+    /// creator, so the foreground and day-rollover checks make
+    /// exactly the same task.
     private func createWeatherTask(kind: WeatherTaskKind, logicalDay: Date, memo: String, title: String) -> Bool {
-        let calendar = Calendar.current
-        let day = calendar.startOfDay(for: logicalDay)
-        // The same kind for the day counts as existing whatever
-        // place name the title carries (or none, made by hand).
-        let alreadyExists = taskStore.definitions.contains { definition in
-            (definition.text == title
-                || definition.text == kind.title
-                || definition.text.hasPrefix("\(kind.title)（"))
-                && calendar.startOfDay(for: definition.startDay) == day
-        }
-        if alreadyExists { return true }
-        var tag = taskCategories.first
-        if tag == nil {
-            var name = "タスク"
-            var suffix = 2
-            while store.categories.contains(name) {
-                name = "タスク\(suffix)"
-                suffix += 1
-            }
-            store.addCategory(name)
-            taskStore.setKind(.task, for: name)
-            tag = name
-        }
-        guard let tag else { return false }
-        taskStore.upsertDefinition(TaskDefinition(
-            tag: tag,
-            text: title,
-            memo: memo,
-            hour: 7,
-            minute: 0,
-            repeatKind: .once,
-            startDay: day,
-            endDay: day))
-        return true
+        WeatherTaskCreator.create(
+            kind: kind, logicalDay: logicalDay, memo: memo, title: title,
+            linkStore: store, taskStore: taskStore, weather: weatherTasks)
     }
 
     private func showCheckResult(_ text: String) {
@@ -7458,6 +7412,37 @@ struct ContentView: View {
         badgeDaySelectionsByTag[tag] ?? DaySelection(kind: .weekly, weekdays: [])
     }
 
+    /// The tag's stored/derived selection, or nil when the tag is
+    /// not a badge target at all. A missing tag must not look like
+    /// 曜日指定 with no weekdays chosen.
+    private func storedBadgeSelection(for tag: String) -> DaySelection? {
+        badgeDaySelectionsByTag[tag]
+    }
+
+    /// Small one-line label for the tag row, e.g.
+    /// "バッジ・今日は済み: 毎日" or "バッジ・今日は済み: 対象なし".
+    private func badgeSelectionDisplayText(for tag: String) -> String {
+        guard let selection = storedBadgeSelection(for: tag),
+              !(selection.kind == .weekly && selection.weekdays.isEmpty)
+        else { return "バッジ・今日は済み: 対象なし" }
+        return "バッジ・今日は済み: \(selection.label)"
+    }
+
+    /// Changes a tag's target days from the … menu. Switching to
+    /// 曜日指定 keeps the weekdays the previous selection covered
+    /// (or Mon-Fri), so it never lands on an empty weekday set
+    /// that looks like 対象なし.
+    private func setBadgeSelectionKind(tag: String, kind: DaySelectionKind) {
+        var selection = badgeSelection(for: tag)
+        if kind == .weekly, selection.weekdays.isEmpty {
+            let covered = selection.legacyWeekdays
+            selection.weekdays = covered.isEmpty
+                ? [2, 3, 4, 5, 6] : Array(covered).sorted()
+        }
+        selection.kind = kind
+        setBadgeSelection(tag: tag, selection: selection)
+    }
+
     private func setBadgeSelection(tag: String, selection: DaySelection) {
         var dict = badgeDaySelectionsByTag
         dict[tag] = selection
@@ -8164,6 +8149,7 @@ extension URL: @retroactive Identifiable { public var id: String { absoluteStrin
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("6.97", ["日替わり処理とタスクの設定を見直しました。"]),
         ("6.96", ["バックアップをiCloudへ同期コピーできるようにしました。"]),
         ("6.95", ["設定画面を見直しました。"]),
         ("6.94", ["ウィジェットの表示を見直しました。"]),

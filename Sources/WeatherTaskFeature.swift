@@ -1,18 +1,12 @@
 import SwiftUI
 import CoreLocation
 
-// MARK: - Weather tasks (umbrella / coat)
+// MARK: - Weather tasks (umbrella)
 
 enum WeatherTaskKind: String, Codable, CaseIterable, Equatable {
     case umbrella
-    case coat
 
-    var title: String {
-        switch self {
-        case .umbrella: return "傘を持っていく"
-        case .coat: return "上着を持っていく"
-        }
-    }
+    var title: String { "傘を持っていく" }
 }
 
 enum WeatherLocationSource: String, Codable, CaseIterable, Identifiable, Equatable {
@@ -96,6 +90,13 @@ struct WeatherTaskState: Codable, Equatable {
     /// Logical day key of the last successful forecast check.
     var lastCheckedDayKey: String?
     var lastSummary: String?
+    /// Start time for the created task. Off by default (including
+    /// older backups without these fields, which used to get 7:00).
+    var startTimeEnabled: Bool = false
+    var startHour: Int = 7
+    var startMinute: Int = 0
+    /// Task tag for the created task. Nil means the first task tag.
+    var taskTag: String?
 
     init() {}
 
@@ -111,6 +112,10 @@ struct WeatherTaskState: Codable, Equatable {
         createdRecordKeys = try container.decodeIfPresent([String].self, forKey: .createdRecordKeys) ?? []
         lastCheckedDayKey = try container.decodeIfPresent(String.self, forKey: .lastCheckedDayKey)
         lastSummary = try container.decodeIfPresent(String.self, forKey: .lastSummary)
+        startTimeEnabled = try container.decodeIfPresent(Bool.self, forKey: .startTimeEnabled) ?? false
+        startHour = min(max(try container.decodeIfPresent(Int.self, forKey: .startHour) ?? 7, 0), 23)
+        startMinute = min(max(try container.decodeIfPresent(Int.self, forKey: .startMinute) ?? 0, 0), 59)
+        taskTag = try container.decodeIfPresent(String.self, forKey: .taskTag)
     }
 }
 
@@ -208,10 +213,6 @@ final class WeatherTaskStore: ObservableObject {
 
     /// Rain probability (%) at or above which an umbrella task is made.
     static let rainProbabilityThreshold = 50
-    /// A coat task is made when the low is at or below this, or the
-    /// high is at or below `coatHighThreshold`.
-    static let coatLowThreshold = 10.0
-    static let coatHighThreshold = 15.0
 
     init() {
         if let data = UserDefaults.standard.data(forKey: stateKey),
@@ -226,6 +227,24 @@ final class WeatherTaskStore: ObservableObject {
     var source: WeatherLocationSource { state.source }
     var cityName: String { state.cityName }
     var places: [WeatherPlace] { state.places }
+    var startTimeEnabled: Bool { state.startTimeEnabled }
+    var startHour: Int { state.startHour }
+    var startMinute: Int { state.startMinute }
+    var taskTag: String? { state.taskTag }
+
+    func setStartTime(enabled: Bool, hour: Int, minute: Int) {
+        state.startTimeEnabled = enabled
+        state.startHour = min(max(hour, 0), 23)
+        state.startMinute = min(max(minute, 0), 59)
+        save()
+    }
+
+    /// Nil (or empty) means the first task tag.
+    func setTaskTag(_ tag: String?) {
+        let trimmed = tag?.trimmingCharacters(in: .whitespacesAndNewlines)
+        state.taskTag = (trimmed?.isEmpty ?? true) ? nil : trimmed
+        save()
+    }
 
     private static func normalised(_ input: WeatherTaskState) -> WeatherTaskState {
         var state = input
@@ -420,11 +439,6 @@ final class WeatherTaskStore: ObservableObject {
             if let rainProbability, rainProbability >= WeatherTaskStore.rainProbabilityThreshold {
                 result.append(.umbrella)
             }
-            let coldLow = lowTemperature.map { $0 <= WeatherTaskStore.coatLowThreshold } ?? false
-            let coldHigh = highTemperature.map { $0 <= WeatherTaskStore.coatHighThreshold } ?? false
-            if coldLow || coldHigh {
-                result.append(.coat)
-            }
             return result
         }
 
@@ -450,15 +464,23 @@ final class WeatherTaskStore: ObservableObject {
     /// nothing and is retried on the next open.
     func check(boundary: DayBoundary, force: Bool = false,
                askLocationPermission: Bool = false,
+               fromBackgroundShortcut: Bool = false,
                createTask: (WeatherTaskKind, Date, String, String) -> Bool) async -> [String] {
         guard state.enabled, !isChecking else { return [] }
         let today = boundary.logicalDate(for: Date())
         let todayKey = Self.dayKey(today)
         if !force {
             guard state.lastCheckedDayKey != todayKey else { return [] }
-            // Morning only: an umbrella task first appearing in the
-            // evening would not help anyone.
-            guard Calendar.current.component(.hour, from: Date()) < 12 else { return [] }
+            // Morning only when the app is opened: an umbrella task
+            // first appearing in the evening would not help anyone.
+            // The day-rollover Shortcut runs at the user's chosen
+            // time (just after the day boundary), so it checks
+            // whenever it runs. Either way it is once per day, and
+            // a failed location/forecast fetch does not mark the
+            // day checked.
+            guard fromBackgroundShortcut
+                    || Calendar.current.component(.hour, from: Date()) < 12
+            else { return [] }
         }
         isChecking = true
         defer { isChecking = false }
@@ -799,6 +821,8 @@ final class WeatherTaskStore: ObservableObject {
 
 struct WeatherTaskSettingsSection: View {
     @ObservedObject var store: WeatherTaskStore
+    /// Task tags in category order, for the created task's tag.
+    var taskTags: [String] = []
     @Binding var isExpanded: Bool
     var onToggle: (Bool) -> Void
     var onSourceChange: (WeatherLocationSource) -> Void
@@ -892,6 +916,42 @@ struct WeatherTaskSettingsSection: View {
                     }
                 }
             }
+            Toggle("開始時刻を設定", isOn: Binding(
+                get: { store.startTimeEnabled },
+                set: { store.setStartTime(enabled: $0,
+                                          hour: store.startHour,
+                                          minute: store.startMinute) }
+            ))
+            if store.startTimeEnabled {
+                DatePicker("開始時刻", selection: Binding(
+                    get: {
+                        Calendar.current.date(
+                            bySettingHour: store.startHour,
+                            minute: store.startMinute,
+                            second: 0, of: Date()) ?? Date()
+                    },
+                    set: { date in
+                        let calendar = Calendar.current
+                        store.setStartTime(
+                            enabled: true,
+                            hour: calendar.component(.hour, from: date),
+                            minute: calendar.component(.minute, from: date))
+                    }
+                ), displayedComponents: .hourAndMinute)
+            }
+            Picker("タグ", selection: Binding(
+                get: { store.taskTag ?? "" },
+                set: { store.setTaskTag($0.isEmpty ? nil : $0) }
+            )) {
+                Text("一番上のタスクタグ").tag("")
+                ForEach(taskTags, id: \.self) { tag in
+                    Text(tag).tag(tag)
+                }
+                if let selected = store.taskTag, !taskTags.contains(selected) {
+                    Text(selected).tag(selected)
+                }
+            }
+            .tint(.primary)
             if store.enabled {
                 if store.locationPermissionNeeded {
                     Button("現在地の許可を確認") { onPermission() }
@@ -905,7 +965,7 @@ struct WeatherTaskSettingsSection: View {
                         .foregroundStyle(.secondary)
                 }
             }
-            Text("朝にアプリを開いたとき、その日の予報を確認します。降水確率\(WeatherTaskStore.rainProbabilityThreshold)%以上で「傘を持っていく」、最低\(Int(WeatherTaskStore.coatLowThreshold))℃以下か最高\(Int(WeatherTaskStore.coatHighThreshold))℃以下で「上着を持っていく」をその日だけ出します。市区町村は複数登録でき、条件に当たった場所のうち一番上の場所がタスク名に入ります。現在地は確認のときだけ使います。天気予報：Open-Meteo")
+            Text("朝にアプリを開いたときと、日替わり処理（裏）のときに、その日の予報を確認します。降水確率\(WeatherTaskStore.rainProbabilityThreshold)%以上で「傘を持っていく」をその日だけ出します。期限はその日の終わりで、過ぎたら自動で終了します。市区町村は複数登録でき、条件に当たった場所のうち一番上の場所がタスク名に入ります。現在地は確認のときだけ使います。天気予報：Open-Meteo")
                 .font(.caption)
                 .foregroundStyle(.secondary)
         }

@@ -252,6 +252,10 @@ enum TaskRepeatKind: String, Codable, CaseIterable, Identifiable, Equatable {
     case weekends
     case weekly
     case monthly
+    case monthlyWeekday
+    case monthlyNormalDay
+    case monthlyLastNormalDay
+    case monthlyLastDay
     case everyDays
     case everyWeeks
 
@@ -267,6 +271,10 @@ enum TaskRepeatKind: String, Codable, CaseIterable, Identifiable, Equatable {
         case .weekends: return "土日"
         case .weekly: return "曜日指定"
         case .monthly: return "毎月"
+        case .monthlyWeekday: return "毎月第○曜日"
+        case .monthlyNormalDay: return "通常の日の○日目"
+        case .monthlyLastNormalDay: return "通常の日の最後の日"
+        case .monthlyLastDay: return "月末"
         case .everyDays: return "○日ごと"
         case .everyWeeks: return "○週間ごと"
         }
@@ -367,6 +375,37 @@ func taskWeekdayLabel(_ weekday: Int) -> String {
     let labels = ["日", "月", "火", "水", "木", "金", "土"]
     guard (1...7).contains(weekday) else { return "" }
     return labels[weekday - 1]
+}
+
+/// One-line repeat label shared by task definitions and templates.
+/// `monthDay` carries the day of month for `.monthly`, the nth
+/// (1...4, 5 = last) for `.monthlyWeekday`, and the nth ordinary
+/// day for `.monthlyNormalDay`; `weekdays` carries the single
+/// weekday for `.monthlyWeekday`.
+func taskRepeatText(kind: TaskRepeatKind, weekdays: [Int],
+                    monthDay: Int, intervalValue: Int) -> String {
+    switch kind {
+    case .once: return "1回だけ"
+    case .daily: return "毎日"
+    case .normalDays: return "通常の日"
+    case .restDays: return "休みの日"
+    case .weekdays: return "平日"
+    case .weekends: return "土日"
+    case .weekly:
+        let names = weekdays.sorted().map(taskWeekdayLabel).joined(separator: "・")
+        return names.isEmpty ? "曜日指定" : names
+    case .monthly: return "毎月\(monthDay)日"
+    case .monthlyWeekday:
+        let nth = ["第一", "第二", "第三", "第四", "最終"]
+        let index = min(max(monthDay, 1), 5) - 1
+        let weekday = weekdays.sorted().first ?? 2
+        return "毎月\(nth[index])\(taskWeekdayLabel(weekday))曜日"
+    case .monthlyNormalDay: return "通常の日の\(monthDay)日目"
+    case .monthlyLastNormalDay: return "通常の日の最後の日"
+    case .monthlyLastDay: return "月末"
+    case .everyDays: return "\(intervalValue)日ごと"
+    case .everyWeeks: return "\(intervalValue)週間ごと"
+    }
 }
 
 // MARK: - Models
@@ -542,29 +581,8 @@ struct TaskDefinition: Identifiable, Codable, Equatable {
     }
 
     var repeatText: String {
-        switch repeatKind {
-        case .once:
-            return "1回だけ"
-        case .daily:
-            return "毎日"
-        case .normalDays:
-            return "通常の日"
-        case .restDays:
-            return "休みの日"
-        case .weekdays:
-            return "平日"
-        case .weekends:
-            return "土日"
-        case .weekly:
-            let names = weekdays.sorted().map(taskWeekdayLabel).joined(separator: "・")
-            return names.isEmpty ? "曜日指定" : names
-        case .monthly:
-            return "毎月\(monthDay)日"
-        case .everyDays:
-            return "\(intervalValue)日ごと"
-        case .everyWeeks:
-            return "\(intervalValue)週間ごと"
-        }
+        taskRepeatText(kind: repeatKind, weekdays: weekdays,
+                       monthDay: monthDay, intervalValue: intervalValue)
     }
 
     var summaryText: String {
@@ -783,20 +801,8 @@ struct TaskTemplate: Identifiable, Codable, Equatable {
     var timeText: String { String(format: "%d:%02d", hour, minute) }
 
     var repeatText: String {
-        switch repeatKind {
-        case .once: return "1回だけ"
-        case .daily: return "毎日"
-        case .normalDays: return "通常の日"
-        case .restDays: return "休みの日"
-        case .weekdays: return "平日"
-        case .weekends: return "土日"
-        case .weekly:
-            let names = weekdays.sorted().map(taskWeekdayLabel).joined(separator: "・")
-            return names.isEmpty ? "曜日指定" : names
-        case .monthly: return "毎月\(monthDay)日"
-        case .everyDays: return "\(intervalValue)日ごと"
-        case .everyWeeks: return "\(intervalValue)週間ごと"
-        }
+        taskRepeatText(kind: repeatKind, weekdays: weekdays,
+                       monthDay: monthDay, intervalValue: intervalValue)
     }
 
     /// One-line summary for the template list, e.g. "仕事・平日 9:00・目安30分".
@@ -1014,10 +1020,37 @@ final class TaskStore: ObservableObject {
         var templates: [TaskTemplate]? = nil
     }
 
-    init() {
+    /// `generateOnInit: false` is for the background day-rollover
+    /// order (apply pending actions, expire, save yesterday's
+    /// record, then generate), where generating in init would run
+    /// expiry/generation before the pending actions are applied.
+    init(generateOnInit: Bool = true) {
         loadFromDefaults()
-        generateOccurrences()
+        if generateOnInit {
+            generateOccurrences()
+        }
         prunePhotoFiles()
+    }
+
+    /// The occurrence for a definition on a scheduled day, creating
+    /// it when it does not exist yet (a widget action on a future
+    /// entry whose occurrence has not been generated). Returns nil
+    /// when the definition is gone or that day was deleted.
+    func ensureOccurrence(definitionID: UUID, scheduledDay: Date) -> UUID? {
+        let day = Calendar.current.startOfDay(for: scheduledDay)
+        if let existing = occurrences.first(where: {
+            $0.definitionID == definitionID
+                && Calendar.current.startOfDay(for: $0.scheduledDay) == day
+        }) {
+            return existing.status == .deleted ? nil : existing.id
+        }
+        guard definitions.contains(where: { $0.id == definitionID })
+        else { return nil }
+        let occurrence = TaskOccurrence(definitionID: definitionID,
+                                        scheduledDay: day)
+        occurrences.append(occurrence)
+        save()
+        return occurrence.id
     }
 
     var dayBoundary: DayBoundary { DayBoundary(minutes: dayBoundaryMinutes) }
@@ -1558,6 +1591,41 @@ final class TaskStore: ObservableObject {
         case .monthly:
             let lastDay = calendar.range(of: .day, in: .month, for: day)?.count ?? 31
             return calendar.component(.day, from: day) == min(definition.monthDay, lastDay)
+        case .monthlyWeekday:
+            guard let targetWeekday = definition.weekdays.sorted().first,
+                  weekday == targetWeekday else { return false }
+            let dayOfMonth = calendar.component(.day, from: day)
+            if definition.monthDay >= 5 {
+                // 最終: no same weekday left in this month.
+                let lastDay = calendar.range(of: .day, in: .month, for: day)?.count ?? 31
+                return dayOfMonth + 7 > lastDay
+            }
+            return (dayOfMonth - 1) / 7 + 1 == max(definition.monthDay, 1)
+        case .monthlyNormalDay, .monthlyLastNormalDay:
+            let overrides = DayPeriodStore.load()
+            guard DayTypeCalendar.kind(for: day, overrides: overrides) == .normal
+            else { return false }
+            guard let month = calendar.dateInterval(of: .month, for: day)
+            else { return false }
+            var normalDays: [Date] = []
+            var cursor = calendar.startOfDay(for: month.start)
+            while cursor < month.end {
+                if DayTypeCalendar.kind(for: cursor, overrides: overrides) == .normal {
+                    normalDays.append(cursor)
+                }
+                guard let next = calendar.date(byAdding: .day, value: 1, to: cursor)
+                else { break }
+                cursor = next
+            }
+            if definition.repeatKind == .monthlyLastNormalDay {
+                return normalDays.last == day
+            }
+            let nth = max(definition.monthDay, 1)
+            return normalDays.indices.contains(nth - 1)
+                && normalDays[nth - 1] == day
+        case .monthlyLastDay:
+            let lastDay = calendar.range(of: .day, in: .month, for: day)?.count ?? 31
+            return calendar.component(.day, from: day) == lastDay
         case .everyDays:
             let diff = calendar.dateComponents([.day], from: start, to: day).day ?? 0
             return diff % max(definition.intervalValue, 1) == 0
@@ -2495,6 +2563,9 @@ struct TaskDefinitionEditView: View {
         if repeatKind == .weekly, weekdays.isEmpty {
             return "曜日を1つ以上選んでください。"
         }
+        if repeatKind == .monthlyWeekday, weekdays.isEmpty {
+            return "曜日を選んでください。"
+        }
         if hasEndDay, Calendar.current.startOfDay(for: endDay) < Calendar.current.startOfDay(for: startDay) {
             return "終了日は開始日以降にしてください。"
         }
@@ -2628,6 +2699,17 @@ struct TaskDefinitionEditView: View {
                             Text(kind.label).tag(kind)
                         }
                     }
+                    .onChange(of: repeatKind) { _, kind in
+                        if kind == .monthlyWeekday {
+                            monthDay = min(max(monthDay, 1), 5)
+                            if weekdays.count != 1 {
+                                weekdays = [weekdays.sorted().first
+                                    ?? Calendar.current.component(
+                                        .weekday,
+                                        from: DayBoundary.current.logicalDate(for: Date()))]
+                            }
+                        }
+                    }
                     if repeatKind == .normalDays || repeatKind == .restDays {
                         Text("通常の日／休みの日は、土日・祝日と設定→動作→基本動作で登録した期間で決まります。平日・土日は曜日のみです。")
                             .font(.caption)
@@ -2638,6 +2720,28 @@ struct TaskDefinitionEditView: View {
                     }
                     if repeatKind == .monthly {
                         Stepper("毎月\(monthDay)日", value: $monthDay, in: 1...31)
+                    }
+                    if repeatKind == .monthlyWeekday {
+                        Picker("何回目の曜日", selection: $monthDay) {
+                            Text("第一").tag(1)
+                            Text("第二").tag(2)
+                            Text("第三").tag(3)
+                            Text("第四").tag(4)
+                            Text("最終").tag(5)
+                        }
+                        singleWeekdayPicker
+                    }
+                    if repeatKind == .monthlyNormalDay {
+                        Stepper("通常の日の\(monthDay)日目",
+                                value: $monthDay, in: 1...31)
+                        Text("通常の日／休みの日は、土日・祝日と設定→動作→基本動作で登録した期間で決まります。その月にその日目がない月は出ません。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    if repeatKind == .monthlyLastNormalDay {
+                        Text("通常の日／休みの日は、土日・祝日と設定→動作→基本動作で登録した期間で決まります。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
                     }
                     if repeatKind == .everyDays {
                         Stepper("\(intervalValue)日ごと", value: $intervalValue, in: 1...365)
@@ -2899,6 +3003,27 @@ struct TaskDefinitionEditView: View {
         }
     }
 
+    /// One weekday only, for 毎月第○曜日.
+    private var singleWeekdayPicker: some View {
+        HStack(spacing: 6) {
+            ForEach(1...7, id: \.self) { weekday in
+                let isSelected = weekdays == [weekday]
+                Button {
+                    weekdays = [weekday]
+                } label: {
+                    Text(taskWeekdayLabel(weekday))
+                        .font(.subheadline.weight(.semibold))
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 6)
+                        .foregroundStyle(isSelected ? Color.white : Color.primary)
+                        .background(isSelected ? Color.teal : Color.secondary.opacity(0.15),
+                                    in: RoundedRectangle(cornerRadius: 8))
+                }
+                .buttonStyle(.plain)
+            }
+        }
+    }
+
     private func save() {
         guard validationMessage == nil else { return }
         if let editingTemplate {
@@ -2928,8 +3053,10 @@ struct TaskDefinitionEditView: View {
             hour: calendar.component(.hour, from: savedTime),
             minute: calendar.component(.minute, from: savedTime),
             repeatKind: repeatKind,
-            weekdays: Array(weekdays),
-            monthDay: monthDay,
+            weekdays: repeatKind == .monthlyWeekday
+                ? [weekdays.sorted().first ?? 2] : Array(weekdays),
+            monthDay: repeatKind == .monthlyWeekday
+                ? min(max(monthDay, 1), 5) : monthDay,
             intervalValue: intervalValue,
             startDay: savedStartDay,
             endDay: hasEndDay ? endDay : nil,
@@ -2978,8 +3105,10 @@ struct TaskDefinitionEditView: View {
             hour: calendar.component(.hour, from: time),
             minute: calendar.component(.minute, from: time),
             repeatKind: repeatKind,
-            weekdays: Array(weekdays),
-            monthDay: monthDay,
+            weekdays: repeatKind == .monthlyWeekday
+                ? [weekdays.sorted().first ?? 2] : Array(weekdays),
+            monthDay: repeatKind == .monthlyWeekday
+                ? min(max(monthDay, 1), 5) : monthDay,
             intervalValue: intervalValue,
             estimateMinutes: hasEstimate
                 ? Int(estimateText.trimmingCharacters(in: .whitespacesAndNewlines))

@@ -438,20 +438,11 @@ struct TodayRemainingPocketLinkIntent: AppIntent {
 
 struct DayRolloverPocketLinkIntent: AppIntent {
     static var title: LocalizedStringResource = "日替わり処理（裏）"
-    static var description = IntentDescription("アプリを開かずに、期限切れのタスクを終了してから今日の繰り返しタスクを作成します。ロック中でも実行できます。バッジやウィジェットの更新は「ホーム画面を更新する（裏）」で別に行います。")
+    static var description = IntentDescription("アプリを開かずに、ウィジェット／Watchで押した操作の反映、期限切れの終了、昨日の記録の保存、今日の繰り返しタスクの作成、天気タスクの確認をこの順に行います。ロック中でも実行できます。バッジやウィジェットの更新は「ホーム画面を更新する（裏）」で別に行います。")
     static var openAppWhenRun = false
 
     func perform() async throws -> some IntentResult {
-        await MainActor.run {
-            let taskStore = TaskStore()
-            // Expiry first, so a daily-discard task that expired
-            // does not block today's occurrence.
-            let startedExpired = taskStore.expireOverdueTasks()
-            let generatedStartedExpired = taskStore.generateOccurrences()
-            if startedExpired || generatedStartedExpired {
-                PomodoroStore.perform(action: "end")
-            }
-        }
+        await BackgroundDayRollover.run()
         PocketLinkIntentData.notifyStoredDataChanged()
         return .result()
     }
@@ -510,7 +501,7 @@ struct BackgroundRefreshPocketLinkIntent: AppIntent {
 
 struct HomeScreenUpdatePocketLinkIntent: AppIntent {
     static var title: LocalizedStringResource = "ホーム画面を更新する（裏）"
-    static var description = IntentDescription("アプリを開かずに、バッジ、ウィジェット、通知、Live Activityを最新の状態に更新します。ロック中でも実行できます。")
+    static var description = IntentDescription("アプリを開かずに、ウィジェット／Watchで押した操作を反映してから、バッジ、ウィジェット、通知、Live Activity、Apple Watchを最新の状態に更新します。ロック中でも実行できます。")
     static var openAppWhenRun = false
 
     func perform() async throws -> some IntentResult {

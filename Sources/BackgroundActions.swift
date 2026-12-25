@@ -415,6 +415,419 @@ enum BackgroundBadgeTargets {
     }
 }
 
+// MARK: - Pending widget / Watch actions (shared background path)
+
+/// Applies queued widget and Watch actions without opening the app.
+/// This is the background counterpart of ContentView's
+/// applyPendingWidgetActions / applyPendingWatchActions, minus
+/// points: awarding/revoking points stays a foreground moment (the
+/// user wants to see points increase when the app opens), and
+/// reconcilePoints on the next open awards completions applied
+/// here from their done/completed timestamps. An undo applied here
+/// clears those timestamps, so no point is awarded for it later;
+/// a point already awarded in the foreground for an entry undone
+/// here is revoked on the next open only for the all-done bonus,
+/// matching the foreground undo path's bonus handling as closely
+/// as stored data allows.
+///
+/// Face ID lock: the foreground holds pending actions until
+/// unlock, and a background process cannot know whether the app
+/// is currently unlocked, so with the lock on nothing is drained
+/// here and the actions wait for the next unlock, as before.
+@MainActor
+enum BackgroundPendingActions {
+    /// Returns true when anything was applied.
+    @discardableResult
+    static func apply(linkStore: LinkStore, taskStore: TaskStore) -> Bool {
+        guard !AppLockStore.currentConfig().enabled else { return false }
+        var applied = false
+        applied = applyWatchActions(linkStore: linkStore,
+                                    taskStore: taskStore) || applied
+        applied = applyWidgetActions(linkStore: linkStore,
+                                     taskStore: taskStore) || applied
+        return applied
+    }
+
+    private static func applyWatchActions(linkStore: LinkStore,
+                                          taskStore: TaskStore) -> Bool {
+        let actions = WatchSyncManager.shared.drainPendingActions()
+        guard !actions.isEmpty else { return false }
+        for action in actions.sorted(by: { $0.createdAt < $1.createdAt }) {
+            if action.entryID == "pomodoro" {
+                let current = PomodoroStore.loadEffectiveState()
+                if let base = action.basePomodoroUpdatedAt,
+                   current.updatedAt > base {
+                    continue
+                }
+                _ = PomodoroStore.perform(action: action.action,
+                                          at: action.createdAt)
+            } else if action.entryID.hasPrefix("site-"),
+               let id = UUID(uuidString: String(action.entryID.dropFirst(5))),
+               let item = linkStore.items.first(where: { $0.id == id }) {
+                if action.action == "start" {
+                    linkStore.startToday(item, at: action.createdAt)
+                } else if action.action == "done" {
+                    linkStore.setDoneToday(item, true, at: action.createdAt)
+                } else if action.action == "skip" {
+                    linkStore.setSkippedToday(item, true, at: action.createdAt)
+                }
+            } else if action.entryID.hasPrefix("task-"),
+                      let id = UUID(uuidString: String(action.entryID.dropFirst(5))) {
+                applyTaskAction(occurrenceID: id, action: action.action,
+                                at: action.createdAt, taskStore: taskStore)
+            }
+        }
+        return true
+    }
+
+    private static func applyWidgetActions(linkStore: LinkStore,
+                                           taskStore: TaskStore) -> Bool {
+        let actions = PhoneWidgetSync.drainPendingActions()
+        guard !actions.isEmpty else { return false }
+        let boundary = DayBoundary(minutes: taskStore.dayBoundaryMinutes)
+        let logicalToday = boundary.logicalDate(for: Date())
+        for action in actions.sorted(by: { $0.createdAt < $1.createdAt }) {
+            if action.entryID.hasPrefix("site-"),
+               let id = UUID(uuidString: String(action.entryID.dropFirst(5))),
+               let item = linkStore.items.first(where: { $0.id == id }) {
+                if action.action == "start" {
+                    if action.logicalDay == logicalToday {
+                        linkStore.startToday(item, at: action.createdAt)
+                    }
+                } else if action.logicalDay == logicalToday {
+                    if action.action == "done" {
+                        linkStore.setDoneToday(item, true, at: action.createdAt)
+                    } else if action.action == "skip" {
+                        linkStore.setSkippedToday(item, true, at: action.createdAt)
+                    } else if action.action == "pause" {
+                        _ = linkStore.pauseToday(item, at: action.createdAt)
+                    } else if action.action == "undoDone" {
+                        linkStore.setDoneToday(item, false, at: action.createdAt)
+                        if let startedAt = action.restoreStartedAt {
+                            linkStore.startToday(item, at: startedAt)
+                        }
+                    } else if action.action == "undoSkip" {
+                        linkStore.setSkippedToday(item, false)
+                        if let startedAt = action.restoreStartedAt {
+                            linkStore.startToday(item, at: startedAt)
+                        }
+                    }
+                }
+            } else if action.entryID.hasPrefix("task-future-") {
+                let rest = String(action.entryID.dropFirst("task-future-".count))
+                let parts = rest.split(separator: "-")
+                if let epochText = parts.last, let epoch = Double(epochText) {
+                    let definitionText = rest.dropLast(epochText.count + 1)
+                    if let definitionID = UUID(uuidString: String(definitionText)) {
+                        let scheduledDay = Calendar.current.startOfDay(
+                            for: Date(timeIntervalSince1970: epoch))
+                        if let occurrenceID = taskStore.ensureOccurrence(
+                            definitionID: definitionID,
+                            scheduledDay: scheduledDay) {
+                            applyTaskAction(occurrenceID: occurrenceID,
+                                            action: action.action,
+                                            at: action.createdAt,
+                                            restoreStartedAt: action.restoreStartedAt,
+                                            taskStore: taskStore)
+                        }
+                    }
+                }
+            } else if action.entryID.hasPrefix("task-"),
+                      let id = UUID(uuidString: String(action.entryID.dropFirst(5))),
+                      taskStore.occurrences.contains(where: {
+                          $0.id == id && $0.status != .deleted
+                      }) {
+                applyTaskAction(occurrenceID: id, action: action.action,
+                                at: action.createdAt,
+                                restoreStartedAt: action.restoreStartedAt,
+                                taskStore: taskStore)
+            }
+        }
+        return true
+    }
+
+    private static func applyTaskAction(occurrenceID: UUID, action: String,
+                                        at date: Date,
+                                        restoreStartedAt: Date? = nil,
+                                        taskStore: TaskStore) {
+        switch action {
+        case "start":
+            taskStore.start(occurrenceID: occurrenceID, at: date)
+        case "pause":
+            _ = taskStore.pause(occurrenceID: occurrenceID, at: date)
+        case "done":
+            taskStore.complete(occurrenceID: occurrenceID, at: date)
+        case "skip":
+            taskStore.skip(occurrenceID: occurrenceID, at: date)
+        case "undoDone", "undoSkip":
+            taskStore.reopen(occurrenceID: occurrenceID)
+            if let restoreStartedAt {
+                taskStore.start(occurrenceID: occurrenceID, at: restoreStartedAt)
+            }
+        default:
+            break
+        }
+    }
+}
+
+// MARK: - Yesterday's day record (day rollover)
+
+/// Finalises yesterday's day record at rollover, from the stored
+/// done/skipped timestamps and task occurrences, so the record
+/// calendar and stamp judgement are right even when the app was
+/// not opened after yesterday's completions. Today's record is
+/// left to the foreground / backup refresh as before.
+@MainActor
+enum BackgroundDayRecordSaver {
+    static func saveYesterday(linkStore: LinkStore, taskStore: TaskStore) {
+        let defaults = UserDefaults.standard
+        let boundary = DayBoundary(minutes: taskStore.dayBoundaryMinutes)
+        let logicalToday = boundary.logicalDate(for: Date())
+        let calendar = Calendar.current
+        guard let yesterday = calendar.date(byAdding: .day, value: -1,
+                                            to: logicalToday) else { return }
+        var records: [String: DayRecord] = [:]
+        if let data = defaults.data(forKey: "pocketLink.dayRecords.v1"),
+           let decoded = try? JSONDecoder().decode(
+               [String: DayRecord].self, from: data) {
+            records = decoded
+        }
+        let key = DayRecordRefresher.dayKey(forLogicalDay: yesterday)
+        let badgeTags = BackgroundBadgeTargets.tags(on: yesterday)
+        func inScope(_ item: LinkItem) -> Bool {
+            badgeTags.contains("すべて")
+                || (badgeTags.contains("なし") && item.tagNames.isEmpty)
+                || !badgeTags.isDisjoint(with: Set(item.tagNames))
+        }
+        func wasOn(_ date: Date?) -> Bool {
+            guard let date else { return false }
+            return boundary.logicalDate(for: date) == yesterday
+        }
+        let targets = linkStore.items.filter {
+            $0.isArchived != true && !$0.isOptionalSite && inScope($0)
+        }
+        let optionalTargets = linkStore.items.filter {
+            $0.isArchived != true && $0.isOptionalSite && inScope($0)
+        }
+        let definitionsByID = Dictionary(
+            taskStore.definitions.map { ($0.id, $0) },
+            uniquingKeysWith: { first, _ in first })
+        let taskOccurrences = taskStore.occurrences.filter { occurrence in
+            guard occurrence.effectiveDay == yesterday,
+                  occurrence.status != .deleted,
+                  let definition = definitionsByID[occurrence.definitionID]
+            else { return false }
+            return badgeTags.contains("すべて")
+                || badgeTags.contains(definition.tag)
+        }
+        let existing = records[key]
+        let record = DayRecord(
+            doneCount: targets.filter { wasOn($0.doneAt) }.count
+                + taskOccurrences.filter { $0.status == .completed }.count,
+            targetCount: targets.count + taskOccurrences.count,
+            hasSkipped: targets.contains { wasOn($0.skippedAt) }
+                || taskOccurrences.contains { $0.status == .skipped },
+            memo: existing?.memo,
+            bonusCount: optionalTargets.filter { wasOn($0.doneAt) }.count,
+            dailyPhotoFileName: existing?.dailyPhotoFileName,
+            expiredCount: taskOccurrences.filter {
+                $0.status == .expired
+            }.count)
+        // Do not invent an empty record for a day with no targets
+        // and no existing record.
+        guard existing != nil || record.targetCount > 0 else { return }
+        guard records[key] != record else { return }
+        records[key] = record
+        if let data = try? JSONEncoder().encode(records) {
+            defaults.set(data, forKey: "pocketLink.dayRecords.v1")
+        }
+    }
+}
+
+// MARK: - Watch snapshot (background)
+
+/// Publishes the Watch snapshot from stored data, the background
+/// counterpart of ContentView.watchSnapshot. WatchSyncManager
+/// itself stays silent when no Watch app is installed.
+@MainActor
+enum BackgroundWatchPublisher {
+    static func publish(linkStore: LinkStore, taskStore: TaskStore) {
+        let defaults = UserDefaults.standard
+        let todayOnly = defaults.string(forKey: "pocketLink.watchScope") == "today"
+        let includeOptional = defaults.object(
+            forKey: "pocketLink.watchIncludeOptional") == nil
+            ? true : defaults.bool(forKey: "pocketLink.watchIncludeOptional")
+        let badgeTags = BackgroundBadgeTargets.tags(
+            on: DayBoundary.logicalDate(for: Date()))
+        func inScope(_ item: LinkItem) -> Bool {
+            badgeTags.contains("すべて")
+                || (badgeTags.contains("なし") && item.tagNames.isEmpty)
+                || !badgeTags.isDisjoint(with: Set(item.tagNames))
+        }
+        let sitePool = linkStore.items.filter { item in
+            guard item.isArchived != true,
+                  includeOptional || !item.isOptionalSite else { return false }
+            return !todayOnly || inScope(item)
+        }
+        let remainingSites = sitePool.filter {
+            !$0.isDoneToday && !$0.isSkippedToday
+        }
+        let sortMode = defaults.string(forKey: "pocketLink.sortMode") ?? "manual"
+        let sortedSites: [LinkItem]
+        switch sortMode {
+        case "recent":
+            sortedSites = remainingSites.sorted {
+                if $0.isPinned != $1.isPinned { return $0.isPinned && !$1.isPinned }
+                return ($0.lastOpenedAt ?? .distantPast) > ($1.lastOpenedAt ?? .distantPast)
+            }
+        case "oldestChecked":
+            sortedSites = remainingSites.sorted {
+                if $0.isPinned != $1.isPinned { return $0.isPinned && !$1.isPinned }
+                return ($0.lastCheckedAt ?? .distantPast) < ($1.lastCheckedAt ?? .distantPast)
+            }
+        case "name":
+            sortedSites = remainingSites.sorted {
+                if $0.isPinned != $1.isPinned { return $0.isPinned && !$1.isPinned }
+                return $0.title.localizedStandardCompare($1.title) == .orderedAscending
+            }
+        case "added":
+            sortedSites = remainingSites.sorted {
+                if $0.isPinned != $1.isPinned { return $0.isPinned && !$1.isPinned }
+                return ($0.createdAt ?? .distantPast) > ($1.createdAt ?? .distantPast)
+            }
+        default:
+            let order = Dictionary(uniqueKeysWithValues:
+                linkStore.sortedItems.enumerated().map { ($1.id, $0) })
+            sortedSites = remainingSites.sorted {
+                (order[$0.id] ?? 0) < (order[$1.id] ?? 0)
+            }
+        }
+        let taskPool = taskStore.visibleCards().filter { card in
+            !todayOnly || badgeTags.contains("すべて")
+                || badgeTags.contains(card.definition.tag)
+        }
+        let taskEntries = taskPool.filter(\.isPending).map { card in
+            WatchEntry(id: "task-\(card.id.uuidString)",
+                       kind: "task",
+                       title: card.definition.text,
+                       memo: card.displayMemo,
+                       tag: card.definition.tag,
+                       startedAt: card.occurrence.startedAt,
+                       estimateMinutes: card.definition.estimateMinutes,
+                       startTimeText: card.definition.hasStartTimeValue
+                           ? card.definition.timeText : nil)
+        }
+        let siteEntries = sortedSites.map { item in
+            WatchEntry(id: "site-\(item.id.uuidString)",
+                       kind: "site",
+                       title: item.title,
+                       memo: item.memo ?? "",
+                       tag: item.tagNames.first ?? "",
+                       startedAt: item.isStartedToday ? item.startedAt : nil,
+                       estimateMinutes: item.estimateMinutes,
+                       startTimeText: item.startTimeText)
+        }
+        let boundary = DayBoundary(minutes: taskStore.dayBoundaryMinutes)
+        let logicalToday = boundary.logicalDate(for: Date())
+        var dayRecords: [String: DayRecord] = [:]
+        if let data = defaults.data(forKey: "pocketLink.dayRecords.v1"),
+           let decoded = try? JSONDecoder().decode(
+               [String: DayRecord].self, from: data) {
+            dayRecords = decoded
+        }
+        let record = dayRecords[
+            DayRecordRefresher.dayKey(forLogicalDay: logicalToday)]
+        var note = DailyNoteDisplaySnapshot(
+            logicalDay: logicalToday,
+            memo: record?.memo ?? "",
+            photoFileName: record?.dailyPhotoFileName)
+        if let fileName = note.photoFileName,
+           let image = DailyNotePhotoStore.loadImage(fileName: fileName) {
+            let maxSide: CGFloat = 240
+            let scale = min(1, maxSide / max(image.size.width, image.size.height))
+            let target = CGSize(width: max(1, image.size.width * scale),
+                                height: max(1, image.size.height * scale))
+            let renderer = UIGraphicsImageRenderer(size: target)
+            let resized = renderer.image { _ in
+                image.draw(in: CGRect(origin: .zero, size: target))
+            }
+            note.photoData = resized.jpegData(compressionQuality: 0.7)
+        }
+        WatchSyncManager.shared.activate()
+        WatchSyncManager.shared.publish(WatchSnapshot(
+            generatedAt: Date(),
+            scope: todayOnly ? "today" : "all",
+            includeOptional: includeOptional,
+            entries: taskEntries + siteEntries,
+            pomodoro: WatchPomodoroSnapshot(
+                state: PomodoroStore.loadEffectiveState(),
+                settings: PomodoroStore.loadSettings()),
+            healthSteps: HealthStepsStore().displaySnapshot(boundary: boundary),
+            dayBoundaryMinutes: taskStore.dayBoundaryMinutes,
+            dailyNote: note,
+            hideTitles: AppLockStore.currentConfig().hidesWatchTitles))
+    }
+}
+
+// MARK: - Weather task creation (shared)
+
+/// Creates today's one-off weather task. Shared by the foreground
+/// check and the day-rollover Shortcut so both make exactly the
+/// same task: 1回だけ, deadline at the end of the day with
+/// automatic expiry, start time and tag from the weather settings.
+@MainActor
+enum WeatherTaskCreator {
+    static func create(kind: WeatherTaskKind, logicalDay: Date,
+                       memo: String, title: String,
+                       linkStore: LinkStore, taskStore: TaskStore,
+                       weather: WeatherTaskStore) -> Bool {
+        let calendar = Calendar.current
+        let day = calendar.startOfDay(for: logicalDay)
+        // The same kind for the day counts as existing whatever
+        // place name the title carries (or none, made by hand).
+        // A repeating definition with the same title also counts,
+        // so a weather task that somehow became a repeat is not
+        // duplicated; it is left as the user has it.
+        let alreadyExists = taskStore.definitions.contains { definition in
+            (definition.text == title
+                || definition.text == kind.title
+                || definition.text.hasPrefix("\(kind.title)（"))
+                && (calendar.startOfDay(for: definition.startDay) == day
+                    || definition.repeatKind != .once)
+        }
+        if alreadyExists { return true }
+        let taskTags = linkStore.categories.filter { taskStore.isTaskTag($0) }
+        var tag = weather.taskTag.flatMap {
+            taskTags.contains($0) ? $0 : nil
+        } ?? taskTags.first
+        if tag == nil {
+            var name = "タスク"
+            var suffix = 2
+            while linkStore.categories.contains(name) {
+                name = "タスク\(suffix)"
+                suffix += 1
+            }
+            linkStore.addCategory(name)
+            taskStore.setKind(.task, for: name)
+            tag = name
+        }
+        guard let tag else { return false }
+        taskStore.upsertDefinition(TaskDefinition(
+            tag: tag,
+            text: title,
+            memo: memo,
+            hour: weather.startHour,
+            minute: weather.startMinute,
+            repeatKind: .once,
+            startDay: day,
+            endDay: day,
+            hasStartTime: weather.startTimeEnabled,
+            deadlineKind: .endOfDay,
+            autoExpire: true))
+        return true
+    }
+}
+
 // MARK: - Home screen update (ホーム画面を更新する（裏）)
 
 /// Refreshes the badge, widget snapshot, notifications and Live
@@ -425,7 +838,14 @@ enum BackgroundBadgeTargets {
 enum BackgroundHomeUpdater {
     static func run() async {
         let linkStore = LinkStore()
-        let taskStore = TaskStore()
+        let taskStore = TaskStore(generateOnInit: false)
+        // Reflect widget / Watch taps first, then generate today's
+        // occurrences, so everything below shows the latest state.
+        BackgroundPendingActions.apply(linkStore: linkStore,
+                                       taskStore: taskStore)
+        if taskStore.generateOccurrences() {
+            PomodoroStore.perform(action: "end")
+        }
         let notificationStore = RemainingNotificationStore()
         let reminderStore = ReminderStore()
         let defaults = UserDefaults.standard
@@ -456,6 +876,10 @@ enum BackgroundHomeUpdater {
 
         // Widget snapshot
         publishWidgetSnapshot(linkStore: linkStore, taskStore: taskStore)
+
+        // Watch snapshot (silent when no Watch app is installed)
+        BackgroundWatchPublisher.publish(linkStore: linkStore,
+                                         taskStore: taskStore)
 
         // Live Activities
         PomodoroStore.saveNotificationEnabled(notificationStore.masterEnabled)
@@ -1416,7 +1840,6 @@ struct BackupSettingsSection: View {
     @State private var showingFolderPicker = false
     @State private var showingSyncFolderPicker = false
 
-    private static let weekdayNames = ["日曜", "月曜", "火曜", "水曜", "木曜", "金曜", "土曜"]
 
     var body: some View {
         Section("バックアップ") {
@@ -1436,16 +1859,7 @@ struct BackupSettingsSection: View {
                 }
             }
             VStack(alignment: .leading, spacing: 6) {
-                HStack {
-                    Text("実行曜日")
-                    Spacer()
-                    Text(store.weekdays.isEmpty
-                         ? "なし"
-                         : store.weekdays.sorted()
-                            .map { Self.weekdayNames[$0 - 1] }
-                            .joined(separator: "・"))
-                        .foregroundStyle(.secondary)
-                }
+                Text("実行曜日")
                 WeekdayToggleRowView(
                     tag: "バックアップ",
                     weekdays: store.weekdays,
@@ -1531,6 +1945,99 @@ struct BackupSettingsSection: View {
             if case .success(let url) = result {
                 store.setSyncFolder(url)
             }
+        }
+    }
+}
+
+// MARK: - Background Shortcut guide (settings)
+
+/// How to set up the background Shortcut actions in the Shortcuts
+/// app. Shown in settings → データ, tap to open; the same text is
+/// in the README manual.
+struct BackgroundShortcutGuideSection: View {
+    @State private var isExpanded = false
+
+    var body: some View {
+        Section {
+            DisclosureGroup("裏で動くショートカットの作り方",
+                            isExpanded: $isExpanded) {
+                Text("ショートカットアプリの「オートメーション」で、時刻を指定してこのアプリのアクションを実行する形にします。オートメーションは「すぐに実行」にし、実行通知はオフにすると静かです。")
+                guideRow(
+                    "日替わり処理（裏）",
+                    "アプリの日の区切り時刻の少しあとに実行します。ウィジェット／Watchで押した操作の反映、期限切れの終了、昨日の記録、今日のタスク作成、天気タスクの確認をします。")
+                guideRow(
+                    "ホーム画面を更新する（裏）",
+                    "バッジ、ウィジェット、通知、Live Activity、Apple Watchを最新の状態にします。日替わり処理のあとに続けて実行すると、朝の表示がそろいます。")
+                guideRow(
+                    "サイトを全更新する（裏）",
+                    "サイトを最新確認します。通信を使うため、Wi-Fiのときだけ実行するのがおすすめです。終わった分だけ保存されるので、何回か呼ぶと続きから進みます。")
+                guideRow(
+                    "バックアップする（裏）",
+                    "設定→データのバックアップで、保存先フォルダを先に選んでください。選んだ曜日だけ実行されます。")
+                guideRow(
+                    "ポモドーロを開始する（裏）／終了する（裏）",
+                    "アプリを開かずにポモドーロを開始・終了します。集中時間はアプリの設定に従います。")
+                Text("どのアクションも、アプリを開かずに裏で動きます。ポイントの精算とヘルスケア歩数の判定は、アプリを開いたときに行います。")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    private func guideRow(_ title: String, _ text: String) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(title).font(.subheadline.weight(.semibold))
+            Text(text)
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+        }
+        .padding(.vertical, 2)
+    }
+}
+
+// MARK: - Day rollover (日替わり処理（裏）)
+
+/// The day-rollover order agreed with the user: apply pending
+/// widget / Watch actions, expire overdue tasks (stopping the
+/// Pomodoro timer), save yesterday's record, create today's
+/// recurring tasks, then check the weather task. Points, health
+/// steps and the share-sheet inbox stay foreground-only.
+@MainActor
+enum BackgroundDayRollover {
+    static func run() async {
+        let linkStore = LinkStore()
+        let taskStore = TaskStore(generateOnInit: false)
+        // 1. Reflect widget / Watch taps first, so a task done
+        //    there is not treated as expired below. With Face ID
+        //    lock on this stays queued until unlock, as in the
+        //    foreground.
+        BackgroundPendingActions.apply(linkStore: linkStore,
+                                       taskStore: taskStore)
+        // 2. Expire overdue tasks; a started one that expired
+        //    stops the Pomodoro timer right away.
+        if taskStore.expireOverdueTasks() {
+            PomodoroStore.perform(action: "end")
+        }
+        // 3. Finalise yesterday's record before today's tasks are
+        //    created.
+        BackgroundDayRecordSaver.saveYesterday(linkStore: linkStore,
+                                               taskStore: taskStore)
+        // 4. Create today's recurring tasks.
+        if taskStore.generateOccurrences() {
+            PomodoroStore.perform(action: "end")
+        }
+        // 5. Weather task check (once per day). A failed location
+        //    or forecast fetch does not mark the day checked, so
+        //    opening the app retries it.
+        let weather = WeatherTaskStore()
+        _ = await weather.check(
+            boundary: DayBoundary(minutes: taskStore.dayBoundaryMinutes),
+            fromBackgroundShortcut: true
+        ) { kind, logicalDay, memo, title in
+            WeatherTaskCreator.create(
+                kind: kind, logicalDay: logicalDay, memo: memo,
+                title: title, linkStore: linkStore,
+                taskStore: taskStore, weather: weather)
         }
     }
 }
