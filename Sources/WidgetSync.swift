@@ -99,8 +99,8 @@ enum SurfacePhotoLocalStore {
 /// widget settings. Stored in the existing Pomodoro settings so
 /// defaults and export/import keep working unchanged.
 ///
-/// Four sections — 共通 / ポモドーロ / 開始中のサイト・タスク /
-/// 未完了タスク — each with its display switch at the right end
+/// Four sections — 共通 / ポモドーロ / 未完了タスク /
+/// 開始中のサイト・タスク — each with its display switch at the right end
 /// of the heading and tap-to-expand content, so the screen is
 /// not one long scroll. Started entries and remaining tasks
 /// share one common settings component (same items, separate
@@ -131,6 +131,13 @@ struct LiveActivitySettingsRows: View {
             if expandedSection == "pomodoro" {
                 pomodoroContent
             }
+            sectionHeader("未完了タスク", id: "remaining",
+                          isOn: binding(\.remainingLiveActivityEnabled),
+                          switchDisabled:
+                              !pomodoroSettings.allLiveActivitiesEnabled)
+            if expandedSection == "remaining" {
+                remainingContent
+            }
             sectionHeader("開始中のサイト／タスク", id: "started",
                           isOn: binding(
                               \.startedEntryLiveActivityEnabled),
@@ -138,13 +145,6 @@ struct LiveActivitySettingsRows: View {
                               !pomodoroSettings.allLiveActivitiesEnabled)
             if expandedSection == "started" {
                 startedContent
-            }
-            sectionHeader("未完了タスク", id: "remaining",
-                          isOn: binding(\.remainingLiveActivityEnabled),
-                          switchDisabled:
-                              !pomodoroSettings.allLiveActivitiesEnabled)
-            if expandedSection == "remaining" {
-                remainingContent
             }
         }
         .onAppear {

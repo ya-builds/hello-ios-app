@@ -22,6 +22,40 @@ func dynamicIslandName(_ title: String, limit: Int) -> String {
     return String(title.prefix(limit)) + "…"
 }
 
+/// Measured width of compact Dynamic Island text. Giving the
+/// compact leading/trailing views this explicit width (instead
+/// of leaving their size to the island's proposal) is what makes
+/// the island actually narrow when the shown name is short;
+/// with only `fixedSize` the island kept the wide layout even
+/// for a one-character name.
+func dynamicIslandTextWidth(_ text: String,
+                            textStyle: UIFont.TextStyle,
+                            weight: UIFont.Weight) -> CGFloat {
+    let base = UIFont.preferredFont(forTextStyle: textStyle)
+    let font = UIFont.systemFont(ofSize: base.pointSize, weight: weight)
+    let width = (text as NSString)
+        .size(withAttributes: [.font: font]).width
+    return ceil(width) + 2
+}
+
+/// Compact Dynamic Island name at its measured width, shared by
+/// the started-entry and remaining-tasks islands so both narrow
+/// the same way when the name is short.
+struct DynamicIslandCompactName: View {
+    let text: String
+    var color: Color = .white
+
+    var body: some View {
+        Text(text)
+            .font(.footnote.weight(.semibold))
+            .foregroundStyle(color)
+            .lineLimit(1)
+            .frame(width: dynamicIslandTextWidth(
+                text, textStyle: .footnote, weight: .semibold),
+                   alignment: .leading)
+    }
+}
+
 /// Small drawn character face for widgets and Live Activities.
 struct WidgetCharacterFace: View {
     var characterID: String = "bear"
@@ -747,16 +781,13 @@ struct StartedEntryDynamicIslandPieces {
                         state: state, kind: kind, size: 24)
                 }
                 if state.leadingItems.contains(.name) {
-                    Text(dynamicIslandName(
-                        state.displayTitle(kind: kind),
-                        limit: state.nameCharacterLimit))
-                        .font(.footnote.weight(.semibold))
-                        .foregroundStyle(overdueColor ?? .white)
-                        .lineLimit(1)
-                        .fixedSize(horizontal: true, vertical: false)
+                    DynamicIslandCompactName(
+                        text: dynamicIslandName(
+                            state.displayTitle(kind: kind),
+                            limit: state.nameCharacterLimit),
+                        color: overdueColor ?? .white)
                 }
             }
-            .fixedSize(horizontal: true, vertical: false)
             .accessibilityLabel(state.displayTitle(kind: kind))
         }
     }
@@ -775,6 +806,10 @@ struct StartedEntryDynamicIslandPieces {
                     .font(.subheadline.monospacedDigit().weight(.bold))
                     .foregroundStyle(overdueColor ?? .white)
                     .lineLimit(1)
+                    .frame(width: dynamicIslandTextWidth(
+                        "\(max(1, state.startedCount ?? 1))件",
+                        textStyle: .subheadline, weight: .bold),
+                           alignment: .trailing)
             }
         case .time:
             if state.appLockDisplay == .hide {
@@ -1295,13 +1330,15 @@ struct RemainingDynamicIslandPieces {
             .lineLimit(1)
     }
 
+    /// No count here: the center header already spells it out
+    /// (直近2件／全5件), so a bare number at the right edge only
+    /// read as a mystery digit.
     @ViewBuilder
     var expandedTrailing: some View {
         if state.appLockDisplay == .hide {
             Image(systemName: "lock.fill")
         } else {
-            Text("\(state.headlineCount)")
-                .font(.title2.monospacedDigit().weight(.bold))
+            EmptyView()
         }
     }
 
@@ -1353,15 +1390,13 @@ struct RemainingDynamicIslandPieces {
                     }
                 }
                 if state.leadingItems.contains(.name) {
-                    Text(dynamicIslandName(state.compactLeadingTitle,
-                                           limit: state.nameCharacterLimit))
-                        .font(.footnote.weight(.semibold))
-                        .foregroundStyle(overdueColor ?? .white)
-                        .lineLimit(1)
-                        .fixedSize(horizontal: true, vertical: false)
+                    DynamicIslandCompactName(
+                        text: dynamicIslandName(
+                            state.compactLeadingTitle,
+                            limit: state.nameCharacterLimit),
+                        color: overdueColor ?? .white)
                 }
             }
-            .fixedSize(horizontal: true, vertical: false)
             .accessibilityLabel(state.remainingCount == 0
                                 ? "タスクはおしまい"
                                 : "次のタスク、\(state.compactLeadingTitle)")
@@ -1382,7 +1417,10 @@ struct RemainingDynamicIslandPieces {
                 .font(.subheadline.monospacedDigit().weight(.bold))
                 .foregroundStyle(overdueColor ?? .white)
                 .lineLimit(1)
-                .minimumScaleFactor(0.7)
+                .frame(width: dynamicIslandTextWidth(
+                    state.compactCountText,
+                    textStyle: .subheadline, weight: .bold),
+                       alignment: .trailing)
         }
     }
 

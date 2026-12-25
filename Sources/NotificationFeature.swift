@@ -564,10 +564,10 @@ final class RemainingNotificationStore: ObservableObject {
         // Chains that already delivered a notification, so a
         // chain first observed after its start is not notified
         // again immediately when the start notification did fire.
-        let delivered = await center.deliveredNotificationRequests()
+        let delivered = await center.deliveredNotifications()
         guard generation == scheduleGeneration else { return 0 }
-        let deliveredChainKeys = Set(delivered.compactMap { request -> String? in
-            let info = request.content.userInfo
+        let deliveredChainKeys = Set(delivered.compactMap { notification -> String? in
+            let info = notification.request.content.userInfo
             guard let ruleID = info["ruleID"] as? String,
                   let chainStartText = info["chainStart"] as? String,
                   let chainStart = Double(chainStartText) else { return nil }
