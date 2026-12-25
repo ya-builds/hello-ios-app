@@ -815,7 +815,6 @@ struct HelloWidgetView: View {
     private func homeView(day: PhoneWidgetDay?, entries: [PhoneWidgetEntry]) -> some View {
         let limit = family == .systemLarge ? 5 : 3
         let rows = homeRows(entry: entry, config: config).rows
-        let mediumCharacter = family != .systemLarge && config.showCharacter && !rows.isEmpty && !config.tagDeleted
         return ZStack(alignment: .bottomTrailing) {
             VStack(alignment: .leading, spacing: family == .systemLarge ? 6 : 4) {
                 if config.tagDeleted {
@@ -860,26 +859,21 @@ struct HelloWidgetView: View {
                    maxHeight: family == .systemMedium ? .infinity : nil,
                    alignment: .topLeading)
 
-            if mediumCharacter {
-                // Very small, tucked into the bottom-right corner so
-                // every row keeps the full width.
+            if config.showCharacter, !rows.isEmpty, !config.tagDeleted {
+                // Like the Pomodoro widget: large in the bottom-right,
+                // faded so it sits behind the rows like a background
+                // and the titles and buttons stay readable. Drawn
+                // over the row cards because their near-opaque
+                // background would otherwise hide it almost entirely;
+                // at this opacity it reads as a backdrop, and it
+                // never intercepts taps.
                 WidgetCharacterFace(characterID: entry.snapshot?.characterID ?? "bear",
-                                    sleeping: false, size: 32,
+                                    sleeping: false,
+                                    size: family == .systemLarge ? 168 : 118,
                                     accent: Color(hex: theme.accentHex))
-                    .opacity(0.95)
+                    .opacity(0.22)
                     .allowsHitTesting(false)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
-                    .padding(.trailing, 3)
-                    .padding(.bottom, 3)
-            }
-
-            if family == .systemLarge, config.showCharacter, !rows.isEmpty, !config.tagDeleted {
-                WidgetCharacterFace(characterID: entry.snapshot?.characterID ?? "bear",
-                                    sleeping: false, size: 78,
-                                    accent: Color(hex: theme.accentHex))
-                    .padding(.trailing, 2)
-                    .opacity(0.95)
-                    .allowsHitTesting(false)
+                    .offset(x: 18, y: 18)
             }
         }
     }

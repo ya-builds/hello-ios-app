@@ -471,15 +471,14 @@ struct PhoneWidgetSettingsSection: View {
             .padding(6)
 
             if showCharacter, !characterHidden, !previewEntries.isEmpty {
-                // Match the medium widget: very small, bottom-right.
+                // Match the medium widget: large in the bottom-right,
+                // faded behind the rows like a background.
                 CharacterPortrait(themeColor: Color(hex: theme.accentHex), happy: true,
                                   accessory: "season", sleeping: false,
-                                  character: characterID, size: 20)
-                    .opacity(0.95)
+                                  character: characterID, size: 118)
+                    .opacity(0.22)
                     .allowsHitTesting(false)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
-                    .padding(.trailing, 3)
-                    .padding(.bottom, 3)
+                    .offset(x: 18, y: 18)
             }
         }
         .frame(height: 168)
