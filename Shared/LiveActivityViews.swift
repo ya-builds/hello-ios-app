@@ -1826,12 +1826,32 @@ struct RemainingDynamicIslandPieces {
         overdueColor ?? Color(hex: state.accentHex)
     }
 
-    /// No header in the expanded island: the character and
-    /// the count heading are gone (the count lives in the
-    /// compact display), and the character sits faintly behind
-    /// the task rows instead, so three rows plus the Pomodoro
-    /// button fit the island height.
-    var expandedLeading: some View { EmptyView() }
+    /// Character and count in the camera row's left region,
+    /// which is otherwise empty: the rows below keep their
+    /// full height budget, so three rows plus the Pomodoro
+    /// button still fit. The count follows the same pattern
+    /// setting as the compact display, and stays hidden
+    /// while the lock display hides content. Character off
+    /// or size なし leaves the count alone.
+    @ViewBuilder
+    var expandedLeading: some View {
+        HStack(spacing: 6) {
+            if state.showsCharacter,
+               state.lockCharacterSize != .none {
+                WidgetCharacterFace(
+                    characterID: state.characterID,
+                    sleeping: state.remainingCount == 0,
+                    size: 32,
+                    accent: Color(hex: state.accentHex))
+            }
+            if state.appLockDisplay != .hide {
+                Text(state.compactCountText)
+                    .font(.subheadline.monospacedDigit().weight(.bold))
+                    .foregroundStyle(overdueColor ?? .white)
+                    .lineLimit(1)
+            }
+        }
+    }
 
     var expandedCenter: some View { EmptyView() }
 
@@ -1865,28 +1885,6 @@ struct RemainingDynamicIslandPieces {
                 fullButtonHeight: 26,
                 fullButtonFontSize: 14,
                 previewShowsButton: previewShowsPomodoroButton)
-        }
-        .background(alignment: .bottomTrailing) {
-            expandedBackgroundCharacter
-        }
-    }
-
-    /// The same character artwork as everywhere else, faint
-    /// behind the rows. Hidden character settings hide it too.
-    @ViewBuilder
-    private var expandedBackgroundCharacter: some View {
-        if state.appLockDisplay == .show,
-           state.showsCharacter,
-           state.lockCharacterSize != .none {
-            WidgetCharacterFace(
-                characterID: state.characterID,
-                sleeping: state.remainingCount == 0,
-                size: 72,
-                accent: Color(hex: state.accentHex))
-                .opacity(0.18)
-                .offset(x: 10, y: 14)
-                .allowsHitTesting(false)
-                .accessibilityHidden(true)
         }
     }
 
