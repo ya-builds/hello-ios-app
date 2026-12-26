@@ -242,6 +242,7 @@ enum PocketLinkTaskRepeat: String, AppEnum {
     case weekends
     case weekly
     case monthly
+    case yearly
     case everyDays
     case everyWeeks
 
@@ -255,6 +256,7 @@ enum PocketLinkTaskRepeat: String, AppEnum {
         .weekends: "土日",
         .weekly: "曜日指定",
         .monthly: "毎月",
+        .yearly: "毎年○月○日",
         .everyDays: "○日ごと",
         .everyWeeks: "○週間ごと"
     ]
@@ -304,8 +306,14 @@ struct AddPocketLinkTaskIntent: AppIntent {
     @Parameter(title: "毎月の日（毎月のとき）")
     var monthDay: Int?
 
-    @Parameter(title: "間隔（○日ごと・○週間ごとのとき）")
+    @Parameter(title: "間隔（○日ごと・○週間ごと・nか月ごと・n年ごとのとき）")
     var intervalValue: Int?
+
+    @Parameter(title: "月（毎年○月○日のとき）")
+    var yearMonth: Int?
+
+    @Parameter(title: "通常の日でない場合（none／forward／backward）")
+    var normalDayShift: String?
 
     @Parameter(title: "終了日")
     var endDate: Date?
@@ -329,6 +337,8 @@ struct AddPocketLinkTaskIntent: AppIntent {
             \.$weekdays
             \.$monthDay
             \.$intervalValue
+            \.$yearMonth
+            \.$normalDayShift
             \.$endDate
             \.$startTime
             \.$skipNextIfPending
@@ -372,6 +382,11 @@ struct AddPocketLinkTaskIntent: AppIntent {
         parameters.weekdays = weekdays ?? []
         parameters.monthDay = monthDay
         parameters.intervalValue = intervalValue ?? 1
+        parameters.yearMonth = yearMonth
+        if let normalDayShift,
+           let shift = TaskNormalDayShift(rawValue: normalDayShift) {
+            parameters.normalDayShift = shift
+        }
         parameters.endDay = endDate.map {
             DayBoundary.current.logicalDate(for: $0)
         }

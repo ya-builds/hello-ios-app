@@ -1,0 +1,528 @@
+import SwiftUI
+
+// MARK: - Generic task import file
+//
+// A human-readable JSON file that adds tasks, repeat definitions
+// and templates. The app only carries the import processing; the
+// data itself always comes from a file the user picks, never from
+// anything bundled with the app.
+//
+// {
+//   "format": "mainichi-chotto-task-import",
+//   "version": 1,
+//   "tasks": [ { ... } ],
+//   "templates": [ { ... } ]
+// }
+//
+// Each entry uses the fields of TaskImportEntry below. Unknown
+// fields are ignored. Entries with invalid values are reported
+// in the preview and left out; the valid entries are added only
+// after the whole file has been checked, so an import never
+// stops halfway. Adding never replaces or deletes anything that
+// already exists.
+
+enum TaskImportFormat {
+    static let name = "mainichi-chotto-task-import"
+    static let version = 1
+}
+
+/// One entry of an import file, shared by tasks and templates.
+/// Every field is optional in the file; `name` is the only one
+/// that must be present and non-empty. Dates are "yyyy-MM-dd"
+/// and times are "H:mm", both read as the actual local date and
+/// time (the day-boundary setting only decides which logical
+/// day a task belongs to, as everywhere else).
+struct TaskImportEntry: Decodable {
+    var name: String?
+    /// Template only: task text filled in when picked.
+    /// Defaults to `name`.
+    var text: String?
+    var memo: String?
+    var tag: String?
+    /// Scheduled day for a one-off task, first day (and interval
+    /// anchor) for a repeat. Defaults to today.
+    var startDate: String?
+    var endDate: String?
+    /// Start time "H:mm". Absent means no start time.
+    var startTime: String?
+    var estimateMinutes: Int?
+    /// One of TaskRepeatKind's raw values. Defaults to "once".
+    var repeatKind: String?
+    var interval: Int?
+    /// Calendar weekday values, 1 = Sunday ... 7 = Saturday.
+    var weekdays: [Int]?
+    /// Day of month, or nth weekday / nth normal day.
+    var monthDay: Int?
+    /// Month (1...12) for yearly repeats.
+    var month: Int?
+    /// "none" / "forward" / "backward".
+    var normalDayShift: String?
+    var shortcutName: String?
+    var enabled: Bool?
+    var skipNextIfPending: Bool?
+    /// "none" / "endOfDay" / "time".
+    var deadlineKind: String?
+    var deadlineTime: String?
+    var autoExpire: Bool?
+}
+
+struct TaskImportFile: Decodable {
+    var format: String?
+    var version: Int?
+    var tasks: [TaskImportEntry]?
+    var templates: [TaskImportEntry]?
+}
+
+/// A checked import entry ready for the preview. Exactly one of
+/// `definition` / `template` is set.
+struct TaskImportItem: Identifiable {
+    let id = UUID()
+    var definition: TaskDefinition?
+    var template: TaskTemplate?
+    var title: String
+    var detail: String
+    var tag: String
+}
+
+struct TaskImportPreviewData: Identifiable {
+    let id = UUID()
+    var items: [TaskImportItem]
+    /// Human-readable problems, one per rejected entry or field.
+    var problems: [String]
+}
+
+enum TaskImportParser {
+    /// True when the data declares itself as a task import file,
+    /// so the shared file picker can route it here instead of to
+    /// the backup restore. Only the format name is looked at;
+    /// full checking happens in `parse`.
+    static func isImportFile(_ data: Data) -> Bool {
+        struct Header: Decodable { var format: String? }
+        let header = try? JSONDecoder().decode(Header.self, from: data)
+        return header?.format == TaskImportFormat.name
+    }
+
+    /// Checks the whole file and converts every valid entry.
+    /// Returns nil with a message when the file as a whole is
+    /// unusable (not JSON, wrong format or version, no entries).
+    static func parse(
+        _ data: Data, today: Date = Date()
+    ) -> (preview: TaskImportPreviewData?, error: String?) {
+        let file: TaskImportFile
+        do {
+            file = try JSONDecoder().decode(TaskImportFile.self, from: data)
+        } catch {
+            return (nil, "取り込みファイルを読み取れませんでした。JSONの書き方を確認してください。")
+        }
+        guard file.format == TaskImportFormat.name else {
+            return (nil, "タスク取り込みファイルではありません。")
+        }
+        guard file.version == TaskImportFormat.version else {
+            return (nil, "対応していない取り込みファイルの版です（version: \(file.version.map(String.init) ?? "なし")）。")
+        }
+        let taskEntries = file.tasks ?? []
+        let templateEntries = file.templates ?? []
+        guard !taskEntries.isEmpty || !templateEntries.isEmpty else {
+            return (nil, "取り込むタスクが入っていません。")
+        }
+
+        var items: [TaskImportItem] = []
+        var problems: [String] = []
+        for (index, entry) in taskEntries.enumerated() {
+            switch convert(entry, isTemplate: false, today: today) {
+            case .success(let item):
+                items.append(item)
+            case .failure(let message):
+                problems.append("タスク\(index + 1)件目: \(message)")
+            }
+        }
+        for (index, entry) in templateEntries.enumerated() {
+            switch convert(entry, isTemplate: true, today: today) {
+            case .success(let item):
+                items.append(item)
+            case .failure(let message):
+                problems.append("テンプレート\(index + 1)件目: \(message)")
+            }
+        }
+        guard !items.isEmpty else {
+            return (nil, "取り込めるものがありませんでした。\n"
+                + problems.joined(separator: "\n"))
+        }
+        return (TaskImportPreviewData(items: items, problems: problems), nil)
+    }
+
+    private enum ConvertResult {
+        case success(TaskImportItem)
+        case failure(String)
+    }
+
+    private static func convert(
+        _ entry: TaskImportEntry, isTemplate: Bool, today: Date
+    ) -> ConvertResult {
+        let calendar = Calendar.current
+        let name = (entry.name ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty else {
+            return .failure("名前がありません。")
+        }
+
+        let kind: TaskRepeatKind
+        if let raw = entry.repeatKind {
+            guard let parsed = TaskRepeatKind(rawValue: raw) else {
+                return .failure("繰り返しの種類「\(raw)」が分かりません。")
+            }
+            kind = parsed
+        } else {
+            kind = .once
+        }
+
+        let startDay: Date
+        if let text = entry.startDate {
+            guard let parsed = parseDay(text) else {
+                return .failure("開始日「\(text)」は yyyy-MM-dd の形にしてください。")
+            }
+            startDay = parsed
+        } else {
+            startDay = calendar.startOfDay(for: today)
+        }
+        var endDay: Date?
+        if let text = entry.endDate {
+            guard let parsed = parseDay(text) else {
+                return .failure("終了日「\(text)」は yyyy-MM-dd の形にしてください。")
+            }
+            guard parsed >= startDay else {
+                return .failure("終了日が開始日より前です。")
+            }
+            endDay = parsed
+        }
+
+        var hour = 9
+        var minute = 0
+        var hasStartTime = false
+        if let text = entry.startTime {
+            guard let parsed = parseTime(text) else {
+                return .failure("開始時刻「\(text)」は H:mm の形にしてください。")
+            }
+            hour = parsed.hour
+            minute = parsed.minute
+            hasStartTime = true
+        }
+
+        var estimate: Int?
+        if let value = entry.estimateMinutes {
+            guard (0...1440).contains(value) else {
+                return .failure("目安時間は0〜1440分にしてください。")
+            }
+            // 0 minutes means no estimate, like manual entry.
+            estimate = value == 0 ? nil : value
+        }
+
+        let interval = entry.interval ?? 1
+        let intervalLimit: Int
+        switch kind {
+        case .monthly, .monthlyWeekday, .monthlyNormalDay,
+             .monthlyLastNormalDay, .monthlyLastDay:
+            intervalLimit = 24
+        case .yearly:
+            intervalLimit = 10
+        case .everyDays:
+            intervalLimit = 365
+        case .everyWeeks:
+            intervalLimit = 52
+        case .once, .daily, .normalDays, .restDays,
+             .weekdays, .weekends, .weekly:
+            intervalLimit = 1
+        }
+        guard (1...intervalLimit).contains(interval) else {
+            return .failure("間隔は1〜\(intervalLimit)にしてください。")
+        }
+
+        let weekdays = entry.weekdays ?? []
+        guard weekdays.allSatisfy({ (1...7).contains($0) }) else {
+            return .failure("曜日は1（日）〜7（土）で書いてください。")
+        }
+        if kind == .weekly, weekdays.isEmpty {
+            return .failure("曜日指定には曜日が必要です。")
+        }
+        if kind == .monthlyWeekday, weekdays.count != 1 {
+            return .failure("毎月第○曜日には曜日を1つ書いてください。")
+        }
+
+        let monthDay: Int
+        switch kind {
+        case .monthlyWeekday:
+            monthDay = entry.monthDay ?? 1
+            guard (1...5).contains(monthDay) else {
+                return .failure("何回目の曜日は1〜5（5は最終）にしてください。")
+            }
+        case .monthly, .monthlyNormalDay, .yearly:
+            monthDay = entry.monthDay
+                ?? calendar.component(.day, from: startDay)
+            guard (1...31).contains(monthDay) else {
+                return .failure("日は1〜31にしてください。")
+            }
+        default:
+            monthDay = entry.monthDay ?? 1
+        }
+
+        var yearMonth: Int?
+        if kind == .yearly {
+            yearMonth = entry.month
+                ?? calendar.component(.month, from: startDay)
+            guard let month = yearMonth, (1...12).contains(month) else {
+                return .failure("月は1〜12にしてください。")
+            }
+        } else if let month = entry.month, !(1...12).contains(month) {
+            return .failure("月は1〜12にしてください。")
+        }
+
+        var shift = TaskNormalDayShift.none
+        if let raw = entry.normalDayShift {
+            guard let parsed = TaskNormalDayShift(rawValue: raw) else {
+                return .failure("ずらし「\(raw)」が分かりません。")
+            }
+            // Kinds the editor does not offer the choice for keep
+            // their own meaning, so a shift written for them is
+            // ignored rather than applied.
+            shift = TaskNormalDayShift.isOffered(for: kind) ? parsed : .none
+        }
+
+        var deadlineKind = TaskDeadlineKind.none
+        var deadlineHour: Int?
+        var deadlineMinute: Int?
+        if let raw = entry.deadlineKind {
+            guard let parsed = TaskDeadlineKind(rawValue: raw) else {
+                return .failure("期限の種類「\(raw)」が分かりません。")
+            }
+            deadlineKind = parsed
+        }
+        if let text = entry.deadlineTime {
+            guard let parsed = parseTime(text) else {
+                return .failure("期限の時刻「\(text)」は H:mm の形にしてください。")
+            }
+            deadlineHour = parsed.hour
+            deadlineMinute = parsed.minute
+            if deadlineKind == .none {
+                deadlineKind = .time
+            }
+        }
+        if deadlineKind == .time, deadlineHour == nil {
+            return .failure("期限の時刻が必要です。")
+        }
+
+        let tag = (entry.tag ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let memo = entry.memo ?? ""
+        let repeatText = taskRepeatText(
+            kind: kind, weekdays: weekdays, monthDay: monthDay,
+            intervalValue: interval, yearMonth: yearMonth,
+            normalDayShift: shift)
+        let dayFormatter = DateFormatter()
+        dayFormatter.locale = Locale(identifier: "ja_JP")
+        dayFormatter.dateFormat = "yyyy/M/d"
+
+        if isTemplate {
+            let template = TaskTemplate(
+                name: name,
+                tag: tag,
+                text: (entry.text ?? name)
+                    .trimmingCharacters(in: .whitespacesAndNewlines),
+                memo: memo,
+                hour: hour, minute: minute,
+                repeatKind: kind, weekdays: weekdays,
+                monthDay: monthDay, intervalValue: interval,
+                yearMonth: yearMonth, normalDayShift: shift,
+                estimateMinutes: estimate,
+                skipNextIfPendingExists: entry.skipNextIfPending ?? true,
+                hasStartTime: hasStartTime,
+                deadlineKind: deadlineKind,
+                deadlineHour: deadlineHour,
+                deadlineMinute: deadlineMinute,
+                autoExpire: entry.autoExpire,
+                shortcutName: entry.shortcutName)
+            return .success(TaskImportItem(
+                template: template,
+                title: name,
+                detail: "テンプレート・\(repeatText)",
+                tag: tag))
+        }
+
+        let definition = TaskDefinition(
+            tag: tag,
+            text: name,
+            memo: memo,
+            hour: hour, minute: minute,
+            repeatKind: kind, weekdays: weekdays,
+            monthDay: monthDay, intervalValue: interval,
+            yearMonth: yearMonth, normalDayShift: shift,
+            startDay: startDay, endDay: endDay,
+            isEnabled: entry.enabled ?? true,
+            estimateMinutes: estimate,
+            skipNextIfPendingExists: entry.skipNextIfPending ?? true,
+            hasStartTime: hasStartTime,
+            deadlineKind: deadlineKind,
+            deadlineHour: deadlineHour,
+            deadlineMinute: deadlineMinute,
+            autoExpire: entry.autoExpire,
+            shortcutName: entry.shortcutName)
+        var detail = kind == .once
+            ? dayFormatter.string(from: startDay)
+            : "\(repeatText)・\(dayFormatter.string(from: startDay))から"
+        if hasStartTime {
+            detail += String(format: " %d:%02d", hour, minute)
+        }
+        if let estimate {
+            detail += "・目安\(estimate)分"
+        }
+        return .success(TaskImportItem(
+            definition: definition,
+            title: name,
+            detail: detail,
+            tag: tag))
+    }
+
+    /// Strict "yyyy-MM-dd": the components must round-trip, so
+    /// a day that does not exist (2026-02-30) is rejected
+    /// instead of rolling into the next month.
+    private static func parseDay(_ text: String) -> Date? {
+        let parts = text.split(separator: "-")
+        guard parts.count == 3,
+              let year = Int(parts[0]), let month = Int(parts[1]),
+              let day = Int(parts[2]),
+              (1970...2200).contains(year),
+              (1...12).contains(month), (1...31).contains(day)
+        else { return nil }
+        let calendar = Calendar.current
+        var components = DateComponents()
+        components.year = year
+        components.month = month
+        components.day = day
+        guard let date = calendar.date(from: components) else {
+            return nil
+        }
+        let roundTrip = calendar.dateComponents(
+            [.year, .month, .day], from: date)
+        guard roundTrip.year == year, roundTrip.month == month,
+              roundTrip.day == day else {
+            return nil
+        }
+        return calendar.startOfDay(for: date)
+    }
+
+    private static func parseTime(
+        _ text: String
+    ) -> (hour: Int, minute: Int)? {
+        let parts = text.split(separator: ":")
+        guard parts.count == 2,
+              let hour = Int(parts[0]), let minute = Int(parts[1]),
+              (0...23).contains(hour), (0...59).contains(minute)
+        else { return nil }
+        return (hour, minute)
+    }
+}
+
+// MARK: - Preview
+
+/// Preview of a checked import file: every entry can be turned
+/// off individually, problems are shown, and adding asks for a
+/// backup confirmation first. Nothing is added until the user
+/// confirms, and adding only appends.
+struct TaskImportPreviewView: View {
+    @Environment(\.dismiss) private var dismiss
+    let preview: TaskImportPreviewData
+    let onAdd: ([TaskImportItem]) -> Void
+    @State private var selectedIDs: Set<UUID>
+    @State private var showingBackupConfirm = false
+
+    init(preview: TaskImportPreviewData,
+         onAdd: @escaping ([TaskImportItem]) -> Void) {
+        self.preview = preview
+        self.onAdd = onAdd
+        _selectedIDs = State(
+            initialValue: Set(preview.items.map(\.id)))
+    }
+
+    private var selectedItems: [TaskImportItem] {
+        preview.items.filter { selectedIDs.contains($0.id) }
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    Text("選んだものだけを追加します。今あるタスク・繰り返し・テンプレートは消えたり置き換わったりしません。")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+                Section("取り込むもの（\(selectedItems.count)/\(preview.items.count)件）") {
+                    ForEach(preview.items) { item in
+                        Toggle(isOn: Binding(
+                            get: { selectedIDs.contains(item.id) },
+                            set: { isOn in
+                                if isOn {
+                                    selectedIDs.insert(item.id)
+                                } else {
+                                    selectedIDs.remove(item.id)
+                                }
+                            }
+                        )) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(item.title)
+                                    .lineLimit(1)
+                                Text(item.tag.isEmpty
+                                     ? item.detail
+                                     : "\(item.tag)・\(item.detail)")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                            }
+                        }
+                    }
+                }
+                if !preview.problems.isEmpty {
+                    Section("取り込めないもの") {
+                        ForEach(preview.problems, id: \.self) { problem in
+                            Text(problem)
+                                .font(.footnote)
+                                .foregroundStyle(.orange)
+                        }
+                    }
+                }
+            }
+            .navigationTitle("タスクの取り込み")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("やめる") { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("追加") { showingBackupConfirm = true }
+                        .disabled(selectedItems.isEmpty)
+                }
+            }
+            .confirmationDialog(
+                "追加する前に、バックアップは取ってありますか？",
+                isPresented: $showingBackupConfirm,
+                titleVisibility: .visible
+            ) {
+                Button("\(selectedItems.count)件を追加する") {
+                    onAdd(selectedItems)
+                    dismiss()
+                }
+                Button("やめる", role: .cancel) {}
+            } message: {
+                Text(backupMessage)
+            }
+        }
+    }
+
+    private var backupMessage: String {
+        if let last = BackupSettingsStore.shared.lastSuccessAt {
+            let formatter = DateFormatter()
+            formatter.locale = Locale(identifier: "ja_JP")
+            formatter.dateFormat = "yyyy/M/d H:mm"
+            return "最後のバックアップは\(formatter.string(from: last))です。追加だけなので今あるものは消えませんが、念のため確認してください。"
+        }
+        return "まだバックアップがありません。追加だけなので今あるものは消えませんが、念のため先にバックアップしておくと安心です。"
+    }
+}

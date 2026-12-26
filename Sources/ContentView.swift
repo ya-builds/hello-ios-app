@@ -2238,6 +2238,7 @@ struct ContentView: View {
     @State private var wasAllDone: Bool?
     @State private var lastPrefetchAttempts: [UUID: Date] = [:]
     @State private var pendingBackup: PendingBackup?
+    @State private var pendingTaskImport: TaskImportPreviewData?
     @State private var checkAllIDs: Set<UUID> = []
     @State private var checkBatchTargetCount = 0
     @State private var checkBatchSkippedCount = 0
@@ -3209,6 +3210,7 @@ struct ContentView: View {
         .sheet(isPresented: presentedBinding($showingReminders, fromSettings: false)) { remindersSheetView }
         .sheet(isPresented: presentedBinding($showingBulkTags, fromSettings: false)) { bulkTagsSheetView }
         .sheet(item: presentedItemBinding($pendingBackup, fromSettings: false)) { backup in importBackupSheetView(backup) }
+        .sheet(item: presentedItemBinding($pendingTaskImport, fromSettings: false)) { preview in taskImportSheetView(preview) }
         .sheet(isPresented: $showingAdd) {
             LinkEditView(item: nil, categories: normalCategories) { store.upsert($0) }
                 .id("add-link")
@@ -4994,6 +4996,32 @@ struct ContentView: View {
         .preferredColorScheme(appearanceColorScheme)
     }
 
+    private func taskImportSheetView(
+        _ preview: TaskImportPreviewData
+    ) -> some View {
+        TaskImportPreviewView(preview: preview) { items in
+            finishTaskImport(items)
+        }
+        .preferredColorScheme(appearanceColorScheme)
+    }
+
+    /// Adds the entries chosen in the task import preview.
+    /// Append only, through the same tag registration and
+    /// refresh steps as saving one task by hand.
+    private func finishTaskImport(_ items: [TaskImportItem]) {
+        guard !items.isEmpty else { return }
+        for tag in Set(items.map(\.tag)) where !tag.isEmpty {
+            store.addCategory(tag)
+            taskStore.setKind(.task, for: tag)
+        }
+        taskStore.addImportedItems(items)
+        stripTaskTagsFromSites()
+        updateBadge()
+        saveTodayRecord()
+        refreshNotifications(requestPermission: true)
+        message = "タスクを\(items.count)件追加しました。"
+    }
+
     /// A site must not carry a task tag. Removes only task tags
     /// from sites, keeping their other tags. Runs on launch (for
     /// data saved before this rule), after a tag kind change and
@@ -5879,7 +5907,9 @@ struct ContentView: View {
                 Label("マニュアル", systemImage: "book")
             }
         }
-        BackupSettingsSection(onRestore: { showingImporter = true })
+        BackupSettingsSection(
+            onRestore: { showingImporter = true },
+            onImportTasks: { showingImporter = true })
         BackgroundShortcutGuideSection()
         Section("その他") {
             Button { browserSession.clearOpened() } label: { Label("開いたサイトを全部閉じる（\(browserSession.openedIDs.count)件）", systemImage: "xmark.circle") }
@@ -6011,6 +6041,7 @@ struct ContentView: View {
         .sheet(isPresented: presentedBinding($showingArchive, fromSettings: true)) { archiveSheetView }
         .sheet(isPresented: presentedBinding($showingBulkTags, fromSettings: true)) { bulkTagsSheetView }
         .sheet(item: presentedItemBinding($pendingBackup, fromSettings: true)) { backup in importBackupSheetView(backup) }
+        .sheet(item: presentedItemBinding($pendingTaskImport, fromSettings: true)) { preview in taskImportSheetView(preview) }
         .fileImporter(isPresented: presentedBinding($showingImporter, fromSettings: true), allowedContentTypes: [.json]) { result in
             importFile(result)
         }
@@ -9659,6 +9690,20 @@ struct ContentView: View {
             let accessed = url.startAccessingSecurityScopedResource()
             defer { if accessed { url.stopAccessingSecurityScopedResource() } }
             let data = try Data(contentsOf: url)
+            // A generic task import file declares its format
+            // name; route it to the add-only preview instead of
+            // the backup restore. The whole file is checked
+            // before anything is shown or added.
+            if TaskImportParser.isImportFile(data) {
+                let result = TaskImportParser.parse(data)
+                if let preview = result.preview {
+                    pendingTaskImport = preview
+                } else {
+                    message = result.error
+                        ?? "取り込みファイルを読み取れませんでした。"
+                }
+                return
+            }
             // New backups use ISO-8601 dates; older settings backups used
             // the default numeric date encoding, so try both. The
             // recorded labels come from whichever attempt
@@ -9930,6 +9975,7 @@ extension URL: @retroactive Identifiable { public var id: String { absoluteStrin
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("7.28", ["繰り返しの種類と、タスクの取り込みを追加しました。"]),
         ("7.27", ["Dynamic Islandの展開表示の件数をキャラクターの右に出し、表示が続かないことがある問題を直しました。", "未来のタスク一覧を独立したタスクだけにし、繰り返しから日付を選んでタスクを作れるようにしました。", "更新結果などの表示を検索バーの上に出すようにしました。", "予定日と開始時刻を日替わり時刻で判定するよう直しました。", "初期サイトに座りっぱなし3分ストレッチを追加しました。"]),
         ("7.26", ["繰り返しタスクと未来のタスクの一覧を追加し、今回分の日付を変更できるようにしました。"]),
         ("7.25", ["Dynamic Islandの展開表示で、件数を右上に出すようにしました。"]),

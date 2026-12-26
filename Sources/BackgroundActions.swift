@@ -2158,6 +2158,9 @@ enum BackupCookieStore {
 /// Backup settings section for the data settings tab.
 struct BackupSettingsSection: View {
     var onRestore: () -> Void = {}
+    /// Opens the same file picker; a generic task import file
+    /// is routed to its add-only preview by its format name.
+    var onImportTasks: () -> Void = {}
     @ObservedObject private var store = BackupSettingsStore.shared
     @State private var showingFolderPicker = false
     @State private var showingSyncFolderPicker = false
@@ -2206,6 +2209,12 @@ struct BackupSettingsSection: View {
             Button { onRestore() } label: {
                 Label("リストア", systemImage: "arrow.counterclockwise")
             }
+            Button { onImportTasks() } label: {
+                Label("タスクを取り込む", systemImage: "square.and.arrow.down")
+            }
+            Text("タスク取り込みファイル（JSON）を選ぶと、内容を確認してから追加だけ行います。今あるタスクは消えたり置き換わったりしません。")
+                .font(.footnote)
+                .foregroundStyle(.secondary)
             Toggle("Cookieを含める", isOn: $store.includeCookies)
             if store.includeCookies {
                 Text("サイトにログインした状態（Cookie）がバックアップファイルに入ります。ファイルが漏れると、ログインを乗っ取られる危険があります。")
