@@ -10071,6 +10071,7 @@ extension URL: @retroactive Identifiable { public var id: String { absoluteStrin
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("7.33", ["通知ルールにメモを付け、個別通知に使われる全体ルールが分かるようにしました。"]),
         ("7.32", ["通知ルールで、まとめ通知と個別通知を別々にオン・オフできるようにしました。"]),
         ("7.31", ["繰り返しタスクの一覧を、種類と間隔ごとに分けて見やすくしました。"]),
         ("7.30", ["未来のタスクと繰り返しタスクの一覧を見やすくし、繰り返しの作成予定も見られるようにしました。"]),
@@ -12629,7 +12630,10 @@ struct ReminderListView: View {
 
                 Section {
                     ForEach(notificationStore.rules) { rule in
-                        RemainingNotificationRuleRow(rule: rule) {
+                        RemainingNotificationRuleRow(
+                            rule: rule,
+                            isIndividualOverallRule: rule.id == notificationStore.individualOverallRuleID
+                        ) {
                             editingRule = rule
                         } onEnabledChanged: { enabled in
                             notificationStore.setRuleEnabled(rule, enabled: enabled)

@@ -78,6 +78,11 @@ struct RemainingNotificationRule: Identifiable, Codable, Equatable {
     /// saved by older versions decode as both on.
     var aggregateEnabled = true
     var individualEnabled = true
+    /// Free-form note shown in the rule list, so several overall
+    /// rules (for example まとめ-only at 20:00 and 個別-only all
+    /// day) can be told apart. Empty means no memo; rules saved
+    /// by older versions decode as empty.
+    var memo = ""
 
     var targetLabel: String { tag ?? "全体" }
     var timeText: String { String(format: "%d:%02d", hour, minute) }
@@ -198,6 +203,7 @@ struct RemainingNotificationRule: Identifiable, Codable, Equatable {
             && lhs.stopMode == rhs.stopMode
             && lhs.aggregateEnabled == rhs.aggregateEnabled
             && lhs.individualEnabled == rhs.individualEnabled
+            && lhs.memo == rhs.memo
     }
 }
 
@@ -217,7 +223,7 @@ extension RemainingNotificationRule {
             case id, tag, isEnabled, hour, minute, scope
             case includeOptional, intervalMinutes, intervalMode
             case maxCount, endTimeMinutes, endDate, stopMode
-            case aggregateEnabled, individualEnabled
+            case aggregateEnabled, individualEnabled, memo
         }
         let container = try decoder.container(keyedBy: CodingKeys.self)
         id = container.tolerant(
@@ -266,6 +272,9 @@ extension RemainingNotificationRule {
         individualEnabled = container.tolerant(
             Bool.self, forKey: .individualEnabled,
             default: true, label: "未完了通知ルールの個別通知")
+        memo = container.tolerant(
+            String.self, forKey: .memo,
+            default: "", label: "未完了通知ルールのメモ")
     }
 }
 
@@ -391,6 +400,8 @@ struct RemainingNotificationContext {
     /// Tags whose kind is `.task`. A rule for one of these tags is a task
     /// notification rule instead of a remaining-item rule.
     var taskTags: Set<String> = []
+    /// True for the overall rule individual notifications use.
+    var isIndividualOverallRule = false
     /// Tag display order; for a multi-tag site the highest tag in this
     /// order supplies the notification settings.
     var tagOrder: [String] = []
@@ -425,6 +436,16 @@ final class RemainingNotificationStore: ObservableObject {
     var masterEnabled: Bool { settings.masterEnabled }
     var rules: [RemainingNotificationRule] { settings.rules }
     var snoozeMinutes: Int { settings.snoozeMinutes }
+    /// ID of the overall rule used for individual notifications:
+    /// the first (topmost) enabled overall rule with 個別通知 on,
+    /// matching the scheduler's choice. Shown in the rule list so
+    /// several overall rules are not ambiguous.
+    var individualOverallRuleID: UUID? {
+        settings.rules.first {
+            $0.isEnabled && $0.tag == nil && $0.individualEnabled
+                && !settings.stoppedRuleIDs.contains($0.id.uuidString)
+        }?.id
+    }
     var isFreshInstall: Bool { RemainingNotificationSettings.isFreshInstall }
 
     var authorizationText: String {
@@ -2778,8 +2799,16 @@ struct RemainingNotificationRuleRow: View {
         HStack(spacing: 12) {
             Button(action: onEdit) {
                 VStack(alignment: .leading, spacing: 3) {
-                    Text(rule.targetLabel)
+                    Text(rule.memo.isEmpty
+                         ? rule.targetLabel
+                         : "\(rule.targetLabel)；\(rule.memo)")
                         .foregroundStyle(.primary)
+                        .lineLimit(2)
+                    if isIndividualOverallRule {
+                        Text("個別通知に使われます")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                    }
                     Text(rule.summaryText(isTask: rule.tag.map { taskTags.contains($0) } ?? false))
                         .font(.caption)
                         .foregroundStyle(.secondary)
@@ -2807,6 +2836,7 @@ struct RemainingNotificationRuleEditView: View {
     @State private var isEnabled: Bool
     @State private var aggregateEnabled: Bool
     @State private var individualEnabled: Bool
+    @State private var memo: String
     @State private var target: String
     @State private var startTime: Date
     @State private var scope: RemainingNotificationScope
@@ -2841,6 +2871,7 @@ struct RemainingNotificationRuleEditView: View {
         _isEnabled = State(initialValue: rule?.isEnabled ?? true)
         _aggregateEnabled = State(initialValue: rule?.aggregateEnabled ?? true)
         _individualEnabled = State(initialValue: rule?.individualEnabled ?? true)
+        _memo = State(initialValue: rule?.memo ?? "")
         _target = State(initialValue: rule?.tag ?? "__overall__")
         _startTime = State(initialValue: calendar.date(bySettingHour: rule?.hour ?? 20, minute: rule?.minute ?? 0, second: 0, of: now) ?? now)
         _scope = State(initialValue: rule?.scope ?? .todayTarget)
@@ -2880,6 +2911,7 @@ struct RemainingNotificationRuleEditView: View {
                         Toggle("まとめ通知", isOn: $aggregateEnabled)
                     }
                     Toggle("個別通知（開始時刻・完了確認）", isOn: $individualEnabled)
+                    TextField("メモ", text: $memo)
                     if isTaskTarget {
                         Text("タスクの時刻から通知します")
                             .font(.caption)
@@ -3044,6 +3076,7 @@ struct RemainingNotificationRuleEditView: View {
         rule.isEnabled = isEnabled
         rule.aggregateEnabled = aggregateEnabled
         rule.individualEnabled = individualEnabled
+        rule.memo = memo.trimmingCharacters(in: .whitespacesAndNewlines)
         rule.hour = startParts.hour ?? 20
         rule.minute = startParts.minute ?? 0
         rule.scope = scope
