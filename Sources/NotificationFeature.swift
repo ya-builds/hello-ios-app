@@ -71,6 +71,13 @@ struct RemainingNotificationRule: Identifiable, Codable, Equatable {
     /// End date/time for until-stopped-or-completed rules.
     var endDate: Date?
     var stopMode: RemainingNotificationStopMode = .sameDay
+    /// まとめ通知 (the remaining-items notification at this rule's
+    /// time) and 個別通知 (start/completion timing chains) can be
+    /// switched separately; the repeat interval stays shared.
+    /// Both default on, which is the pre-7.32 behaviour, so rules
+    /// saved by older versions decode as both on.
+    var aggregateEnabled = true
+    var individualEnabled = true
 
     var targetLabel: String { tag ?? "全体" }
     var timeText: String { String(format: "%d:%02d", hour, minute) }
@@ -99,6 +106,8 @@ struct RemainingNotificationRule: Identifiable, Codable, Equatable {
         } else {
             parts.append("繰り返しなし")
         }
+        if !isTask, !aggregateEnabled { parts.append("まとめなし") }
+        if !individualEnabled { parts.append("個別なし") }
         parts.append(stopMode == .sameDay ? "当日中" : "止めるまで")
         if let maxCount { parts.append("最大\(maxCount)回") }
         if stopMode == .sameDay, let endTimeMinutes {
@@ -187,6 +196,8 @@ struct RemainingNotificationRule: Identifiable, Codable, Equatable {
             && lhs.endTimeMinutes == rhs.endTimeMinutes
             && lhs.endDate == rhs.endDate
             && lhs.stopMode == rhs.stopMode
+            && lhs.aggregateEnabled == rhs.aggregateEnabled
+            && lhs.individualEnabled == rhs.individualEnabled
     }
 }
 
@@ -206,6 +217,7 @@ extension RemainingNotificationRule {
             case id, tag, isEnabled, hour, minute, scope
             case includeOptional, intervalMinutes, intervalMode
             case maxCount, endTimeMinutes, endDate, stopMode
+            case aggregateEnabled, individualEnabled
         }
         let container = try decoder.container(keyedBy: CodingKeys.self)
         id = container.tolerant(
@@ -248,6 +260,12 @@ extension RemainingNotificationRule {
         stopMode = container.tolerant(
             RemainingNotificationStopMode.self, forKey: .stopMode,
             default: .sameDay, label: "未完了通知ルールの止め方")
+        aggregateEnabled = container.tolerant(
+            Bool.self, forKey: .aggregateEnabled,
+            default: true, label: "未完了通知ルールのまとめ通知")
+        individualEnabled = container.tolerant(
+            Bool.self, forKey: .individualEnabled,
+            default: true, label: "未完了通知ルールの個別通知")
     }
 }
 
@@ -652,6 +670,7 @@ final class RemainingNotificationStore: ObservableObject {
                 // Task-tag rules are handled with the other task
                 // timing chains below.
                 if isTaskRule(rule, context: context) { return [] }
+                if !rule.aggregateEnabled { return [] }
                 let candidates = remainingCandidates(for: rule, context: context, now: now, limit: regularBudget, decisions: chainDecisions)
                 return candidates.isEmpty ? [] : [candidates]
             }
@@ -804,9 +823,31 @@ final class RemainingNotificationStore: ObservableObject {
         })
     }
 
+    /// Task tags whose own rule has 個別通知 on. A task-tag rule
+    /// with 個別通知 off still blocks the overall fallback (see
+    /// `tagsWithEnabledTaskRule`), but its tasks then count for
+    /// the まとめ notification instead of being covered.
+    private func tagsWithIndividualTaskRule(
+        context: RemainingNotificationContext
+    ) -> Set<String> {
+        Set(settings.rules.compactMap { rule -> String? in
+            guard rule.isEnabled, rule.individualEnabled,
+                  !settings.stoppedRuleIDs.contains(rule.id.uuidString),
+                  let tag = rule.tag,
+                  context.taskTags.contains(tag) else { return nil }
+            return tag
+        })
+    }
+
+    /// The overall rule supplying individual (start/completion)
+    /// timing for tasks and sites without their own tag rule: the
+    /// first enabled overall rule whose 個別通知 is on. An overall
+    /// rule with 個別通知 off (for example a 20:00 まとめ-only
+    /// rule) must not shadow another overall rule that does
+    /// individual notifications.
     private var enabledOverallRule: RemainingNotificationRule? {
         settings.rules.first {
-            $0.isEnabled && $0.tag == nil
+            $0.isEnabled && $0.tag == nil && $0.individualEnabled
                 && !settings.stoppedRuleIDs.contains($0.id.uuidString)
         }
     }
@@ -834,6 +875,7 @@ final class RemainingNotificationStore: ObservableObject {
               !settings.stoppedRuleIDs.contains(ruleID) else { return false }
 
         if userInfo["kind"] as? String == "task" {
+            guard rule.individualEnabled else { return false }
             guard let occurrenceID = userInfo["occurrenceID"] as? String,
                   let definitionIDText = userInfo["definitionID"] as? String,
                   let definitionID = UUID(uuidString: definitionIDText),
@@ -900,6 +942,7 @@ final class RemainingNotificationStore: ObservableObject {
         }
 
         if userInfo["kind"] as? String == "siteTiming" {
+            guard rule.individualEnabled else { return false }
             guard let entryID = userInfo["entryID"] as? String,
                   entryID.hasPrefix("site-"),
                   let itemID = UUID(uuidString: String(entryID.dropFirst(5))),
@@ -913,6 +956,8 @@ final class RemainingNotificationStore: ObservableObject {
             return !item.isStartedToday
         }
         if userInfo["kind"] as? String == "aggregate" {
+            // Merged completion checks are individual notifications.
+            guard rule.individualEnabled else { return false }
             let entryIDs = (userInfo["entryIDs"] as? String ?? "")
                 .split(separator: ",").map(String.init)
             return entryIDs.contains { entryID in
@@ -935,6 +980,7 @@ final class RemainingNotificationStore: ObservableObject {
            isStopped(rule, chainStart: Date(timeIntervalSince1970: chainStartEpoch)) {
             return false
         }
+        guard rule.aggregateEnabled else { return false }
         return hasCurrentRemaining(rule: rule, context: context, now: now)
     }
 
@@ -1153,7 +1199,8 @@ final class RemainingNotificationStore: ObservableObject {
             // chain below, so it does not continue here.
             let taskRuleTag = isTaskRule(rule, context: context)
                 ? rule.tag : nil
-            if taskRuleTag != nil
+            if rule.individualEnabled,
+               taskRuleTag != nil
                 || (rule.tag == nil
                     && rule.id == enabledOverallRule?.id) {
                 for card in context.taskCards where taskRuleTag.map(
@@ -1243,6 +1290,11 @@ final class RemainingNotificationStore: ObservableObject {
                 // brand-new task is recognised by its creation time.
                 if taskRuleTag != nil { continue }
             }
+
+            // まとめ通知 off: no remaining chain to observe. Skipping
+            // also keeps this rule out of the same-target revival
+            // group, so it cannot suppress another rule's まとめ.
+            guard rule.aggregateEnabled, taskRuleTag == nil else { continue }
 
             // Current chain: today's chain once it has started, otherwise
             // yesterday's until-stopped chain if it is still the active one.
@@ -1417,7 +1469,7 @@ final class RemainingNotificationStore: ObservableObject {
     private func taskTimingCandidateGroups(context: RemainingNotificationContext, now: Date, limit: Int, decisions: [String: ChainDecision] = [:]) -> [[Candidate]] {
         var groups: [[Candidate]] = []
         for rule in settings.rules
-        where rule.isEnabled
+        where rule.isEnabled && rule.individualEnabled
             && !settings.stoppedRuleIDs.contains(rule.id.uuidString)
             && isTaskRule(rule, context: context) {
             groups += taskCandidateGroups(
@@ -1697,7 +1749,13 @@ final class RemainingNotificationStore: ObservableObject {
                 return rule
             }
         }
+        if let overall = enabled.first(where: { $0.tag == nil && $0.individualEnabled }) {
+            return overall
+        }
         if let overall = enabled.first(where: { $0.tag == nil }) {
+            // Overall rules exist but every one has 個別通知 off:
+            // return one so the caller suppresses the chain instead
+            // of falling back to the implicit one-shot rule.
             return overall
         }
         var rule = RemainingNotificationRule()
@@ -1726,6 +1784,7 @@ final class RemainingNotificationStore: ObservableObject {
             } ?? false
             guard item.hasStartTime || startedToday else { continue }
             let rule = assignedRule(for: item, context: context)
+            guard rule.individualEnabled else { continue }
             let entryID = "site-\(item.id.uuidString)"
             var result: [Candidate] = []
 
@@ -2273,9 +2332,15 @@ final class RemainingNotificationStore: ObservableObject {
             guard item.isArchived != true else { return false }
             // A site with its own start chain (or an estimate-only site
             // already started today) is notified individually, so it is
-            // excluded from overall/tag remaining notifications.
-            if item.hasStartTime { return false }
-            if logicalDay == logicalToday, item.isStartedToday { return false }
+            // excluded from overall/tag remaining notifications — but
+            // only while that individual notification is actually on.
+            // With 個別通知 off it counts for the まとめ instead, so a
+            // まとめ-only rule still reports it.
+            if item.hasStartTime || (logicalDay == logicalToday && item.isStartedToday) {
+                if assignedRule(for: item, context: context).individualEnabled {
+                    return false
+                }
+            }
             if !rule.includeOptional, item.isOptionalSite { return false }
             if let tag = rule.tag {
                 if tag == "なし" {
@@ -2308,14 +2373,14 @@ final class RemainingNotificationStore: ObservableObject {
         guard rule.tag == nil else { return [] }
         let calendar = Calendar.current
         let badgeTags = badgeTags(on: logicalDay, context: context)
-        let tagsWithEnabledRule = tagsWithEnabledTaskRule(context: context)
+        let tagsWithIndividualRule = tagsWithIndividualTaskRule(context: context)
         let hasOverallRule = enabledOverallRule != nil
         return context.taskCards.filter { card in
             // A task with a start time (or already started) is
             // covered by its timing chain: its task-tag rule, or
             // the overall rule as fallback. Without either it
             // counts here instead.
-            let coveredByTaskRule = (tagsWithEnabledRule.contains(card.effective.tag)
+            let coveredByTaskRule = (tagsWithIndividualRule.contains(card.effective.tag)
                     || hasOverallRule)
                 && (card.effective.hasStartTime
                     || card.occurrence.startedAt != nil)
@@ -2368,7 +2433,7 @@ final class RemainingNotificationStore: ObservableObject {
             }
             let badgeTags = badgeTags(on: logicalDay, context: context)
             guard rule.tag == nil else { return false }
-            let tagsWithEnabledRule = tagsWithEnabledTaskRule(context: context)
+            let tagsWithEnabledRule = tagsWithIndividualTaskRule(context: context)
             let hasOverallRule = enabledOverallRule != nil
             // Assumed future occurrences have no occurrence yet,
             // so the definition values decide here.
@@ -2740,6 +2805,8 @@ struct RemainingNotificationRuleEditView: View {
     let onDelete: (() -> Void)?
 
     @State private var isEnabled: Bool
+    @State private var aggregateEnabled: Bool
+    @State private var individualEnabled: Bool
     @State private var target: String
     @State private var startTime: Date
     @State private var scope: RemainingNotificationScope
@@ -2772,6 +2839,8 @@ struct RemainingNotificationRuleEditView: View {
         let calendar = Calendar.current
         let now = Date()
         _isEnabled = State(initialValue: rule?.isEnabled ?? true)
+        _aggregateEnabled = State(initialValue: rule?.aggregateEnabled ?? true)
+        _individualEnabled = State(initialValue: rule?.individualEnabled ?? true)
         _target = State(initialValue: rule?.tag ?? "__overall__")
         _startTime = State(initialValue: calendar.date(bySettingHour: rule?.hour ?? 20, minute: rule?.minute ?? 0, second: 0, of: now) ?? now)
         _scope = State(initialValue: rule?.scope ?? .todayTarget)
@@ -2807,11 +2876,15 @@ struct RemainingNotificationRuleEditView: View {
                         Text("なし").tag("なし")
                     }
                     .tint(.primary)
+                    if !isTaskTarget {
+                        Toggle("まとめ通知", isOn: $aggregateEnabled)
+                    }
+                    Toggle("個別通知（開始時刻・完了確認）", isOn: $individualEnabled)
                     if isTaskTarget {
                         Text("タスクの時刻から通知します")
                             .font(.caption)
                             .foregroundStyle(.secondary)
-                    } else {
+                    } else if aggregateEnabled {
                         DatePicker("開始時刻", selection: $startTime, displayedComponents: .hourAndMinute)
                         Picker("残りの範囲", selection: $scope) {
                             ForEach(RemainingNotificationScope.allCases) { value in
@@ -2953,7 +3026,7 @@ struct RemainingNotificationRuleEditView: View {
                 endTimeMinutes = (parts.hour ?? 22) * 60 + (parts.minute ?? 0)
                 // A task rule has no start time of its own, so its end time
                 // is not compared against the stored start value.
-                guard let endTimeMinutes, isTaskTarget || endTimeMinutes > startMinutes else {
+                guard let endTimeMinutes, isTaskTarget || !aggregateEnabled || endTimeMinutes > startMinutes else {
                     errorMessage = "終了時刻は開始時刻より後にしてください。"
                     return
                 }
@@ -2969,6 +3042,8 @@ struct RemainingNotificationRuleEditView: View {
         var rule = original ?? RemainingNotificationRule()
         rule.tag = target == "__overall__" ? nil : target
         rule.isEnabled = isEnabled
+        rule.aggregateEnabled = aggregateEnabled
+        rule.individualEnabled = individualEnabled
         rule.hour = startParts.hour ?? 20
         rule.minute = startParts.minute ?? 0
         rule.scope = scope
