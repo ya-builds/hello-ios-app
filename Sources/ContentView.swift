@@ -9926,7 +9926,7 @@ extension URL: @retroactive Identifiable { public var id: String { absoluteStrin
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
-        ("7.27", ["Dynamic Islandの展開表示の件数をキャラクターの右に出し、表示が続かないことがある問題を直しました。", "未来のタスク一覧を独立したタスクだけにし、繰り返しから日付を選んでタスクを作れるようにしました。", "更新結果などの表示を検索バーの上に出すようにしました。"]),
+        ("7.27", ["Dynamic Islandの展開表示の件数をキャラクターの右に出し、表示が続かないことがある問題を直しました。", "未来のタスク一覧を独立したタスクだけにし、繰り返しから日付を選んでタスクを作れるようにしました。", "更新結果などの表示を検索バーの上に出すようにしました。", "予定日と開始時刻を日替わり時刻で判定するよう直しました。"]),
         ("7.26", ["繰り返しタスクと未来のタスクの一覧を追加し、今回分の日付を変更できるようにしました。"]),
         ("7.25", ["Dynamic Islandの展開表示で、件数を右上に出すようにしました。"]),
         ("7.24", ["Dynamic Islandの展開表示の左上に、キャラクターと件数を出すようにしました。"]),

@@ -246,6 +246,37 @@ struct DayBoundary: Equatable {
     /// The real moment notifications for a scheduled day begin.
     /// A time before the day boundary falls inside the logical day only on
     /// the next calendar day (e.g. boundary 4:00, time 2:00 -> next day 2:00).
+    /// The logical day an actual calendar date plus start time
+    /// belongs to. A one-off task, a manually created
+    /// occurrence and 「今回分を編集」 take their date and start
+    /// time as an actual date and time: with a 4:00 boundary,
+    /// 12/27 3:00 is the 12/26 logical day, so it belongs to
+    /// the normal list on 12/26, not the future list. Without
+    /// a start time the calendar date is the logical day.
+    func logicalDay(calendarDay: Date, hasStartTime: Bool,
+                    hour: Int, minute: Int) -> Date {
+        let calendar = Calendar.current
+        let day = calendar.startOfDay(for: calendarDay)
+        guard hasStartTime, hour * 60 + minute < minutes else {
+            return day
+        }
+        return calendar.date(byAdding: .day, value: -1, to: day) ?? day
+    }
+
+    /// The actual calendar date a logical day plus start time
+    /// falls on, the inverse of `logicalDay(calendarDay:...)`:
+    /// editors and rows show this date with the start time, so
+    /// reopening and saving again never shifts the day.
+    func calendarDay(logicalDay: Date, hasStartTime: Bool,
+                     hour: Int, minute: Int) -> Date {
+        let calendar = Calendar.current
+        let day = calendar.startOfDay(for: logicalDay)
+        guard hasStartTime, hour * 60 + minute < minutes else {
+            return day
+        }
+        return calendar.date(byAdding: .day, value: 1, to: day) ?? day
+    }
+
     func notificationStart(scheduledDay: Date, hour: Int, minute: Int) -> Date {
         let calendar = Calendar.current
         var day = calendar.startOfDay(for: scheduledDay)
@@ -2003,11 +2034,20 @@ final class TaskStore: ObservableObject {
         if definition.repeatKind == .once,
            let index = occurrences.firstIndex(where: {
                $0.definitionID == definition.id && $0.status == .pending
-           }), occurrences[index].effectiveDay != definition.startDay {
-            occurrences[index].scheduledDay = definition.startDay
+           }) {
+            // The definition date is the actual calendar date;
+            // the occurrence belongs to the logical day that
+            // date plus its start time falls in.
+            let logicalDay = dayBoundary.logicalDay(
+                calendarDay: definition.startDay,
+                hasStartTime: definition.hasStartTimeValue,
+                hour: definition.hour, minute: definition.minute)
+            if occurrences[index].effectiveDay != logicalDay {
+            occurrences[index].scheduledDay = logicalDay
             occurrences[index].postponedToDay = nil
             occurrences[index].startedAt = nil
             occurrences[index].actualSeconds = nil
+            }
         }
         save()
         generateOccurrences()
@@ -2333,9 +2373,43 @@ final class TaskStore: ObservableObject {
             // one) means it already happened.
             let dueDays: [Date]
             if definition.repeatKind == .once {
-                dueDays = state.occurrences.contains {
+                // The definition date is the actual calendar
+                // date; with a start time before the day
+                // boundary the task belongs to the previous
+                // logical day (12/27 3:00 with a 4:00 boundary
+                // is the 12/26 task). An existing pending
+                // occurrence saved under the old date-only
+                // reading is moved to that logical day in
+                // place, never duplicated or deleted. A moved
+                // occurrence (postponed) keeps its moved day.
+                let logicalDay = boundary.logicalDay(
+                    calendarDay: definition.startDay,
+                    hasStartTime: definition.hasStartTimeValue,
+                    hour: definition.hour, minute: definition.minute)
+                if let index = state.occurrences.firstIndex(where: {
                     $0.definitionID == definition.id
-                } ? [] : [calendar.startOfDay(for: definition.startDay)]
+                        && $0.status == .pending
+                        && $0.postponedToDay == nil
+                }) {
+                    let effective = EffectiveTaskValues(
+                        definition: definition,
+                        occurrence: state.occurrences[index])
+                    let expected = boundary.logicalDay(
+                        calendarDay: definition.startDay,
+                        hasStartTime: effective.hasStartTime,
+                        hour: effective.hour, minute: effective.minute)
+                    if calendar.startOfDay(
+                        for: state.occurrences[index].scheduledDay)
+                        != expected {
+                        state.occurrences[index].scheduledDay = expected
+                        changed = true
+                    }
+                    dueDays = []
+                } else {
+                    dueDays = state.occurrences.contains {
+                        $0.definitionID == definition.id
+                    } ? [] : [logicalDay]
+                }
             } else {
                 dueDays = occurrenceDates(for: definition,
                                           from: definition.startDay,
@@ -2540,10 +2614,17 @@ final class TaskStore: ObservableObject {
         guard let definition = definitions.first(where: {
             $0.id == definitionID
         }), definition.repeatKind != .once else { return nil }
+        // The chosen date and start time are an actual date
+        // and time; the occurrence belongs to the logical day
+        // they fall in, which decides the normal list versus
+        // the future-task list.
         let day = Calendar.current.startOfDay(for: values.effectiveDay)
+        let logicalDay = dayBoundary.logicalDay(
+            calendarDay: day, hasStartTime: values.hasStartTime,
+            hour: values.hour, minute: values.minute)
         let occurrence = TaskOccurrence(
             definitionID: definition.id,
-            scheduledDay: day,
+            scheduledDay: logicalDay,
             isManuallyCreated: true)
         occurrences.append(occurrence)
         save()
@@ -2937,18 +3018,26 @@ final class TaskStore: ObservableObject {
             // Moving it back to its scheduled day clears the
             // move. A started occurrence moved to another day
             // goes back to not-started, like 「明日にする」.
-            let newDay = Calendar.current.startOfDay(for: effectiveDay)
+            // The editor's date and start time are an actual
+            // date and time; the occurrence belongs to the
+            // logical day they fall in under the day boundary.
+            let calendarDay = Calendar.current.startOfDay(
+                for: effectiveDay)
+            let newDay = dayBoundary.logicalDay(
+                calendarDay: calendarDay, hasStartTime: hasStartTime,
+                hour: newHour, minute: newMinute)
             if newDay != occurrence.effectiveDay {
                 if definition.repeatKind == .once {
                     // A one-off task is one independent
                     // occurrence: move the occurrence itself
-                    // and keep its definition date in step, so
-                    // generation never recreates the old date.
+                    // and keep its definition date (the actual
+                    // calendar date) in step, so generation
+                    // never recreates the old date.
                     occurrence.scheduledDay = newDay
                     occurrence.postponedToDay = nil
                     if let definitionIndex = definitions.firstIndex(
                         where: { $0.id == definition.id }) {
-                        definitions[definitionIndex].startDay = newDay
+                        definitions[definitionIndex].startDay = calendarDay
                     }
                 } else {
                     occurrence.postponedToDay =
@@ -4133,8 +4222,16 @@ struct TaskOccurrenceEditView: View {
             of: Date()) ?? Date())
         _autoExpire = State(initialValue: effective.autoExpires)
         _memo = State(initialValue: effective.memo)
+        // The date field shows the actual calendar date of
+        // the logical day plus start time, so a task for the
+        // 12/26 logical day starting 12/27 3:00 (4:00
+        // boundary) reopens as 12/27 3:00 and saving it again
+        // does not shift the day.
         _occurrenceDay = State(initialValue: initialDay
-            ?? card.occurrence.effectiveDay)
+            ?? DayBoundary.current.calendarDay(
+                logicalDay: card.occurrence.effectiveDay,
+                hasStartTime: effective.hasStartTime,
+                hour: effective.hour, minute: effective.minute))
     }
 
     /// Task tags for the picker, keeping the current tag selectable
@@ -4355,6 +4452,18 @@ struct TaskManualCreationView: View {
         DayBoundary.current.logicalDate(for: Date())
     }
 
+    /// The creation screen's initial date: the actual
+    /// calendar date of today's logical day at the repeat's
+    /// start time, so creating without touching the date
+    /// makes today's task even when the start time is before
+    /// the day boundary.
+    private var initialCalendarDay: Date {
+        DayBoundary.current.calendarDay(
+            logicalDay: today,
+            hasStartTime: definition.hasStartTimeValue,
+            hour: definition.hour, minute: definition.minute)
+    }
+
     private var placeholder: TaskOccurrence {
         TaskOccurrence(
             definitionID: definition.id,
@@ -4383,7 +4492,7 @@ struct TaskManualCreationView: View {
                     effectiveDay: day))
             },
             mode: .createFromRepeat,
-            initialDay: today)
+            initialDay: initialCalendarDay)
     }
 }
 
@@ -4579,7 +4688,14 @@ struct TaskDefinitionListView: View {
     }
 
     private func futureCardSubtitle(_ card: TaskCardData) -> String {
-        var parts = [card.occurrence.effectiveDay.formatted(
+        // The actual calendar date with the start time, so a
+        // logical day and a start time before the day boundary
+        // never combine into a misleading date.
+        let calendarDay = DayBoundary.current.calendarDay(
+            logicalDay: card.occurrence.effectiveDay,
+            hasStartTime: card.effective.hasStartTime,
+            hour: card.effective.hour, minute: card.effective.minute)
+        var parts = [calendarDay.formatted(
             .dateTime.year(.twoDigits).month(.twoDigits).day(.twoDigits))]
         if card.effective.hasStartTime {
             parts.append(card.effective.timeText)
