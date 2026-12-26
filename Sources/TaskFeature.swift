@@ -5064,7 +5064,6 @@ struct TaskDefinitionListView: View {
     var previewDays: Binding<Int> = .constant(30)
 
     @State private var editingDefinition: TaskDefinition?
-    @State private var collapsedUnits: Set<String> = []
     @State private var creatingDefinition: TaskDefinition?
     @State private var templateSaveDefinition: TaskDefinition?
     @State private var templateSaveName = ""
@@ -5103,18 +5102,26 @@ struct TaskDefinitionListView: View {
                                 }
                             }
                         } else {
-                            ForEach(repeatUnits, id: \.title) { unit in
+                            ForEach(repeatGroups) { group in
                                 Section {
-                                    DisclosureGroup(
-                                        isExpanded: unitExpansion(unit.title)
-                                    ) {
-                                        ForEach(unit.definitions) { definition in
-                                            definitionRow(definition)
-                                        }
-                                    } label: {
-                                        Text("\(unit.title)（\(unit.definitions.count)件）")
-                                            .font(.subheadline.weight(.semibold))
+                                    ForEach(group.definitions) { definition in
+                                        definitionRow(definition)
                                     }
+                                } header: {
+                                    HStack {
+                                        Text(group.title)
+                                            .font(.subheadline.weight(.semibold))
+                                        Spacer()
+                                        Text("\(group.definitions.count)件")
+                                            .font(.caption)
+                                    }
+                                    .foregroundStyle(.white)
+                                    .padding(.horizontal, 16)
+                                    .padding(.vertical, 5)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .background(Color.gray)
+                                    .listRowInsets(EdgeInsets())
+                                    .textCase(nil)
                                 }
                             }
                         }
@@ -5276,47 +5283,114 @@ struct TaskDefinitionListView: View {
         return parts.joined(separator: "・")
     }
 
-    private struct RepeatUnit {
+    private struct RepeatGroup: Identifiable {
         let title: String
+        let order: [Int]
         let definitions: [TaskDefinition]
+        var id: String { title }
     }
 
-    /// Repeats grouped by unit: daily, weekly, monthly,
-    /// yearly. One-off tasks never appear in this list.
-    private var repeatUnits: [RepeatUnit] {
-        func unit(of definition: TaskDefinition) -> String {
+    /// Repeats grouped by kind and interval, with a divider
+    /// bar per fine category (like 「月単位 間隔:3」), in
+    /// ascending numeric order. One-off tasks never appear.
+    private var repeatGroups: [RepeatGroup] {
+        func weekdayOrder(_ weekday: Int) -> Int {
+            // Monday first, Sunday last.
+            weekday == 1 ? 7 : weekday - 1
+        }
+        func groupKey(
+            _ definition: TaskDefinition
+        ) -> (title: String, order: [Int])? {
+            let interval = max(1, definition.intervalValue)
             switch definition.repeatKind {
-            case .daily, .normalDays, .restDays, .weekdays,
-                 .weekends, .everyDays:
-                return "毎日"
-            case .weekly, .everyWeeks:
-                return "週単位"
+            case .once:
+                return nil
+            case .daily:
+                return ("日毎 毎日", [1, 1, 0])
+            case .everyDays:
+                return ("日毎 間隔:\(interval)",
+                        [1, interval, 1])
+            case .normalDays:
+                return ("通常の日", [2, 0, 0])
+            case .restDays:
+                return ("休みの日", [3, 0, 0])
+            case .weekdays:
+                return ("週単位 平日", [4, 1, 0])
+            case .weekends:
+                return ("週単位 土日", [4, 1, 1])
+            case .weekly:
+                let names = definition.weekdays.sorted {
+                    weekdayOrder($0) < weekdayOrder($1)
+                }.map { taskWeekdayLabel($0) + "曜日" }
+                    .joined(separator: "・")
+                let first = definition.weekdays
+                    .map(weekdayOrder).min() ?? 0
+                return ("週単位 \(names.isEmpty ? "曜日指定" : names)",
+                        [4, 1, 2 + first])
+            case .everyWeeks:
+                return ("週単位 間隔:\(interval)",
+                        [4, interval, 10])
             case .monthly, .monthlyWeekday, .monthlyNormalDay,
                  .monthlyLastNormalDay, .monthlyLastDay:
-                return "月単位"
+                return ("月単位 間隔:\(interval)",
+                        [5, interval, 0])
             case .yearly:
-                return "年単位"
-            case .once:
-                return "毎日"
+                return ("年単位 間隔:\(interval)",
+                        [6, interval, 0])
             }
         }
-        return ["毎日", "週単位", "月単位", "年単位"].compactMap { title in
-            let grouped = definitions.filter { unit(of: $0) == title }
-            return grouped.isEmpty
-                ? nil : RepeatUnit(title: title, definitions: grouped)
+        func rowOrder(_ definition: TaskDefinition) -> [Int] {
+            switch definition.repeatKind {
+            case .monthly:
+                return [0, definition.monthDay]
+            case .monthlyWeekday:
+                let weekday = definition.weekdays.sorted().first ?? 2
+                return [1, definition.monthDay,
+                        weekdayOrder(weekday)]
+            case .monthlyNormalDay:
+                return [2, definition.monthDay]
+            case .monthlyLastNormalDay:
+                return [3, 0]
+            case .monthlyLastDay:
+                return [4, 0]
+            case .yearly:
+                return [definition.yearMonth ?? 1,
+                        definition.monthDay]
+            default:
+                return [0, 0]
+            }
         }
-    }
-
-    private func unitExpansion(_ title: String) -> Binding<Bool> {
-        Binding(
-            get: { !collapsedUnits.contains(title) },
-            set: { expanded in
-                if expanded {
-                    collapsedUnits.remove(title)
-                } else {
-                    collapsedUnits.insert(title)
-                }
-            })
+        var grouped: [String: RepeatGroup] = [:]
+        for definition in definitions {
+            guard let key = groupKey(definition) else { continue }
+            if let existing = grouped[key.title] {
+                grouped[key.title] = RepeatGroup(
+                    title: key.title, order: existing.order,
+                    definitions: existing.definitions + [definition])
+            } else {
+                grouped[key.title] = RepeatGroup(
+                    title: key.title, order: key.order,
+                    definitions: [definition])
+            }
+        }
+        return grouped.values.map { group in
+            RepeatGroup(
+                title: group.title, order: group.order,
+                definitions: group.definitions.sorted {
+                    let a = rowOrder($0), b = rowOrder($1)
+                    if a != b { return a.lexicographicallyPrecedes(b) }
+                    if $0.hour != $1.hour { return $0.hour < $1.hour }
+                    if $0.minute != $1.minute {
+                        return $0.minute < $1.minute
+                    }
+                    return $0.text < $1.text
+                })
+        }.sorted {
+            if $0.order != $1.order {
+                return $0.order.lexicographicallyPrecedes($1.order)
+            }
+            return $0.title < $1.title
+        }
     }
 
     @ViewBuilder

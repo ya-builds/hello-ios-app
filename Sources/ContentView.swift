@@ -10071,6 +10071,7 @@ extension URL: @retroactive Identifiable { public var id: String { absoluteStrin
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("7.31", ["繰り返しタスクの一覧を、種類と間隔ごとに分けて見やすくしました。"]),
         ("7.30", ["未来のタスクと繰り返しタスクの一覧を見やすくし、繰り返しの作成予定も見られるようにしました。"]),
         ("7.29", ["起動時にデータの連動を確認し、お掃除確認を追加しました。", "Dynamic Islandのキャラクター表示を設定の「キャラクター」だけにし、開始中の切り替え位置を移しました。"]),
         ("7.28", ["繰り返しの種類と、タスクの取り込みを追加しました。"]),
