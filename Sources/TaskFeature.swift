@@ -839,6 +839,15 @@ struct TaskOccurrence: Identifiable, Codable, Equatable {
     /// occurrences saved before this existed decode as
     /// generated ones.
     var isManuallyCreated: Bool?
+    /// The actual calendar date the user entered for this
+    /// occurrence (manual creation, 「今回分を編集」, or a
+    /// one-off task), kept as entered. The day boundary only
+    /// decides which logical day that actual date plus start
+    /// time belongs to; changing the boundary reclassifies
+    /// the occurrence without moving the entered date.
+    /// Nil for schedule-generated occurrences, whose actual
+    /// date follows the repeat schedule and the boundary.
+    var actualCalendarDay: Date?
     /// Overridden memo for this occurrence only. An empty string is
     /// a real override (no memo), unlike a nil override.
     var overrideMemo: String?
@@ -867,6 +876,7 @@ struct TaskOccurrence: Identifiable, Codable, Equatable {
          overrideDeadlineMinute: Int? = nil,
          overrideAutoExpire: Bool? = nil,
          isManuallyCreated: Bool? = nil,
+         actualCalendarDay: Date? = nil,
          overrideMemo: String? = nil) {
         self.id = id
         self.definitionID = definitionID
@@ -900,6 +910,7 @@ struct TaskOccurrence: Identifiable, Codable, Equatable {
         }
         self.overrideAutoExpire = overrideAutoExpire
         self.isManuallyCreated = isManuallyCreated
+        self.actualCalendarDay = actualCalendarDay
         self.overrideMemo = overrideMemo
     }
 
@@ -940,7 +951,7 @@ struct TaskOccurrence: Identifiable, Codable, Equatable {
         case overrideEstimateMinutes, overrideDeadlineSet
         case overrideDeadlineKindRaw, overrideDeadlineHour
         case overrideDeadlineMinute, overrideAutoExpire, isManuallyCreated
-        case overrideMemo
+        case actualCalendarDay, overrideMemo
     }
 
     /// Tolerant decoding, like the definition: a missing or
@@ -1021,6 +1032,9 @@ struct TaskOccurrence: Identifiable, Codable, Equatable {
         isManuallyCreated = container.tolerantOptional(
             Bool.self, forKey: .isManuallyCreated,
             label: "タスク回の手動作成", recordMissing: false)
+        actualCalendarDay = container.tolerantOptional(
+            Date.self, forKey: .actualCalendarDay,
+            label: "タスク回の実際の日付", recordMissing: false)
         overrideMemo = container.tolerantOptional(
             String.self, forKey: .overrideMemo, label: "タスク回の今回分のメモ",
             recordMissing: false)
@@ -2323,6 +2337,57 @@ final class TaskStore: ObservableObject {
         state.occurrences.removeAll { !definitionIDs.contains($0.definitionID) }
         changed = changed || state.occurrences.count != beforeOrphans
 
+        // Occurrences with an entered actual date keep that
+        // date when the day boundary changes; only their
+        // logical-day classification is recomputed. Manual
+        // occurrences saved before the actual date was kept
+        // freeze the date derived under the current boundary.
+        let definitionsByIDForActual = Dictionary(
+            state.definitions.map { ($0.id, $0) },
+            uniquingKeysWith: { first, _ in first })
+        for index in state.occurrences.indices
+        where state.occurrences[index].status == .pending {
+            var occurrence = state.occurrences[index]
+            guard let definition = definitionsByIDForActual[
+                occurrence.definitionID],
+                  definition.repeatKind != .once else { continue }
+            let effective = EffectiveTaskValues(
+                definition: definition, occurrence: occurrence)
+            if occurrence.actualCalendarDay == nil,
+               occurrence.manuallyCreated {
+                occurrence.actualCalendarDay = boundary.calendarDay(
+                    logicalDay: occurrence.effectiveDay,
+                    hasStartTime: effective.hasStartTime,
+                    hour: effective.hour, minute: effective.minute)
+                state.occurrences[index] = occurrence
+                changed = true
+            }
+            guard let actualDay = occurrence.actualCalendarDay
+            else { continue }
+            let expectedLogical = boundary.logicalDay(
+                calendarDay: actualDay,
+                hasStartTime: effective.hasStartTime,
+                hour: effective.hour, minute: effective.minute)
+            if occurrence.manuallyCreated {
+                if calendar.startOfDay(for: occurrence.scheduledDay)
+                    != expectedLogical {
+                    occurrence.scheduledDay = expectedLogical
+                    occurrence.postponedToDay = nil
+                    state.occurrences[index] = occurrence
+                    changed = true
+                }
+            } else if occurrence.postponedToDay != nil {
+                let newPostponed = expectedLogical
+                    == calendar.startOfDay(for: occurrence.scheduledDay)
+                    ? nil : expectedLogical
+                if occurrence.postponedToDay != newPostponed {
+                    occurrence.postponedToDay = newPostponed
+                    state.occurrences[index] = occurrence
+                    changed = true
+                }
+            }
+        }
+
         for definition in state.definitions where definition.generatesOccurrences {
             // Remove future pending occurrences outside the edited schedule.
             // A remaining task from pausing is a one-off definition of its
@@ -2625,7 +2690,8 @@ final class TaskStore: ObservableObject {
         let occurrence = TaskOccurrence(
             definitionID: definition.id,
             scheduledDay: logicalDay,
-            isManuallyCreated: true)
+            isManuallyCreated: true,
+            actualCalendarDay: day)
         occurrences.append(occurrence)
         save()
         applyOccurrenceEdit(
@@ -3023,6 +3089,7 @@ final class TaskStore: ObservableObject {
             // logical day they fall in under the day boundary.
             let calendarDay = Calendar.current.startOfDay(
                 for: effectiveDay)
+            occurrence.actualCalendarDay = calendarDay
             let newDay = dayBoundary.logicalDay(
                 calendarDay: calendarDay, hasStartTime: hasStartTime,
                 hour: newHour, minute: newMinute)
@@ -4228,6 +4295,7 @@ struct TaskOccurrenceEditView: View {
         // boundary) reopens as 12/27 3:00 and saving it again
         // does not shift the day.
         _occurrenceDay = State(initialValue: initialDay
+            ?? card.occurrence.actualCalendarDay
             ?? DayBoundary.current.calendarDay(
                 logicalDay: card.occurrence.effectiveDay,
                 hasStartTime: effective.hasStartTime,
@@ -4691,10 +4759,11 @@ struct TaskDefinitionListView: View {
         // The actual calendar date with the start time, so a
         // logical day and a start time before the day boundary
         // never combine into a misleading date.
-        let calendarDay = DayBoundary.current.calendarDay(
-            logicalDay: card.occurrence.effectiveDay,
-            hasStartTime: card.effective.hasStartTime,
-            hour: card.effective.hour, minute: card.effective.minute)
+        let calendarDay = card.occurrence.actualCalendarDay
+            ?? DayBoundary.current.calendarDay(
+                logicalDay: card.occurrence.effectiveDay,
+                hasStartTime: card.effective.hasStartTime,
+                hour: card.effective.hour, minute: card.effective.minute)
         var parts = [calendarDay.formatted(
             .dateTime.year(.twoDigits).month(.twoDigits).day(.twoDigits))]
         if card.effective.hasStartTime {

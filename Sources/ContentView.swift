@@ -2923,6 +2923,9 @@ struct ContentView: View {
                 cardDidChange()
             }
             .onChange(of: taskStore.dayBoundaryMinutes) { _, _ in
+                // Reclassify entered actual dates under the new
+                // boundary; the dates themselves do not move.
+                generateTaskOccurrences()
                 lastLogicalDay = DayBoundary.logicalDay(for: Date())
                 checkHealthSteps()
                 updateBadge()
