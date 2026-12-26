@@ -1238,6 +1238,13 @@ extension RemainingLiveActivityAttributes.ContentState {
         return formatter.string(from: start)
     }
 
+    /// Expanded Dynamic Island count: always near/total,
+    /// whatever the count-pattern setting says, and both
+    /// numbers even outside near mode.
+    var expandedCountText: String {
+        "\(nearCount ?? headlineCount)/\(remainingCount)件"
+    }
+
     var compactCountText: String {
         switch countPattern {
         case .nearAndTotal:
@@ -1832,8 +1839,8 @@ struct RemainingDynamicIslandPieces {
     /// three rows plus the Pomodoro button still fit. The
     /// count sits on the right because the left region is
     /// too narrow for character and count side by side (the
-    /// count was dropped on device). The count follows the
-    /// same pattern setting as the compact display, and
+    /// count was dropped on device). The count is always
+    /// near/total, whatever the pattern setting says, and
     /// stays hidden while the lock display hides content.
     /// Character off or size なし leaves the left empty.
     @ViewBuilder
@@ -1855,7 +1862,7 @@ struct RemainingDynamicIslandPieces {
         if state.appLockDisplay == .hide {
             Image(systemName: "lock.fill")
         } else {
-            Text(state.compactCountText)
+            Text(state.expandedCountText)
                 .font(.subheadline.monospacedDigit().weight(.bold))
                 .foregroundStyle(overdueColor ?? .white)
                 .lineLimit(1)

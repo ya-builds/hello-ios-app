@@ -2227,6 +2227,8 @@ struct ContentView: View {
     @State private var renameCategoryText = ""
     @State private var showingArchive = false
     @State private var showingRecords = false
+    @State private var showingFutureTasks = false
+    @State private var showingRepeatingTasks = false
     @State private var dayRecords: [String: DayRecord] = [:]
     @State private var showingCompletionToast = false
     @State private var completionToastToken = UUID()
@@ -2323,7 +2325,6 @@ struct ContentView: View {
     @State private var showingTimeouts = false
     @State private var showingAppGroupWarning = false
     @State private var didCheckAppGroup = false
-    @State private var expandedFutureTasks = false
     @State private var dailyNoteEditorTarget: DailyNoteEditorTarget?
 
     /// The unified list font size, deriving it from the legacy
@@ -2441,19 +2442,11 @@ struct ContentView: View {
         }
     }
 
-    /// Future tasks for the selected task tag(s), shown only in the
-    /// folded editing area.
+    /// Every future task, whatever tag is selected. Shown in
+    /// the future-task list opened from the bottom row, not
+    /// folded into the main list any more.
     private var futureTaskDefinitions: [TaskDefinition] {
-        let selectedTaskTags = selectedTags.filter { taskStore.isTaskTag($0) }
-        guard !selectedTaskTags.isEmpty, !showUntaggedOnly else { return [] }
-        let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
-        return taskStore.futureDefinitions().filter { definition in
-            selectedTaskTags.contains(definition.tag)
-                && (query.isEmpty
-                    || definition.text.localizedCaseInsensitiveContains(query)
-                    || definition.memo.localizedCaseInsensitiveContains(query)
-                    || definition.tag.localizedCaseInsensitiveContains(query))
-        }
+        taskStore.futureDefinitions()
     }
 
     private enum VisibleEntry: Identifiable {
@@ -2719,7 +2712,7 @@ struct ContentView: View {
                         .padding(.vertical, 4)
                 }
                 Group {
-                if visibleEntries.isEmpty && futureTaskDefinitions.isEmpty {
+                if visibleEntries.isEmpty {
                     ContentUnavailableView(
                         searchText.isEmpty ? "カードがありません" : "見つかりません",
                         systemImage: "link",
@@ -3272,7 +3265,7 @@ struct ContentView: View {
             }, taskTags: taskCategories, onSaveEdit: {
                 text, tag, hasStartTime, hour, minute, estimateMinutes,
                 deadlineKind, deadlineHour, deadlineMinute, autoExpire,
-                memo in
+                memo, effectiveDay in
                 taskStore.applyOccurrenceEdit(
                     cardID: card.id, text: text, tag: tag,
                     hasStartTime: hasStartTime, hour: hour, minute: minute,
@@ -3280,7 +3273,8 @@ struct ContentView: View {
                     deadlineKind: deadlineKind,
                     deadlineHour: deadlineHour,
                     deadlineMinute: deadlineMinute,
-                    autoExpire: autoExpire, memo: memo)
+                    autoExpire: autoExpire, memo: memo,
+                    effectiveDay: effectiveDay)
                 let trimmedTag = tag.trimmingCharacters(
                     in: .whitespacesAndNewlines)
                 if !trimmedTag.isEmpty,
@@ -3293,6 +3287,49 @@ struct ContentView: View {
                 taskStore.clearOccurrenceOverrides(cardID: card.id)
                 refreshNotifications()
             })
+            .preferredColorScheme(appearanceColorScheme)
+        }
+        .sheet(isPresented: $showingFutureTasks) {
+            TaskDefinitionListView(
+                kind: .future,
+                definitions: futureTaskDefinitions,
+                futureCards: taskStore.futureOccurrenceCards(),
+                taskTags: taskCategories,
+                subtitle: { futureTaskScheduleText($0) },
+                onSaveDefinition: { saveTaskDefinition($0) },
+                onDeleteDefinition: { deleteTaskDefinitionWithUndo($0) },
+                onSaveTemplate: { name, definition in
+                    taskStore.saveTemplate(from: definition, name: name)
+                },
+                onEditOccurrence: { card in
+                    showingFutureTasks = false
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
+                        editingTaskOccurrence = card
+                    }
+                })
+            .preferredColorScheme(appearanceColorScheme)
+        }
+        .sheet(isPresented: $showingRepeatingTasks) {
+            TaskDefinitionListView(
+                kind: .repeating,
+                definitions: taskStore.repeatingDefinitions(),
+                taskTags: taskCategories,
+                subtitle: { repeatingTaskSubtitle($0) },
+                onSaveDefinition: { saveTaskDefinition($0) },
+                onDeleteDefinition: { deleteTaskDefinitionWithUndo($0) },
+                onSaveTemplate: { name, definition in
+                    taskStore.saveTemplate(from: definition, name: name)
+                },
+                onSetRepeatEnabled: { definition, enabled in
+                    taskStore.setDefinitionEnabled(definition, enabled)
+                    refreshNotifications()
+                },
+                onCreateManually: { definition in
+                    let created = taskStore.createManualOccurrence(
+                        definitionID: definition.id)
+                    if created { refreshNotifications() }
+                    return created
+                })
             .preferredColorScheme(appearanceColorScheme)
         }
         .fullScreenCover(item: $browsingItem) { item in
@@ -6717,6 +6754,20 @@ struct ContentView: View {
                 .buttonStyle(.plain)
                 .fixedSize()
             } else {
+            Button { showingFutureTasks = true } label: {
+                Image(systemName: "calendar.badge.clock")
+                    .frame(width: 34, height: 34)
+                    .background(Color.secondary.opacity(0.20), in: Circle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("未来のタスク一覧")
+            Button { showingRepeatingTasks = true } label: {
+                Image(systemName: "repeat")
+                    .frame(width: 34, height: 34)
+                    .background(Color.secondary.opacity(0.20), in: Circle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("繰り返しタスク一覧")
             Menu {
                 Picker("並び替え", selection: $sortModeRaw) {
                     Text("手動順").tag("manual")
@@ -6984,59 +7035,6 @@ struct ContentView: View {
                     anchorID = id
                 }
             }
-            if !futureTaskDefinitions.isEmpty {
-                Section {
-                    DisclosureGroup("未来のタスク（\(futureTaskDefinitions.count)件）",
-                                    isExpanded: $expandedFutureTasks) {
-                        ForEach(futureTaskDefinitions) { definition in
-                            futureTaskRow(definition)
-                                .contextMenu {
-                                    Button { editingTaskDefinition = definition } label: {
-                                        Label("編集", systemImage: "pencil")
-                                    }
-                                    if let shortcutName = definition.shortcutName {
-                                        Button {
-                                            TaskShortcutLauncher.run(shortcutName)
-                                        } label: {
-                                            Label("ショートカットを実行", systemImage: "bolt.circle")
-                                        }
-                                    }
-                                    Button {
-                                        templateSaveName = definition.text
-                                        templateSaveDefinition = definition
-                                    } label: {
-                                        Label("テンプレートに保存", systemImage: "doc.on.doc")
-                                    }
-                                    Button(role: .destructive) {
-                                        deleteTaskDefinitionWithUndo(definition)
-                                    } label: {
-                                        Label("削除", systemImage: "trash")
-                                    }
-                                }
-                                .swipeActions(edge: .trailing, allowsFullSwipe: true) {
-                                    Button {
-                                        editingTaskDefinition = definition
-                                    } label: {
-                                        Label("編集", systemImage: "pencil")
-                                    }
-                                    .tint(.blue)
-                                    Button(role: .destructive) {
-                                        deleteTaskDefinitionWithUndo(definition)
-                                    } label: {
-                                        Label("削除", systemImage: "trash")
-                                    }
-                                }
-                        }
-                    }
-                }
-                .listRowBackground(
-                    RoundedRectangle(cornerRadius: 14)
-                        .fill(themePalette.card.opacity(0.96))
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 3)
-                )
-                .listRowSeparator(.hidden)
-            }
             Color.clear
                 .frame(height: 420)
                 .contentShape(Rectangle())
@@ -7112,42 +7110,6 @@ struct ContentView: View {
             .padding(.horizontal)
             .padding(.top, 4)
             .padding(.bottom)
-            if !futureTaskDefinitions.isEmpty {
-                DisclosureGroup("未来のタスク（\(futureTaskDefinitions.count)件）",
-                                isExpanded: $expandedFutureTasks) {
-                    VStack(alignment: .leading, spacing: 8) {
-                        ForEach(futureTaskDefinitions) { definition in
-                            futureTaskRow(definition)
-                                .contextMenu {
-                                    Button { editingTaskDefinition = definition } label: {
-                                        Label("編集", systemImage: "pencil")
-                                    }
-                                    if let shortcutName = definition.shortcutName {
-                                        Button {
-                                            TaskShortcutLauncher.run(shortcutName)
-                                        } label: {
-                                            Label("ショートカットを実行", systemImage: "bolt.circle")
-                                        }
-                                    }
-                                    Button {
-                                        templateSaveName = definition.text
-                                        templateSaveDefinition = definition
-                                    } label: {
-                                        Label("テンプレートに保存", systemImage: "doc.on.doc")
-                                    }
-                                    Button(role: .destructive) {
-                                        deleteTaskDefinitionWithUndo(definition)
-                                    } label: {
-                                        Label("削除", systemImage: "trash")
-                                    }
-                                }
-                        }
-                    }
-                    .padding(.top, 6)
-                }
-                .padding(.horizontal)
-                .padding(.bottom)
-            }
             Color.clear
                 .frame(height: 420)
                 .contentShape(Rectangle())
@@ -7253,40 +7215,6 @@ struct ContentView: View {
         refreshNotifications()
     }
 
-    @ViewBuilder
-    private func futureTaskRow(_ definition: TaskDefinition) -> some View {
-        Button {
-            editingTaskDefinition = definition
-        } label: {
-            HStack(spacing: 10) {
-                if definition.photoFileName != nil {
-                    TaskPhotoView(fileName: definition.photoFileName,
-                                  width: 42, height: 42, cornerRadius: 10)
-                } else {
-                    Image(systemName: "calendar.badge.clock")
-                        .foregroundStyle(.teal)
-                }
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(definition.text)
-                        .font(.body.weight(.semibold))
-                        .foregroundStyle(.primary)
-                        .lineLimit(2)
-                    Text(futureTaskScheduleText(definition))
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                }
-                Spacer()
-                Image(systemName: "chevron.right")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(.tertiary)
-            }
-            .contentShape(Rectangle())
-            .padding(.vertical, 3)
-        }
-        .buttonStyle(.plain)
-    }
-
     private func futureTaskScheduleText(_ definition: TaskDefinition) -> String {
         var parts: [String] = []
         if let day = taskStore.nextScheduledDay(for: definition) {
@@ -7301,6 +7229,12 @@ struct ContentView: View {
         if let estimate = definition.estimateMinutes {
             parts.append("目安\(estimate)分")
         }
+        return parts.joined(separator: "・")
+    }
+
+    private func repeatingTaskSubtitle(_ definition: TaskDefinition) -> String {
+        var parts = [definition.summaryText]
+        if !definition.tag.isEmpty { parts.append("#\(definition.tag)") }
         return parts.joined(separator: "・")
     }
 
@@ -9947,6 +9881,7 @@ extension URL: @retroactive Identifiable { public var id: String { absoluteStrin
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("7.26", ["繰り返しタスクと未来のタスクの一覧を追加し、今回分の日付を変更できるようにしました。"]),
         ("7.25", ["Dynamic Islandの展開表示で、件数を右上に出すようにしました。"]),
         ("7.24", ["Dynamic Islandの展開表示の左上に、キャラクターと件数を出すようにしました。"]),
         ("7.23", ["固定テキストの編集画面が閉じてしまう不具合を直しました。"]),

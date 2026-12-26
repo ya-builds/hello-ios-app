@@ -2425,6 +2425,68 @@ final class TaskStore: ObservableObject {
         }
     }
 
+    /// Every repeating definition, including ones with no
+    /// occurrence created today (not scheduled today, skipped
+    /// while an earlier occurrence is pending, or stopped).
+    func repeatingDefinitions() -> [TaskDefinition] {
+        definitions
+            .filter { $0.repeatKind != .once }
+            .sorted {
+                if $0.isEnabled != $1.isEnabled { return $0.isEnabled }
+                return $0.createdAt < $1.createdAt
+            }
+    }
+
+    /// Pending occurrences moved to a future day (「明日にする」
+    /// or the date in 「今回分を編集」), so they stay visible in
+    /// the future-task list instead of disappearing until
+    /// their day comes.
+    func futureOccurrenceCards(now: Date = Date()) -> [TaskCardData] {
+        let logicalToday = dayBoundary.logicalDate(for: now)
+        let definitionsByID = Dictionary(definitions.map { ($0.id, $0) },
+                                         uniquingKeysWith: { first, _ in first })
+        return occurrences.compactMap { occurrence in
+            guard occurrence.status == .pending,
+                  occurrence.effectiveDay > logicalToday,
+                  let definition = definitionsByID[occurrence.definitionID]
+            else { return nil }
+            return TaskCardData(occurrence: occurrence, definition: definition)
+        }.sorted {
+            if $0.occurrence.effectiveDay != $1.occurrence.effectiveDay {
+                return $0.occurrence.effectiveDay < $1.occurrence.effectiveDay
+            }
+            return $0.effective.text < $1.effective.text
+        }
+    }
+
+    /// Manually creates one occurrence of a repeating definition
+    /// for the logical today, whether or not today is a
+    /// scheduled day and whether or not the repeat is stopped.
+    /// Returns false without creating anything when a pending
+    /// occurrence of the same repeat already exists, so the
+    /// manual button never piles up duplicates; that pending
+    /// occurrence also keeps blocking scheduled creation while
+    /// 「未完了が残っていたら次回分を作らない」 is on.
+    @discardableResult
+    func createManualOccurrence(definitionID: UUID,
+                                now: Date = Date()) -> Bool {
+        guard let definition = definitions.first(where: { $0.id == definitionID }),
+              definition.repeatKind != .once else { return false }
+        let definitionsByID = Dictionary(definitions.map { ($0.id, $0) },
+                                         uniquingKeysWith: { first, _ in first })
+        let hasPending = occurrences.contains { occurrence in
+            occurrence.status == .pending
+                && definitionsByID[occurrence.definitionID]?.repeatOriginID
+                    == definition.repeatOriginID
+        }
+        guard !hasPending else { return false }
+        occurrences.append(TaskOccurrence(
+            definitionID: definition.id,
+            scheduledDay: dayBoundary.logicalDate(for: now)))
+        save()
+        return true
+    }
+
     func nextScheduledDay(for definition: TaskDefinition, now: Date = Date()) -> Date? {
         let calendar = Calendar.current
         let logicalToday = dayBoundary.logicalDate(for: now)
@@ -2703,7 +2765,8 @@ final class TaskStore: ObservableObject {
                              estimateMinutes: Int?,
                              deadlineKind: TaskDeadlineKind,
                              deadlineHour: Int?, deadlineMinute: Int?,
-                             autoExpire: Bool, memo: String) {
+                             autoExpire: Bool, memo: String,
+                             effectiveDay: Date? = nil) {
         guard let index = occurrences.firstIndex(where: { $0.id == cardID }),
               let definition = definitions.first(where: {
                   $0.id == occurrences[index].definitionID
@@ -2786,6 +2849,26 @@ final class TaskStore: ObservableObject {
             // The override memo replaces the whole memo, so the
             // extra memo is cleared to avoid showing it twice.
             occurrence.extraMemo = ""
+        }
+
+        if let effectiveDay {
+            // The date of this occurrence only. The scheduled
+            // day stays as the occurrence's identity, so repeat
+            // generation never recreates the original day, and
+            // a pending occurrence moved to a future day keeps
+            // blocking the next scheduled occurrence while
+            // 「未完了が残っていたら次回分を作らない」 is on.
+            // Moving it back to its scheduled day clears the
+            // move. A started occurrence moved to another day
+            // goes back to not-started, like 「明日にする」.
+            let newDay = Calendar.current.startOfDay(for: effectiveDay)
+            if newDay != occurrence.effectiveDay {
+                occurrence.postponedToDay =
+                    newDay == Calendar.current.startOfDay(
+                        for: occurrence.scheduledDay) ? nil : newDay
+                occurrence.startedAt = nil
+                occurrence.actualSeconds = nil
+            }
         }
 
         occurrences[index] = occurrence
@@ -3841,9 +3924,11 @@ struct TaskOccurrenceEditView: View {
     /// Existing task tags offered in the tag picker.
     var taskTags: [String] = []
     /// (text, tag, hasStartTime, hour, minute, estimateMinutes,
-    /// deadlineKind, deadlineHour, deadlineMinute, autoExpire, memo)
+    /// deadlineKind, deadlineHour, deadlineMinute, autoExpire,
+    /// memo, effectiveDay)
     var onSaveEdit: ((String, String, Bool, Int, Int, Int?,
-                      TaskDeadlineKind, Int?, Int?, Bool, String) -> Void)? = nil
+                      TaskDeadlineKind, Int?, Int?, Bool, String,
+                      Date) -> Void)? = nil
     /// 「繰り返し設定に戻す」: clears this occurrence's overrides.
     var onResetOverrides: (() -> Void)? = nil
 
@@ -3857,6 +3942,8 @@ struct TaskOccurrenceEditView: View {
     @State private var deadlineTime: Date
     @State private var autoExpire: Bool
     @State private var memo: String
+    /// The day this occurrence belongs to (its effective day).
+    @State private var occurrenceDay: Date
 
     init(card: TaskCardData,
          onSaveMemo: @escaping (String) -> Void,
@@ -3866,7 +3953,8 @@ struct TaskOccurrenceEditView: View {
          onEditDefinition: @escaping () -> Void,
          taskTags: [String] = [],
          onSaveEdit: ((String, String, Bool, Int, Int, Int?,
-                       TaskDeadlineKind, Int?, Int?, Bool, String) -> Void)? = nil,
+                       TaskDeadlineKind, Int?, Int?, Bool, String,
+                       Date) -> Void)? = nil,
          onResetOverrides: (() -> Void)? = nil) {
         self.card = card
         self.onSaveMemo = onSaveMemo
@@ -3900,6 +3988,7 @@ struct TaskOccurrenceEditView: View {
             of: Date()) ?? Date())
         _autoExpire = State(initialValue: effective.autoExpires)
         _memo = State(initialValue: effective.memo)
+        _occurrenceDay = State(initialValue: card.occurrence.effectiveDay)
     }
 
     /// Task tags for the picker, keeping the current tag selectable
@@ -3946,7 +4035,8 @@ struct TaskOccurrenceEditView: View {
             deadlineKind == .time ? deadlineParts.hour : nil,
             deadlineKind == .time ? deadlineParts.minute : nil,
             deadlineKind == .none ? false : autoExpire,
-            memo
+            memo,
+            occurrenceDay
         )
     }
 
@@ -3981,6 +4071,8 @@ struct TaskOccurrenceEditView: View {
                     }
                 }
                 Section {
+                    DatePicker("日付", selection: $occurrenceDay,
+                               displayedComponents: .date)
                     Toggle("開始時間を設定", isOn: $hasStartTime)
                     if hasStartTime {
                         DatePicker("開始時刻", selection: $startTime,
@@ -4085,6 +4177,266 @@ struct TaskOccurrenceEditView: View {
                     .disabled(validationMessage != nil)
                 }
             }
+        }
+    }
+}
+
+// MARK: - Future / repeating task list
+
+/// One list screen shared by the future-task list and the
+/// repeating-task list, opened from the two icons in the bottom
+/// row. Rows, the definition editor, template saving and the
+/// long-press / swipe operations are the same parts the folded
+/// 「未来のタスク」 area used; the repeating list adds ending /
+/// resuming the repeat and creating an occurrence by hand.
+struct TaskDefinitionListView: View {
+    enum Kind {
+        case future
+        case repeating
+
+        var title: String {
+            switch self {
+            case .future: return "未来のタスク"
+            case .repeating: return "繰り返しタスク"
+            }
+        }
+
+        var emptyText: String {
+            switch self {
+            case .future: return "未来のタスクはありません"
+            case .repeating: return "繰り返しタスクはありません"
+            }
+        }
+    }
+
+    @Environment(\.dismiss) private var dismiss
+
+    let kind: Kind
+    let definitions: [TaskDefinition]
+    /// Pending occurrences moved to a future day (future list
+    /// only), shown above the definitions.
+    var futureCards: [TaskCardData] = []
+    var taskTags: [String] = []
+    /// Subtitle under each definition name.
+    let subtitle: (TaskDefinition) -> String
+    let onSaveDefinition: (TaskDefinition) -> Void
+    let onDeleteDefinition: (TaskDefinition) -> Void
+    var onSaveTemplate: ((String, TaskDefinition) -> Void)? = nil
+    /// Repeating list only: end (false) / resume (true) the repeat.
+    var onSetRepeatEnabled: ((TaskDefinition, Bool) -> Void)? = nil
+    /// Repeating list only: create one occurrence by hand.
+    /// Returns false when a pending occurrence already exists.
+    var onCreateManually: ((TaskDefinition) -> Bool)? = nil
+    /// Future list only: edit a moved occurrence.
+    var onEditOccurrence: ((TaskCardData) -> Void)? = nil
+
+    @State private var editingDefinition: TaskDefinition?
+    @State private var templateSaveDefinition: TaskDefinition?
+    @State private var templateSaveName = ""
+    @State private var message: String?
+
+    var body: some View {
+        NavigationStack {
+            Group {
+                if definitions.isEmpty && futureCards.isEmpty {
+                    ContentUnavailableView(
+                        kind.emptyText,
+                        systemImage: kind == .future
+                            ? "calendar.badge.clock" : "repeat")
+                } else {
+                    List {
+                        if !futureCards.isEmpty {
+                            Section("日付を移したタスク") {
+                                ForEach(futureCards) { card in
+                                    Button {
+                                        onEditOccurrence?(card)
+                                    } label: {
+                                        rowContent(
+                                            text: card.effective.text,
+                                            photoFileName: card.definition.photoFileName,
+                                            symbol: "calendar.badge.clock",
+                                            subtitle: futureCardSubtitle(card))
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                        }
+                        Section {
+                            ForEach(definitions) { definition in
+                                Button {
+                                    editingDefinition = definition
+                                } label: {
+                                    rowContent(
+                                        text: definition.text,
+                                        photoFileName: definition.photoFileName,
+                                        symbol: kind == .future
+                                            ? "calendar.badge.clock" : "repeat",
+                                        subtitle: subtitle(definition))
+                                }
+                                .buttonStyle(.plain)
+                                .contextMenu { definitionMenu(definition) }
+                                .swipeActions(edge: .trailing,
+                                              allowsFullSwipe: true) {
+                                    Button {
+                                        editingDefinition = definition
+                                    } label: {
+                                        Label("編集", systemImage: "pencil")
+                                    }
+                                    .tint(.blue)
+                                    Button(role: .destructive) {
+                                        onDeleteDefinition(definition)
+                                    } label: {
+                                        Label("削除", systemImage: "trash")
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            .navigationTitle(kind.title)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("閉じる") { dismiss() }
+                }
+            }
+            .sheet(item: $editingDefinition) { definition in
+                TaskDefinitionEditView(
+                    definition: definition,
+                    taskTags: taskTags,
+                    initialTag: definition.tag,
+                    onSave: { updated in onSaveDefinition(updated) },
+                    onDelete: { onDeleteDefinition(definition) })
+            }
+            .alert("テンプレートに保存", isPresented: Binding(
+                get: { templateSaveDefinition != nil },
+                set: { if !$0 { templateSaveDefinition = nil } }
+            )) {
+                TextField("テンプレート名", text: $templateSaveName)
+                Button("キャンセル", role: .cancel) {
+                    templateSaveDefinition = nil
+                }
+                Button("保存") {
+                    if let definition = templateSaveDefinition {
+                        onSaveTemplate?(templateSaveName, definition)
+                    }
+                    templateSaveDefinition = nil
+                }
+            } message: {
+                Text("タグ・繰り返し・開始時刻・目安時間・メモ・写真を保存します。")
+            }
+            .alert("毎日ちょっとずつ", isPresented: Binding(
+                get: { message != nil },
+                set: { if !$0 { message = nil } }
+            )) {
+                Button("OK", role: .cancel) { message = nil }
+            } message: {
+                Text(message ?? "")
+            }
+        }
+    }
+
+    private func futureCardSubtitle(_ card: TaskCardData) -> String {
+        var parts = [card.occurrence.effectiveDay.formatted(
+            .dateTime.year(.twoDigits).month(.twoDigits).day(.twoDigits))]
+        if card.effective.hasStartTime {
+            parts.append(card.effective.timeText)
+        }
+        if !card.effective.tag.isEmpty {
+            parts.append("#\(card.effective.tag)")
+        }
+        return parts.joined(separator: "・")
+    }
+
+    /// Shared row: photo or symbol, name (up to two lines so a
+    /// long name stays readable) and a one-line subtitle.
+    private func rowContent(text: String, photoFileName: String?,
+                            symbol: String,
+                            subtitle: String) -> some View {
+        HStack(spacing: 10) {
+            if photoFileName != nil {
+                TaskPhotoView(fileName: photoFileName,
+                              width: 42, height: 42, cornerRadius: 10)
+            } else {
+                Image(systemName: symbol)
+                    .foregroundStyle(.teal)
+                    .frame(width: 42, height: 42)
+            }
+            VStack(alignment: .leading, spacing: 2) {
+                Text(text)
+                    .font(.body.weight(.semibold))
+                    .foregroundStyle(.primary)
+                    .lineLimit(2)
+                if !subtitle.isEmpty {
+                    Text(subtitle)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+            }
+            Spacer()
+            Image(systemName: "chevron.right")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.tertiary)
+        }
+        .contentShape(Rectangle())
+        .padding(.vertical, 3)
+    }
+
+    @ViewBuilder
+    private func definitionMenu(_ definition: TaskDefinition) -> some View {
+        Button { editingDefinition = definition } label: {
+            Label(kind == .repeating ? "繰り返し設定を編集" : "編集",
+                  systemImage: "pencil")
+        }
+        if kind == .repeating, let onCreateManually {
+            Button {
+                if onCreateManually(definition) {
+                    message = "「\(definition.text)」を今日のタスクに作りました。"
+                } else {
+                    message = "「\(definition.text)」は未完了のタスクが残っているため作りませんでした。"
+                }
+            } label: {
+                Label("手動でタスクを作る", systemImage: "plus.circle")
+            }
+        }
+        if kind == .repeating, let onSetRepeatEnabled {
+            if definition.isEnabled {
+                Button {
+                    onSetRepeatEnabled(definition, false)
+                } label: {
+                    Label("繰り返しを終わりにする",
+                          systemImage: "stop.circle")
+                }
+            } else {
+                Button {
+                    onSetRepeatEnabled(definition, true)
+                } label: {
+                    Label("繰り返しを再開する",
+                          systemImage: "play.circle")
+                }
+            }
+        }
+        if let shortcutName = definition.shortcutName {
+            Button {
+                TaskShortcutLauncher.run(shortcutName)
+            } label: {
+                Label("ショートカットを実行", systemImage: "bolt.circle")
+            }
+        }
+        if onSaveTemplate != nil {
+            Button {
+                templateSaveName = definition.text
+                templateSaveDefinition = definition
+            } label: {
+                Label("テンプレートに保存", systemImage: "doc.on.doc")
+            }
+        }
+        Button(role: .destructive) {
+            onDeleteDefinition(definition)
+        } label: {
+            Label("削除", systemImage: "trash")
         }
     }
 }
