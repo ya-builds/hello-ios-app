@@ -53,6 +53,47 @@ struct DoneHistoryEntry: Identifiable, Codable, Equatable {
     }
 }
 
+// In an extension so the explicit initializer stays as it is;
+// `encode(to:)` remains synthesized.
+extension DoneHistoryEntry {
+    /// Tolerant decoding: a missing or mistyped field falls back
+    /// to that field's initial value only, so one broken entry
+    /// does not lose the whole history. `completedAtKnown` is
+    /// legitimately absent in older history/backups, so its
+    /// absence is not recorded. `logicalDay` is normalised to
+    /// the start of the day, the same way as the explicit
+    /// initializer.
+    init(from decoder: Decoder) throws {
+        _ = decoder.decodeIssues
+        enum CodingKeys: String, CodingKey {
+            case id, kind, sourceID, name
+            case logicalDay, completedAt, completedAtKnown
+        }
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = container.tolerant(
+            UUID.self, forKey: .id,
+            default: UUID(), label: "完了履歴のID")
+        kind = container.tolerant(
+            Kind.self, forKey: .kind,
+            default: .site, label: "完了履歴の種類")
+        sourceID = container.tolerant(
+            UUID.self, forKey: .sourceID,
+            default: UUID(), label: "完了履歴の元のID")
+        name = container.tolerant(
+            String.self, forKey: .name,
+            default: "", label: "完了履歴の名前")
+        logicalDay = Calendar.current.startOfDay(for: container.tolerant(
+            Date.self, forKey: .logicalDay,
+            default: Date(), label: "完了履歴の日"))
+        completedAt = container.tolerant(
+            Date.self, forKey: .completedAt,
+            default: Date(), label: "完了履歴の完了日時")
+        completedAtKnown = container.tolerantOptional(
+            Bool.self, forKey: .completedAtKnown,
+            label: "完了履歴の完了時刻が分かるかどうか")
+    }
+}
+
 /// Storage for done history. Plain UserDefaults like the day
 /// records; functions are nonisolated (with a lock around each
 /// read-modify-write) because notification actions record

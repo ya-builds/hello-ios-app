@@ -38,6 +38,15 @@ struct LinkItem: Identifiable, Codable, Equatable {
     /// Saved-page deletion scope: nil/never (default), all, read.
     var savedPageDeleteMode: String?
 
+    enum CodingKeys: String, CodingKey {
+        case id, title, urlString, isPinned, lastOpenedAt, category,
+             tags, checkTiming, lastCheckedAt, pageZoom, memo,
+             isLinkBroken, createdAt, isArchived, doneAt, skippedAt,
+             isOptional, isUpdateExcluded, startHour, startMinute,
+             estimateMinutes, startedAt, lastActualSeconds,
+             savedPageDeleteMode
+    }
+
     init(id: UUID = UUID(), title: String, urlString: String, isPinned: Bool = false, lastOpenedAt: Date? = nil, category: String? = "勉強", tags: [String]? = nil, checkTiming: String? = nil, lastCheckedAt: Date? = nil, pageZoom: Double? = nil, memo: String? = nil, isLinkBroken: Bool? = nil, createdAt: Date? = nil, isArchived: Bool? = nil, doneAt: Date? = nil, skippedAt: Date? = nil, isOptional: Bool? = nil, isUpdateExcluded: Bool? = nil, startHour: Int? = nil, startMinute: Int? = nil, estimateMinutes: Int? = nil, startedAt: Date? = nil, lastActualSeconds: Int? = nil, savedPageDeleteMode: String? = nil) {
         self.id = id
         self.title = title
@@ -118,6 +127,72 @@ struct LinkItem: Identifiable, Codable, Equatable {
         let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.hasPrefix("IPA") { return "PM" }
         return String(trimmed.prefix(1)).isEmpty ? "?" : String(trimmed.prefix(1))
+    }
+}
+
+/// Tolerant decode: a missing or mistyped field falls back to
+/// its initial value for that field only, so an old backup (or
+/// one with a broken entry) still loads everything else. The
+/// labels are recorded for the restore preview.
+extension LinkItem {
+    init(from decoder: Decoder) throws {
+        _ = decoder.decodeIssues
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = container.tolerant(UUID.self, forKey: .id,
+                                default: UUID(), label: "サイトの識別子")
+        title = container.tolerant(String.self, forKey: .title,
+                                   default: "", label: "サイトの名前")
+        urlString = container.tolerant(String.self, forKey: .urlString,
+                                       default: "", label: "サイトのURL")
+        isPinned = container.tolerant(Bool.self, forKey: .isPinned,
+                                      default: false, label: "ピン留め")
+        lastOpenedAt = container.tolerantOptional(
+            Date.self, forKey: .lastOpenedAt, label: "最後に開いた日時")
+        category = container.tolerantOptional(
+            String.self, forKey: .category, label: "サイトのタグ")
+        tags = container.tolerantOptionalArray(
+            String.self, forKey: .tags, label: "サイトのタグ")
+        checkTiming = container.tolerantOptional(
+            String.self, forKey: .checkTiming,
+            label: "サイトごとの更新確認のタイミング")
+        lastCheckedAt = container.tolerantOptional(
+            Date.self, forKey: .lastCheckedAt, label: "最後に確認した日時")
+        pageZoom = container.tolerantOptional(
+            Double.self, forKey: .pageZoom,
+            label: "サイトごとのページ拡大率")
+        memo = container.tolerantOptional(
+            String.self, forKey: .memo, label: "サイトのメモ")
+        isLinkBroken = container.tolerantOptional(
+            Bool.self, forKey: .isLinkBroken, label: "リンク切れの印")
+        createdAt = container.tolerantOptional(
+            Date.self, forKey: .createdAt, label: "サイトの登録日時")
+        isArchived = container.tolerantOptional(
+            Bool.self, forKey: .isArchived, label: "アーカイブ")
+        doneAt = container.tolerantOptional(
+            Date.self, forKey: .doneAt, label: "済みにした日時")
+        skippedAt = container.tolerantOptional(
+            Date.self, forKey: .skippedAt,
+            label: "今日はやらないにした日時")
+        isOptional = container.tolerantOptional(
+            Bool.self, forKey: .isOptional, label: "任意サイト")
+        isUpdateExcluded = container.tolerantOptional(
+            Bool.self, forKey: .isUpdateExcluded, label: "更新対象外")
+        startHour = container.tolerantOptional(
+            Int.self, forKey: .startHour,
+            label: "サイトの開始時刻（時）")
+        startMinute = container.tolerantOptional(
+            Int.self, forKey: .startMinute,
+            label: "サイトの開始時刻（分）")
+        estimateMinutes = container.tolerantOptional(
+            Int.self, forKey: .estimateMinutes, label: "サイトの目安時間")
+        startedAt = container.tolerantOptional(
+            Date.self, forKey: .startedAt, label: "サイトの開始日時")
+        lastActualSeconds = container.tolerantOptional(
+            Int.self, forKey: .lastActualSeconds,
+            label: "サイトの前回の実際時間")
+        savedPageDeleteMode = container.tolerantOptional(
+            String.self, forKey: .savedPageDeleteMode,
+            label: "保存ページの消し方")
     }
 }
 
@@ -300,6 +375,35 @@ struct DayRecord: Codable, Equatable {
     var hasDailyNote: Bool {
         !(memo ?? "").isEmpty || dailyPhotoFileName != nil
     }
+
+    enum CodingKeys: String, CodingKey {
+        case doneCount, targetCount, hasSkipped, memo, bonusCount,
+             dailyPhotoFileName, expiredCount
+    }
+}
+
+/// Tolerant decode, like LinkItem above.
+extension DayRecord {
+    init(from decoder: Decoder) throws {
+        _ = decoder.decodeIssues
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        doneCount = container.tolerant(Int.self, forKey: .doneCount,
+                                       default: 0, label: "済んだ数")
+        targetCount = container.tolerant(Int.self, forKey: .targetCount,
+                                         default: 0, label: "対象の数")
+        hasSkipped = container.tolerant(
+            Bool.self, forKey: .hasSkipped, default: false,
+            label: "今日はやらないにしたかどうか")
+        memo = container.tolerantOptional(
+            String.self, forKey: .memo, label: "今日の一言")
+        bonusCount = container.tolerantOptional(
+            Int.self, forKey: .bonusCount, label: "任意サイトの済んだ数")
+        dailyPhotoFileName = container.tolerantOptional(
+            String.self, forKey: .dailyPhotoFileName,
+            label: "今日の一言の写真")
+        expiredCount = container.tolerantOptional(
+            Int.self, forKey: .expiredCount, label: "期限切れの数")
+    }
 }
 
 /// The one place that recomputes day records for "today" (and the
@@ -334,7 +438,7 @@ enum DayRecordRefresher {
             $0.isArchived != true && $0.isOptionalSite && inScope($0)
         }
         let taskTargets = taskCards.filter {
-            badgeTags.contains("すべて") || badgeTags.contains($0.definition.tag)
+            badgeTags.contains("すべて") || badgeTags.contains($0.effective.tag)
         }
         let logicalToday = DayBoundary.logicalDate(for: now)
         let key = dayKey(forLogicalDay: logicalToday)
@@ -924,6 +1028,20 @@ struct AppearanceBackup: Codable {
     var widgetPhotoData: Data?
     var liveActivityPhoto: SurfacePhotoSettings?
     var liveActivityPhotoData: Data?
+
+    enum CodingKeys: String, CodingKey {
+        case bearName, themeColor, bearAccessory, bearScarfColor,
+             fontStyle, fontSizeMode, listFontSize, character,
+             characterNames, characterDisplayMode, roomBackgroundMode,
+             appearanceMode, showPhrase, showDoneProgress,
+             showProgressBar, showTodayDecorations, showDonePraise,
+             listOverdueColor, seenUnlockIDs, unseenUnlockIDs,
+             customBackgroundEnabled, customBackgroundMode,
+             customBackgroundScale, customBackgroundOffsetX,
+             customBackgroundOffsetY, customBackgroundData,
+             alternateIconName, points, widgetDefaults, widgetPhoto,
+             widgetPhotoData, liveActivityPhoto, liveActivityPhotoData
+    }
 }
 
 struct BehaviorBackup: Codable {
@@ -945,6 +1063,12 @@ struct BehaviorBackup: Codable {
     /// Timeout table (screen / batch). Optional so older backups
     /// still decode; missing means the initial values.
     var timeouts: TimeoutSettings? = nil
+
+    enum CodingKeys: String, CodingKey {
+        case siteSettingsSort, watchScope, watchIncludeOptional,
+             moveDoneToBottom, hideDoneToday, doneDisplayMode,
+             wifiPrefetch, pomodoro, health, weather, timeouts
+    }
 }
 
 struct TaskBackup: Codable {
@@ -960,6 +1084,12 @@ struct TaskBackup: Codable {
     var templates: [TaskTemplate]? = nil
     /// Compressed template photo data keyed by template ID.
     var templatePhotoDataByTemplateID: [String: Data]? = nil
+
+    enum CodingKeys: String, CodingKey {
+        case tagKinds, definitions, occurrences, dayBoundaryMinutes,
+             photoDataByDefinitionID, templates,
+             templatePhotoDataByTemplateID
+    }
 }
 
 struct NotificationBackup: Codable {
@@ -973,6 +1103,11 @@ struct NotificationBackup: Codable {
     var backupDays: Int? = nil
     var backupHour: Int? = nil
     var backupMinute: Int? = nil
+
+    enum CodingKeys: String, CodingKey {
+        case masterEnabled, snoozeMinutes, rules, signingManualExpiry,
+             backupEnabled, backupDays, backupHour, backupMinute
+    }
 }
 
 /// Link / Shortcut task-add permission settings. Exported with the
@@ -983,6 +1118,11 @@ struct TaskAddPermissionBackup: Codable {
     var linkConfirmation: Bool
     var shortcutAllowed: Bool
     var shortcutConfirmation: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case linkAllowed, linkConfirmation, shortcutAllowed,
+             shortcutConfirmation
+    }
 }
 
 struct SettingsBackup: Codable {
@@ -1043,6 +1183,19 @@ struct SettingsBackup: Codable {
     /// (login state). Optional so older backup files still
     /// decode; missing means off.
     var backupIncludeCookies: Bool? = nil
+
+    enum CodingKeys: String, CodingKey {
+        case displayMode, initialCategory, globalCheckTiming, sortMode,
+             startupMode, reminders, signingEnabled, signingHour,
+             signingMinute, shortcutName, categories, globalPageZoom,
+             badgeTarget, badgeTargetsByWeekday, swipeSwapped,
+             badgeWeekdaysByTag, badgeDaySelectionsByTag,
+             dayPeriodOverrides, badgeCountMode, tagDisplayOrder,
+             tagColors, hiddenFromTagBarTags, novelSettings,
+             novelProgress, novelEpisodeLists, appearance, behavior,
+             tasks, notifications, taskAddPermissions, appLock,
+             shareSiteConfirmation, backupSync, backupIncludeCookies
+    }
 }
 
 /// One cookie from the in-app browser, as stored in a backup
@@ -1057,6 +1210,10 @@ struct BackupCookie: Codable {
     var expiresAt: Date? = nil
     var isSecure: Bool = false
     var isHTTPOnly: Bool = false
+
+    enum CodingKeys: String, CodingKey {
+        case name, value, domain, path, expiresAt, isSecure, isHTTPOnly
+    }
 }
 
 /// Backup sync-copy settings: destination folder (name and
@@ -1067,6 +1224,10 @@ struct BackupSyncSettings: Codable {
     var folderBookmark: Data? = nil
     var generations: Int = 0
     var wifiOnly: Bool = true
+
+    enum CodingKeys: String, CodingKey {
+        case folderName, folderBookmark, generations, wifiOnly
+    }
 }
 
 struct CombinedBackup: Codable {
@@ -1091,6 +1252,448 @@ struct CombinedBackup: Codable {
     /// (restore then leaves the current cookies alone). An
     /// empty array means included, but there were none.
     var cookies: [BackupCookie]? = nil
+
+    enum CodingKeys: String, CodingKey {
+        case links, settings, dayRecords, dailyNotePhotoDataByDayKey,
+             doneHistory, siteStorage, cookies
+    }
+}
+
+
+/// Tolerant decode for every backup structure: a field that is
+/// missing or mistyped in an old backup falls back to its
+/// initial value for that field only (the same values as
+/// 設定の初期化 and the AppStorage initial values), and its
+/// Japanese label is recorded for the restore preview.
+/// Optional fields are legitimately absent in older backups, so
+/// their absence is not recorded; a mistyped optional still is.
+extension AppearanceBackup {
+    init(from decoder: Decoder) throws {
+        _ = decoder.decodeIssues
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        bearName = container.tolerant(String.self, forKey: .bearName,
+                                      default: "くま",
+                                      label: "キャラクターの名前")
+        themeColor = container.tolerant(String.self, forKey: .themeColor,
+                                        default: "teal", label: "テーマ色")
+        bearAccessory = container.tolerant(
+            String.self, forKey: .bearAccessory, default: "season",
+            label: "キャラクターの飾り")
+        bearScarfColor = container.tolerant(
+            String.self, forKey: .bearScarfColor, default: "theme",
+            label: "マフラーの色")
+        fontStyle = container.tolerant(String.self, forKey: .fontStyle,
+                                       default: "standard", label: "フォント")
+        fontSizeMode = container.tolerantOptional(
+            String.self, forKey: .fontSizeMode, label: "文字サイズ")
+        listFontSize = container.tolerantOptional(
+            String.self, forKey: .listFontSize, label: "一覧の文字サイズ")
+        character = container.tolerant(String.self, forKey: .character,
+                                       default: "bear",
+                                       label: "キャラクター")
+        characterNames = container.tolerant(
+            String.self, forKey: .characterNames, default: "{}",
+            label: "キャラクターの名前（種類ごと）")
+        characterDisplayMode = container.tolerant(
+            String.self, forKey: .characterDisplayMode, default: "large",
+            label: "キャラクターの表示")
+        roomBackgroundMode = container.tolerant(
+            String.self, forKey: .roomBackgroundMode, default: "strong",
+            label: "部屋の背景")
+        appearanceMode = container.tolerant(
+            String.self, forKey: .appearanceMode, default: "system",
+            label: "外観モード")
+        showPhrase = container.tolerant(Bool.self, forKey: .showPhrase,
+                                        default: true, label: "一言の表示")
+        showDoneProgress = container.tolerant(
+            Bool.self, forKey: .showDoneProgress, default: true,
+            label: "済みの進捗表示")
+        showProgressBar = container.tolerant(
+            Bool.self, forKey: .showProgressBar, default: true,
+            label: "進捗バーの表示")
+        showTodayDecorations = container.tolerantOptional(
+            Bool.self, forKey: .showTodayDecorations,
+            label: "今日の飾りを表示")
+        showDonePraise = container.tolerantOptional(
+            Bool.self, forKey: .showDonePraise, label: "済みにしたらほめる")
+        listOverdueColor = container.tolerantOptional(
+            String.self, forKey: .listOverdueColor,
+            label: "一覧の超過の色")
+        seenUnlockIDs = container.tolerant(
+            String.self, forKey: .seenUnlockIDs, default: "",
+            label: "解放のお知らせ（確認済み）")
+        unseenUnlockIDs = container.tolerant(
+            String.self, forKey: .unseenUnlockIDs, default: "",
+            label: "解放のお知らせ（未確認）")
+        customBackgroundEnabled = container.tolerant(
+            Bool.self, forKey: .customBackgroundEnabled, default: false,
+            label: "背景画像の表示")
+        customBackgroundMode = container.tolerant(
+            String.self, forKey: .customBackgroundMode, default: "fill",
+            label: "背景画像の表示方法")
+        customBackgroundScale = container.tolerant(
+            Double.self, forKey: .customBackgroundScale, default: 1,
+            label: "背景画像の拡大率")
+        customBackgroundOffsetX = container.tolerant(
+            Double.self, forKey: .customBackgroundOffsetX, default: 0,
+            label: "背景画像の位置（横）")
+        customBackgroundOffsetY = container.tolerant(
+            Double.self, forKey: .customBackgroundOffsetY, default: 0,
+            label: "背景画像の位置（縦）")
+        customBackgroundData = container.tolerantOptional(
+            Data.self, forKey: .customBackgroundData, label: "背景画像")
+        alternateIconName = container.tolerant(
+            String.self, forKey: .alternateIconName, default: "",
+            label: "アプリアイコン")
+        points = container.tolerantOptional(
+            PointsBackupState.self, forKey: .points,
+            label: "ポイント・テーマ")
+        widgetDefaults = container.tolerantOptional(
+            PhoneWidgetDefaults.self, forKey: .widgetDefaults,
+            label: "ウィジェットの既定値")
+        widgetPhoto = container.tolerantOptional(
+            SurfacePhotoSettings.self, forKey: .widgetPhoto,
+            label: "ウィジェットの背景写真")
+        widgetPhotoData = container.tolerantOptional(
+            Data.self, forKey: .widgetPhotoData,
+            label: "ウィジェットの背景写真（画像）")
+        liveActivityPhoto = container.tolerantOptional(
+            SurfacePhotoSettings.self, forKey: .liveActivityPhoto,
+            label: "Live Activityの背景写真")
+        liveActivityPhotoData = container.tolerantOptional(
+            Data.self, forKey: .liveActivityPhotoData,
+            label: "Live Activityの背景写真（画像）")
+    }
+}
+
+extension BehaviorBackup {
+    init(from decoder: Decoder) throws {
+        _ = decoder.decodeIssues
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        siteSettingsSort = container.tolerant(
+            String.self, forKey: .siteSettingsSort, default: "name",
+            label: "サイト設定の並び替え")
+        watchScope = container.tolerant(
+            String.self, forKey: .watchScope, default: "all",
+            label: "Apple Watchの表示範囲")
+        watchIncludeOptional = container.tolerant(
+            Bool.self, forKey: .watchIncludeOptional, default: true,
+            label: "Apple Watchに任意サイトを含める")
+        moveDoneToBottom = container.tolerant(
+            Bool.self, forKey: .moveDoneToBottom, default: true,
+            label: "済みを下へ移動")
+        hideDoneToday = container.tolerant(
+            Bool.self, forKey: .hideDoneToday, default: false,
+            label: "今日済みを隠す")
+        doneDisplayMode = container.tolerant(
+            String.self, forKey: .doneDisplayMode, default: "",
+            label: "済みの表示方法")
+        wifiPrefetch = container.tolerant(
+            Bool.self, forKey: .wifiPrefetch, default: true,
+            label: "Wi-Fi時の先取り")
+        pomodoro = container.tolerantOptional(
+            PomodoroSettings.self, forKey: .pomodoro,
+            label: "ポモドーロ設定")
+        health = container.tolerantOptional(
+            HealthStepsState.self, forKey: .health,
+            label: "ヘルスケア設定")
+        weather = container.tolerantOptional(
+            WeatherTaskState.self, forKey: .weather,
+            label: "天気タスク設定")
+        timeouts = container.tolerantOptional(
+            TimeoutSettings.self, forKey: .timeouts,
+            label: "タイムアウト設定")
+    }
+}
+
+extension TaskBackup {
+    init(from decoder: Decoder) throws {
+        _ = decoder.decodeIssues
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        tagKinds = container.tolerantDictionary(
+            TagKind.self, forKey: .tagKinds, label: "タグの種類")
+        definitions = container.tolerantArray(
+            TaskDefinition.self, forKey: .definitions, label: "タスク")
+        occurrences = container.tolerantArray(
+            TaskOccurrence.self, forKey: .occurrences, label: "タスクの回")
+        dayBoundaryMinutes = container.tolerant(
+            Int.self, forKey: .dayBoundaryMinutes, default: 0,
+            label: "日の区切り")
+        photoDataByDefinitionID = container.tolerantOptionalDictionary(
+            Data.self, forKey: .photoDataByDefinitionID,
+            label: "タスクの写真")
+        templates = container.tolerantOptionalArray(
+            TaskTemplate.self, forKey: .templates,
+            label: "タスクテンプレート")
+        templatePhotoDataByTemplateID =
+            container.tolerantOptionalDictionary(
+                Data.self, forKey: .templatePhotoDataByTemplateID,
+                label: "タスクテンプレートの写真")
+    }
+}
+
+extension NotificationBackup {
+    init(from decoder: Decoder) throws {
+        _ = decoder.decodeIssues
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        // The initial master state is on for a fresh install
+        // (RemainingNotificationSettings.initial).
+        masterEnabled = container.tolerant(
+            Bool.self, forKey: .masterEnabled, default: true,
+            label: "通知の全体スイッチ")
+        snoozeMinutes = container.tolerant(
+            Int.self, forKey: .snoozeMinutes, default: 30,
+            label: "スヌーズ間隔")
+        rules = container.tolerantArray(
+            RemainingNotificationRule.self, forKey: .rules,
+            label: "未完了通知ルール")
+        signingManualExpiry = container.tolerantOptional(
+            Date.self, forKey: .signingManualExpiry,
+            label: "署名期限（手動）")
+        backupEnabled = container.tolerantOptional(
+            Bool.self, forKey: .backupEnabled, label: "バックアップ通知")
+        backupDays = container.tolerantOptional(
+            Int.self, forKey: .backupDays,
+            label: "バックアップ通知の間隔")
+        backupHour = container.tolerantOptional(
+            Int.self, forKey: .backupHour,
+            label: "バックアップ通知の時刻（時）")
+        backupMinute = container.tolerantOptional(
+            Int.self, forKey: .backupMinute,
+            label: "バックアップ通知の時刻（分）")
+    }
+}
+
+extension TaskAddPermissionBackup {
+    init(from decoder: Decoder) throws {
+        _ = decoder.decodeIssues
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        linkAllowed = container.tolerant(
+            Bool.self, forKey: .linkAllowed, default: false,
+            label: "リンクからのタスク追加許可")
+        linkConfirmation = container.tolerant(
+            Bool.self, forKey: .linkConfirmation, default: true,
+            label: "リンクからのタスク追加の確認画面")
+        shortcutAllowed = container.tolerant(
+            Bool.self, forKey: .shortcutAllowed, default: false,
+            label: "ショートカットからのタスク追加許可")
+        shortcutConfirmation = container.tolerant(
+            Bool.self, forKey: .shortcutConfirmation, default: true,
+            label: "ショートカットからのタスク追加の確認画面")
+    }
+}
+
+extension SettingsBackup {
+    /// Every setting at its initial value, for a backup file
+    /// that carries no settings at all.
+    init() {
+        self.init(
+            displayMode: DisplayMode.list.rawValue,
+            initialCategory: "すべて",
+            globalCheckTiming: CheckTiming.always.rawValue,
+            sortMode: "manual",
+            startupMode: "restore",
+            reminders: [],
+            signingEnabled: false,
+            signingHour: 20,
+            signingMinute: 0,
+            shortcutName: "SideStore更新",
+            categories: ["勉強", "ゲーム", "ナレッジ"],
+            globalPageZoom: nil,
+            badgeTarget: nil,
+            badgeTargetsByWeekday: nil,
+            swipeSwapped: nil,
+            badgeWeekdaysByTag: nil,
+            badgeDaySelectionsByTag: nil,
+            dayPeriodOverrides: nil,
+            badgeCountMode: nil,
+            tagDisplayOrder: nil,
+            tagColors: nil,
+            hiddenFromTagBarTags: nil,
+            novelSettings: nil,
+            novelProgress: nil,
+            novelEpisodeLists: nil,
+            appearance: nil,
+            behavior: nil,
+            tasks: nil,
+            notifications: nil,
+            taskAddPermissions: nil,
+            appLock: nil,
+            shareSiteConfirmation: nil,
+            backupSync: nil,
+            backupIncludeCookies: nil)
+    }
+
+    init(from decoder: Decoder) throws {
+        _ = decoder.decodeIssues
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        displayMode = container.tolerant(
+            String.self, forKey: .displayMode,
+            default: DisplayMode.list.rawValue, label: "表示モード")
+        initialCategory = container.tolerant(
+            String.self, forKey: .initialCategory, default: "すべて",
+            label: "最初に表示するタグ")
+        globalCheckTiming = container.tolerant(
+            String.self, forKey: .globalCheckTiming,
+            default: CheckTiming.always.rawValue,
+            label: "更新確認のタイミング")
+        sortMode = container.tolerant(
+            String.self, forKey: .sortMode, default: "manual",
+            label: "並び替え")
+        startupMode = container.tolerant(
+            String.self, forKey: .startupMode, default: "restore",
+            label: "起動時の表示")
+        reminders = container.tolerantArray(
+            ReminderItem.self, forKey: .reminders, label: "リマインダー")
+        signingEnabled = container.tolerant(
+            Bool.self, forKey: .signingEnabled, default: false,
+            label: "署名通知")
+        signingHour = container.tolerant(
+            Int.self, forKey: .signingHour, default: 20,
+            label: "署名通知の時刻（時）")
+        signingMinute = container.tolerant(
+            Int.self, forKey: .signingMinute, default: 0,
+            label: "署名通知の時刻（分）")
+        shortcutName = container.tolerant(
+            String.self, forKey: .shortcutName, default: "SideStore更新",
+            label: "署名更新ショートカット名")
+        let decodedCategories = container.tolerantArray(
+            String.self, forKey: .categories, label: "タグ")
+        if decodedCategories.isEmpty {
+            decoder.decodeIssues?.recordMissing("タグ")
+        }
+        categories = decodedCategories.isEmpty
+            ? ["勉強", "ゲーム", "ナレッジ"] : decodedCategories
+        globalPageZoom = container.tolerantOptional(
+            Double.self, forKey: .globalPageZoom, label: "ページ拡大率")
+        badgeTarget = container.tolerantOptional(
+            String.self, forKey: .badgeTarget, label: "バッジ対象")
+        badgeTargetsByWeekday = container.tolerantOptionalDictionary(
+            String.self, forKey: .badgeTargetsByWeekday,
+            label: "曜日ごとのバッジ対象")
+        swipeSwapped = container.tolerantOptional(
+            Bool.self, forKey: .swipeSwapped,
+            label: "スワイプ操作の入れ替え")
+        badgeWeekdaysByTag = container.tolerantOptionalDictionary(
+            [Int].self, forKey: .badgeWeekdaysByTag,
+            label: "タグごとのバッジ対象曜日")
+        badgeDaySelectionsByTag = container.tolerantOptionalDictionary(
+            DaySelection.self, forKey: .badgeDaySelectionsByTag,
+            label: "タグごとの対象の日")
+        dayPeriodOverrides = container.tolerantOptionalArray(
+            DayPeriodOverride.self, forKey: .dayPeriodOverrides,
+            label: "通常の日／休みの日期間")
+        badgeCountMode = container.tolerantOptional(
+            String.self, forKey: .badgeCountMode, label: "バッジの数え方")
+        tagDisplayOrder = container.tolerantOptionalArray(
+            String.self, forKey: .tagDisplayOrder, label: "タグの表示順")
+        tagColors = container.tolerantOptionalDictionary(
+            String.self, forKey: .tagColors, label: "タグの色")
+        hiddenFromTagBarTags = container.tolerantOptionalArray(
+            String.self, forKey: .hiddenFromTagBarTags,
+            label: "タグバーに出さないタグ")
+        novelSettings = container.tolerantOptional(
+            NovelSettings.self, forKey: .novelSettings,
+            label: "小説モード設定")
+        novelProgress = container.tolerantOptionalDictionary(
+            NovelProgress.self, forKey: .novelProgress,
+            label: "小説の続き位置")
+        novelEpisodeLists = container.tolerantOptionalDictionary(
+            [String].self, forKey: .novelEpisodeLists,
+            label: "小説の話一覧")
+        appearance = container.tolerantOptional(
+            AppearanceBackup.self, forKey: .appearance, label: "見た目設定")
+        behavior = container.tolerantOptional(
+            BehaviorBackup.self, forKey: .behavior, label: "動作設定")
+        tasks = container.tolerantOptional(
+            TaskBackup.self, forKey: .tasks, label: "タスク")
+        notifications = container.tolerantOptional(
+            NotificationBackup.self, forKey: .notifications,
+            label: "未完了通知設定")
+        taskAddPermissions = container.tolerantOptional(
+            TaskAddPermissionBackup.self, forKey: .taskAddPermissions,
+            label: "タスク追加の許可設定")
+        appLock = container.tolerantOptional(
+            AppLockConfig.self, forKey: .appLock,
+            label: "Face IDロック設定")
+        shareSiteConfirmation = container.tolerantOptional(
+            Bool.self, forKey: .shareSiteConfirmation,
+            label: "共有シートの確認画面")
+        backupSync = container.tolerantOptional(
+            BackupSyncSettings.self, forKey: .backupSync,
+            label: "同期コピー設定")
+        backupIncludeCookies = container.tolerantOptional(
+            Bool.self, forKey: .backupIncludeCookies,
+            label: "バックアップにCookieを含める")
+    }
+}
+
+extension BackupCookie {
+    init(from decoder: Decoder) throws {
+        _ = decoder.decodeIssues
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        name = container.tolerant(String.self, forKey: .name, default: "",
+                                  label: "Cookieの名前")
+        value = container.tolerant(String.self, forKey: .value, default: "",
+                                   label: "Cookieの値")
+        domain = container.tolerant(String.self, forKey: .domain,
+                                    default: "", label: "Cookieのドメイン")
+        path = container.tolerant(String.self, forKey: .path, default: "",
+                                  label: "Cookieのパス")
+        expiresAt = container.tolerantOptional(
+            Date.self, forKey: .expiresAt, label: "Cookieの有効期限")
+        isSecure = container.tolerant(Bool.self, forKey: .isSecure,
+                                      default: false,
+                                      label: "CookieのSecure属性")
+        isHTTPOnly = container.tolerant(Bool.self, forKey: .isHTTPOnly,
+                                        default: false,
+                                        label: "CookieのHttpOnly属性")
+    }
+}
+
+extension BackupSyncSettings {
+    init(from decoder: Decoder) throws {
+        _ = decoder.decodeIssues
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        folderName = container.tolerantOptional(
+            String.self, forKey: .folderName, label: "同期コピー先フォルダ")
+        folderBookmark = container.tolerantOptional(
+            Data.self, forKey: .folderBookmark,
+            label: "同期コピー先フォルダ（ブックマーク）")
+        generations = container.tolerant(
+            Int.self, forKey: .generations, default: 0,
+            label: "同期コピーの世代数")
+        wifiOnly = container.tolerant(
+            Bool.self, forKey: .wifiOnly, default: true,
+            label: "同期コピーはWi-Fi時のみ")
+    }
+}
+
+extension CombinedBackup {
+    init(from decoder: Decoder) throws {
+        _ = decoder.decodeIssues
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        // A file carrying only links or only settings still
+        // reads: the absent side is empty / initial values.
+        links = container.tolerantArray(
+            LinkItem.self, forKey: .links, label: "サイト")
+        settings = container.tolerant(
+            SettingsBackup.self, forKey: .settings,
+            default: SettingsBackup(), label: "設定")
+        dayRecords = container.tolerantOptionalDictionary(
+            DayRecord.self, forKey: .dayRecords, label: "記録・スタンプ")
+        dailyNotePhotoDataByDayKey =
+            container.tolerantOptionalDictionary(
+                Data.self, forKey: .dailyNotePhotoDataByDayKey,
+                label: "今日の一言の写真")
+        doneHistory = container.tolerantOptionalArray(
+            DoneHistoryEntry.self, forKey: .doneHistory, label: "済み履歴")
+        siteStorage = container.tolerantOptionalDictionary(
+            [String: String].self, forKey: .siteStorage,
+            label: "サイトの記録")
+        cookies = container.tolerantOptionalArray(
+            BackupCookie.self, forKey: .cookies, label: "Cookie")
+    }
 }
 
 
@@ -1144,6 +1747,266 @@ struct PendingBackup: Identifiable {
     var doneHistory: [DoneHistoryEntry]? = nil
     var siteStorage: [String: [String: String]]? = nil
     var cookies: [BackupCookie]? = nil
+    /// Labels of fields that were not written in the file, and
+    /// of fields that were written but could not be read. Both
+    /// fell back to their initial values while decoding; the
+    /// restore preview shows the ones the chosen options apply.
+    var missingLabels: [String] = []
+    var unreadableLabels: [String] = []
+}
+
+extension PendingBackup {
+    /// The items that will fall back to their initial values
+    /// under the chosen restore options, split into "not
+    /// written in the file" and "written but unreadable".
+    /// The computed part mirrors finishImport exactly: with
+    /// 見た目・動作設定 applied, anything the file does not
+    /// carry becomes its initial value instead of keeping this
+    /// device's current value, and the same holds for the
+    /// replaced link / notification / novel settings. The
+    /// labels recorded while decoding (missing required fields
+    /// and mistyped fields) are merged in, keeping only the
+    /// ones the chosen options actually apply.
+    func initialValueLabels(
+        options: ImportOptions
+    ) -> (missing: [String], unreadable: [String]) {
+        var computed: [String] = []
+        if options.appearanceAndBehavior, let settings {
+            if let appearance = settings.appearance {
+                if appearance.points == nil {
+                    computed.append("ポイント・テーマ")
+                }
+                if appearance.widgetDefaults == nil {
+                    computed.append("ウィジェットの既定値")
+                }
+                if appearance.widgetPhoto == nil
+                    && appearance.widgetPhotoData == nil {
+                    computed.append("ウィジェットの背景写真")
+                }
+                if appearance.liveActivityPhoto == nil
+                    && appearance.liveActivityPhotoData == nil {
+                    computed.append("Live Activityの背景写真")
+                }
+            } else {
+                computed.append(contentsOf: [
+                    "見た目設定", "ポイント・テーマ",
+                    "ウィジェットの既定値", "ウィジェットの背景写真",
+                    "Live Activityの背景写真"
+                ])
+            }
+            if let behavior = settings.behavior {
+                if behavior.pomodoro == nil {
+                    computed.append("ポモドーロ設定")
+                }
+                if behavior.health == nil {
+                    computed.append("ヘルスケア設定")
+                }
+                if behavior.weather == nil {
+                    computed.append("天気タスク設定")
+                }
+                if behavior.timeouts == nil {
+                    computed.append("タイムアウト設定")
+                }
+            } else {
+                computed.append(contentsOf: [
+                    "動作設定", "ポモドーロ設定", "ヘルスケア設定",
+                    "天気タスク設定", "タイムアウト設定"
+                ])
+            }
+            if settings.globalPageZoom == nil {
+                computed.append("ページ拡大率")
+            }
+            if settings.badgeTarget == nil {
+                computed.append("バッジ対象")
+            }
+            if settings.badgeTargetsByWeekday == nil {
+                computed.append("曜日ごとのバッジ対象")
+            }
+            if settings.badgeCountMode == nil {
+                computed.append("バッジの数え方")
+            }
+            if settings.swipeSwapped == nil {
+                computed.append("スワイプ操作の入れ替え")
+            }
+            if settings.backupSync == nil {
+                computed.append("同期コピー設定")
+            }
+            if settings.shareSiteConfirmation == nil {
+                computed.append("共有シートの確認画面")
+            }
+            if settings.backupIncludeCookies == nil {
+                computed.append("バックアップにCookieを含める")
+            }
+            if settings.tasks == nil {
+                computed.append("日の区切り")
+            }
+        }
+        if options.links == .replace, let settings {
+            if settings.tagColors == nil {
+                computed.append("タグの色")
+            }
+            if settings.tagDisplayOrder == nil {
+                computed.append("タグの表示順")
+            }
+            if settings.badgeWeekdaysByTag == nil {
+                computed.append("タグごとのバッジ対象曜日")
+            }
+            if settings.categories.isEmpty {
+                computed.append("タグ")
+            }
+        }
+        if options.notifications == .replace,
+           settings != nil, settings?.notifications == nil {
+            computed.append("未完了通知設定")
+            if missingLabels.contains("設定") {
+                computed.append(contentsOf: ["リマインダー", "署名通知"])
+            }
+        }
+        if options.novel == .replace,
+           settings != nil, settings?.novelSettings == nil {
+            computed.append("小説モード設定")
+        }
+
+        // Which option applies a recorded label. A label whose
+        // option is off keeps this device's current value, so
+        // it must not be shown as becoming an initial value.
+        func isApplied(_ label: String, missing: Bool) -> Bool {
+            if missing {
+                switch label {
+                case "サイト":
+                    return options.links == .replace
+                case "リマインダー", "未完了通知ルール":
+                    return options.notifications == .replace
+                case "タスク", "タスクの回", "タグの種類":
+                    return options.tasks == .replace
+                default:
+                    break
+                }
+            }
+            let linkLabels = [
+                "サイト", "サイトの識別子", "サイトの名前", "サイトのURL",
+                "ピン留め", "最後に開いた日時", "サイトのタグ",
+                "サイトごとの更新確認のタイミング", "最後に確認した日時",
+                "サイトごとのページ拡大率", "サイトのメモ", "リンク切れの印",
+                "サイトの登録日時", "アーカイブ", "済みにした日時",
+                "今日はやらないにした日時", "任意サイト", "更新対象外",
+                "サイトの開始時刻（時）", "サイトの開始時刻（分）",
+                "サイトの目安時間", "サイトの開始日時",
+                "サイトの前回の実際時間", "保存ページの消し方",
+                "タグ", "タグの色", "タグの表示順",
+                "タグごとのバッジ対象曜日", "タグごとの対象の日",
+                "通常の日／休みの日期間", "タグバーに出さないタグ"
+            ]
+            if linkLabels.contains(label) {
+                return options.links != .skip
+            }
+            let taskLabels = [
+                "タスク", "タスクの回", "タグの種類", "タスクの写真",
+                "タスクテンプレート", "タスクテンプレートの写真"
+            ]
+            if taskLabels.contains(label) {
+                return options.tasks != .skip
+            }
+            if label == "日の区切り" {
+                return options.appearanceAndBehavior
+                    || options.tasks != .skip
+            }
+            let notificationLabels = [
+                "リマインダー", "リマインダーの識別子",
+                "リマインダーの文面", "リマインダーの時刻（時）",
+                "リマインダーの時刻（分）", "リマインダーの繰り返し",
+                "リマインダーの通知", "リマインダーで開くサイト",
+                "リマインダーの曜日", "署名通知", "署名通知の時刻（時）",
+                "署名通知の時刻（分）", "署名更新ショートカット名",
+                "通知の全体スイッチ", "スヌーズ間隔", "未完了通知ルール",
+                "未完了通知設定", "署名期限（手動）", "バックアップ通知",
+                "バックアップ通知の間隔", "バックアップ通知の時刻（時）",
+                "バックアップ通知の時刻（分）"
+            ]
+            if notificationLabels.contains(label) {
+                return options.notifications != .skip
+            }
+            let novelLabels = [
+                "小説モード設定", "小説の続き位置", "小説の話一覧"
+            ]
+            if novelLabels.contains(label) {
+                return options.novel != .skip
+            }
+            let recordLabels = [
+                "記録・スタンプ", "済んだ数", "対象の数",
+                "今日はやらないにしたかどうか", "今日の一言",
+                "任意サイトの済んだ数", "今日の一言の写真", "期限切れの数",
+                "済み履歴", "サイトの記録", "Cookie", "Cookieの名前",
+                "Cookieの値", "Cookieのドメイン", "Cookieのパス",
+                "Cookieの有効期限", "CookieのSecure属性",
+                "CookieのHttpOnly属性"
+            ]
+            if recordLabels.contains(label) {
+                return options.records != .skip
+            }
+            let permissionLabels = [
+                "タスク追加の許可設定", "リンクからのタスク追加許可",
+                "リンクからのタスク追加の確認画面",
+                "ショートカットからのタスク追加許可",
+                "ショートカットからのタスク追加の確認画面"
+            ]
+            if permissionLabels.contains(label) {
+                return options.taskAddPermissions
+            }
+            if label == "Face IDロック設定" {
+                return options.appLock
+            }
+            let appearanceLabels = [
+                "設定", "表示モード", "最初に表示するタグ",
+                "更新確認のタイミング", "並び替え", "起動時の表示",
+                "ページ拡大率", "バッジ対象", "曜日ごとのバッジ対象",
+                "スワイプ操作の入れ替え", "バッジの数え方", "見た目設定",
+                "動作設定", "共有シートの確認画面", "同期コピー設定",
+                "同期コピー先フォルダ", "同期コピー先フォルダ（ブックマーク）",
+                "同期コピーの世代数", "同期コピーはWi-Fi時のみ",
+                "バックアップにCookieを含める",
+                "キャラクターの名前", "テーマ色", "キャラクターの飾り",
+                "マフラーの色", "フォント", "文字サイズ", "一覧の文字サイズ",
+                "キャラクター", "キャラクターの名前（種類ごと）",
+                "キャラクターの表示", "部屋の背景", "外観モード",
+                "一言の表示", "済みの進捗表示", "進捗バーの表示",
+                "今日の飾りを表示", "済みにしたらほめる", "一覧の超過の色",
+                "解放のお知らせ（確認済み）", "解放のお知らせ（未確認）",
+                "背景画像の表示", "背景画像の表示方法", "背景画像の拡大率",
+                "背景画像の位置（横）", "背景画像の位置（縦）", "背景画像",
+                "アプリアイコン", "ポイント・テーマ", "ウィジェットの既定値",
+                "ウィジェットの背景写真", "ウィジェットの背景写真（画像）",
+                "Live Activityの背景写真",
+                "Live Activityの背景写真（画像）",
+                "サイト設定の並び替え", "Apple Watchの表示範囲",
+                "Apple Watchに任意サイトを含める", "済みを下へ移動",
+                "今日済みを隠す", "済みの表示方法", "Wi-Fi時の先取り",
+                "ポモドーロ設定", "ヘルスケア設定", "天気タスク設定",
+                "タイムアウト設定"
+            ]
+            if appearanceLabels.contains(label) {
+                return options.appearanceAndBehavior
+            }
+            // A label recorded by a decoder outside this file:
+            // warn rather than hide it.
+            return true
+        }
+
+        var unreadable: [String] = []
+        for label in unreadableLabels
+        where isApplied(label, missing: false)
+            && !unreadable.contains(label) {
+            unreadable.append(label)
+        }
+        var missing: [String] = []
+        for label in computed + missingLabels
+        where isApplied(label, missing: true)
+            && !missing.contains(label)
+            && !unreadable.contains(label) {
+            missing.append(label)
+        }
+        return (missing: missing, unreadable: unreadable)
+    }
 }
 
 struct ImportPreview {
@@ -1398,7 +2261,6 @@ struct ContentView: View {
     @State private var savedPageSizeText = "計算中"
     @State private var showingWebsiteDataClearConfirm = false
     @State private var showingSavedPageClearConfirm = false
-    @State private var showingResetItemsConfirm = false
     @State private var showingResetSettingsConfirm = false
     @State private var lastDiagnosticText = ""
     @State private var showingBearName = false
@@ -1554,12 +2416,12 @@ struct ContentView: View {
             (targetIDs?.contains(card.id) ?? true) &&
             (!showingTodayRemainingOnly || card.isPending) &&
             !showUntaggedOnly &&
-            selectedTags.isSubset(of: [card.definition.tag]) &&
+            selectedTags.isSubset(of: [card.effective.tag]) &&
             (query.isEmpty ||
-             card.definition.text.localizedCaseInsensitiveContains(query) ||
-             card.definition.memo.localizedCaseInsensitiveContains(query) ||
+             card.effective.text.localizedCaseInsensitiveContains(query) ||
+             card.effective.memo.localizedCaseInsensitiveContains(query) ||
              card.occurrence.extraMemo.localizedCaseInsensitiveContains(query) ||
-             card.definition.tag.localizedCaseInsensitiveContains(query))
+             card.effective.tag.localizedCaseInsensitiveContains(query))
         }
     }
 
@@ -1617,7 +2479,7 @@ struct ContentView: View {
             func scheduledStartAt(_ entry: VisibleEntry) -> Date? {
                 switch entry {
                 case .task(let card):
-                    return card.definition.scheduledStartDate(
+                    return card.effective.scheduledStartDate(
                         effectiveDay: card.occurrence.effectiveDay,
                         boundary: boundary)
                 case .site(let item):
@@ -1628,7 +2490,7 @@ struct ContentView: View {
             func deadlineAt(_ entry: VisibleEntry) -> Date? {
                 switch entry {
                 case .task(let card):
-                    return card.definition.deadlineDate(
+                    return card.effective.deadlineDate(
                         effectiveDay: card.occurrence.effectiveDay,
                         boundary: boundary)
                 case .site:
@@ -2372,6 +3234,29 @@ struct ContentView: View {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
                     editingTaskDefinition = card.definition
                 }
+            }, taskTags: taskCategories, onSaveEdit: {
+                text, tag, hasStartTime, hour, minute, estimateMinutes,
+                deadlineKind, deadlineHour, deadlineMinute, autoExpire,
+                memo in
+                taskStore.applyOccurrenceEdit(
+                    cardID: card.id, text: text, tag: tag,
+                    hasStartTime: hasStartTime, hour: hour, minute: minute,
+                    estimateMinutes: estimateMinutes,
+                    deadlineKind: deadlineKind,
+                    deadlineHour: deadlineHour,
+                    deadlineMinute: deadlineMinute,
+                    autoExpire: autoExpire, memo: memo)
+                let trimmedTag = tag.trimmingCharacters(
+                    in: .whitespacesAndNewlines)
+                if !trimmedTag.isEmpty,
+                   !store.categories.contains(trimmedTag) {
+                    store.addCategory(trimmedTag)
+                    taskStore.setKind(.task, for: trimmedTag)
+                }
+                refreshNotifications()
+            }, onResetOverrides: {
+                taskStore.clearOccurrenceOverrides(cardID: card.id)
+                refreshNotifications()
             })
             .preferredColorScheme(appearanceColorScheme)
         }
@@ -2801,17 +3686,17 @@ struct ContentView: View {
                 entry: WatchEntry(
                     id: "task-\(card.id.uuidString)",
                     kind: "task",
-                    title: card.definition.text,
-                    memo: card.displayMemo,
-                    tag: card.definition.tag,
+                    title: card.effective.text,
+                    memo: card.effective.memo,
+                    tag: card.effective.tag,
                     startedAt: card.occurrence.startedAt,
-                    estimateMinutes: card.definition.estimateMinutes,
-                    startTimeText: card.definition.hasStartTimeValue
-                        ? card.definition.timeText : nil),
-                scheduledStartAt: card.definition.scheduledStartDate(
+                    estimateMinutes: card.effective.estimateMinutes,
+                    startTimeText: card.effective.hasStartTime
+                        ? card.effective.timeText : nil),
+                scheduledStartAt: card.effective.scheduledStartDate(
                     effectiveDay: card.occurrence.effectiveDay,
                     boundary: boundary),
-                deadlineAt: card.definition.deadlineDate(
+                deadlineAt: card.effective.deadlineDate(
                     effectiveDay: card.occurrence.effectiveDay,
                     boundary: boundary),
                 isCandidate: card.occurrence.startedAt == nil)
@@ -3035,21 +3920,21 @@ struct ContentView: View {
                 for card in taskStore.visibleCards().filter(\.isPending) {
                     entries.append(PhoneWidgetEntry(
                         id: "task-\(card.id.uuidString)", kind: "task",
-                        title: card.definition.text, memo: card.displayMemo,
-                        tags: [card.definition.tag], isOptional: false,
-                        isTodayTarget: badgeTags.contains("すべて") || badgeTags.contains(card.definition.tag),
+                        title: card.effective.text, memo: card.effective.memo,
+                        tags: [card.effective.tag], isOptional: false,
+                        isTodayTarget: badgeTags.contains("すべて") || badgeTags.contains(card.effective.tag),
                         isOptionalTodayScope: false, sortIndex: entries.count,
                         startedAt: card.occurrence.startedAt,
-                        estimateMinutes: card.definition.estimateMinutes,
-                        startTimeText: card.definition.hasStartTimeValue ? card.definition.timeText : nil))
+                        estimateMinutes: card.effective.estimateMinutes,
+                        startTimeText: card.effective.hasStartTime ? card.effective.timeText : nil))
                 }
             } else {
                 // Unfinished occurrences carry over to future days,
                 // except auto-expire tasks past their deadline.
                 for card in taskStore.visibleCards().filter({ card in
                     guard card.isPending else { return false }
-                    if card.definition.autoExpires,
-                       let deadline = card.definition.deadlineDate(
+                    if card.effective.autoExpires,
+                       let deadline = card.effective.deadlineDate(
                            effectiveDay: card.occurrence.effectiveDay,
                            boundary: boundary),
                        deadline <= boundary.actualStart(ofLogicalDay: logicalDay) {
@@ -3059,13 +3944,13 @@ struct ContentView: View {
                 }) {
                     entries.append(PhoneWidgetEntry(
                         id: "task-\(card.id.uuidString)", kind: "task",
-                        title: card.definition.text, memo: card.displayMemo,
-                        tags: [card.definition.tag], isOptional: false,
-                        isTodayTarget: badgeTags.contains("すべて") || badgeTags.contains(card.definition.tag),
+                        title: card.effective.text, memo: card.effective.memo,
+                        tags: [card.effective.tag], isOptional: false,
+                        isTodayTarget: badgeTags.contains("すべて") || badgeTags.contains(card.effective.tag),
                         isOptionalTodayScope: false, sortIndex: entries.count,
                         startedAt: card.occurrence.startedAt,
-                        estimateMinutes: card.definition.estimateMinutes,
-                        startTimeText: card.definition.hasStartTimeValue ? card.definition.timeText : nil))
+                        estimateMinutes: card.effective.estimateMinutes,
+                        startTimeText: card.effective.hasStartTime ? card.effective.timeText : nil))
                 }
                 // Occurrences postponed to this day.
                 for occurrence in taskStore.occurrences
@@ -3074,15 +3959,17 @@ struct ContentView: View {
                     && !entries.contains(where: { $0.id == "task-\(occurrence.id.uuidString)" }) {
                     guard let definition = taskStore.definitions.first(
                         where: { $0.id == occurrence.definitionID }) else { continue }
+                    let effective = EffectiveTaskValues(
+                        definition: definition, occurrence: occurrence)
                     entries.append(PhoneWidgetEntry(
                         id: "task-\(occurrence.id.uuidString)", kind: "task",
-                        title: definition.text, memo: definition.memo,
-                        tags: [definition.tag], isOptional: false,
-                        isTodayTarget: badgeTags.contains("すべて") || badgeTags.contains(definition.tag),
+                        title: effective.text, memo: effective.memo,
+                        tags: [effective.tag], isOptional: false,
+                        isTodayTarget: badgeTags.contains("すべて") || badgeTags.contains(effective.tag),
                         isOptionalTodayScope: false, sortIndex: entries.count,
                         startedAt: occurrence.startedAt,
-                        estimateMinutes: definition.estimateMinutes,
-                        startTimeText: definition.hasStartTimeValue ? definition.timeText : nil))
+                        estimateMinutes: effective.estimateMinutes,
+                        startTimeText: effective.hasStartTime ? effective.timeText : nil))
                 }
                 for definition in taskStore.definitions where definition.generatesOccurrences
                     && TaskStore.isScheduled(definition, on: logicalDay) {
@@ -3092,15 +3979,17 @@ struct ContentView: View {
                     }
                     if let existing {
                         guard existing.status == .pending else { continue }
+                        let effective = EffectiveTaskValues(
+                            definition: definition, occurrence: existing)
                         entries.append(PhoneWidgetEntry(
                             id: "task-\(existing.id.uuidString)", kind: "task",
-                            title: definition.text, memo: definition.memo,
-                            tags: [definition.tag], isOptional: false,
-                            isTodayTarget: badgeTags.contains("すべて") || badgeTags.contains(definition.tag),
+                            title: effective.text, memo: effective.memo,
+                            tags: [effective.tag], isOptional: false,
+                            isTodayTarget: badgeTags.contains("すべて") || badgeTags.contains(effective.tag),
                             isOptionalTodayScope: false, sortIndex: entries.count,
                             startedAt: existing.startedAt,
-                            estimateMinutes: definition.estimateMinutes,
-                            startTimeText: definition.hasStartTimeValue ? definition.timeText : nil))
+                            estimateMinutes: effective.estimateMinutes,
+                            startTimeText: effective.hasStartTime ? effective.timeText : nil))
                     } else if (definition.skippedScheduledDays ?? []).contains(where: {
                                   Calendar.current.startOfDay(for: $0) == logicalDay
                               }) {
@@ -4524,7 +5413,7 @@ struct ContentView: View {
             return untaggedCount
         }
         return store.items.filter { $0.isArchived != true && $0.tagNames.contains(category) }.count
-            + taskStore.visibleCards().filter { $0.definition.tag == category }.count
+            + taskStore.visibleCards().filter { $0.effective.tag == category }.count
     }
 
     private func toggleTagBarVisibility(_ category: String) {
@@ -4833,7 +5722,7 @@ struct ContentView: View {
         }
         DataDiagnosticResetSectionsView(
             diagnosticText: lastDiagnosticText,
-            onResetItems: { showingResetItemsConfirm = true },
+            onAddInitialSites: { addMissingInitialSites() },
             onResetSettings: { showingResetSettingsConfirm = true }
         )
     }
@@ -4848,12 +5737,6 @@ struct ContentView: View {
         Button("消す", role: .destructive) { clearSavedPages() }
     } message: {
         Text("保存したページだけを消します。各サイトの記録は消えません。")
-    }
-    .alert("登録サイトを初期に戻しますか？", isPresented: $showingResetItemsConfirm) {
-        Button("やめる", role: .cancel) {}
-        Button("初期に戻す", role: .destructive) { resetItemsToDefaults() }
-    } message: {
-        Text("登録したサイトとタグが初期状態に戻ります。済み記録やスタンプ、各サイトの記録は消えません。")
     }
     .alert("設定を初期に戻しますか？", isPresented: $showingResetSettingsConfirm) {
         Button("やめる", role: .cancel) {}
@@ -4874,7 +5757,7 @@ struct ContentView: View {
             }
         }
     } message: {
-        Text("表示や動作などの設定が初期値に戻ります。登録サイト、済み記録やスタンプ、各サイトの記録は消えません。")
+        Text("次の設定が初期値に戻ります。表示・動作（表示モード、最初に表示するタグ、更新確認のタイミング、並び替え、起動時の表示、ページ拡大率、バッジ対象と対象の日、通常の日／休みの日期間、スワイプ操作、済みの表示、Wi-Fi時の先取り、サイト設定の並び替えと絞り込み）、キャラクター・テーマ色・テーマ選択と特別背景・背景画像（写真も削除されます）・アプリアイコン、ウィジェット／Live Activity／Dynamic Island（背景写真も削除されます）、Apple Watch、ポモドーロ、ヘルスケア、天気タスク、未完了通知ルール、リマインダー、署名通知とバックアップ通知、自動バックアップ（保存先・世代・曜日、Cookieを含めるかどうか）と同期コピー先、タイムアウト、タグ色・タグバー非表示・タグ表示順、日の区切り、小説ドメイン設定を含む小説モード設定、タスク追加許可、共有シートの確認画面、Face IDロック。\n消えないもの: 登録サイト、タスク、済み記録・スタンプ、ポイント・解放、各サイトの記録（保存ページや小説の続き位置も消えません）。")
     }
     .onAppear {
         lastDiagnosticText = PageDiagnostic.text
@@ -6196,7 +7079,7 @@ struct ContentView: View {
     private func taskIsOverdue(_ card: TaskCardData) -> Bool {
         guard card.isPending else { return false }
         let boundary = DayBoundary(minutes: taskStore.dayBoundaryMinutes)
-        let deadlineAt = card.definition.deadlineDate(
+        let deadlineAt = card.effective.deadlineDate(
             effectiveDay: card.occurrence.effectiveDay,
             boundary: boundary)
         if card.occurrence.startedAt != nil {
@@ -6206,7 +7089,7 @@ struct ContentView: View {
                 now: listNow)
         }
         return RemainingLiveActivityTask.isOverdue(
-            scheduledStartAt: card.definition.scheduledStartDate(
+            scheduledStartAt: card.effective.scheduledStartDate(
                 effectiveDay: card.occurrence.effectiveDay,
                 boundary: boundary),
             deadlineAt: deadlineAt,
@@ -6403,10 +7286,10 @@ struct ContentView: View {
     /// Text shared from a task row: the task name, then its memo
     /// (including this occurrence's extra memo) when there is one.
     private func taskShareText(_ card: TaskCardData) -> String {
-        let memo = card.displayMemo
+        let memo = card.effective.memo
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        return memo.isEmpty ? card.definition.text
-            : "\(card.definition.text)\n\(memo)"
+        return memo.isEmpty ? card.effective.text
+            : "\(card.effective.text)\n\(memo)"
     }
 
     @ViewBuilder
@@ -6449,18 +7332,18 @@ struct ContentView: View {
         Button {
             editingTaskOccurrence = card
         } label: {
-            Label("今回のメモ", systemImage: "note.text")
+            Label("今回分を編集", systemImage: "note.text")
         }
         Button {
             editingTaskDefinition = card.definition
         } label: {
             // A one-off task has no repeat to set; the same
             // editor is where its start time changes, so call
-            // it 編集 instead of 繰り返し設定.
+            // it 編集 instead of 繰り返し設定を編集.
             if card.definition.repeatKind == .once {
                 Label("編集", systemImage: "pencil")
             } else {
-                Label("繰り返し設定", systemImage: "repeat")
+                Label("繰り返し設定を編集", systemImage: "repeat")
             }
         }
         if let shortcutName = card.definition.shortcutName {
@@ -6672,19 +7555,19 @@ struct ContentView: View {
     }
 
     private func undoableTaskComplete(_ card: TaskCardData) {
-        performUndoable(message: "「\(card.definition.text)」を完了しました") {
+        performUndoable(message: "「\(card.effective.text)」を完了しました") {
             taskStore.complete(card)
         }
     }
 
     private func undoableTaskSkip(_ card: TaskCardData) {
-        performUndoable(message: "「\(card.definition.text)」を今日はやらないにしました") {
+        performUndoable(message: "「\(card.effective.text)」を今日はやらないにしました") {
             taskStore.skip(card)
         }
     }
 
     private func undoableTaskReopen(_ card: TaskCardData) {
-        performUndoable(message: "「\(card.definition.text)」を未完了に戻しました") {
+        performUndoable(message: "「\(card.effective.text)」を未完了に戻しました") {
             taskStore.reopen(card)
         }
     }
@@ -6708,8 +7591,8 @@ struct ContentView: View {
 
     private func deleteTaskOccurrenceWithUndo(_ card: TaskCardData) {
         performUndoable(message: card.definition.repeatKind == .once
-                        ? "「\(card.definition.text)」を削除しました"
-                        : "「\(card.definition.text)」のこの回を削除しました") {
+                        ? "「\(card.effective.text)」を削除しました"
+                        : "「\(card.effective.text)」のこの回を削除しました") {
             taskStore.deleteOccurrence(card)
             refreshNotifications()
         }
@@ -6763,25 +7646,27 @@ struct ContentView: View {
         }
     }
 
-    private func resetItemsToDefaults() {
-        browserSession.clearOpened()
-        for tag in taskCategories { taskStore.deleteTag(tag) }
-        taskStore.clearAllTemplates()
-        store.resetToDefaults()
-        defaultTaskTagEnsured = false
-        ensureDefaultTaskTag()
-        PageArchiveStore.prune(validItemIDs: Set(store.items.map(\.id)))
-        selectedTags = []
-        showUntaggedOnly = false
-        searchText = ""
-        initialCategory = "すべて"
-        badgeTarget = "すべて"
-        badgeTargetsByWeekdayRaw = "{}"
-        badgeWeekdaysByTagRaw = ""
-        badgeDaySelectionsByTagRaw = ""
-        tagDisplayOrderRaw = ""
-        message = "登録サイトを初期状態に戻しました。済み記録やスタンプ、各サイトの記録は消していません。"
-        Task { await updateWebsiteDataSize() }
+    /// Adds back whichever of the initial sites are missing,
+    /// matched by exact URL. Nothing is deleted or replaced:
+    /// current sites and tasks stay as they are, and a missing
+    /// category is added with its site.
+    private func addMissingInitialSites() {
+        var existingURLs = Set(store.items.map(\.urlString))
+        var addedCount = 0
+        for item in LinkStore.defaults
+        where !existingURLs.contains(item.urlString) {
+            existingURLs.insert(item.urlString)
+            var copy = item
+            copy.id = UUID()
+            store.upsert(copy)
+            addedCount += 1
+        }
+        if addedCount > 0 {
+            cardDidChange()
+            message = "初期サイトを\(addedCount)件追加しました"
+        } else {
+            message = "足りない初期サイトはありません"
+        }
     }
 
     /// Restores every setting to its initial value: display,
@@ -6895,7 +7780,7 @@ struct ContentView: View {
         }
         updateBadge()
         refreshNotifications()
-        message = "設定を初期値に戻しました。登録サイト、済み記録やスタンプ、各サイトの記録は消していません。"
+        message = "設定を初期値に戻しました。登録サイト、タスク、済み記録やスタンプ、ポイント・解放、各サイトの記録は消していません。"
     }
 
     /// Card-unit sync: a card (site/task) changed, so every
@@ -7307,6 +8192,89 @@ struct ContentView: View {
         return preview
     }
 
+    /// Appearance settings at their initial values, for a
+    /// restore whose file carries no appearance settings. The
+    /// values match resetSettingsToDefaults; the background
+    /// photo is deleted and the alternate icon cleared, like
+    /// there. Points / widget defaults / surface photos are
+    /// reset by their own helpers below.
+    private func resetAppearanceSettingsForImport() {
+        bearName = "くま"
+        themeColorRaw = "teal"
+        bearAccessory = "season"
+        bearScarfColorRaw = "theme"
+        fontStyleRaw = "standard"
+        fontSizeModeRaw = "app"
+        listFontSizeRaw = "standard"
+        characterRaw = "bear"
+        characterNamesRaw = "{}"
+        characterDisplayModeRaw = "large"
+        roomBackgroundModeRaw = "strong"
+        appearanceModeRaw = "system"
+        showPhrase = true
+        showDoneProgress = true
+        showProgressBar = true
+        showTodayDecorations = true
+        showDonePraise = true
+        listOverdueColorRaw = RemainingOverdueColor.lightRed.rawValue
+        seenUnlockIDsRaw = ""
+        unseenUnlockIDsRaw = ""
+        customBackgroundEnabled = false
+        customBackgroundModeRaw = "fill"
+        customBackgroundScale = 1.0
+        customBackgroundOffsetX = 0.0
+        customBackgroundOffsetY = 0.0
+        CustomBackgroundStore.remove()
+        customBackgroundVersion += 1
+        if UIApplication.shared.supportsAlternateIcons,
+           UIApplication.shared.alternateIconName != nil {
+            setAlternateIcon(nil)
+        }
+    }
+
+    /// Points and theme at their initial state: no balance, no
+    /// unlocks, automatic theme. A fresh install starts with
+    /// the current season as its free theme.
+    private func resetPointsForImport() {
+        let seasonID = SeasonalThemeCatalog.seasonID(for: Date())
+        rewardPoints.importState(PointsBackupState(
+            balance: 0,
+            unlockedIDs: [],
+            awardedKeys: [],
+            activatedAt: Date(),
+            themeMode: "auto",
+            selectedThemeID: seasonID,
+            initialFreeThemeID: seasonID,
+            specialBackgroundID: "standard",
+            unlockPriceVersion: 1))
+    }
+
+    private func resetWidgetDefaultsForImport() {
+        let defaults = PhoneWidgetDefaults()
+        widgetTag = defaults.tag
+        widgetScopeRaw = defaults.scope
+        widgetIncludeOptional = defaults.includeOptional
+        widgetBackgroundRaw = defaults.background
+        widgetShowCharacter = defaults.showCharacter
+        widgetShowRowBackground = defaults.showRowBackground ?? true
+        widgetHomeActionModeRaw = defaults.homeActionMode
+        widgetLockActionModeRaw = defaults.lockActionMode
+    }
+
+    private func resetWidgetPhotoForImport() {
+        var settings = SurfacePhotoSettings()
+        settings.version = widgetPhotoSettings.version + 1
+        widgetPhotoSettings = settings
+        SurfacePhotoLocalStore.remove(.widget)
+    }
+
+    private func resetLiveActivityPhotoForImport() {
+        var settings = SurfacePhotoSettings()
+        settings.version = liveActivityPhotoSettings.version + 1
+        liveActivityPhotoSettings = settings
+        SurfacePhotoLocalStore.remove(.liveActivity)
+    }
+
     private func finishImport(_ backup: PendingBackup, options: ImportOptions) {
         let settings = backup.settings
         loadDayRecords()
@@ -7349,15 +8317,25 @@ struct ContentView: View {
             }
             if let settings {
                 if options.links == .replace {
-                    if !settings.categories.isEmpty {
-                        store.categories = settings.categories
-                    }
-                    if let colors = settings.tagColors { store.tagColors = colors }
+                    // Not written in the file means the initial
+                    // value, not this device's current one. The
+                    // link / task tags added below still join
+                    // the initial categories.
+                    store.categories = settings.categories.isEmpty
+                        ? ["勉強", "ゲーム", "ナレッジ"]
+                        : settings.categories
+                    store.tagColors = settings.tagColors ?? [:]
                     store.hiddenFromTagBarTags = Set((settings.hiddenFromTagBarTags ?? [])
                         .filter { store.categories.contains($0) })
-                    if let order = settings.tagDisplayOrder { saveTagDisplayOrder(order) }
+                    if let order = settings.tagDisplayOrder {
+                        saveTagDisplayOrder(order)
+                    } else {
+                        tagDisplayOrderRaw = ""
+                    }
                     if let weekdays = settings.badgeWeekdaysByTag {
                         badgeWeekdaysByTag = Dictionary(uniqueKeysWithValues: weekdays.map { ($0.key, Set($0.value)) })
+                    } else {
+                        badgeWeekdaysByTagRaw = ""
                     }
                     if let selections = settings.badgeDaySelectionsByTag {
                         badgeDaySelectionsByTag = selections
@@ -7446,6 +8424,11 @@ struct ContentView: View {
                         chainStates: nil
                     ))
                     reminderStore.manualExpiry = notifications.signingManualExpiry
+                } else {
+                    // No 未完了通知 settings in the file: the
+                    // initial state, and no manual signing expiry.
+                    notificationStore.resetSettings()
+                    reminderStore.manualExpiry = nil
                 }
                 reminderStore.items = settings.reminders.map { item in
                     var copy = item
@@ -7508,7 +8491,12 @@ struct ContentView: View {
         // Novel mode.
         if options.novel != .skip, let settings {
             novelStore.importBackup(
-                settings: settings.novelSettings,
+                // Replacing without novel settings in the file
+                // resets them; 続き位置 and 話一覧 are data, so
+                // their current handling is unchanged.
+                settings: options.novel == .replace
+                    ? (settings.novelSettings ?? NovelSettings())
+                    : settings.novelSettings,
                 progress: settings.novelProgress,
                 episodeLists: settings.novelEpisodeLists,
                 replace: options.novel == .replace,
@@ -7589,11 +8577,13 @@ struct ContentView: View {
             globalCheckTimingRaw = settings.globalCheckTiming
             sortModeRaw = settings.sortMode
             startupModeRaw = settings.startupMode
-            if let zoom = settings.globalPageZoom { globalPageZoom = zoom }
-            if let target = settings.badgeTarget { badgeTarget = target }
-            if let byWeekday = settings.badgeTargetsByWeekday { badgeTargetsByWeekday = byWeekday }
-            if let mode = settings.badgeCountMode { badgeCountModeRaw = mode }
-            if let swapped = settings.swipeSwapped { swipeSwapped = swapped }
+            // Not written in the file means the initial value,
+            // not this device's current value.
+            globalPageZoom = settings.globalPageZoom ?? 1.0
+            badgeTarget = settings.badgeTarget ?? "すべて"
+            badgeTargetsByWeekday = settings.badgeTargetsByWeekday ?? [:]
+            badgeCountModeRaw = settings.badgeCountMode ?? "unopened"
+            swipeSwapped = settings.swipeSwapped ?? false
             // Missing in an older backup means the initial value
             // (no confirmation screen).
             shareSiteConfirmation = settings.shareSiteConfirmation ?? false
@@ -7603,6 +8593,8 @@ struct ContentView: View {
                 settings.backupIncludeCookies)
             if let tasks = settings.tasks {
                 taskStore.setDayBoundaryMinutes(tasks.dayBoundaryMinutes)
+            } else {
+                taskStore.setDayBoundaryMinutes(0)
             }
             if let behavior = settings.behavior {
                 siteSettingsSortRaw = behavior.siteSettingsSort
@@ -7612,16 +8604,26 @@ struct ContentView: View {
                 hideDoneToday = behavior.hideDoneToday
                 doneDisplayModeRaw = behavior.doneDisplayMode
                 wifiPrefetch = behavior.wifiPrefetch
-                if let pomodoro = behavior.pomodoro {
-                    PomodoroStore.saveSettings(pomodoro)
-                    WidgetCenter.shared.reloadAllTimelines()
-                }
+                PomodoroStore.saveSettings(
+                    behavior.pomodoro ?? PomodoroSettings())
+                WidgetCenter.shared.reloadAllTimelines()
                 // Missing in an older backup means off.
                 healthSteps.importState(behavior.health)
                 weatherTasks.importState(behavior.weather)
                 // Missing in an older backup means initial values.
                 TimeoutSettingsStore.save(behavior.timeouts ?? TimeoutSettings())
             } else {
+                // No behaviour settings in the file: every
+                // behaviour item returns to its initial value.
+                siteSettingsSortRaw = "name"
+                watchScopeRaw = "all"
+                watchIncludeOptional = true
+                moveDoneToBottom = true
+                hideDoneToday = false
+                doneDisplayModeRaw = ""
+                wifiPrefetch = true
+                PomodoroStore.saveSettings(PomodoroSettings())
+                WidgetCenter.shared.reloadAllTimelines()
                 healthSteps.importState(nil)
                 weatherTasks.importState(nil)
                 TimeoutSettingsStore.reset()
@@ -7693,6 +8695,8 @@ struct ContentView: View {
                 }
                 if let points = appearance.points {
                     rewardPoints.importState(points)
+                } else {
+                    resetPointsForImport()
                 }
                 if let defaults = appearance.widgetDefaults {
                     widgetTag = defaults.tag
@@ -7703,6 +8707,8 @@ struct ContentView: View {
                     widgetShowRowBackground = defaults.showRowBackground ?? true
                     widgetHomeActionModeRaw = defaults.homeActionMode
                     widgetLockActionModeRaw = defaults.lockActionMode
+                } else {
+                    resetWidgetDefaultsForImport()
                 }
                 if appearance.widgetPhoto != nil || appearance.widgetPhotoData != nil {
                     var settings = appearance.widgetPhoto ?? SurfacePhotoSettings()
@@ -7715,6 +8721,8 @@ struct ContentView: View {
                         settings.version += 1
                     }
                     widgetPhotoSettings = settings
+                } else {
+                    resetWidgetPhotoForImport()
                 }
                 if appearance.liveActivityPhoto != nil || appearance.liveActivityPhotoData != nil {
                     var settings = appearance.liveActivityPhoto ?? SurfacePhotoSettings()
@@ -7727,6 +8735,8 @@ struct ContentView: View {
                         settings.version += 1
                     }
                     liveActivityPhotoSettings = settings
+                } else {
+                    resetLiveActivityPhotoForImport()
                 }
                 // Respect the backed-up icon selection even if the stamp
                 // threshold has not been reached on this device.
@@ -7736,6 +8746,15 @@ struct ContentView: View {
                         setAlternateIcon(iconName)
                     }
                 }
+            } else {
+                // No appearance settings in the file: the whole
+                // appearance, points/theme, widget defaults and
+                // surface photos return to their initial values.
+                resetAppearanceSettingsForImport()
+                resetPointsForImport()
+                resetWidgetDefaultsForImport()
+                resetWidgetPhotoForImport()
+                resetLiveActivityPhotoForImport()
             }
         }
 
@@ -8136,7 +9155,7 @@ struct ContentView: View {
     private var badgeTargetTaskCards: [TaskCardData] {
         let tags = todayBadgeTags
         return taskStore.targetCards().filter { card in
-            tags.contains("すべて") || tags.contains(card.definition.tag)
+            tags.contains("すべて") || tags.contains(card.effective.tag)
         }
     }
 
@@ -8246,7 +9265,9 @@ struct ContentView: View {
         where occurrence.status == .completed && !isPausedOccurrence(occurrence) {
             guard let definition = definitionsByID[occurrence.definitionID] else { continue }
             entries.append(DoneHistoryEntry(
-                kind: .task, sourceID: occurrence.id, name: definition.text,
+                kind: .task, sourceID: occurrence.id,
+                name: EffectiveTaskValues(
+                    definition: definition, occurrence: occurrence).text,
                 logicalDay: occurrence.scheduledDay,
                 completedAt: occurrence.completedAt ?? occurrence.scheduledDay,
                 completedAtKnown: occurrence.completedAt != nil))
@@ -8263,7 +9284,10 @@ struct ContentView: View {
                 .filter { $0.status == .completed && !isPausedOccurrence($0) }
                 .compactMap { occurrence in
                     definitionsByID[occurrence.definitionID].map { definition in
-                        (occurrenceID: occurrence.id, name: definition.text,
+                        (occurrenceID: occurrence.id,
+                         name: EffectiveTaskValues(
+                            definition: definition,
+                            occurrence: occurrence).text,
                          scheduledDay: occurrence.scheduledDay,
                          completedAt: occurrence.completedAt)
                     }
@@ -8551,22 +9575,61 @@ struct ContentView: View {
             defer { if accessed { url.stopAccessingSecurityScopedResource() } }
             let data = try Data(contentsOf: url)
             // New backups use ISO-8601 dates; older settings backups used
-            // the default numeric date encoding, so try both.
-            func decode<T: Decodable>(_ type: T.Type) -> T? {
+            // the default numeric date encoding, so try both. The
+            // recorded labels come from whichever attempt
+            // succeeded, never from a failed one.
+            func decode<T: Decodable>(
+                _ type: T.Type
+            ) -> (value: T, missing: [String], unreadable: [String])? {
+                let isoCollector = DecodeIssueCollector()
                 let isoDecoder = JSONDecoder()
                 isoDecoder.dateDecodingStrategy = .iso8601
+                isoDecoder.userInfo[.decodeIssues] = isoCollector
                 if let decoded = try? isoDecoder.decode(type, from: data) {
-                    return decoded
+                    return (decoded, isoCollector.missing,
+                            isoCollector.unreadable)
                 }
-                return try? JSONDecoder().decode(type, from: data)
+                let numericCollector = DecodeIssueCollector()
+                let numericDecoder = JSONDecoder()
+                numericDecoder.userInfo[.decodeIssues] = numericCollector
+                guard let decoded = try? numericDecoder.decode(
+                    type, from: data) else {
+                    return nil
+                }
+                return (decoded, numericCollector.missing,
+                        numericCollector.unreadable)
             }
             loadDayRecords()
-            if let combined = decode(CombinedBackup.self) {
-                pendingBackup = PendingBackup(links: combined.links, settings: combined.settings, dayRecords: combined.dayRecords, dailyNotePhotoDataByDayKey: combined.dailyNotePhotoDataByDayKey, doneHistory: combined.doneHistory, siteStorage: combined.siteStorage, cookies: combined.cookies)
-            } else if let links = decode([LinkItem].self) {
-                pendingBackup = PendingBackup(links: links, settings: nil, dayRecords: nil)
-            } else if let settings = decode(SettingsBackup.self) {
-                pendingBackup = PendingBackup(links: nil, settings: settings, dayRecords: nil)
+            if let result = decode(CombinedBackup.self),
+               !(result.missing.contains("サイト")
+                 && result.missing.contains("設定")) {
+                // A combined file may carry only links or only
+                // settings; the absent side already decoded as
+                // empty / initial values. When both sides are
+                // absent it is not a combined file at all (a
+                // settings-only file has its fields at the top
+                // level), so fall through to the tries below.
+                let combined = result.value
+                pendingBackup = PendingBackup(
+                    links: combined.links, settings: combined.settings,
+                    dayRecords: combined.dayRecords,
+                    dailyNotePhotoDataByDayKey:
+                        combined.dailyNotePhotoDataByDayKey,
+                    doneHistory: combined.doneHistory,
+                    siteStorage: combined.siteStorage,
+                    cookies: combined.cookies,
+                    missingLabels: result.missing,
+                    unreadableLabels: result.unreadable)
+            } else if let result = decode([LinkItem].self) {
+                pendingBackup = PendingBackup(
+                    links: result.value, settings: nil, dayRecords: nil,
+                    missingLabels: result.missing,
+                    unreadableLabels: result.unreadable)
+            } else if let result = decode(SettingsBackup.self) {
+                pendingBackup = PendingBackup(
+                    links: nil, settings: result.value, dayRecords: nil,
+                    missingLabels: result.missing,
+                    unreadableLabels: result.unreadable)
             } else {
                 throw CocoaError(.fileReadCorruptFile)
             }
@@ -8683,6 +9746,24 @@ struct ImportBackupView: View {
                             Text(text).font(.caption).foregroundStyle(.secondary)
                         }
                         Toggle("適用する", isOn: $options.appearanceAndBehavior)
+                        let initialLabels =
+                            backup.initialValueLabels(options: options)
+                        if !initialLabels.missing.isEmpty {
+                            Text("書かれていないため初期値になります: "
+                                 + initialLabels.missing
+                                    .joined(separator: "、"))
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        if !initialLabels.unreadable.isEmpty {
+                            Text("読めなかったため初期値になります: "
+                                 + initialLabels.unreadable
+                                    .joined(separator: "、"))
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
                     }
                 }
             }
@@ -8764,6 +9845,7 @@ extension URL: @retroactive Identifiable { public var id: String { absoluteStrin
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("7.18", ["古いバックアップでも設定を読み込めるようにし、初期値になる設定を復元前に表示するようにしました。", "初期サイトを追加し直せるようにしました。", "繰り返しタスクを今回分だけ編集できるようにしました。"]),
         ("7.17", ["表示例とDynamic Islandの表示を見直しました。"]),
         ("7.16", ["更新と同期の仕組みを見直しました。"]),
         ("7.15", ["小説の先取りと保存ページの消し方を見直しました。"]),
@@ -10917,6 +11999,39 @@ struct ReminderItem: Identifiable, Codable, Equatable {
         if days.isEmpty { return "毎週" }
         return "毎週 " + days.map { names[$0 - 1] }.joined(separator: "・")
     }
+
+    enum CodingKeys: String, CodingKey {
+        case id, message, hour, minute, repeatRule, isEnabled, linkID,
+             weekdays
+    }
+}
+
+/// Tolerant decode, like the backup structures above.
+extension ReminderItem {
+    init(from decoder: Decoder) throws {
+        _ = decoder.decodeIssues
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = container.tolerant(UUID.self, forKey: .id, default: UUID(),
+                                label: "リマインダーの識別子")
+        message = container.tolerant(String.self, forKey: .message,
+                                     default: "",
+                                     label: "リマインダーの文面")
+        hour = container.tolerant(Int.self, forKey: .hour, default: 20,
+                                  label: "リマインダーの時刻（時）")
+        minute = container.tolerant(Int.self, forKey: .minute, default: 0,
+                                    label: "リマインダーの時刻（分）")
+        repeatRule = container.tolerant(
+            ReminderRepeat.self, forKey: .repeatRule, default: .daily,
+            label: "リマインダーの繰り返し")
+        isEnabled = container.tolerant(Bool.self, forKey: .isEnabled,
+                                       default: true,
+                                       label: "リマインダーの通知")
+        linkID = container.tolerantOptional(
+            UUID.self, forKey: .linkID,
+            label: "リマインダーで開くサイト")
+        weekdays = container.tolerantOptionalArray(
+            Int.self, forKey: .weekdays, label: "リマインダーの曜日")
+    }
 }
 
 @MainActor
@@ -11599,7 +12714,7 @@ struct ReminderEditView: View {
 /// ContentView to keep type checking fast.
 struct DataDiagnosticResetSectionsView: View {
     let diagnosticText: String
-    let onResetItems: () -> Void
+    let onAddInitialSites: () -> Void
     let onResetSettings: () -> Void
     @State private var diagnosticExpanded = false
     @State private var diagnosticCopied = false
@@ -11643,7 +12758,9 @@ struct DataDiagnosticResetSectionsView: View {
             .accessibilityHint("長押しで診断をコピー")
         }
         Section("初期化") {
-            Button(role: .destructive) { onResetItems() } label: { Label("登録サイトを初期に戻す", systemImage: "arrow.counterclockwise") }
+            // Adding the missing initial sites back deletes
+            // nothing, so it runs without a confirmation.
+            Button { onAddInitialSites() } label: { Label("初期サイトを追加し直す", systemImage: "plus.circle") }
             Button(role: .destructive) { onResetSettings() } label: { Label("設定を初期に戻す", systemImage: "arrow.counterclockwise") }
         }
     }
@@ -12491,24 +13608,24 @@ struct SequenceTaskView: View {
                     Image(systemName: "checklist")
                         .font(.title2)
                         .foregroundStyle(.teal)
-                    Text(card.definition.text)
+                    Text(card.effective.text)
                         .font(.title2.weight(.bold))
                 }
                 if card.definition.photoFileName != nil {
                     TaskPhotoView(fileName: card.definition.photoFileName,
                                   width: nil, height: 220, cornerRadius: 16)
                 }
-                if !card.displayMemo.isEmpty {
-                    Text(card.displayMemo)
+                if !card.effective.memo.isEmpty {
+                    Text(card.effective.memo)
                         .font(.body)
                         .foregroundStyle(.secondary)
                 }
                 VStack(alignment: .leading, spacing: 8) {
-                    Label(card.definition.tag, systemImage: "tag")
-                    if card.definition.hasStartTimeValue {
-                        Label("開始時刻 \(card.definition.timeText)", systemImage: "clock")
+                    Label(card.effective.tag, systemImage: "tag")
+                    if card.effective.hasStartTime {
+                        Label("開始時刻 \(card.effective.timeText)", systemImage: "clock")
                     }
-                    if let estimate = card.definition.estimateMinutes {
+                    if let estimate = card.effective.estimateMinutes {
                         Label("目安時間 \(estimate)分", systemImage: "timer")
                     }
                     if let startedAt = card.occurrence.startedAt {

@@ -54,6 +54,44 @@ struct DayPeriodOverride: Identifiable, Codable, Equatable {
     }
 }
 
+// In an extension so the explicit initializers stay as they are;
+// `encode(to:)` remains synthesized.
+extension DayPeriodOverride {
+    /// Tolerant decoding: a missing or mistyped field falls back
+    /// to that field's initial value only. Empty start/end keys
+    /// match no day, so a broken period is inert instead of
+    /// forcing a kind onto real days; the start/end order is
+    /// normalised the same way as the explicit initializer.
+    init(from decoder: Decoder) throws {
+        _ = decoder.decodeIssues
+        enum CodingKeys: String, CodingKey {
+            case id, startDayKey, endDayKey, kind
+        }
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = container.tolerant(
+            UUID.self, forKey: .id,
+            default: UUID(), label: "通常の日／休みの日の期間のID")
+        let decodedStart = container.tolerant(
+            String.self, forKey: .startDayKey,
+            default: "", label: "通常の日／休みの日の期間の開始日")
+        let decodedEnd = container.tolerant(
+            String.self, forKey: .endDayKey,
+            default: "", label: "通常の日／休みの日の期間の終了日")
+        if decodedStart.isEmpty || decodedEnd.isEmpty {
+            // One side missing: keep the period inert rather
+            // than letting an empty start match every past day.
+            startDayKey = ""
+            endDayKey = ""
+        } else {
+            startDayKey = min(decodedStart, decodedEnd)
+            endDayKey = max(decodedStart, decodedEnd)
+        }
+        kind = container.tolerant(
+            DayKind.self, forKey: .kind,
+            default: .rest, label: "通常の日／休みの日の期間の種類")
+    }
+}
+
 /// The unified way of choosing which days something applies to, shared
 /// by badge/target tags and task repeats: every day, ordinary days,
 /// days off, weekdays (Mon-Fri, holidays included), weekends
@@ -146,6 +184,30 @@ struct DaySelection: Codable, Equatable {
         case .weekly:
             return weekdays.contains(weekday)
         }
+    }
+}
+
+// In an extension so the explicit initializers stay as they are;
+// `encode(to:)` remains synthesized.
+extension DaySelection {
+    /// Tolerant decoding: a missing or mistyped field falls back
+    /// to that field's initial value only. The kind fallback is
+    /// 曜日指定 with no weekdays — the same selection the app
+    /// uses for a tag with no registered selection — so a broken
+    /// selection matches no day instead of every day. Weekdays
+    /// are normalised the same way as the explicit initializer.
+    init(from decoder: Decoder) throws {
+        _ = decoder.decodeIssues
+        enum CodingKeys: String, CodingKey {
+            case kind, weekdays
+        }
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        kind = container.tolerant(
+            DaySelectionKind.self, forKey: .kind,
+            default: .weekly, label: "対象日の種類")
+        weekdays = Array(Set(container.tolerantArray(
+            Int.self, forKey: .weekdays, label: "対象日の曜日")
+            .filter { (1...7).contains($0) })).sorted()
     }
 }
 

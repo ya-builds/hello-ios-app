@@ -548,6 +548,93 @@ struct TaskDefinition: Identifiable, Codable, Equatable {
             ? nil : trimmedShortcut
     }
 
+    private enum CodingKeys: String, CodingKey {
+        case id, tag, text, memo, hour, minute, repeatKind, weekdays
+        case monthDay, intervalValue, startDay, endDay, isEnabled, createdAt
+        case estimateMinutes, lastActualSeconds, skipNextIfPendingExists
+        case originDefinitionID, skippedScheduledDays, hasStartTime
+        case deadlineKindRaw, deadlineHour, deadlineMinute, autoExpire
+        case photoFileName, shortcutName
+    }
+
+    /// Tolerant decoding: a missing or mistyped field falls back to
+    /// that field's initial value only, so one broken item does not
+    /// lose the whole task list. Optional fields are legitimately
+    /// absent in older data, so their absence is not recorded.
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = container.tolerant(UUID.self, forKey: .id,
+                                default: UUID(), label: "タスク定義のID")
+        tag = container.tolerant(String.self, forKey: .tag,
+                                 default: "", label: "タスク定義のタグ")
+        text = container.tolerant(String.self, forKey: .text,
+                                  default: "", label: "タスク定義の名前")
+        memo = container.tolerant(String.self, forKey: .memo,
+                                  default: "", label: "タスク定義のメモ")
+        hour = min(max(container.tolerant(Int.self, forKey: .hour,
+                                          default: 9, label: "タスク定義の開始時"), 0), 23)
+        minute = min(max(container.tolerant(Int.self, forKey: .minute,
+                                            default: 0, label: "タスク定義の開始分"), 0), 59)
+        repeatKind = container.tolerant(TaskRepeatKind.self, forKey: .repeatKind,
+                                        default: .once, label: "タスク定義の繰り返し")
+        weekdays = Array(Set(container.tolerantArray(
+            Int.self, forKey: .weekdays, label: "タスク定義の曜日")
+            .filter { (1...7).contains($0) })).sorted()
+        monthDay = min(max(container.tolerant(Int.self, forKey: .monthDay,
+                                              default: 1, label: "タスク定義の毎月の日"), 1), 31)
+        intervalValue = max(container.tolerant(Int.self, forKey: .intervalValue,
+                                               default: 1, label: "タスク定義の間隔"), 1)
+        startDay = Calendar.current.startOfDay(for: container.tolerant(
+            Date.self, forKey: .startDay, default: Date(), label: "タスク定義の開始日"))
+        endDay = container.tolerantOptional(Date.self, forKey: .endDay,
+                                            label: "タスク定義の終了日",
+                                            recordMissing: false)
+            .map { Calendar.current.startOfDay(for: $0) }
+        isEnabled = container.tolerant(Bool.self, forKey: .isEnabled,
+                                       default: true, label: "タスク定義の有効状態")
+        createdAt = container.tolerant(Date.self, forKey: .createdAt,
+                                       default: Date(), label: "タスク定義の作成日時")
+        estimateMinutes = container.tolerantOptional(
+            Int.self, forKey: .estimateMinutes, label: "タスク定義の目安時間",
+            recordMissing: false).map { min(max($0, 0), 1440) }
+        lastActualSeconds = container.tolerantOptional(
+            Int.self, forKey: .lastActualSeconds, label: "タスク定義の前回の実際時間",
+            recordMissing: false)
+        skipNextIfPendingExists = container.tolerantOptional(
+            Bool.self, forKey: .skipNextIfPendingExists,
+            label: "タスク定義の未完了時の次回スキップ", recordMissing: false)
+        originDefinitionID = container.tolerantOptional(
+            UUID.self, forKey: .originDefinitionID, label: "タスク定義の元のタスクID",
+            recordMissing: false)
+        skippedScheduledDays = container.tolerantOptionalArray(
+            Date.self, forKey: .skippedScheduledDays,
+            label: "タスク定義のスキップした予定日", recordMissing: false)?
+            .map { Calendar.current.startOfDay(for: $0) }
+        hasStartTime = container.tolerantOptional(
+            Bool.self, forKey: .hasStartTime, label: "タスク定義の開始時間の有無",
+            recordMissing: false)
+        deadlineKindRaw = container.tolerantOptional(
+            String.self, forKey: .deadlineKindRaw, label: "タスク定義の期限の種類",
+            recordMissing: false)
+        deadlineHour = container.tolerantOptional(
+            Int.self, forKey: .deadlineHour, label: "タスク定義の期限の時",
+            recordMissing: false).map { min(max($0, 0), 23) }
+        deadlineMinute = container.tolerantOptional(
+            Int.self, forKey: .deadlineMinute, label: "タスク定義の期限の分",
+            recordMissing: false).map { min(max($0, 0), 59) }
+        autoExpire = container.tolerantOptional(
+            Bool.self, forKey: .autoExpire, label: "タスク定義の期限切れ自動終了",
+            recordMissing: false)
+        photoFileName = container.tolerantOptional(
+            String.self, forKey: .photoFileName, label: "タスク定義の写真",
+            recordMissing: false)
+        let trimmedShortcut = container.tolerantOptional(
+            String.self, forKey: .shortcutName, label: "タスク定義のショートカット名",
+            recordMissing: false)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        shortcutName = (trimmedShortcut?.isEmpty ?? true) ? nil : trimmedShortcut
+    }
+
     /// Existing definitions without the stored setting default to on.
     var skipsNextIfPendingExists: Bool { skipNextIfPendingExists ?? true }
 
@@ -675,6 +762,29 @@ struct TaskOccurrence: Identifiable, Codable, Equatable {
     /// generation never recreates the original day; the effective
     /// day (and with it the deadline) is this day when set.
     var postponedToDay: Date?
+    /// Per-occurrence overrides set by 「今回分を編集」. All optional
+    /// so occurrences saved before overrides existed (and old
+    /// backups) decode as following the definition. A nil override
+    /// means "use the definition value" for that item.
+    var overrideText: String?
+    var overrideTag: String?
+    var overrideHasStartTime: Bool?
+    var overrideHour: Int?
+    var overrideMinute: Int?
+    /// True when the estimate itself is overridden;
+    /// `overrideEstimateMinutes` nil then means no estimate.
+    var overrideEstimateSet: Bool?
+    var overrideEstimateMinutes: Int?
+    /// True when the deadline itself is overridden; a `.none`
+    /// `overrideDeadlineKindRaw` then means no deadline.
+    var overrideDeadlineSet: Bool?
+    var overrideDeadlineKindRaw: String?
+    var overrideDeadlineHour: Int?
+    var overrideDeadlineMinute: Int?
+    var overrideAutoExpire: Bool?
+    /// Overridden memo for this occurrence only. An empty string is
+    /// a real override (no memo), unlike a nil override.
+    var overrideMemo: String?
 
     init(id: UUID = UUID(),
          definitionID: UUID,
@@ -686,7 +796,20 @@ struct TaskOccurrence: Identifiable, Codable, Equatable {
          startedAt: Date? = nil,
          actualSeconds: Int? = nil,
          expiredAt: Date? = nil,
-         postponedToDay: Date? = nil) {
+         postponedToDay: Date? = nil,
+         overrideText: String? = nil,
+         overrideTag: String? = nil,
+         overrideHasStartTime: Bool? = nil,
+         overrideHour: Int? = nil,
+         overrideMinute: Int? = nil,
+         overrideEstimateSet: Bool? = nil,
+         overrideEstimateMinutes: Int? = nil,
+         overrideDeadlineSet: Bool? = nil,
+         overrideDeadlineKindRaw: String? = nil,
+         overrideDeadlineHour: Int? = nil,
+         overrideDeadlineMinute: Int? = nil,
+         overrideAutoExpire: Bool? = nil,
+         overrideMemo: String? = nil) {
         self.id = id
         self.definitionID = definitionID
         self.scheduledDay = Calendar.current.startOfDay(for: scheduledDay)
@@ -700,6 +823,144 @@ struct TaskOccurrence: Identifiable, Codable, Equatable {
         self.postponedToDay = postponedToDay.map {
             Calendar.current.startOfDay(for: $0)
         }
+        self.overrideText = overrideText
+        self.overrideTag = overrideTag
+        self.overrideHasStartTime = overrideHasStartTime
+        self.overrideHour = overrideHour.map { min(max($0, 0), 23) }
+        self.overrideMinute = overrideMinute.map { min(max($0, 0), 59) }
+        self.overrideEstimateSet = overrideEstimateSet
+        self.overrideEstimateMinutes = overrideEstimateMinutes.map {
+            min(max($0, 0), 1440)
+        }
+        self.overrideDeadlineSet = overrideDeadlineSet
+        self.overrideDeadlineKindRaw = overrideDeadlineKindRaw
+        self.overrideDeadlineHour = overrideDeadlineHour.map {
+            min(max($0, 0), 23)
+        }
+        self.overrideDeadlineMinute = overrideDeadlineMinute.map {
+            min(max($0, 0), 59)
+        }
+        self.overrideAutoExpire = overrideAutoExpire
+        self.overrideMemo = overrideMemo
+    }
+
+    /// Whether any per-occurrence override is stored.
+    var hasOverrides: Bool {
+        overrideText != nil || overrideTag != nil
+            || overrideHasStartTime != nil || overrideHour != nil
+            || overrideMinute != nil || overrideEstimateSet != nil
+            || overrideEstimateMinutes != nil || overrideDeadlineSet != nil
+            || overrideDeadlineKindRaw != nil || overrideDeadlineHour != nil
+            || overrideDeadlineMinute != nil || overrideAutoExpire != nil
+            || overrideMemo != nil
+    }
+
+    /// Drops every per-occurrence override, back to the definition.
+    mutating func clearOverrides() {
+        overrideText = nil
+        overrideTag = nil
+        overrideHasStartTime = nil
+        overrideHour = nil
+        overrideMinute = nil
+        overrideEstimateSet = nil
+        overrideEstimateMinutes = nil
+        overrideDeadlineSet = nil
+        overrideDeadlineKindRaw = nil
+        overrideDeadlineHour = nil
+        overrideDeadlineMinute = nil
+        overrideAutoExpire = nil
+        overrideMemo = nil
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, definitionID, scheduledDay, status, extraMemo
+        case completedAt, skippedAt, startedAt, actualSeconds
+        case expiredAt, postponedToDay
+        case overrideText, overrideTag, overrideHasStartTime
+        case overrideHour, overrideMinute, overrideEstimateSet
+        case overrideEstimateMinutes, overrideDeadlineSet
+        case overrideDeadlineKindRaw, overrideDeadlineHour
+        case overrideDeadlineMinute, overrideAutoExpire, overrideMemo
+    }
+
+    /// Tolerant decoding, like the definition: a missing or
+    /// mistyped field falls back to that field's initial value
+    /// only. Overrides and other optional fields are legitimately
+    /// absent in older data, so their absence is not recorded.
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = container.tolerant(UUID.self, forKey: .id,
+                                default: UUID(), label: "タスク回のID")
+        definitionID = container.tolerant(UUID.self, forKey: .definitionID,
+                                          default: UUID(), label: "タスク回のタスクID")
+        scheduledDay = Calendar.current.startOfDay(for: container.tolerant(
+            Date.self, forKey: .scheduledDay, default: Date(),
+            label: "タスク回の予定日"))
+        status = container.tolerant(TaskOccurrenceStatus.self, forKey: .status,
+                                    default: .pending, label: "タスク回の状態")
+        extraMemo = container.tolerant(String.self, forKey: .extraMemo,
+                                       default: "", label: "タスク回の追記メモ")
+        completedAt = container.tolerantOptional(
+            Date.self, forKey: .completedAt, label: "タスク回の完了日時",
+            recordMissing: false)
+        skippedAt = container.tolerantOptional(
+            Date.self, forKey: .skippedAt, label: "タスク回のやらない日時",
+            recordMissing: false)
+        startedAt = container.tolerantOptional(
+            Date.self, forKey: .startedAt, label: "タスク回の開始日時",
+            recordMissing: false)
+        actualSeconds = container.tolerantOptional(
+            Int.self, forKey: .actualSeconds, label: "タスク回の実際時間",
+            recordMissing: false)
+        expiredAt = container.tolerantOptional(
+            Date.self, forKey: .expiredAt, label: "タスク回の期限切れ日時",
+            recordMissing: false)
+        postponedToDay = container.tolerantOptional(
+            Date.self, forKey: .postponedToDay, label: "タスク回の延期先の日",
+            recordMissing: false)
+            .map { Calendar.current.startOfDay(for: $0) }
+        overrideText = container.tolerantOptional(
+            String.self, forKey: .overrideText, label: "タスク回の今回分の名前",
+            recordMissing: false)
+        overrideTag = container.tolerantOptional(
+            String.self, forKey: .overrideTag, label: "タスク回の今回分のタグ",
+            recordMissing: false)
+        overrideHasStartTime = container.tolerantOptional(
+            Bool.self, forKey: .overrideHasStartTime,
+            label: "タスク回の今回分の開始時間の有無", recordMissing: false)
+        overrideHour = container.tolerantOptional(
+            Int.self, forKey: .overrideHour, label: "タスク回の今回分の開始時",
+            recordMissing: false).map { min(max($0, 0), 23) }
+        overrideMinute = container.tolerantOptional(
+            Int.self, forKey: .overrideMinute, label: "タスク回の今回分の開始分",
+            recordMissing: false).map { min(max($0, 0), 59) }
+        overrideEstimateSet = container.tolerantOptional(
+            Bool.self, forKey: .overrideEstimateSet,
+            label: "タスク回の今回分の目安時間の上書き", recordMissing: false)
+        overrideEstimateMinutes = container.tolerantOptional(
+            Int.self, forKey: .overrideEstimateMinutes,
+            label: "タスク回の今回分の目安時間", recordMissing: false)
+            .map { min(max($0, 0), 1440) }
+        overrideDeadlineSet = container.tolerantOptional(
+            Bool.self, forKey: .overrideDeadlineSet,
+            label: "タスク回の今回分の期限の上書き", recordMissing: false)
+        overrideDeadlineKindRaw = container.tolerantOptional(
+            String.self, forKey: .overrideDeadlineKindRaw,
+            label: "タスク回の今回分の期限の種類", recordMissing: false)
+        overrideDeadlineHour = container.tolerantOptional(
+            Int.self, forKey: .overrideDeadlineHour,
+            label: "タスク回の今回分の期限の時", recordMissing: false)
+            .map { min(max($0, 0), 23) }
+        overrideDeadlineMinute = container.tolerantOptional(
+            Int.self, forKey: .overrideDeadlineMinute,
+            label: "タスク回の今回分の期限の分", recordMissing: false)
+            .map { min(max($0, 0), 59) }
+        overrideAutoExpire = container.tolerantOptional(
+            Bool.self, forKey: .overrideAutoExpire,
+            label: "タスク回の今回分の期限切れ自動終了", recordMissing: false)
+        overrideMemo = container.tolerantOptional(
+            String.self, forKey: .overrideMemo, label: "タスク回の今回分のメモ",
+            recordMissing: false)
     }
 
     /// When it was completed, skipped or expired, if it was.
@@ -708,6 +969,114 @@ struct TaskOccurrence: Identifiable, Codable, Equatable {
     /// The logical day this occurrence currently belongs to.
     var effectiveDay: Date {
         Calendar.current.startOfDay(for: postponedToDay ?? scheduledDay)
+    }
+}
+
+/// The values one occurrence actually shows and follows: the
+/// definition values with that occurrence's overrides applied.
+/// Shared by the list, the editor, expiry, notifications and the
+/// widget so every surface judges the same way. With no
+/// occurrence, it is just the definition values.
+struct EffectiveTaskValues: Equatable {
+    var text: String
+    var tag: String
+    var memo: String
+    var hasStartTime: Bool
+    var hour: Int
+    var minute: Int
+    var estimateMinutes: Int?
+    var deadlineKind: TaskDeadlineKind
+    var deadlineHour: Int?
+    var deadlineMinute: Int?
+    var autoExpires: Bool
+
+    init(definition: TaskDefinition, occurrence: TaskOccurrence? = nil) {
+        text = occurrence?.overrideText ?? definition.text
+        tag = occurrence?.overrideTag ?? definition.tag
+        if let overrideMemo = occurrence?.overrideMemo {
+            // An empty override memo is a real value (no memo).
+            memo = overrideMemo
+        } else {
+            memo = [definition.memo, occurrence?.extraMemo ?? ""]
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+                .joined(separator: "\n")
+        }
+        if let overrideHasStartTime = occurrence?.overrideHasStartTime {
+            hasStartTime = overrideHasStartTime
+            hour = occurrence?.overrideHour ?? definition.hour
+            minute = occurrence?.overrideMinute ?? definition.minute
+        } else {
+            hasStartTime = definition.hasStartTimeValue
+            hour = definition.hour
+            minute = definition.minute
+        }
+        if occurrence?.overrideEstimateSet == true {
+            // Nil here means no estimate for this occurrence.
+            estimateMinutes = occurrence?.overrideEstimateMinutes
+        } else {
+            estimateMinutes = definition.estimateMinutes
+        }
+        if occurrence?.overrideDeadlineSet == true {
+            deadlineKind = occurrence?.overrideDeadlineKindRaw
+                .flatMap(TaskDeadlineKind.init(rawValue:)) ?? .none
+            deadlineHour = occurrence?.overrideDeadlineHour
+            deadlineMinute = occurrence?.overrideDeadlineMinute
+            autoExpires = occurrence?.overrideAutoExpire ?? false
+        } else {
+            deadlineKind = definition.deadlineKind
+            deadlineHour = definition.deadlineHour
+            deadlineMinute = definition.deadlineMinute
+            autoExpires = definition.autoExpires
+        }
+    }
+
+    var timeText: String { String(format: "%d:%02d", hour, minute) }
+
+    var deadlineTimeText: String {
+        String(format: "%d:%02d", deadlineHour ?? 23, deadlineMinute ?? 59)
+    }
+
+    /// Short deadline label, e.g. "期限 その日の終わり". Nil when
+    /// no deadline is set.
+    var deadlineText: String? {
+        switch deadlineKind {
+        case .none: return nil
+        case .endOfDay: return "期限 その日の終わり"
+        case .time: return "期限 \(deadlineTimeText)"
+        }
+    }
+
+    /// The real moment the scheduled start time for an occurrence
+    /// on `effectiveDay` arrives. Nil when no start time is set.
+    func scheduledStartDate(effectiveDay: Date,
+                            boundary: DayBoundary) -> Date? {
+        guard hasStartTime else { return nil }
+        return boundary.notificationStart(
+            scheduledDay: effectiveDay, hour: hour, minute: minute)
+    }
+
+    /// The real moment the deadline for an occurrence on
+    /// `effectiveDay` passes. Nil when no deadline is set.
+    func deadlineDate(effectiveDay: Date, boundary: DayBoundary) -> Date? {
+        let calendar = Calendar.current
+        let day = calendar.startOfDay(for: effectiveDay)
+        switch deadlineKind {
+        case .none:
+            return nil
+        case .endOfDay:
+            // The end of the logical day is the start of the next one.
+            guard let next = calendar.date(byAdding: .day, value: 1, to: day) else {
+                return nil
+            }
+            return boundary.actualStart(ofLogicalDay: next)
+        case .time:
+            return boundary.notificationStart(
+                scheduledDay: day,
+                hour: deadlineHour ?? 23,
+                minute: deadlineMinute ?? 59
+            )
+        }
     }
 }
 
@@ -721,13 +1090,14 @@ struct TaskCardData: Identifiable, Equatable {
     var isSkipped: Bool { occurrence.status == .skipped }
     var isExpired: Bool { occurrence.status == .expired }
 
-    /// Definition memo plus this occurrence's extra memo.
-    var displayMemo: String {
-        [definition.memo, occurrence.extraMemo]
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty }
-            .joined(separator: "\n")
+    /// Definition values with this occurrence's overrides applied.
+    var effective: EffectiveTaskValues {
+        EffectiveTaskValues(definition: definition, occurrence: occurrence)
     }
+
+    /// The memo this occurrence shows (override memo, or the
+    /// definition memo plus this occurrence's extra memo).
+    var displayMemo: String { effective.memo }
 }
 
 /// A reusable set of task settings the user saved from an existing
@@ -837,6 +1207,76 @@ struct TaskTemplate: Identifiable, Codable, Equatable {
             autoExpire: definition.autoExpire,
             shortcutName: definition.shortcutName
         )
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, name, tag, text, memo, hour, minute, repeatKind
+        case weekdays, monthDay, intervalValue, estimateMinutes
+        case skipNextIfPendingExists, hasStartTime, deadlineKindRaw
+        case deadlineHour, deadlineMinute, autoExpire, photoFileName
+        case shortcutName, createdAt
+    }
+
+    /// Tolerant decoding, like the definition: a missing or
+    /// mistyped field falls back to that field's initial value
+    /// only. Optional fields are legitimately absent in older
+    /// templates, so their absence is not recorded.
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = container.tolerant(UUID.self, forKey: .id,
+                                default: UUID(), label: "テンプレートのID")
+        name = container.tolerant(String.self, forKey: .name,
+                                  default: "", label: "テンプレートの名前")
+        tag = container.tolerant(String.self, forKey: .tag,
+                                 default: "", label: "テンプレートのタグ")
+        text = container.tolerant(String.self, forKey: .text,
+                                  default: "", label: "テンプレートのタスク名")
+        memo = container.tolerant(String.self, forKey: .memo,
+                                  default: "", label: "テンプレートのメモ")
+        hour = min(max(container.tolerant(Int.self, forKey: .hour,
+                                          default: 9, label: "テンプレートの開始時"), 0), 23)
+        minute = min(max(container.tolerant(Int.self, forKey: .minute,
+                                            default: 0, label: "テンプレートの開始分"), 0), 59)
+        repeatKind = container.tolerant(TaskRepeatKind.self, forKey: .repeatKind,
+                                        default: .once, label: "テンプレートの繰り返し")
+        weekdays = Array(Set(container.tolerantArray(
+            Int.self, forKey: .weekdays, label: "テンプレートの曜日")
+            .filter { (1...7).contains($0) })).sorted()
+        monthDay = min(max(container.tolerant(Int.self, forKey: .monthDay,
+                                              default: 1, label: "テンプレートの毎月の日"), 1), 31)
+        intervalValue = max(container.tolerant(Int.self, forKey: .intervalValue,
+                                               default: 1, label: "テンプレートの間隔"), 1)
+        estimateMinutes = container.tolerantOptional(
+            Int.self, forKey: .estimateMinutes, label: "テンプレートの目安時間",
+            recordMissing: false).map { min(max($0, 0), 1440) }
+        skipNextIfPendingExists = container.tolerantOptional(
+            Bool.self, forKey: .skipNextIfPendingExists,
+            label: "テンプレートの未完了時の次回スキップ", recordMissing: false)
+        hasStartTime = container.tolerantOptional(
+            Bool.self, forKey: .hasStartTime, label: "テンプレートの開始時間の有無",
+            recordMissing: false)
+        deadlineKindRaw = container.tolerantOptional(
+            String.self, forKey: .deadlineKindRaw, label: "テンプレートの期限の種類",
+            recordMissing: false)
+        deadlineHour = container.tolerantOptional(
+            Int.self, forKey: .deadlineHour, label: "テンプレートの期限の時",
+            recordMissing: false).map { min(max($0, 0), 23) }
+        deadlineMinute = container.tolerantOptional(
+            Int.self, forKey: .deadlineMinute, label: "テンプレートの期限の分",
+            recordMissing: false).map { min(max($0, 0), 59) }
+        autoExpire = container.tolerantOptional(
+            Bool.self, forKey: .autoExpire, label: "テンプレートの期限切れ自動終了",
+            recordMissing: false)
+        photoFileName = container.tolerantOptional(
+            String.self, forKey: .photoFileName, label: "テンプレートの写真",
+            recordMissing: false)
+        let trimmedShortcut = container.tolerantOptional(
+            String.self, forKey: .shortcutName, label: "テンプレートのショートカット名",
+            recordMissing: false)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        shortcutName = (trimmedShortcut?.isEmpty ?? true) ? nil : trimmedShortcut
+        createdAt = container.tolerant(Date.self, forKey: .createdAt,
+                                       default: Date(), label: "テンプレートの作成日時")
     }
 
     var skipsNextIfPendingExists: Bool { skipNextIfPendingExists ?? true }
@@ -1224,8 +1664,12 @@ final class TaskStore: ObservableObject {
             if let definition = state.definitions.first(where: {
                 $0.id == state.occurrences[index].definitionID
             }) {
-                DoneHistoryStore.record(kind: .task, sourceID: occurrenceID,
-                                        name: definition.text, at: date)
+                DoneHistoryStore.record(
+                    kind: .task, sourceID: occurrenceID,
+                    name: EffectiveTaskValues(
+                        definition: definition,
+                        occurrence: state.occurrences[index]).text,
+                    at: date)
             }
         case "skip", "skipped":
             guard state.occurrences[index].status == .pending else { return false }
@@ -1445,6 +1889,11 @@ final class TaskStore: ObservableObject {
         }
         for index in templates.indices where templates[index].tag == old {
             templates[index].tag = newName
+        }
+        // An occurrence whose tag is overridden to the old name
+        // follows the rename too, like a definition tag does.
+        for index in occurrences.indices where occurrences[index].overrideTag == old {
+            occurrences[index].overrideTag = newName
         }
         save()
     }
@@ -1705,9 +2154,14 @@ final class TaskStore: ObservableObject {
         for index in state.occurrences.indices {
             let occurrence = state.occurrences[index]
             guard occurrence.status == .pending,
-                  let definition = definitionsByID[occurrence.definitionID],
-                  definition.autoExpires,
-                  let deadline = definition.deadlineDate(
+                  let definition = definitionsByID[occurrence.definitionID]
+            else { continue }
+            // The deadline and automatic expiry this occurrence
+            // follows, with its overrides applied.
+            let effective = EffectiveTaskValues(
+                definition: definition, occurrence: occurrence)
+            guard effective.autoExpires,
+                  let deadline = effective.deadlineDate(
                       effectiveDay: occurrence.effectiveDay, boundary: boundary),
                   deadline <= now else { continue }
             if let startedAt = occurrence.startedAt {
@@ -1772,6 +2226,10 @@ final class TaskStore: ObservableObject {
             state.occurrences.removeAll { occurrence in
                 occurrence.definitionID == definition.id
                     && occurrence.status == .pending
+                    // An occurrence edited for that time only is
+                    // kept even when the edited definition no
+                    // longer schedules its day.
+                    && !occurrence.hasOverrides
                     && calendar.startOfDay(for: occurrence.scheduledDay) > logicalToday
                     && !isScheduled(definition, on: occurrence.scheduledDay)
             }
@@ -1887,6 +2345,7 @@ final class TaskStore: ObservableObject {
             guard entry.kind == "task" else { return entry }
             var entry = entry
             let definition: TaskDefinition?
+            let occurrence: TaskOccurrence?
             let effectiveDay: Date
             if entry.id.hasPrefix("task-future-") {
                 // "task-future-<definitionUUID>-<epoch>"
@@ -1894,20 +2353,24 @@ final class TaskStore: ObservableObject {
                 let uuidText = rest.prefix(36)
                 definition = UUID(uuidString: String(uuidText))
                     .flatMap { definitionsByID[$0] }
+                occurrence = nil
                 effectiveDay = logicalDay
             } else if entry.id.hasPrefix("task-"),
                       let occurrenceID = UUID(
                         uuidString: String(entry.id.dropFirst(5))),
-                      let occurrence = occurrencesByID[occurrenceID] {
-                definition = definitionsByID[occurrence.definitionID]
-                effectiveDay = occurrence.effectiveDay
+                      let found = occurrencesByID[occurrenceID] {
+                definition = definitionsByID[found.definitionID]
+                occurrence = found
+                effectiveDay = found.effectiveDay
             } else {
                 return entry
             }
             guard let definition else { return entry }
-            entry.scheduledStartAt = definition.scheduledStartDate(
+            let effective = EffectiveTaskValues(
+                definition: definition, occurrence: occurrence)
+            entry.scheduledStartAt = effective.scheduledStartDate(
                 effectiveDay: effectiveDay, boundary: boundary)
-            entry.deadlineAt = definition.deadlineDate(
+            entry.deadlineAt = effective.deadlineDate(
                 effectiveDay: effectiveDay, boundary: boundary)
             return entry
         }
@@ -1985,15 +2448,18 @@ final class TaskStore: ObservableObject {
             let rhsDay = rhs.occurrence.effectiveDay
             if lhsDay != rhsDay { return lhsDay < rhsDay }
             // Tasks without a start time sort at the day's start.
-            let lhsStart = lhs.definition.hasStartTimeValue
+            // The start time is each occurrence's effective one.
+            let lhsEffective = lhs.effective
+            let rhsEffective = rhs.effective
+            let lhsStart = lhsEffective.hasStartTime
                 ? boundary.notificationStart(scheduledDay: lhsDay,
-                                             hour: lhs.definition.hour,
-                                             minute: lhs.definition.minute)
+                                             hour: lhsEffective.hour,
+                                             minute: lhsEffective.minute)
                 : boundary.actualStart(ofLogicalDay: lhsDay)
-            let rhsStart = rhs.definition.hasStartTimeValue
+            let rhsStart = rhsEffective.hasStartTime
                 ? boundary.notificationStart(scheduledDay: rhsDay,
-                                             hour: rhs.definition.hour,
-                                             minute: rhs.definition.minute)
+                                             hour: rhsEffective.hour,
+                                             minute: rhsEffective.minute)
                 : boundary.actualStart(ofLogicalDay: rhsDay)
             if lhsStart != rhsStart { return lhsStart < rhsStart }
             if lhs.definition.createdAt != rhs.definition.createdAt {
@@ -2019,6 +2485,7 @@ final class TaskStore: ObservableObject {
     func complete(occurrenceID: UUID, at date: Date = Date()) {
         var actual: Int?
         var definitionID: UUID?
+        var completedOccurrence: TaskOccurrence?
         updateOccurrence(id: occurrenceID) { occurrence in
             guard occurrence.status == .pending else { return }
             if let startedAt = occurrence.startedAt, date >= startedAt {
@@ -2026,6 +2493,7 @@ final class TaskStore: ObservableObject {
                 occurrence.actualSeconds = actual
             }
             definitionID = occurrence.definitionID
+            completedOccurrence = occurrence
             occurrence.status = .completed
             occurrence.completedAt = date
             occurrence.skippedAt = nil
@@ -2033,8 +2501,12 @@ final class TaskStore: ObservableObject {
         }
         if let definitionID,
            let definition = definitions.first(where: { $0.id == definitionID }) {
-            DoneHistoryStore.record(kind: .task, sourceID: occurrenceID,
-                                    name: definition.text, at: date)
+            DoneHistoryStore.record(
+                kind: .task, sourceID: occurrenceID,
+                name: EffectiveTaskValues(
+                    definition: definition,
+                    occurrence: completedOccurrence).text,
+                at: date)
         }
         if let actual, let definitionID,
            let index = definitions.firstIndex(where: { $0.id == definitionID }) {
@@ -2091,8 +2563,13 @@ final class TaskStore: ObservableObject {
         }
         let definition = state.definitions[definitionIndex]
         let occurrence = state.occurrences[occurrenceIndex]
+        // The remaining task inherits this occurrence's effective
+        // values, so an edited name, tag, time, deadline, memo or
+        // estimate carries over instead of reverting.
+        let effective = EffectiveTaskValues(
+            definition: definition, occurrence: occurrence)
         let actual = Int(date.timeIntervalSince(startedAt))
-        let estimateSeconds = (definition.estimateMinutes ?? 0) * 60
+        let estimateSeconds = (effective.estimateMinutes ?? 0) * 60
         let remainingSeconds = max(0, estimateSeconds - actual)
         let remainingMinutes = (remainingSeconds + 59) / 60
 
@@ -2103,16 +2580,15 @@ final class TaskStore: ObservableObject {
         state.occurrences[occurrenceIndex].startedAt = nil
         state.definitions[definitionIndex].lastActualSeconds = actual
 
-        let memo = [definition.memo, occurrence.extraMemo]
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty }
-            .joined(separator: "\n")
+        // The effective memo already includes the extra memo (or
+        // replaces it), and the new occurrence starts with no
+        // extra memo, so nothing is joined twice.
         let remainingDefinition = TaskDefinition(
-            tag: definition.tag,
-            text: definition.text,
-            memo: memo,
-            hour: definition.hour,
-            minute: definition.minute,
+            tag: effective.tag,
+            text: effective.text,
+            memo: effective.memo,
+            hour: effective.hour,
+            minute: effective.minute,
             repeatKind: .once,
             startDay: occurrence.effectiveDay,
             isEnabled: false,
@@ -2120,11 +2596,12 @@ final class TaskStore: ObservableObject {
             skipNextIfPendingExists: true,
             originDefinitionID: definition.repeatOriginID,
             photoFileName: definition.photoFileName,
-            hasStartTime: definition.hasStartTime,
-            deadlineKind: definition.deadlineKind,
-            deadlineHour: definition.deadlineHour,
-            deadlineMinute: definition.deadlineMinute,
-            autoExpire: definition.autoExpire,
+            hasStartTime: effective.hasStartTime,
+            deadlineKind: effective.deadlineKind,
+            deadlineHour: effective.deadlineHour,
+            deadlineMinute: effective.deadlineMinute,
+            autoExpire: effective.deadlineKind == .none
+                ? false : effective.autoExpires,
             shortcutName: definition.shortcutName
         )
         state.definitions.append(remainingDefinition)
@@ -2203,6 +2680,114 @@ final class TaskStore: ObservableObject {
         }
     }
 
+    /// Saves 「今回分を編集」 for one occurrence. An item equal to
+    /// the definition value clears its override, so the occurrence
+    /// follows later definition edits again; only differing items
+    /// are stored as overrides.
+    func applyOccurrenceEdit(cardID: UUID, text: String, tag: String,
+                             hasStartTime: Bool, hour: Int, minute: Int,
+                             estimateMinutes: Int?,
+                             deadlineKind: TaskDeadlineKind,
+                             deadlineHour: Int?, deadlineMinute: Int?,
+                             autoExpire: Bool, memo: String) {
+        guard let index = occurrences.firstIndex(where: { $0.id == cardID }),
+              let definition = definitions.first(where: {
+                  $0.id == occurrences[index].definitionID
+              }) else { return }
+        var occurrence = occurrences[index]
+
+        let trimmedText = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        // An empty name cannot be shown, so it falls back to the
+        // definition name (the editor also blocks saving it).
+        let newText = trimmedText.isEmpty ? definition.text : trimmedText
+        occurrence.overrideText = newText == definition.text ? nil : newText
+
+        let newTag = tag.trimmingCharacters(in: .whitespacesAndNewlines)
+        occurrence.overrideTag = newTag == definition.tag ? nil : newTag
+
+        let newHour = min(max(hour, 0), 23)
+        let newMinute = min(max(minute, 0), 59)
+        if hasStartTime == definition.hasStartTimeValue,
+           newHour == definition.hour, newMinute == definition.minute {
+            occurrence.overrideHasStartTime = nil
+            occurrence.overrideHour = nil
+            occurrence.overrideMinute = nil
+        } else {
+            occurrence.overrideHasStartTime = hasStartTime
+            occurrence.overrideHour = newHour
+            occurrence.overrideMinute = newMinute
+        }
+
+        let newEstimate = estimateMinutes.map { min(max($0, 0), 1440) }
+        if newEstimate == definition.estimateMinutes {
+            occurrence.overrideEstimateSet = nil
+            occurrence.overrideEstimateMinutes = nil
+        } else {
+            occurrence.overrideEstimateSet = true
+            occurrence.overrideEstimateMinutes = newEstimate
+        }
+
+        let newDeadlineHour = deadlineKind == .time
+            ? min(max(deadlineHour ?? 23, 0), 23) : nil
+        let newDeadlineMinute = deadlineKind == .time
+            ? min(max(deadlineMinute ?? 59, 0), 59) : nil
+        let newAutoExpire = deadlineKind == .none ? false : autoExpire
+        let definitionDeadlineHour = definition.deadlineKind == .time
+            ? min(max(definition.deadlineHour ?? 23, 0), 23) : nil
+        let definitionDeadlineMinute = definition.deadlineKind == .time
+            ? min(max(definition.deadlineMinute ?? 59, 0), 59) : nil
+        let definitionAutoExpire = definition.deadlineKind == .none
+            ? false : definition.autoExpires
+        if deadlineKind == definition.deadlineKind,
+           newDeadlineHour == definitionDeadlineHour,
+           newDeadlineMinute == definitionDeadlineMinute,
+           newAutoExpire == definitionAutoExpire {
+            occurrence.overrideDeadlineSet = nil
+            occurrence.overrideDeadlineKindRaw = nil
+            occurrence.overrideDeadlineHour = nil
+            occurrence.overrideDeadlineMinute = nil
+            occurrence.overrideAutoExpire = nil
+        } else {
+            occurrence.overrideDeadlineSet = true
+            occurrence.overrideDeadlineKindRaw = deadlineKind.rawValue
+            occurrence.overrideDeadlineHour = newDeadlineHour
+            occurrence.overrideDeadlineMinute = newDeadlineMinute
+            occurrence.overrideAutoExpire = newAutoExpire
+        }
+
+        let newMemo = memo.trimmingCharacters(in: .whitespacesAndNewlines)
+        let definitionMemo = definition.memo
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if newMemo == definitionMemo {
+            occurrence.overrideMemo = nil
+            occurrence.extraMemo = ""
+        } else if occurrence.overrideMemo == nil,
+                  newMemo == EffectiveTaskValues(
+                      definition: definition, occurrence: occurrence).memo {
+            // Unchanged definition memo plus extra memo: keep the
+            // extra memo as it is instead of freezing the joined
+            // text into an override.
+        } else {
+            occurrence.overrideMemo = newMemo
+            // The override memo replaces the whole memo, so the
+            // extra memo is cleared to avoid showing it twice.
+            occurrence.extraMemo = ""
+        }
+
+        occurrences[index] = occurrence
+        save()
+    }
+
+    /// 「繰り返し設定に戻す」: drops every override of one
+    /// occurrence, including its extra memo.
+    func clearOccurrenceOverrides(cardID: UUID) {
+        guard let index = occurrences.firstIndex(where: { $0.id == cardID })
+        else { return }
+        occurrences[index].clearOverrides()
+        occurrences[index].extraMemo = ""
+        save()
+    }
+
     private func updateOccurrence(id: UUID, _ change: (inout TaskOccurrence) -> Void) {
         guard let index = occurrences.firstIndex(where: { $0.id == id }) else { return }
         change(&occurrences[index])
@@ -2227,10 +2812,10 @@ private func taskScheduleText(for card: TaskCardData) -> String {
         let dayText = formatter.string(from: scheduledDay)
         parts.append(scheduledDay < logicalToday ? "\(dayText)分" : dayText)
     }
-    if card.definition.hasStartTimeValue {
-        parts.append(card.definition.timeText)
+    if card.effective.hasStartTime {
+        parts.append(card.effective.timeText)
     }
-    if let deadlineText = card.definition.deadlineText {
+    if let deadlineText = card.effective.deadlineText {
         parts.append(deadlineText)
     }
     return parts.joined(separator: " ")
@@ -2238,7 +2823,7 @@ private func taskScheduleText(for card: TaskCardData) -> String {
 
 func taskTimingText(for card: TaskCardData) -> String? {
     var parts: [String] = []
-    if let estimate = card.definition.estimateMinutes {
+    if let estimate = card.effective.estimateMinutes {
         parts.append("目安\(estimate)分")
     }
     if let lastActual = card.definition.lastActualSeconds {
@@ -2295,7 +2880,7 @@ struct TaskRow: View {
             }
             VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 5) {
-                    Text(card.definition.text)
+                    Text(card.effective.text)
                         .font(.body.weight(.semibold))
                         .foregroundStyle(palette.text)
                         .strikethrough(card.isCompleted)
@@ -2306,7 +2891,7 @@ struct TaskRow: View {
                         .fixedSize()
                 }
                 HStack(spacing: 6) {
-                    TagNamesText(tags: card.definition.tag.isEmpty ? [] : [card.definition.tag], tagColors: tagColors)
+                    TagNamesText(tags: card.effective.tag.isEmpty ? [] : [card.effective.tag], tagColors: tagColors)
                     Text(taskScheduleText(for: card))
                         .font(.caption)
                         .foregroundStyle(palette.secondary)
@@ -2333,7 +2918,7 @@ struct TaskRow: View {
                         .foregroundStyle(overdueIconColor ?? .teal)
                 }
                 .buttonStyle(.borderless)
-                .accessibilityLabel("\(card.definition.text)を開始")
+                .accessibilityLabel("\(card.effective.text)を開始")
             } else if card.isPending, card.occurrence.startedAt != nil {
                 if let onPause {
                     Button { onPause() } label: {
@@ -2342,7 +2927,7 @@ struct TaskRow: View {
                             .foregroundStyle(overdueIconColor ?? .orange)
                     }
                     .buttonStyle(.borderless)
-                    .accessibilityLabel("\(card.definition.text)を一時停止")
+                    .accessibilityLabel("\(card.effective.text)を一時停止")
                 }
                 if let onComplete {
                     Button { onComplete() } label: {
@@ -2351,7 +2936,7 @@ struct TaskRow: View {
                             .foregroundStyle(.green)
                     }
                     .buttonStyle(.borderless)
-                    .accessibilityLabel("\(card.definition.text)を完了")
+                    .accessibilityLabel("\(card.effective.text)を完了")
                 }
             }
             Image(systemName: "chevron.right")
@@ -2388,7 +2973,7 @@ struct TaskCard: View {
                             .foregroundStyle(overdueIconColor ?? .teal)
                     }
                     .buttonStyle(.borderless)
-                    .accessibilityLabel("\(card.definition.text)を開始")
+                    .accessibilityLabel("\(card.effective.text)を開始")
                 } else if card.isPending, card.occurrence.startedAt != nil {
                     if let onPause {
                         Button { onPause() } label: {
@@ -2396,7 +2981,7 @@ struct TaskCard: View {
                                 .foregroundStyle(overdueIconColor ?? .orange)
                         }
                         .buttonStyle(.borderless)
-                        .accessibilityLabel("\(card.definition.text)を一時停止")
+                        .accessibilityLabel("\(card.effective.text)を一時停止")
                     }
                     if let onComplete {
                         Button { onComplete() } label: {
@@ -2404,7 +2989,7 @@ struct TaskCard: View {
                                 .foregroundStyle(.green)
                         }
                         .buttonStyle(.borderless)
-                        .accessibilityLabel("\(card.definition.text)を完了")
+                        .accessibilityLabel("\(card.effective.text)を完了")
                     }
                 }
                 TaskStatusMark(card: card)
@@ -2417,14 +3002,14 @@ struct TaskCard: View {
                 TaskPhotoView(fileName: card.definition.photoFileName,
                               width: nil, height: 84, cornerRadius: 12)
             }
-            Text(card.definition.text)
+            Text(card.effective.text)
                 .font(.headline)
                 .foregroundStyle(palette.text)
                 .strikethrough(card.isCompleted)
                 .multilineTextAlignment(.leading)
                 .lineLimit(3)
             Spacer(minLength: 0)
-            TagNamesText(tags: card.definition.tag.isEmpty ? [] : [card.definition.tag], tagColors: tagColors)
+            TagNamesText(tags: card.effective.tag.isEmpty ? [] : [card.effective.tag], tagColors: tagColors)
             if !card.displayMemo.isEmpty {
                 Text(card.displayMemo)
                     .font(.caption)
@@ -3211,66 +3796,134 @@ struct TaskDefinitionEditView: View {
 
 // MARK: - Occurrence edit view
 
+/// 「今回分を編集」: edits only this occurrence. Saving stores the
+/// items that differ from the definition as overrides on the
+/// occurrence; the repeat settings themselves are edited from
+/// 「繰り返し設定を編集」. One-off tasks use the same screen and
+/// the same override saving, so their definition is not written
+/// directly from here either.
 struct TaskOccurrenceEditView: View {
     @Environment(\.dismiss) private var dismiss
 
     let card: TaskCardData
+    /// Kept for call-site compatibility; saving goes through
+    /// `onSaveEdit` now.
     let onSaveMemo: (String) -> Void
-    /// Saves the definition itself; used by the start-time
-    /// fields below for one-off tasks.
+    /// Kept for call-site compatibility; no longer used here.
     var onSaveDefinition: ((TaskDefinition) -> Void)? = nil
     var onPause: (() -> Void)? = nil
     var onPostpone: (() -> Void)? = nil
     let onEditDefinition: () -> Void
+    /// Existing task tags offered in the tag picker.
+    var taskTags: [String] = []
+    /// (text, tag, hasStartTime, hour, minute, estimateMinutes,
+    /// deadlineKind, deadlineHour, deadlineMinute, autoExpire, memo)
+    var onSaveEdit: ((String, String, Bool, Int, Int, Int?,
+                      TaskDeadlineKind, Int?, Int?, Bool, String) -> Void)? = nil
+    /// 「繰り返し設定に戻す」: clears this occurrence's overrides.
+    var onResetOverrides: (() -> Void)? = nil
 
-    @State private var extraMemo: String
+    @State private var text: String
+    @State private var selectedTag: String
     @State private var hasStartTime: Bool
     @State private var startTime: Date
+    @State private var hasEstimate: Bool
+    @State private var estimateText: String
+    @State private var deadlineKind: TaskDeadlineKind
+    @State private var deadlineTime: Date
+    @State private var autoExpire: Bool
+    @State private var memo: String
 
     init(card: TaskCardData,
          onSaveMemo: @escaping (String) -> Void,
          onSaveDefinition: ((TaskDefinition) -> Void)? = nil,
          onPause: (() -> Void)? = nil,
          onPostpone: (() -> Void)? = nil,
-         onEditDefinition: @escaping () -> Void) {
+         onEditDefinition: @escaping () -> Void,
+         taskTags: [String] = [],
+         onSaveEdit: ((String, String, Bool, Int, Int, Int?,
+                       TaskDeadlineKind, Int?, Int?, Bool, String) -> Void)? = nil,
+         onResetOverrides: (() -> Void)? = nil) {
         self.card = card
         self.onSaveMemo = onSaveMemo
         self.onSaveDefinition = onSaveDefinition
         self.onPause = onPause
         self.onPostpone = onPostpone
         self.onEditDefinition = onEditDefinition
-        _extraMemo = State(initialValue: card.occurrence.extraMemo)
-        _hasStartTime = State(
-            initialValue: card.definition.hasStartTimeValue)
-        _startTime = State(initialValue: Calendar.current.date(
-            bySettingHour: card.definition.hour,
-            minute: card.definition.minute,
+        self.taskTags = taskTags
+        self.onSaveEdit = onSaveEdit
+        self.onResetOverrides = onResetOverrides
+        // Every field starts from this occurrence's effective
+        // values, so an already-overridden occurrence reopens
+        // showing its own values.
+        let effective = card.effective
+        let calendar = Calendar.current
+        _text = State(initialValue: effective.text)
+        _selectedTag = State(initialValue: effective.tag)
+        _hasStartTime = State(initialValue: effective.hasStartTime)
+        _startTime = State(initialValue: calendar.date(
+            bySettingHour: effective.hour,
+            minute: effective.minute,
             second: 0,
             of: Date()) ?? Date())
+        _hasEstimate = State(initialValue: effective.estimateMinutes != nil)
+        _estimateText = State(initialValue: String(effective.estimateMinutes ?? 10))
+        _deadlineKind = State(initialValue: effective.deadlineKind)
+        _deadlineTime = State(initialValue: calendar.date(
+            bySettingHour: effective.deadlineHour ?? 23,
+            minute: effective.deadlineMinute ?? 59,
+            second: 0,
+            of: Date()) ?? Date())
+        _autoExpire = State(initialValue: effective.autoExpires)
+        _memo = State(initialValue: effective.memo)
     }
 
-    /// One-off tasks change their start time right here instead
-    /// of through the repeat settings; a repeating task's time
-    /// belongs to every occurrence, so it stays in the editor
-    /// reached from 繰り返し設定を開く.
-    private var isOneOff: Bool {
-        card.definition.repeatKind == .once
+    /// Task tags for the picker, keeping the current tag selectable
+    /// even when the caller did not pass it.
+    private var tagOptions: [String] {
+        var options: [String] = []
+        for tag in taskTags + [card.effective.tag] {
+            let name = tag.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !name.isEmpty, !options.contains(name) { options.append(name) }
+        }
+        return options
+    }
+
+    private var validationMessage: String? {
+        if text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return "名前を入力してください。"
+        }
+        if hasEstimate {
+            guard let estimate = Int(estimateText
+                    .trimmingCharacters(in: .whitespacesAndNewlines)),
+                  (0...1440).contains(estimate) else {
+                return "目安時間は0分から1440分で入力してください。"
+            }
+        }
+        return nil
     }
 
     private func saveAll() {
-        onSaveMemo(extraMemo.trimmingCharacters(
-            in: .whitespacesAndNewlines))
-        if isOneOff, let onSaveDefinition {
-            var updated = card.definition
-            let parts = Calendar.current.dateComponents(
-                [.hour, .minute], from: startTime)
-            updated.hasStartTime = hasStartTime
-            updated.hour = parts.hour ?? updated.hour
-            updated.minute = parts.minute ?? updated.minute
-            if updated != card.definition {
-                onSaveDefinition(updated)
-            }
-        }
+        guard validationMessage == nil else { return }
+        let calendar = Calendar.current
+        let startParts = calendar.dateComponents([.hour, .minute], from: startTime)
+        let deadlineParts = calendar.dateComponents(
+            [.hour, .minute], from: deadlineTime)
+        onSaveEdit?(
+            text.trimmingCharacters(in: .whitespacesAndNewlines),
+            selectedTag,
+            hasStartTime,
+            startParts.hour ?? card.effective.hour,
+            startParts.minute ?? card.effective.minute,
+            hasEstimate
+                ? Int(estimateText.trimmingCharacters(in: .whitespacesAndNewlines))
+                : nil,
+            deadlineKind,
+            deadlineKind == .time ? deadlineParts.hour : nil,
+            deadlineKind == .time ? deadlineParts.minute : nil,
+            deadlineKind == .none ? false : autoExpire,
+            memo
+        )
     }
 
     var body: some View {
@@ -3284,41 +3937,70 @@ struct TaskOccurrenceEditView: View {
                     }
                 }
                 Section {
-                    Text(card.definition.text)
-                        .font(.body.weight(.semibold))
-                    HStack(spacing: 6) {
-                        TagNamesText(tags: card.definition.tag.isEmpty ? [] : [card.definition.tag], tagColors: [:])
-                        Text(taskScheduleText(for: card))
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                    if let estimate = card.definition.estimateMinutes {
-                        LabeledContent("目安時間", value: "\(estimate)分")
+                    TextField("名前", text: $text)
+                    Picker("タグ", selection: $selectedTag) {
+                        Text("タグなし").tag("")
+                        ForEach(tagOptions, id: \.self) { tag in
+                            Text(tag).tag(tag)
+                        }
                     }
                     if let lastActual = card.definition.lastActualSeconds {
-                        LabeledContent("前回の実際時間", value: actualDurationText(lastActual))
+                        LabeledContent("前回の実際時間",
+                                       value: actualDurationText(lastActual))
                     }
                     if let startedAt = card.occurrence.startedAt, card.isPending {
-                        LabeledContent("開始", value: startedAt.formatted(.dateTime.hour(.twoDigits(amPM: .omitted)).minute(.twoDigits)))
+                        LabeledContent(
+                            "開始",
+                            value: startedAt.formatted(
+                                .dateTime.hour(.twoDigits(amPM: .omitted))
+                                    .minute(.twoDigits)))
                     }
-                    if !card.definition.memo.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                        LabeledContent("メモ") {
-                            Text(card.definition.memo)
+                }
+                Section {
+                    Toggle("開始時間を設定", isOn: $hasStartTime)
+                    if hasStartTime {
+                        DatePicker("開始時刻", selection: $startTime,
+                                   displayedComponents: .hourAndMinute)
+                    }
+                    Picker("期限", selection: $deadlineKind) {
+                        ForEach(TaskDeadlineKind.allCases) { kind in
+                            Text(kind.label).tag(kind)
+                        }
+                    }
+                    if deadlineKind == .time {
+                        DatePicker("期限の時刻", selection: $deadlineTime,
+                                   displayedComponents: .hourAndMinute)
+                    }
+                    if deadlineKind != .none {
+                        Toggle("期限を過ぎたら自動で終了", isOn: $autoExpire)
+                        if autoExpire {
+                            Text("過ぎたら「期限切れ」で終わります。開始中でも終わります。")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    Toggle("目安時間を設定", isOn: $hasEstimate)
+                    if hasEstimate {
+                        HStack {
+                            Text("目安時間")
+                            Spacer()
+                            TextField("分", text: $estimateText)
+                                .keyboardType(.numberPad)
                                 .multilineTextAlignment(.trailing)
+                                .frame(width: 80)
+                            Text("分").foregroundStyle(.secondary)
                         }
                     }
                 }
-                Section("今回分の追記メモ") {
-                    TextEditor(text: $extraMemo)
+                Section("メモ") {
+                    TextEditor(text: $memo)
                         .frame(minHeight: 80)
                 }
-                if isOneOff {
+                if let validationMessage {
                     Section {
-                        Toggle("開始時間を設定", isOn: $hasStartTime)
-                        if hasStartTime {
-                            DatePicker("開始時刻", selection: $startTime,
-                                       displayedComponents: .hourAndMinute)
-                        }
+                        Text(validationMessage)
+                            .font(.caption)
+                            .foregroundStyle(.red)
                     }
                 }
                 if card.isPending, card.occurrence.startedAt != nil, let onPause {
@@ -3351,15 +4033,21 @@ struct TaskOccurrenceEditView: View {
                             onEditDefinition()
                         }
                     } label: {
-                        if isOneOff {
-                            Label("編集を開く", systemImage: "pencil")
-                        } else {
-                            Label("繰り返し設定を開く", systemImage: "repeat")
+                        Label("繰り返し設定を編集", systemImage: "repeat")
+                    }
+                    .disabled(validationMessage != nil)
+                    if card.occurrence.hasOverrides {
+                        Button {
+                            onResetOverrides?()
+                            dismiss()
+                        } label: {
+                            Label("繰り返し設定に戻す",
+                                  systemImage: "arrow.uturn.backward")
                         }
                     }
                 }
             }
-            .navigationTitle("タスク")
+            .navigationTitle("今回分を編集")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
@@ -3370,6 +4058,7 @@ struct TaskOccurrenceEditView: View {
                         saveAll()
                         dismiss()
                     }
+                    .disabled(validationMessage != nil)
                 }
             }
         }

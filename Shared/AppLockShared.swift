@@ -77,6 +77,57 @@ struct AppLockConfig: Codable, Equatable {
     }
 }
 
+// In an extension so the memberwise initializer stays available;
+// `encode(to:)` remains synthesized.
+extension AppLockConfig {
+    /// Tolerant decoding: a missing or mistyped field falls back
+    /// to that field's initial value only (the lock-off
+    /// defaults), so one broken field does not lose the rest.
+    /// The main app records the fallback through the shared
+    /// tolerant helpers; the widget / Watch / share extension
+    /// targets do not all include those helpers (the share
+    /// extension compiles this file on its own), so they decode
+    /// the same defaults by hand without recording.
+    init(from decoder: Decoder) throws {
+        enum CodingKeys: String, CodingKey {
+            case enabled, delayMinutes, widgetDisplay
+            case notificationDisplay, watchHideTitles
+        }
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        #if MAIN_APP
+        _ = decoder.decodeIssues
+        enabled = container.tolerant(
+            Bool.self, forKey: .enabled,
+            default: false, label: "Face IDロックの有効状態")
+        delayMinutes = container.tolerant(
+            Int.self, forKey: .delayMinutes,
+            default: 0, label: "Face IDロックの再ロックまでの時間")
+        widgetDisplay = container.tolerant(
+            AppLockWidgetDisplay.self, forKey: .widgetDisplay,
+            default: .show, label: "Face IDロック中のウィジェット表示")
+        notificationDisplay = container.tolerant(
+            AppLockNotificationDisplay.self,
+            forKey: .notificationDisplay,
+            default: .show, label: "Face IDロック中の通知表示")
+        watchHideTitles = container.tolerant(
+            Bool.self, forKey: .watchHideTitles,
+            default: false, label: "Face IDロック中のWatch表示")
+        #else
+        enabled = (try? container.decodeIfPresent(
+            Bool.self, forKey: .enabled)) ?? false
+        delayMinutes = (try? container.decodeIfPresent(
+            Int.self, forKey: .delayMinutes)) ?? 0
+        widgetDisplay = (try? container.decodeIfPresent(
+            AppLockWidgetDisplay.self, forKey: .widgetDisplay)) ?? .show
+        notificationDisplay = (try? container.decodeIfPresent(
+            AppLockNotificationDisplay.self,
+            forKey: .notificationDisplay)) ?? .show
+        watchHideTitles = (try? container.decodeIfPresent(
+            Bool.self, forKey: .watchHideTitles)) ?? false
+        #endif
+    }
+}
+
 #if os(iOS)
 /// Storage and authentication for Face ID lock on iPhone.
 ///

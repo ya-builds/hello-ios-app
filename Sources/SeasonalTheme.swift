@@ -40,6 +40,56 @@ struct PointsBackupState: Codable, Equatable {
     var unlockPriceVersion: Int?
 }
 
+// In an extension so the memberwise initializer stays available;
+// `encode(to:)` remains synthesized.
+extension PointsBackupState {
+    /// Tolerant decoding: a missing or mistyped field falls back
+    /// to that field's initial value only. The theme fallbacks
+    /// match the fresh-install state in `RewardPointsStore`:
+    /// automatic mode with the current season as both the
+    /// selected and the initial free theme. `unlockPriceVersion`
+    /// stays nil when absent, which is how the legacy-unlock
+    /// migration knows to run, so its absence is not recorded.
+    init(from decoder: Decoder) throws {
+        _ = decoder.decodeIssues
+        enum CodingKeys: String, CodingKey {
+            case balance, unlockedIDs, awardedKeys, activatedAt
+            case themeMode, selectedThemeID, initialFreeThemeID
+            case specialBackgroundID, unlockPriceVersion
+        }
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        balance = container.tolerant(
+            Int.self, forKey: .balance,
+            default: 0, label: "ポイント残高")
+        unlockedIDs = container.tolerantArray(
+            String.self, forKey: .unlockedIDs,
+            label: "ポイントで解放したもの")
+        awardedKeys = container.tolerantArray(
+            String.self, forKey: .awardedKeys,
+            label: "ポイント付与済みの記録")
+        activatedAt = container.tolerant(
+            Date.self, forKey: .activatedAt,
+            default: Date(), label: "ポイント開始日時")
+        themeMode = container.tolerant(
+            String.self, forKey: .themeMode,
+            default: "auto", label: "テーマの切り替え方法")
+        selectedThemeID = container.tolerant(
+            String.self, forKey: .selectedThemeID,
+            default: SeasonalThemeCatalog.seasonID(for: Date()),
+            label: "選択中のテーマ")
+        initialFreeThemeID = container.tolerant(
+            String.self, forKey: .initialFreeThemeID,
+            default: SeasonalThemeCatalog.seasonID(for: Date()),
+            label: "最初に使えるテーマ")
+        specialBackgroundID = container.tolerant(
+            String.self, forKey: .specialBackgroundID,
+            default: "standard", label: "特別背景")
+        unlockPriceVersion = container.tolerantOptional(
+            Int.self, forKey: .unlockPriceVersion,
+            label: "解放価格の版")
+    }
+}
+
 /// Spendable points, kept separate from stamps. Stamps keep working
 /// exactly as before; points are an additional way to unlock things
 /// in the order the user wants. The balance starts at 0 and is never

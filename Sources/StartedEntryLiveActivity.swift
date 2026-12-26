@@ -132,15 +132,15 @@ enum StartedEntryLiveActivityActionHandler {
             .map { card in
                 RemainingLiveActivityTask(
                     id: "task-\(card.id.uuidString)",
-                    title: card.definition.text,
-                    tag: card.definition.tag,
-                    memo: card.displayMemo,
-                    estimateMinutes: card.definition.estimateMinutes,
+                    title: card.effective.text,
+                    tag: card.effective.tag,
+                    memo: card.effective.memo,
+                    estimateMinutes: card.effective.estimateMinutes,
                     startedAt: nil,
-                    scheduledStartAt: card.definition.scheduledStartDate(
+                    scheduledStartAt: card.effective.scheduledStartDate(
                         effectiveDay: card.occurrence.effectiveDay,
                         boundary: boundary),
-                    deadlineAt: card.definition.deadlineDate(
+                    deadlineAt: card.effective.deadlineDate(
                         effectiveDay: card.occurrence.effectiveDay,
                         boundary: boundary)
                 )
@@ -199,11 +199,11 @@ enum StartedEntryLiveActivityActionHandler {
                 StartedEntryLiveActivityItem(
                     entryID: "task-\(card.id.uuidString)",
                     kind: "task",
-                    title: card.definition.text,
-                    memo: card.displayMemo,
-                    tag: card.definition.tag,
+                    title: card.effective.text,
+                    memo: card.effective.memo,
+                    tag: card.effective.tag,
                     startedAt: card.occurrence.startedAt ?? Date(),
-                    estimateMinutes: card.definition.estimateMinutes
+                    estimateMinutes: card.effective.estimateMinutes
                 )
             }
         let siteItems = linkStore.items

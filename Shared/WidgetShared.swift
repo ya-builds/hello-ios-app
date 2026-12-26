@@ -362,6 +362,57 @@ struct PhoneWidgetDefaults: Codable, Equatable {
     var liveActivityPhoto: SurfacePhotoSettings? = nil
 }
 
+// In an extension so the memberwise initializer stays available;
+// `encode(to:)` remains synthesized.
+extension PhoneWidgetDefaults {
+    /// Tolerant decoding: a missing or mistyped field falls back
+    /// to that field's initial value only. The optional fields
+    /// are legitimately absent in older snapshots/backups, so
+    /// their absence is not recorded.
+    init(from decoder: Decoder) throws {
+        _ = decoder.decodeIssues
+        enum CodingKeys: String, CodingKey {
+            case tag, scope, includeOptional, background
+            case showCharacter, showRowBackground
+            case homeActionMode, lockActionMode
+            case widgetPhoto, liveActivityPhoto
+        }
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        tag = container.tolerant(
+            String.self, forKey: .tag,
+            default: "すべて", label: "ウィジェットのタグ")
+        scope = container.tolerant(
+            String.self, forKey: .scope,
+            default: "all", label: "ウィジェットの表示範囲")
+        includeOptional = container.tolerant(
+            Bool.self, forKey: .includeOptional,
+            default: true, label: "ウィジェットの任意サイト表示")
+        background = container.tolerant(
+            String.self, forKey: .background,
+            default: "seasonal", label: "ウィジェットの背景")
+        showCharacter = container.tolerant(
+            Bool.self, forKey: .showCharacter,
+            default: true, label: "ウィジェットのキャラクター表示")
+        showRowBackground = container.tolerantOptional(
+            Bool.self, forKey: .showRowBackground,
+            label: "ウィジェットの行の背景表示")
+        homeActionMode = container.tolerant(
+            String.self, forKey: .homeActionMode,
+            default: "immediate",
+            label: "ウィジェットのホーム画面の操作")
+        lockActionMode = container.tolerant(
+            String.self, forKey: .lockActionMode,
+            default: "displayOnly",
+            label: "ウィジェットのロック画面の操作")
+        widgetPhoto = container.tolerantOptional(
+            SurfacePhotoSettings.self, forKey: .widgetPhoto,
+            label: "ウィジェットの背景写真")
+        liveActivityPhoto = container.tolerantOptional(
+            SurfacePhotoSettings.self, forKey: .liveActivityPhoto,
+            label: "Live Activityの背景写真")
+    }
+}
+
 /// Background-photo placement for one surface. Widget and Live
 /// Activity photos are deliberately separate because their aspect
 /// ratios differ; each keeps its own crop/position.
@@ -384,6 +435,38 @@ struct SurfacePhotoSettings: Codable, Equatable, Hashable {
             offsetY: min(max(offsetY, -1), 1),
             version: version
         )
+    }
+}
+
+// In an extension so the memberwise initializer stays available;
+// `encode(to:)` remains synthesized.
+extension SurfacePhotoSettings {
+    /// Tolerant decoding: a missing or mistyped field falls back
+    /// to that field's initial value only.
+    init(from decoder: Decoder) throws {
+        _ = decoder.decodeIssues
+        enum CodingKeys: String, CodingKey {
+            case enabled, mode, scale, offsetX, offsetY, version
+        }
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        enabled = container.tolerant(
+            Bool.self, forKey: .enabled,
+            default: false, label: "背景写真の有効状態")
+        mode = container.tolerant(
+            String.self, forKey: .mode,
+            default: "fill", label: "背景写真の表示方法")
+        scale = container.tolerant(
+            Double.self, forKey: .scale,
+            default: 1, label: "背景写真の拡大率")
+        offsetX = container.tolerant(
+            Double.self, forKey: .offsetX,
+            default: 0, label: "背景写真の横位置")
+        offsetY = container.tolerant(
+            Double.self, forKey: .offsetY,
+            default: 0, label: "背景写真の縦位置")
+        version = container.tolerant(
+            Int.self, forKey: .version,
+            default: 0, label: "背景写真の版")
     }
 }
 

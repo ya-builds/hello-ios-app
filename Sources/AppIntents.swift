@@ -79,9 +79,9 @@ private enum PocketLinkIntentData {
             return taskStore.targetCards()
                 .filter { card in
                     card.isPending
-                        && (tags.contains("すべて") || tags.contains(card.definition.tag))
+                        && (tags.contains("すべて") || tags.contains(card.effective.tag))
                 }
-                .map(\.definition.text)
+                .map(\.effective.text)
         }
         return siteTitles + taskTitles
     }

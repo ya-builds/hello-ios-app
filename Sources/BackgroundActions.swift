@@ -665,7 +665,8 @@ enum BackgroundDayRecordSaver {
                   let definition = definitionsByID[occurrence.definitionID]
             else { return false }
             return badgeTags.contains("すべて")
-                || badgeTags.contains(definition.tag)
+                || badgeTags.contains(EffectiveTaskValues(
+                    definition: definition, occurrence: occurrence).tag)
         }
         let existing = records[key]
         let record = DayRecord(
@@ -751,7 +752,7 @@ enum BackgroundWatchPublisher {
         }
         let taskPool = taskStore.visibleCards().filter { card in
             !todayOnly || badgeTags.contains("すべて")
-                || badgeTags.contains(card.definition.tag)
+                || badgeTags.contains(card.effective.tag)
         }
         let boundary = DayBoundary(minutes: taskStore.dayBoundaryMinutes)
         let logicalToday = boundary.logicalDate(for: Date())
@@ -760,17 +761,17 @@ enum BackgroundWatchPublisher {
                 entry: WatchEntry(
                     id: "task-\(card.id.uuidString)",
                     kind: "task",
-                    title: card.definition.text,
-                    memo: card.displayMemo,
-                    tag: card.definition.tag,
+                    title: card.effective.text,
+                    memo: card.effective.memo,
+                    tag: card.effective.tag,
                     startedAt: card.occurrence.startedAt,
-                    estimateMinutes: card.definition.estimateMinutes,
-                    startTimeText: card.definition.hasStartTimeValue
-                        ? card.definition.timeText : nil),
-                scheduledStartAt: card.definition.scheduledStartDate(
+                    estimateMinutes: card.effective.estimateMinutes,
+                    startTimeText: card.effective.hasStartTime
+                        ? card.effective.timeText : nil),
+                scheduledStartAt: card.effective.scheduledStartDate(
                     effectiveDay: card.occurrence.effectiveDay,
                     boundary: boundary),
-                deadlineAt: card.definition.deadlineDate(
+                deadlineAt: card.effective.deadlineDate(
                     effectiveDay: card.occurrence.effectiveDay,
                     boundary: boundary),
                 isCandidate: card.occurrence.startedAt == nil)
@@ -1026,7 +1027,7 @@ enum BackgroundHomeUpdater {
         }.count
         let taskCount = badgeCountMode == "none" ? 0 : taskStore.targetCards().filter {
             $0.isPending
-                && (todayTags.contains("すべて") || todayTags.contains($0.definition.tag))
+                && (todayTags.contains("すべて") || todayTags.contains($0.effective.tag))
         }.count
         try? await UNUserNotificationCenter.current()
             .setBadgeCount(siteCount + taskCount)
@@ -1043,7 +1044,7 @@ enum BackgroundHomeUpdater {
                 }.map { "site-\($0.id.uuidString)" }
                 + taskStore.targetCards().filter {
                     $0.isPending
-                        && (todayTags.contains("すべて") || todayTags.contains($0.definition.tag))
+                        && (todayTags.contains("すべて") || todayTags.contains($0.effective.tag))
                 }.map { "task-\($0.id.uuidString)" }
         )
         SharedDataMirror.mirrorFromStandardDefaults()
@@ -1163,21 +1164,21 @@ enum BackgroundHomeUpdater {
                 for card in taskStore.visibleCards().filter(\.isPending) {
                     entries.append(PhoneWidgetEntry(
                         id: "task-\(card.id.uuidString)", kind: "task",
-                        title: card.definition.text, memo: card.displayMemo,
-                        tags: [card.definition.tag], isOptional: false,
+                        title: card.effective.text, memo: card.effective.memo,
+                        tags: [card.effective.tag], isOptional: false,
                         isTodayTarget: badgeTags.contains("すべて")
-                            || badgeTags.contains(card.definition.tag),
+                            || badgeTags.contains(card.effective.tag),
                         isOptionalTodayScope: false, sortIndex: entries.count,
                         startedAt: card.occurrence.startedAt,
-                        estimateMinutes: card.definition.estimateMinutes,
-                        startTimeText: card.definition.hasStartTimeValue
-                            ? card.definition.timeText : nil))
+                        estimateMinutes: card.effective.estimateMinutes,
+                        startTimeText: card.effective.hasStartTime
+                            ? card.effective.timeText : nil))
                 }
             } else {
                 for card in taskStore.visibleCards().filter({ card in
                     guard card.isPending else { return false }
-                    if card.definition.autoExpires,
-                       let deadline = card.definition.deadlineDate(
+                    if card.effective.autoExpires,
+                       let deadline = card.effective.deadlineDate(
                            effectiveDay: card.occurrence.effectiveDay,
                            boundary: boundary),
                        deadline <= boundary.actualStart(ofLogicalDay: logicalDay) {
@@ -1187,15 +1188,15 @@ enum BackgroundHomeUpdater {
                 }) {
                     entries.append(PhoneWidgetEntry(
                         id: "task-\(card.id.uuidString)", kind: "task",
-                        title: card.definition.text, memo: card.displayMemo,
-                        tags: [card.definition.tag], isOptional: false,
+                        title: card.effective.text, memo: card.effective.memo,
+                        tags: [card.effective.tag], isOptional: false,
                         isTodayTarget: badgeTags.contains("すべて")
-                            || badgeTags.contains(card.definition.tag),
+                            || badgeTags.contains(card.effective.tag),
                         isOptionalTodayScope: false, sortIndex: entries.count,
                         startedAt: card.occurrence.startedAt,
-                        estimateMinutes: card.definition.estimateMinutes,
-                        startTimeText: card.definition.hasStartTimeValue
-                            ? card.definition.timeText : nil))
+                        estimateMinutes: card.effective.estimateMinutes,
+                        startTimeText: card.effective.hasStartTime
+                            ? card.effective.timeText : nil))
                 }
                 for occurrence in taskStore.occurrences
                 where occurrence.status == .pending
@@ -1205,17 +1206,19 @@ enum BackgroundHomeUpdater {
                     }) {
                     guard let definition = taskStore.definitions.first(
                         where: { $0.id == occurrence.definitionID }) else { continue }
+                    let effective = EffectiveTaskValues(
+                        definition: definition, occurrence: occurrence)
                     entries.append(PhoneWidgetEntry(
                         id: "task-\(occurrence.id.uuidString)", kind: "task",
-                        title: definition.text, memo: definition.memo,
-                        tags: [definition.tag], isOptional: false,
+                        title: effective.text, memo: effective.memo,
+                        tags: [effective.tag], isOptional: false,
                         isTodayTarget: badgeTags.contains("すべて")
-                            || badgeTags.contains(definition.tag),
+                            || badgeTags.contains(effective.tag),
                         isOptionalTodayScope: false, sortIndex: entries.count,
                         startedAt: occurrence.startedAt,
-                        estimateMinutes: definition.estimateMinutes,
-                        startTimeText: definition.hasStartTimeValue
-                            ? definition.timeText : nil))
+                        estimateMinutes: effective.estimateMinutes,
+                        startTimeText: effective.hasStartTime
+                            ? effective.timeText : nil))
                 }
                 for definition in taskStore.definitions where definition.generatesOccurrences
                     && TaskStore.isScheduled(definition, on: logicalDay) {
@@ -1225,17 +1228,19 @@ enum BackgroundHomeUpdater {
                     }
                     if let existing {
                         guard existing.status == .pending else { continue }
+                        let effective = EffectiveTaskValues(
+                            definition: definition, occurrence: existing)
                         entries.append(PhoneWidgetEntry(
                             id: "task-\(existing.id.uuidString)", kind: "task",
-                            title: definition.text, memo: definition.memo,
-                            tags: [definition.tag], isOptional: false,
+                            title: effective.text, memo: effective.memo,
+                            tags: [effective.tag], isOptional: false,
                             isTodayTarget: badgeTags.contains("すべて")
-                                || badgeTags.contains(definition.tag),
+                                || badgeTags.contains(effective.tag),
                             isOptionalTodayScope: false, sortIndex: entries.count,
                             startedAt: existing.startedAt,
-                            estimateMinutes: definition.estimateMinutes,
-                            startTimeText: definition.hasStartTimeValue
-                                ? definition.timeText : nil))
+                            estimateMinutes: effective.estimateMinutes,
+                            startTimeText: effective.hasStartTime
+                                ? effective.timeText : nil))
                     } else if (definition.skippedScheduledDays ?? []).contains(where: {
                                   Calendar.current.startOfDay(for: $0) == logicalDay
                               }) {

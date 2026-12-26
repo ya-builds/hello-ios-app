@@ -48,6 +48,53 @@ struct UpdateParameters: Codable, Equatable {
     }
 }
 
+// In an extension so the memberwise initializer stays available;
+// `encode(to:)` remains synthesized.
+extension UpdateParameters {
+    /// Tolerant decoding: a missing or mistyped field falls back
+    /// to that field's initial value only. Standalone decoding
+    /// uses the screen defaults; `TimeoutSettings` decodes its
+    /// screen and batch values with each mode's own defaults.
+    init(from decoder: Decoder) throws {
+        _ = decoder.decodeIssues
+        enum CodingKeys: String, CodingKey {
+            case updateCheckSeconds, nextEpisodeSeconds
+            case prefetchSeconds, parallelCount, overallSeconds
+            case domainLeaseSeconds, weatherSeconds
+        }
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let defaults = UpdateParameters.screenDefaults
+        updateCheckSeconds = container.tolerant(
+            Int.self, forKey: .updateCheckSeconds,
+            default: defaults.updateCheckSeconds,
+            label: "タイムアウトの更新確認")
+        nextEpisodeSeconds = container.tolerant(
+            Int.self, forKey: .nextEpisodeSeconds,
+            default: defaults.nextEpisodeSeconds,
+            label: "タイムアウトの次話確認")
+        prefetchSeconds = container.tolerant(
+            Int.self, forKey: .prefetchSeconds,
+            default: defaults.prefetchSeconds,
+            label: "タイムアウトの先取り")
+        parallelCount = container.tolerant(
+            Int.self, forKey: .parallelCount,
+            default: defaults.parallelCount,
+            label: "タイムアウトの並列数")
+        overallSeconds = container.tolerant(
+            Int.self, forKey: .overallSeconds,
+            default: defaults.overallSeconds,
+            label: "タイムアウトの更新全体の制限")
+        domainLeaseSeconds = container.tolerant(
+            Int.self, forKey: .domainLeaseSeconds,
+            default: defaults.domainLeaseSeconds,
+            label: "タイムアウトのドメイン枠の期限")
+        weatherSeconds = container.tolerant(
+            Int.self, forKey: .weatherSeconds,
+            default: defaults.weatherSeconds,
+            label: "タイムアウトの天気の取得")
+    }
+}
+
 /// Screen and batch parameters side by side, as shown in the
 /// settings table.
 struct TimeoutSettings: Codable, Equatable {
@@ -60,6 +107,84 @@ struct TimeoutSettings: Codable, Equatable {
 
     func parameters(for mode: UpdateMode) -> UpdateParameters {
         (mode == .screen ? screen : batch).normalized
+    }
+}
+
+// In an extension so the memberwise initializer stays available;
+// `encode(to:)` remains synthesized.
+extension TimeoutSettings {
+    /// Tolerant decoding: a missing or mistyped field falls back
+    /// to that field's initial value only, using each mode's own
+    /// defaults (the screen and batch values differ), so a
+    /// partly broken batch object does not inherit screen
+    /// values. A missing, null or non-object mode value falls
+    /// back to that mode's whole defaults.
+    init(from decoder: Decoder) throws {
+        _ = decoder.decodeIssues
+        enum CodingKeys: String, CodingKey {
+            case screen, batch
+        }
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+
+        func parameters(
+            forKey key: CodingKeys,
+            defaults: UpdateParameters,
+            label: String
+        ) -> UpdateParameters {
+            enum ParameterKeys: String, CodingKey {
+                case updateCheckSeconds, nextEpisodeSeconds
+                case prefetchSeconds, parallelCount, overallSeconds
+                case domainLeaseSeconds, weatherSeconds
+            }
+            guard container.contains(key),
+                  (try? container.decodeNil(forKey: key)) != true,
+                  let nested = try? container.nestedContainer(
+                      keyedBy: ParameterKeys.self, forKey: key)
+            else {
+                // Missing records as missing; null / non-object
+                // records as unreadable. Either way the whole
+                // mode falls back to its defaults.
+                return container.tolerant(
+                    UpdateParameters.self, forKey: key,
+                    default: defaults, label: label)
+            }
+            return UpdateParameters(
+                updateCheckSeconds: nested.tolerant(
+                    Int.self, forKey: .updateCheckSeconds,
+                    default: defaults.updateCheckSeconds,
+                    label: "\(label)の更新確認"),
+                nextEpisodeSeconds: nested.tolerant(
+                    Int.self, forKey: .nextEpisodeSeconds,
+                    default: defaults.nextEpisodeSeconds,
+                    label: "\(label)の次話確認"),
+                prefetchSeconds: nested.tolerant(
+                    Int.self, forKey: .prefetchSeconds,
+                    default: defaults.prefetchSeconds,
+                    label: "\(label)の先取り"),
+                parallelCount: nested.tolerant(
+                    Int.self, forKey: .parallelCount,
+                    default: defaults.parallelCount,
+                    label: "\(label)の並列数"),
+                overallSeconds: nested.tolerant(
+                    Int.self, forKey: .overallSeconds,
+                    default: defaults.overallSeconds,
+                    label: "\(label)の更新全体の制限"),
+                domainLeaseSeconds: nested.tolerant(
+                    Int.self, forKey: .domainLeaseSeconds,
+                    default: defaults.domainLeaseSeconds,
+                    label: "\(label)のドメイン枠の期限"),
+                weatherSeconds: nested.tolerant(
+                    Int.self, forKey: .weatherSeconds,
+                    default: defaults.weatherSeconds,
+                    label: "\(label)の天気の取得"))
+        }
+
+        screen = parameters(
+            forKey: .screen, defaults: .screenDefaults,
+            label: "タイムアウト（画面）")
+        batch = parameters(
+            forKey: .batch, defaults: .batchDefaults,
+            label: "タイムアウト（バッチ）")
     }
 }
 
