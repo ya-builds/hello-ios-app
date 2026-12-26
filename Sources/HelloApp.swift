@@ -134,10 +134,8 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
             return
         }
         if let name = response.notification.request.content.userInfo["shortcutName"] as? String,
-           !name.isEmpty,
-           let encoded = name.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
-           let url = URL(string: "shortcuts://run-shortcut?name=\(encoded)") {
-            await UIApplication.shared.open(url)
+           !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            TaskShortcutLauncher.run(name)
             return
         }
         UserDefaults.standard.set(true, forKey: "pocketLink.pendingOpenSettings")

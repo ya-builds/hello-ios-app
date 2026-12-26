@@ -720,7 +720,7 @@ enum BackgroundWatchPublisher {
         let remainingSites = sitePool.filter {
             !$0.isDoneToday && !$0.isSkippedToday
         }
-        let sortMode = defaults.string(forKey: "pocketLink.sortMode") ?? "manual"
+        let sortMode = defaults.string(forKey: "pocketLink.sortMode") ?? "near"
         let sortedSites: [LinkItem]
         switch sortMode {
         case "recent":
@@ -1119,7 +1119,7 @@ enum BackgroundHomeUpdater {
         let boundary = DayBoundary(minutes: taskStore.dayBoundaryMinutes)
         let logicalToday = boundary.logicalDate(for: Date())
         let calendar = Calendar.current
-        let sortMode = string("pocketLink.sortMode", "manual")
+        let sortMode = string("pocketLink.sortMode", "near")
         func sortedSites(_ pool: [LinkItem]) -> [LinkItem] {
             switch sortMode {
             case "recent":
@@ -1905,7 +1905,7 @@ enum CombinedBackupBuilder {
             initialCategory: string("pocketLink.initialCategory", "すべて"),
             globalCheckTiming: string(
                 "pocketLink.checkTiming", CheckTiming.always.rawValue),
-            sortMode: string("pocketLink.sortMode", "manual"),
+            sortMode: string("pocketLink.sortMode", "near"),
             startupMode: string("pocketLink.startupMode", "restore"),
             reminders: reminderStore.items,
             signingEnabled: reminderStore.signingEnabled,

@@ -281,10 +281,32 @@ enum PageArchiveStore {
     }
 
     static func removeAll() {
+        removeAll(except: [])
+    }
+
+    /// Removes every saved page except the named sites' pages
+    /// (the settings clear keeps 「消さない」 sites). Orphaned
+    /// pages of sites that no longer exist are removed too.
+    static func removeAll(except keptItemIDs: Set<UUID>) {
         lock.lock()
         defer { lock.unlock() }
-        if let directory = Self.directory {
+        guard let directory = Self.directory else { return }
+        if keptItemIDs.isEmpty {
             try? FileManager.default.removeItem(at: directory)
+            return
+        }
+        guard let files = try? FileManager.default
+            .contentsOfDirectory(at: directory,
+                                 includingPropertiesForKeys: nil)
+        else { return }
+        for file in files {
+            let name = file.deletingPathExtension()
+                .lastPathComponent
+            if let id = UUID(uuidString: name),
+               keptItemIDs.contains(id) {
+                continue
+            }
+            try? FileManager.default.removeItem(at: file)
         }
     }
 

@@ -292,22 +292,21 @@ extension PhoneWidgetEntry {
 
 extension Array where Element == PhoneWidgetEntry {
     /// Widget order with 直近 first, using the same rule as the
-    /// remaining Live Activity: waiting tasks and waiting sites
-    /// with a start time whose start/deadline is within the
-    /// range (past times included) come first in priority-time
-    /// order; everything else keeps its list order behind them.
-    /// Sites without a start time are never near, and with the
-    /// deadline priority they go behind entries that have a
-    /// deadline. Started entries are not near candidates. When
-    /// nothing is near the list order is returned unchanged.
+    /// iPhone list's 直近順: started entries first in list
+    /// order, then waiting tasks and waiting sites with a start
+    /// time whose start/deadline is within the range (past
+    /// times included) in priority-time order; everything else
+    /// keeps its list order behind them. Sites without a start
+    /// time are never near, and with the deadline priority they
+    /// go behind entries that have a deadline.
     func nearOrdered(
         isStarted: (PhoneWidgetEntry) -> Bool,
         rangeMinutes: Int,
         priority: RemainingNearPriority,
         now: Date
     ) -> [PhoneWidgetEntry] {
-        NearOrdering.ordered(
-            self,
+        filter(isStarted) + NearOrdering.ordered(
+            filter { !isStarted($0) },
             rangeMinutes: rangeMinutes,
             priority: priority,
             now: now,

@@ -1826,42 +1826,15 @@ struct RemainingDynamicIslandPieces {
         overdueColor ?? Color(hex: state.accentHex)
     }
 
-    @ViewBuilder
-    var expandedLeading: some View {
-        // Character size follows the same setting as the Lock
-        // Screen, capped within the camera row's height (about
-        // 37pt) so the header does not eat into the bottom
-        // region: the expanded island is at most 160pt tall.
-        let size: CGFloat = switch state.lockCharacterSize {
-        case .none: 0
-        case .small: 26
-        case .standard: 32
-        case .large: 36
-        }
-        if size > 0 {
-            if state.showsCharacter {
-                WidgetCharacterFace(
-                    characterID: state.characterID,
-                    sleeping: state.remainingCount == 0,
-                    size: size,
-                    accent: Color(hex: state.accentHex)
-                )
-            } else {
-                Image(systemName: "pawprint.fill")
-                    .foregroundStyle(Color(hex: state.accentHex))
-            }
-        }
-    }
+    /// No header in the expanded island: the character and
+    /// the count heading are gone (the count lives in the
+    /// compact display), and the character sits faintly behind
+    /// the task rows instead, so three rows plus the Pomodoro
+    /// button fit the island height.
+    var expandedLeading: some View { EmptyView() }
 
-    var expandedCenter: some View {
-        Text(state.headerText)
-            .font(.headline.weight(.semibold))
-            .lineLimit(1)
-    }
+    var expandedCenter: some View { EmptyView() }
 
-    /// No count here: the center header already spells it out
-    /// (直近2件／全5件), so a bare number at the right edge only
-    /// read as a mystery digit.
     @ViewBuilder
     var expandedTrailing: some View {
         if state.appLockDisplay == .hide {
@@ -1872,29 +1845,48 @@ struct RemainingDynamicIslandPieces {
     }
 
     var expandedBottom: some View {
-        // The expanded island is at most 160pt tall in total.
-        // The header row around the camera takes about 37pt and
-        // the system insets and region spacing about 14pt, which
-        // leaves about 109pt here. The previous layout asked for
-        // 82 (rows) + 6 (spacing) + 30 (button) = 118pt, so the
-        // Pomodoro button fell outside and never showed. Compact
-        // rows are 24pt with 2pt spacing: 3 rows = 76pt, plus
-        // 4pt spacing and a 26pt button = 106pt, which fits
-        // with the 13pt title unscaled. The Lock Screen layout
-        // is unchanged.
+        // The expanded island is at most 160pt tall in total,
+        // and the camera row plus system insets leave about
+        // 109pt here. Compact rows are 24pt with 2pt spacing:
+        // 3 rows = 76pt, plus 4pt spacing and a 26pt button =
+        // 106pt. The rows also scale into a 72pt budget so
+        // large text/button settings cannot push the Pomodoro
+        // button out. The Lock Screen layout is unchanged.
         VStack(spacing: 4) {
             RemainingLiveActivityTaskRows(state: state, skipForeground: .white,
                                           interactive: interactive,
                                           textSize: state.lockTextSize,
                                           buttonSize: state.lockButtonSize,
                                           rowLimit: 3,
-                                          heightBudget: 76,
+                                          heightBudget: 72,
                                           compactRows: true)
             RemainingLiveActivityPomodoroButton(
                 state: state, interactive: interactive,
                 fullButtonHeight: 26,
                 fullButtonFontSize: 14,
                 previewShowsButton: previewShowsPomodoroButton)
+        }
+        .background(alignment: .bottomTrailing) {
+            expandedBackgroundCharacter
+        }
+    }
+
+    /// The same character artwork as everywhere else, faint
+    /// behind the rows. Hidden character settings hide it too.
+    @ViewBuilder
+    private var expandedBackgroundCharacter: some View {
+        if state.appLockDisplay == .show,
+           state.showsCharacter,
+           state.lockCharacterSize != .none {
+            WidgetCharacterFace(
+                characterID: state.characterID,
+                sleeping: state.remainingCount == 0,
+                size: 72,
+                accent: Color(hex: state.accentHex))
+                .opacity(0.18)
+                .offset(x: 10, y: 14)
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
         }
     }
 

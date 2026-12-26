@@ -2,13 +2,27 @@ import PhotosUI
 import SwiftUI
 import UIKit
 
-/// Runs a Shortcuts shortcut by name, the same way the signing
-/// refresh shortcut is run. Used from a task's long-press menu.
+/// The one launcher for every shortcut input field (task,
+/// template, future task, signing reminder, notification tap):
+/// input containing "://" is opened as a URL as-is, anything
+/// else is run as a Shortcuts shortcut name.
 enum TaskShortcutLauncher {
-    static func run(name: String) {
-        let name = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !name.isEmpty,
-              let encoded = name.addingPercentEncoding(
+    static func run(_ input: String) {
+        let input = input.trimmingCharacters(
+            in: .whitespacesAndNewlines)
+        guard !input.isEmpty else { return }
+        if input.contains("://") {
+            // Open as-is; only when it is not a valid URL yet
+            // (spaces, Japanese text in a query, ...) encode it.
+            let url = URL(string: input) ?? input
+                .addingPercentEncoding(
+                    withAllowedCharacters: .urlQueryAllowed)
+                .flatMap { URL(string: $0) }
+            guard let url else { return }
+            UIApplication.shared.open(url)
+            return
+        }
+        guard let encoded = input.addingPercentEncoding(
                   withAllowedCharacters: .urlQueryAllowed),
               let url = URL(
                   string: "shortcuts://run-shortcut?name=\(encoded)")
@@ -3251,7 +3265,17 @@ struct TaskDefinitionEditView: View {
                     TextField("文言", text: $text)
                     TextField("メモ（任意）", text: $memo, axis: .vertical)
                         .lineLimit(1...3)
-                    TextField("ショートカット名（任意）", text: $shortcutName)
+                    HStack {
+                        TextField("ショートカット名・URL（任意）",
+                                  text: $shortcutName)
+                        Button("実行") {
+                            TaskShortcutLauncher.run(shortcutName)
+                        }
+                        .disabled(shortcutName
+                            .trimmingCharacters(
+                                in: .whitespacesAndNewlines)
+                            .isEmpty)
+                    }
                 }
                 Section("写真") {
                     if let photoData, let image = UIImage(data: photoData) {

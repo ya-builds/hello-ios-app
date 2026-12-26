@@ -912,6 +912,22 @@ final class LinkStore: ObservableObject {
         items.move(fromOffsets: fromOffsets, toOffset: toOffset)
     }
 
+    /// Moves one site to just before/after another site in the
+    /// manual order, wherever the two sit among hidden sites.
+    func move(itemID: UUID, adjacentTo otherID: UUID,
+              before: Bool) {
+        guard itemID != otherID,
+              let from = items.firstIndex(where: { $0.id == itemID })
+        else { return }
+        let item = items.remove(at: from)
+        guard let other = items.firstIndex(
+            where: { $0.id == otherID }) else {
+            items.insert(item, at: min(from, items.count))
+            return
+        }
+        items.insert(item, at: before ? other : other + 1)
+    }
+
     func decodeImportJSON(_ data: Data) throws -> [LinkItem] {
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
@@ -1491,7 +1507,7 @@ extension SettingsBackup {
             displayMode: DisplayMode.list.rawValue,
             initialCategory: "すべて",
             globalCheckTiming: CheckTiming.always.rawValue,
-            sortMode: "manual",
+            sortMode: "near",
             startupMode: "restore",
             reminders: [],
             signingEnabled: false,
@@ -1538,7 +1554,7 @@ extension SettingsBackup {
             default: CheckTiming.always.rawValue,
             label: "更新確認のタイミング")
         sortMode = container.tolerant(
-            String.self, forKey: .sortMode, default: "manual",
+            String.self, forKey: .sortMode, default: "near",
             label: "並び替え")
         startupMode = container.tolerant(
             String.self, forKey: .startupMode, default: "restore",
@@ -2104,7 +2120,7 @@ struct ContentView: View {
     @State private var message: String?
     @AppStorage("pocketLink.initialCategory") private var initialCategory = "すべて"
     @AppStorage("pocketLink.checkTiming") private var globalCheckTimingRaw = CheckTiming.always.rawValue
-    @AppStorage("pocketLink.sortMode") private var sortModeRaw = "manual"
+    @AppStorage("pocketLink.sortMode") private var sortModeRaw = "near"
     @AppStorage("pocketLink.startupMode") private var startupModeRaw = "restore"
     @AppStorage("pocketLink.globalPageZoom") private var globalPageZoom = 1.0
     @AppStorage("pocketLink.badgeTarget") private var badgeTarget = "すべて"
@@ -2461,6 +2477,22 @@ struct ContentView: View {
             case .task(let card): return card.isSkipped || card.isExpired
             }
         }
+        var siteID: UUID? {
+            if case .site(let item) = self { return item.id }
+            return nil
+        }
+        /// Started and still unfinished: in 直近順 these come
+        /// first, ahead of the near entries.
+        var isStarted: Bool {
+            switch self {
+            case .site(let item):
+                return item.isStartedToday
+                    && !item.isDoneToday && !item.isSkippedToday
+            case .task(let card):
+                return card.isPending
+                    && card.occurrence.startedAt != nil
+            }
+        }
     }
 
     private var visibleEntries: [VisibleEntry] {
@@ -2468,10 +2500,11 @@ struct ContentView: View {
         if sortModeRaw == "near" {
             // 直近順 mixes tasks and sites, using the same
             // range/priority rule as the Live Activity and the
-            // widget. Started, done and skipped entries and
-            // sites without a start time are not candidates;
-            // they keep their current order behind the near
-            // entries (tasks first, then sites).
+            // widget. Started entries come first in their
+            // current order; done and skipped entries and sites
+            // without a start time are not near candidates and
+            // keep their current order behind the near entries
+            // (tasks first, then sites).
             let settings = PomodoroStore.loadSettings()
             let boundary = DayBoundary(
                 minutes: taskStore.dayBoundaryMinutes)
@@ -2497,8 +2530,10 @@ struct ContentView: View {
                     return nil
                 }
             }
-            entries = NearOrdering.ordered(
-                entries,
+            let started = entries.filter(\.isStarted)
+            let waiting = entries.filter { !$0.isStarted }
+            entries = started + NearOrdering.ordered(
+                waiting,
                 rangeMinutes: settings.remainingNearMinutes,
                 priority: settings.remainingNearPriority,
                 now: Date(),
@@ -4974,7 +5009,7 @@ struct ContentView: View {
             Picker("並び替え", selection: $sortModeRaw) {
                 Text("手動順").tag("manual")
                 Text("最近開いた順").tag("recent")
-                Text("最終確認が古い順").tag("oldestChecked")
+                Text("更新が古い順").tag("oldestChecked")
                 Text("名前順").tag("name")
                 Text("追加日順").tag("added")
                 Text("直近順").tag("near")
@@ -5692,8 +5727,8 @@ struct ContentView: View {
                     Picker("並び替え", selection: $siteSettingsSortRaw) {
                         Text("名前順").tag("name")
                         Text("追加した順").tag("added")
-                        Text("最終確認が古い順").tag("oldestChecked")
-                        Text("最終確認が新しい順").tag("newestChecked")
+                        Text("更新が古い順").tag("oldestChecked")
+                        Text("更新が新しい順").tag("newestChecked")
                         Text("タグ順").tag("tag")
                         Text("ピン留めが先").tag("pinned")
                     }
@@ -5766,7 +5801,7 @@ struct ContentView: View {
         Button("やめる", role: .cancel) {}
         Button("消す", role: .destructive) { clearSavedPages() }
     } message: {
-        Text("保存したページだけを消します。各サイトの記録は消えません。")
+        Text("保存したページだけを消します。「消さない」設定のサイトの保存ページと、各サイトの記録は消えません。")
     }
     .alert("設定を初期に戻しますか？", isPresented: $showingResetSettingsConfirm) {
         Button("やめる", role: .cancel) {}
@@ -6686,7 +6721,7 @@ struct ContentView: View {
                 Picker("並び替え", selection: $sortModeRaw) {
                     Text("手動順").tag("manual")
                     Text("最近開いた順").tag("recent")
-                    Text("最終確認が古い順").tag("oldestChecked")
+                    Text("更新が古い順").tag("oldestChecked")
                     Text("名前順").tag("name")
                     Text("追加日順").tag("added")
                     Text("直近順").tag("near")
@@ -6894,8 +6929,11 @@ struct ContentView: View {
             }
             .onMove { offsets, destination in
                 guard searchText.isEmpty else { return }
-                guard visibleTaskCards.isEmpty else {
-                    message = "タスクが表示されている間は並び替えできません。"
+                // Dragging only makes sense in manual order; in
+                // any other order it would silently change the
+                // manual order behind the displayed order.
+                guard sortModeRaw == "manual" else {
+                    message = "手動順のときだけ並び替えできます。"
                     return
                 }
                 // Pinned items are displayed first, so direct moving is only
@@ -6904,7 +6942,47 @@ struct ContentView: View {
                     message = "固定中のリンクがあるため、長押しメニューの「上へ」「下へ」で並び替えてください。"
                     return
                 }
-                store.move(fromOffsets: offsets, toOffset: destination)
+                // Tasks may be mixed into the list: the moved
+                // site lands just before/after the nearest
+                // displayed site to the drop position, so tag
+                // filtering jumps over hidden sites the same way.
+                let entries = visibleEntries
+                let movedIDs = offsets.compactMap {
+                    entries.indices.contains($0)
+                        ? entries[$0].siteID : nil
+                }
+                guard movedIDs.count == offsets.count,
+                      let movedID = movedIDs.first else {
+                    message = "タスクは並び替えできません。"
+                    return
+                }
+                var remaining = entries
+                for offset in offsets.sorted(by: >)
+                where remaining.indices.contains(offset) {
+                    remaining.remove(at: offset)
+                }
+                let insertion = destination
+                    - offsets.filter { $0 < destination }.count
+                if let nextSiteID = remaining
+                    .dropFirst(max(0, insertion))
+                    .compactMap(\.siteID).first {
+                    store.move(itemID: movedID,
+                               adjacentTo: nextSiteID, before: true)
+                } else if let previousSiteID = remaining
+                    .prefix(max(0, insertion))
+                    .compactMap(\.siteID).last {
+                    store.move(itemID: movedID,
+                               adjacentTo: previousSiteID,
+                               before: false)
+                }
+                // Several sites dragged at once keep their
+                // relative order behind the first one.
+                var anchorID = movedID
+                for id in movedIDs.dropFirst() {
+                    store.move(itemID: id, adjacentTo: anchorID,
+                               before: false)
+                    anchorID = id
+                }
             }
             if !futureTaskDefinitions.isEmpty {
                 Section {
@@ -6918,7 +6996,7 @@ struct ContentView: View {
                                     }
                                     if let shortcutName = definition.shortcutName {
                                         Button {
-                                            TaskShortcutLauncher.run(name: shortcutName)
+                                            TaskShortcutLauncher.run(shortcutName)
                                         } label: {
                                             Label("ショートカットを実行", systemImage: "bolt.circle")
                                         }
@@ -7046,7 +7124,7 @@ struct ContentView: View {
                                     }
                                     if let shortcutName = definition.shortcutName {
                                         Button {
-                                            TaskShortcutLauncher.run(name: shortcutName)
+                                            TaskShortcutLauncher.run(shortcutName)
                                         } label: {
                                             Label("ショートカットを実行", systemImage: "bolt.circle")
                                         }
@@ -7378,7 +7456,7 @@ struct ContentView: View {
         }
         if let shortcutName = card.definition.shortcutName {
             Button {
-                TaskShortcutLauncher.run(name: shortcutName)
+                TaskShortcutLauncher.run(shortcutName)
             } label: {
                 Label("ショートカットを実行", systemImage: "bolt.circle")
             }
@@ -7711,7 +7789,7 @@ struct ContentView: View {
         displayModeRaw = DisplayMode.list.rawValue
         initialCategory = "すべて"
         globalCheckTimingRaw = CheckTiming.always.rawValue
-        sortModeRaw = "manual"
+        sortModeRaw = "near"
         startupModeRaw = "restore"
         globalPageZoom = 1.0
         badgeTarget = "すべて"
@@ -7824,9 +7902,14 @@ struct ContentView: View {
     }
 
     private func clearSavedPages() {
-        PageArchiveStore.removeAll()
+        // Sites set to 「消さない」 keep their saved pages even
+        // in this all-sites clear.
+        let keptIDs = Set(store.items
+            .filter { $0.savedPageDeleteScope == "never" }
+            .map(\.id))
+        PageArchiveStore.removeAll(except: keptIDs)
         cardDidChange()
-        message = "保存したページを消しました。各サイトの記録は消していません。"
+        message = "保存したページを消しました。「消さない」設定のサイトと各サイトの記録は消していません。"
         Task { await updateWebsiteDataSize() }
     }
 
@@ -7878,20 +7961,7 @@ struct ContentView: View {
         case "never":
             return
         case "read":
-            let saved = novelStore.savedEpisodeURLs(for: item)
-            let currentURL = novelStore.progress(for: item)
-                .flatMap { URL(string: $0.urlString) }
-            let readPages: [URL]
-            if let currentURL,
-               let index = saved.firstIndex(where: {
-                   PageArchiveStore.normalizedPageKey($0)
-                       == PageArchiveStore.normalizedPageKey(currentURL)
-               }) {
-                readPages = Array(saved[..<index])
-            } else {
-                readPages = []
-            }
-            PageArchiveStore.removePages(itemID: item.id, pageURLs: readPages)
+            novelStore.deleteReadSavedPages(for: item)
         default:
             PageArchiveStore.remove(itemID: item.id)
         }
@@ -8946,9 +9016,11 @@ struct ContentView: View {
         }
         if !checkAllIDs.isEmpty && checkBatchQueue.isEmpty
             && browserSession.checkingIDs.isDisjoint(with: checkAllIDs) {
+            // Every update prefetches (per settings), even when
+            // a site's own check failed: the prefetch is also
+            // what refills cleared saved pages.
             let prefetchItems = checkBatchItems.filter {
-                checkBatchSuccessIDs.contains($0.id)
-                    && !stoppedCheckIDs.contains($0.id)
+                !stoppedCheckIDs.contains($0.id)
                     && prefetchEligible($0)
             }
             if !checkBatchPrefetchStarted, !prefetchItems.isEmpty {
@@ -9875,6 +9947,7 @@ extension URL: @retroactive Identifiable { public var id: String { absoluteStrin
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("7.22", ["一覧の表示と並び替え、ショートカットの起動、保存ページの取り直しを見直しました。"]),
         ("7.21", ["Dynamic Islandの表示を自由に書けるようにしました。"]),
         ("7.20", ["キャラクターを追加しました。"]),
         ("7.19", ["Dynamic Islandの小さい表示に、固定テキストを表示できるようにしました。"]),
@@ -10190,7 +10263,7 @@ struct SiteSettingsRowView: View {
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
                     .fixedSize(horizontal: true, vertical: false)
-                    .accessibilityLabel("最終確認 \(lastCheckedLabel)")
+                    .accessibilityLabel("更新 \(lastCheckedLabel)")
             }
             HStack(spacing: 8) {
                 Menu {
@@ -11376,26 +11449,10 @@ struct LinkRow: View {
                         .foregroundStyle(palette.secondary)
                         .lineLimit(1)
                 }
-                HStack(spacing: 2) {
-                    Text(lastOpenedText(item.lastOpenedAt) + "・")
-                        .lineLimit(1)
-                    Text(lastCheckedText(item.lastCheckedAt))
-                        .foregroundStyle(isStale(item.lastCheckedAt) ? .orange : palette.secondary)
-                        .lineLimit(1)
-                    if isSimple {
-                        Text("・" + timingLabel)
-                            .lineLimit(1)
-                    }
-                    if let novelProgressText {
-                        Spacer(minLength: 6)
-                        Text(novelProgressText)
-                            .font(.caption.weight(.semibold).monospacedDigit())
-                            .fixedSize()
-                            .accessibilityLabel("ページ数 \(novelProgressText)")
-                    }
-                }
-                .font(.caption)
-                .foregroundStyle(palette.secondary)
+                SiteCardBottomLine(
+                    item: item,
+                    timingLabel: isSimple ? timingLabel : nil,
+                    novelProgressText: novelProgressText)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .layoutPriority(1)
@@ -11566,22 +11623,10 @@ struct LinkCard: View {
                     .foregroundStyle(palette.secondary)
                     .lineLimit(1)
             }
-            HStack(spacing: 2) {
-                Text(lastOpenedText(item.lastOpenedAt) + "・")
-                    .lineLimit(1)
-                Text(lastCheckedText(item.lastCheckedAt))
-                    .foregroundStyle(isStale(item.lastCheckedAt) ? .orange : palette.secondary)
-                    .lineLimit(1)
-                if let novelProgressText {
-                    Spacer(minLength: 6)
-                    Text(novelProgressText)
-                        .font(.caption.weight(.semibold).monospacedDigit())
-                        .fixedSize()
-                        .accessibilityLabel("ページ数 \(novelProgressText)")
-                }
-            }
-            .font(.caption)
-            .foregroundStyle(palette.secondary)
+            SiteCardBottomLine(
+                item: item,
+                timingLabel: nil,
+                novelProgressText: novelProgressText)
         }
         .frame(maxWidth: .infinity, minHeight: isSimple ? 92 : 132, alignment: .leading)
         .padding(14)
@@ -11606,6 +11651,55 @@ struct LinkCard: View {
                 .accessibilityLabel("更新中。タップで止める")
             }
         }
+    }
+}
+
+/// Bottom line of a site row/card, shared by both layouts. One
+/// combined text (novel progress included, following the text
+/// instead of right-aligned) so it can use the full width to
+/// the right edge; only the update date/time segment takes the
+/// orange stale colour.
+struct SiteCardBottomLine: View {
+    @Environment(\.themePalette) private var palette
+    let item: LinkItem
+    var timingLabel: String? = nil
+    var novelProgressText: String? = nil
+
+    var body: some View {
+        combinedText
+            .font(.caption)
+            .foregroundStyle(palette.secondary)
+            .lineLimit(1)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .accessibilityLabel(accessibilityText)
+    }
+
+    private var combinedText: Text {
+        var text = Text(lastOpenedText(item.lastOpenedAt) + "・")
+            + Text(lastCheckedText(item.lastCheckedAt))
+                .foregroundColor(
+                    isStale(item.lastCheckedAt)
+                        ? .orange : palette.secondary)
+        if let timingLabel {
+            text = text + Text("・" + timingLabel)
+        }
+        if let novelProgressText {
+            text = text + Text(" " + novelProgressText)
+                .font(.caption.weight(.semibold).monospacedDigit())
+        }
+        return text
+    }
+
+    private var accessibilityText: String {
+        var parts = [
+            lastOpenedText(item.lastOpenedAt),
+            lastCheckedText(item.lastCheckedAt)
+        ]
+        if let timingLabel { parts.append(timingLabel) }
+        if let novelProgressText {
+            parts.append("ページ数 \(novelProgressText)")
+        }
+        return parts.joined(separator: "、")
     }
 }
 
@@ -11634,12 +11728,12 @@ func isStale(_ date: Date?) -> Bool {
 }
 
 func lastCheckedText(_ date: Date?) -> String {
-    guard let date else { return "最終確認 未確認" }
+    guard let date else { return "更新 未確認" }
     let calendar = Calendar.current
     if calendar.component(.year, from: date) == calendar.component(.year, from: Date()) {
-        return "最終確認 " + date.formatted(.dateTime.month(.twoDigits).day(.twoDigits).hour(.twoDigits(amPM: .omitted)).minute(.twoDigits))
+        return "更新 " + date.formatted(.dateTime.month(.twoDigits).day(.twoDigits).hour(.twoDigits(amPM: .omitted)).minute(.twoDigits))
     }
-    return "最終確認 " + date.formatted(.dateTime.year(.twoDigits).month(.twoDigits).day(.twoDigits).hour(.twoDigits(amPM: .omitted)).minute(.twoDigits))
+    return "更新 " + date.formatted(.dateTime.year(.twoDigits).month(.twoDigits).day(.twoDigits).hour(.twoDigits(amPM: .omitted)).minute(.twoDigits))
 }
 
 func lastOpenedText(_ date: Date?) -> String {
@@ -11801,18 +11895,8 @@ struct LinkEditView: View {
                             var target = original
                             target.savedPageDeleteMode = draft.savedPageDeleteMode
                             if target.savedPageDeleteScope == "read" {
-                                let saved = NovelStore.shared.savedEpisodeURLs(for: target)
-                                let currentURL = NovelStore.shared.progress(for: target)
-                                    .flatMap { URL(string: $0.urlString) }
-                                if let currentURL,
-                                   let index = saved.firstIndex(where: {
-                                       PageArchiveStore.normalizedPageKey($0)
-                                           == PageArchiveStore.normalizedPageKey(currentURL)
-                                   }) {
-                                    PageArchiveStore.removePages(
-                                        itemID: target.id,
-                                        pageURLs: Array(saved[..<index]))
-                                }
+                                NovelStore.shared
+                                    .deleteReadSavedPages(for: target)
                             } else {
                                 PageArchiveStore.remove(itemID: target.id)
                             }
@@ -12220,11 +12304,7 @@ final class ReminderStore: ObservableObject {
         Task { await scheduleAll(requestPermission: enabled) }
     }
     func runShortcut() {
-        let name = shortcutName.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !name.isEmpty,
-              let encoded = name.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
-              let url = URL(string: "shortcuts://run-shortcut?name=\(encoded)") else { return }
-        UIApplication.shared.open(url)
+        TaskShortcutLauncher.run(shortcutName)
     }
     func markRefreshedToday() {
         manualExpiry = Calendar.current.date(byAdding: .day, value: 7, to: Date())
@@ -12462,7 +12542,7 @@ struct ReminderListView: View {
                     }
                     DatePicker("通知時刻", selection: signingTime, displayedComponents: .hourAndMinute)
                     HStack {
-                        TextField("ショートカット名", text: $store.shortcutName)
+                        TextField("ショートカット名・URL", text: $store.shortcutName)
                         Button("実行") { store.runShortcut() }
                             .disabled(store.shortcutName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                     }

@@ -29,22 +29,29 @@ struct WatchEntryOrderingCandidate {
 
 enum WatchEntryOrdering {
     /// 直近順 for the Watch list, using the same shared rule as
-    /// the iPhone list: near entries first in priority-time
-    /// order, everything else in its incoming order behind them.
+    /// the iPhone list: started entries first in their incoming
+    /// order, then near entries in priority-time order, and
+    /// everything else in its incoming order behind them.
     static func nearOrdered(
         _ candidates: [WatchEntryOrderingCandidate],
         rangeMinutes: Int,
         priority: RemainingNearPriority,
         now: Date = Date()
     ) -> [WatchEntry] {
-        NearOrdering.ordered(
-            candidates,
+        let started = candidates.filter {
+            $0.entry.startedAt != nil
+        }
+        let waiting = candidates.filter {
+            $0.entry.startedAt == nil
+        }
+        return (started + NearOrdering.ordered(
+            waiting,
             rangeMinutes: rangeMinutes,
             priority: priority,
             now: now,
             isCandidate: { $0.isCandidate },
             scheduledStartAt: { $0.scheduledStartAt },
-            deadlineAt: { $0.deadlineAt })
+            deadlineAt: { $0.deadlineAt }))
             .map(\.entry)
     }
 }
