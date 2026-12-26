@@ -433,6 +433,8 @@ struct TaskImportPreviewView: View {
     let onAdd: ([TaskImportItem]) -> Void
     @State private var selectedIDs: Set<UUID>
     @State private var showingBackupConfirm = false
+    @State private var expandedGroups: Set<String> = [
+        "繰り返しの定義", "タスク定義", "テンプレート"]
 
     init(preview: TaskImportPreviewData,
          onAdd: @escaping ([TaskImportItem]) -> Void) {
@@ -473,7 +475,17 @@ struct TaskImportPreviewView: View {
                 // are separated under their own headings so it is
                 // clear which entries repeat.
                 ForEach(importGroups, id: \.title) { group in
-                Section("\(group.title)（\(group.items.filter { selectedIDs.contains($0.id) }.count)/\(group.items.count)件）") {
+                Section {
+                    DisclosureGroup(
+                        isExpanded: Binding(
+                            get: { expandedGroups.contains(group.title) },
+                            set: { expanded in
+                                if expanded {
+                                    expandedGroups.insert(group.title)
+                                } else {
+                                    expandedGroups.remove(group.title)
+                                }
+                            })) {
                     ForEach(group.items) { item in
                         Toggle(isOn: Binding(
                             get: { selectedIDs.contains(item.id) },
@@ -496,6 +508,9 @@ struct TaskImportPreviewView: View {
                                     .lineLimit(1)
                             }
                         }
+                    }
+                    } label: {
+                        Text("\(group.title)（\(group.items.filter { selectedIDs.contains($0.id) }.count)/\(group.items.count)件）")
                     }
                 }
                 }
