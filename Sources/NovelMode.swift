@@ -2083,9 +2083,13 @@ final class NovelPrefetchCoordinator: ObservableObject {
 
 struct NovelSettingsSection: View {
     @Binding var isExpanded: Bool
+    /// Owned by the settings screen: a sheet attached inside
+    /// this DisclosureGroup row is dismissed as soon as the
+    /// form rebuilds (same failure as the 7.23 fixed-text
+    /// editor), so presentation lives one level up.
+    @Binding var editingDomain: String?
     @ObservedObject private var store = NovelStore.shared
-    @State private var newDomain = ""
-    @State private var editingDomain: String?
+    @State private var newDomain = 
 
     var body: some View {
         DisclosureGroup("小説", isExpanded: $isExpanded) {
@@ -2175,12 +2179,6 @@ struct NovelSettingsSection: View {
                     .disabled(NovelStore.normalizedDomain(newDomain) == nil)
                 }
             }
-        }
-        .sheet(item: Binding(
-            get: { editingDomain.map { NovelDomainSheetItem(domain: $0) } },
-            set: { editingDomain = $0?.domain }
-        )) { item in
-            NovelDomainSettingsView(domain: item.domain)
         }
     }
 

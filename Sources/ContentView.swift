@@ -2110,6 +2110,7 @@ struct ContentView: View {
     @State private var showingAppLockSettings = false
     /// Which behavior-settings heading is open (nil = all closed).
     @State private var expandedBehaviorSection: String?
+    @State private var novelEditingDomain: String?
     @State private var pendingHealthSettingsExpansion = false
     @State private var pendingBehaviorSettingsExpansion: String?
     @AppStorage("pocketLink.displayMode") private var displayModeRaw = DisplayMode.list.rawValue
@@ -5405,7 +5406,9 @@ struct ContentView: View {
                     checkWeatherTasks(force: true, askLocationPermission: true)
                 }
             )
-            NovelSettingsSection(isExpanded: behaviorExpansion("novel"))
+            NovelSettingsSection(
+                isExpanded: behaviorExpansion("novel"),
+                editingDomain: $novelEditingDomain)
         }
     }
     }
@@ -6053,6 +6056,13 @@ struct ContentView: View {
         .sheet(isPresented: presentedBinding($showingBulkTags, fromSettings: true)) { bulkTagsSheetView }
         .sheet(item: presentedItemBinding($pendingBackup, fromSettings: true)) { backup in importBackupSheetView(backup) }
         .sheet(item: presentedItemBinding($pendingTaskImport, fromSettings: true)) { preview in taskImportSheetView(preview) }
+        .sheet(item: Binding(
+            get: { novelEditingDomain.map {
+                NovelDomainSheetItem(domain: $0) } },
+            set: { novelEditingDomain = $0?.domain }
+        )) { item in
+            NovelDomainSettingsView(domain: item.domain)
+        }
         .fileImporter(isPresented: presentedBinding($showingImporter, fromSettings: true), allowedContentTypes: [.json]) { result in
             importFile(result)
         }
