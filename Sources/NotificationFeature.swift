@@ -361,7 +361,7 @@ struct RemainingNotificationSettings: Codable, Equatable {
     /// created for a fresh install or a settings reset. An
     /// existing install without remaining-notification settings
     /// starts with no rules and registers them manually.
-    private static func defaultRules() -> [RemainingNotificationRule] {
+    static func defaultRules() -> [RemainingNotificationRule] {
         var individualRule = RemainingNotificationRule()
         individualRule.tag = nil
         individualRule.isEnabled = true
@@ -614,6 +614,34 @@ final class RemainingNotificationStore: ObservableObject {
             settings = updated
         }
         return added
+    }
+
+    /// Adds back whichever of the default rules are missing,
+    /// using the same duplicate check as imported rules: a rule
+    /// that differs in any field apart from its ID counts as a
+    /// different rule, so the default is added again. Existing
+    /// rules are kept as they are, in their current order. When
+    /// at least one rule is added the master switch is turned
+    /// on; when nothing is added nothing changes. Returns how
+    /// many were added.
+    @discardableResult
+    func addMissingDefaultRules() -> Int {
+        let added = appendImportedRules(
+            RemainingNotificationSettings.defaultRules())
+        if added > 0 {
+            setMasterEnabled(true)
+        }
+        return added
+    }
+
+    /// Reorders the rules. The order is the saved rules array
+    /// itself, so backup/restore keeps it and a settings reset
+    /// returns to the default order; for overall rules the
+    /// topmost individual-on rule is the one used.
+    func moveRules(fromOffsets offsets: IndexSet, toOffset destination: Int) {
+        var updated = settings
+        updated.rules.move(fromOffsets: offsets, toOffset: destination)
+        settings = updated
     }
 
     func upsertRule(_ rule: RemainingNotificationRule) {

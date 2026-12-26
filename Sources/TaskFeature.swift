@@ -651,7 +651,7 @@ struct RepeatSchedule: Codable, Equatable {
     mutating func normalizeAfterKindChange() {
         switch kind {
         case .monthly, .monthlyWeekday, .monthlyNormalDay,
-             .monthlyLastNormalDay, .monthEnd:
+             .monthlyLastNormalDay, .monthlyLastDay:
             intervalValue = min(max(intervalValue, 1), 24)
         case .yearly:
             intervalValue = min(max(intervalValue, 1), 10)

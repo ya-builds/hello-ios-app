@@ -5995,6 +5995,9 @@ struct ContentView: View {
         DataDiagnosticResetSectionsView(
             diagnosticText: lastDiagnosticText,
             onAddInitialSites: { addMissingInitialSites() },
+            onAddInitialNotificationRules: {
+                addMissingInitialNotificationRules()
+            },
             onResetSettings: { showingResetSettingsConfirm = true }
         )
     }
@@ -7872,6 +7875,20 @@ struct ContentView: View {
             message = "初期サイトを\(addedCount)件追加しました"
         } else {
             message = "足りない初期サイトはありません"
+        }
+    }
+
+    /// Adds back whichever of the default remaining-notification
+    /// rules are missing. Nothing is deleted, reordered or
+    /// overwritten, so it runs without a confirmation, like
+    /// adding the initial sites back.
+    private func addMissingInitialNotificationRules() {
+        let addedCount = notificationStore.addMissingDefaultRules()
+        if addedCount > 0 {
+            refreshNotifications(requestPermission: true)
+            message = "初期未完了通知を\(addedCount)件追加しました"
+        } else {
+            message = "足りない初期未完了通知はありません"
         }
     }
 
@@ -10085,7 +10102,7 @@ extension URL: @retroactive Identifiable { public var id: String { absoluteStrin
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
-        ("7.34", ["リマインダーの繰り返しをタスクと同じにして条件を付け、未完了通知の初期ルールを見直しました。"]),
+        ("7.34", ["リマインダーの繰り返しをタスクと同じにして条件を付け、未完了通知の初期ルールを見直しました。初期未完了通知を登録し直し、未完了通知の順番を変えられるようにしました。"]),
         ("7.33", ["通知ルールにメモを付け、個別通知に使われる全体ルールが分かるようにしました。"]),
         ("7.32", ["通知ルールで、まとめ通知と個別通知を別々にオン・オフできるようにしました。"]),
         ("7.31", ["繰り返しタスクの一覧を、種類と間隔ごとに分けて見やすくしました。"]),
@@ -12831,6 +12848,11 @@ struct ReminderListView: View {
                         offsets.map { notificationStore.rules[$0] }.forEach(notificationStore.deleteRule)
                         onNotificationsChanged(false)
                     }
+                    .onMove { offsets, destination in
+                        notificationStore.moveRules(
+                            fromOffsets: offsets, toOffset: destination)
+                        onNotificationsChanged(false)
+                    }
                     Button { showingAddRule = true } label: {
                         Label("未完了通知を追加", systemImage: "plus")
                     }
@@ -13203,6 +13225,7 @@ struct ReminderEditView: View {
 struct DataDiagnosticResetSectionsView: View {
     let diagnosticText: String
     let onAddInitialSites: () -> Void
+    let onAddInitialNotificationRules: () -> Void
     let onResetSettings: () -> Void
     @State private var diagnosticExpanded = false
     @State private var diagnosticCopied = false
@@ -13249,6 +13272,7 @@ struct DataDiagnosticResetSectionsView: View {
             // Adding the missing initial sites back deletes
             // nothing, so it runs without a confirmation.
             Button { onAddInitialSites() } label: { Label("初期サイトを追加し直す", systemImage: "plus.circle") }
+            Button { onAddInitialNotificationRules() } label: { Label("初期未完了通知を登録し直す", systemImage: "plus.circle") }
             Button(role: .destructive) { onResetSettings() } label: { Label("設定を初期に戻す", systemImage: "arrow.counterclockwise") }
         }
     }
