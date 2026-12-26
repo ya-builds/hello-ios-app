@@ -509,15 +509,15 @@ final class LinkStore: ObservableObject {
         if let savedHidden = UserDefaults.standard.stringArray(forKey: hiddenFromTagBarTagsKey) {
             hiddenFromTagBarTags = Set(savedHidden)
         }
+        // Initial sites are inserted only from the startup
+        // confirmation (or 設定 -> データ), never silently here:
+        // a missing/unreadable key must not be overwritten with
+        // the initial sites, and orphaned saved pages are left
+        // for お掃除確認 instead of being pruned at launch.
         if let data = UserDefaults.standard.data(forKey: itemsKey),
            let decoded = try? JSONDecoder().decode([LinkItem].self, from: data) {
             items = decoded
-        } else if !UserDefaults.standard.bool(forKey: seededKey) {
-            items = Self.defaults
-            UserDefaults.standard.set(true, forKey: seededKey)
-            save()
         }
-        PageArchiveStore.prune(validItemIDs: Set(items.map(\.id)))
     }
 
     static let defaults: [LinkItem] = [
@@ -1200,6 +1200,10 @@ struct SettingsBackup: Codable {
     /// (login state). Optional so older backup files still
     /// decode; missing means off.
     var backupIncludeCookies: Bool? = nil
+    /// Whether orphan cleanup runs after a successful backup.
+    /// Optional so older backup files still decode; missing
+    /// means off.
+    var backupCleanupAfterBackup: Bool? = nil
 
     enum CodingKeys: String, CodingKey {
         case displayMode, initialCategory, globalCheckTiming, sortMode,
@@ -1211,7 +1215,8 @@ struct SettingsBackup: Codable {
              tagColors, hiddenFromTagBarTags, novelSettings,
              novelProgress, novelEpisodeLists, appearance, behavior,
              tasks, notifications, taskAddPermissions, appLock,
-             shareSiteConfirmation, backupSync, backupIncludeCookies
+             shareSiteConfirmation, backupSync, backupIncludeCookies,
+             backupCleanupAfterBackup
     }
 }
 
@@ -1538,7 +1543,8 @@ extension SettingsBackup {
             appLock: nil,
             shareSiteConfirmation: nil,
             backupSync: nil,
-            backupIncludeCookies: nil)
+            backupIncludeCookies: nil,
+            backupCleanupAfterBackup: nil)
     }
 
     init(from decoder: Decoder) throws {
@@ -1642,6 +1648,9 @@ extension SettingsBackup {
         backupIncludeCookies = container.tolerantOptional(
             Bool.self, forKey: .backupIncludeCookies,
             label: "バックアップにCookieを含める")
+        backupCleanupAfterBackup = container.tolerantOptional(
+            Bool.self, forKey: .backupCleanupAfterBackup,
+            label: "バックアップ後に自動お掃除")
     }
 }
 
@@ -1854,6 +1863,9 @@ extension PendingBackup {
             if settings.backupIncludeCookies == nil {
                 computed.append("バックアップにCookieを含める")
             }
+            if settings.backupCleanupAfterBackup == nil {
+                computed.append("バックアップ後に自動お掃除")
+            }
             if settings.tasks == nil {
                 computed.append("日の区切り")
             }
@@ -1981,7 +1993,7 @@ extension PendingBackup {
                 "動作設定", "共有シートの確認画面", "同期コピー設定",
                 "同期コピー先フォルダ", "同期コピー先フォルダ（ブックマーク）",
                 "同期コピーの世代数", "同期コピーはWi-Fi時のみ",
-                "バックアップにCookieを含める",
+                "バックアップにCookieを含める", "バックアップ後に自動お掃除",
                 "キャラクターの名前", "テーマ色", "キャラクターの飾り",
                 "マフラーの色", "フォント", "文字サイズ", "一覧の文字サイズ",
                 "キャラクター", "キャラクターの名前（種類ごと）",
@@ -2765,7 +2777,6 @@ struct ContentView: View {
                 generateTaskOccurrences()
                 lastLogicalDay = DayBoundary.logicalDay(for: Date())
                 loadDayRecords()
-                pruneDailyNotePhotos()
                 seedDoneHistoryIfNeeded()
                 saveTodayRecord()
                 refreshUnlockNotice()
@@ -5955,7 +5966,7 @@ struct ContentView: View {
             }
         }
     } message: {
-        Text("次の設定が初期値に戻ります。表示・動作（表示モード、最初に表示するタグ、更新確認のタイミング、並び替え、起動時の表示、ページ拡大率、バッジ対象と対象の日、通常の日／休みの日期間、スワイプ操作、済みの表示、Wi-Fi時の先取り、サイト設定の並び替えと絞り込み）、キャラクター・テーマ色・テーマ選択と特別背景・背景画像（写真も削除されます）・アプリアイコン、ウィジェット／Live Activity／Dynamic Island（背景写真も削除されます）、Apple Watch、ポモドーロ、ヘルスケア、天気タスク、未完了通知ルール、リマインダー、署名通知とバックアップ通知、自動バックアップ（保存先・世代・曜日、Cookieを含めるかどうか）と同期コピー先、タイムアウト、タグ色・タグバー非表示・タグ表示順、日の区切り、小説ドメイン設定を含む小説モード設定、タスク追加許可、共有シートの確認画面、Face IDロック。\n消えないもの: 登録サイト、タスク、済み記録・スタンプ、ポイント・解放、各サイトの記録（保存ページや小説の続き位置も消えません）。")
+        Text("次の設定が初期値に戻ります。表示・動作（表示モード、最初に表示するタグ、更新確認のタイミング、並び替え、起動時の表示、ページ拡大率、バッジ対象と対象の日、通常の日／休みの日期間、スワイプ操作、済みの表示、Wi-Fi時の先取り、サイト設定の並び替えと絞り込み）、キャラクター・テーマ色・テーマ選択と特別背景・背景画像（写真も削除されます）・アプリアイコン、ウィジェット／Live Activity／Dynamic Island（背景写真も削除されます）、Apple Watch、ポモドーロ、ヘルスケア、天気タスク、未完了通知ルール、リマインダー、署名通知とバックアップ通知、自動バックアップ（保存先・世代・曜日、Cookieを含めるかどうか、バックアップ後に自動お掃除）と同期コピー先、タイムアウト、タグ色・タグバー非表示・タグ表示順、日の区切り、小説ドメイン設定を含む小説モード設定、タスク追加許可、共有シートの確認画面、Face IDロック。\n消えないもの: 登録サイト、タスク、済み記録・スタンプ、ポイント・解放、各サイトの記録（保存ページや小説の続き位置も消えません）。")
     }
     .onAppear {
         lastDiagnosticText = PageDiagnostic.text
@@ -8705,6 +8716,8 @@ struct ContentView: View {
             // Missing in an older backup means off.
             BackupSettingsStore.shared.importIncludeCookies(
                 settings.backupIncludeCookies)
+            BackupSettingsStore.shared.importCleanupAfterBackup(
+                settings.backupCleanupAfterBackup)
             if let tasks = settings.tasks {
                 taskStore.setDayBoundaryMinutes(tasks.dayBoundaryMinutes)
             } else {
@@ -9975,6 +9988,7 @@ extension URL: @retroactive Identifiable { public var id: String { absoluteStrin
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("7.29", ["起動時にデータの連動を確認し、お掃除確認を追加しました。", "Dynamic Islandのキャラクター表示を設定の「キャラクター」だけにし、開始中の切り替え位置を移しました。"]),
         ("7.28", ["繰り返しの種類と、タスクの取り込みを追加しました。"]),
         ("7.27", ["Dynamic Islandの展開表示の件数をキャラクターの右に出し、表示が続かないことがある問題を直しました。", "未来のタスク一覧を独立したタスクだけにし、繰り返しから日付を選んでタスクを作れるようにしました。", "更新結果などの表示を検索バーの上に出すようにしました。", "予定日と開始時刻を日替わり時刻で判定するよう直しました。", "初期サイトに座りっぱなし3分ストレッチを追加しました。"]),
         ("7.26", ["繰り返しタスクと未来のタスクの一覧を追加し、今回分の日付を変更できるようにしました。"]),

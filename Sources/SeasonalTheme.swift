@@ -125,7 +125,12 @@ final class RewardPointsStore: ObservableObject {
             // A fresh install has nothing stamp-unlocked under the
             // old thresholds, so there is nothing to migrate.
             unlockPriceVersion = 1
-            save()
+            // Do not overwrite an unreadable/missing points key
+            // while the startup check protects it.
+            if !StartupGuard.isProtected("points"),
+               UserDefaults.standard.data(forKey: stateKey) == nil {
+                save()
+            }
         }
     }
 

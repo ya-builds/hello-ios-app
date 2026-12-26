@@ -223,8 +223,86 @@ struct HelloApp: App {
 
     var body: some Scene {
         WindowGroup {
-            ContentView()
+            StartupGateView()
                 .preferredColorScheme(appearanceColorScheme)
         }
+    }
+}
+
+/// Runs the read-only startup check before ContentView (and its
+/// stores) exist, so nothing is seeded, saved, pruned or rebuilt
+/// before the user has seen a contradiction.
+private struct StartupGateView: View {
+    @State private var evaluation = StartupGuard.evaluateDetailed()
+    @State private var proceeded = false
+
+    var body: some View {
+        if proceeded || evaluation.decision == .normal {
+            ContentView()
+                .onAppear {
+                    if evaluation.decision == .normal {
+                        StartupGuard.clearProtectedUnits()
+                        _ = StartupGuard.createMarker()
+                    }
+                }
+        } else {
+            StartupGuardView(
+                decision: evaluation.decision,
+                onInitialData: {
+                    insertInitialData()
+                    StartupGuard.clearProtectedUnits()
+                    _ = StartupGuard.createMarker()
+                    proceeded = true
+                },
+                onUseAsIs: {
+                    // Touch nothing that was not found: protect
+                    // those units, keep using what was read.
+                    StartupGuard.setProtectedUnits(
+                        evaluation.protectedUnits)
+                    if evaluation.decision == .firstLaunch {
+                        _ = StartupGuard.createMarker()
+                    }
+                    proceeded = true
+                },
+                onRestore: {
+                    StartupGuard.setProtectedUnits(
+                        evaluation.protectedUnits)
+                    UserDefaults.standard.set(
+                        true, forKey: "pocketLink.pendingOpenSettings")
+                    proceeded = true
+                })
+        }
+    }
+
+    /// Adds the initial sites/tags that are missing (matched by
+    /// URL / tag name). Nothing else is deleted or replaced.
+    private func insertInitialData() {
+        let defaults = UserDefaults.standard
+        var items: [LinkItem] = []
+        if let data = defaults.data(forKey: "pocketLink.items.v1"),
+           let decoded = try? JSONDecoder().decode(
+               [LinkItem].self, from: data) {
+            items = decoded
+        }
+        var categories = defaults.stringArray(
+            forKey: "pocketLink.categories.v1") ?? []
+        if categories.isEmpty {
+            categories = ["勉強", "ゲーム", "ナレッジ"]
+        }
+        let existingURLs = Set(items.map(\.urlString))
+        for item in LinkStore.defaults
+        where !existingURLs.contains(item.urlString) {
+            var copy = item
+            copy.id = UUID()
+            items.append(copy)
+            for tag in copy.tagNames where !categories.contains(tag) {
+                categories.append(tag)
+            }
+        }
+        if let data = try? JSONEncoder().encode(items) {
+            defaults.set(data, forKey: "pocketLink.items.v1")
+        }
+        defaults.set(categories, forKey: "pocketLink.categories.v1")
+        defaults.set(true, forKey: "pocketLink.seeded.v1")
     }
 }

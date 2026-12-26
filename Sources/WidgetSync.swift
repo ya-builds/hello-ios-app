@@ -1098,9 +1098,6 @@ struct LiveActivityDynamicIslandSettingsRows: View {
                     editingSide = .left
                 }
                 .padding(.leading, 32)
-                Toggle("固定テキストの横にキャラクター",
-                       isOn: $settings.fixedTextShowsCharacter)
-                    .padding(.leading, 32)
             }
             Toggle("キャラクター", isOn: leadingItemBinding(.character))
                 .padding(.leading, 16)
@@ -2032,8 +2029,6 @@ struct LiveActivityPreviewView: View {
             countDisplayRaw: settings.startedIslandCountDisplay.rawValue,
             displayContentRaw: settings.startedDisplayContent.rawNames,
             fixedText: settings.startedFixedText,
-            fixedTextShowsCharacter:
-                settings.startedFixedTextShowsCharacter,
             rightFixedText: settings.startedRightFixedText,
             formatDoneCount: 3,
             formatTargetCount: 8)
@@ -2109,8 +2104,6 @@ struct LiveActivityPreviewView: View {
             overdueColorRaw: settings.remainingOverdueColor.rawValue,
             displayContentRaw: settings.remainingDisplayContent.rawNames,
             fixedText: settings.remainingFixedText,
-            fixedTextShowsCharacter:
-                settings.remainingFixedTextShowsCharacter,
             rightDisplayRaw: settings.remainingRightDisplay.rawValue,
             rightFixedText: settings.remainingRightFixedText,
             nextTaskTitle: selection.nextTask?.title,

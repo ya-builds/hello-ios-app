@@ -652,8 +652,9 @@ struct StartedEntryLiveActivityTimer: View {
     }
 }
 
-/// The "1/3 ›" cycle button at the title row's right end.
-/// In the settings preview it is shown but does not cycle.
+/// The "1/3 ›" cycle button under the elapsed timer, to the
+/// left of 経過 on the Lock Screen. In the settings preview it
+/// is shown but does not cycle.
 struct StartedEntrySwitchButton: View {
     var state: StartedEntryLiveActivityAttributes.ContentState
     var interactive: Bool = true
@@ -830,19 +831,13 @@ struct StartedEntryLiveActivityLockContent: View {
                         size: characterSize)
                 }
                 VStack(alignment: .leading, spacing: 3) {
-                    HStack(spacing: 6) {
-                        Text(state.displayTitle(kind: effectiveKind))
-                            .font(.system(size: titleFontSize)
-                                .weight(.semibold))
-                            .foregroundStyle(
-                                overdueTitleColor ?? foreground)
-                            .lineLimit(2)
-                            .truncationMode(.tail)
-                        Spacer(minLength: 4)
-                        StartedEntrySwitchButton(
-                            state: state, interactive: interactive,
-                            foreground: foreground)
-                    }
+                    Text(state.displayTitle(kind: effectiveKind))
+                        .font(.system(size: titleFontSize)
+                            .weight(.semibold))
+                        .foregroundStyle(
+                            overdueTitleColor ?? foreground)
+                        .lineLimit(2)
+                        .truncationMode(.tail)
                     if showsSubLine {
                         HStack(spacing: 6) {
                             if state.displayContent.contains(.tag),
@@ -868,19 +863,28 @@ struct StartedEntryLiveActivityLockContent: View {
                             .truncationMode(.tail)
                     }
                 }
-                if state.displayContent.contains(.time),
-                   state.appLockDisplay != .hide {
+                Spacer(minLength: 4)
+                if showsTimerColumn {
                     VStack(alignment: .trailing, spacing: 2) {
-                        StartedEntryLiveActivityTimer(
-                            state: state, isStale: isStale)
-                            .font(.system(
-                                size: timerFontSize, weight: .bold,
-                                design: .rounded).monospacedDigit())
-                            .foregroundStyle(
-                                overdueTitleColor ?? foreground)
-                        Text("経過")
-                            .font(.caption.weight(.semibold))
-                            .opacity(0.88)
+                        if showsTimer {
+                            StartedEntryLiveActivityTimer(
+                                state: state, isStale: isStale)
+                                .font(.system(
+                                    size: timerFontSize, weight: .bold,
+                                    design: .rounded).monospacedDigit())
+                                .foregroundStyle(
+                                    overdueTitleColor ?? foreground)
+                        }
+                        HStack(spacing: 6) {
+                            StartedEntrySwitchButton(
+                                state: state, interactive: interactive,
+                                foreground: foreground)
+                            if showsTimer {
+                                Text("経過")
+                                    .font(.caption.weight(.semibold))
+                                    .opacity(0.88)
+                            }
+                        }
                     }
                     .fixedSize(horizontal: true, vertical: false)
                 }
@@ -900,6 +904,20 @@ struct StartedEntryLiveActivityLockContent: View {
         (state.displayContent.contains(.tag)
             && state.appLockDisplay == .show && !state.tag.isEmpty)
             || estimateText != nil
+    }
+
+    private var showsTimer: Bool {
+        state.displayContent.contains(.time)
+            && state.appLockDisplay != .hide
+    }
+
+    /// The timer column also carries the "1/3 ›" switch, so it
+    /// stays when the time item is off but several entries are
+    /// started (the switch alone, with no timer or 経過).
+    private var showsTimerColumn: Bool {
+        showsTimer
+            || (state.appLockDisplay == .show
+                && state.switchText != nil)
     }
 }
 
@@ -953,17 +971,12 @@ struct StartedEntryDynamicIslandPieces {
 
     var expandedCenter: some View {
         VStack(alignment: .leading, spacing: 2) {
-            HStack(spacing: 6) {
-                Text(state.displayTitle(kind: effectiveKind))
-                    .font(.system(size: expandedTitleSize)
-                        .weight(.semibold))
-                    .foregroundStyle(overdueColor ?? .white)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-                StartedEntrySwitchButton(
-                    state: state, interactive: interactive,
-                    foreground: .white)
-            }
+            Text(state.displayTitle(kind: effectiveKind))
+                .font(.system(size: expandedTitleSize)
+                    .weight(.semibold))
+                .foregroundStyle(overdueColor ?? .white)
+                .lineLimit(1)
+                .truncationMode(.tail)
             if showsExpandedSubLine {
                 HStack(spacing: 6) {
                     if state.displayContent.contains(.tag),
@@ -999,14 +1012,33 @@ struct StartedEntryDynamicIslandPieces {
 
     @ViewBuilder
     var expandedTrailing: some View {
-        if state.displayContent.contains(.time),
-           state.appLockDisplay != .hide {
-            StartedEntryLiveActivityTimer(state: state, isStale: isStale)
-                .font(.system(
-                    size: expandedTitleSize + 3, weight: .bold,
-                    design: .rounded).monospacedDigit())
-                .foregroundStyle(overdueColor ?? .white)
+        if showsExpandedTimer || showsExpandedSwitch {
+            VStack(alignment: .trailing, spacing: 2) {
+                if showsExpandedTimer {
+                    StartedEntryLiveActivityTimer(
+                        state: state, isStale: isStale)
+                        .font(.system(
+                            size: expandedTitleSize + 3, weight: .bold,
+                            design: .rounded).monospacedDigit())
+                        .foregroundStyle(overdueColor ?? .white)
+                }
+                StartedEntrySwitchButton(
+                    state: state, interactive: interactive,
+                    foreground: .white)
+            }
         }
+    }
+
+    private var showsExpandedTimer: Bool {
+        state.displayContent.contains(.time)
+            && state.appLockDisplay != .hide
+    }
+
+    /// Same as the Lock Screen: the switch stays reachable
+    /// under where the timer sits even when the time item
+    /// is off.
+    private var showsExpandedSwitch: Bool {
+        state.appLockDisplay == .show && state.switchText != nil
     }
 
     var expandedBottom: some View {
@@ -1054,8 +1086,6 @@ struct StartedEntryDynamicIslandPieces {
                 iconColor: state.appLockDisplay == .hide
                     ? Color(hex: state.accentHex) : itemColor,
                 character: state.leadingItems.contains(.character)
-                    || (state.leadingItems.contains(.fixedText)
-                        && state.showsFixedTextCharacter)
                     ? AnyView(StartedEntryLiveActivityCharacter(
                         state: state, kind: effectiveKind, size: 24))
                     : nil,
@@ -1918,8 +1948,6 @@ struct RemainingDynamicIslandPieces {
     /// shows it.
     private var compactCharacter: AnyView? {
         guard state.leadingItems.contains(.character)
-            || (state.leadingItems.contains(.fixedText)
-                && state.showsFixedTextCharacter)
         else { return nil }
         if state.showsCharacter {
             return AnyView(WidgetCharacterFace(

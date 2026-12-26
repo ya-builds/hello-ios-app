@@ -1458,6 +1458,16 @@ final class BackupSettingsStore: ObservableObject {
                 includeCookies, forKey: "pocketLink.autoBackup.includeCookies")
         }
     }
+    /// Run the orphan cleanup automatically after a successful
+    /// backup. Defaults to off; the cleanup itself decides
+    /// whether it is allowed to delete anything.
+    @Published var cleanupAfterBackup: Bool {
+        didSet {
+            UserDefaults.standard.set(
+                cleanupAfterBackup,
+                forKey: "pocketLink.autoBackup.cleanupAfterBackup")
+        }
+    }
 
     private init() {
         let defaults = UserDefaults.standard
@@ -1490,6 +1500,8 @@ final class BackupSettingsStore: ObservableObject {
         lastSyncError = defaults.string(forKey: "pocketLink.autoBackup.lastSyncError")
         includeCookies = defaults.bool(
             forKey: "pocketLink.autoBackup.includeCookies")
+        cleanupAfterBackup = defaults.bool(
+            forKey: "pocketLink.autoBackup.cleanupAfterBackup")
     }
 
     var isSyncConfigured: Bool {
@@ -1522,6 +1534,7 @@ final class BackupSettingsStore: ObservableObject {
         syncGenerations = 0
         syncWifiOnly = true
         includeCookies = false
+        cleanupAfterBackup = false
         lastSyncError = nil
         defaults.removeObject(forKey: "pocketLink.autoBackup.lastSyncError")
     }
@@ -1549,6 +1562,12 @@ final class BackupSettingsStore: ObservableObject {
     /// backup. A nil value (older backup) means off.
     func importIncludeCookies(_ include: Bool?) {
         includeCookies = include ?? false
+    }
+
+    /// Applies the cleanup-after-backup setting restored from a
+    /// backup. A nil value (older backup) means off.
+    func importCleanupAfterBackup(_ value: Bool?) {
+        cleanupAfterBackup = value ?? false
     }
 
     func setSyncFolder(_ url: URL) {
@@ -1629,6 +1648,14 @@ final class BackupSettingsStore: ObservableObject {
         // Sync copy runs only after the main backup succeeded.
         // Its failure never turns the backup itself into a failure.
         await runSyncCopyIfNeeded()
+        // Automatic orphan cleanup also runs only after the
+        // backup succeeded (manual and Shortcut alike, since
+        // both come through here) and only when the setting is
+        // on. It handles its own failures, so it can never turn
+        // the backup itself into a failure.
+        if cleanupAfterBackup {
+            OrphanCleanup.runAutomaticAfterBackupIfAllowed()
+        }
     }
 
     private func runSyncCopyIfNeeded() async {
@@ -2036,7 +2063,9 @@ enum CombinedBackupBuilder {
                     forKey: "pocketLink.autoBackup.syncGenerations"),
                 wifiOnly: bool("pocketLink.autoBackup.syncWifiOnly", true)),
             backupIncludeCookies: bool(
-                "pocketLink.autoBackup.includeCookies", false)
+                "pocketLink.autoBackup.includeCookies", false),
+            backupCleanupAfterBackup: bool(
+                "pocketLink.autoBackup.cleanupAfterBackup", false)
         )
 
         // Today's record and past expired counts are recomputed
@@ -2164,7 +2193,18 @@ struct BackupSettingsSection: View {
     @ObservedObject private var store = BackupSettingsStore.shared
     @State private var showingFolderPicker = false
     @State private var showingSyncFolderPicker = false
+    /// Orphan-cleanup count / size for the row below. Loaded
+    /// when the row appears (and after a backup finishes), not
+    /// on every render, since it scans the stored files.
+    @State private var cleanupSummary: OrphanCleanup.Summary?
 
+    private var cleanupSummaryText: String {
+        guard let cleanupSummary else { return "確認中" }
+        let size = ByteCountFormatter.string(
+            fromByteCount: cleanupSummary.totalBytes,
+            countStyle: .file)
+        return "\(cleanupSummary.count)件・\(size)"
+    }
 
     var body: some View {
         Section("バックアップ") {
@@ -2266,6 +2306,26 @@ struct BackupSettingsSection: View {
                     .font(.footnote)
                     .foregroundStyle(.secondary)
             }
+            NavigationLink {
+                CleanupView()
+            } label: {
+                HStack {
+                    Label("お掃除確認", systemImage: "trash")
+                    Spacer()
+                    Text(cleanupSummaryText)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .onAppear { cleanupSummary = OrphanCleanup.summary() }
+            .onChange(of: store.isRunning) { _, isRunning in
+                // A backup (and its automatic cleanup) just
+                // finished on this screen; show the new count.
+                if !isRunning {
+                    cleanupSummary = OrphanCleanup.summary()
+                }
+            }
+            Toggle("バックアップ後に自動お掃除",
+                   isOn: $store.cleanupAfterBackup)
         }
         .fileImporter(
             isPresented: $showingFolderPicker,

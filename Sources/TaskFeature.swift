@@ -1771,10 +1771,11 @@ final class TaskStore: ObservableObject {
     /// expiry/generation before the pending actions are applied.
     init(generateOnInit: Bool = true) {
         loadFromDefaults()
-        if generateOnInit {
+        // No photo pruning at launch: orphaned photos are left
+        // for お掃除確認. Pruning still runs as part of save().
+        if generateOnInit, !StartupGuard.isProtected("tasks") {
             generateOccurrences()
         }
-        prunePhotoFiles()
     }
 
     /// The scheduled occurrence for a definition on a scheduled

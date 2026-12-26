@@ -295,9 +295,8 @@ struct RemainingLiveActivityAttributes: ActivityAttributes {
         var displayContentRaw: [String]? = nil
         /// Fixed text for the compact left side. Optional so
         /// activities started by an older version decode; absent
-        /// means 未完 with the character on.
+        /// means 未完.
         var fixedText: String? = nil
-        var fixedTextShowsCharacter: Bool? = nil
         /// Right side of the compact Dynamic Island, split from
         /// the count pattern so 固定テキスト can sit there.
         /// Optional so activities started by an older version
@@ -337,10 +336,6 @@ struct RemainingLiveActivityAttributes: ActivityAttributes {
             let text = fixedText ?? ""
             return text.trimmingCharacters(
                 in: .whitespacesAndNewlines).isEmpty ? "未完" : text
-        }
-
-        var showsFixedTextCharacter: Bool {
-            fixedTextShowsCharacter ?? true
         }
 
         var displayContent: LiveActivityDisplayContent {
@@ -667,8 +662,6 @@ actor RemainingLiveActivityManager {
             overdueColorRaw: settings.remainingOverdueColor.rawValue,
             displayContentRaw: settings.remainingDisplayContent.rawNames,
             fixedText: settings.remainingFixedText,
-            fixedTextShowsCharacter:
-                settings.remainingFixedTextShowsCharacter,
             rightDisplayRaw: settings.remainingRightDisplay.rawValue,
             rightFixedText: settings.remainingRightFixedText,
             nextTaskTitle: nextTask.map { String($0.title.prefix(160)) },

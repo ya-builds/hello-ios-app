@@ -70,9 +70,8 @@ struct StartedEntryLiveActivityAttributes: ActivityAttributes {
         var displayContentRaw: [String]? = nil
         /// Fixed text for the compact left side. Optional so
         /// activities started by an older version decode; absent
-        /// means 開始 with the character on.
+        /// means 開始.
         var fixedText: String? = nil
-        var fixedTextShowsCharacter: Bool? = nil
         /// Fixed text for the compact right side, shown when
         /// `rightDisplayRaw` is 固定テキスト. Optional so
         /// activities started by an older version decode; absent
@@ -87,10 +86,6 @@ struct StartedEntryLiveActivityAttributes: ActivityAttributes {
             let text = fixedText ?? ""
             return text.trimmingCharacters(
                 in: .whitespacesAndNewlines).isEmpty ? "開始" : text
-        }
-
-        var showsFixedTextCharacter: Bool {
-            fixedTextShowsCharacter ?? true
         }
 
         var displayContent: LiveActivityDisplayContent {
@@ -635,8 +630,6 @@ actor StartedEntryLiveActivityManager {
             countDisplayRaw: settings.startedIslandCountDisplay.rawValue,
             displayContentRaw: settings.startedDisplayContent.rawNames,
             fixedText: settings.startedFixedText,
-            fixedTextShowsCharacter:
-                settings.startedFixedTextShowsCharacter,
             rightFixedText: settings.startedRightFixedText,
             formatDoneCount: formatDoneCount
                 ?? PhoneWidgetStore.todayFormatCounts()?.done,
