@@ -13,28 +13,47 @@ import WidgetKit
 // MARK: - Common pieces
 
 /// Compact Dynamic Island name, cut to the user-chosen character
-/// count from the left with an ellipsis. The island width (and
-/// whether iOS hides the clock/battery) depends on the device,
-/// so the count is a setting rather than a fixed width.
+/// count from the left. No ellipsis is added: the chosen count
+/// is the number of characters shown, and an extra ellipsis
+/// glyph only made the system truncate one character earlier.
 func dynamicIslandName(_ title: String, limit: Int) -> String {
     let limit = min(max(limit, 1), 10)
     guard title.count > limit else { return title }
-    return String(title.prefix(limit)) + "…"
+    return String(title.prefix(limit))
 }
 
 /// Compact Dynamic Island name, shared by the started-entry
-/// and remaining-tasks islands. Width is left to the system:
-/// no fixed or measured width is specified, only the
-/// user-chosen character count cuts the name.
+/// and remaining-tasks islands.
+///
+/// The compact leading region the system grants is limited
+/// (about 110pt beside the camera on current devices), so a
+/// fixed footnote size truncated a 10-character name to 6-8
+/// characters even with no width specified. The font therefore
+/// shrinks with the character count so the chosen count fits
+/// the region, and the text is fixed horizontally so SwiftUI
+/// does not truncate it first. `reservedWidth` is the space
+/// the icon / character items beside the name take.
 struct DynamicIslandCompactName: View {
     let text: String
     var color: Color = .white
+    var reservedWidth: CGFloat = 0
+
+    private var fontSize: CGFloat {
+        let count = max(1, text.count)
+        // Full-width characters are about one em wide; digits
+        // and Latin letters are narrower, so this is the safe
+        // side. 118pt is the usable leading width observed on
+        // device; keep a small margin.
+        let available = max(40, 118 - reservedWidth)
+        return min(13, available / CGFloat(count))
+    }
 
     var body: some View {
         Text(text)
-            .font(.footnote.weight(.semibold))
+            .font(.system(size: fontSize, weight: .semibold))
             .foregroundStyle(color)
             .lineLimit(1)
+            .fixedSize(horizontal: true, vertical: false)
     }
 }
 
@@ -65,7 +84,10 @@ struct DynamicIslandCompactLeading: View {
                 character
             }
             if let name {
-                DynamicIslandCompactName(text: name, color: nameColor)
+                DynamicIslandCompactName(
+                    text: name, color: nameColor,
+                    reservedWidth: (iconSystemName == nil ? 0 : 24)
+                        + (character == nil ? 0 : 32))
             }
         }
     }

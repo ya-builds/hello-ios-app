@@ -487,17 +487,9 @@ struct RemainingStartedLiveActivitySettingsScreen: View {
     var showsCharacter: Bool
     var previewEntries: [PhoneWidgetEntry]
     @Binding var pomodoroSettings: PomodoroSettings
-    @State private var overduePreview = false
 
     var body: some View {
         List {
-            Section {
-                Picker("表示例", selection: $overduePreview) {
-                    Text("通常").tag(false)
-                    Text("超過").tag(true)
-                }
-                .pickerStyle(.segmented)
-            }
             RemainingStartedKindSettingsSection(
                 kind: kind,
                 liveActivityPhoto: liveActivityPhoto,
@@ -505,7 +497,6 @@ struct RemainingStartedLiveActivitySettingsScreen: View {
                 characterID: characterID,
                 showsCharacter: showsCharacter,
                 previewEntries: previewEntries,
-                overduePreview: overduePreview,
                 pomodoroSettings: $pomodoroSettings)
         }
         .navigationTitle(kind.title)
@@ -523,8 +514,13 @@ struct RemainingStartedKindSettingsSection: View {
     var characterID: String
     var showsCharacter: Bool
     var previewEntries: [PhoneWidgetEntry]
-    var overduePreview: Bool
     @Binding var pomodoroSettings: PomodoroSettings
+    // Each preview carries its own 通常／超過 switch, attached
+    // to that preview, so it does not read as a setting that
+    // splits the whole screen.
+    @State private var lockOverduePreview = false
+    @State private var islandOverduePreview = false
+    @State private var widgetOverduePreview = false
 
     private var isEnabled: Bool {
         switch kind {
@@ -591,6 +587,23 @@ struct RemainingStartedKindSettingsSection: View {
         }
     }
 
+    /// 通常／超過 switch shown directly above one preview.
+    private func previewStatePicker(
+        _ selection: Binding<Bool>
+    ) -> some View {
+        HStack(spacing: 8) {
+            Text("表示例")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            Picker("表示例", selection: selection) {
+                Text("通常").tag(false)
+                Text("超過").tag(true)
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+        }
+    }
+
     @ViewBuilder
     private var headerAndCommonRows: some View {
         LiveActivitySectionHeader(
@@ -610,6 +623,7 @@ struct RemainingStartedKindSettingsSection: View {
     private var lockScreenRows: some View {
         LiveActivitySubheading(title: "ロック画面・Live Activity")
         if isEnabled {
+            previewStatePicker($lockOverduePreview)
             LiveActivityPreviewRow(
                 kind: kind.previewKind,
                 settings: pomodoroSettings,
@@ -618,7 +632,7 @@ struct RemainingStartedKindSettingsSection: View {
                 showsCharacter: showsCharacter,
                 photo: liveActivityPhoto,
                 previewEntries: previewEntries,
-                overduePreview: overduePreview)
+                overduePreview: lockOverduePreview)
         }
         LiveActivityLockSettingsRows(
             kind: kind, settings: kindDisplayBinding)
@@ -630,6 +644,7 @@ struct RemainingStartedKindSettingsSection: View {
         LiveActivitySubheading(
             title: "Dynamic Island（小さい表示）")
         if isEnabled {
+            previewStatePicker($islandOverduePreview)
             LiveActivityPreviewRow(
                 kind: kind.previewKind,
                 surface: .dynamicIsland,
@@ -639,7 +654,7 @@ struct RemainingStartedKindSettingsSection: View {
                 showsCharacter: showsCharacter,
                 photo: liveActivityPhoto,
                 previewEntries: previewEntries,
-                overduePreview: overduePreview)
+                overduePreview: islandOverduePreview)
         }
         LiveActivityDynamicIslandSettingsRows(
             settings: kindDisplayBinding,
@@ -650,9 +665,10 @@ struct RemainingStartedKindSettingsSection: View {
     @ViewBuilder
     private var widgetRows: some View {
         LiveActivitySubheading(title: "ウィジェット")
+        previewStatePicker($widgetOverduePreview)
         WidgetKindPreview(
             kind: kind, settings: pomodoroSettings,
-            overduePreview: overduePreview)
+            overduePreview: widgetOverduePreview)
             .listRowInsets(EdgeInsets(
                 top: 8, leading: 12, bottom: 8, trailing: 12))
         WidgetKindSettingsRows(
