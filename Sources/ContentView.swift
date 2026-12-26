@@ -6056,7 +6056,7 @@ struct ContentView: View {
         .sheet(isPresented: presentedBinding($showingBulkTags, fromSettings: true)) { bulkTagsSheetView }
         .sheet(item: presentedItemBinding($pendingBackup, fromSettings: true)) { backup in importBackupSheetView(backup) }
         .sheet(item: presentedItemBinding($pendingTaskImport, fromSettings: true)) { preview in taskImportSheetView(preview) }
-        .sheet(item: Binding(
+        .sheet(item: Binding<NovelDomainSheetItem?>(
             get: { novelEditingDomain.map {
                 NovelDomainSheetItem(domain: $0) } },
             set: { novelEditingDomain = $0?.domain }

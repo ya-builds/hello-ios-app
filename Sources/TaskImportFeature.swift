@@ -448,7 +448,13 @@ struct TaskImportPreviewView: View {
         preview.items.filter { selectedIDs.contains($0.id) }
     }
 
-    private var importGroups: [(title: String, items: [TaskImportItem])] {
+    private struct ImportGroup: Identifiable {
+        var title: String
+        var items: [TaskImportItem]
+        var id: String { title }
+    }
+
+    private var importGroups: [ImportGroup] {
         let repeating = preview.items.filter {
             $0.definition.map { $0.repeatKind != .once } ?? false
         }
@@ -457,9 +463,9 @@ struct TaskImportPreviewView: View {
         }
         let templates = preview.items.filter { $0.template != nil }
         return [
-            ("繰り返しの定義", repeating),
-            ("タスク定義", oneOff),
-            ("テンプレート", templates),
+            ImportGroup(title: "繰り返しの定義", items: repeating),
+            ImportGroup(title: "タスク定義", items: oneOff),
+            ImportGroup(title: "テンプレート", items: templates),
         ].filter { !$0.items.isEmpty }
     }
 
@@ -474,7 +480,7 @@ struct TaskImportPreviewView: View {
                 // Repeat definitions, one-off tasks and templates
                 // are separated under their own headings so it is
                 // clear which entries repeat.
-                ForEach(importGroups, id: \.title) { group in
+                ForEach(importGroups) { group in
                     Section {
                         if expandedGroups.contains(group.title) {
                             ForEach(group.items) { item in
