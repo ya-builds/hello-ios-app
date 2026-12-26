@@ -2789,11 +2789,11 @@ enum RemainingNotificationActionHandler {
 
 struct RemainingNotificationRuleRow: View {
     let rule: RemainingNotificationRule
+    /// True for the overall rule individual notifications use.
+    var isIndividualOverallRule = false
     let onEdit: () -> Void
     let onEnabledChanged: (Bool) -> Void
     var taskTags: Set<String> = []
-    /// True for the overall rule individual notifications use.
-    var isIndividualOverallRule = false
 
     var body: some View {
         HStack(spacing: 12) {
