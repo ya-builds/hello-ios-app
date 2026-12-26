@@ -176,6 +176,11 @@ struct LiveActivityKindDisplaySettings: Equatable {
     /// Lock Screen / expanded Dynamic Island content. The name
     /// is always present; the other items are independent.
     var displayContent: LiveActivityDisplayContent
+    /// Fixed text for the compact Dynamic Island left side,
+    /// shown when `leadingItems` contains `.fixedText`.
+    var fixedText: String
+    /// Character beside the fixed text, separate per kind.
+    var fixedTextShowsCharacter: Bool
 }
 
 /// Content shown for one remaining or started entry on the Lock
@@ -290,6 +295,7 @@ struct RemainingDynamicIslandLeadingItems:
     static let icon = RemainingDynamicIslandLeadingItems(rawValue: 1 << 0)
     static let character = RemainingDynamicIslandLeadingItems(rawValue: 1 << 1)
     static let name = RemainingDynamicIslandLeadingItems(rawValue: 1 << 2)
+    static let fixedText = RemainingDynamicIslandLeadingItems(rawValue: 1 << 3)
 
     /// The default combination, matching the look before the
     /// left/right split: paw icon plus task name.
@@ -302,6 +308,7 @@ struct RemainingDynamicIslandLeadingItems:
         if contains(.icon) { names.append("icon") }
         if contains(.character) { names.append("character") }
         if contains(.name) { names.append("name") }
+        if contains(.fixedText) { names.append("fixedText") }
         return names
     }
 
@@ -316,6 +323,7 @@ struct RemainingDynamicIslandLeadingItems:
             case "icon": items.insert(.icon)
             case "character": items.insert(.character)
             case "name": items.insert(.name)
+            case "fixedText": items.insert(.fixedText)
             default: break
             }
         }
@@ -451,6 +459,11 @@ struct PomodoroSettings: Codable, Equatable {
     /// Remaining-task widget rows show the start time. Off by
     /// default, matching the widget look before this setting.
     var remainingWidgetShowsTime: Bool = false
+    /// Fixed text on the compact Dynamic Island left side for
+    /// remaining tasks, and whether the character sits beside
+    /// it. Defaults 未完 with the character on.
+    var remainingFixedText: String = "未完"
+    var remainingFixedTextShowsCharacter: Bool = true
     /// Started-entry counterparts of the remaining-task display
     /// settings above, so both kinds share one settings screen
     /// with separate values. Defaults reproduce the started-entry
@@ -467,6 +480,10 @@ struct PomodoroSettings: Codable, Equatable {
     var startedLockCharacterSize: RemainingLockCharacterSize = .standard
     /// Started-entry widget rows show the start time.
     var startedWidgetShowsTime: Bool = false
+    /// Started-entry fixed text counterpart. Defaults 開始
+    /// with the character on.
+    var startedFixedText: String = "開始"
+    var startedFixedTextShowsCharacter: Bool = true
     var startedDisplayContent: LiveActivityDisplayContent =
         .startedDefault(lockRowCount: 3)
     /// Lock Screen Pomodoro character size, the same choices the
@@ -515,6 +532,8 @@ struct PomodoroSettings: Codable, Equatable {
         remainingLockCharacterSize: RemainingLockCharacterSize = .standard,
         remainingOverdueColor: RemainingOverdueColor = .lightRed,
         remainingWidgetShowsTime: Bool = false,
+        remainingFixedText: String = "未完",
+        remainingFixedTextShowsCharacter: Bool = true,
         startedLeadingItems: RemainingDynamicIslandLeadingItems =
             [.character],
         startedRightDisplay: LiveActivityRightDisplay = .time,
@@ -524,6 +543,8 @@ struct PomodoroSettings: Codable, Equatable {
         startedLockButtonSize: RemainingLockButtonSize = .standard,
         startedLockCharacterSize: RemainingLockCharacterSize = .standard,
         startedWidgetShowsTime: Bool = false,
+        startedFixedText: String = "開始",
+        startedFixedTextShowsCharacter: Bool = true,
         startedDisplayContent: LiveActivityDisplayContent =
             .startedDefault(lockRowCount: 3),
         pomodoroLockCharacterSize: RemainingLockCharacterSize = .standard,
@@ -565,6 +586,9 @@ struct PomodoroSettings: Codable, Equatable {
         self.remainingLockCharacterSize = remainingLockCharacterSize
         self.remainingOverdueColor = remainingOverdueColor
         self.remainingWidgetShowsTime = remainingWidgetShowsTime
+        self.remainingFixedText = remainingFixedText
+        self.remainingFixedTextShowsCharacter =
+            remainingFixedTextShowsCharacter
         self.startedLeadingItems = startedLeadingItems
         self.startedRightDisplay = startedRightDisplay
         self.startedOverdueColor = startedOverdueColor
@@ -573,6 +597,9 @@ struct PomodoroSettings: Codable, Equatable {
         self.startedLockButtonSize = startedLockButtonSize
         self.startedLockCharacterSize = startedLockCharacterSize
         self.startedWidgetShowsTime = startedWidgetShowsTime
+        self.startedFixedText = startedFixedText
+        self.startedFixedTextShowsCharacter =
+            startedFixedTextShowsCharacter
         self.startedDisplayContent = startedDisplayContent
         self.pomodoroLockCharacterSize = pomodoroLockCharacterSize
         self.updatedAt = updatedAt
@@ -618,6 +645,8 @@ struct PomodoroSettings: Codable, Equatable {
         case remainingLockCharacterSize
         case remainingOverdueColor
         case remainingWidgetShowsTime
+        case remainingFixedText
+        case remainingFixedTextShowsCharacter
         case startedLeadingItems
         case startedRightDisplay
         case startedOverdueColor
@@ -626,6 +655,8 @@ struct PomodoroSettings: Codable, Equatable {
         case startedLockButtonSize
         case startedLockCharacterSize
         case startedWidgetShowsTime
+        case startedFixedText
+        case startedFixedTextShowsCharacter
         case startedDisplayContent
         case pomodoroLockCharacterSize
         case updatedAt
@@ -787,6 +818,18 @@ struct PomodoroSettings: Codable, Equatable {
         remainingWidgetShowsTime = try container.decodeIfPresent(
             Bool.self, forKey: .remainingWidgetShowsTime
         ) ?? false
+        // Absent in older settings/backups, and empty input
+        // returns to the default: 未完, character on.
+        let decodedRemainingFixedText = try container.decodeIfPresent(
+            String.self, forKey: .remainingFixedText
+        ) ?? ""
+        remainingFixedText = decodedRemainingFixedText
+            .trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? "未完" : decodedRemainingFixedText
+        remainingFixedTextShowsCharacter =
+            try container.decodeIfPresent(
+                Bool.self, forKey: .remainingFixedTextShowsCharacter
+            ) ?? true
         // Started-entry display settings. Absent in older
         // settings/backups: derive the left/right sides from the
         // old combined choice so the look does not change, and
@@ -827,6 +870,16 @@ struct PomodoroSettings: Codable, Equatable {
         startedWidgetShowsTime = try container.decodeIfPresent(
             Bool.self, forKey: .startedWidgetShowsTime
         ) ?? false
+        let decodedStartedFixedText = try container.decodeIfPresent(
+            String.self, forKey: .startedFixedText
+        ) ?? ""
+        startedFixedText = decodedStartedFixedText
+            .trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? "開始" : decodedStartedFixedText
+        startedFixedTextShowsCharacter =
+            try container.decodeIfPresent(
+                Bool.self, forKey: .startedFixedTextShowsCharacter
+            ) ?? true
         // Absent in older settings/backups: keep the look the
         // former started row count produced.
         startedDisplayContent = try container.decodeIfPresent(
@@ -970,6 +1023,13 @@ struct PomodoroSettings: Codable, Equatable {
             forKey: .remainingWidgetShowsTime
         )
         try container.encode(
+            remainingFixedText, forKey: .remainingFixedText
+        )
+        try container.encode(
+            remainingFixedTextShowsCharacter,
+            forKey: .remainingFixedTextShowsCharacter
+        )
+        try container.encode(
             startedLeadingItems.rawNames,
             forKey: .startedLeadingItems
         )
@@ -1000,6 +1060,13 @@ struct PomodoroSettings: Codable, Equatable {
         try container.encode(
             startedWidgetShowsTime,
             forKey: .startedWidgetShowsTime
+        )
+        try container.encode(
+            startedFixedText, forKey: .startedFixedText
+        )
+        try container.encode(
+            startedFixedTextShowsCharacter,
+            forKey: .startedFixedTextShowsCharacter
         )
         try container.encode(
             startedDisplayContent.rawNames,
@@ -1079,7 +1146,10 @@ struct PomodoroSettings: Codable, Equatable {
                 lockButtonSize: startedLockButtonSize,
                 lockCharacterSize: startedLockCharacterSize,
                 widgetShowsTime: startedWidgetShowsTime,
-                displayContent: startedDisplayContent)
+                displayContent: startedDisplayContent,
+                fixedText: startedFixedText,
+                fixedTextShowsCharacter:
+                    startedFixedTextShowsCharacter)
         }
         set {
             startedLeadingItems = newValue.leadingItems
@@ -1097,6 +1167,9 @@ struct PomodoroSettings: Codable, Equatable {
             startedLockCharacterSize = newValue.lockCharacterSize
             startedWidgetShowsTime = newValue.widgetShowsTime
             startedDisplayContent = newValue.displayContent
+            startedFixedText = newValue.fixedText
+            startedFixedTextShowsCharacter =
+                newValue.fixedTextShowsCharacter
         }
     }
 
@@ -1116,7 +1189,10 @@ struct PomodoroSettings: Codable, Equatable {
                 lockButtonSize: remainingLockButtonSize,
                 lockCharacterSize: remainingLockCharacterSize,
                 widgetShowsTime: remainingWidgetShowsTime,
-                displayContent: remainingDisplayContent)
+                displayContent: remainingDisplayContent,
+                fixedText: remainingFixedText,
+                fixedTextShowsCharacter:
+                    remainingFixedTextShowsCharacter)
         }
         set {
             remainingDynamicIslandLeadingItems = newValue.leadingItems
@@ -1139,6 +1215,9 @@ struct PomodoroSettings: Codable, Equatable {
             remainingLockCharacterSize = newValue.lockCharacterSize
             remainingWidgetShowsTime = newValue.widgetShowsTime
             remainingDisplayContent = newValue.displayContent
+            remainingFixedText = newValue.fixedText
+            remainingFixedTextShowsCharacter =
+                newValue.fixedTextShowsCharacter
         }
     }
 
@@ -1197,6 +1276,11 @@ struct PomodoroSettings: Codable, Equatable {
             remainingLockCharacterSize: remainingLockCharacterSize,
             remainingOverdueColor: remainingOverdueColor,
             remainingWidgetShowsTime: remainingWidgetShowsTime,
+            remainingFixedText: remainingFixedText
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .isEmpty ? "未完" : remainingFixedText,
+            remainingFixedTextShowsCharacter:
+                remainingFixedTextShowsCharacter,
             startedLeadingItems: startedLeadingItems,
             startedRightDisplay: startedRightDisplay,
             startedOverdueColor: startedOverdueColor,
@@ -1205,6 +1289,11 @@ struct PomodoroSettings: Codable, Equatable {
             startedLockButtonSize: startedLockButtonSize,
             startedLockCharacterSize: startedLockCharacterSize,
             startedWidgetShowsTime: startedWidgetShowsTime,
+            startedFixedText: startedFixedText
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .isEmpty ? "開始" : startedFixedText,
+            startedFixedTextShowsCharacter:
+                startedFixedTextShowsCharacter,
             startedDisplayContent: startedContent,
             pomodoroLockCharacterSize: pomodoroLockCharacterSize,
             updatedAt: updatedAt

@@ -72,6 +72,9 @@ struct DynamicIslandCompactLeading: View {
     /// Name item, nil when it is off.
     var name: String? = nil
     var nameColor: Color = .white
+    /// Fixed-text item, nil when it is off. No length limit;
+    /// a long text is truncated by the island.
+    var fixedText: String? = nil
 
     var body: some View {
         HStack(spacing: 4) {
@@ -82,6 +85,13 @@ struct DynamicIslandCompactLeading: View {
             }
             if let character {
                 character
+            }
+            if let fixedText {
+                Text(fixedText)
+                    .font(.subheadline.weight(.bold))
+                    .foregroundStyle(nameColor)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
             }
             if let name {
                 DynamicIslandCompactName(
@@ -1018,6 +1028,8 @@ struct StartedEntryDynamicIslandPieces {
                 iconColor: state.appLockDisplay == .hide
                     ? Color(hex: state.accentHex) : itemColor,
                 character: state.leadingItems.contains(.character)
+                    || (state.leadingItems.contains(.fixedText)
+                        && state.showsFixedTextCharacter)
                     ? AnyView(StartedEntryLiveActivityCharacter(
                         state: state, kind: effectiveKind, size: 24))
                     : nil,
@@ -1026,7 +1038,10 @@ struct StartedEntryDynamicIslandPieces {
                         state.displayTitle(kind: effectiveKind),
                         limit: state.nameCharacterLimit)
                     : nil,
-                nameColor: overdueColor ?? .white)
+                nameColor: overdueColor ?? .white,
+                fixedText: state.leadingItems.contains(.fixedText)
+                    && state.appLockDisplay != .hide
+                    ? state.effectiveFixedText : nil)
             .accessibilityLabel(state.displayTitle(kind: effectiveKind))
         }
     }
@@ -1750,7 +1765,10 @@ struct RemainingDynamicIslandPieces {
     /// hidden falls back to the paw, unless the icon already
     /// shows it.
     private var compactCharacter: AnyView? {
-        guard state.leadingItems.contains(.character) else { return nil }
+        guard state.leadingItems.contains(.character)
+            || (state.leadingItems.contains(.fixedText)
+                && state.showsFixedTextCharacter)
+        else { return nil }
         if state.showsCharacter {
             return AnyView(WidgetCharacterFace(
                 characterID: state.characterID,
@@ -1791,7 +1809,10 @@ struct RemainingDynamicIslandPieces {
                         state.compactLeadingTitle,
                         limit: state.nameCharacterLimit)
                     : nil,
-                nameColor: overdueColor ?? .white)
+                nameColor: overdueColor ?? .white,
+                fixedText: state.leadingItems.contains(.fixedText)
+                    && state.appLockDisplay != .hide
+                    ? state.effectiveFixedText : nil)
             .accessibilityLabel(state.remainingCount == 0
                                 ? "タスクはおしまい"
                                 : "次のタスク、\(state.compactLeadingTitle)")

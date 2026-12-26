@@ -68,6 +68,21 @@ struct StartedEntryLiveActivityAttributes: ActivityAttributes {
         var totalCount: Int? = nil
         var countDisplayRaw: String? = nil
         var displayContentRaw: [String]? = nil
+        /// Fixed text for the compact left side. Optional so
+        /// activities started by an older version decode; absent
+        /// means 開始 with the character on.
+        var fixedText: String? = nil
+        var fixedTextShowsCharacter: Bool? = nil
+
+        var effectiveFixedText: String {
+            let text = fixedText ?? ""
+            return text.trimmingCharacters(
+                in: .whitespacesAndNewlines).isEmpty ? "開始" : text
+        }
+
+        var showsFixedTextCharacter: Bool {
+            fixedTextShowsCharacter ?? true
+        }
 
         var displayContent: LiveActivityDisplayContent {
             displayContentRaw.map(
@@ -564,7 +579,10 @@ actor StartedEntryLiveActivityManager {
             totalCount: max(totalCount ?? normalizedItems.count,
                             normalizedItems.count),
             countDisplayRaw: settings.liveActivityCountDisplay.rawValue,
-            displayContentRaw: settings.startedDisplayContent.rawNames
+            displayContentRaw: settings.startedDisplayContent.rawNames,
+            fixedText: settings.startedFixedText,
+            fixedTextShowsCharacter:
+                settings.startedFixedTextShowsCharacter
         )
         let relevanceScore = LiveActivityDynamicIslandPriority
             .startedScore(

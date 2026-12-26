@@ -272,6 +272,13 @@ enum RemainingStartedKind {
         case .started: return "経過時間"
         }
     }
+
+    var defaultFixedText: String {
+        switch self {
+        case .remaining: return "未完"
+        case .started: return "開始"
+        }
+    }
 }
 
 /// 共通 / ポモドーロ in the Live Activity disclosure, plus the
@@ -658,7 +665,8 @@ struct RemainingStartedKindSettingsSection: View {
         }
         LiveActivityDynamicIslandSettingsRows(
             settings: kindDisplayBinding,
-            rightTimeLabel: kind.rightTimeLabel)
+            rightTimeLabel: kind.rightTimeLabel,
+            defaultFixedText: kind.defaultFixedText)
             .disabled(!isEnabled)
     }
 
@@ -1032,12 +1040,33 @@ struct LiveActivityDynamicIslandSettingsRows: View {
     @Binding var settings: LiveActivityKindDisplaySettings
     /// 開始時刻 for remaining, 経過時間 for started.
     var rightTimeLabel: String
+    /// 未完 for remaining, 開始 for started.
+    var defaultFixedText: String
+    /// Draft while editing, so clearing the field does not
+    /// bounce straight back to the default mid-edit; empty
+    /// commits back to the default on submit / focus loss.
+    @State private var fixedTextDraft: String?
+    @FocusState private var fixedTextFocused: Bool
 
     var body: some View {
         Group {
             Text("Dynamic Islandの左側")
             Toggle("名前", isOn: leadingItemBinding(.name))
                 .padding(.leading, 16)
+            Toggle("固定テキスト", isOn: leadingItemBinding(.fixedText))
+                .padding(.leading, 16)
+            if settings.leadingItems.contains(.fixedText) {
+                TextField("固定テキスト", text: fixedTextBinding)
+                    .padding(.leading, 32)
+                    .focused($fixedTextFocused)
+                    .onSubmit { commitFixedText() }
+                    .onChange(of: fixedTextFocused) { _, focused in
+                        if !focused { commitFixedText() }
+                    }
+                Toggle("固定テキストの横にキャラクター",
+                       isOn: $settings.fixedTextShowsCharacter)
+                    .padding(.leading, 32)
+            }
             Toggle("キャラクター", isOn: leadingItemBinding(.character))
                 .padding(.leading, 16)
             Toggle("アイコン", isOn: leadingItemBinding(.icon))
@@ -1081,6 +1110,28 @@ struct LiveActivityDynamicIslandSettingsRows: View {
                     .foregroundStyle(.secondary)
             }
         }
+    }
+
+    private var fixedTextBinding: Binding<String> {
+        Binding(
+            get: { fixedTextDraft ?? settings.fixedText },
+            set: { value in
+                fixedTextDraft = value
+                if !value.trimmingCharacters(
+                    in: .whitespacesAndNewlines).isEmpty {
+                    settings.fixedText = value
+                }
+            }
+        )
+    }
+
+    private func commitFixedText() {
+        if (fixedTextDraft ?? settings.fixedText)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .isEmpty {
+            settings.fixedText = defaultFixedText
+        }
+        fixedTextDraft = nil
     }
 
     private func leadingItemBinding(
@@ -1755,7 +1806,10 @@ struct LiveActivityPreviewView: View {
             selectedEntryID: items[0].entryID,
             totalCount: 3,
             countDisplayRaw: settings.liveActivityCountDisplay.rawValue,
-            displayContentRaw: settings.startedDisplayContent.rawNames)
+            displayContentRaw: settings.startedDisplayContent.rawNames,
+            fixedText: settings.startedFixedText,
+            fixedTextShowsCharacter:
+                settings.startedFixedTextShowsCharacter)
     }
 
     private var remainingState: RemainingLiveActivityAttributes.ContentState {
@@ -1827,7 +1881,10 @@ struct LiveActivityPreviewView: View {
             lockCharacterSizeRaw:
                 settings.remainingLockCharacterSize.rawValue,
             overdueColorRaw: settings.remainingOverdueColor.rawValue,
-            displayContentRaw: settings.remainingDisplayContent.rawNames)
+            displayContentRaw: settings.remainingDisplayContent.rawNames,
+            fixedText: settings.remainingFixedText,
+            fixedTextShowsCharacter:
+                settings.remainingFixedTextShowsCharacter)
     }
 
     // MARK: Layout

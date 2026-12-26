@@ -282,6 +282,21 @@ struct RemainingLiveActivityAttributes: ActivityAttributes {
         /// "estimate" / "memo"). Optional so activities started
         /// by an older version decode; absent means name + time.
         var displayContentRaw: [String]? = nil
+        /// Fixed text for the compact left side. Optional so
+        /// activities started by an older version decode; absent
+        /// means 未完 with the character on.
+        var fixedText: String? = nil
+        var fixedTextShowsCharacter: Bool? = nil
+
+        var effectiveFixedText: String {
+            let text = fixedText ?? ""
+            return text.trimmingCharacters(
+                in: .whitespacesAndNewlines).isEmpty ? "未完" : text
+        }
+
+        var showsFixedTextCharacter: Bool {
+            fixedTextShowsCharacter ?? true
+        }
 
         var displayContent: LiveActivityDisplayContent {
             displayContentRaw.map(
@@ -564,7 +579,10 @@ actor RemainingLiveActivityManager {
             lockCharacterSizeRaw:
                 settings.remainingLockCharacterSize.rawValue,
             overdueColorRaw: settings.remainingOverdueColor.rawValue,
-            displayContentRaw: settings.remainingDisplayContent.rawNames
+            displayContentRaw: settings.remainingDisplayContent.rawNames,
+            fixedText: settings.remainingFixedText,
+            fixedTextShowsCharacter:
+                settings.remainingFixedTextShowsCharacter
         )
         let relevanceScore = LiveActivityDynamicIslandPriority
             .remainingScore(mode: settings.dynamicIslandPriorityMode)
