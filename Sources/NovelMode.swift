@@ -2097,7 +2097,7 @@ struct NovelSettingsSection: View {
     /// editor), so presentation lives one level up.
     @Binding var editingDomain: String?
     @ObservedObject private var store = NovelStore.shared
-    @State private var newDomain = 
+    @State private var newDomain = ""
 
     var body: some View {
         DisclosureGroup("小説", isExpanded: $isExpanded) {
