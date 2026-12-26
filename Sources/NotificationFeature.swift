@@ -400,8 +400,6 @@ struct RemainingNotificationContext {
     /// Tags whose kind is `.task`. A rule for one of these tags is a task
     /// notification rule instead of a remaining-item rule.
     var taskTags: Set<String> = []
-    /// True for the overall rule individual notifications use.
-    var isIndividualOverallRule = false
     /// Tag display order; for a multi-tag site the highest tag in this
     /// order supplies the notification settings.
     var tagOrder: [String] = []
@@ -2794,6 +2792,8 @@ struct RemainingNotificationRuleRow: View {
     let onEdit: () -> Void
     let onEnabledChanged: (Bool) -> Void
     var taskTags: Set<String> = []
+    /// True for the overall rule individual notifications use.
+    var isIndividualOverallRule = false
 
     var body: some View {
         HStack(spacing: 12) {
