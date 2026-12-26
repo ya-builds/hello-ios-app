@@ -367,6 +367,8 @@ actor StartedEntryLiveActivityManager {
     ) async {
         await shared.syncNow(
             items: items, totalCount: totalCount,
+            formatDoneCount: formatDoneCount,
+            formatTargetCount: formatTargetCount,
             enabled: enabled, displayContext: displayContext)
     }
 
@@ -380,6 +382,8 @@ actor StartedEntryLiveActivityManager {
     ) async {
         await shared.upsertNow(
             item: item, totalCount: totalCount,
+            formatDoneCount: formatDoneCount,
+            formatTargetCount: formatTargetCount,
             enabled: enabled, displayContext: displayContext)
     }
 

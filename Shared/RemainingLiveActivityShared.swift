@@ -543,6 +543,9 @@ actor RemainingLiveActivityManager {
             nextTag: nextTag,
             nearCount: nearCount,
             selectionMode: selectionMode,
+            nextTask: nextTask,
+            formatDoneCount: formatDoneCount,
+            formatTargetCount: formatTargetCount,
             enabled: enabled,
             staleDate: staleDate,
             displayContext: displayContext
