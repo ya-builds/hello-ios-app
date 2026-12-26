@@ -5432,7 +5432,7 @@ struct ContentView: View {
                     ForEach(CheckTiming.allCases) { timing in Text(timing.label).tag(timing.rawValue) }
                 }
                 .tint(.primary)
-                Toggle("Wi-Fi先読み", isOn: $wifiPrefetch)
+                Toggle("自動更新・保存", isOn: $wifiPrefetch)
                 DatePicker("日替わり時刻", selection: Binding(
                     get: {
                         Calendar.current.date(bySettingHour: taskStore.dayBoundaryMinutes / 60, minute: taskStore.dayBoundaryMinutes % 60, second: 0, of: Date()) ?? Date()
