@@ -1069,6 +1069,10 @@ struct BehaviorBackup: Codable {
     var hideDoneToday: Bool
     var doneDisplayMode: String
     var wifiPrefetch: Bool
+    /// Future-task list repeat preview. Optional so older
+    /// backups still decode; missing means off / 30 days.
+    var futureRepeatPreviewEnabled: Bool? = nil
+    var futureRepeatPreviewDays: Int? = nil
     /// Pomodoro settings. Optional so older backups still decode.
     var pomodoro: PomodoroSettings? = nil
     /// HealthKit step goal. Optional so older backups still decode;
@@ -1084,7 +1088,9 @@ struct BehaviorBackup: Codable {
     enum CodingKeys: String, CodingKey {
         case siteSettingsSort, watchScope, watchIncludeOptional,
              moveDoneToBottom, hideDoneToday, doneDisplayMode,
-             wifiPrefetch, pomodoro, health, weather, timeouts
+             wifiPrefetch, futureRepeatPreviewEnabled,
+             futureRepeatPreviewDays, pomodoro, health, weather,
+             timeouts
     }
 }
 
@@ -1413,6 +1419,12 @@ extension BehaviorBackup {
         wifiPrefetch = container.tolerant(
             Bool.self, forKey: .wifiPrefetch, default: true,
             label: "Wi-Fi時の先取り")
+        futureRepeatPreviewEnabled = container.tolerantOptional(
+            Bool.self, forKey: .futureRepeatPreviewEnabled,
+            label: "繰り返しの作成予定の表示")
+        futureRepeatPreviewDays = container.tolerantOptional(
+            Int.self, forKey: .futureRepeatPreviewDays,
+            label: "繰り返しの作成予定の日数")
         pomodoro = container.tolerantOptional(
             PomodoroSettings.self, forKey: .pomodoro,
             label: "ポモドーロ設定")
@@ -2182,6 +2194,12 @@ struct ContentView: View {
     @AppStorage("pocketLink.doneDisplayMode") private var doneDisplayModeRaw = ""
     @State private var showHiddenToday = false
     @AppStorage("pocketLink.wifiPrefetch") private var wifiPrefetch = true
+    /// Future-task list: show scheduled repeat occurrences as
+    /// a preview, and for how many days.
+    @AppStorage("pocketLink.futureRepeatPreviewEnabled")
+    private var futureRepeatPreviewEnabled = false
+    @AppStorage("pocketLink.futureRepeatPreviewDays")
+    private var futureRepeatPreviewDays = 30
     @AppStorage("pocketLink.bearName") private var bearName = "くま"
     @AppStorage("pocketLink.themeColor") private var themeColorRaw = "teal"
     @AppStorage("pocketLink.bearAccessory") private var bearAccessory = "season"
@@ -2245,6 +2263,14 @@ struct ContentView: View {
     @State private var showingRecords = false
     @State private var showingFutureTasks = false
     @State private var showingRepeatingTasks = false
+    /// Editing was opened from the future-task list, so
+    /// closing the editor returns there instead of the
+    /// normal list.
+    @State private var returnToFutureTasks = false
+    /// The occurrence editor is handing over to the definition
+    /// editor, so its dismissal must not reopen the future
+    /// list in between.
+    @State private var movingToDefinitionEdit = false
     @State private var dayRecords: [String: DayRecord] = [:]
     @State private var showingCompletionToast = false
     @State private var completionToastToken = UUID()
@@ -3268,7 +3294,12 @@ struct ContentView: View {
             )
             .preferredColorScheme(appearanceColorScheme)
         }
-        .sheet(item: $editingTaskDefinition) { definition in
+        .sheet(item: $editingTaskDefinition, onDismiss: {
+            if returnToFutureTasks, creatingTaskDefinition == nil {
+                returnToFutureTasks = false
+                showingFutureTasks = true
+            }
+        }) { definition in
             TaskDefinitionEditView(definition: definition, taskTags: taskCategories, initialTag: definition.tag, onSave: { updated in
                 saveTaskDefinition(updated)
             }, onDelete: {
@@ -3278,7 +3309,12 @@ struct ContentView: View {
             })
             .preferredColorScheme(appearanceColorScheme)
         }
-        .sheet(item: $creatingTaskDefinition) { definition in
+        .sheet(item: $creatingTaskDefinition, onDismiss: {
+            if returnToFutureTasks {
+                returnToFutureTasks = false
+                showingFutureTasks = true
+            }
+        }) { definition in
             TaskManualCreationView(
                 definition: definition,
                 taskTags: taskCategories,
@@ -3290,7 +3326,14 @@ struct ContentView: View {
                 })
             .preferredColorScheme(appearanceColorScheme)
         }
-        .sheet(item: $editingTaskOccurrence) { card in
+        .sheet(item: $editingTaskOccurrence, onDismiss: {
+            if movingToDefinitionEdit {
+                movingToDefinitionEdit = false
+            } else if returnToFutureTasks {
+                returnToFutureTasks = false
+                showingFutureTasks = true
+            }
+        }) { card in
             TaskOccurrenceEditView(card: card, onSaveMemo: { memo in
                 taskStore.setExtraMemo(memo, for: card)
             }, onSaveDefinition: { updated in
@@ -3301,6 +3344,7 @@ struct ContentView: View {
                 taskStore.postponeToTomorrow(card)
                 refreshNotifications()
             }, onEditDefinition: {
+                movingToDefinitionEdit = true
                 editingTaskOccurrence = nil
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
                     editingTaskDefinition = card.definition
@@ -3344,6 +3388,7 @@ struct ContentView: View {
                     taskStore.saveTemplate(from: definition, name: name)
                 },
                 onEditOccurrence: { card in
+                    returnToFutureTasks = true
                     showingFutureTasks = false
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
                         editingTaskOccurrence = card
@@ -3351,7 +3396,13 @@ struct ContentView: View {
                 },
                 onDeleteOccurrence: { card in
                     deleteTaskOccurrenceWithUndo(card)
-                })
+                },
+                previewEntries: futureRepeatPreviewEnabled
+                    ? taskStore.futureRepeatPreview(
+                        days: futureRepeatPreviewDays)
+                    : [],
+                showPreview: $futureRepeatPreviewEnabled,
+                previewDays: $futureRepeatPreviewDays)
             .preferredColorScheme(appearanceColorScheme)
         }
         .sheet(isPresented: $showingRepeatingTasks) {
@@ -5969,7 +6020,7 @@ struct ContentView: View {
             }
         }
     } message: {
-        Text("次の設定が初期値に戻ります。表示・動作（表示モード、最初に表示するタグ、更新確認のタイミング、並び替え、起動時の表示、ページ拡大率、バッジ対象と対象の日、通常の日／休みの日期間、スワイプ操作、済みの表示、Wi-Fi時の先取り、サイト設定の並び替えと絞り込み）、キャラクター・テーマ色・テーマ選択と特別背景・背景画像（写真も削除されます）・アプリアイコン、ウィジェット／Live Activity／Dynamic Island（背景写真も削除されます）、Apple Watch、ポモドーロ、ヘルスケア、天気タスク、未完了通知ルール、リマインダー、署名通知とバックアップ通知、自動バックアップ（保存先・世代・曜日、Cookieを含めるかどうか、バックアップ後に自動お掃除）と同期コピー先、タイムアウト、タグ色・タグバー非表示・タグ表示順、日の区切り、小説ドメイン設定を含む小説モード設定、タスク追加許可、共有シートの確認画面、Face IDロック。\n消えないもの: 登録サイト、タスク、済み記録・スタンプ、ポイント・解放、各サイトの記録（保存ページや小説の続き位置も消えません）。")
+        Text("次の設定が初期値に戻ります。表示・動作（表示モード、最初に表示するタグ、更新確認のタイミング、並び替え、起動時の表示、ページ拡大率、バッジ対象と対象の日、通常の日／休みの日期間、スワイプ操作、済みの表示、自動更新・保存、未来タスクの作成予定表示、サイト設定の並び替えと絞り込み）、キャラクター・テーマ色・テーマ選択と特別背景・背景画像（写真も削除されます）・アプリアイコン、ウィジェット／Live Activity／Dynamic Island（背景写真も削除されます）、Apple Watch、ポモドーロ、ヘルスケア、天気タスク、未完了通知ルール、リマインダー、署名通知とバックアップ通知、自動バックアップ（保存先・世代・曜日、Cookieを含めるかどうか、バックアップ後に自動お掃除）と同期コピー先、タイムアウト、タグ色・タグバー非表示・タグ表示順、日の区切り、小説ドメイン設定を含む小説モード設定、タスク追加許可、共有シートの確認画面、Face IDロック。\n消えないもの: 登録サイト、タスク、済み記録・スタンプ、ポイント・解放、各サイトの記録（保存ページや小説の続き位置も消えません）。")
     }
     .onAppear {
         lastDiagnosticText = PageDiagnostic.text
@@ -7851,6 +7902,8 @@ struct ContentView: View {
         hideDoneToday = false
         doneDisplayModeRaw = ""
         wifiPrefetch = true
+        futureRepeatPreviewEnabled = false
+        futureRepeatPreviewDays = 30
         bearName = "くま"
         themeColorRaw = "teal"
         bearAccessory = "season"
@@ -8741,6 +8794,11 @@ struct ContentView: View {
                 hideDoneToday = behavior.hideDoneToday
                 doneDisplayModeRaw = behavior.doneDisplayMode
                 wifiPrefetch = behavior.wifiPrefetch
+                futureRepeatPreviewEnabled =
+                    behavior.futureRepeatPreviewEnabled ?? false
+                futureRepeatPreviewDays = [7, 14, 30, 60, 90].contains(
+                    behavior.futureRepeatPreviewDays ?? 30)
+                    ? (behavior.futureRepeatPreviewDays ?? 30) : 30
                 PomodoroStore.saveSettings(
                     behavior.pomodoro ?? PomodoroSettings())
                 WidgetCenter.shared.reloadAllTimelines()
@@ -8759,6 +8817,8 @@ struct ContentView: View {
                 hideDoneToday = false
                 doneDisplayModeRaw = ""
                 wifiPrefetch = true
+                futureRepeatPreviewEnabled = false
+                futureRepeatPreviewDays = 30
                 PomodoroStore.saveSettings(PomodoroSettings())
                 WidgetCenter.shared.reloadAllTimelines()
                 healthSteps.importState(nil)
@@ -10011,6 +10071,7 @@ extension URL: @retroactive Identifiable { public var id: String { absoluteStrin
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("7.30", ["未来のタスクと繰り返しタスクの一覧を見やすくし、繰り返しの作成予定も見られるようにしました。"]),
         ("7.29", ["起動時にデータの連動を確認し、お掃除確認を追加しました。", "Dynamic Islandのキャラクター表示を設定の「キャラクター」だけにし、開始中の切り替え位置を移しました。"]),
         ("7.28", ["繰り返しの種類と、タスクの取り込みを追加しました。"]),
         ("7.27", ["Dynamic Islandの展開表示の件数をキャラクターの右に出し、表示が続かないことがある問題を直しました。", "未来のタスク一覧を独立したタスクだけにし、繰り返しから日付を選んでタスクを作れるようにしました。", "更新結果などの表示を検索バーの上に出すようにしました。", "予定日と開始時刻を日替わり時刻で判定するよう直しました。", "初期サイトに座りっぱなし3分ストレッチを追加しました。"]),
@@ -14145,20 +14206,16 @@ struct NotificationListView: View {
                     }
                     ForEach(sortedPending, id: \.identifier) { request in
                         VStack(alignment: .leading, spacing: 3) {
-                            HStack {
-                                Text(request.content.title)
+                            HStack(alignment: .top) {
+                                Text(request.content.body.isEmpty
+                                     ? request.content.title
+                                     : request.content.body)
                                     .font(.subheadline.weight(.semibold))
-                                    .lineLimit(2)
+                                    .lineLimit(3)
                                 Spacer()
                                 Text(kind(of: request))
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
-                            }
-                            if !request.content.body.isEmpty {
-                                Text(request.content.body)
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                                    .lineLimit(3)
                             }
                             Text(fireText(of: request))
                                 .font(.caption)

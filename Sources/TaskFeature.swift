@@ -2952,6 +2952,43 @@ final class TaskStore: ObservableObject {
         }
     }
 
+    /// Scheduled future occurrences of enabled repeats within
+    /// the next `days` logical days, for preview only: nothing
+    /// is created. A day that already has a real pending
+    /// occurrence of the same repeat is not previewed again,
+    /// and skipped days are left out.
+    func futureRepeatPreview(days: Int,
+                             now: Date = Date()) -> [TaskRepeatPreviewEntry] {
+        let calendar = Calendar.current
+        let logicalToday = dayBoundary.logicalDate(for: now)
+        guard let from = calendar.date(byAdding: .day, value: 1,
+                                       to: logicalToday),
+              let through = calendar.date(
+                byAdding: .day, value: max(days, 1), to: logicalToday)
+        else { return [] }
+        let existing = Set(occurrences
+            .filter { $0.status == .pending }
+            .map { "\($0.definitionID.uuidString)|\(calendar.startOfDay(for: $0.effectiveDay).timeIntervalSince1970)" })
+        var entries: [TaskRepeatPreviewEntry] = []
+        for definition in definitions
+        where definition.repeatKind != .once && definition.isEnabled {
+            let skipped = Set((definition.skippedScheduledDays ?? [])
+                .map { calendar.startOfDay(for: $0) })
+            for day in occurrenceDates(for: definition,
+                                       from: from, through: through) {
+                let key = "\(definition.id.uuidString)|\(calendar.startOfDay(for: day).timeIntervalSince1970)"
+                guard !existing.contains(key), !skipped.contains(day)
+                else { continue }
+                entries.append(TaskRepeatPreviewEntry(
+                    definition: definition, day: day))
+            }
+        }
+        return entries.sorted {
+            if $0.day != $1.day { return $0.day < $1.day }
+            return $0.definition.text < $1.definition.text
+        }
+    }
+
     /// Manually creates one occurrence of a repeating
     /// definition with the values from the creation screen,
     /// on the chosen day, whether or not that day is a
@@ -4963,6 +5000,16 @@ struct TaskManualCreationView: View {
 /// schedules themselves live only in the repeating list. Rows,
 /// editors, template saving and the long-press / swipe
 /// operations are shared parts.
+/// One scheduled future occurrence of a repeat, shown in the
+/// future-task list as a preview. It is not a real task yet.
+struct TaskRepeatPreviewEntry: Identifiable {
+    let definition: TaskDefinition
+    let day: Date
+    var id: String {
+        "\(definition.id.uuidString)-\(day.timeIntervalSince1970)"
+    }
+}
+
 struct TaskDefinitionListView: View {
     enum Kind {
         case future
@@ -5008,8 +5055,16 @@ struct TaskDefinitionListView: View {
     var onEditOccurrence: ((TaskCardData) -> Void)? = nil
     /// Future list only: delete an independent future occurrence.
     var onDeleteOccurrence: ((TaskCardData) -> Void)? = nil
+    /// Future list only: scheduled repeat occurrences to
+    /// preview, computed by the caller for the chosen days.
+    var previewEntries: [TaskRepeatPreviewEntry] = []
+    /// Future list only: whether the repeat preview is shown.
+    var showPreview: Binding<Bool> = .constant(false)
+    /// Future list only: how many days of preview to show.
+    var previewDays: Binding<Int> = .constant(30)
 
     @State private var editingDefinition: TaskDefinition?
+    @State private var collapsedUnits: Set<String> = []
     @State private var creatingDefinition: TaskDefinition?
     @State private var templateSaveDefinition: TaskDefinition?
     @State private var templateSaveName = ""
@@ -5018,75 +5073,53 @@ struct TaskDefinitionListView: View {
     var body: some View {
         NavigationStack {
             Group {
-                if definitions.isEmpty && futureCards.isEmpty {
+                if kind == .repeating && definitions.isEmpty {
                     ContentUnavailableView(
-                        kind.emptyText,
-                        systemImage: kind == .future
-                            ? "calendar.badge.clock" : "repeat")
+                        kind.emptyText, systemImage: "repeat")
                 } else {
                     List {
                         if kind == .future {
                             Section {
-                                ForEach(futureCards) { card in
-                                    Button {
-                                        onEditOccurrence?(card)
-                                    } label: {
-                                        rowContent(
-                                            text: card.effective.text,
-                                            photoFileName: card.definition.photoFileName,
-                                            symbol: "calendar.badge.clock",
-                                            subtitle: futureCardSubtitle(card))
-                                    }
-                                    .buttonStyle(.plain)
-                                    .contextMenu { futureCardMenu(card) }
-                                    .swipeActions(edge: .trailing,
-                                                  allowsFullSwipe: true) {
-                                        Button {
-                                            onEditOccurrence?(card)
-                                        } label: {
-                                            Label("編集", systemImage: "pencil")
-                                        }
-                                        .tint(.blue)
-                                        Button(role: .destructive) {
-                                            onDeleteOccurrence?(card)
-                                        } label: {
-                                            Label("削除", systemImage: "trash")
+                                Toggle("繰り返しの作成予定を表示",
+                                       isOn: showPreview)
+                                if showPreview.wrappedValue {
+                                    Picker("日数", selection: previewDays) {
+                                        ForEach([7, 14, 30, 60, 90],
+                                                id: \.self) { days in
+                                            Text("\(days)日").tag(days)
                                         }
                                     }
+                                    .tint(.primary)
                                 }
                             }
-                        }
-                        Section {
-                            ForEach(definitions) { definition in
-                                Button {
-                                    editingDefinition = definition
-                                } label: {
-                                    rowContent(
-                                        text: definition.text,
-                                        photoFileName: definition.photoFileName,
-                                        symbol: kind == .future
-                                            ? "calendar.badge.clock" : "repeat",
-                                        subtitle: subtitle(definition))
+                            Section {
+                                if futureCards.isEmpty
+                                    && visiblePreview.isEmpty {
+                                    Text(kind.emptyText)
+                                        .foregroundStyle(.secondary)
                                 }
-                                .buttonStyle(.plain)
-                                .contextMenu { definitionMenu(definition) }
-                                .swipeActions(edge: .trailing,
-                                              allowsFullSwipe: true) {
-                                    Button {
-                                        editingDefinition = definition
+                                ForEach(futureRows) { row in
+                                    futureRow(row)
+                                }
+                            }
+                        } else {
+                            ForEach(repeatUnits, id: \.title) { unit in
+                                Section {
+                                    DisclosureGroup(
+                                        isExpanded: unitExpansion(unit.title)
+                                    ) {
+                                        ForEach(unit.definitions) { definition in
+                                            definitionRow(definition)
+                                        }
                                     } label: {
-                                        Label("編集", systemImage: "pencil")
-                                    }
-                                    .tint(.blue)
-                                    Button(role: .destructive) {
-                                        onDeleteDefinition(definition)
-                                    } label: {
-                                        Label("削除", systemImage: "trash")
+                                        Text("\(unit.title)（\(unit.definitions.count)件）")
+                                            .font(.subheadline.weight(.semibold))
                                     }
                                 }
                             }
                         }
                     }
+                    .listStyle(.plain)
                 }
             }
             .navigationTitle(kind.title)
@@ -5146,6 +5179,174 @@ struct TaskDefinitionListView: View {
         }
     }
 
+    private var visiblePreview: [TaskRepeatPreviewEntry] {
+        showPreview.wrappedValue ? previewEntries : []
+    }
+
+    private enum FutureRow: Identifiable {
+        case card(TaskCardData)
+        case preview(TaskRepeatPreviewEntry)
+
+        var id: String {
+            switch self {
+            case .card(let card): return "card-\(card.id.uuidString)"
+            case .preview(let entry): return "preview-\(entry.id)"
+            }
+        }
+        var day: Date {
+            switch self {
+            case .card(let card):
+                return Calendar.current.startOfDay(
+                    for: card.occurrence.effectiveDay)
+            case .preview(let entry): return entry.day
+            }
+        }
+        var text: String {
+            switch self {
+            case .card(let card): return card.effective.text
+            case .preview(let entry): return entry.definition.text
+            }
+        }
+    }
+
+    /// Real future tasks and repeat previews merged in day
+    /// order, so the schedule reads as one timeline.
+    private var futureRows: [FutureRow] {
+        (futureCards.map(FutureRow.card)
+            + visiblePreview.map(FutureRow.preview))
+            .sorted {
+                if $0.day != $1.day { return $0.day < $1.day }
+                return $0.text < $1.text
+            }
+    }
+
+    @ViewBuilder
+    private func futureRow(_ row: FutureRow) -> some View {
+        switch row {
+        case .card(let card):
+            Button {
+                onEditOccurrence?(card)
+            } label: {
+                rowContent(text: card.effective.text,
+                           subtitle: futureCardSubtitle(card),
+                           isPreview: false)
+            }
+            .buttonStyle(.plain)
+            .contextMenu { futureCardMenu(card) }
+            .swipeActions(edge: .trailing, allowsFullSwipe: true) {
+                Button {
+                    onEditOccurrence?(card)
+                } label: {
+                    Label("編集", systemImage: "pencil")
+                }
+                .tint(.blue)
+                Button(role: .destructive) {
+                    onDeleteOccurrence?(card)
+                } label: {
+                    Label("削除", systemImage: "trash")
+                }
+            }
+            .listRowInsets(EdgeInsets(top: 4, leading: 16,
+                                      bottom: 4, trailing: 16))
+        case .preview(let entry):
+            Button {
+                editingDefinition = entry.definition
+            } label: {
+                rowContent(text: entry.definition.text,
+                           subtitle: previewSubtitle(entry),
+                           isPreview: true)
+            }
+            .buttonStyle(.plain)
+            .listRowInsets(EdgeInsets(top: 4, leading: 16,
+                                      bottom: 4, trailing: 16))
+        }
+    }
+
+    private func previewSubtitle(_ entry: TaskRepeatPreviewEntry) -> String {
+        let definition = entry.definition
+        var parts = [entry.day.formatted(
+            .dateTime.year(.twoDigits).month(.twoDigits).day(.twoDigits))]
+        if definition.hasStartTimeValue {
+            parts.append(definition.timeText)
+        }
+        parts.append("繰り返し予定")
+        if !definition.tag.isEmpty {
+            parts.append("#\(definition.tag)")
+        }
+        return parts.joined(separator: "・")
+    }
+
+    private struct RepeatUnit {
+        let title: String
+        let definitions: [TaskDefinition]
+    }
+
+    /// Repeats grouped by unit: daily, weekly, monthly,
+    /// yearly. One-off tasks never appear in this list.
+    private var repeatUnits: [RepeatUnit] {
+        func unit(of definition: TaskDefinition) -> String {
+            switch definition.repeatKind {
+            case .daily, .normalDays, .restDays, .weekdays,
+                 .weekends, .everyDays:
+                return "毎日"
+            case .weekly, .everyWeeks:
+                return "週単位"
+            case .monthly, .monthlyWeekday, .monthlyNormalDay,
+                 .monthlyLastNormalDay, .monthlyLastDay:
+                return "月単位"
+            case .yearly:
+                return "年単位"
+            case .once:
+                return "毎日"
+            }
+        }
+        return ["毎日", "週単位", "月単位", "年単位"].compactMap { title in
+            let grouped = definitions.filter { unit(of: $0) == title }
+            return grouped.isEmpty
+                ? nil : RepeatUnit(title: title, definitions: grouped)
+        }
+    }
+
+    private func unitExpansion(_ title: String) -> Binding<Bool> {
+        Binding(
+            get: { !collapsedUnits.contains(title) },
+            set: { expanded in
+                if expanded {
+                    collapsedUnits.remove(title)
+                } else {
+                    collapsedUnits.insert(title)
+                }
+            })
+    }
+
+    @ViewBuilder
+    private func definitionRow(_ definition: TaskDefinition) -> some View {
+        Button {
+            editingDefinition = definition
+        } label: {
+            rowContent(text: definition.text,
+                       subtitle: subtitle(definition),
+                       isPreview: false)
+        }
+        .buttonStyle(.plain)
+        .contextMenu { definitionMenu(definition) }
+        .swipeActions(edge: .trailing, allowsFullSwipe: true) {
+            Button {
+                editingDefinition = definition
+            } label: {
+                Label("編集", systemImage: "pencil")
+            }
+            .tint(.blue)
+            Button(role: .destructive) {
+                onDeleteDefinition(definition)
+            } label: {
+                Label("削除", systemImage: "trash")
+            }
+        }
+        .listRowInsets(EdgeInsets(top: 4, leading: 16,
+                                  bottom: 4, trailing: 16))
+    }
+
     private func futureCardSubtitle(_ card: TaskCardData) -> String {
         // The actual calendar date with the start time, so a
         // logical day and a start time before the day boundary
@@ -5166,39 +5367,33 @@ struct TaskDefinitionListView: View {
         return parts.joined(separator: "・")
     }
 
-    /// Shared row: photo or symbol, name (up to two lines so a
-    /// long name stays readable) and a one-line subtitle.
-    private func rowContent(text: String, photoFileName: String?,
-                            symbol: String,
-                            subtitle: String) -> some View {
-        HStack(spacing: 10) {
-            if photoFileName != nil {
-                TaskPhotoView(fileName: photoFileName,
-                              width: 42, height: 42, cornerRadius: 10)
-            } else {
-                Image(systemName: symbol)
-                    .foregroundStyle(.teal)
-                    .frame(width: 42, height: 42)
-            }
-            VStack(alignment: .leading, spacing: 2) {
+    /// Shared compact row: no left icon, so the name gets the
+    /// full width (up to two lines) over a one-line subtitle.
+    /// Preview rows are tinted so a scheduled repeat reads
+    /// differently from a real task.
+    private func rowContent(text: String, subtitle: String,
+                            isPreview: Bool) -> some View {
+        HStack(spacing: 6) {
+            VStack(alignment: .leading, spacing: 1) {
                 Text(text)
-                    .font(.body.weight(.semibold))
-                    .foregroundStyle(.primary)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(isPreview ? Color.teal : Color.primary)
                     .lineLimit(2)
                 if !subtitle.isEmpty {
                     Text(subtitle)
                         .font(.caption)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(isPreview
+                            ? Color.teal.opacity(0.75) : Color.secondary)
                         .lineLimit(1)
                 }
             }
-            Spacer()
+            Spacer(minLength: 0)
             Image(systemName: "chevron.right")
-                .font(.caption.weight(.semibold))
+                .font(.caption2.weight(.semibold))
                 .foregroundStyle(.tertiary)
         }
         .contentShape(Rectangle())
-        .padding(.vertical, 3)
+        .padding(.vertical, 1)
     }
 
     @ViewBuilder

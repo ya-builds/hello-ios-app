@@ -2051,6 +2051,13 @@ enum CombinedBackupBuilder {
                 hideDoneToday: bool("pocketLink.hideDoneToday", false),
                 doneDisplayMode: string("pocketLink.doneDisplayMode", ""),
                 wifiPrefetch: bool("pocketLink.wifiPrefetch", true),
+                futureRepeatPreviewEnabled: bool(
+                    "pocketLink.futureRepeatPreviewEnabled", false),
+                futureRepeatPreviewDays: {
+                    let days = defaults.integer(
+                        forKey: "pocketLink.futureRepeatPreviewDays")
+                    return [7, 14, 30, 60, 90].contains(days) ? days : 30
+                }(),
                 pomodoro: PomodoroStore.loadSettings(),
                 health: healthSteps.exportState(),
                 weather: weatherTasks.exportState(),
