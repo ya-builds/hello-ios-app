@@ -6805,6 +6805,7 @@ struct ContentView: View {
                 .background(Color.pink.opacity(0.85), in: Circle())
                 .overlay(Circle().stroke(Color.white.opacity(isDarkAppearance ? 0.35 : 0.9), lineWidth: 2))
             }
+            .buttonStyle(.plain)
             .contextMenu { sequenceScopeMenu(shuffled: false) }
             .disabled(sequenceTargets.isEmpty && sequenceTaskTargets.isEmpty)
             .opacity(sequenceTargets.isEmpty && sequenceTaskTargets.isEmpty ? 0.4 : 1)
@@ -6820,6 +6821,7 @@ struct ContentView: View {
                 .background(themeColor.opacity(0.9), in: Circle())
                 .overlay(Circle().stroke(Color.white.opacity(isDarkAppearance ? 0.35 : 0.9), lineWidth: 2))
             }
+            .buttonStyle(.plain)
             .contextMenu { sequenceScopeMenu(shuffled: true) }
             .disabled(sequenceTargets.isEmpty && sequenceTaskTargets.isEmpty)
             .opacity(sequenceTargets.isEmpty && sequenceTaskTargets.isEmpty ? 0.4 : 1)
@@ -7023,6 +7025,7 @@ struct ContentView: View {
                     .frame(width: 34, height: 34)
                     .background(Color.secondary.opacity(0.20), in: Circle())
             }
+            .buttonStyle(.plain)
             .accessibilityLabel("並び替え")
             Menu {
                 Button { showingAdd = true } label: { Label("サイトを追加", systemImage: "link") }
@@ -7038,6 +7041,7 @@ struct ContentView: View {
                     .frame(width: 34, height: 34)
                     .background(themeColor.opacity(0.28), in: Circle())
             }
+            .buttonStyle(.plain)
             .accessibilityLabel("追加")
             }
         }
@@ -10179,6 +10183,7 @@ extension URL: @retroactive Identifiable { public var id: String { absoluteStrin
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("7.39", ["再生・シャッフルと、一覧下の並び替え・追加ボタンの外側の背景を消し、丸いボタンだけが見えるようにしました。"]),
         ("7.38", ["小説ドメイン設定から登録済みサイトを開いて、ログインや確認画面を進められるようにしました。更新確認でも同じCookieを使うようにし、タスク編集の前後切り替えと未来一覧からのタスク作成を直しました。"]),
         ("7.37", ["タスク編集画面で前後のタスクへ切り替えられるようにし、未来のタスク一覧に日付の区切りを付けました。繰り返し設定のタイトルをそろえ、作成予定の日数の初期値を7日にしました。"]),
         ("7.36", ["タスクの期限まわりのよく使う組み合わせをプリセットで選べるようにし、今回分だけショートカットを設定できるようにしました。"]),
