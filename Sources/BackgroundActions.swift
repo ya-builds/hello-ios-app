@@ -2109,7 +2109,10 @@ enum CombinedBackupBuilder {
                 backupEnabled: reminderStore.backupEnabled,
                 backupDays: reminderStore.backupDays,
                 backupHour: reminderStore.backupHour,
-                backupMinute: reminderStore.backupMinute
+                backupMinute: reminderStore.backupMinute,
+                clearYesterdayDeliveredNotifications:
+                    notificationSettings
+                        .clearsYesterdayDeliveredNotifications
             ),
             taskAddPermissions: TaskAddPermissionBackup(
                 linkAllowed: bool("pocketLink.taskAdd.linkAllowed", false),
@@ -2428,7 +2431,7 @@ struct BackgroundShortcutGuideSection: View {
                 Text("ショートカットアプリの「オートメーション」で、時刻を指定してこのアプリのアクションを実行する形にします。オートメーションは「すぐに実行」にし、実行通知はオフにすると静かです。複数を続けて実行するときは、日替わり処理→サイト全更新→ホーム画面更新→バックアップの順にしてください。サイト全更新で最新を取ってから、ホーム画面更新で表示を合わせるためです。")
                 guideRow(
                     "日替わり処理（裏）",
-                    "アプリの日の区切り時刻の少しあとに実行します。ウィジェット／Watchで押した操作の反映、期限切れの終了、昨日の記録、今日のタスク作成、天気タスクの確認、通知予約の作り直しをします。")
+                    "アプリの日の区切り時刻の少しあとに実行します。ウィジェット／Watchで押した操作の反映、期限切れの終了、昨日の記録、今日のタスク作成、天気タスクの確認、通知予約の作り直しをします。通知設定で「日替わり処理で昨日分の通知を消す」がオンのときは、昨日までの未完了通知・リマインダー・ポモドーロ終了通知も消します。")
                 guideRow(
                     "サイトを全更新する（裏）",
                     "サイトを最新確認します。通信を使うため、Wi-Fiのときだけ実行するのがおすすめです。終わった分だけ保存されるので、何回か呼ぶと続きから進みます。")
@@ -2464,7 +2467,8 @@ struct BackgroundShortcutGuideSection: View {
 /// The day-rollover order agreed with the user: apply pending
 /// widget / Watch actions, expire overdue tasks (stopping the
 /// Pomodoro timer), save yesterday's record, create today's
-/// recurring tasks, check the weather task, then rebuild
+/// recurring tasks, check the weather task, clear yesterday's
+/// delivered notifications when that setting is on, then rebuild
 /// notification reservations (reminder conditions included).
 /// Points and health steps stay foreground-only; the
 /// share-sheet inbox is imported here too. Badge, widget,
@@ -2508,7 +2512,15 @@ enum BackgroundDayRollover {
                 title: title, linkStore: linkStore,
                 taskStore: taskStore, weather: weather)
         }
-        // 6. Rebuild notification reservations for the new day,
+        // 6. When the setting is on, remove delivered
+        //    notifications from before the current logical day.
+        //    Today's delivered notifications stay, so chains
+        //    already notified today are not notified again.
+        await DeliveredNotificationCleaner
+            .clearYesterdayDeliveredNotifications(
+                boundary: DayBoundary(
+                    minutes: taskStore.dayBoundaryMinutes))
+        // 7. Rebuild notification reservations for the new day,
         // judging reminder conditions on the state just made.
         await BackgroundNotificationUpdater.rebuild(
             linkStore: linkStore, taskStore: taskStore)

@@ -1126,10 +1126,14 @@ struct NotificationBackup: Codable {
     var backupDays: Int? = nil
     var backupHour: Int? = nil
     var backupMinute: Int? = nil
+    /// Day-rollover delivered-notification cleanup. Optional so
+    /// older backup files still decode; missing means off.
+    var clearYesterdayDeliveredNotifications: Bool? = nil
 
     enum CodingKeys: String, CodingKey {
         case masterEnabled, snoozeMinutes, rules, signingManualExpiry,
-             backupEnabled, backupDays, backupHour, backupMinute
+             backupEnabled, backupDays, backupHour, backupMinute,
+             clearYesterdayDeliveredNotifications
     }
 }
 
@@ -1495,6 +1499,11 @@ extension NotificationBackup {
         backupMinute = container.tolerantOptional(
             Int.self, forKey: .backupMinute,
             label: "バックアップ通知の時刻（分）")
+        clearYesterdayDeliveredNotifications =
+            container.tolerantOptional(
+                Bool.self,
+                forKey: .clearYesterdayDeliveredNotifications,
+                label: "日替わり処理で昨日分の通知を消す")
     }
 }
 
@@ -1965,6 +1974,7 @@ extension PendingBackup {
                 "署名通知", "署名通知の時刻（時）",
                 "署名通知の時刻（分）", "署名更新ショートカット名",
                 "通知の全体スイッチ", "スヌーズ間隔", "未完了通知ルール",
+                "日替わり処理で昨日分の通知を消す",
                 "未完了通知設定", "署名期限（手動）", "バックアップ通知",
                 "バックアップ通知の間隔", "バックアップ通知の時刻（時）",
                 "バックアップ通知の時刻（分）"
@@ -6032,7 +6042,7 @@ struct ContentView: View {
             }
         }
     } message: {
-        Text("次の設定が初期値に戻ります。表示・動作（表示モード、最初に表示するタグ、更新確認のタイミング、並び替え、起動時の表示、ページ拡大率、バッジ対象と対象の日、通常の日／休みの日期間、スワイプ操作、済みの表示、自動更新・保存、未来タスクの作成予定表示、サイト設定の並び替えと絞り込み）、キャラクター・テーマ色・テーマ選択と特別背景・背景画像（写真も削除されます）・アプリアイコン、ウィジェット／Live Activity／Dynamic Island（背景写真も削除されます）、Apple Watch、ポモドーロ、ヘルスケア、天気タスク、未完了通知ルール、リマインダー、署名通知とバックアップ通知、自動バックアップ（保存先・世代・曜日、Cookieを含めるかどうか、バックアップ後に自動お掃除）と同期コピー先、タイムアウト、タグ色・タグバー非表示・タグ表示順、日の区切り、小説ドメイン設定を含む小説モード設定、タスク追加許可、共有シートの確認画面、Face IDロック。\n消えないもの: 登録サイト、タスク、済み記録・スタンプ、ポイント・解放、各サイトの記録（保存ページや小説の続き位置も消えません）。")
+        Text("次の設定が初期値に戻ります。表示・動作（表示モード、最初に表示するタグ、更新確認のタイミング、並び替え、起動時の表示、ページ拡大率、バッジ対象と対象の日、通常の日／休みの日期間、スワイプ操作、済みの表示、自動更新・保存、未来タスクの作成予定表示、サイト設定の並び替えと絞り込み）、キャラクター・テーマ色・テーマ選択と特別背景・背景画像（写真も削除されます）・アプリアイコン、ウィジェット／Live Activity／Dynamic Island（背景写真も削除されます）、Apple Watch、ポモドーロ、ヘルスケア、天気タスク、未完了通知ルール、日替わり処理で昨日分の通知を消す設定、リマインダー、署名通知とバックアップ通知、自動バックアップ（保存先・世代・曜日、Cookieを含めるかどうか、バックアップ後に自動お掃除）と同期コピー先、タイムアウト、タグ色・タグバー非表示・タグ表示順、日の区切り、小説ドメイン設定を含む小説モード設定、タスク追加許可、共有シートの確認画面、Face IDロック。\n消えないもの: 登録サイト、タスク、済み記録・スタンプ、ポイント・解放、各サイトの記録（保存ページや小説の続き位置も消えません）。")
     }
     .onAppear {
         lastDiagnosticText = PageDiagnostic.text
@@ -8638,7 +8648,11 @@ struct ContentView: View {
                         stoppedChains: [:],
                         stoppedRuleIDs: [],
                         didRequestFirstLaunchPermission: false,
-                        chainStates: nil
+                        chainStates: nil,
+                        clearYesterdayDeliveredNotifications:
+                            notifications
+                                .clearYesterdayDeliveredNotifications
+                                ?? false
                     ))
                     reminderStore.manualExpiry = notifications.signingManualExpiry
                 } else {
@@ -8674,6 +8688,11 @@ struct ContentView: View {
                     notificationStore.setSnoozeMinutes(notifications.snoozeMinutes)
                     if notifications.masterEnabled && !notificationStore.masterEnabled {
                         notificationStore.setMasterEnabled(true)
+                    }
+                    if notifications
+                        .clearYesterdayDeliveredNotifications == true {
+                        notificationStore
+                            .setClearsYesterdayDeliveredNotifications(true)
                     }
                 }
                 for item in settings.reminders where !exactReminderDuplicate(item, backupLinks: backup.links) {
@@ -10102,6 +10121,7 @@ extension URL: @retroactive Identifiable { public var id: String { absoluteStrin
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("7.35", ["日替わり処理で前日分の通知を消すかどうかを設定できるようにしました。"]),
         ("7.34", ["リマインダーの繰り返しをタスクと同じにして条件を付け、未完了通知の初期ルールを見直しました。初期未完了通知を登録し直し、未完了通知の順番を変えられるようにしました。"]),
         ("7.33", ["通知ルールにメモを付け、個別通知に使われる全体ルールが分かるようにしました。"]),
         ("7.32", ["通知ルールで、まとめ通知と個別通知を別々にオン・オフできるようにしました。"]),
@@ -12955,6 +12975,20 @@ struct ReminderListView: View {
                 }
 
                 Section {
+                    Toggle(isOn: Binding(
+                        get: {
+                            notificationStore
+                                .clearsYesterdayDeliveredNotifications
+                        },
+                        set: { value in
+                            notificationStore
+                                .setClearsYesterdayDeliveredNotifications(
+                                    value)
+                        }
+                    )) {
+                        Text("日替わり処理で昨日分の通知を消す")
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                     Button { showingNotificationList = true } label: {
                         Label("通知を確認", systemImage: "list.bullet")
                     }
@@ -12986,7 +13020,7 @@ struct ReminderListView: View {
                 } header: {
                     Text("通知の整理")
                 } footer: {
-                    Text("クリアしても通知設定は消えません。再作成で今の設定から作り直せます。ポモドーロの通知は消えません。")
+                    Text("オンにすると、日替わり処理で昨日までの未完了通知・リマインダー・ポモドーロ終了通知を消します。今日分、署名期限、バックアップ通知は消えません。クリアしても通知設定は消えません。再作成で今の設定から作り直せます。ポモドーロの通知は消えません。")
                 }
 
                 Section("通知許可") {

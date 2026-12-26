@@ -314,6 +314,15 @@ struct RemainingNotificationSettings: Codable, Equatable {
     /// Observation state for revival after remaining items return from
     /// zero. Optional so settings saved by older versions still decode.
     var chainStates: [String: RemainingNotificationChainState]? = nil
+    /// Whether day rollover removes delivered notifications from
+    /// before the current logical day. Optional so settings saved
+    /// by older versions still decode; missing means off, which
+    /// is also the initial value for every install.
+    var clearYesterdayDeliveredNotifications: Bool? = nil
+
+    var clearsYesterdayDeliveredNotifications: Bool {
+        clearYesterdayDeliveredNotifications ?? false
+    }
 
     static let storageKey = "pocketLink.remainingNotifications.v1"
     static let existedBeforeFeatureKey = "pocketLink.remainingNotifications.existedBeforeFeature"
@@ -450,8 +459,40 @@ struct RemainingNotificationSettings: Codable, Equatable {
             rules: usesDefaultRules ? defaultRules() : [],
             stoppedChains: [:],
             stoppedRuleIDs: [],
-            didRequestFirstLaunchPermission: false
+            didRequestFirstLaunchPermission: false,
+            clearYesterdayDeliveredNotifications: false
         )
+    }
+}
+
+/// Delivered-notification cleanup for day rollover. Only the
+/// notification kinds that belong to a day are removed, and only
+/// when they were delivered before the current logical day
+/// started: today's delivered notifications stay, because the
+/// scheduler uses them as evidence a chain already notified.
+/// Signing and backup notices stay as well, and pending
+/// reservations are never touched here.
+enum DeliveredNotificationCleaner {
+    static func clearYesterdayDeliveredNotifications(
+        boundary: DayBoundary, now: Date = Date()
+    ) async {
+        guard RemainingNotificationSettings.load()?
+            .clearsYesterdayDeliveredNotifications == true else { return }
+        let cutoff = boundary.actualStart(
+            ofLogicalDay: boundary.logicalDate(for: now))
+        let center = UNUserNotificationCenter.current()
+        let delivered = await center.deliveredNotifications()
+        let identifiers = delivered.filter { notification in
+            guard notification.date < cutoff else { return false }
+            let identifier = notification.request.identifier
+            return identifier.hasPrefix("remaining.")
+                || identifier.hasPrefix("reminder.")
+                || identifier == "pomodoro.phaseEnd"
+        }.map { $0.request.identifier }
+        if !identifiers.isEmpty {
+            center.removeDeliveredNotifications(
+                withIdentifiers: identifiers)
+        }
     }
 }
 
@@ -511,6 +552,9 @@ final class RemainingNotificationStore: ObservableObject {
     var masterEnabled: Bool { settings.masterEnabled }
     var rules: [RemainingNotificationRule] { settings.rules }
     var snoozeMinutes: Int { settings.snoozeMinutes }
+    var clearsYesterdayDeliveredNotifications: Bool {
+        settings.clearsYesterdayDeliveredNotifications
+    }
     /// ID of the overall rule used for individual notifications:
     /// the first (topmost) enabled overall rule with 個別通知 on,
     /// matching the scheduler's choice. Shown in the rule list so
@@ -577,6 +621,10 @@ final class RemainingNotificationStore: ObservableObject {
 
     func setSnoozeMinutes(_ minutes: Int) {
         settings.snoozeMinutes = minutes
+    }
+
+    func setClearsYesterdayDeliveredNotifications(_ enabled: Bool) {
+        settings.clearYesterdayDeliveredNotifications = enabled
     }
 
     /// Replaces notification settings from a backup. Manual-stop and
