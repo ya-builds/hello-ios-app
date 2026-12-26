@@ -7,9 +7,12 @@ struct NovelDomainSettings: Codable, Equatable {
     var waitSeconds: Int = 1
     var prefetchCount: Int = 10
     var prefetchBasis: String = "current" // current / loaded
+    /// Foreground auto-update interval in minutes; 0 = never
+    /// auto-update (manual update still works).
+    var autoUpdateIntervalMinutes: Int = 360
 
     init() {}
-    enum CodingKeys: String, CodingKey { case maxConcurrent, waitSeconds, prefetchCount, prefetchBasis }
+    enum CodingKeys: String, CodingKey { case maxConcurrent, waitSeconds, prefetchCount, prefetchBasis, autoUpdateIntervalMinutes }
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         maxConcurrent = min(3, max(1, try c.decodeIfPresent(Int.self, forKey: .maxConcurrent) ?? 1))
@@ -17,12 +20,17 @@ struct NovelDomainSettings: Codable, Equatable {
         let count = try c.decodeIfPresent(Int.self, forKey: .prefetchCount) ?? 10
         prefetchCount = [0, 1, 5, 10, 20].contains(count) ? count : 10
         prefetchBasis = (try c.decodeIfPresent(String.self, forKey: .prefetchBasis)) == "loaded" ? "loaded" : "current"
+        let interval = try c.decodeIfPresent(Int.self, forKey: .autoUpdateIntervalMinutes) ?? 360
+        autoUpdateIntervalMinutes = [0, 30, 60, 120, 360, 720].contains(interval) ? interval : 360
     }
     mutating func normalized() {
         maxConcurrent = min(3, max(1, maxConcurrent))
         waitSeconds = min(10, max(1, waitSeconds))
         if ![0, 1, 5, 10, 20].contains(prefetchCount) { prefetchCount = 10 }
         if prefetchBasis != "loaded" { prefetchBasis = "current" }
+        if ![0, 30, 60, 120, 360, 720].contains(autoUpdateIntervalMinutes) {
+            autoUpdateIntervalMinutes = 360
+        }
     }
 }
 
@@ -2224,6 +2232,20 @@ struct NovelDomainSettingsView: View {
                     }
                     .tint(.primary)
                     Text("前景の更新、裏の全更新、先取りの全部に効きます。1ページ取って次へ行く前に待ちます。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Section("自動更新") {
+                    Picker("自動更新間隔", selection: binding(\.autoUpdateIntervalMinutes)) {
+                        Text("更新しない").tag(0)
+                        Text("30分").tag(30)
+                        Text("60分").tag(60)
+                        Text("120分").tag(120)
+                        Text("360分").tag(360)
+                        Text("720分").tag(720)
+                    }
+                    .tint(.primary)
+                    Text("画面を開いたときの自動更新は、この間隔がたってから行います。「更新しない」でも手動更新はできます。")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }

@@ -9462,10 +9462,24 @@ struct ContentView: View {
         guard wifiPrefetch, checkAllIDs.isEmpty else { return }
         browserSession.refreshWiFiJudgement()
         let eligible = store.items.filter { item in
-            guard item.isArchived != true, !item.isUpdateExcludedSite,
-                  !(item.lastCheckedAt.map {
-                      DayBoundary.isSameLogicalDay($0, Date())
-                  } ?? false) else { return false }
+            guard item.isArchived != true, !item.isUpdateExcludedSite
+            else { return false }
+            if novelStore.isNovel(item) {
+                // Novel domains use their own interval from the
+                // last check, even if already checked today.
+                let interval = novelStore.domainSettings(for: item)
+                    .autoUpdateIntervalMinutes
+                guard interval > 0 else { return false }
+                if let last = item.lastCheckedAt,
+                   Date().timeIntervalSince(last)
+                       < TimeInterval(interval * 60) {
+                    return false
+                }
+            } else if item.lastCheckedAt.map({
+                DayBoundary.isSameLogicalDay($0, Date())
+            }) ?? false {
+                return false
+            }
             let timing = item.checkTiming.flatMap(CheckTiming.init(rawValue:)) ?? globalCheckTiming
             return timing == .always || timing == .wifiOnly
         }
@@ -9483,7 +9497,6 @@ struct ContentView: View {
         let now = Date()
         let targets = eligible.filter { item in
             guard !browserSession.checkingIDs.contains(item.id) else { return false }
-            if let last = lastPrefetchAttempts[item.id], now.timeIntervalSince(last) < 600 { return false }
             return true
         }
         guard !targets.isEmpty else { return }

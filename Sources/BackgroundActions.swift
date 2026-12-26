@@ -124,6 +124,21 @@ enum BackgroundSiteChecker {
                     ?? .distantPast)
         }
 
+        let novelAutoUpdateIntervals: [String: Int] = {
+            guard let data = defaults.data(
+                forKey: "pocketLink.novelSettings.v1"),
+                  let settings = try? JSONDecoder().decode(
+                      NovelSettings.self, from: data),
+                  settings.enabled else { return [:] }
+            var result: [String: Int] = [:]
+            for domain in settings.domains {
+                result[domain.lowercased()] =
+                    (settings.domainSettings[domain.lowercased()]
+                        ?? NovelDomainSettings())
+                        .autoUpdateIntervalMinutes
+            }
+            return result
+        }()
         var targets = items.filter { item in
             guard item.isArchived != true, !item.isUpdateExcludedSite,
                   item.url != nil else { return false }
@@ -133,6 +148,14 @@ enum BackgroundSiteChecker {
                 } else {
                     guard item.tagNames.contains(tag) else { return false }
                 }
+            }
+            // A novel domain set to 更新しない is never
+            // auto-updated, in batch either. With an interval,
+            // batch uses the shortcut's minAge parameter as-is
+            // (no combining with the domain interval).
+            if let host = item.url?.host?.lowercased(),
+               novelAutoUpdateIntervals[host] == 0 {
+                return false
             }
             return now.timeIntervalSince(effectiveCheckedAt(item)) >= minAge
         }
