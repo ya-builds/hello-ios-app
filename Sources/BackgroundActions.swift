@@ -998,6 +998,56 @@ enum ShareSiteImporter {
     }
 }
 
+// MARK: - Background notification rebuild
+
+/// Rebuilds remaining notifications and reminders from stored
+/// data within the 64 pending-request limit, in the same
+/// priority order as the foreground: reminders/signing/backup
+/// are estimated first, remaining notifications use the rest,
+/// and reminders are then capped to what is left. Reminder
+/// conditions are judged from the same context, so the
+/// background and foreground never disagree. Used by the home
+/// screen update, day rollover, and after automatic cleanup.
+@MainActor
+enum BackgroundNotificationUpdater {
+    static func rebuild(linkStore: LinkStore,
+                        taskStore: TaskStore) async {
+        let notificationStore = RemainingNotificationStore()
+        let reminderStore = ReminderStore()
+        let context = RemainingNotificationContext(
+            items: linkStore.items,
+            badgeDaySelectionsByTag: BackgroundBadgeTargets.selections(),
+            dayPeriodOverrides: DayPeriodStore.load(),
+            taskCards: taskStore.visibleCards(),
+            taskDefinitions: taskStore.definitions,
+            taskOccurrences: taskStore.occurrences,
+            taskTags: Set(linkStore.categories.filter { taskStore.isTaskTag($0) }),
+            tagOrder: BackgroundBadgeTargets.tagDisplayOrder(
+                categories: linkStore.categories),
+            dayBoundaryMinutes: taskStore.dayBoundaryMinutes
+        )
+        reminderStore.notificationsEnabled = notificationStore.masterEnabled
+        reminderStore.updateConditionResults(
+            context: context,
+            notificationStore: notificationStore)
+        let pomodoroCount = await UNUserNotificationCenter.current()
+            .pendingNotificationRequests()
+            .filter { $0.identifier == "pomodoro.phaseEnd" }.count
+        let remainingBudget = max(
+            0, 64 - reminderStore.estimatedPendingCount - pomodoroCount)
+        let scheduledRemaining = await notificationStore.schedule(
+            context: context, budget: remainingBudget)
+        reminderStore.pendingLimit = max(
+            0, 64 - scheduledRemaining - pomodoroCount)
+        reminderStore.notificationsEnabled = notificationStore.masterEnabled
+        await reminderStore.scheduleAll(requestPermission: false)
+        NotificationCenter.default.post(
+            name: Notification.Name("pocketLink.notificationsChanged"),
+            object: nil
+        )
+    }
+}
+
 // MARK: - Home screen update (ホーム画面を更新する（裏）)
 
 /// Refreshes the badge, widget snapshot, notifications and Live
@@ -1028,7 +1078,6 @@ enum BackgroundHomeUpdater {
             PomodoroStore.perform(action: "end")
         }
         let notificationStore = RemainingNotificationStore()
-        let reminderStore = ReminderStore()
         let defaults = UserDefaults.standard
 
         // Badge
@@ -1087,34 +1136,8 @@ enum BackgroundHomeUpdater {
         await StartedEntryLiveActivityActionHandler.syncCurrentStoredAndWait()
 
         // Notifications
-        let context = RemainingNotificationContext(
-            items: linkStore.items,
-            badgeDaySelectionsByTag: BackgroundBadgeTargets.selections(),
-            dayPeriodOverrides: DayPeriodStore.load(),
-            taskCards: taskStore.visibleCards(),
-            taskDefinitions: taskStore.definitions,
-            taskOccurrences: taskStore.occurrences,
-            taskTags: Set(linkStore.categories.filter { taskStore.isTaskTag($0) }),
-            tagOrder: BackgroundBadgeTargets.tagDisplayOrder(
-                categories: linkStore.categories),
-            dayBoundaryMinutes: taskStore.dayBoundaryMinutes
-        )
-        reminderStore.notificationsEnabled = notificationStore.masterEnabled
-        let pomodoroCount = await UNUserNotificationCenter.current()
-            .pendingNotificationRequests()
-            .filter { $0.identifier == "pomodoro.phaseEnd" }.count
-        let remainingBudget = max(
-            0, 64 - reminderStore.estimatedPendingCount - pomodoroCount)
-        let scheduledRemaining = await notificationStore.schedule(
-            context: context, budget: remainingBudget)
-        reminderStore.pendingLimit = max(
-            0, 64 - scheduledRemaining - pomodoroCount)
-        reminderStore.notificationsEnabled = notificationStore.masterEnabled
-        await reminderStore.scheduleAll(requestPermission: false)
-        NotificationCenter.default.post(
-            name: Notification.Name("pocketLink.notificationsChanged"),
-            object: nil
-        )
+        await BackgroundNotificationUpdater.rebuild(
+            linkStore: linkStore, taskStore: taskStore)
     }
 
     private static func publishWidgetSnapshot(linkStore: LinkStore,
@@ -1678,6 +1701,20 @@ final class BackupSettingsStore: ObservableObject {
         // the backup itself into a failure.
         if cleanupAfterBackup {
             OrphanCleanup.runAutomaticAfterBackupIfAllowed()
+            // Cleanup targets may have disappeared, so reminder
+            // conditions are judged again. In the foreground
+            // ContentView refreshes from its live stores;
+            // in the background the stored-data rebuild does it.
+            if UIApplication.shared.applicationState == .active {
+                NotificationCenter.default.post(
+                    name: Notification.Name(
+                        "pocketLink.notificationsChanged"),
+                    object: nil)
+            } else {
+                await BackgroundNotificationUpdater.rebuild(
+                    linkStore: LinkStore(),
+                    taskStore: TaskStore(generateOnInit: false))
+            }
         }
     }
 
@@ -2391,7 +2428,7 @@ struct BackgroundShortcutGuideSection: View {
                 Text("ショートカットアプリの「オートメーション」で、時刻を指定してこのアプリのアクションを実行する形にします。オートメーションは「すぐに実行」にし、実行通知はオフにすると静かです。複数を続けて実行するときは、日替わり処理→サイト全更新→ホーム画面更新→バックアップの順にしてください。サイト全更新で最新を取ってから、ホーム画面更新で表示を合わせるためです。")
                 guideRow(
                     "日替わり処理（裏）",
-                    "アプリの日の区切り時刻の少しあとに実行します。ウィジェット／Watchで押した操作の反映、期限切れの終了、昨日の記録、今日のタスク作成、天気タスクの確認をします。")
+                    "アプリの日の区切り時刻の少しあとに実行します。ウィジェット／Watchで押した操作の反映、期限切れの終了、昨日の記録、今日のタスク作成、天気タスクの確認、通知予約の作り直しをします。")
                 guideRow(
                     "サイトを全更新する（裏）",
                     "サイトを最新確認します。通信を使うため、Wi-Fiのときだけ実行するのがおすすめです。終わった分だけ保存されるので、何回か呼ぶと続きから進みます。")
@@ -2427,9 +2464,12 @@ struct BackgroundShortcutGuideSection: View {
 /// The day-rollover order agreed with the user: apply pending
 /// widget / Watch actions, expire overdue tasks (stopping the
 /// Pomodoro timer), save yesterday's record, create today's
-/// recurring tasks, then check the weather task. Points and
-/// health steps stay foreground-only; the share-sheet inbox is
-/// imported here too.
+/// recurring tasks, check the weather task, then rebuild
+/// notification reservations (reminder conditions included).
+/// Points and health steps stay foreground-only; the
+/// share-sheet inbox is imported here too. Badge, widget,
+/// Watch and Live Activity updates stay with the home screen
+/// update.
 @MainActor
 enum BackgroundDayRollover {
     static func run() async {
@@ -2468,5 +2508,9 @@ enum BackgroundDayRollover {
                 title: title, linkStore: linkStore,
                 taskStore: taskStore, weather: weather)
         }
+        // 6. Rebuild notification reservations for the new day,
+        // judging reminder conditions on the state just made.
+        await BackgroundNotificationUpdater.rebuild(
+            linkStore: linkStore, taskStore: taskStore)
     }
 }

@@ -453,7 +453,7 @@ struct TodayRemainingPocketLinkIntent: AppIntent {
 
 struct DayRolloverPocketLinkIntent: AppIntent {
     static var title: LocalizedStringResource = "日替わり処理（裏）"
-    static var description = IntentDescription("アプリを開かずに、ウィジェット／Watchで押した操作の反映、期限切れの終了、昨日の記録の保存、今日の繰り返しタスクの作成、天気タスクの確認をこの順に行います。ロック中でも実行できます。バッジやウィジェットの更新は「ホーム画面を更新する（裏）」で別に行います。")
+    static var description = IntentDescription("アプリを開かずに、ウィジェット／Watchで押した操作の反映、期限切れの終了、昨日の記録の保存、今日の繰り返しタスクの作成、天気タスクの確認、通知予約の作り直しをこの順に行います。ロック中でも実行できます。バッジやウィジェットの更新は「ホーム画面を更新する（裏）」で別に行います。")
     static var openAppWhenRun = false
 
     func perform() async throws -> some IntentResult {

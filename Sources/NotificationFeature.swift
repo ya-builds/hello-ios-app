@@ -97,10 +97,24 @@ struct RemainingNotificationRule: Identifiable, Codable, Equatable {
 
     /// For a task-tag rule the start time, scope and optional-site setting
     /// do not apply (each task starts at its own time), so they are left
-    /// out of the summary.
+    /// out of the summary. The same applies to a normal rule whose
+    /// まとめ通知 is off: those fields only describe the aggregate
+    /// notification. When every notification this rule could send is
+    /// off, the repeat and ending settings are unused too, so only the
+    /// off states are shown. Saved values are left untouched.
     func summaryText(isTask: Bool) -> String {
-        var parts: [String] = isTask ? [] : [timeText, scope.label]
-        if !isTask, includeOptional { parts.append("任意サイト含む") }
+        if isTask, !individualEnabled {
+            return "個別なし"
+        }
+        if !isTask, !aggregateEnabled, !individualEnabled {
+            return "まとめなし・個別なし"
+        }
+        var parts: [String] = !isTask && aggregateEnabled
+            ? [timeText, scope.label]
+            : []
+        if !isTask, aggregateEnabled, includeOptional {
+            parts.append("任意サイト含む")
+        }
         if let intervalMinutes {
             let intervalText = intervalMinutes >= 60 && intervalMinutes % 60 == 0
                 ? "\(intervalMinutes / 60)時間おき"
@@ -340,37 +354,100 @@ struct RemainingNotificationSettings: Codable, Equatable {
         UserDefaults.standard.object(forKey: existedBeforeFeatureKey) as? Bool == false
     }
 
-    static func initial() -> RemainingNotificationSettings {
-        let fresh = isFreshInstall
-        var rule = RemainingNotificationRule()
-        rule.tag = nil
-        rule.isEnabled = fresh
-        rule.hour = 20
-        rule.minute = 0
-        rule.scope = .todayTarget
-        rule.includeOptional = false
-        rule.intervalMinutes = nil
-        rule.stopMode = .sameDay
+    /// The two default overall rules, in list order. The first is
+    /// used for individual notifications from 5:00; the second is
+    /// a single aggregate notification at 20:00. Existing settings
+    /// are never replaced with these automatically: they are only
+    /// created for a fresh install or a settings reset. An
+    /// existing install without remaining-notification settings
+    /// starts with no rules and registers them manually.
+    private static func defaultRules() -> [RemainingNotificationRule] {
+        var individualRule = RemainingNotificationRule()
+        individualRule.tag = nil
+        individualRule.isEnabled = true
+        individualRule.hour = 5
+        individualRule.minute = 0
+        individualRule.scope = .todayTarget
+        individualRule.includeOptional = false
+        individualRule.intervalMinutes = 10
+        individualRule.intervalMode = .fixed
+        individualRule.maxCount = nil
+        individualRule.endTimeMinutes = nil
+        individualRule.endDate = nil
+        individualRule.stopMode = .sameDay
+        individualRule.aggregateEnabled = false
+        individualRule.individualEnabled = true
+        individualRule.memo = "個別通知設定"
 
-        // For an existing user, preserve the effective master state of the
-        // notifications they already had. The new remaining rule itself
-        // remains disabled until they choose to enable it.
-        let existingNotificationsEnabled: Bool
-        if fresh {
-            existingNotificationsEnabled = true
+        var aggregateRule = RemainingNotificationRule()
+        aggregateRule.tag = nil
+        aggregateRule.isEnabled = true
+        aggregateRule.hour = 20
+        aggregateRule.minute = 0
+        aggregateRule.scope = .todayTarget
+        aggregateRule.includeOptional = false
+        aggregateRule.intervalMinutes = nil
+        aggregateRule.intervalMode = nil
+        aggregateRule.maxCount = nil
+        aggregateRule.endTimeMinutes = nil
+        aggregateRule.endDate = nil
+        aggregateRule.stopMode = .sameDay
+        aggregateRule.aggregateEnabled = true
+        aggregateRule.individualEnabled = false
+        aggregateRule.memo = "まとめ通知（一回のみ）"
+
+        return [individualRule, aggregateRule]
+    }
+
+    enum InitialPurpose {
+        /// No saved settings on launch. Only a fresh install
+        /// gets the default rules; an existing install starts
+        /// with an empty rule list.
+        case firstLaunch
+        /// Settings reset: the default rules, enabled.
+        case reset
+        /// Replace-restore of a backup without
+        /// remaining-notification settings: no default rules
+        /// are registered.
+        case restoreWithoutSettings
+    }
+
+    /// Initial settings. A fresh install and a settings reset get
+    /// the default rules enabled with the master switch on. An
+    /// existing install that has no remaining-notification
+    /// settings yet, and a replace-restore without those
+    /// settings, get no rules at all, so neither updating nor
+    /// restoring registers defaults the user did not ask for;
+    /// the master state follows the notifications already had.
+    static func initial(
+        purpose: InitialPurpose = .firstLaunch
+    ) -> RemainingNotificationSettings {
+        let usesDefaultRules: Bool
+        switch purpose {
+        case .firstLaunch:
+            usesDefaultRules = isFreshInstall
+        case .reset:
+            usesDefaultRules = true
+        case .restoreWithoutSettings:
+            usesDefaultRules = false
+        }
+
+        let masterEnabled: Bool
+        if usesDefaultRules {
+            masterEnabled = true
         } else if UserDefaults.standard.bool(forKey: "pocketLink.signingReminder.enabled") {
-            existingNotificationsEnabled = true
+            masterEnabled = true
         } else if let data = UserDefaults.standard.data(forKey: "pocketLink.reminders.v1"),
                   let reminders = try? JSONDecoder().decode([ReminderItem].self, from: data) {
-            existingNotificationsEnabled = reminders.contains(where: \.isEnabled)
+            masterEnabled = reminders.contains(where: \.isEnabled)
         } else {
-            existingNotificationsEnabled = false
+            masterEnabled = false
         }
 
         return RemainingNotificationSettings(
-            masterEnabled: existingNotificationsEnabled,
+            masterEnabled: masterEnabled,
             snoozeMinutes: 30,
-            rules: [rule],
+            rules: usesDefaultRules ? defaultRules() : [],
             stoppedChains: [:],
             stoppedRuleIDs: [],
             didRequestFirstLaunchPermission: false
@@ -469,10 +546,26 @@ final class RemainingNotificationStore: ObservableObject {
     }
 
     /// Settings reset: master switch, snooze and rules return to
-    /// the initial values for this install. The first-launch
-    /// permission flag is local state, so it stays.
+    /// the default values, with the two default rules enabled
+    /// even on an existing install. The first-launch permission
+    /// flag is local state, so it stays.
     func resetSettings() {
-        var initial = RemainingNotificationSettings.initial()
+        applyInitialSettings(purpose: .reset)
+    }
+
+    /// Applies the initial settings without treating it as a
+    /// settings reset. Used when a backup being restored in
+    /// replace mode has no remaining-notification settings: no
+    /// default rules are registered, as when updating from a
+    /// version without the feature.
+    func applyInitialSettings() {
+        applyInitialSettings(purpose: .restoreWithoutSettings)
+    }
+
+    private func applyInitialSettings(
+        purpose: RemainingNotificationSettings.InitialPurpose
+    ) {
+        var initial = RemainingNotificationSettings.initial(purpose: purpose)
         initial.didRequestFirstLaunchPermission =
             settings.didRequestFirstLaunchPermission
         settings = initial
@@ -856,6 +949,23 @@ final class RemainingNotificationStore: ObservableObject {
                   context.taskTags.contains(tag) else { return nil }
             return tag
         })
+    }
+
+    /// Whether tasks with `tag` are covered by individual
+    /// timing: their own enabled task-tag rule decides when one
+    /// exists (個別通知 off there blocks the overall fallback,
+    /// so those tasks count as remaining instead), otherwise
+    /// the overall individual rule supplies the timing.
+    private func taskTagHasIndividualCoverage(
+        _ tag: String,
+        tagsWithEnabledRule: Set<String>,
+        tagsWithIndividualRule: Set<String>,
+        hasOverallRule: Bool
+    ) -> Bool {
+        if tagsWithEnabledRule.contains(tag) {
+            return tagsWithIndividualRule.contains(tag)
+        }
+        return hasOverallRule
     }
 
     /// The overall rule supplying individual (start/completion)
@@ -2392,15 +2502,21 @@ final class RemainingNotificationStore: ObservableObject {
         guard rule.tag == nil else { return [] }
         let calendar = Calendar.current
         let badgeTags = badgeTags(on: logicalDay, context: context)
+        let tagsWithEnabledRule = tagsWithEnabledTaskRule(context: context)
         let tagsWithIndividualRule = tagsWithIndividualTaskRule(context: context)
         let hasOverallRule = enabledOverallRule != nil
         return context.taskCards.filter { card in
             // A task with a start time (or already started) is
             // covered by its timing chain: its task-tag rule, or
             // the overall rule as fallback. Without either it
-            // counts here instead.
-            let coveredByTaskRule = (tagsWithIndividualRule.contains(card.effective.tag)
-                    || hasOverallRule)
+            // counts here instead. A task-tag rule with 個別通知
+            // off blocks the fallback without covering the task,
+            // so it counts here too.
+            let coveredByTaskRule = taskTagHasIndividualCoverage(
+                    card.effective.tag,
+                    tagsWithEnabledRule: tagsWithEnabledRule,
+                    tagsWithIndividualRule: tagsWithIndividualRule,
+                    hasOverallRule: hasOverallRule)
                 && (card.effective.hasStartTime
                     || card.occurrence.startedAt != nil)
             guard card.isPending,
@@ -2452,14 +2568,18 @@ final class RemainingNotificationStore: ObservableObject {
             }
             let badgeTags = badgeTags(on: logicalDay, context: context)
             guard rule.tag == nil else { return false }
-            let tagsWithEnabledRule = tagsWithIndividualTaskRule(context: context)
+            let tagsWithEnabledRule = tagsWithEnabledTaskRule(context: context)
+            let tagsWithIndividualRule = tagsWithIndividualTaskRule(context: context)
             let hasOverallRule = enabledOverallRule != nil
             // Assumed future occurrences have no occurrence yet,
             // so the definition values decide here.
             return context.taskDefinitions.contains { definition in
                 guard definition.generatesOccurrences,
-                      !((tagsWithEnabledRule.contains(definition.tag)
-                            || hasOverallRule)
+                      !(taskTagHasIndividualCoverage(
+                            definition.tag,
+                            tagsWithEnabledRule: tagsWithEnabledRule,
+                            tagsWithIndividualRule: tagsWithIndividualRule,
+                            hasOverallRule: hasOverallRule)
                         && definition.hasStartTimeValue) else { return false }
                 if (definition.skippedScheduledDays ?? []).contains(where: {
                     Calendar.current.startOfDay(for: $0) == logicalDay
@@ -2510,6 +2630,34 @@ final class RemainingNotificationStore: ObservableObject {
             return true
         }
         return !scopedPendingTasks(rule: rule, logicalDay: logicalToday, context: context, through: logicalToday).isEmpty
+    }
+
+    /// Whether anything remains that individual notifications
+    /// do not cover, for a reminder condition: today's target
+    /// sites (任意サイト excluded) and pending tasks dated
+    /// today or earlier, judged by the same scoping as the
+    /// まとめ notification. Completed, 今日はやらない, and
+    /// expired items are not pending / not remaining, so they
+    /// never count; items whose individual notification is off
+    /// count, because nothing notifies them individually.
+    func hasNonIndividualRemaining(
+        context: RemainingNotificationContext,
+        now: Date = Date()
+    ) -> Bool {
+        let boundary = DayBoundary(minutes: context.dayBoundaryMinutes)
+        let logicalToday = boundary.logicalDate(for: now)
+        let siteRule = RemainingNotificationRule(
+            hour: 0, minute: 0, scope: .todayTarget)
+        if scopedItems(rule: siteRule, logicalDay: logicalToday,
+                       context: context)
+            .contains(where: { !$0.isDoneToday && !$0.isSkippedToday }) {
+            return true
+        }
+        let taskRule = RemainingNotificationRule(
+            hour: 0, minute: 0, scope: .allRemaining)
+        return !scopedPendingTasks(
+            rule: taskRule, logicalDay: logicalToday,
+            context: context, through: logicalToday).isEmpty
     }
 }
 
@@ -2801,7 +2949,7 @@ struct RemainingNotificationRuleRow: View {
                 VStack(alignment: .leading, spacing: 3) {
                     Text(rule.memo.isEmpty
                          ? rule.targetLabel
-                         : "\(rule.targetLabel)；\(rule.memo)")
+                         : "\(rule.targetLabel)：\(rule.memo)")
                         .foregroundStyle(.primary)
                         .lineLimit(2)
                     if isIndividualOverallRule {

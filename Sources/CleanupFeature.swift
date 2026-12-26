@@ -689,6 +689,11 @@ struct CleanupView: View {
         guard !targets.isEmpty else { return }
         OrphanCleanup.delete(items: targets)
         reload()
+        // Cleanup targets changed, so reminder conditions are
+        // judged again by the foreground refresh.
+        NotificationCenter.default.post(
+            name: Notification.Name("pocketLink.notificationsChanged"),
+            object: nil)
     }
 
     private func reload() {

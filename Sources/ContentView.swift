@@ -1957,7 +1957,12 @@ extension PendingBackup {
                 "リマインダーの文面", "リマインダーの時刻（時）",
                 "リマインダーの時刻（分）", "リマインダーの繰り返し",
                 "リマインダーの通知", "リマインダーで開くサイト",
-                "リマインダーの曜日", "署名通知", "署名通知の時刻（時）",
+                "リマインダーの曜日", "リマインダーの条件",
+                "繰り返しの種類", "繰り返しの曜日", "繰り返しの日",
+                "繰り返しの間隔", "繰り返しの月",
+                "繰り返しの通常の日へのずらし", "繰り返しの開始日",
+                "繰り返しの終了日",
+                "署名通知", "署名通知の時刻（時）",
                 "署名通知の時刻（分）", "署名更新ショートカット名",
                 "通知の全体スイッチ", "スヌーズ間隔", "未完了通知ルール",
                 "未完了通知設定", "署名期限（手動）", "バックアップ通知",
@@ -2864,6 +2869,7 @@ struct ContentView: View {
                 notificationStore.reloadFromDefaults()
                 store.reloadFromDefaults()
                 taskStore.reloadFromDefaults()
+                reminderStore.reloadFromDefaults()
                 updateBadge()
                 saveTodayRecord()
                 refreshNotifications()
@@ -4839,6 +4845,9 @@ struct ContentView: View {
             }
             guard !Task.isCancelled else { return }
             reminderStore.notificationsEnabled = notificationStore.masterEnabled
+            reminderStore.updateConditionResults(
+                context: context,
+                notificationStore: notificationStore)
             let pendingNow = await UNUserNotificationCenter.current()
                 .pendingNotificationRequests()
             let pomodoroCount = pendingNow.filter {
@@ -7705,6 +7714,9 @@ struct ContentView: View {
         self.pendingUndo = nil
         pendingUndo.cleanup()
         taskStore.prunePhotoFilesNow()
+        // The delayed cleanup can remove the last cleanup
+        // target, so reminder conditions are judged again.
+        refreshNotifications()
     }
 
     private func performUndo() {
@@ -8307,9 +8319,9 @@ struct ContentView: View {
             existing.message == imported.message
                 && existing.hour == imported.hour
                 && existing.minute == imported.minute
-                && existing.repeatRule == imported.repeatRule
+                && existing.schedule == imported.schedule
+                && existing.condition == imported.condition
                 && existing.isEnabled == imported.isEnabled
-                && (existing.weekdays ?? []) == (imported.weekdays ?? [])
                 && linkedURL(existing, links: nil) == linkedURL(imported, links: backupLinks)
         }
     }
@@ -8614,8 +8626,10 @@ struct ContentView: View {
                     reminderStore.manualExpiry = notifications.signingManualExpiry
                 } else {
                     // No 未完了通知 settings in the file: the
-                    // initial state, and no manual signing expiry.
-                    notificationStore.resetSettings()
+                    // initial state (not a settings reset, so an
+                    // existing install does not gain default
+                    // rules), and no manual signing expiry.
+                    notificationStore.applyInitialSettings()
                     reminderStore.manualExpiry = nil
                 }
                 reminderStore.items = settings.reminders.map { item in
@@ -10071,6 +10085,7 @@ extension URL: @retroactive Identifiable { public var id: String { absoluteStrin
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("7.34", ["リマインダーの繰り返しをタスクと同じにして条件を付け、未完了通知の初期ルールを見直しました。"]),
         ("7.33", ["通知ルールにメモを付け、個別通知に使われる全体ルールが分かるようにしました。"]),
         ("7.32", ["通知ルールで、まとめ通知と個別通知を別々にオン・オフできるようにしました。"]),
         ("7.31", ["繰り返しタスクの一覧を、種類と間隔ごとに分けて見やすくしました。"]),
@@ -12203,24 +12218,29 @@ struct LinkEditView: View {
 }
 
 
-enum ReminderRepeat: String, Codable, CaseIterable, Identifiable {
+/// The old reminder repeat, kept only to read reminders and
+/// backups saved before reminders shared the task repeat.
+enum ReminderRepeat: String, Codable {
     case daily, weekdays, weekends, weekly, once
+}
+
+/// The one condition a reminder can carry. The reminder is
+/// reserved only while the condition holds at a rebuild
+/// (app open, state change, day rollover); future state is
+/// never predicted.
+enum ReminderCondition: String, Codable, CaseIterable, Identifiable {
+    case none
+    case nonIndividualRemaining
+    case cleanupTarget
+
     var id: String { rawValue }
     var label: String {
         switch self {
-        case .daily: return "毎日"
-        case .weekdays: return "平日"
-        case .weekends: return "土日"
-        case .weekly: return "毎週"
-        case .once: return "1回"
-        }
-    }
-    var weekdays: [Int?] {
-        switch self {
-        case .daily, .once: return [nil]
-        case .weekdays: return [2, 3, 4, 5, 6]
-        case .weekends: return [1, 7]
-        case .weekly: return []
+        case .none: return "条件なし"
+        case .nonIndividualRemaining:
+            return "個別通知以外の未完了がある"
+        case .cleanupTarget:
+            return "お掃除対象のデータがある"
         }
     }
 }
@@ -12230,35 +12250,71 @@ struct ReminderItem: Identifiable, Codable, Equatable {
     var message: String
     var hour: Int
     var minute: Int
-    var repeatRule: ReminderRepeat
+    /// The same repeat settings as a task (kind, parameters,
+    /// interval, start day, optional end day, normal-day shift).
+    var schedule: RepeatSchedule
+    var condition: ReminderCondition = .none
     var isEnabled: Bool = true
     var linkID: UUID?
-    /// Selected weekdays for .weekly (1=Sun ... 7=Sat). Optional so
-    /// reminders saved before this field existed still decode.
-    var weekdays: [Int]?
+
     var timeText: String { String(format: "%d:%02d", hour, minute) }
-    var effectiveWeekdays: [Int?] {
-        if repeatRule == .weekly {
-            let days = (weekdays ?? []).filter { (1...7).contains($0) }
-            return days.isEmpty ? [nil] : days.sorted().map { Optional($0) }
-        }
-        return repeatRule.weekdays
+    var repeatLabel: String { schedule.repeatText }
+
+    /// One line for the list: repeat, time, and the condition
+    /// when one is set.
+    var summaryText: String {
+        var parts = ["\(repeatLabel) \(timeText)"]
+        if condition != .none { parts.append(condition.label) }
+        return parts.joined(separator: "・")
     }
-    var repeatLabel: String {
-        guard repeatRule == .weekly else { return repeatRule.label }
-        let names = ["日", "月", "火", "水", "木", "金", "土"]
-        let days = (weekdays ?? []).filter { (1...7).contains($0) }.sorted()
-        if days.isEmpty { return "毎週" }
-        return "毎週 " + days.map { names[$0 - 1] }.joined(separator: "・")
+
+    /// The next moment this reminder should fire, or nil when
+    /// the schedule has none left. Only this one moment is
+    /// ever reserved.
+    func nextFireDate(boundary: DayBoundary,
+                      after: Date = Date()) -> Date? {
+        TaskStore.nextFireDate(
+            schedule: schedule, hour: hour, minute: minute,
+            boundary: boundary, after: after)
+    }
+
+    /// Whether a one-off reminder's moment has passed. Such a
+    /// reminder is turned off automatically and left in the
+    /// list, whether or not its condition let it notify.
+    func isPastOneTime(boundary: DayBoundary,
+                       now: Date = Date()) -> Bool {
+        guard schedule.kind == .once else { return false }
+        return boundary.notificationStart(
+            scheduledDay: schedule.startDay,
+            hour: hour, minute: minute) <= now
     }
 
     enum CodingKeys: String, CodingKey {
-        case id, message, hour, minute, repeatRule, isEnabled, linkID,
-             weekdays
+        case id, message, hour, minute, schedule, condition,
+             isEnabled, linkID
+        // Read-only legacy keys, converted in `init(from:)`.
+        case repeatRule, weekdays
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(id, forKey: .id)
+        try container.encode(message, forKey: .message)
+        try container.encode(hour, forKey: .hour)
+        try container.encode(minute, forKey: .minute)
+        try container.encode(schedule, forKey: .schedule)
+        try container.encode(condition, forKey: .condition)
+        try container.encode(isEnabled, forKey: .isEnabled)
+        try container.encodeIfPresent(linkID, forKey: .linkID)
     }
 }
 
-/// Tolerant decode, like the backup structures above.
+/// Tolerant decode, like the backup structures above. Reminders
+/// saved before the shared repeat carry `repeatRule` (and
+/// `weekdays` for 毎週) instead of `schedule`; they convert to
+/// the same meaning with no condition. An old one-off takes
+/// the next coming date of its time as its start day, so its
+/// next notification is preserved instead of becoming past.
 extension ReminderItem {
     init(from decoder: Decoder) throws {
         _ = decoder.decodeIssues
@@ -12268,21 +12324,72 @@ extension ReminderItem {
         message = container.tolerant(String.self, forKey: .message,
                                      default: "",
                                      label: "リマインダーの文面")
-        hour = container.tolerant(Int.self, forKey: .hour, default: 20,
-                                  label: "リマインダーの時刻（時）")
-        minute = container.tolerant(Int.self, forKey: .minute, default: 0,
-                                    label: "リマインダーの時刻（分）")
-        repeatRule = container.tolerant(
-            ReminderRepeat.self, forKey: .repeatRule, default: .daily,
-            label: "リマインダーの繰り返し")
+        hour = min(max(container.tolerant(
+            Int.self, forKey: .hour, default: 20,
+            label: "リマインダーの時刻（時）"), 0), 23)
+        minute = min(max(container.tolerant(
+            Int.self, forKey: .minute, default: 0,
+            label: "リマインダーの時刻（分）"), 0), 59)
+        condition = container.tolerantOptional(
+            ReminderCondition.self, forKey: .condition,
+            label: "リマインダーの条件", recordMissing: false) ?? .none
         isEnabled = container.tolerant(Bool.self, forKey: .isEnabled,
                                        default: true,
                                        label: "リマインダーの通知")
         linkID = container.tolerantOptional(
             UUID.self, forKey: .linkID,
             label: "リマインダーで開くサイト")
-        weekdays = container.tolerantOptionalArray(
-            Int.self, forKey: .weekdays, label: "リマインダーの曜日")
+        if let decodedSchedule = container.tolerantOptional(
+            RepeatSchedule.self, forKey: .schedule,
+            label: "リマインダーの繰り返し", recordMissing: false) {
+            schedule = decodedSchedule
+        } else {
+            let legacyRule = container.tolerantOptional(
+                ReminderRepeat.self, forKey: .repeatRule,
+                label: "リマインダーの繰り返し", recordMissing: false)
+            if legacyRule == nil {
+                decoder.decodeIssues?.recordMissing(
+                    "リマインダーの繰り返し")
+            }
+            let legacyWeekdays = (container.tolerantOptionalArray(
+                Int.self, forKey: .weekdays,
+                label: "リマインダーの曜日") ?? [])
+                .filter { (1...7).contains($0) }
+            let boundary = DayBoundary.current
+            let now = Date()
+            let logicalToday = boundary.logicalDate(for: now)
+            switch legacyRule ?? .daily {
+            case .daily:
+                schedule = RepeatSchedule(
+                    kind: .daily, startDay: logicalToday)
+            case .weekdays:
+                schedule = RepeatSchedule(
+                    kind: .weekdays, startDay: logicalToday)
+            case .weekends:
+                schedule = RepeatSchedule(
+                    kind: .weekends, startDay: logicalToday)
+            case .weekly:
+                // An old 毎週 with no weekday chosen fired every
+                // day, so it converts to 毎日 to keep its meaning.
+                schedule = legacyWeekdays.isEmpty
+                    ? RepeatSchedule(kind: .daily,
+                                     startDay: logicalToday)
+                    : RepeatSchedule(kind: .weekly,
+                                     weekdays: legacyWeekdays,
+                                     startDay: logicalToday)
+            case .once:
+                let candidate = boundary.notificationStart(
+                    scheduledDay: logicalToday,
+                    hour: hour, minute: minute)
+                let startDay = candidate > now
+                    ? logicalToday
+                    : Calendar.current.date(
+                        byAdding: .day, value: 1, to: logicalToday)
+                        ?? logicalToday
+                schedule = RepeatSchedule(
+                    kind: .once, startDay: startDay)
+            }
+        }
     }
 }
 
@@ -12315,10 +12422,65 @@ final class ReminderStore: ObservableObject {
     /// remaining notifications have been allocated within iOS's limit.
     var pendingLimit = 64
     private var scheduleGeneration = 0
+    /// The latest condition judgments, computed by the caller
+    /// that rebuilt notifications (foreground refresh,
+    /// background home update, day rollover) from the same
+    /// context, so every path judges conditions the same way.
+    /// A condition with no judgment yet does not reserve.
+    private var conditionResults: [ReminderCondition: Bool] = [:]
+
+    /// Judges each condition an enabled reminder actually uses,
+    /// reusing the remaining-notification judgment and the
+    /// cleanup scan instead of duplicating either.
+    func updateConditionResults(
+        context: RemainingNotificationContext,
+        notificationStore: RemainingNotificationStore
+    ) {
+        var results: [ReminderCondition: Bool] = [.none: true]
+        if items.contains(where: {
+            $0.isEnabled && $0.condition == .nonIndividualRemaining
+        }) {
+            results[.nonIndividualRemaining] =
+                notificationStore.hasNonIndividualRemaining(
+                    context: context)
+        }
+        if items.contains(where: {
+            $0.isEnabled && $0.condition == .cleanupTarget
+        }) {
+            results[.cleanupTarget] = !OrphanCleanup.scan().isEmpty
+        }
+        conditionResults = results
+    }
+
+    private func conditionIsMet(_ condition: ReminderCondition) -> Bool {
+        condition == .none || conditionResults[condition] == true
+    }
+
+    /// Turns off one-off reminders whose moment has passed,
+    /// leaving them in the list. Runs on every reservation
+    /// rebuild, whether or not the condition let the reminder
+    /// notify and whether or not notifications are on.
+    func disablePastOneTimeReminders(now: Date = Date()) {
+        let boundary = DayBoundary.current
+        var updated = items
+        var changed = false
+        for index in updated.indices
+        where updated[index].isEnabled
+            && updated[index].isPastOneTime(boundary: boundary, now: now) {
+            updated[index].isEnabled = false
+            changed = true
+        }
+        if changed { items = updated }
+    }
 
     var estimatedPendingCount: Int {
         guard notificationsEnabled else { return 0 }
-        var count = items.filter(\.isEnabled).reduce(0) { $0 + $1.effectiveWeekdays.count }
+        let boundary = DayBoundary.current
+        let now = Date()
+        var count = items.filter {
+            $0.isEnabled && conditionIsMet($0.condition)
+                && $0.nextFireDate(boundary: boundary, after: now) != nil
+        }.count
         if signingEnabled, let expiry = signingExpiry {
             for daysBefore in [2, 1, 0] {
                 guard let day = Calendar.current.date(byAdding: .day, value: -daysBefore, to: expiry) else { continue }
@@ -12422,11 +12584,28 @@ final class ReminderStore: ObservableObject {
         if let data = UserDefaults.standard.data(forKey: itemsKey),
            let decoded = try? JSONDecoder().decode([ReminderItem].self, from: data) {
             items = decoded
+            // Persist the converted form right away: an old
+            // one-off's start day is derived from the next
+            // coming time at decode, so leaving the old form
+            // stored would push it forward again at every
+            // launch instead of letting it turn off.
+            save()
         }
     }
 
     var profileExpiry: Date? { Self.readProfileExpiry() }
     var signingExpiry: Date? { profileExpiry ?? manualExpiry }
+
+    /// Reloads reminders stored by a background rebuild (for
+    /// example a one-off turned off at day rollover), so the
+    /// foreground copy does not overwrite it later.
+    func reloadFromDefaults() {
+        if let data = UserDefaults.standard.data(forKey: itemsKey),
+           let decoded = try? JSONDecoder().decode(
+            [ReminderItem].self, from: data) {
+            items = decoded
+        }
+    }
 
     func upsert(_ item: ReminderItem) {
         if let index = items.firstIndex(where: { $0.id == item.id }) { items[index] = item } else { items.append(item) }
@@ -12447,6 +12626,7 @@ final class ReminderStore: ObservableObject {
     }
 
     func scheduleAll(requestPermission: Bool) async {
+        disablePastOneTimeReminders()
         scheduleGeneration += 1
         let generation = scheduleGeneration
         let center = UNUserNotificationCenter.current()
@@ -12510,26 +12690,33 @@ final class ReminderStore: ObservableObject {
                 scheduled += 1
             }
         }
-        for item in items where item.isEnabled {
+        // Ordinary reminders reserve only their next one
+        // occurrence, and only while their condition holds.
+        // Reservations are rebuilt when the app opens, state
+        // changes, and at day rollover, which is what moves
+        // the next occurrence forward.
+        let boundary = DayBoundary.current
+        let now = Date()
+        for item in items where item.isEnabled
+            && conditionIsMet(item.condition) {
+            guard scheduled < effectivePendingLimit else { break }
+            guard generation == scheduleGeneration, !Task.isCancelled else { return }
+            guard let fireDate = item.nextFireDate(
+                boundary: boundary, after: now) else { continue }
             let content = UNMutableNotificationContent()
             content.title = "毎日ちょっとずつ"
             content.body = AppLockStore.currentConfig().hidesNotificationContent
                 ? "お知らせがあります" : item.message
             content.sound = .default
             if let linkID = item.linkID { content.userInfo = ["linkID": linkID.uuidString] }
-            for weekday in item.effectiveWeekdays where scheduled < effectivePendingLimit {
-                guard generation == scheduleGeneration, !Task.isCancelled else { return }
-                var components = DateComponents()
-                components.hour = item.hour; components.minute = item.minute; components.weekday = weekday
-                if item.repeatRule == .once {
-                    let next = Calendar.current.nextDate(after: Date(), matching: components, matchingPolicy: .nextTime) ?? Date().addingTimeInterval(60)
-                    components = Calendar.current.dateComponents([.year, .month, .day, .hour, .minute], from: next)
-                }
-                let trigger = UNCalendarNotificationTrigger(dateMatching: components, repeats: item.repeatRule != .once)
-                let suffix = weekday.map(String.init) ?? "all"
-                if await NotificationBudget.add(UNNotificationRequest(identifier: "reminder.\(item.id.uuidString).\(suffix)", content: content, trigger: trigger)) {
-                    scheduled += 1
-                }
+            let components = Calendar.current.dateComponents(
+                [.year, .month, .day, .hour, .minute], from: fireDate)
+            let trigger = UNCalendarNotificationTrigger(
+                dateMatching: components, repeats: false)
+            if await NotificationBudget.add(UNNotificationRequest(
+                identifier: "reminder.\(item.id.uuidString)",
+                content: content, trigger: trigger)) {
+                scheduled += 1
             }
         }
     }
@@ -12726,7 +12913,7 @@ struct ReminderListView: View {
                             Button { editingItem = item } label: {
                                 VStack(alignment: .leading, spacing: 3) {
                                     Text(item.message).foregroundStyle(.primary)
-                                    Text("\(item.repeatLabel) \(item.timeText)" + (links.first(where: { $0.id == item.linkID }).map { "・" + $0.title } ?? "")).font(.caption).foregroundStyle(.secondary)
+                                    Text(item.summaryText + (links.first(where: { $0.id == item.linkID }).map { "・" + $0.title } ?? "")).font(.caption).foregroundStyle(.secondary)
                                 }
                             }
                             Spacer()
@@ -12893,8 +13080,8 @@ struct ReminderEditView: View {
     let onSave: (ReminderItem) -> Void
     @State private var message: String
     @State private var time: Date
-    @State private var repeatRule: ReminderRepeat
-    @State private var selectedWeekdays: Set<Int>
+    @State private var schedule: RepeatSchedule
+    @State private var condition: ReminderCondition
     @State private var isEnabled: Bool
     @State private var linkID: UUID?
 
@@ -12902,48 +13089,80 @@ struct ReminderEditView: View {
         original = item; self.links = links; self.onSave = onSave
         _message = State(initialValue: item?.message ?? "")
         _time = State(initialValue: Calendar.current.date(bySettingHour: item?.hour ?? 20, minute: item?.minute ?? 0, second: 0, of: Date()) ?? Date())
-        _repeatRule = State(initialValue: item?.repeatRule ?? .daily)
-        _selectedWeekdays = State(initialValue: Set(item?.weekdays ?? [Calendar.current.component(.weekday, from: Date())]))
+        if let item {
+            _schedule = State(initialValue: item.schedule)
+        } else {
+            let logicalToday = DayBoundary.current.logicalDate(for: Date())
+            _schedule = State(initialValue: RepeatSchedule(
+                kind: .daily,
+                weekdays: [Calendar.current.component(
+                    .weekday, from: logicalToday)],
+                monthDay: Calendar.current.component(
+                    .day, from: logicalToday),
+                yearMonth: Calendar.current.component(
+                    .month, from: logicalToday),
+                startDay: logicalToday))
+        }
+        _condition = State(initialValue: item?.condition ?? .none)
         _isEnabled = State(initialValue: item?.isEnabled ?? true)
         _linkID = State(initialValue: item?.linkID)
     }
+
+    private var validationMessage: String? {
+        if let scheduleMessage = schedule.validationMessage {
+            return scheduleMessage
+        }
+        if isEnabled, schedule.kind == .once {
+            let parts = Calendar.current.dateComponents(
+                [.hour, .minute], from: time)
+            let fire = DayBoundary.current.notificationStart(
+                scheduledDay: schedule.startDay,
+                hour: parts.hour ?? 20, minute: parts.minute ?? 0)
+            if fire <= Date() {
+                return "予定日と時刻は未来にしてください。"
+            }
+        }
+        return nil
+    }
+
     var body: some View {
         NavigationStack {
             Form {
-                TextField("メッセージ", text: $message)
-                DatePicker("時刻", selection: $time, displayedComponents: .hourAndMinute)
-                Picker("繰り返し", selection: $repeatRule) {
-                    ForEach(ReminderRepeat.allCases) { rule in Text(rule.label).tag(rule) }
+                Section {
+                    TextField("メッセージ", text: $message)
+                    DatePicker("時刻", selection: $time, displayedComponents: .hourAndMinute)
                 }
-                .tint(.primary)
-                if repeatRule == .weekly {
-                    HStack(spacing: 6) {
-                        ForEach(Array(["日", "月", "火", "水", "木", "金", "土"].enumerated()), id: \.offset) { index, label in
-                            let weekday = index + 1
-                            Button {
-                                if selectedWeekdays.contains(weekday) { selectedWeekdays.remove(weekday) }
-                                else { selectedWeekdays.insert(weekday) }
-                            } label: {
-                                Text(label)
-                                    .font(.subheadline.weight(.semibold))
-                                    .frame(width: 36, height: 36)
-                                    .background(selectedWeekdays.contains(weekday) ? Color.accentColor : Color.secondary.opacity(0.15), in: Circle())
-                                    .foregroundStyle(selectedWeekdays.contains(weekday) ? Color.white : Color.primary)
-                            }
-                            .buttonStyle(.plain)
-                            .accessibilityLabel("\(label)曜日")
+                Section {
+                    RepeatScheduleEditorView(schedule: $schedule)
+                }
+                Section {
+                    Picker("条件", selection: $condition) {
+                        ForEach(ReminderCondition.allCases) { condition in
+                            Text(condition.label).tag(condition)
                         }
                     }
-                    if selectedWeekdays.isEmpty {
-                        Text("曜日を1つ以上選んでください。").font(.caption).foregroundStyle(.secondary)
+                    .tint(.primary)
+                    if condition != .none {
+                        Text("条件を満たしているときだけ予約します。アプリを開いたとき、状態が変わったとき、日替わり処理で作り直します。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
                     }
                 }
-                Picker("開くサイト", selection: $linkID) {
-                    Text("なし").tag(UUID?.none)
-                    ForEach(links) { link in Text(link.title).tag(UUID?.some(link.id)) }
+                Section {
+                    Picker("開くサイト", selection: $linkID) {
+                        Text("なし").tag(UUID?.none)
+                        ForEach(links) { link in Text(link.title).tag(UUID?.some(link.id)) }
+                    }
+                    .tint(.primary)
+                    Toggle("通知する", isOn: $isEnabled)
                 }
-                .tint(.primary)
-                Toggle("通知する", isOn: $isEnabled)
+                if let validationMessage {
+                    Section {
+                        Text(validationMessage)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
             }
             .navigationTitle(original == nil ? "リマインダーを追加" : "リマインダーを編集")
             .navigationBarTitleDisplayMode(.inline)
@@ -12952,9 +13171,27 @@ struct ReminderEditView: View {
                 ToolbarItem(placement: .confirmationAction) {
                     Button("保存") {
                         let parts = Calendar.current.dateComponents([.hour, .minute], from: time)
-                        onSave(ReminderItem(id: original?.id ?? UUID(), message: message.trimmingCharacters(in: .whitespacesAndNewlines), hour: parts.hour ?? 20, minute: parts.minute ?? 0, repeatRule: repeatRule, isEnabled: isEnabled, linkID: linkID, weekdays: repeatRule == .weekly ? selectedWeekdays.sorted() : nil))
+                        let normalizedSchedule = RepeatSchedule(
+                            kind: schedule.kind,
+                            weekdays: schedule.weekdays,
+                            monthDay: schedule.monthDay,
+                            intervalValue: schedule.intervalValue,
+                            yearMonth: schedule.yearMonth,
+                            normalDayShift: schedule.normalDayShift,
+                            startDay: schedule.startDay,
+                            endDay: schedule.kind == .once
+                                ? nil : schedule.endDay)
+                        onSave(ReminderItem(
+                            id: original?.id ?? UUID(),
+                            message: message.trimmingCharacters(in: .whitespacesAndNewlines),
+                            hour: parts.hour ?? 20,
+                            minute: parts.minute ?? 0,
+                            schedule: normalizedSchedule,
+                            condition: condition,
+                            isEnabled: isEnabled,
+                            linkID: linkID))
                         dismiss()
-                    }.disabled(message.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || (repeatRule == .weekly && selectedWeekdays.isEmpty))
+                    }.disabled(message.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || validationMessage != nil)
                 }
             }
         }
