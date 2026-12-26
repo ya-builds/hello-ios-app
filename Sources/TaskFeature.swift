@@ -848,6 +848,12 @@ struct TaskOccurrence: Identifiable, Codable, Equatable {
     /// Nil for schedule-generated occurrences, whose actual
     /// date follows the repeat schedule and the boundary.
     var actualCalendarDay: Date?
+    /// The logical day this occurrence was finished on
+    /// (completed, skipped or expired), fixed at that moment
+    /// under the day boundary then in effect. Changing the
+    /// boundary later reclassifies unfinished tasks only;
+    /// a finished task's record day never moves.
+    var finishedLogicalDay: Date?
     /// Overridden memo for this occurrence only. An empty string is
     /// a real override (no memo), unlike a nil override.
     var overrideMemo: String?
@@ -877,6 +883,7 @@ struct TaskOccurrence: Identifiable, Codable, Equatable {
          overrideAutoExpire: Bool? = nil,
          isManuallyCreated: Bool? = nil,
          actualCalendarDay: Date? = nil,
+         finishedLogicalDay: Date? = nil,
          overrideMemo: String? = nil) {
         self.id = id
         self.definitionID = definitionID
@@ -911,6 +918,7 @@ struct TaskOccurrence: Identifiable, Codable, Equatable {
         self.overrideAutoExpire = overrideAutoExpire
         self.isManuallyCreated = isManuallyCreated
         self.actualCalendarDay = actualCalendarDay
+        self.finishedLogicalDay = finishedLogicalDay
         self.overrideMemo = overrideMemo
     }
 
@@ -951,7 +959,7 @@ struct TaskOccurrence: Identifiable, Codable, Equatable {
         case overrideEstimateMinutes, overrideDeadlineSet
         case overrideDeadlineKindRaw, overrideDeadlineHour
         case overrideDeadlineMinute, overrideAutoExpire, isManuallyCreated
-        case actualCalendarDay, overrideMemo
+        case actualCalendarDay, finishedLogicalDay, overrideMemo
     }
 
     /// Tolerant decoding, like the definition: a missing or
@@ -1035,6 +1043,9 @@ struct TaskOccurrence: Identifiable, Codable, Equatable {
         actualCalendarDay = container.tolerantOptional(
             Date.self, forKey: .actualCalendarDay,
             label: "タスク回の実際の日付", recordMissing: false)
+        finishedLogicalDay = container.tolerantOptional(
+            Date.self, forKey: .finishedLogicalDay,
+            label: "タスク回の終わった日", recordMissing: false)
         overrideMemo = container.tolerantOptional(
             String.self, forKey: .overrideMemo, label: "タスク回の今回分のメモ",
             recordMissing: false)
@@ -1757,6 +1768,8 @@ final class TaskStore: ObservableObject {
             }
             state.occurrences[index].status = .completed
             state.occurrences[index].completedAt = date
+            state.occurrences[index].finishedLogicalDay =
+                DayBoundary.current.logicalDate(for: date)
             state.occurrences[index].skippedAt = nil
             state.occurrences[index].startedAt = nil
             if let definition = state.definitions.first(where: {
@@ -1773,6 +1786,8 @@ final class TaskStore: ObservableObject {
             guard state.occurrences[index].status == .pending else { return false }
             state.occurrences[index].status = .skipped
             state.occurrences[index].skippedAt = date
+            state.occurrences[index].finishedLogicalDay =
+                DayBoundary.current.logicalDate(for: date)
             state.occurrences[index].completedAt = nil
             state.occurrences[index].startedAt = nil
             DoneHistoryStore.removeAll(kind: .task, sourceID: occurrenceID)
@@ -2294,6 +2309,8 @@ final class TaskStore: ObservableObject {
             }
             state.occurrences[index].status = .expired
             state.occurrences[index].expiredAt = deadline
+            state.occurrences[index].finishedLogicalDay =
+                boundary.logicalDate(for: deadline)
             state.occurrences[index].startedAt = nil
             DoneHistoryStore.removeAll(kind: .task, sourceID: occurrence.id)
             changed = true
@@ -2336,6 +2353,20 @@ final class TaskStore: ObservableObject {
         let beforeOrphans = state.occurrences.count
         state.occurrences.removeAll { !definitionIDs.contains($0.definitionID) }
         changed = changed || state.occurrences.count != beforeOrphans
+
+        // Finished occurrences keep the logical day they were
+        // finished on. Ones finished before that day was kept
+        // freeze the interpretation under the current
+        // boundary; saved day records are never recomputed.
+        for index in state.occurrences.indices
+        where state.occurrences[index].status != .pending
+            && state.occurrences[index].finishedLogicalDay == nil {
+            if let operatedAt = state.occurrences[index].operatedAt {
+                state.occurrences[index].finishedLogicalDay =
+                    boundary.logicalDate(for: operatedAt)
+                changed = true
+            }
+        }
 
         // Occurrences with an entered actual date keep that
         // date when the day boundary changes; only their
@@ -2731,7 +2762,9 @@ final class TaskStore: ObservableObject {
             case .pending:
                 break
             case .completed, .skipped:
-                let operatedDay = boundary.logicalDate(for: occurrence.operatedAt ?? scheduledDay)
+                let operatedDay = occurrence.finishedLogicalDay
+                    ?? boundary.logicalDate(
+                        for: occurrence.operatedAt ?? scheduledDay)
                 guard operatedDay == logicalToday else { return nil }
             case .expired:
                 // Shown on the day it belonged to, like a skipped
@@ -2795,6 +2828,8 @@ final class TaskStore: ObservableObject {
             completedOccurrence = occurrence
             occurrence.status = .completed
             occurrence.completedAt = date
+            occurrence.finishedLogicalDay =
+                DayBoundary.current.logicalDate(for: date)
             occurrence.skippedAt = nil
             occurrence.startedAt = nil
         }
@@ -2875,6 +2910,8 @@ final class TaskStore: ObservableObject {
         state.occurrences[occurrenceIndex].actualSeconds = actual
         state.occurrences[occurrenceIndex].status = .completed
         state.occurrences[occurrenceIndex].completedAt = date
+        state.occurrences[occurrenceIndex].finishedLogicalDay =
+            DayBoundary.current.logicalDate(for: date)
         state.occurrences[occurrenceIndex].skippedAt = nil
         state.occurrences[occurrenceIndex].startedAt = nil
         state.definitions[definitionIndex].lastActualSeconds = actual
@@ -2918,6 +2955,8 @@ final class TaskStore: ObservableObject {
             guard occurrence.status == .pending else { return }
             occurrence.status = .skipped
             occurrence.skippedAt = date
+            occurrence.finishedLogicalDay =
+                DayBoundary.current.logicalDate(for: date)
             occurrence.completedAt = nil
             occurrence.startedAt = nil
         }
@@ -2941,6 +2980,7 @@ final class TaskStore: ObservableObject {
             occurrence.completedAt = nil
             occurrence.skippedAt = nil
             occurrence.expiredAt = nil
+            occurrence.finishedLogicalDay = nil
             occurrence.startedAt = nil
             occurrence.actualSeconds = nil
         }
