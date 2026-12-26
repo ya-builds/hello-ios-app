@@ -3431,7 +3431,13 @@ struct ContentView: View {
         case "moon": return "moon.fill"
         case "raindrop": return "drop.fill"
         case "rainbow": return "rainbow"
-        case "pencil", "crayon": return "pencil"
+        case "carrot", "daikon", "pumpkin", "corn", "broccoli", "eggplant": return "carrot.fill"
+        case "shokupan", "croissant", "melonpan", "anpan", "koppepan", "donut": return "birthday.cake.fill"
+        case "goldfish", "octopus", "squid", "jellyfish", "whale", "whaleShark": return "fish.fill"
+        case "policeCar", "fireTruck", "bus", "taxi", "truck": return "car.fill"
+        case "train": return "tram.fill"
+        case "pencil", "crayon", "ruler": return "pencil"
+        case "scissors": return "scissors"
         case "eraser": return "eraser.fill"
         case "notebook", "book": return "book.fill"
         case "pencilCase": return "pencilcase.fill"
@@ -9845,6 +9851,7 @@ extension URL: @retroactive Identifiable { public var id: String { absoluteStrin
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("7.20", ["キャラクターを追加しました。"]),
         ("7.19", ["Dynamic Islandの小さい表示に、固定テキストを表示できるようにしました。"]),
         ("7.18", ["古いバックアップでも設定を読み込めるようにし、初期値になる設定を復元前に表示するようにしました。", "初期サイトを追加し直せるようにしました。", "繰り返しタスクを今回分だけ編集できるようにしました。"]),
         ("7.17", ["表示例とDynamic Islandの表示を見直しました。"]),
