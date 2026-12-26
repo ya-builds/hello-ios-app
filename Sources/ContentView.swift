@@ -9947,6 +9947,7 @@ extension URL: @retroactive Identifiable { public var id: String { absoluteStrin
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("7.25", ["Dynamic Islandの展開表示で、件数を右上に出すようにしました。"]),
         ("7.24", ["Dynamic Islandの展開表示の左上に、キャラクターと件数を出すようにしました。"]),
         ("7.23", ["固定テキストの編集画面が閉じてしまう不具合を直しました。"]),
         ("7.22", ["一覧の表示と並び替え、ショートカットの起動、保存ページの取り直しを見直しました。"]),

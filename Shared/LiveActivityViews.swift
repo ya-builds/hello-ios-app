@@ -1826,30 +1826,25 @@ struct RemainingDynamicIslandPieces {
         overdueColor ?? Color(hex: state.accentHex)
     }
 
-    /// Character and count in the camera row's left region,
-    /// which is otherwise empty: the rows below keep their
-    /// full height budget, so three rows plus the Pomodoro
-    /// button still fit. The count follows the same pattern
-    /// setting as the compact display, and stays hidden
-    /// while the lock display hides content. Character off
-    /// or size なし leaves the count alone.
+    /// Character in the camera row's left region and the
+    /// count in its right region, which are otherwise empty:
+    /// the rows below keep their full height budget, so
+    /// three rows plus the Pomodoro button still fit. The
+    /// count sits on the right because the left region is
+    /// too narrow for character and count side by side (the
+    /// count was dropped on device). The count follows the
+    /// same pattern setting as the compact display, and
+    /// stays hidden while the lock display hides content.
+    /// Character off or size なし leaves the left empty.
     @ViewBuilder
     var expandedLeading: some View {
-        HStack(spacing: 6) {
-            if state.showsCharacter,
-               state.lockCharacterSize != .none {
-                WidgetCharacterFace(
-                    characterID: state.characterID,
-                    sleeping: state.remainingCount == 0,
-                    size: 32,
-                    accent: Color(hex: state.accentHex))
-            }
-            if state.appLockDisplay != .hide {
-                Text(state.compactCountText)
-                    .font(.subheadline.monospacedDigit().weight(.bold))
-                    .foregroundStyle(overdueColor ?? .white)
-                    .lineLimit(1)
-            }
+        if state.showsCharacter,
+           state.lockCharacterSize != .none {
+            WidgetCharacterFace(
+                characterID: state.characterID,
+                sleeping: state.remainingCount == 0,
+                size: 32,
+                accent: Color(hex: state.accentHex))
         }
     }
 
@@ -1860,7 +1855,10 @@ struct RemainingDynamicIslandPieces {
         if state.appLockDisplay == .hide {
             Image(systemName: "lock.fill")
         } else {
-            EmptyView()
+            Text(state.compactCountText)
+                .font(.subheadline.monospacedDigit().weight(.bold))
+                .foregroundStyle(overdueColor ?? .white)
+                .lineLimit(1)
         }
     }
 
