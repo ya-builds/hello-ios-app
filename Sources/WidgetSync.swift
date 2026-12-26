@@ -494,6 +494,25 @@ struct RemainingStartedLiveActivitySettingsScreen: View {
     var showsCharacter: Bool
     var previewEntries: [PhoneWidgetEntry]
     @Binding var pomodoroSettings: PomodoroSettings
+    // The fixed-text assist sheet is owned here, on the List
+    // itself. Attaching it inside the rows (a Group in a List
+    // section, where modifiers apply to every row) made the
+    // sheet dismiss itself right after opening and took the
+    // whole settings screen back to the list with it.
+    @State private var editingFixedTextSide:
+        LiveActivityFixedTextSide?
+
+    private var kindDisplayBinding:
+        Binding<LiveActivityKindDisplaySettings> {
+        switch kind {
+        case .remaining:
+            return liveActivitySettingsBinding(
+                $pomodoroSettings, \.remainingDisplaySettings)
+        case .started:
+            return liveActivitySettingsBinding(
+                $pomodoroSettings, \.startedDisplaySettings)
+        }
+    }
 
     var body: some View {
         List {
@@ -504,14 +523,37 @@ struct RemainingStartedLiveActivitySettingsScreen: View {
                 characterID: characterID,
                 showsCharacter: showsCharacter,
                 previewEntries: previewEntries,
-                pomodoroSettings: $pomodoroSettings)
+                pomodoroSettings: $pomodoroSettings,
+                editingFixedTextSide: $editingFixedTextSide)
         }
         .navigationTitle(kind.title)
         .navigationBarTitleDisplayMode(.inline)
         .onAppear {
             pomodoroSettings = PomodoroStore.loadSettings()
         }
+        .sheet(item: $editingFixedTextSide) { side in
+            LiveActivityFixedTextAssistView(
+                title: side == .left
+                    ? "左側の固定テキスト" : "右側の固定テキスト",
+                text: side == .left
+                    ? kindDisplayBinding.fixedText
+                    : kindDisplayBinding.rightFixedText,
+                defaultText: side == .left
+                    ? kind.defaultFixedText : nil,
+                values: LiveActivityDynamicIslandSettingsRows
+                    .sampleValues(
+                        kind: kind,
+                        settings: kindDisplayBinding.wrappedValue,
+                        previewEntries: previewEntries))
+        }
     }
+}
+
+/// Which fixed text the assist sheet edits.
+enum LiveActivityFixedTextSide: String, Identifiable {
+    case left
+    case right
+    var id: String { rawValue }
 }
 
 struct RemainingStartedKindSettingsSection: View {
@@ -522,6 +564,7 @@ struct RemainingStartedKindSettingsSection: View {
     var showsCharacter: Bool
     var previewEntries: [PhoneWidgetEntry]
     @Binding var pomodoroSettings: PomodoroSettings
+    @Binding var editingFixedTextSide: LiveActivityFixedTextSide?
     // Each preview carries its own 通常／超過 switch, attached
     // to that preview, so it does not read as a setting that
     // splits the whole screen.
@@ -666,7 +709,8 @@ struct RemainingStartedKindSettingsSection: View {
         LiveActivityDynamicIslandSettingsRows(
             settings: kindDisplayBinding,
             kind: kind,
-            previewEntries: previewEntries)
+            previewEntries: previewEntries,
+            editingSide: $editingFixedTextSide)
             .disabled(!isEnabled)
     }
 
@@ -1040,13 +1084,7 @@ struct LiveActivityDynamicIslandSettingsRows: View {
     @Binding var settings: LiveActivityKindDisplaySettings
     var kind: RemainingStartedKind
     var previewEntries: [PhoneWidgetEntry] = []
-    @State private var editingSide: FixedTextSide?
-
-    private enum FixedTextSide: String, Identifiable {
-        case left
-        case right
-        var id: String { rawValue }
-    }
+    @Binding var editingSide: LiveActivityFixedTextSide?
 
     var body: some View {
         Group {
@@ -1117,16 +1155,6 @@ struct LiveActivityDynamicIslandSettingsRows: View {
                     .foregroundStyle(.secondary)
             }
         }
-        .sheet(item: $editingSide) { side in
-            LiveActivityFixedTextAssistView(
-                title: side == .left
-                    ? "左側の固定テキスト" : "右側の固定テキスト",
-                text: side == .left
-                    ? $settings.fixedText : $settings.rightFixedText,
-                defaultText: side == .left
-                    ? kind.defaultFixedText : nil,
-                values: sampleValues)
-        }
     }
 
     /// The count pattern drives the count right side and the
@@ -1159,7 +1187,11 @@ struct LiveActivityDynamicIslandSettingsRows: View {
     /// Sample values for the assist preview, following this
     /// kind's count pattern and name length. 超過 is shown as
     /// on so %A / %B can be seen in the preview.
-    private var sampleValues: LiveActivityFixedTextValues {
+    static func sampleValues(
+        kind: RemainingStartedKind,
+        settings: LiveActivityKindDisplaySettings,
+        previewEntries: [PhoneWidgetEntry]
+    ) -> LiveActivityFixedTextValues {
         let count: String
         switch (kind, settings.countDisplay) {
         case (.remaining, .nearAndTotal): count = "2/3件"
@@ -1219,8 +1251,18 @@ struct LiveActivityFixedTextAssistView: View {
     /// 未完 / 開始 for the left side, nil for the right side.
     var defaultText: String?
     var values: LiveActivityFixedTextValues
-    @State private var draft: String = ""
+    @State private var draft: String
     @FocusState private var focused: Bool
+
+    init(title: String, text: Binding<String>,
+         defaultText: String?,
+         values: LiveActivityFixedTextValues) {
+        self.title = title
+        self._text = text
+        self.defaultText = defaultText
+        self.values = values
+        self._draft = State(initialValue: text.wrappedValue)
+    }
 
     private static let tokens: [(label: String, token: String)] = [
         ("タスク名", "%1"), ("件数", "%2"), ("時間", "%3"),
@@ -1236,16 +1278,14 @@ struct LiveActivityFixedTextAssistView: View {
         NavigationStack {
             List {
                 Section {
+                    // Editing stays in the draft: writing each
+                    // change into the settings binding saved and
+                    // synced the settings (and rebuilt this
+                    // screen) while the sheet was open. The
+                    // draft is committed on 完了, or when the
+                    // sheet is swiped away.
                     TextField("固定テキスト", text: $draft)
                         .focused($focused)
-                        .onChange(of: draft) { _, value in
-                            if defaultText == nil
-                                || !value.trimmingCharacters(
-                                    in: .whitespacesAndNewlines)
-                                    .isEmpty {
-                                text = value
-                            }
-                        }
                     HStack(spacing: 8) {
                         Text("表示例")
                             .font(.caption)
@@ -1309,7 +1349,6 @@ struct LiveActivityFixedTextAssistView: View {
                 }
             }
             .onAppear {
-                draft = text
                 focused = true
             }
             .onDisappear { commit() }
