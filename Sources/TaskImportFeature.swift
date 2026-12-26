@@ -475,44 +475,48 @@ struct TaskImportPreviewView: View {
                 // are separated under their own headings so it is
                 // clear which entries repeat.
                 ForEach(importGroups, id: \.title) { group in
-                Section {
-                    DisclosureGroup(
-                        isExpanded: Binding(
-                            get: { expandedGroups.contains(group.title) },
-                            set: { expanded in
-                                if expanded {
-                                    expandedGroups.insert(group.title)
-                                } else {
-                                    expandedGroups.remove(group.title)
-                                }
-                            })) {
-                    ForEach(group.items) { item in
-                        Toggle(isOn: Binding(
-                            get: { selectedIDs.contains(item.id) },
-                            set: { isOn in
-                                if isOn {
-                                    selectedIDs.insert(item.id)
-                                } else {
-                                    selectedIDs.remove(item.id)
+                    Section {
+                        if expandedGroups.contains(group.title) {
+                            ForEach(group.items) { item in
+                                Toggle(isOn: Binding(
+                                    get: { selectedIDs.contains(item.id) },
+                                    set: { isOn in
+                                        if isOn {
+                                            selectedIDs.insert(item.id)
+                                        } else {
+                                            selectedIDs.remove(item.id)
+                                        }
+                                    }
+                                )) {
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(item.title)
+                                            .lineLimit(1)
+                                        Text(item.tag.isEmpty
+                                             ? item.detail
+                                             : "\(item.tag)・\(item.detail)")
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                            .lineLimit(1)
+                                    }
                                 }
                             }
-                        )) {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(item.title)
-                                    .lineLimit(1)
-                                Text(item.tag.isEmpty
-                                     ? item.detail
-                                     : "\(item.tag)・\(item.detail)")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                                    .lineLimit(1)
+                        }
+                    } header: {
+                        Button {
+                            if expandedGroups.contains(group.title) {
+                                expandedGroups.remove(group.title)
+                            } else {
+                                expandedGroups.insert(group.title)
+                            }
+                        } label: {
+                            HStack {
+                                Text("\(group.title)（\(group.items.filter { selectedIDs.contains($0.id) }.count)/\(group.items.count)件）")
+                                Spacer()
+                                Image(systemName: expandedGroups.contains(group.title)
+                                      ? "chevron.up" : "chevron.down")
                             }
                         }
                     }
-                    } label: {
-                        Text("\(group.title)（\(group.items.filter { selectedIDs.contains($0.id) }.count)/\(group.items.count)件）")
-                    }
-                }
                 }
                 if !preview.problems.isEmpty {
                     Section("取り込めないもの") {
