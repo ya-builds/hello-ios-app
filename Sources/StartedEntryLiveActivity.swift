@@ -80,6 +80,8 @@ enum StartedEntryLiveActivityActionHandler {
         await StartedEntryLiveActivityManager.syncAndWait(
             items: startedItems(linkStore: linkStore, taskStore: taskStore),
             totalCount: remaining.count,
+            formatDoneCount: remaining.formatDoneCount,
+            formatTargetCount: remaining.formatTargetCount,
             enabled: settings.effectiveStartedEntryLiveActivityEnabled,
             displayContext: displayContext
         )
@@ -96,6 +98,9 @@ enum StartedEntryLiveActivityActionHandler {
             nextTag: remaining.nextTag,
             nearCount: remaining.nearCount,
             selectionMode: remaining.mode,
+            nextTask: remaining.nextTask,
+            formatDoneCount: remaining.formatDoneCount,
+            formatTargetCount: remaining.formatTargetCount,
             enabled: settings.showsRemainingLiveActivity(remainingCount: remaining.poolCount),
             // Stale at the next logical day, or sooner when a
             // task enters the near range / passes its start or
@@ -123,7 +128,9 @@ enum StartedEntryLiveActivityActionHandler {
           nextTitles: [String],
           nextTasks: [RemainingLiveActivityTask], nextTag: String,
           nearCount: Int?, mode: RemainingTaskSelectionMode,
-          nextChangeAt: Date?) {
+          nextChangeAt: Date?,
+          nextTask: RemainingLiveActivityTask?,
+          formatDoneCount: Int, formatTargetCount: Int) {
         let boundary = DayBoundary(minutes: taskStore.dayBoundaryMinutes)
         let logicalToday = boundary.logicalDate(for: now)
         let cards = taskStore.visibleCards().filter(\.isPending)
@@ -176,6 +183,25 @@ enum StartedEntryLiveActivityActionHandler {
             settings: PomodoroStore.loadSettings(),
             now: now,
             totalCount: denominator)
+        // Today's finished / target counts for the fixed-text
+        // %6 / %7 values, from the same day-record calculation
+        // as the screen and the widget snapshot.
+        let storedDayRecords: [String: DayRecord] = {
+            guard let data = UserDefaults.standard.data(
+                    forKey: "pocketLink.dayRecords.v1"),
+                  let decoded = try? JSONDecoder().decode(
+                    [String: DayRecord].self, from: data)
+            else { return [:] }
+            return decoded
+        }()
+        let todayRecord = DayRecordRefresher.refreshed(
+            existing: storedDayRecords,
+            items: linkStore.items,
+            taskCards: taskStore.targetCards(),
+            occurrences: taskStore.occurrences,
+            badgeTags: BackgroundBadgeTargets.tags(on: logicalToday),
+            now: now
+        )[DayRecordRefresher.dayKey(forLogicalDay: logicalToday)]
         return (
             selection.totalCount,
             selection.poolCount,
@@ -185,7 +211,10 @@ enum StartedEntryLiveActivityActionHandler {
             selection.nextTag,
             selection.nearCount,
             selection.mode,
-            selection.nextChangeAt
+            selection.nextChangeAt,
+            selection.nextTask,
+            todayRecord?.doneCount ?? 0,
+            todayRecord?.targetCount ?? 0
         )
     }
 
@@ -193,6 +222,8 @@ enum StartedEntryLiveActivityActionHandler {
         linkStore: LinkStore,
         taskStore: TaskStore
     ) -> [StartedEntryLiveActivityItem] {
+        let boundary = DayBoundary(minutes: taskStore.dayBoundaryMinutes)
+        let logicalToday = boundary.logicalDate(for: Date())
         let taskItems = taskStore.visibleCards()
             .filter { $0.isPending && $0.occurrence.startedAt != nil }
             .map { card in
@@ -203,7 +234,13 @@ enum StartedEntryLiveActivityActionHandler {
                     memo: card.effective.memo,
                     tag: card.effective.tag,
                     startedAt: card.occurrence.startedAt ?? Date(),
-                    estimateMinutes: card.effective.estimateMinutes
+                    estimateMinutes: card.effective.estimateMinutes,
+                    deadlineAt: card.effective.deadlineDate(
+                        effectiveDay: card.occurrence.effectiveDay,
+                        boundary: boundary),
+                    scheduledStartAt: card.effective.scheduledStartDate(
+                        effectiveDay: card.occurrence.effectiveDay,
+                        boundary: boundary)
                 )
             }
         let siteItems = linkStore.items
@@ -221,7 +258,9 @@ enum StartedEntryLiveActivityActionHandler {
                     memo: item.memo ?? "",
                     tag: item.tagNames.first ?? "",
                     startedAt: item.startedAt ?? Date(),
-                    estimateMinutes: item.estimateMinutes
+                    estimateMinutes: item.estimateMinutes,
+                    scheduledStartAt: item.scheduledStart(
+                        on: logicalToday, boundary: boundary)
                 )
             }
         // List order (tasks, then sites), the order the cycle

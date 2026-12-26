@@ -665,8 +665,8 @@ struct RemainingStartedKindSettingsSection: View {
         }
         LiveActivityDynamicIslandSettingsRows(
             settings: kindDisplayBinding,
-            rightTimeLabel: kind.rightTimeLabel,
-            defaultFixedText: kind.defaultFixedText)
+            kind: kind,
+            previewEntries: previewEntries)
             .disabled(!isEnabled)
     }
 
@@ -1032,21 +1032,21 @@ struct LiveActivityLockSettingsRows: View {
 }
 
 /// Dynamic Island（小さい表示）rows for one kind: left side
-/// (name / character / icon, combinable), 表示する文字数,
-/// right side (count / time / none) and the shared count
-/// pattern. The same items for both kinds, separate values
-/// except the count pattern, which is shared.
+/// (name / character / icon / fixed text, combinable),
+/// 表示する文字数, right side (count / time / fixed text /
+/// none) and this kind's own count pattern. The same items
+/// for both kinds, with separate values.
 struct LiveActivityDynamicIslandSettingsRows: View {
     @Binding var settings: LiveActivityKindDisplaySettings
-    /// 開始時刻 for remaining, 経過時間 for started.
-    var rightTimeLabel: String
-    /// 未完 for remaining, 開始 for started.
-    var defaultFixedText: String
-    /// Draft while editing, so clearing the field does not
-    /// bounce straight back to the default mid-edit; empty
-    /// commits back to the default on submit / focus loss.
-    @State private var fixedTextDraft: String?
-    @FocusState private var fixedTextFocused: Bool
+    var kind: RemainingStartedKind
+    var previewEntries: [PhoneWidgetEntry] = []
+    @State private var editingSide: FixedTextSide?
+
+    private enum FixedTextSide: String, Identifiable {
+        case left
+        case right
+        var id: String { rawValue }
+    }
 
     var body: some View {
         Group {
@@ -1056,13 +1056,10 @@ struct LiveActivityDynamicIslandSettingsRows: View {
             Toggle("固定テキスト", isOn: leadingItemBinding(.fixedText))
                 .padding(.leading, 16)
             if settings.leadingItems.contains(.fixedText) {
-                TextField("固定テキスト", text: fixedTextBinding)
-                    .padding(.leading, 32)
-                    .focused($fixedTextFocused)
-                    .onSubmit { commitFixedText() }
-                    .onChange(of: fixedTextFocused) { _, focused in
-                        if !focused { commitFixedText() }
-                    }
+                fixedTextRow(text: settings.fixedText) {
+                    editingSide = .left
+                }
+                .padding(.leading, 32)
                 Toggle("固定テキストの横にキャラクター",
                        isOn: $settings.fixedTextShowsCharacter)
                     .padding(.leading, 32)
@@ -1081,18 +1078,28 @@ struct LiveActivityDynamicIslandSettingsRows: View {
                     .labelsHidden()
             }
             .padding(.leading, 16)
-            .disabled(!settings.leadingItems.contains(.name))
             Picker("Dynamic Islandの右側",
                    selection: $settings.rightDisplay) {
                 Text("件数").tag(LiveActivityRightDisplay.count)
-                Text(rightTimeLabel).tag(LiveActivityRightDisplay.time)
+                Text(kind.rightTimeLabel)
+                    .tag(LiveActivityRightDisplay.time)
+                Text("固定テキスト")
+                    .tag(LiveActivityRightDisplay.fixedText)
                 Text("なし").tag(LiveActivityRightDisplay.none)
             }
             .tint(.primary)
+            if settings.rightDisplay == .fixedText {
+                fixedTextRow(text: settings.rightFixedText) {
+                    editingSide = .right
+                }
+                .padding(.leading, 16)
+            }
             Picker("件数の書き方",
                    selection: $settings.countDisplay) {
                 Text("2/3件")
                     .tag(RemainingCountDisplay.nearAndTotal)
+                Text("2件")
+                    .tag(RemainingCountDisplay.plainCount)
                 Text("残2件")
                     .tag(RemainingCountDisplay.remainingNear)
                 Text("残2")
@@ -1102,7 +1109,7 @@ struct LiveActivityDynamicIslandSettingsRows: View {
             }
             .tint(.primary)
             .padding(.leading, 16)
-            .disabled(settings.rightDisplay != .count)
+            .disabled(!countPatternIsUsed)
             if settings.leadingItems.isEmpty
                 && settings.rightDisplay == .none {
                 Text("Dynamic Islandには出ません（ロック画面だけに出ます）")
@@ -1110,28 +1117,77 @@ struct LiveActivityDynamicIslandSettingsRows: View {
                     .foregroundStyle(.secondary)
             }
         }
-    }
-
-    private var fixedTextBinding: Binding<String> {
-        Binding(
-            get: { fixedTextDraft ?? settings.fixedText },
-            set: { value in
-                fixedTextDraft = value
-                if !value.trimmingCharacters(
-                    in: .whitespacesAndNewlines).isEmpty {
-                    settings.fixedText = value
-                }
-            }
-        )
-    }
-
-    private func commitFixedText() {
-        if (fixedTextDraft ?? settings.fixedText)
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .isEmpty {
-            settings.fixedText = defaultFixedText
+        .sheet(item: $editingSide) { side in
+            LiveActivityFixedTextAssistView(
+                title: side == .left
+                    ? "左側の固定テキスト" : "右側の固定テキスト",
+                text: side == .left
+                    ? $settings.fixedText : $settings.rightFixedText,
+                defaultText: side == .left
+                    ? kind.defaultFixedText : nil,
+                values: sampleValues)
         }
-        fixedTextDraft = nil
+    }
+
+    /// The count pattern drives the count right side and the
+    /// fixed-text %2 value on either side.
+    private var countPatternIsUsed: Bool {
+        settings.rightDisplay == .count
+            || settings.fixedText.contains("%2")
+            || settings.rightFixedText.contains("%2")
+    }
+
+    private func fixedTextRow(
+        text: String, action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            HStack(spacing: 6) {
+                Text(text.isEmpty ? "固定テキスト" : text)
+                    .foregroundStyle(
+                        text.isEmpty ? .secondary : .primary)
+                    .lineLimit(1)
+                Spacer(minLength: 8)
+                Image(systemName: "chevron.right")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+
+    /// Sample values for the assist preview, following this
+    /// kind's count pattern and name length. 超過 is shown as
+    /// on so %A / %B can be seen in the preview.
+    private var sampleValues: LiveActivityFixedTextValues {
+        let count: String
+        switch (kind, settings.countDisplay) {
+        case (.remaining, .nearAndTotal): count = "2/3件"
+        case (.remaining, .plainCount): count = "2件"
+        case (.remaining, .remainingNear): count = "残2件"
+        case (.remaining, .remainingShort): count = "残2"
+        case (.remaining, _): count = "2"
+        case (.started, .nearAndTotal): count = "1/3件"
+        case (.started, .plainCount): count = "1件"
+        case (.started, .remainingNear): count = "残1件"
+        case (.started, .remainingShort): count = "残1"
+        case (.started, _): count = "1"
+        }
+        return LiveActivityFixedTextValues(
+            taskName: dynamicIslandName(
+                previewEntries.first?.title ?? "勉強サイトの続きをやる",
+                limit: settings.nameCharacterLimit),
+            count: count,
+            time: kind == .remaining ? "9:00" : "5:00",
+            deadline: "18:00",
+            estimate: "30分",
+            doneCount: "3",
+            targetCount: "8",
+            nextTaskName: dynamicIslandName(
+                previewEntries.dropFirst().first?.title ?? "英単語",
+                limit: settings.nameCharacterLimit),
+            nextStartTime: "10:00",
+            isOverdue: true)
     }
 
     private func leadingItemBinding(
@@ -1147,6 +1203,132 @@ struct LiveActivityDynamicIslandSettingsRows: View {
                 }
             }
         )
+    }
+}
+
+/// Input assist for one fixed text, shared by the left and
+/// right sides and by remaining and started entries: the
+/// input and its expanded preview on top, one button per
+/// format value below. Tapping a button appends its % form
+/// to the end of the input. The left side returns to its
+/// default when emptied; the right side stays empty.
+struct LiveActivityFixedTextAssistView: View {
+    @Environment(\.dismiss) private var dismiss
+    var title: String
+    @Binding var text: String
+    /// 未完 / 開始 for the left side, nil for the right side.
+    var defaultText: String?
+    var values: LiveActivityFixedTextValues
+    @State private var draft: String = ""
+    @FocusState private var focused: Bool
+
+    private static let tokens: [(label: String, token: String)] = [
+        ("タスク名", "%1"), ("件数", "%2"), ("時間", "%3"),
+        ("期限", "%4"), ("目安", "%5"), ("終わった件数", "%6"),
+        ("総件数", "%7"), ("次のタスク名", "%8"),
+        ("次の開始時刻", "%9"), ("超過", "%A"), ("超", "%B"),
+        ("%", "%%"),
+    ]
+
+    private static let examples = ["未完 %2", "%B%1", "%6/%7"]
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section {
+                    TextField("固定テキスト", text: $draft)
+                        .focused($focused)
+                        .onChange(of: draft) { _, value in
+                            if defaultText == nil
+                                || !value.trimmingCharacters(
+                                    in: .whitespacesAndNewlines)
+                                    .isEmpty {
+                                text = value
+                            }
+                        }
+                    HStack(spacing: 8) {
+                        Text("表示例")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Text(previewText.isEmpty
+                             ? "（何も出ません）" : previewText)
+                            .font(.subheadline.weight(.bold))
+                            .lineLimit(1)
+                    }
+                }
+                Section("入れるもの") {
+                    LazyVGrid(
+                        columns: [GridItem(
+                            .adaptive(minimum: 92), spacing: 8)],
+                        spacing: 8
+                    ) {
+                        ForEach(Self.tokens, id: \.token) { item in
+                            Button(item.label) {
+                                draft += item.token
+                            }
+                            .buttonStyle(.bordered)
+                        }
+                        Button("空白") { draft += " " }
+                            .buttonStyle(.bordered)
+                        Button("最後の1文字を消す") {
+                            if !draft.isEmpty { draft.removeLast() }
+                        }
+                        .buttonStyle(.bordered)
+                    }
+                    .listRowInsets(EdgeInsets(
+                        top: 8, leading: 12, bottom: 8, trailing: 12))
+                }
+                Section("見本") {
+                    ForEach(Self.examples, id: \.self) { example in
+                        Button {
+                            draft = example
+                        } label: {
+                            HStack(spacing: 8) {
+                                Text(example)
+                                    .foregroundStyle(.primary)
+                                Spacer(minLength: 8)
+                                Text(LiveActivityFixedTextFormat.expand(
+                                    example, values: values))
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                            }
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+            .navigationTitle(title)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("完了") {
+                        commit()
+                        dismiss()
+                    }
+                }
+            }
+            .onAppear {
+                draft = text
+                focused = true
+            }
+            .onDisappear { commit() }
+        }
+        .presentationDetents([.medium, .large])
+    }
+
+    private var previewText: String {
+        LiveActivityFixedTextFormat.expand(draft, values: values)
+    }
+
+    private func commit() {
+        if let defaultText,
+           draft.trimmingCharacters(
+            in: .whitespacesAndNewlines).isEmpty {
+            text = defaultText
+        } else {
+            text = draft
+        }
     }
 }
 
@@ -1763,12 +1945,15 @@ struct LiveActivityPreviewView: View {
                 title: "勉強サイトの続きをやる",
                 memo: entry?.memo ?? "メモの例",
                 tag: entry?.tags.first ?? "勉強",
-                startedAt: startedAt, estimateMinutes: 30),
+                startedAt: startedAt, estimateMinutes: 30,
+                deadlineAt: now.addingTimeInterval(3 * 3600),
+                scheduledStartAt: now.addingTimeInterval(-1800)),
             StartedEntryLiveActivityItem(
                 entryID: "task-preview-1", kind: "task",
                 title: "英単語", memo: "", tag: "勉強",
                 startedAt: now.addingTimeInterval(-600),
-                estimateMinutes: 20),
+                estimateMinutes: 20,
+                scheduledStartAt: now.addingTimeInterval(3600)),
             StartedEntryLiveActivityItem(
                 entryID: "site-preview-2", kind: "site",
                 title: "散歩", memo: "", tag: "生活",
@@ -1805,11 +1990,14 @@ struct LiveActivityPreviewView: View {
             items: items,
             selectedEntryID: items[0].entryID,
             totalCount: 3,
-            countDisplayRaw: settings.liveActivityCountDisplay.rawValue,
+            countDisplayRaw: settings.startedIslandCountDisplay.rawValue,
             displayContentRaw: settings.startedDisplayContent.rawNames,
             fixedText: settings.startedFixedText,
             fixedTextShowsCharacter:
-                settings.startedFixedTextShowsCharacter)
+                settings.startedFixedTextShowsCharacter,
+            rightFixedText: settings.startedRightFixedText,
+            formatDoneCount: 3,
+            formatTargetCount: 8)
     }
 
     private var remainingState: RemainingLiveActivityAttributes.ContentState {
@@ -1844,7 +2032,8 @@ struct LiveActivityPreviewView: View {
                 estimateMinutes: entry?.estimateMinutes ?? 30,
                 startedAt: nil,
                 scheduledStartAt: start,
-                deadlineAt: nil)
+                deadlineAt: index == 0
+                    ? now.addingTimeInterval(3 * 3600) : nil)
         }
         let selection = RemainingLiveActivitySelection.select(
             pool: pool, settings: settings, now: now)
@@ -1867,9 +2056,7 @@ struct LiveActivityPreviewView: View {
                 settings.remainingNameCharacterLimit,
             nearCount: selection.nearCount,
             selectionModeRaw: selection.mode.rawValue,
-            countDisplayRaw: settings.remainingRightDisplay == .count
-                ? settings.liveActivityCountDisplay.rawValue
-                : settings.remainingRightDisplay.rawValue,
+            countDisplayRaw: settings.remainingIslandCountDisplay.rawValue,
             leadingDisplayRaw: settings
                 .remainingDynamicIslandLeadingItems
                 .approximateSingleChoiceRawValue,
@@ -1884,7 +2071,13 @@ struct LiveActivityPreviewView: View {
             displayContentRaw: settings.remainingDisplayContent.rawNames,
             fixedText: settings.remainingFixedText,
             fixedTextShowsCharacter:
-                settings.remainingFixedTextShowsCharacter)
+                settings.remainingFixedTextShowsCharacter,
+            rightDisplayRaw: settings.remainingRightDisplay.rawValue,
+            rightFixedText: settings.remainingRightFixedText,
+            nextTaskTitle: selection.nextTask?.title,
+            nextTaskStartAt: selection.nextTask?.scheduledStartAt,
+            formatDoneCount: 3,
+            formatTargetCount: 8)
     }
 
     // MARK: Layout

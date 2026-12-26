@@ -1149,6 +1149,25 @@ enum BackgroundHomeUpdater {
             }
         }
 
+        // Today's finished count and target total for the
+        // fixed-text %6 / %7 values, recomputed exactly like
+        // the screen does so the two snapshot paths agree.
+        let storedDayRecords: [String: DayRecord] = {
+            guard let data = defaults.data(
+                    forKey: "pocketLink.dayRecords.v1"),
+                  let decoded = try? JSONDecoder().decode(
+                    [String: DayRecord].self, from: data)
+            else { return [:] }
+            return decoded
+        }()
+        let todayRecordForCounts = DayRecordRefresher.refreshed(
+            existing: storedDayRecords,
+            items: linkStore.items,
+            taskCards: taskStore.targetCards(),
+            occurrences: taskStore.occurrences,
+            badgeTags: BackgroundBadgeTargets.tags(on: logicalToday)
+        )[DayRecordRefresher.dayKey(forLogicalDay: logicalToday)]
+
         var days: [PhoneWidgetDay] = []
         for offset in 0...7 {
             guard let logicalDay = calendar.date(
@@ -1286,7 +1305,11 @@ enum BackgroundHomeUpdater {
                 logicalDay: logicalDay,
                 validFrom: boundary.actualStart(ofLogicalDay: logicalDay),
                 entries: taskStore.enrichWidgetEntries(
-                    entries, logicalDay: logicalDay, boundary: boundary)))
+                    entries, logicalDay: logicalDay, boundary: boundary),
+                doneCount: offset == 0
+                    ? todayRecordForCounts?.doneCount : nil,
+                targetCount: offset == 0
+                    ? todayRecordForCounts?.targetCount : nil))
         }
 
         let rewardPoints = RewardPointsStore()

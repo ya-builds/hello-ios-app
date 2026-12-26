@@ -55,6 +55,10 @@ struct RemainingLiveActivitySelection {
     var totalCount: Int
     var poolCount: Int
     var nearCount: Int?
+    /// The task after the first shown one, for the fixed-text %8 / %9
+    /// values. Nil when nothing follows the shown rows, and in
+    /// near mode with no shown task.
+    var nextTask: RemainingLiveActivityTask? = nil
     var mode: RemainingTaskSelectionMode
     /// Earliest future moment at which the selection or an
     /// overdue badge could change (a task entering the near
@@ -94,12 +98,14 @@ struct RemainingLiveActivitySelection {
             }
         }
         let nextChangeAt = changeCandidates.min()
+        let rowCount = min(max(settings.remainingLockRowCount, 1), 5)
         guard settings.remainingTaskSelectionMode == .near else {
             return RemainingLiveActivitySelection(
-                displayTasks: Array(pool.prefix(min(max(settings.remainingLockRowCount, 1), 5))),
+                displayTasks: Array(pool.prefix(rowCount)),
                 totalCount: totalCount ?? pool.count,
                 poolCount: pool.count,
                 nearCount: nil,
+                nextTask: pool.dropFirst().first,
                 mode: .first,
                 nextChangeAt: nextChangeAt)
         }
@@ -116,23 +122,28 @@ struct RemainingLiveActivitySelection {
             deadlineAt: { $0.deadlineAt })
         let orderedNear = parts.near
         let displayTasks: [RemainingLiveActivityTask]
+        let nextTask: RemainingLiveActivityTask?
         if !orderedNear.isEmpty {
             // Near tasks come first, then the remaining rows are
             // filled from the rest of the pool so the chosen row
             // count (for example 3) actually shows that many
             // tasks when enough incomplete tasks exist.
-            let rowCount = min(max(settings.remainingLockRowCount, 1), 5)
-            displayTasks = Array((orderedNear + parts.rest).prefix(rowCount))
+            let ordered = orderedNear + parts.rest
+            displayTasks = Array(ordered.prefix(rowCount))
+            nextTask = ordered.dropFirst().first
         } else if settings.remainingNearFallbackToFirst {
-            displayTasks = Array(pool.prefix(min(max(settings.remainingLockRowCount, 1), 5)))
+            displayTasks = Array(pool.prefix(rowCount))
+            nextTask = pool.dropFirst().first
         } else {
             displayTasks = []
+            nextTask = nil
         }
         return RemainingLiveActivitySelection(
             displayTasks: displayTasks,
             totalCount: totalCount ?? pool.count,
             poolCount: pool.count,
             nearCount: orderedNear.count,
+            nextTask: nextTask,
             mode: .near,
             nextChangeAt: nextChangeAt)
     }
@@ -287,6 +298,40 @@ struct RemainingLiveActivityAttributes: ActivityAttributes {
         /// means 未完 with the character on.
         var fixedText: String? = nil
         var fixedTextShowsCharacter: Bool? = nil
+        /// Right side of the compact Dynamic Island, split from
+        /// the count pattern so 固定テキスト can sit there.
+        /// Optional so activities started by an older version
+        /// decode; absent means the right side is derived from
+        /// `countDisplayRaw` as before.
+        var rightDisplayRaw: String? = nil
+        var rightFixedText: String? = nil
+        /// The task after the first shown one and today's finished /
+        /// target counts, for the fixed-text %8 / %9 / %6 / %7
+        /// values. Optional for older activities.
+        var nextTaskTitle: String? = nil
+        var nextTaskStartAt: Date? = nil
+        var formatDoneCount: Int? = nil
+        var formatTargetCount: Int? = nil
+
+        var rightDisplay: LiveActivityRightDisplay {
+            if let rightDisplay = LiveActivityRightDisplay(
+                rawValue: rightDisplayRaw ?? "") {
+                return rightDisplay
+            }
+            switch countDisplay {
+            case .none: return .none
+            case .time: return .time
+            default: return .count
+            }
+        }
+
+        /// Count pattern for the count display and %2. Older
+        /// activities encoded 時間 / なし in the pattern itself;
+        /// those fall back to the near/total form here.
+        var countPattern: RemainingCountDisplay {
+            countDisplay == .none || countDisplay == .time
+                ? .nearAndTotal : countDisplay
+        }
 
         var effectiveFixedText: String {
             let text = fixedText ?? ""
@@ -416,6 +461,9 @@ actor RemainingLiveActivityManager {
         nextTag: String = "",
         nearCount: Int? = nil,
         selectionMode: RemainingTaskSelectionMode = .first,
+        nextTask: RemainingLiveActivityTask? = nil,
+        formatDoneCount: Int? = nil,
+        formatTargetCount: Int? = nil,
         enabled: Bool,
         staleDate: Date? = nil,
         displayContext: PomodoroLiveActivityDisplayContext? = nil
@@ -429,6 +477,9 @@ actor RemainingLiveActivityManager {
                 nextTag: nextTag,
                 nearCount: nearCount,
                 selectionMode: selectionMode,
+                nextTask: nextTask,
+                formatDoneCount: formatDoneCount,
+                formatTargetCount: formatTargetCount,
                 enabled: enabled,
                 staleDate: staleDate,
                 displayContext: displayContext
@@ -444,6 +495,9 @@ actor RemainingLiveActivityManager {
         nextTag: String = "",
         nearCount: Int? = nil,
         selectionMode: RemainingTaskSelectionMode = .first,
+        nextTask: RemainingLiveActivityTask? = nil,
+        formatDoneCount: Int? = nil,
+        formatTargetCount: Int? = nil,
         enabled: Bool,
         staleDate: Date? = nil,
         displayContext: PomodoroLiveActivityDisplayContext? = nil
@@ -456,6 +510,9 @@ actor RemainingLiveActivityManager {
             nextTag: nextTag,
             nearCount: nearCount,
             selectionMode: selectionMode,
+            nextTask: nextTask,
+            formatDoneCount: formatDoneCount,
+            formatTargetCount: formatTargetCount,
             enabled: enabled,
             staleDate: staleDate,
             displayContext: displayContext
@@ -470,6 +527,9 @@ actor RemainingLiveActivityManager {
         nextTag: String,
         nearCount: Int?,
         selectionMode: RemainingTaskSelectionMode,
+        nextTask: RemainingLiveActivityTask?,
+        formatDoneCount: Int?,
+        formatTargetCount: Int?,
         enabled: Bool,
         staleDate: Date?,
         displayContext: PomodoroLiveActivityDisplayContext?
@@ -498,6 +558,9 @@ actor RemainingLiveActivityManager {
         nextTag: String,
         nearCount: Int?,
         selectionMode: RemainingTaskSelectionMode,
+        nextTask: RemainingLiveActivityTask?,
+        formatDoneCount: Int?,
+        formatTargetCount: Int?,
         enabled: Bool,
         staleDate: Date?,
         displayContext: PomodoroLiveActivityDisplayContext?
@@ -565,9 +628,7 @@ actor RemainingLiveActivityManager {
             nearCount: selectionMode == .near
                 ? max(0, nearCount ?? 0) : nil,
             selectionModeRaw: selectionMode.rawValue,
-            countDisplayRaw: settings.remainingRightDisplay == .count
-                ? settings.liveActivityCountDisplay.rawValue
-                : settings.remainingRightDisplay.rawValue,
+            countDisplayRaw: settings.remainingIslandCountDisplay.rawValue,
             leadingDisplayRaw: settings
                 .remainingDynamicIslandLeadingItems
                 .approximateSingleChoiceRawValue,
@@ -582,7 +643,15 @@ actor RemainingLiveActivityManager {
             displayContentRaw: settings.remainingDisplayContent.rawNames,
             fixedText: settings.remainingFixedText,
             fixedTextShowsCharacter:
-                settings.remainingFixedTextShowsCharacter
+                settings.remainingFixedTextShowsCharacter,
+            rightDisplayRaw: settings.remainingRightDisplay.rawValue,
+            rightFixedText: settings.remainingRightFixedText,
+            nextTaskTitle: nextTask.map { String($0.title.prefix(160)) },
+            nextTaskStartAt: nextTask?.scheduledStartAt,
+            formatDoneCount: formatDoneCount
+                ?? PhoneWidgetStore.todayFormatCounts()?.done,
+            formatTargetCount: formatTargetCount
+                ?? PhoneWidgetStore.todayFormatCounts()?.target
         )
         let relevanceScore = LiveActivityDynamicIslandPriority
             .remainingScore(mode: settings.dynamicIslandPriorityMode)
@@ -691,7 +760,9 @@ struct RemainingTaskLiveActivityIntent: LiveActivityIntent {
                         memo: entry.memo,
                         tag: entry.tags.first ?? "",
                         startedAt: entry.startedAt ?? now,
-                        estimateMinutes: entry.estimateMinutes
+                        estimateMinutes: entry.estimateMinutes,
+                        deadlineAt: entry.deadlineAt,
+                        scheduledStartAt: entry.scheduledStartAt
                     ),
                     enabled: PomodoroStore.loadSettings().effectiveStartedEntryLiveActivityEnabled
                 )
@@ -709,6 +780,7 @@ struct RemainingTaskLiveActivityIntent: LiveActivityIntent {
                 nextTag: selection.nextTag,
                 nearCount: selection.nearCount,
                 selectionMode: selection.mode,
+                nextTask: selection.nextTask,
                 enabled: PomodoroStore.loadSettings()
                     .showsRemainingLiveActivity(
                         remainingCount: selection.poolCount),

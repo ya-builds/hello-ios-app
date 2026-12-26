@@ -73,6 +73,15 @@ struct StartedEntryLiveActivityAttributes: ActivityAttributes {
         /// means 開始 with the character on.
         var fixedText: String? = nil
         var fixedTextShowsCharacter: Bool? = nil
+        /// Fixed text for the compact right side, shown when
+        /// `rightDisplayRaw` is 固定テキスト. Optional so
+        /// activities started by an older version decode; absent
+        /// means empty (nothing on the right).
+        var rightFixedText: String? = nil
+        /// Today's finished / target counts for the fixed-text
+        /// %6 / %7 values. Optional for older activities.
+        var formatDoneCount: Int? = nil
+        var formatTargetCount: Int? = nil
 
         var effectiveFixedText: String {
             let text = fixedText ?? ""
@@ -197,6 +206,11 @@ struct StartedEntryLiveActivityItem: Codable, Hashable, Equatable, Identifiable 
     var tag: String = ""
     var startedAt: Date
     var estimateMinutes: Int?
+    /// Deadline / scheduled start, for the fixed-text %4 / %9
+    /// values. Optional so activities started by an older
+    /// version decode.
+    var deadlineAt: Date? = nil
+    var scheduledStartAt: Date? = nil
 
     var id: String { entryID }
 }
@@ -308,12 +322,16 @@ actor StartedEntryLiveActivityManager {
     static func sync(
         items: [StartedEntryLiveActivityItem],
         totalCount: Int? = nil,
+        formatDoneCount: Int? = nil,
+        formatTargetCount: Int? = nil,
         enabled: Bool,
         displayContext: PomodoroLiveActivityDisplayContext? = nil
     ) {
         Task {
             await shared.syncNow(
                 items: items, totalCount: totalCount,
+                formatDoneCount: formatDoneCount,
+                formatTargetCount: formatTargetCount,
                 enabled: enabled, displayContext: displayContext)
         }
     }
@@ -325,12 +343,16 @@ actor StartedEntryLiveActivityManager {
     static func upsert(
         item: StartedEntryLiveActivityItem,
         totalCount: Int? = nil,
+        formatDoneCount: Int? = nil,
+        formatTargetCount: Int? = nil,
         enabled: Bool,
         displayContext: PomodoroLiveActivityDisplayContext? = nil
     ) {
         Task {
             await shared.upsertNow(
                 item: item, totalCount: totalCount,
+                formatDoneCount: formatDoneCount,
+                formatTargetCount: formatTargetCount,
                 enabled: enabled, displayContext: displayContext)
         }
     }
@@ -338,6 +360,8 @@ actor StartedEntryLiveActivityManager {
     static func syncAndWait(
         items: [StartedEntryLiveActivityItem],
         totalCount: Int? = nil,
+        formatDoneCount: Int? = nil,
+        formatTargetCount: Int? = nil,
         enabled: Bool,
         displayContext: PomodoroLiveActivityDisplayContext? = nil
     ) async {
@@ -349,6 +373,8 @@ actor StartedEntryLiveActivityManager {
     static func upsertAndWait(
         item: StartedEntryLiveActivityItem,
         totalCount: Int? = nil,
+        formatDoneCount: Int? = nil,
+        formatTargetCount: Int? = nil,
         enabled: Bool,
         displayContext: PomodoroLiveActivityDisplayContext? = nil
     ) async {
@@ -367,8 +393,15 @@ actor StartedEntryLiveActivityManager {
         let total = Self.snapshotDenominator()
             ?? Activity<StartedEntryLiveActivityAttributes>.activities
                 .first?.content.state.totalCount
+        let existingState = Activity<StartedEntryLiveActivityAttributes>
+            .activities.first?.content.state
         _ = await applyWhileLocked(
-            items: remaining, totalCount: total, enabled: true,
+            items: remaining, totalCount: total,
+            formatDoneCount: PhoneWidgetStore.todayFormatCounts()?.done
+                ?? existingState?.formatDoneCount,
+            formatTargetCount: PhoneWidgetStore.todayFormatCounts()?.target
+                ?? existingState?.formatTargetCount,
+            enabled: true,
             displayContext: nil, explicitSelectedID: nil)
         await LiveActivitySyncGate.shared.release()
     }
@@ -386,6 +419,10 @@ actor StartedEntryLiveActivityManager {
                 _ = await applyWhileLocked(
                     items: items,
                     totalCount: activity.content.state.totalCount,
+                    formatDoneCount:
+                        activity.content.state.formatDoneCount,
+                    formatTargetCount:
+                        activity.content.state.formatTargetCount,
                     enabled: true, displayContext: nil,
                     explicitSelectedID: next.entryID)
             }
@@ -396,12 +433,17 @@ actor StartedEntryLiveActivityManager {
     private func syncNow(
         items: [StartedEntryLiveActivityItem],
         totalCount: Int?,
+        formatDoneCount: Int?,
+        formatTargetCount: Int?,
         enabled: Bool,
         displayContext: PomodoroLiveActivityDisplayContext?
     ) async {
         await LiveActivitySyncGate.shared.acquire()
         _ = await applyWhileLocked(
-            items: items, totalCount: totalCount, enabled: enabled,
+            items: items, totalCount: totalCount,
+            formatDoneCount: formatDoneCount,
+            formatTargetCount: formatTargetCount,
+            enabled: enabled,
             displayContext: displayContext, explicitSelectedID: nil)
         await LiveActivitySyncGate.shared.release()
     }
@@ -409,6 +451,8 @@ actor StartedEntryLiveActivityManager {
     private func upsertNow(
         item: StartedEntryLiveActivityItem,
         totalCount: Int?,
+        formatDoneCount: Int?,
+        formatTargetCount: Int?,
         enabled: Bool,
         displayContext: PomodoroLiveActivityDisplayContext?
     ) async {
@@ -427,6 +471,8 @@ actor StartedEntryLiveActivityManager {
         _ = await applyWhileLocked(
             items: items,
             totalCount: totalCount ?? Self.snapshotDenominator(),
+            formatDoneCount: formatDoneCount,
+            formatTargetCount: formatTargetCount,
             enabled: enabled, displayContext: displayContext,
             explicitSelectedID: explicit)
         await LiveActivitySyncGate.shared.release()
@@ -474,6 +520,8 @@ actor StartedEntryLiveActivityManager {
     private func applyWhileLocked(
         items: [StartedEntryLiveActivityItem],
         totalCount: Int?,
+        formatDoneCount: Int?,
+        formatTargetCount: Int?,
         enabled: Bool,
         displayContext: PomodoroLiveActivityDisplayContext?,
         explicitSelectedID: String?
@@ -539,7 +587,9 @@ actor StartedEntryLiveActivityManager {
                 memo: String(item.memo.prefix(160)),
                 tag: String(item.tag.prefix(60)),
                 startedAt: item.startedAt,
-                estimateMinutes: item.estimateMinutes)
+                estimateMinutes: item.estimateMinutes,
+                deadlineAt: item.deadlineAt,
+                scheduledStartAt: item.scheduledStartAt)
         }
         let selectedNormalized = normalizedItems.first(
             where: { $0.entryID == selected.entryID }) ?? normalizedItems[0]
@@ -578,11 +628,16 @@ actor StartedEntryLiveActivityManager {
             selectedEntryID: selectedNormalized.entryID,
             totalCount: max(totalCount ?? normalizedItems.count,
                             normalizedItems.count),
-            countDisplayRaw: settings.liveActivityCountDisplay.rawValue,
+            countDisplayRaw: settings.startedIslandCountDisplay.rawValue,
             displayContentRaw: settings.startedDisplayContent.rawNames,
             fixedText: settings.startedFixedText,
             fixedTextShowsCharacter:
-                settings.startedFixedTextShowsCharacter
+                settings.startedFixedTextShowsCharacter,
+            rightFixedText: settings.startedRightFixedText,
+            formatDoneCount: formatDoneCount
+                ?? PhoneWidgetStore.todayFormatCounts()?.done,
+            formatTargetCount: formatTargetCount
+                ?? PhoneWidgetStore.todayFormatCounts()?.target
         )
         let relevanceScore = LiveActivityDynamicIslandPriority
             .startedScore(

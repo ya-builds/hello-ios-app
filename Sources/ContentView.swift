@@ -3905,6 +3905,22 @@ struct ContentView: View {
     /// logical days, so the widget switches at the rollover time
     /// without the app being opened. Future days assume sites reset
     /// and tasks follow their schedule; unfinished tasks carry over.
+    /// Today's finished count and target total for the
+    /// fixed-text %6 / %7 values, from the same day-record
+    /// calculation as the calendar and stamps.
+    private var todayFormatCounts: (done: Int, target: Int) {
+        let logicalToday = DayBoundary.logicalDate(for: Date())
+        let record = DayRecordRefresher.refreshed(
+            existing: dayRecords,
+            items: store.items,
+            taskCards: taskStore.targetCards(),
+            occurrences: taskStore.occurrences,
+            badgeTags: todayBadgeTags
+        )[DayRecordRefresher.dayKey(forLogicalDay: logicalToday)]
+        return (done: record?.doneCount ?? 0,
+                target: record?.targetCount ?? 0)
+    }
+
     private var phoneWidgetSnapshot: PhoneWidgetSnapshot {
         let boundary = DayBoundary(minutes: taskStore.dayBoundaryMinutes)
         let logicalToday = boundary.logicalDate(for: Date())
@@ -4042,7 +4058,10 @@ struct ContentView: View {
                 logicalDay: logicalDay,
                 validFrom: boundary.actualStart(ofLogicalDay: logicalDay),
                 entries: taskStore.enrichWidgetEntries(
-                    entries, logicalDay: logicalDay, boundary: boundary)))
+                    entries, logicalDay: logicalDay, boundary: boundary),
+                doneCount: offset == 0 ? todayFormatCounts.done : nil,
+                targetCount: offset == 0
+                    ? todayFormatCounts.target : nil))
         }
         return PhoneWidgetSnapshot(
             generatedAt: Date(),
@@ -4597,6 +4616,8 @@ struct ContentView: View {
                 taskStore: taskStore
             ),
             totalCount: remaining.count,
+            formatDoneCount: remaining.formatDoneCount,
+            formatTargetCount: remaining.formatTargetCount,
             enabled: PomodoroStore.loadSettings().effectiveStartedEntryLiveActivityEnabled,
             displayContext: liveActivityContext
         )
@@ -4608,6 +4629,9 @@ struct ContentView: View {
             nextTag: remaining.nextTag,
             nearCount: remaining.nearCount,
             selectionMode: remaining.mode,
+            nextTask: remaining.nextTask,
+            formatDoneCount: remaining.formatDoneCount,
+            formatTargetCount: remaining.formatTargetCount,
             enabled: PomodoroStore.loadSettings().showsRemainingLiveActivity(remainingCount: remaining.poolCount),
             // Stale at the next logical day, or sooner when a
             // task enters the near range / passes its start or
@@ -9851,6 +9875,7 @@ extension URL: @retroactive Identifiable { public var id: String { absoluteStrin
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("7.21", ["Dynamic Islandの表示を自由に書けるようにしました。"]),
         ("7.20", ["キャラクターを追加しました。"]),
         ("7.19", ["Dynamic Islandの小さい表示に、固定テキストを表示できるようにしました。"]),
         ("7.18", ["古いバックアップでも設定を読み込めるようにし、初期値になる設定を復元前に表示するようにしました。", "初期サイトを追加し直せるようにしました。", "繰り返しタスクを今回分だけ編集できるようにしました。"]),

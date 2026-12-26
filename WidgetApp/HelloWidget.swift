@@ -314,7 +314,9 @@ struct HelloWidgetActionIntent: AppIntent {
                         memo: entry.memo,
                         tag: entry.tags.first ?? "",
                         startedAt: entry.startedAt ?? now,
-                        estimateMinutes: entry.estimateMinutes
+                        estimateMinutes: entry.estimateMinutes,
+                        deadlineAt: entry.deadlineAt,
+                        scheduledStartAt: entry.scheduledStartAt
                     ),
                     enabled: PomodoroStore.loadSettings().effectiveStartedEntryLiveActivityEnabled
                 )
@@ -343,6 +345,7 @@ private func syncRemainingLiveActivity(now: Date) async {
             nextTag: selection.nextTag,
             nearCount: selection.nearCount,
             selectionMode: selection.mode,
+            nextTask: selection.nextTask,
             enabled: PomodoroStore.loadSettings()
                 .showsRemainingLiveActivity(
                     remainingCount: selection.poolCount),
@@ -382,7 +385,9 @@ struct HelloWidgetUndoIntent: AppIntent {
                     memo: feedback.entry.memo,
                     tag: feedback.entry.tags.first ?? "",
                     startedAt: startedAt,
-                    estimateMinutes: feedback.entry.estimateMinutes
+                    estimateMinutes: feedback.entry.estimateMinutes,
+                    deadlineAt: feedback.entry.deadlineAt,
+                    scheduledStartAt: feedback.entry.scheduledStartAt
                 ),
                 enabled: PomodoroStore.loadSettings().effectiveStartedEntryLiveActivityEnabled
             )

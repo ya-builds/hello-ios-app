@@ -62,6 +62,36 @@ struct DynamicIslandCompactName: View {
 /// icon, character and name items. Width is left to the
 /// system; the name length follows the character-count
 /// setting only.
+/// Fixed text with the %1...%B format expanded, shared by the
+/// left and right sides and by remaining and started entries.
+/// Templates carrying a value that changes with time (elapsed
+/// time, overdue) tick once a second; the rest render once.
+struct DynamicIslandFixedTextView: View {
+    var template: String
+    var color: Color = .white
+    var needsTicking: Bool = false
+    var values: (Date) -> LiveActivityFixedTextValues
+
+    var body: some View {
+        if needsTicking {
+            TimelineView(.periodic(from: .now, by: 1)) { context in
+                text(at: context.date)
+            }
+        } else {
+            text(at: Date())
+        }
+    }
+
+    private func text(at date: Date) -> some View {
+        Text(LiveActivityFixedTextFormat.expand(
+            template, values: values(date)))
+            .font(.subheadline.weight(.bold))
+            .foregroundStyle(color)
+            .lineLimit(1)
+            .truncationMode(.tail)
+    }
+}
+
 struct DynamicIslandCompactLeading: View {
     /// SF Symbol for the icon item, nil when it is off.
     var iconSystemName: String? = nil
@@ -72,9 +102,9 @@ struct DynamicIslandCompactLeading: View {
     /// Name item, nil when it is off.
     var name: String? = nil
     var nameColor: Color = .white
-    /// Fixed-text item, nil when it is off. No length limit;
-    /// a long text is truncated by the island.
-    var fixedText: String? = nil
+    /// Fixed-text item, already expanded, nil when it is off.
+    /// No length limit; a long text is truncated by the island.
+    var fixedTextView: AnyView? = nil
 
     var body: some View {
         HStack(spacing: 4) {
@@ -86,12 +116,8 @@ struct DynamicIslandCompactLeading: View {
             if let character {
                 character
             }
-            if let fixedText {
-                Text(fixedText)
-                    .font(.subheadline.weight(.bold))
-                    .foregroundStyle(nameColor)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
+            if let fixedTextView {
+                fixedTextView
             }
             if let name {
                 DynamicIslandCompactName(
@@ -1039,24 +1065,85 @@ struct StartedEntryDynamicIslandPieces {
                         limit: state.nameCharacterLimit)
                     : nil,
                 nameColor: overdueColor ?? .white,
-                fixedText: state.leadingItems.contains(.fixedText)
+                fixedTextView: state.leadingItems.contains(.fixedText)
                     && state.appLockDisplay != .hide
-                    ? state.effectiveFixedText : nil)
+                    ? AnyView(fixedTextView(
+                        template: state.effectiveFixedText))
+                    : nil)
             .accessibilityLabel(state.displayTitle(kind: effectiveKind))
         }
     }
 
-    /// Shared count pattern: started count over the shared
+    /// This kind's count pattern: started count over the shared
     /// denominator, so starting an entry keeps "1/3件" as it was.
     private var compactCountText: String {
         let started = max(1, state.startedCount ?? state.allItems.count)
         let total = max(state.totalCount ?? started, started)
         switch state.countDisplay {
         case .nearAndTotal: return "\(started)/\(total)件"
+        case .plainCount: return "\(started)件"
         case .remainingNear: return "残\(started)件"
         case .remainingShort: return "残\(started)"
         case .numberOnly, .none, .time: return "\(started)"
         }
+    }
+
+    /// Fixed-text values for the shown started entry. While the
+    /// lock display hides content the name falls back to
+    /// タスク / サイト (through `displayTitle`) and the deadline,
+    /// estimate and next start time are left empty, so nothing
+    /// leaks through the format.
+    private func fixedTextValues(
+        at date: Date
+    ) -> LiveActivityFixedTextValues {
+        let item = state.selectedItem
+        let next = state.allItems.indices.contains(
+            state.selectedIndex + 1)
+            ? state.allItems[state.selectedIndex + 1] : nil
+        let showsContent = state.appLockDisplay == .show
+        return LiveActivityFixedTextValues(
+            taskName: dynamicIslandName(
+                state.displayTitle(kind: effectiveKind),
+                limit: state.nameCharacterLimit),
+            count: compactCountText,
+            time: LiveActivityFixedTextFormat.elapsedText(
+                since: item.startedAt, at: date),
+            deadline: showsContent
+                ? LiveActivityFixedTextFormat.clockText(item.deadlineAt)
+                : "",
+            estimate: showsContent
+                ? LiveActivityFixedTextFormat.estimateText(
+                    item.estimateMinutes)
+                : "",
+            doneCount: state.formatDoneCount.map(String.init) ?? "",
+            targetCount: state.formatTargetCount.map(String.init) ?? "",
+            nextTaskName: next.map { nextItem in
+                dynamicIslandName(
+                    (state.showsTaskNames ?? true)
+                        ? nextItem.title
+                        : (nextItem.kind == "task" ? "タスク" : "サイト"),
+                    limit: state.nameCharacterLimit)
+            } ?? "",
+            nextStartTime: showsContent
+                ? LiveActivityFixedTextFormat.clockText(
+                    next?.scheduledStartAt)
+                : "",
+            isOverdue: item.estimateMinutes.map { estimate in
+                estimate > 0 && item.startedAt.addingTimeInterval(
+                    TimeInterval(estimate * 60)) <= date
+            } ?? false)
+    }
+
+    private func fixedTextView(
+        template: String
+    ) -> DynamicIslandFixedTextView {
+        DynamicIslandFixedTextView(
+            template: template,
+            color: overdueColor ?? .white,
+            needsTicking: template.contains("%3")
+                || template.contains("%A")
+                || template.contains("%B"),
+            values: { fixedTextValues(at: $0) })
     }
 
     @ViewBuilder
@@ -1082,6 +1169,19 @@ struct StartedEntryDynamicIslandPieces {
                 StartedEntryLiveActivityTimer(state: state, isStale: isStale)
                     .font(.subheadline.monospacedDigit().weight(.bold))
                     .foregroundStyle(overdueColor ?? .white)
+            }
+        case .fixedText:
+            if state.appLockDisplay == .hide {
+                Image(systemName: "lock.fill")
+                    .font(.subheadline.weight(.bold))
+            } else if let template = state.rightFixedText,
+                      !template.isEmpty {
+                // Rendered even while it expands to nothing
+                // (for example %A before overdue), so the
+                // ticking view can show it when it appears.
+                fixedTextView(template: template)
+            } else {
+                EmptyView()
             }
         }
     }
@@ -1139,22 +1239,59 @@ extension RemainingLiveActivityAttributes.ContentState {
     }
 
     var compactCountText: String {
-        switch countDisplay {
-        case .none:
-            return ""
-        case .time:
-            return compactTimeText
+        switch countPattern {
         case .nearAndTotal:
             return isNearMode
                 ? "\(nearCount ?? 0)/\(remainingCount)件"
                 : "\(remainingCount)件"
+        case .plainCount:
+            return "\(headlineCount)件"
         case .remainingNear:
             return "残\(headlineCount)件"
         case .remainingShort:
             return "残\(headlineCount)"
-        case .numberOnly:
+        case .numberOnly, .none, .time:
             return "\(headlineCount)"
         }
+    }
+
+    /// Fixed-text values for the first shown task. While the
+    /// lock display hides content the names fall back to
+    /// タスク / タスク1 / タスク2 and the deadline, estimate and
+    /// next start time are left empty, so nothing leaks through
+    /// the format.
+    func fixedTextValues(at date: Date) -> LiveActivityFixedTextValues {
+        let first = displayTasks.first
+        let showsContent = appLockDisplay == .show
+        return LiveActivityFixedTextValues(
+            taskName: first == nil ? "" : dynamicIslandName(
+                compactLeadingTitle, limit: nameCharacterLimit),
+            count: compactCountText,
+            time: showsContent
+                ? LiveActivityFixedTextFormat.clockText(
+                    first?.scheduledStartAt)
+                : "",
+            deadline: showsContent
+                ? LiveActivityFixedTextFormat.clockText(
+                    first?.deadlineAt)
+                : "",
+            estimate: showsContent
+                ? LiveActivityFixedTextFormat.estimateText(
+                    first?.estimateMinutes)
+                : "",
+            doneCount: formatDoneCount.map(String.init) ?? "",
+            targetCount: formatTargetCount.map(String.init) ?? "",
+            nextTaskName: nextTaskTitle.map { title in
+                dynamicIslandName(
+                    appLockDisplay == .countOnly
+                        ? "タスク"
+                        : ((showsTaskNames ?? true) ? title : "タスク2"),
+                    limit: nameCharacterLimit)
+            } ?? "",
+            nextStartTime: showsContent
+                ? LiveActivityFixedTextFormat.clockText(nextTaskStartAt)
+                : "",
+            isOverdue: first?.isOverdue(now: date) ?? false)
     }
 
     var compactLeadingTitle: String {
@@ -1810,29 +1947,65 @@ struct RemainingDynamicIslandPieces {
                         limit: state.nameCharacterLimit)
                     : nil,
                 nameColor: overdueColor ?? .white,
-                fixedText: state.leadingItems.contains(.fixedText)
+                fixedTextView: state.leadingItems.contains(.fixedText)
                     && state.appLockDisplay != .hide
-                    ? state.effectiveFixedText : nil)
+                    ? AnyView(fixedTextView(
+                        template: state.effectiveFixedText))
+                    : nil)
             .accessibilityLabel(state.remainingCount == 0
                                 ? "タスクはおしまい"
                                 : "次のタスク、\(state.compactLeadingTitle)")
         }
     }
 
+    private func fixedTextView(
+        template: String
+    ) -> DynamicIslandFixedTextView {
+        DynamicIslandFixedTextView(
+            template: template,
+            color: overdueColor ?? .white,
+            needsTicking: template.contains("%A")
+                || template.contains("%B"),
+            values: { state.fixedTextValues(at: $0) })
+    }
+
     @ViewBuilder
     var compactTrailing: some View {
-        if state.countDisplay == .none
-            || (state.countDisplay == .time
-                && state.compactTimeText.isEmpty) {
+        switch state.rightDisplay {
+        case .none:
             EmptyView()
-        } else if state.appLockDisplay == .hide {
-            Image(systemName: "lock.fill")
-                .font(.subheadline.weight(.bold))
-        } else {
-            Text(state.compactCountText)
-                .font(.subheadline.monospacedDigit().weight(.bold))
-                .foregroundStyle(overdueColor ?? .white)
-                .lineLimit(1)
+        case .time:
+            if state.compactTimeText.isEmpty {
+                EmptyView()
+            } else if state.appLockDisplay == .hide {
+                Image(systemName: "lock.fill")
+                    .font(.subheadline.weight(.bold))
+            } else {
+                Text(state.compactTimeText)
+                    .font(.subheadline.monospacedDigit().weight(.bold))
+                    .foregroundStyle(overdueColor ?? .white)
+                    .lineLimit(1)
+            }
+        case .count:
+            if state.appLockDisplay == .hide {
+                Image(systemName: "lock.fill")
+                    .font(.subheadline.weight(.bold))
+            } else {
+                Text(state.compactCountText)
+                    .font(.subheadline.monospacedDigit().weight(.bold))
+                    .foregroundStyle(overdueColor ?? .white)
+                    .lineLimit(1)
+            }
+        case .fixedText:
+            if state.appLockDisplay == .hide {
+                Image(systemName: "lock.fill")
+                    .font(.subheadline.weight(.bold))
+            } else if let template = state.rightFixedText,
+                      !template.isEmpty {
+                fixedTextView(template: template)
+            } else {
+                EmptyView()
+            }
         }
     }
 

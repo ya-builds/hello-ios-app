@@ -137,6 +137,7 @@ enum NearOrdering {
 /// only for the two remaining forms.
 enum RemainingCountDisplay: String, Codable, Equatable, CaseIterable {
     case nearAndTotal
+    case plainCount
     case remainingNear
     case remainingShort
     case numberOnly
@@ -153,7 +154,100 @@ enum RemainingCountDisplay: String, Codable, Equatable, CaseIterable {
 enum LiveActivityRightDisplay: String, Codable, Equatable, CaseIterable {
     case count
     case time
+    case fixedText
     case none
+}
+
+/// Values available to the fixed-text format on both sides of
+/// the compact Dynamic Island, for remaining and started
+/// entries alike. Missing values are empty strings.
+struct LiveActivityFixedTextValues: Equatable {
+    var taskName: String = ""
+    var count: String = ""
+    var time: String = ""
+    var deadline: String = ""
+    var estimate: String = ""
+    var doneCount: String = ""
+    var targetCount: String = ""
+    var nextTaskName: String = ""
+    var nextStartTime: String = ""
+    var isOverdue: Bool = false
+}
+
+/// The one fixed-text expansion shared by the left and right
+/// sides and by remaining and started entries: %1 task name,
+/// %2 count, %3 time, %4 deadline, %5 estimate, %6 done today,
+/// %7 today's target total, %8 next task name, %9 next start
+/// time, %A 超過 / %B 超 while overdue, %% a literal %. Any
+/// other use of % is left exactly as written.
+enum LiveActivityFixedTextFormat {
+    static func expand(
+        _ template: String, values: LiveActivityFixedTextValues
+    ) -> String {
+        var result = ""
+        var index = template.startIndex
+        while index < template.endIndex {
+            let character = template[index]
+            guard character == "%" else {
+                result.append(character)
+                index = template.index(after: index)
+                continue
+            }
+            let next = template.index(after: index)
+            guard next < template.endIndex else {
+                result.append(character)
+                break
+            }
+            switch template[next] {
+            case "1": result += values.taskName
+            case "2": result += values.count
+            case "3": result += values.time
+            case "4": result += values.deadline
+            case "5": result += values.estimate
+            case "6": result += values.doneCount
+            case "7": result += values.targetCount
+            case "8": result += values.nextTaskName
+            case "9": result += values.nextStartTime
+            case "A": if values.isOverdue { result += "超過" }
+            case "B": if values.isOverdue { result += "超" }
+            case "%": result += "%"
+            default:
+                result.append(character)
+                result.append(template[next])
+            }
+            index = template.index(after: next)
+        }
+        return result
+    }
+
+    /// Clock time as H:mm, matching the other island times.
+    static func clockText(_ date: Date?) -> String {
+        guard let date else { return "" }
+        let parts = Calendar.current.dateComponents(
+            [.hour, .minute], from: date)
+        return String(
+            format: "%d:%02d", parts.hour ?? 0, parts.minute ?? 0)
+    }
+
+    /// Elapsed time as m:ss, or h:mm:ss past an hour, matching
+    /// the started-entry timer.
+    static func elapsedText(
+        since start: Date, at date: Date = Date()
+    ) -> String {
+        let seconds = max(0, Int(date.timeIntervalSince(start)))
+        if seconds >= 3600 {
+            return String(
+                format: "%d:%02d:%02d",
+                seconds / 3600, (seconds / 60) % 60, seconds % 60)
+        }
+        return String(
+            format: "%d:%02d", seconds / 60, seconds % 60)
+    }
+
+    static func estimateText(_ minutes: Int?) -> String {
+        guard let minutes, minutes > 0 else { return "" }
+        return "\(minutes)分"
+    }
 }
 
 /// The display settings started entries and remaining tasks share:
@@ -162,8 +256,8 @@ enum LiveActivityRightDisplay: String, Codable, Equatable, CaseIterable {
 struct LiveActivityKindDisplaySettings: Equatable {
     var leadingItems: RemainingDynamicIslandLeadingItems
     var rightDisplay: LiveActivityRightDisplay
-    /// Count pattern shared by remaining and started entries,
-    /// used when `rightDisplay` is `.count`.
+    /// This kind's own count pattern, used when `rightDisplay`
+    /// is `.count` and for the fixed-text %2 value.
     var countDisplay: RemainingCountDisplay
     var nameCharacterLimit: Int
     var overdueColor: RemainingOverdueColor
@@ -181,6 +275,10 @@ struct LiveActivityKindDisplaySettings: Equatable {
     var fixedText: String
     /// Character beside the fixed text, separate per kind.
     var fixedTextShowsCharacter: Bool
+    /// Fixed text for the compact Dynamic Island right side,
+    /// shown when `rightDisplay` is `.fixedText`. Empty by
+    /// default, and empty shows nothing on the right.
+    var rightFixedText: String
 }
 
 /// Content shown for one remaining or started entry on the Lock
@@ -439,6 +537,11 @@ struct PomodoroSettings: Codable, Equatable {
     /// Only the pattern cases are stored here; each kind keeps
     /// its own right-side choice separately.
     var liveActivityCountDisplay: RemainingCountDisplay = .nearAndTotal
+    /// Per-kind count patterns. Absent in settings/backups saved
+    /// before the split, where both kinds inherit the shared
+    /// `liveActivityCountDisplay` above.
+    var remainingIslandCountDisplay: RemainingCountDisplay = .nearAndTotal
+    var startedIslandCountDisplay: RemainingCountDisplay = .nearAndTotal
     /// Remaining-entry right side, split from the legacy combined
     /// `remainingCountDisplay` so the shared pattern survives
     /// choosing 時間 or なし.
@@ -464,6 +567,9 @@ struct PomodoroSettings: Codable, Equatable {
     /// it. Defaults 未完 with the character on.
     var remainingFixedText: String = "未完"
     var remainingFixedTextShowsCharacter: Bool = true
+    /// Right-side fixed text for remaining tasks. Empty by
+    /// default; empty shows nothing on the right.
+    var remainingRightFixedText: String = ""
     /// Started-entry counterparts of the remaining-task display
     /// settings above, so both kinds share one settings screen
     /// with separate values. Defaults reproduce the started-entry
@@ -484,6 +590,9 @@ struct PomodoroSettings: Codable, Equatable {
     /// with the character on.
     var startedFixedText: String = "開始"
     var startedFixedTextShowsCharacter: Bool = true
+    /// Right-side fixed text for started entries. Empty by
+    /// default; empty shows nothing on the right.
+    var startedRightFixedText: String = ""
     var startedDisplayContent: LiveActivityDisplayContent =
         .startedDefault(lockRowCount: 3)
     /// Lock Screen Pomodoro character size, the same choices the
@@ -523,6 +632,8 @@ struct PomodoroSettings: Codable, Equatable {
         remainingNearFallbackToFirst: Bool = false,
         remainingCountDisplay: RemainingCountDisplay = .nearAndTotal,
         liveActivityCountDisplay: RemainingCountDisplay = .nearAndTotal,
+        remainingIslandCountDisplay: RemainingCountDisplay = .nearAndTotal,
+        startedIslandCountDisplay: RemainingCountDisplay = .nearAndTotal,
         remainingRightDisplay: LiveActivityRightDisplay = .count,
         remainingDisplayContent: LiveActivityDisplayContent =
             .remainingDefault,
@@ -534,6 +645,7 @@ struct PomodoroSettings: Codable, Equatable {
         remainingWidgetShowsTime: Bool = false,
         remainingFixedText: String = "未完",
         remainingFixedTextShowsCharacter: Bool = true,
+        remainingRightFixedText: String = "",
         startedLeadingItems: RemainingDynamicIslandLeadingItems =
             [.character],
         startedRightDisplay: LiveActivityRightDisplay = .time,
@@ -545,6 +657,7 @@ struct PomodoroSettings: Codable, Equatable {
         startedWidgetShowsTime: Bool = false,
         startedFixedText: String = "開始",
         startedFixedTextShowsCharacter: Bool = true,
+        startedRightFixedText: String = "",
         startedDisplayContent: LiveActivityDisplayContent =
             .startedDefault(lockRowCount: 3),
         pomodoroLockCharacterSize: RemainingLockCharacterSize = .standard,
@@ -578,6 +691,8 @@ struct PomodoroSettings: Codable, Equatable {
         self.remainingNearFallbackToFirst = remainingNearFallbackToFirst
         self.remainingCountDisplay = remainingCountDisplay
         self.liveActivityCountDisplay = liveActivityCountDisplay
+        self.remainingIslandCountDisplay = remainingIslandCountDisplay
+        self.startedIslandCountDisplay = startedIslandCountDisplay
         self.remainingRightDisplay = remainingRightDisplay
         self.remainingDisplayContent = remainingDisplayContent
         self.remainingLockRowCount = remainingLockRowCount
@@ -589,6 +704,7 @@ struct PomodoroSettings: Codable, Equatable {
         self.remainingFixedText = remainingFixedText
         self.remainingFixedTextShowsCharacter =
             remainingFixedTextShowsCharacter
+        self.remainingRightFixedText = remainingRightFixedText
         self.startedLeadingItems = startedLeadingItems
         self.startedRightDisplay = startedRightDisplay
         self.startedOverdueColor = startedOverdueColor
@@ -600,6 +716,7 @@ struct PomodoroSettings: Codable, Equatable {
         self.startedFixedText = startedFixedText
         self.startedFixedTextShowsCharacter =
             startedFixedTextShowsCharacter
+        self.startedRightFixedText = startedRightFixedText
         self.startedDisplayContent = startedDisplayContent
         self.pomodoroLockCharacterSize = pomodoroLockCharacterSize
         self.updatedAt = updatedAt
@@ -637,6 +754,8 @@ struct PomodoroSettings: Codable, Equatable {
         case remainingNearFallbackToFirst
         case remainingCountDisplay
         case liveActivityCountDisplay
+        case remainingIslandCountDisplay
+        case startedIslandCountDisplay
         case remainingRightDisplay
         case remainingDisplayContent
         case remainingLockRowCount
@@ -647,6 +766,7 @@ struct PomodoroSettings: Codable, Equatable {
         case remainingWidgetShowsTime
         case remainingFixedText
         case remainingFixedTextShowsCharacter
+        case remainingRightFixedText
         case startedLeadingItems
         case startedRightDisplay
         case startedOverdueColor
@@ -657,6 +777,7 @@ struct PomodoroSettings: Codable, Equatable {
         case startedWidgetShowsTime
         case startedFixedText
         case startedFixedTextShowsCharacter
+        case startedRightFixedText
         case startedDisplayContent
         case pomodoroLockCharacterSize
         case updatedAt
@@ -786,6 +907,20 @@ struct PomodoroSettings: Codable, Equatable {
             ?? (remainingCountDisplay == .none
                 || remainingCountDisplay == .time
                 ? .nearAndTotal : remainingCountDisplay)
+        // Per-kind patterns. Absent in settings/backups saved
+        // before the split: both kinds inherit the shared value.
+        remainingIslandCountDisplay = try container.decodeIfPresent(
+            String.self, forKey: .remainingIslandCountDisplay
+        ).flatMap(RemainingCountDisplay.init(rawValue:))
+            .flatMap { pattern in
+                pattern == .none || pattern == .time ? nil : pattern
+            } ?? liveActivityCountDisplay
+        startedIslandCountDisplay = try container.decodeIfPresent(
+            String.self, forKey: .startedIslandCountDisplay
+        ).flatMap(RemainingCountDisplay.init(rawValue:))
+            .flatMap { pattern in
+                pattern == .none || pattern == .time ? nil : pattern
+            } ?? liveActivityCountDisplay
         remainingRightDisplay = try container.decodeIfPresent(
             String.self, forKey: .remainingRightDisplay
         ).flatMap(LiveActivityRightDisplay.init(rawValue:))
@@ -830,6 +965,11 @@ struct PomodoroSettings: Codable, Equatable {
             try container.decodeIfPresent(
                 Bool.self, forKey: .remainingFixedTextShowsCharacter
             ) ?? true
+        // Absent in older settings/backups: empty, and empty
+        // stays empty (nothing on the right).
+        remainingRightFixedText = try container.decodeIfPresent(
+            String.self, forKey: .remainingRightFixedText
+        ) ?? ""
         // Started-entry display settings. Absent in older
         // settings/backups: derive the left/right sides from the
         // old combined choice so the look does not change, and
@@ -880,6 +1020,9 @@ struct PomodoroSettings: Codable, Equatable {
             try container.decodeIfPresent(
                 Bool.self, forKey: .startedFixedTextShowsCharacter
             ) ?? true
+        startedRightFixedText = try container.decodeIfPresent(
+            String.self, forKey: .startedRightFixedText
+        ) ?? ""
         // Absent in older settings/backups: keep the look the
         // former started row count produced.
         startedDisplayContent = try container.decodeIfPresent(
@@ -991,6 +1134,14 @@ struct PomodoroSettings: Codable, Equatable {
             forKey: .liveActivityCountDisplay
         )
         try container.encode(
+            remainingIslandCountDisplay,
+            forKey: .remainingIslandCountDisplay
+        )
+        try container.encode(
+            startedIslandCountDisplay,
+            forKey: .startedIslandCountDisplay
+        )
+        try container.encode(
             remainingRightDisplay,
             forKey: .remainingRightDisplay
         )
@@ -1030,6 +1181,10 @@ struct PomodoroSettings: Codable, Equatable {
             forKey: .remainingFixedTextShowsCharacter
         )
         try container.encode(
+            remainingRightFixedText,
+            forKey: .remainingRightFixedText
+        )
+        try container.encode(
             startedLeadingItems.rawNames,
             forKey: .startedLeadingItems
         )
@@ -1067,6 +1222,10 @@ struct PomodoroSettings: Codable, Equatable {
         try container.encode(
             startedFixedTextShowsCharacter,
             forKey: .startedFixedTextShowsCharacter
+        )
+        try container.encode(
+            startedRightFixedText,
+            forKey: .startedRightFixedText
         )
         try container.encode(
             startedDisplayContent.rawNames,
@@ -1138,7 +1297,7 @@ struct PomodoroSettings: Codable, Equatable {
             LiveActivityKindDisplaySettings(
                 leadingItems: startedLeadingItems,
                 rightDisplay: startedRightDisplay,
-                countDisplay: liveActivityCountDisplay,
+                countDisplay: startedIslandCountDisplay,
                 nameCharacterLimit: startedEntryNameCharacterLimit,
                 overdueColor: startedOverdueColor,
                 lockRowCount: startedLockRowCount,
@@ -1149,14 +1308,15 @@ struct PomodoroSettings: Codable, Equatable {
                 displayContent: startedDisplayContent,
                 fixedText: startedFixedText,
                 fixedTextShowsCharacter:
-                    startedFixedTextShowsCharacter)
+                    startedFixedTextShowsCharacter,
+                rightFixedText: startedRightFixedText)
         }
         set {
             startedLeadingItems = newValue.leadingItems
             startedRightDisplay = newValue.rightDisplay
             if newValue.countDisplay != .none
                 && newValue.countDisplay != .time {
-                liveActivityCountDisplay = newValue.countDisplay
+                startedIslandCountDisplay = newValue.countDisplay
             }
             startedEntryNameCharacterLimit =
                 newValue.nameCharacterLimit
@@ -1170,6 +1330,7 @@ struct PomodoroSettings: Codable, Equatable {
             startedFixedText = newValue.fixedText
             startedFixedTextShowsCharacter =
                 newValue.fixedTextShowsCharacter
+            startedRightFixedText = newValue.rightFixedText
         }
     }
 
@@ -1181,7 +1342,7 @@ struct PomodoroSettings: Codable, Equatable {
             LiveActivityKindDisplaySettings(
                 leadingItems: remainingDynamicIslandLeadingItems,
                 rightDisplay: remainingRightDisplay,
-                countDisplay: liveActivityCountDisplay,
+                countDisplay: remainingIslandCountDisplay,
                 nameCharacterLimit: remainingNameCharacterLimit,
                 overdueColor: remainingOverdueColor,
                 lockRowCount: remainingLockRowCount,
@@ -1192,20 +1353,24 @@ struct PomodoroSettings: Codable, Equatable {
                 displayContent: remainingDisplayContent,
                 fixedText: remainingFixedText,
                 fixedTextShowsCharacter:
-                    remainingFixedTextShowsCharacter)
+                    remainingFixedTextShowsCharacter,
+                rightFixedText: remainingRightFixedText)
         }
         set {
             remainingDynamicIslandLeadingItems = newValue.leadingItems
             remainingRightDisplay = newValue.rightDisplay
             if newValue.countDisplay != .none
                 && newValue.countDisplay != .time {
-                liveActivityCountDisplay = newValue.countDisplay
+                remainingIslandCountDisplay = newValue.countDisplay
             }
-            // Legacy combined value for older versions.
+            // Legacy combined value for older versions. The
+            // right-side fixed text has no older equivalent, so
+            // it approximates to showing nothing.
             switch newValue.rightDisplay {
-            case .count: remainingCountDisplay = liveActivityCountDisplay
+            case .count:
+                remainingCountDisplay = remainingIslandCountDisplay
             case .time: remainingCountDisplay = .time
-            case .none: remainingCountDisplay = .none
+            case .fixedText, .none: remainingCountDisplay = .none
             }
             remainingNameCharacterLimit = newValue.nameCharacterLimit
             remainingOverdueColor = newValue.overdueColor
@@ -1218,6 +1383,7 @@ struct PomodoroSettings: Codable, Equatable {
             remainingFixedText = newValue.fixedText
             remainingFixedTextShowsCharacter =
                 newValue.fixedTextShowsCharacter
+            remainingRightFixedText = newValue.rightFixedText
         }
     }
 
@@ -1225,15 +1391,21 @@ struct PomodoroSettings: Codable, Equatable {
         // Both sides of the compact Dynamic Island may be empty
         // (Lock Screen only); keep restored values as they are.
         let legacyDisplay = legacyRemainingDynamicIslandDisplay
-        let pattern = liveActivityCountDisplay == .none
-            || liveActivityCountDisplay == .time
-            ? RemainingCountDisplay.nearAndTotal
-            : liveActivityCountDisplay
+        func sanitizedPattern(
+            _ pattern: RemainingCountDisplay
+        ) -> RemainingCountDisplay {
+            pattern == .none || pattern == .time
+                ? .nearAndTotal : pattern
+        }
+        let remainingPattern = sanitizedPattern(
+            remainingIslandCountDisplay)
+        let startedPattern = sanitizedPattern(
+            startedIslandCountDisplay)
         let legacyCount: RemainingCountDisplay =
             switch remainingRightDisplay {
-            case .count: pattern
+            case .count: remainingPattern
             case .time: .time
-            case .none: .none
+            case .fixedText, .none: .none
             }
         var remainingContent = remainingDisplayContent
         remainingContent.insert(.name)
@@ -1267,7 +1439,11 @@ struct PomodoroSettings: Codable, Equatable {
             remainingNearPriority: remainingNearPriority,
             remainingNearFallbackToFirst: remainingNearFallbackToFirst,
             remainingCountDisplay: legacyCount,
-            liveActivityCountDisplay: pattern,
+            // Shared legacy value for older versions, which read
+            // one pattern for both kinds: the remaining pattern.
+            liveActivityCountDisplay: remainingPattern,
+            remainingIslandCountDisplay: remainingPattern,
+            startedIslandCountDisplay: startedPattern,
             remainingRightDisplay: remainingRightDisplay,
             remainingDisplayContent: remainingContent,
             remainingLockRowCount: min(max(remainingLockRowCount, 1), 5),
@@ -1281,6 +1457,7 @@ struct PomodoroSettings: Codable, Equatable {
                 .isEmpty ? "未完" : remainingFixedText,
             remainingFixedTextShowsCharacter:
                 remainingFixedTextShowsCharacter,
+            remainingRightFixedText: remainingRightFixedText,
             startedLeadingItems: startedLeadingItems,
             startedRightDisplay: startedRightDisplay,
             startedOverdueColor: startedOverdueColor,
@@ -1294,6 +1471,7 @@ struct PomodoroSettings: Codable, Equatable {
                 .isEmpty ? "開始" : startedFixedText,
             startedFixedTextShowsCharacter:
                 startedFixedTextShowsCharacter,
+            startedRightFixedText: startedRightFixedText,
             startedDisplayContent: startedContent,
             pomodoroLockCharacterSize: pomodoroLockCharacterSize,
             updatedAt: updatedAt

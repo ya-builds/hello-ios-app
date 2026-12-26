@@ -339,6 +339,12 @@ struct PhoneWidgetDay: Codable, Equatable {
     /// Real moment this logical day begins (rollover time).
     var validFrom: Date
     var entries: [PhoneWidgetEntry]
+    /// Today's finished count and target total (the day-record
+    /// definition), for the fixed-text %6 / %7 values. Only the
+    /// current day carries them; optional so snapshots saved by
+    /// older versions still decode.
+    var doneCount: Int? = nil
+    var targetCount: Int? = nil
 }
 
 /// Defaults chosen in the app. A widget's own long-press configuration
@@ -733,6 +739,50 @@ enum PhoneWidgetStore {
         pruneStartedEntries(for: snapshot)
         pruneRestoredEntries(for: snapshot)
         defaults?.synchronize()
+    }
+
+    /// Today's finished count and target total for the
+    /// fixed-text %6 / %7 values, from the snapshot day plus
+    /// widget done/undo actions the app has not applied yet.
+    /// Nil when the snapshot predates the counts.
+    static func todayFormatCounts(
+        at date: Date = Date()
+    ) -> (done: Int, target: Int)? {
+        guard let snapshot = loadSnapshot(),
+              let day = snapshot.day(for: date),
+              var done = day.doneCount,
+              let target = day.targetCount else { return nil }
+        let entriesByID = Dictionary(
+            day.entries.map { ($0.id, $0) },
+            uniquingKeysWith: { first, _ in first })
+        for action in loadPendingActions() {
+            // Only actions taken after the snapshot was made can
+            // be missing from its counts, and only today's
+            // targets move the finished count.
+            guard action.createdAt > snapshot.generatedAt else {
+                continue
+            }
+            switch action.action {
+            case "done":
+                if entriesByID[action.entryID]?.isTodayTarget == true {
+                    done += 1
+                }
+            case "undoDone":
+                // The entry was done when the snapshot was made,
+                // so it is absent from the day; its feedback row
+                // still knows whether it was a target.
+                if loadFeedbacks().contains(where: {
+                    $0.entry.id == action.entryID
+                        && $0.entry.isTodayTarget
+                }) {
+                    done -= 1
+                }
+            default:
+                break
+            }
+        }
+        return (done: min(max(done, 0), max(target, 0)),
+                target: max(target, 0))
     }
 
     // Pending actions (widget -> app)
