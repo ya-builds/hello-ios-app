@@ -2090,11 +2090,11 @@ enum CombinedBackupBuilder {
                 wifiPrefetch: bool("pocketLink.wifiPrefetch", true),
                 futureRepeatPreviewEnabled: bool(
                     "pocketLink.futureRepeatPreviewEnabled", false),
-                futureRepeatPreviewDays: {
-                    let days = defaults.integer(
-                        forKey: "pocketLink.futureRepeatPreviewDays")
-                    return [7, 14, 30, 60, 90].contains(days) ? days : 30
-                }(),
+                futureRepeatPreviewDays:
+                    FutureRepeatPreviewSettings.normalized(
+                        defaults.object(
+                            forKey: "pocketLink.futureRepeatPreviewDays")
+                            as? Int),
                 pomodoro: PomodoroStore.loadSettings(),
                 health: healthSteps.exportState(),
                 weather: weatherTasks.exportState(),

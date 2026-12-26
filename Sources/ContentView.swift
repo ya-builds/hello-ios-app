@@ -1070,7 +1070,8 @@ struct BehaviorBackup: Codable {
     var doneDisplayMode: String
     var wifiPrefetch: Bool
     /// Future-task list repeat preview. Optional so older
-    /// backups still decode; missing means off / 30 days.
+    /// backups still decode; missing means off / the shared
+    /// default number of days.
     var futureRepeatPreviewEnabled: Bool? = nil
     var futureRepeatPreviewDays: Int? = nil
     /// Pomodoro settings. Optional so older backups still decode.
@@ -2151,6 +2152,11 @@ struct ContentView: View {
     @State private var pastedLinkMessage: String?
     @State private var editingTaskDefinition: TaskDefinition?
     @State private var editingTaskOccurrence: TaskCardData?
+    /// Previous/next order captured when the task editor was
+    /// opened from the normal or future list.
+    @State private var taskEditNavigationItems:
+        [TaskEditNavigationItem] = []
+    @State private var taskEditNavigationEnabled = false
     /// Repeat whose 「タスクを作成」 creation screen is open.
     @State private var creatingTaskDefinition: TaskDefinition?
     /// Task whose settings are being saved as a template (name alert).
@@ -2214,7 +2220,8 @@ struct ContentView: View {
     @AppStorage("pocketLink.futureRepeatPreviewEnabled")
     private var futureRepeatPreviewEnabled = false
     @AppStorage("pocketLink.futureRepeatPreviewDays")
-    private var futureRepeatPreviewDays = 30
+    private var futureRepeatPreviewDays =
+        FutureRepeatPreviewSettings.defaultDays
     @AppStorage("pocketLink.bearName") private var bearName = "くま"
     @AppStorage("pocketLink.themeColor") private var themeColorRaw = "teal"
     @AppStorage("pocketLink.bearAccessory") private var bearAccessory = "season"
@@ -3350,25 +3357,35 @@ struct ContentView: View {
                 showingFutureTasks = true
             }
         }) { card in
-            TaskOccurrenceEditView(card: card, onSaveMemo: { memo in
+            TaskOccurrenceNavigationView(
+                items: taskEditNavigationItems.isEmpty
+                    ? [.card(card)] : taskEditNavigationItems,
+                initialIndex: taskEditNavigationItems.firstIndex {
+                    if case .card(let itemCard) = $0 {
+                        return itemCard.id == card.id
+                    }
+                    return false
+                } ?? 0,
+                navigationEnabled: taskEditNavigationEnabled,
+                taskTags: taskCategories,
+                onSaveMemo: { card, memo in
                 taskStore.setExtraMemo(memo, for: card)
-            }, onSaveDefinition: { updated in
-                saveTaskDefinition(updated)
-            }, onPause: {
+            }, onPause: { card in
                 pauseTask(card)
-            }, onPostpone: {
+            }, onPostpone: { card in
                 taskStore.postponeToTomorrow(card)
                 refreshNotifications()
-            }, onEditDefinition: {
+            }, onEditDefinition: { card in
                 movingToDefinitionEdit = true
                 editingTaskOccurrence = nil
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
                     editingTaskDefinition = card.definition
                 }
-            }, taskTags: taskCategories, onSaveEdit: {
-                text, tag, hasStartTime, hour, minute, estimateMinutes,
-                deadlineKind, deadlineHour, deadlineMinute, autoExpire,
-                memo, shortcutName, effectiveDay in
+            }, onSaveEdit: {
+                card, text, tag, hasStartTime, hour, minute,
+                estimateMinutes, deadlineKind, deadlineHour,
+                deadlineMinute, autoExpire, memo, shortcutName,
+                effectiveDay in
                 taskStore.applyOccurrenceEdit(
                     cardID: card.id, text: text, tag: tag,
                     hasStartTime: hasStartTime, hour: hour, minute: minute,
@@ -3387,7 +3404,7 @@ struct ContentView: View {
                     taskStore.setKind(.task, for: trimmedTag)
                 }
                 refreshNotifications()
-            }, onResetOverrides: {
+            }, onResetOverrides: { card in
                 taskStore.clearOccurrenceOverrides(cardID: card.id)
                 refreshNotifications()
             })
@@ -3404,11 +3421,12 @@ struct ContentView: View {
                 onSaveTemplate: { name, definition in
                     taskStore.saveTemplate(from: definition, name: name)
                 },
-                onEditOccurrence: { card in
+                onEditOccurrence: { card, navigationItems in
                     returnToFutureTasks = true
                     showingFutureTasks = false
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
-                        editingTaskOccurrence = card
+                        openTaskOccurrence(
+                            card, navigationItems: navigationItems)
                     }
                 },
                 onDeleteOccurrence: { card in
@@ -4544,7 +4562,7 @@ struct ContentView: View {
             if let occurrenceID = UUID(uuidString: idText),
                let card = taskStore.visibleCards()
                    .first(where: { $0.id == occurrenceID }) {
-                editingTaskOccurrence = card
+                openTaskOccurrence(card)
             }
             applyPendingWidgetActions()
             return
@@ -4934,6 +4952,26 @@ struct ContentView: View {
         if taskStore.generateOccurrences() {
             PomodoroStore.perform(action: "end")
         }
+    }
+
+    /// Tasks in the order currently shown in the normal list,
+    /// with sites skipped. Captured when the editor opens so
+    /// tag/search/completed-display conditions are reflected.
+    private var visibleTaskNavigationItems: [TaskEditNavigationItem] {
+        visibleEntries.compactMap { entry in
+            if case .task(let card) = entry {
+                return .card(card)
+            }
+            return nil
+        }
+    }
+
+    private func openTaskOccurrence(
+        _ card: TaskCardData,
+        navigationItems: [TaskEditNavigationItem]? = nil) {
+        taskEditNavigationItems = navigationItems ?? [.card(card)]
+        taskEditNavigationEnabled = navigationItems != nil
+        editingTaskOccurrence = card
     }
 
     private func saveTaskDefinition(_ definition: TaskDefinition) {
@@ -7140,7 +7178,10 @@ struct ContentView: View {
                         .contextMenu { itemMenu(item) }
                     case .task(let card):
                         Button {
-                            editingTaskOccurrence = card
+                            openTaskOccurrence(
+                                card,
+                                navigationItems:
+                                    visibleTaskNavigationItems)
                         } label: {
                             TaskRow(card: card, isSimple: displayMode == .simple, tagColors: store.tagColors, overdueIconColor: overdueIconColor(isOverdue: taskIsOverdue(card)), onStart: { startTask(card) }, onComplete: { undoableTaskComplete(card) }, onPause: { pauseTask(card) })
                         }
@@ -7273,7 +7314,10 @@ struct ContentView: View {
                             .contextMenu { itemMenu(item) }
                         case .task(let card):
                             Button {
-                                editingTaskOccurrence = card
+                                openTaskOccurrence(
+                                    card,
+                                    navigationItems:
+                                        visibleTaskNavigationItems)
                             } label: {
                                 TaskCard(card: card, tagColors: store.tagColors, overdueIconColor: overdueIconColor(isOverdue: taskIsOverdue(card)), onStart: { startTask(card) }, onComplete: { undoableTaskComplete(card) }, onPause: { pauseTask(card) })
                             }
@@ -7547,7 +7591,8 @@ struct ContentView: View {
             }
         }
         Button {
-            editingTaskOccurrence = card
+            openTaskOccurrence(
+                card, navigationItems: visibleTaskNavigationItems)
         } label: {
             Label("今回分を編集", systemImage: "note.text")
         }
@@ -7943,7 +7988,8 @@ struct ContentView: View {
         doneDisplayModeRaw = ""
         wifiPrefetch = true
         futureRepeatPreviewEnabled = false
-        futureRepeatPreviewDays = 30
+        futureRepeatPreviewDays =
+            FutureRepeatPreviewSettings.defaultDays
         bearName = "くま"
         themeColorRaw = "teal"
         bearAccessory = "season"
@@ -8847,9 +8893,9 @@ struct ContentView: View {
                 wifiPrefetch = behavior.wifiPrefetch
                 futureRepeatPreviewEnabled =
                     behavior.futureRepeatPreviewEnabled ?? false
-                futureRepeatPreviewDays = [7, 14, 30, 60, 90].contains(
-                    behavior.futureRepeatPreviewDays ?? 30)
-                    ? (behavior.futureRepeatPreviewDays ?? 30) : 30
+                futureRepeatPreviewDays =
+                    FutureRepeatPreviewSettings.normalized(
+                        behavior.futureRepeatPreviewDays)
                 PomodoroStore.saveSettings(
                     behavior.pomodoro ?? PomodoroSettings())
                 WidgetCenter.shared.reloadAllTimelines()
@@ -8869,7 +8915,8 @@ struct ContentView: View {
                 doneDisplayModeRaw = ""
                 wifiPrefetch = true
                 futureRepeatPreviewEnabled = false
-                futureRepeatPreviewDays = 30
+                futureRepeatPreviewDays =
+                    FutureRepeatPreviewSettings.defaultDays
                 PomodoroStore.saveSettings(PomodoroSettings())
                 WidgetCenter.shared.reloadAllTimelines()
                 healthSteps.importState(nil)
@@ -10122,6 +10169,7 @@ extension URL: @retroactive Identifiable { public var id: String { absoluteStrin
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("7.37", ["タスク編集画面で前後のタスクへ切り替えられるようにし、未来のタスク一覧に日付の区切りを付けました。繰り返し設定のタイトルをそろえ、作成予定の日数の初期値を7日にしました。"]),
         ("7.36", ["タスクの期限まわりのよく使う組み合わせをプリセットで選べるようにし、今回分だけショートカットを設定できるようにしました。"]),
         ("7.35", ["日替わり処理で前日分の通知を消すかどうかを設定できるようにしました。"]),
         ("7.34", ["リマインダーの繰り返しをタスクと同じにして条件を付け、未完了通知の初期ルールを見直しました。初期未完了通知を登録し直し、未完了通知の順番を変えられるようにしました。"]),

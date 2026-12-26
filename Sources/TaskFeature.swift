@@ -31,6 +31,22 @@ enum TaskShortcutLauncher {
     }
 }
 
+/// Shared future-list repeat-preview day choices and default.
+/// The default is used only when no value has been saved yet,
+/// after a settings reset, or when an older backup has no
+/// value; a saved choice is never changed automatically.
+enum FutureRepeatPreviewSettings {
+    static let defaultDays = 7
+    static let choices = [7, 14, 30, 60, 90]
+
+    static func normalized(_ days: Int?) -> Int {
+        guard let days, choices.contains(days) else {
+            return defaultDays
+        }
+        return days
+    }
+}
+
 // MARK: - Tag kind
 
 /// Whether a tag holds sites (normal) or recurring tasks (task).
@@ -4437,6 +4453,14 @@ struct TaskDefinitionEditView: View {
         _templateName = State(initialValue: editingTemplate?.name ?? "")
     }
 
+    private var definitionEditorTitle: String {
+        if editingTemplate != nil { return "テンプレートを編集" }
+        if isConfirmation { return "タスクを追加" }
+        guard definition != nil else { return "新しいタスク" }
+        return repeatKind == .once
+            ? "タスクを編集" : "繰り返し設定を編集"
+    }
+
     private var tagName: String {
         selectedTag == Self.newTagValue
             ? newTag.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -4723,10 +4747,7 @@ struct TaskDefinitionEditView: View {
                     }
                 }
             }
-            .navigationTitle(editingTemplate != nil
-                                 ? "テンプレートを編集"
-                                 : (isConfirmation ? "タスクを追加"
-                                    : (definition == nil ? "新しいタスク" : "タスクを編集")))
+            .navigationTitle(definitionEditorTitle)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
@@ -5045,6 +5066,29 @@ struct TaskDefinitionEditView: View {
 
 // MARK: - Occurrence edit view
 
+/// One stop in the task editor's previous/next sequence. A
+/// preview is only a scheduled repeat occurrence: showing it
+/// never creates a real task.
+enum TaskEditNavigationItem: Identifiable {
+    case card(TaskCardData)
+    case preview(TaskRepeatPreviewEntry)
+
+    var id: String {
+        switch self {
+        case .card(let card): return "card-\(card.id.uuidString)"
+        case .preview(let entry): return "preview-\(entry.id)"
+        }
+    }
+}
+
+/// Position and movement for the thin previous/next strip
+/// under the editor title.
+struct TaskEditNavigationContext {
+    let index: Int
+    let count: Int
+    let onMove: (Int) -> Void
+}
+
 /// 「今回分を編集」: edits only this occurrence. Saving stores the
 /// items that differ from the definition as overrides on the
 /// occurrence; the repeat settings themselves are edited from
@@ -5058,6 +5102,7 @@ struct TaskOccurrenceEditView: View {
     enum Mode {
         case editOccurrence
         case createFromRepeat
+        case preview
     }
 
     var mode: Mode = .editOccurrence
@@ -5082,6 +5127,9 @@ struct TaskOccurrenceEditView: View {
                       String, Date) -> Void)? = nil
     /// 「繰り返し設定に戻す」: clears this occurrence's overrides.
     var onResetOverrides: (() -> Void)? = nil
+    /// Previous/next sequence from the normal or future list.
+    /// Nil for creation and other entrances.
+    var navigationContext: TaskEditNavigationContext? = nil
 
     @State private var text: String
     @State private var selectedTag: String
@@ -5096,6 +5144,27 @@ struct TaskOccurrenceEditView: View {
     @State private var shortcutName: String
     /// The day this occurrence belongs to (its effective day).
     @State private var occurrenceDay: Date
+    @State private var initialSnapshot: EditSnapshot
+    @State private var pendingMoveDirection: Int?
+
+    /// Every editable value, used only to decide whether
+    /// moving to the previous/next task needs confirmation.
+    private struct EditSnapshot: Equatable {
+        var text: String
+        var selectedTag: String
+        var hasStartTime: Bool
+        var startHour: Int
+        var startMinute: Int
+        var hasEstimate: Bool
+        var estimateText: String
+        var deadlineKind: TaskDeadlineKind
+        var deadlineHour: Int
+        var deadlineMinute: Int
+        var autoExpire: Bool
+        var memo: String
+        var shortcutName: String
+        var occurrenceDay: Date
+    }
 
     init(card: TaskCardData,
          onSaveMemo: @escaping (String) -> Void,
@@ -5109,7 +5178,8 @@ struct TaskOccurrenceEditView: View {
                        String, Date) -> Void)? = nil,
          onResetOverrides: (() -> Void)? = nil,
          mode: Mode = .editOccurrence,
-         initialDay: Date? = nil) {
+         initialDay: Date? = nil,
+         navigationContext: TaskEditNavigationContext? = nil) {
         self.mode = mode
         self.card = card
         self.onSaveMemo = onSaveMemo
@@ -5120,6 +5190,7 @@ struct TaskOccurrenceEditView: View {
         self.taskTags = taskTags
         self.onSaveEdit = onSaveEdit
         self.onResetOverrides = onResetOverrides
+        self.navigationContext = navigationContext
         // Every field starts from this occurrence's effective
         // values, so an already-overridden occurrence reopens
         // showing its own values.
@@ -5149,12 +5220,30 @@ struct TaskOccurrenceEditView: View {
         // 12/26 logical day starting 12/27 3:00 (4:00
         // boundary) reopens as 12/27 3:00 and saving it again
         // does not shift the day.
-        _occurrenceDay = State(initialValue: initialDay
+        let initialOccurrenceDay = initialDay
             ?? card.occurrence.actualCalendarDay
             ?? DayBoundary.current.calendarDay(
                 logicalDay: card.occurrence.effectiveDay,
                 hasStartTime: effective.hasStartTime,
-                hour: effective.hour, minute: effective.minute))
+                hour: effective.hour, minute: effective.minute)
+        _occurrenceDay = State(initialValue: initialOccurrenceDay)
+        _initialSnapshot = State(initialValue: EditSnapshot(
+            text: effective.text,
+            selectedTag: effective.tag,
+            hasStartTime: effective.hasStartTime,
+            startHour: effective.hour,
+            startMinute: effective.minute,
+            hasEstimate: effective.estimateMinutes != nil,
+            estimateText: String(effective.estimateMinutes ?? 10),
+            deadlineKind: effective.deadlineKind,
+            deadlineHour: effective.deadlineHour ?? 23,
+            deadlineMinute: effective.deadlineMinute ?? 59,
+            autoExpire: effective.autoExpires,
+            memo: effective.memo,
+            shortcutName: effective.shortcutName ?? "",
+            occurrenceDay: calendar.startOfDay(
+                for: initialOccurrenceDay)))
+        _pendingMoveDirection = State(initialValue: nil)
     }
 
     /// Task tags for the picker, keeping the current tag selectable
@@ -5207,9 +5296,113 @@ struct TaskOccurrenceEditView: View {
         )
     }
 
+    private var currentSnapshot: EditSnapshot {
+        let calendar = Calendar.current
+        let startParts = calendar.dateComponents(
+            [.hour, .minute], from: startTime)
+        let deadlineParts = calendar.dateComponents(
+            [.hour, .minute], from: deadlineTime)
+        return EditSnapshot(
+            text: text,
+            selectedTag: selectedTag,
+            hasStartTime: hasStartTime,
+            startHour: startParts.hour ?? card.effective.hour,
+            startMinute: startParts.minute ?? card.effective.minute,
+            hasEstimate: hasEstimate,
+            estimateText: estimateText,
+            deadlineKind: deadlineKind,
+            deadlineHour: deadlineParts.hour ?? 23,
+            deadlineMinute: deadlineParts.minute ?? 59,
+            autoExpire: autoExpire,
+            memo: memo,
+            shortcutName: shortcutName,
+            occurrenceDay: calendar.startOfDay(for: occurrenceDay))
+    }
+
+    private var hasUnsavedChanges: Bool {
+        mode == .editOccurrence
+            && currentSnapshot != initialSnapshot
+    }
+
+    private func requestMove(_ direction: Int) {
+        guard let navigationContext else { return }
+        let destination = navigationContext.index + direction
+        guard (0..<navigationContext.count).contains(destination)
+        else { return }
+        if hasUnsavedChanges {
+            pendingMoveDirection = direction
+        } else {
+            navigationContext.onMove(direction)
+        }
+    }
+
+    /// Thin strip under the title. It stays outside the form
+    /// so a read-only preview can still move, and its labels
+    /// shrink on one line instead of crowding the title bar.
+    @ViewBuilder
+    private var navigationStrip: some View {
+        if let navigationContext {
+            HStack(spacing: 8) {
+                Button {
+                    requestMove(-1)
+                } label: {
+                    Label("前のタスク", systemImage: "chevron.left")
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.75)
+                }
+                .disabled(navigationContext.index <= 0)
+                .opacity(navigationContext.index <= 0 ? 0.35 : 1)
+
+                Spacer(minLength: 4)
+
+                Text("\(navigationContext.index + 1) / \(navigationContext.count)")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .layoutPriority(1)
+
+                Spacer(minLength: 4)
+
+                Button {
+                    requestMove(1)
+                } label: {
+                    HStack(spacing: 4) {
+                        Text("次のタスク")
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.75)
+                        Image(systemName: "chevron.right")
+                    }
+                }
+                .disabled(
+                    navigationContext.index
+                        >= navigationContext.count - 1)
+                .opacity(
+                    navigationContext.index
+                        >= navigationContext.count - 1 ? 0.35 : 1)
+            }
+            .font(.subheadline.weight(.semibold))
+            .padding(.horizontal, 16)
+            .padding(.vertical, 8)
+            .background(.bar)
+            .contentShape(Rectangle())
+            .simultaneousGesture(
+                DragGesture(minimumDistance: 20)
+                    .onEnded { value in
+                        guard abs(value.translation.width) >= 20,
+                              abs(value.translation.width)
+                                > abs(value.translation.height)
+                        else { return }
+                        requestMove(
+                            value.translation.width < 0 ? 1 : -1)
+                    })
+        }
+    }
+
     var body: some View {
         NavigationStack {
-            Form {
+            VStack(spacing: 0) {
+                navigationStrip
+                Form {
                 if card.definition.photoFileName != nil {
                     Section {
                         TaskPhotoView(fileName: card.definition.photoFileName,
@@ -5292,7 +5485,7 @@ struct TaskOccurrenceEditView: View {
                     TextEditor(text: $memo)
                         .frame(minHeight: 80)
                 }
-                if let validationMessage {
+                if mode != .preview, let validationMessage {
                     Section {
                         Text(validationMessage)
                             .font(.caption)
@@ -5346,24 +5539,164 @@ struct TaskOccurrenceEditView: View {
                     }
                     }
                 }
+                }
+                .disabled(mode == .preview)
             }
             .navigationTitle(mode == .createFromRepeat
                 ? "タスクを作成"
-                : (card.definition.repeatKind == .once
-                    ? "タスクを編集" : "今回分を編集"))
+                : (mode == .preview
+                    ? "作成予定"
+                    : (card.definition.repeatKind == .once
+                        ? "タスクを編集" : "今回分を編集")))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("キャンセル") { dismiss() }
-                }
-                ToolbarItem(placement: .confirmationAction) {
-                    Button(mode == .createFromRepeat ? "作成" : "保存") {
-                        saveAll()
+                    Button(mode == .preview ? "閉じる" : "キャンセル") {
                         dismiss()
                     }
-                    .disabled(validationMessage != nil)
+                }
+                if mode != .preview {
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button(mode == .createFromRepeat ? "作成" : "保存") {
+                            saveAll()
+                            dismiss()
+                        }
+                        .disabled(validationMessage != nil)
+                    }
                 }
             }
+            .confirmationDialog(
+                "変更を保存しますか？",
+                isPresented: Binding(
+                    get: { pendingMoveDirection != nil },
+                    set: { if !$0 { pendingMoveDirection = nil } }),
+                titleVisibility: .visible) {
+                Button("保存して移動") {
+                    guard let direction = pendingMoveDirection
+                    else { return }
+                    pendingMoveDirection = nil
+                    saveAll()
+                    navigationContext?.onMove(direction)
+                }
+                .disabled(validationMessage != nil)
+                Button("保存せず移動", role: .destructive) {
+                    guard let direction = pendingMoveDirection
+                    else { return }
+                    pendingMoveDirection = nil
+                    navigationContext?.onMove(direction)
+                }
+                Button("キャンセル", role: .cancel) {
+                    pendingMoveDirection = nil
+                }
+            } message: {
+                Text("保存していない変更があります。")
+            }
+        }
+    }
+}
+
+/// Editor sequence opened from the normal or future list.
+/// The item order is the snapshot taken when the editor was
+/// opened, so filtering or sorting changes behind the sheet
+/// do not change where previous/next goes.
+struct TaskOccurrenceNavigationView: View {
+    let items: [TaskEditNavigationItem]
+    let navigationEnabled: Bool
+    var taskTags: [String] = []
+    let onSaveMemo: (TaskCardData, String) -> Void
+    var onPause: ((TaskCardData) -> Void)? = nil
+    var onPostpone: ((TaskCardData) -> Void)? = nil
+    let onEditDefinition: (TaskCardData) -> Void
+    var onSaveEdit: ((TaskCardData, String, String, Bool, Int, Int,
+                      Int?, TaskDeadlineKind, Int?, Int?, Bool,
+                      String, String, Date) -> Void)? = nil
+    var onResetOverrides: ((TaskCardData) -> Void)? = nil
+
+    @State private var index: Int
+
+    init(items: [TaskEditNavigationItem],
+         initialIndex: Int,
+         navigationEnabled: Bool,
+         taskTags: [String] = [],
+         onSaveMemo: @escaping (TaskCardData, String) -> Void,
+         onPause: ((TaskCardData) -> Void)? = nil,
+         onPostpone: ((TaskCardData) -> Void)? = nil,
+         onEditDefinition: @escaping (TaskCardData) -> Void,
+         onSaveEdit: ((TaskCardData, String, String, Bool, Int, Int,
+                       Int?, TaskDeadlineKind, Int?, Int?, Bool,
+                       String, String, Date) -> Void)? = nil,
+         onResetOverrides: ((TaskCardData) -> Void)? = nil) {
+        self.items = items
+        self.navigationEnabled = navigationEnabled
+        self.taskTags = taskTags
+        self.onSaveMemo = onSaveMemo
+        self.onPause = onPause
+        self.onPostpone = onPostpone
+        self.onEditDefinition = onEditDefinition
+        self.onSaveEdit = onSaveEdit
+        self.onResetOverrides = onResetOverrides
+        _index = State(initialValue: min(
+            max(initialIndex, 0), max(items.count - 1, 0)))
+    }
+
+    private var navigationContext: TaskEditNavigationContext? {
+        guard navigationEnabled, !items.isEmpty else { return nil }
+        return TaskEditNavigationContext(
+            index: index, count: items.count) { direction in
+            let destination = index + direction
+            guard items.indices.contains(destination) else { return }
+            index = destination
+        }
+    }
+
+    var body: some View {
+        if items.indices.contains(index) {
+            editor(for: items[index])
+                .id(items[index].id)
+        }
+    }
+
+    @ViewBuilder
+    private func editor(for item: TaskEditNavigationItem) -> some View {
+        switch item {
+        case .card(let card):
+            TaskOccurrenceEditView(
+                card: card,
+                onSaveMemo: { memo in onSaveMemo(card, memo) },
+                onPause: onPause.map { pause in { pause(card) } },
+                onPostpone: onPostpone.map { postpone in
+                    { postpone(card) }
+                },
+                onEditDefinition: { onEditDefinition(card) },
+                taskTags: taskTags,
+                onSaveEdit: { text, tag, hasStartTime, hour, minute,
+                              estimateMinutes, deadlineKind,
+                              deadlineHour, deadlineMinute, autoExpire,
+                              memo, shortcutName, effectiveDay in
+                    onSaveEdit?(
+                        card, text, tag, hasStartTime, hour, minute,
+                        estimateMinutes, deadlineKind, deadlineHour,
+                        deadlineMinute, autoExpire, memo,
+                        shortcutName, effectiveDay)
+                },
+                onResetOverrides: onResetOverrides.map { reset in
+                    { reset(card) }
+                },
+                navigationContext: navigationContext)
+        case .preview(let entry):
+            // Display-only synthetic card. It is never saved,
+            // so moving through previews creates no task.
+            TaskOccurrenceEditView(
+                card: TaskCardData(
+                    occurrence: TaskOccurrence(
+                        definitionID: entry.definition.id,
+                        scheduledDay: entry.day),
+                    definition: entry.definition),
+                onSaveMemo: { _ in },
+                onEditDefinition: {},
+                taskTags: taskTags,
+                mode: .preview,
+                navigationContext: navigationContext)
         }
     }
 }
@@ -5493,7 +5826,8 @@ struct TaskDefinitionListView: View {
     var onCreateTaskOccurrence:
         ((TaskDefinition, TaskOccurrenceEditValues) -> String?)? = nil
     /// Future list only: edit an independent future occurrence.
-    var onEditOccurrence: ((TaskCardData) -> Void)? = nil
+    var onEditOccurrence:
+        ((TaskCardData, [TaskEditNavigationItem]) -> Void)? = nil
     /// Future list only: delete an independent future occurrence.
     var onDeleteOccurrence: ((TaskCardData) -> Void)? = nil
     /// Future list only: scheduled repeat occurrences to
@@ -5502,7 +5836,8 @@ struct TaskDefinitionListView: View {
     /// Future list only: whether the repeat preview is shown.
     var showPreview: Binding<Bool> = .constant(false)
     /// Future list only: how many days of preview to show.
-    var previewDays: Binding<Int> = .constant(30)
+    var previewDays: Binding<Int> =
+        .constant(FutureRepeatPreviewSettings.defaultDays)
 
     @State private var editingDefinition: TaskDefinition?
     @State private var creatingDefinition: TaskDefinition?
@@ -5524,22 +5859,32 @@ struct TaskDefinitionListView: View {
                                        isOn: showPreview)
                                 if showPreview.wrappedValue {
                                     Picker("日数", selection: previewDays) {
-                                        ForEach([7, 14, 30, 60, 90],
-                                                id: \.self) { days in
+                                        ForEach(
+                                            FutureRepeatPreviewSettings.choices,
+                                            id: \.self) { days in
                                             Text("\(days)日").tag(days)
                                         }
                                     }
                                     .tint(.primary)
                                 }
                             }
-                            Section {
-                                if futureCards.isEmpty
-                                    && visiblePreview.isEmpty {
+                            if futureCards.isEmpty
+                                && visiblePreview.isEmpty {
+                                Section {
                                     Text(kind.emptyText)
                                         .foregroundStyle(.secondary)
                                 }
-                                ForEach(futureRows) { row in
-                                    futureRow(row)
+                            } else {
+                                ForEach(futureGroups) { group in
+                                    Section {
+                                        ForEach(group.rows) { row in
+                                            futureRow(row)
+                                        }
+                                    } header: {
+                                        listSectionHeader(
+                                            title: futureGroupTitle(group.day),
+                                            count: group.rows.count)
+                                    }
                                 }
                             }
                         } else {
@@ -5549,20 +5894,9 @@ struct TaskDefinitionListView: View {
                                         definitionRow(definition)
                                     }
                                 } header: {
-                                    HStack {
-                                        Text(group.title)
-                                            .font(.subheadline.weight(.semibold))
-                                        Spacer()
-                                        Text("\(group.definitions.count)件")
-                                            .font(.caption)
-                                    }
-                                    .foregroundStyle(.white)
-                                    .padding(.horizontal, 16)
-                                    .padding(.vertical, 5)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                                    .background(Color.gray)
-                                    .listRowInsets(EdgeInsets())
-                                    .textCase(nil)
+                                    listSectionHeader(
+                                        title: group.title,
+                                        count: group.definitions.count)
                                 }
                             }
                         }
@@ -5631,6 +5965,63 @@ struct TaskDefinitionListView: View {
         showPreview.wrappedValue ? previewEntries : []
     }
 
+    /// The gray divider bar shared by the future list's date
+    /// groups and the repeating list's category groups.
+    private func listSectionHeader(title: String,
+                                   count: Int) -> some View {
+        HStack(spacing: 8) {
+            Text(title)
+                .font(.subheadline.weight(.semibold))
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
+            Spacer(minLength: 8)
+            Text("\(count)件")
+                .font(.caption)
+                .lineLimit(1)
+        }
+        .foregroundStyle(.white)
+        .padding(.horizontal, 16)
+        .padding(.vertical, 5)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.gray)
+        .listRowInsets(EdgeInsets())
+        .textCase(nil)
+    }
+
+    private struct FutureGroup: Identifiable {
+        let day: Date
+        let rows: [FutureRow]
+        var id: Date { day }
+    }
+
+    /// Future rows grouped by day, keeping the merged display
+    /// order inside each date.
+    private var futureGroups: [FutureGroup] {
+        var groups: [FutureGroup] = []
+        for row in futureRows {
+            if let last = groups.last, last.day == row.day {
+                groups[groups.count - 1] = FutureGroup(
+                    day: last.day, rows: last.rows + [row])
+            } else {
+                groups.append(FutureGroup(day: row.day, rows: [row]))
+            }
+        }
+        return groups
+    }
+
+    private func futureGroupTitle(_ day: Date) -> String {
+        let calendar = Calendar.current
+        let parts = calendar.dateComponents(
+            [.year, .month, .day, .weekday], from: day)
+        let weekdays = ["日", "月", "火", "水", "木", "金", "土"]
+        let weekday = weekdays[
+            min(max((parts.weekday ?? 1) - 1, 0), weekdays.count - 1)]
+        let monthDay = "\(parts.month ?? 1)月\(parts.day ?? 1)日（\(weekday)）"
+        let currentYear = calendar.component(.year, from: Date())
+        return parts.year == currentYear
+            ? monthDay : "\(parts.year ?? currentYear)年\(monthDay)"
+    }
+
     private enum FutureRow: Identifiable {
         case card(TaskCardData)
         case preview(TaskRepeatPreviewEntry)
@@ -5655,6 +6046,12 @@ struct TaskDefinitionListView: View {
             case .preview(let entry): return entry.definition.text
             }
         }
+        var navigationItem: TaskEditNavigationItem {
+            switch self {
+            case .card(let card): return .card(card)
+            case .preview(let entry): return .preview(entry)
+            }
+        }
     }
 
     /// Real future tasks and repeat previews merged in day
@@ -5673,7 +6070,7 @@ struct TaskDefinitionListView: View {
         switch row {
         case .card(let card):
             Button {
-                onEditOccurrence?(card)
+                onEditOccurrence?(card, futureRows.map(\.navigationItem))
             } label: {
                 rowContent(text: card.effective.text,
                            subtitle: futureCardSubtitle(card),
@@ -5683,7 +6080,7 @@ struct TaskDefinitionListView: View {
             .contextMenu { futureCardMenu(card) }
             .swipeActions(edge: .trailing, allowsFullSwipe: true) {
                 Button {
-                    onEditOccurrence?(card)
+                    onEditOccurrence?(card, futureRows.map(\.navigationItem))
                 } label: {
                     Label("編集", systemImage: "pencil")
                 }
@@ -5913,7 +6310,7 @@ struct TaskDefinitionListView: View {
 
     @ViewBuilder
     private func futureCardMenu(_ card: TaskCardData) -> some View {
-        Button { onEditOccurrence?(card) } label: {
+        Button { onEditOccurrence?(card, futureRows.map(\.navigationItem)) } label: {
             Label("編集", systemImage: "pencil")
         }
         if let shortcutName = card.effective.shortcutName {
