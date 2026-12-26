@@ -282,21 +282,128 @@ struct CharacterFigureView: View {
 
     @ViewBuilder
     private var figure: some View {
+        // Split in two so the type checker does not have to solve
+        // one switch with every character in it.
+        if Self.richSeriesIDs.contains(character) {
+            richFigure
+        } else {
+            legacyFigure
+        }
+    }
+
+    private static let richSeriesIDs: Set<String> = [
+        "mouse", "cow", "tiger", "rabbit", "dragon", "snake", "horse", "sheep",
+        "monkey", "rooster", "dog", "boar",
+        "carrot", "daikon", "pumpkin", "corn", "broccoli", "eggplant",
+        "shokupan", "croissant", "melonpan", "anpan", "koppepan", "donut",
+        "goldfish", "octopus", "squid", "jellyfish", "whale", "whaleShark",
+        "policeCar", "fireTruck", "bus", "taxi", "truck", "train",
+        "scissors", "glue", "ruler",
+        "sakura", "sunflower", "tulip", "dandelion", "hydrangea", "cosmos",
+        "pencil", "eraser", "crayon"
+    ]
+
+    @ViewBuilder
+    private var richFigure: some View {
         switch character {
-        case "cat": cat
+        case "mouse", "cow", "tiger", "rabbit", "dragon", "snake",
+             "horse", "sheep", "monkey", "rooster", "dog", "boar":
+            zodiacFigure
+        case "carrot", "daikon", "pumpkin", "corn", "broccoli", "eggplant",
+             "shokupan", "croissant", "melonpan", "anpan", "koppepan", "donut":
+            foodFigure
+        case "goldfish", "octopus", "squid", "jellyfish", "whale", "whaleShark",
+             "policeCar", "fireTruck", "bus", "taxi", "truck", "train":
+            seaVehicleFigure
+        default:
+            stationeryFlowerFigure
+        }
+    }
+
+    @ViewBuilder
+    private var zodiacFigure: some View {
+        switch character {
         case "rabbit": rabbitRich
-        case "penguin": penguin
-        case "bird": bird
-        case "panda": panda
-        case "hamster": hamster
         case "sheep": sheepRich
-        case "frog": frog
+        case "mouse": mouse
+        case "cow": cow
+        case "tiger": tiger
+        case "dragon": dragon
+        case "snake": snake
+        case "horse": horse
+        case "monkey": monkey
+        case "rooster": rooster
+        case "dog": dog
+        case "boar": boar
+        default: bear
+        }
+    }
+
+    @ViewBuilder
+    private var foodFigure: some View {
+        switch character {
+        case "carrot": carrot
+        case "daikon": daikon
+        case "pumpkin": pumpkin
+        case "corn": corn
+        case "broccoli": broccoli
+        case "eggplant": eggplant
+        case "shokupan": shokupan
+        case "croissant": croissant
+        case "melonpan": melonpan
+        case "anpan": anpan
+        case "koppepan": koppepan
+        case "donut": donut
+        default: bear
+        }
+    }
+
+    @ViewBuilder
+    private var seaVehicleFigure: some View {
+        switch character {
+        case "goldfish": goldfish
+        case "octopus": octopus
+        case "squid": squid
+        case "jellyfish": jellyfish
+        case "whale": whale
+        case "whaleShark": whaleShark
+        case "policeCar": policeCar
+        case "fireTruck": fireTruck
+        case "bus": bus
+        case "taxi": taxi
+        case "truck": truck
+        case "train": train
+        default: bear
+        }
+    }
+
+    @ViewBuilder
+    private var stationeryFlowerFigure: some View {
+        switch character {
         case "sakura": sakuraRich
         case "sunflower": sunflowerRich
         case "tulip": tulipRich
         case "dandelion": dandelionRich
         case "hydrangea": hydrangeaRich
         case "cosmos": cosmosRich
+        case "pencil": pencilRich
+        case "eraser": eraserRich
+        case "crayon": crayonRich
+        case "scissors": scissors
+        case "glue": glue
+        case "ruler": ruler
+        default: bear
+        }
+    }
+    @ViewBuilder
+    private var legacyFigure: some View {
+        switch character {
+        case "cat": cat
+        case "penguin": penguin
+        case "bird": bird
+        case "panda": panda
+        case "hamster": hamster
+        case "frog": frog
         case "lavender": lavender
         case "strawberry": strawberry
         case "apple": fruit(body: Color(red: 0.94, green: 0.36, blue: 0.34))
@@ -314,11 +421,8 @@ struct CharacterFigureView: View {
         case "raindrop": raindrop
         case "rainbow": rainbow
         case "snowflake": snowflake
-        case "pencil": pencilRich
-        case "eraser": eraserRich
         case "notebook": notebook
         case "book": book
-        case "crayon": crayonRich
         case "pencilCase": pencilCase
         case "mushroom": mushroom
         case "acorn": acorn
@@ -326,47 +430,9 @@ struct CharacterFigureView: View {
         case "stone": stone
         case "pinecone": pinecone
         case "shell": shell
-        case "mouse": mouse
-        case "cow": cow
-        case "tiger": tiger
-        case "dragon": dragon
-        case "snake": snake
-        case "horse": horse
-        case "monkey": monkey
-        case "rooster": rooster
-        case "dog": dog
-        case "boar": boar
-        case "carrot": carrot
-        case "daikon": daikon
-        case "pumpkin": pumpkin
-        case "corn": corn
-        case "broccoli": broccoli
-        case "eggplant": eggplant
-        case "shokupan": shokupan
-        case "croissant": croissant
-        case "melonpan": melonpan
-        case "anpan": anpan
-        case "koppepan": koppepan
-        case "donut": donut
-        case "goldfish": goldfish
-        case "octopus": octopus
-        case "squid": squid
-        case "jellyfish": jellyfish
-        case "whale": whale
-        case "whaleShark": whaleShark
-        case "policeCar": policeCar
-        case "fireTruck": fireTruck
-        case "bus": bus
-        case "taxi": taxi
-        case "truck": truck
-        case "train": train
-        case "scissors": scissors
-        case "glue": glue
-        case "ruler": ruler
         default: bear
         }
     }
-
     // Animals
 
     private var bear: some View {
