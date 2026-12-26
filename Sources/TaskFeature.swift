@@ -1128,6 +1128,11 @@ struct TaskOccurrence: Identifiable, Codable, Equatable {
     /// Overridden memo for this occurrence only. An empty string is
     /// a real override (no memo), unlike a nil override.
     var overrideMemo: String?
+    /// Overridden shortcut name / URL for this occurrence
+    /// only. An empty string is a real override (no
+    /// shortcut this time), unlike a nil override, which
+    /// follows the definition.
+    var overrideShortcutName: String?
 
     init(id: UUID = UUID(),
          definitionID: UUID,
@@ -1155,7 +1160,8 @@ struct TaskOccurrence: Identifiable, Codable, Equatable {
          isManuallyCreated: Bool? = nil,
          actualCalendarDay: Date? = nil,
          finishedLogicalDay: Date? = nil,
-         overrideMemo: String? = nil) {
+         overrideMemo: String? = nil,
+         overrideShortcutName: String? = nil) {
         self.id = id
         self.definitionID = definitionID
         self.scheduledDay = Calendar.current.startOfDay(for: scheduledDay)
@@ -1191,6 +1197,8 @@ struct TaskOccurrence: Identifiable, Codable, Equatable {
         self.actualCalendarDay = actualCalendarDay
         self.finishedLogicalDay = finishedLogicalDay
         self.overrideMemo = overrideMemo
+        self.overrideShortcutName = overrideShortcutName?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     /// Whether any per-occurrence override is stored.
@@ -1201,7 +1209,7 @@ struct TaskOccurrence: Identifiable, Codable, Equatable {
             || overrideEstimateMinutes != nil || overrideDeadlineSet != nil
             || overrideDeadlineKindRaw != nil || overrideDeadlineHour != nil
             || overrideDeadlineMinute != nil || overrideAutoExpire != nil
-            || overrideMemo != nil
+            || overrideMemo != nil || overrideShortcutName != nil
     }
 
     /// Drops every per-occurrence override, back to the definition.
@@ -1219,6 +1227,7 @@ struct TaskOccurrence: Identifiable, Codable, Equatable {
         overrideDeadlineMinute = nil
         overrideAutoExpire = nil
         overrideMemo = nil
+        overrideShortcutName = nil
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -1231,6 +1240,7 @@ struct TaskOccurrence: Identifiable, Codable, Equatable {
         case overrideDeadlineKindRaw, overrideDeadlineHour
         case overrideDeadlineMinute, overrideAutoExpire, isManuallyCreated
         case actualCalendarDay, finishedLogicalDay, overrideMemo
+        case overrideShortcutName
     }
 
     /// Tolerant decoding, like the definition: a missing or
@@ -1320,6 +1330,11 @@ struct TaskOccurrence: Identifiable, Codable, Equatable {
         overrideMemo = container.tolerantOptional(
             String.self, forKey: .overrideMemo, label: "タスク回の今回分のメモ",
             recordMissing: false)
+        overrideShortcutName = container.tolerantOptional(
+            String.self, forKey: .overrideShortcutName,
+            label: "タスク回の今回分のショートカット名",
+            recordMissing: false)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     /// When it was completed, skipped or expired, if it was.
@@ -1352,6 +1367,8 @@ struct EffectiveTaskValues: Equatable {
     var deadlineHour: Int?
     var deadlineMinute: Int?
     var autoExpires: Bool
+    /// Shortcut name / URL this occurrence runs, if any.
+    var shortcutName: String?
 
     init(definition: TaskDefinition, occurrence: TaskOccurrence? = nil) {
         text = occurrence?.overrideText ?? definition.text
@@ -1391,6 +1408,13 @@ struct EffectiveTaskValues: Equatable {
             deadlineHour = definition.deadlineHour
             deadlineMinute = definition.deadlineMinute
             autoExpires = definition.autoExpires
+        }
+        if let overrideShortcutName = occurrence?.overrideShortcutName {
+            // An empty override is a real value (no shortcut).
+            shortcutName = overrideShortcutName.isEmpty
+                ? nil : overrideShortcutName
+        } else {
+            shortcutName = definition.shortcutName
         }
     }
 
@@ -1446,14 +1470,14 @@ struct EffectiveTaskValues: Equatable {
 /// The editable values of one occurrence, as the occurrence
 /// editor and the manual-creation screen hand them back:
 /// name, tag, start-time presence and time, estimate,
-/// deadline kind and time, automatic expiry, memo, and the
-/// day the occurrence belongs to.
+/// deadline kind and time, automatic expiry, memo, shortcut
+/// name / URL, and the day the occurrence belongs to.
 typealias TaskOccurrenceEditValues = (
     text: String, tag: String, hasStartTime: Bool,
     hour: Int, minute: Int, estimateMinutes: Int?,
     deadlineKind: TaskDeadlineKind, deadlineHour: Int?,
     deadlineMinute: Int?, autoExpire: Bool, memo: String,
-    effectiveDay: Date
+    shortcutName: String, effectiveDay: Date
 )
 
 struct TaskCardData: Identifiable, Equatable {
@@ -3290,6 +3314,7 @@ final class TaskStore: ObservableObject {
             deadlineHour: values.deadlineHour,
             deadlineMinute: values.deadlineMinute,
             autoExpire: values.autoExpire, memo: values.memo,
+            shortcutName: values.shortcutName,
             effectiveDay: day)
         guard let created = occurrences.first(where: {
             $0.id == occurrence.id
@@ -3506,7 +3531,7 @@ final class TaskStore: ObservableObject {
             deadlineMinute: effective.deadlineMinute,
             autoExpire: effective.deadlineKind == .none
                 ? false : effective.autoExpires,
-            shortcutName: definition.shortcutName
+            shortcutName: effective.shortcutName
         )
         state.definitions.append(remainingDefinition)
         state.occurrences.append(TaskOccurrence(
@@ -3597,6 +3622,7 @@ final class TaskStore: ObservableObject {
                              deadlineKind: TaskDeadlineKind,
                              deadlineHour: Int?, deadlineMinute: Int?,
                              autoExpire: Bool, memo: String,
+                             shortcutName: String,
                              effectiveDay: Date? = nil) {
         guard let index = occurrences.firstIndex(where: { $0.id == cardID }),
               let definition = definitions.first(where: {
@@ -3681,6 +3707,15 @@ final class TaskStore: ObservableObject {
             // extra memo is cleared to avoid showing it twice.
             occurrence.extraMemo = ""
         }
+
+        let newShortcutName = shortcutName
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        // Equal to the definition clears the override; an
+        // empty value against a definition shortcut is a
+        // real override (no shortcut this time).
+        occurrence.overrideShortcutName =
+            newShortcutName == (definition.shortcutName ?? "")
+            ? nil : newShortcutName
 
         if let effectiveDay {
             // The date of this occurrence only. The scheduled
@@ -4182,6 +4217,43 @@ struct RepeatScheduleEditorView: View {
 
 // MARK: - Definition edit view
 
+/// 「よく使う組み合わせ」: a named combination of the three
+/// existing settings (deadline, automatic expiry, and
+/// whether a pending occurrence blocks the next one). It is
+/// never stored itself; choosing one only switches those
+/// three fields in the editor, and they stay editable
+/// afterwards. A combination matching none of these is
+/// shown as カスタム.
+private enum TaskCombinationPreset: String, CaseIterable, Identifiable {
+    case endThatDay
+    case keepUntilDone
+    case keepOverdue
+    case createEveryTime
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .endThatDay: return "その日で終わらせる"
+        case .keepUntilDone: return "終わるまで残す"
+        case .keepOverdue: return "超過表示で残す"
+        case .createEveryTime: return "毎回作って残す"
+        }
+    }
+
+    var deadlineKind: TaskDeadlineKind {
+        switch self {
+        case .keepUntilDone: return .none
+        case .endThatDay, .keepOverdue, .createEveryTime:
+            return .endOfDay
+        }
+    }
+
+    var autoExpire: Bool { self == .endThatDay }
+
+    var skipNextIfPendingExists: Bool { self != .createEveryTime }
+}
+
 struct TaskDefinitionEditView: View {
     @Environment(\.dismiss) private var dismiss
 
@@ -4417,6 +4489,32 @@ struct TaskDefinitionEditView: View {
         return nil
     }
 
+    /// The preset the current three fields match, if any.
+    /// Automatic expiry only counts with a deadline, the
+    /// same way saving treats it.
+    private var currentPreset: TaskCombinationPreset? {
+        let effectiveAutoExpire = deadlineKind == .none
+            ? false : autoExpire
+        return TaskCombinationPreset.allCases.first {
+            $0.deadlineKind == deadlineKind
+                && $0.autoExpire == effectiveAutoExpire
+                && $0.skipNextIfPendingExists
+                    == skipNextIfPendingExists
+        }
+    }
+
+    private var presetBinding: Binding<TaskCombinationPreset?> {
+        Binding(
+            get: { currentPreset },
+            set: { preset in
+                guard let preset else { return }
+                deadlineKind = preset.deadlineKind
+                autoExpire = preset.autoExpire
+                skipNextIfPendingExists =
+                    preset.skipNextIfPendingExists
+            })
+    }
+
     var body: some View {
         NavigationStack {
             Form {
@@ -4500,6 +4598,18 @@ struct TaskDefinitionEditView: View {
                         }
                         if selectedTag == Self.newTagValue {
                             TextField("新しいタグ名", text: $newTag)
+                        }
+                    }
+                }
+                if repeatKind != .once {
+                    Section("よく使う組み合わせ") {
+                        Picker("組み合わせ", selection: presetBinding) {
+                            ForEach(TaskCombinationPreset.allCases) { preset in
+                                Text(preset.label)
+                                    .tag(TaskCombinationPreset?.some(preset))
+                            }
+                            Text("カスタム")
+                                .tag(TaskCombinationPreset?.none)
                         }
                     }
                 }
@@ -4966,10 +5076,10 @@ struct TaskOccurrenceEditView: View {
     var taskTags: [String] = []
     /// (text, tag, hasStartTime, hour, minute, estimateMinutes,
     /// deadlineKind, deadlineHour, deadlineMinute, autoExpire,
-    /// memo, effectiveDay)
+    /// memo, shortcutName, effectiveDay)
     var onSaveEdit: ((String, String, Bool, Int, Int, Int?,
                       TaskDeadlineKind, Int?, Int?, Bool, String,
-                      Date) -> Void)? = nil
+                      String, Date) -> Void)? = nil
     /// 「繰り返し設定に戻す」: clears this occurrence's overrides.
     var onResetOverrides: (() -> Void)? = nil
 
@@ -4983,6 +5093,7 @@ struct TaskOccurrenceEditView: View {
     @State private var deadlineTime: Date
     @State private var autoExpire: Bool
     @State private var memo: String
+    @State private var shortcutName: String
     /// The day this occurrence belongs to (its effective day).
     @State private var occurrenceDay: Date
 
@@ -4995,7 +5106,7 @@ struct TaskOccurrenceEditView: View {
          taskTags: [String] = [],
          onSaveEdit: ((String, String, Bool, Int, Int, Int?,
                        TaskDeadlineKind, Int?, Int?, Bool, String,
-                       Date) -> Void)? = nil,
+                       String, Date) -> Void)? = nil,
          onResetOverrides: (() -> Void)? = nil,
          mode: Mode = .editOccurrence,
          initialDay: Date? = nil) {
@@ -5032,6 +5143,7 @@ struct TaskOccurrenceEditView: View {
             of: Date()) ?? Date())
         _autoExpire = State(initialValue: effective.autoExpires)
         _memo = State(initialValue: effective.memo)
+        _shortcutName = State(initialValue: effective.shortcutName ?? "")
         // The date field shows the actual calendar date of
         // the logical day plus start time, so a task for the
         // 12/26 logical day starting 12/27 3:00 (4:00
@@ -5090,6 +5202,7 @@ struct TaskOccurrenceEditView: View {
             deadlineKind == .time ? deadlineParts.minute : nil,
             deadlineKind == .none ? false : autoExpire,
             memo,
+            shortcutName,
             occurrenceDay
         )
     }
@@ -5111,6 +5224,17 @@ struct TaskOccurrenceEditView: View {
                         ForEach(tagOptions, id: \.self) { tag in
                             Text(tag).tag(tag)
                         }
+                    }
+                    HStack {
+                        TextField("ショートカット名・URL（任意）",
+                                  text: $shortcutName)
+                        Button("実行") {
+                            TaskShortcutLauncher.run(shortcutName)
+                        }
+                        .disabled(shortcutName
+                            .trimmingCharacters(
+                                in: .whitespacesAndNewlines)
+                            .isEmpty)
                     }
                     if mode == .editOccurrence,
                        let lastActual = card.definition.lastActualSeconds {
@@ -5291,7 +5415,8 @@ struct TaskManualCreationView: View {
             taskTags: taskTags,
             onSaveEdit: { text, tag, hasStartTime, hour, minute,
                           estimate, deadlineKind, deadlineHour,
-                          deadlineMinute, autoExpire, memo, day in
+                          deadlineMinute, autoExpire, memo,
+                          shortcutName, day in
                 _ = onCreate((
                     text: text, tag: tag, hasStartTime: hasStartTime,
                     hour: hour, minute: minute,
@@ -5300,6 +5425,7 @@ struct TaskManualCreationView: View {
                     deadlineHour: deadlineHour,
                     deadlineMinute: deadlineMinute,
                     autoExpire: autoExpire, memo: memo,
+                    shortcutName: shortcutName,
                     effectiveDay: day))
             },
             mode: .createFromRepeat,
@@ -5790,7 +5916,7 @@ struct TaskDefinitionListView: View {
         Button { onEditOccurrence?(card) } label: {
             Label("編集", systemImage: "pencil")
         }
-        if let shortcutName = card.definition.shortcutName {
+        if let shortcutName = card.effective.shortcutName {
             Button {
                 TaskShortcutLauncher.run(shortcutName)
             } label: {

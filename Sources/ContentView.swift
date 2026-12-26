@@ -3368,7 +3368,7 @@ struct ContentView: View {
             }, taskTags: taskCategories, onSaveEdit: {
                 text, tag, hasStartTime, hour, minute, estimateMinutes,
                 deadlineKind, deadlineHour, deadlineMinute, autoExpire,
-                memo, effectiveDay in
+                memo, shortcutName, effectiveDay in
                 taskStore.applyOccurrenceEdit(
                     cardID: card.id, text: text, tag: tag,
                     hasStartTime: hasStartTime, hour: hour, minute: minute,
@@ -3377,6 +3377,7 @@ struct ContentView: View {
                     deadlineHour: deadlineHour,
                     deadlineMinute: deadlineMinute,
                     autoExpire: autoExpire, memo: memo,
+                    shortcutName: shortcutName,
                     effectiveDay: effectiveDay)
                 let trimmedTag = tag.trimmingCharacters(
                     in: .whitespacesAndNewlines)
@@ -7562,7 +7563,7 @@ struct ContentView: View {
                 Label("繰り返し設定を編集", systemImage: "repeat")
             }
         }
-        if let shortcutName = card.definition.shortcutName {
+        if let shortcutName = card.effective.shortcutName {
             Button {
                 TaskShortcutLauncher.run(shortcutName)
             } label: {
@@ -10121,6 +10122,7 @@ extension URL: @retroactive Identifiable { public var id: String { absoluteStrin
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("7.36", ["タスクの期限まわりのよく使う組み合わせをプリセットで選べるようにし、今回分だけショートカットを設定できるようにしました。"]),
         ("7.35", ["日替わり処理で前日分の通知を消すかどうかを設定できるようにしました。"]),
         ("7.34", ["リマインダーの繰り返しをタスクと同じにして条件を付け、未完了通知の初期ルールを見直しました。初期未完了通知を登録し直し、未完了通知の順番を変えられるようにしました。"]),
         ("7.33", ["通知ルールにメモを付け、個別通知に使われる全体ルールが分かるようにしました。"]),
