@@ -280,15 +280,13 @@ struct CharacterFigureView: View {
 
     // MARK: - Characters
 
-    @ViewBuilder
-    private var figure: some View {
-        // Split in two so the type checker does not have to solve
-        // one switch with every character in it.
+    // AnyView erasure: with 81 characters the opaque type of one
+    // switch over every figure is too large for the type checker.
+    private var figure: AnyView {
         if Self.richSeriesIDs.contains(character) {
-            richFigure
-        } else {
-            legacyFigure
+            return richFigure
         }
+        return legacyFigure
     }
 
     private static let richSeriesIDs: Set<String> = [
@@ -303,134 +301,128 @@ struct CharacterFigureView: View {
         "pencil", "eraser", "crayon"
     ]
 
-    @ViewBuilder
-    private var richFigure: some View {
+    private var richFigure: AnyView {
         switch character {
         case "mouse", "cow", "tiger", "rabbit", "dragon", "snake",
              "horse", "sheep", "monkey", "rooster", "dog", "boar":
-            zodiacFigure
+            return zodiacFigure
         case "carrot", "daikon", "pumpkin", "corn", "broccoli", "eggplant",
              "shokupan", "croissant", "melonpan", "anpan", "koppepan", "donut":
-            foodFigure
+            return foodFigure
         case "goldfish", "octopus", "squid", "jellyfish", "whale", "whaleShark",
              "policeCar", "fireTruck", "bus", "taxi", "truck", "train":
-            seaVehicleFigure
+            return seaVehicleFigure
         default:
-            stationeryFlowerFigure
+            return stationeryFlowerFigure
         }
     }
 
-    @ViewBuilder
-    private var zodiacFigure: some View {
+    private var zodiacFigure: AnyView {
         switch character {
-        case "rabbit": rabbitRich
-        case "sheep": sheepRich
-        case "mouse": mouse
-        case "cow": cow
-        case "tiger": tiger
-        case "dragon": dragon
-        case "snake": snake
-        case "horse": horse
-        case "monkey": monkey
-        case "rooster": rooster
-        case "dog": dog
-        case "boar": boar
-        default: bear
+        case "rabbit": return AnyView(rabbitRich)
+        case "sheep": return AnyView(sheepRich)
+        case "mouse": return AnyView(mouse)
+        case "cow": return AnyView(cow)
+        case "tiger": return AnyView(tiger)
+        case "dragon": return AnyView(dragon)
+        case "snake": return AnyView(snake)
+        case "horse": return AnyView(horse)
+        case "monkey": return AnyView(monkey)
+        case "rooster": return AnyView(rooster)
+        case "dog": return AnyView(dog)
+        case "boar": return AnyView(boar)
+        default: return AnyView(bear)
         }
     }
 
-    @ViewBuilder
-    private var foodFigure: some View {
+    private var foodFigure: AnyView {
         switch character {
-        case "carrot": carrot
-        case "daikon": daikon
-        case "pumpkin": pumpkin
-        case "corn": corn
-        case "broccoli": broccoli
-        case "eggplant": eggplant
-        case "shokupan": shokupan
-        case "croissant": croissant
-        case "melonpan": melonpan
-        case "anpan": anpan
-        case "koppepan": koppepan
-        case "donut": donut
-        default: bear
+        case "carrot": return AnyView(carrot)
+        case "daikon": return AnyView(daikon)
+        case "pumpkin": return AnyView(pumpkin)
+        case "corn": return AnyView(corn)
+        case "broccoli": return AnyView(broccoli)
+        case "eggplant": return AnyView(eggplant)
+        case "shokupan": return AnyView(shokupan)
+        case "croissant": return AnyView(croissant)
+        case "melonpan": return AnyView(melonpan)
+        case "anpan": return AnyView(anpan)
+        case "koppepan": return AnyView(koppepan)
+        case "donut": return AnyView(donut)
+        default: return AnyView(bear)
         }
     }
 
-    @ViewBuilder
-    private var seaVehicleFigure: some View {
+    private var seaVehicleFigure: AnyView {
         switch character {
-        case "goldfish": goldfish
-        case "octopus": octopus
-        case "squid": squid
-        case "jellyfish": jellyfish
-        case "whale": whale
-        case "whaleShark": whaleShark
-        case "policeCar": policeCar
-        case "fireTruck": fireTruck
-        case "bus": bus
-        case "taxi": taxi
-        case "truck": truck
-        case "train": train
-        default: bear
+        case "goldfish": return AnyView(goldfish)
+        case "octopus": return AnyView(octopus)
+        case "squid": return AnyView(squid)
+        case "jellyfish": return AnyView(jellyfish)
+        case "whale": return AnyView(whale)
+        case "whaleShark": return AnyView(whaleShark)
+        case "policeCar": return AnyView(policeCar)
+        case "fireTruck": return AnyView(fireTruck)
+        case "bus": return AnyView(bus)
+        case "taxi": return AnyView(taxi)
+        case "truck": return AnyView(truck)
+        case "train": return AnyView(train)
+        default: return AnyView(bear)
         }
     }
 
-    @ViewBuilder
-    private var stationeryFlowerFigure: some View {
+    private var stationeryFlowerFigure: AnyView {
         switch character {
-        case "sakura": sakuraRich
-        case "sunflower": sunflowerRich
-        case "tulip": tulipRich
-        case "dandelion": dandelionRich
-        case "hydrangea": hydrangeaRich
-        case "cosmos": cosmosRich
-        case "pencil": pencilRich
-        case "eraser": eraserRich
-        case "crayon": crayonRich
-        case "scissors": scissors
-        case "glue": glue
-        case "ruler": ruler
-        default: bear
+        case "sakura": return AnyView(sakuraRich)
+        case "sunflower": return AnyView(sunflowerRich)
+        case "tulip": return AnyView(tulipRich)
+        case "dandelion": return AnyView(dandelionRich)
+        case "hydrangea": return AnyView(hydrangeaRich)
+        case "cosmos": return AnyView(cosmosRich)
+        case "pencil": return AnyView(pencilRich)
+        case "eraser": return AnyView(eraserRich)
+        case "crayon": return AnyView(crayonRich)
+        case "scissors": return AnyView(scissors)
+        case "glue": return AnyView(glue)
+        case "ruler": return AnyView(ruler)
+        default: return AnyView(bear)
         }
     }
-    @ViewBuilder
-    private var legacyFigure: some View {
+    private var legacyFigure: AnyView {
         switch character {
-        case "cat": cat
-        case "penguin": penguin
-        case "bird": bird
-        case "panda": panda
-        case "hamster": hamster
-        case "frog": frog
-        case "lavender": lavender
-        case "strawberry": strawberry
+        case "cat": return AnyView(cat)
+        case "penguin": return AnyView(penguin)
+        case "bird": return AnyView(bird)
+        case "panda": return AnyView(panda)
+        case "hamster": return AnyView(hamster)
+        case "frog": return AnyView(frog)
+        case "lavender": return AnyView(lavender)
+        case "strawberry": return AnyView(strawberry)
         case "apple": fruit(body: Color(red: 0.94, green: 0.36, blue: 0.34))
         case "mikan": fruit(body: Color(red: 0.99, green: 0.66, blue: 0.28), dots: true)
-        case "peach": peach
-        case "grapes": grapes
-        case "watermelon": watermelon
-        case "cherry": cherry
-        case "lemon": lemon
-        case "star": star
-        case "moon": moon
-        case "sun": sun
-        case "cloud": cloud
-        case "snowman": snowman
-        case "raindrop": raindrop
-        case "rainbow": rainbow
-        case "snowflake": snowflake
-        case "notebook": notebook
-        case "book": book
-        case "pencilCase": pencilCase
-        case "mushroom": mushroom
-        case "acorn": acorn
-        case "leaf": leaf
-        case "stone": stone
-        case "pinecone": pinecone
-        case "shell": shell
-        default: bear
+        case "peach": return AnyView(peach)
+        case "grapes": return AnyView(grapes)
+        case "watermelon": return AnyView(watermelon)
+        case "cherry": return AnyView(cherry)
+        case "lemon": return AnyView(lemon)
+        case "star": return AnyView(star)
+        case "moon": return AnyView(moon)
+        case "sun": return AnyView(sun)
+        case "cloud": return AnyView(cloud)
+        case "snowman": return AnyView(snowman)
+        case "raindrop": return AnyView(raindrop)
+        case "rainbow": return AnyView(rainbow)
+        case "snowflake": return AnyView(snowflake)
+        case "notebook": return AnyView(notebook)
+        case "book": return AnyView(book)
+        case "pencilCase": return AnyView(pencilCase)
+        case "mushroom": return AnyView(mushroom)
+        case "acorn": return AnyView(acorn)
+        case "leaf": return AnyView(leaf)
+        case "stone": return AnyView(stone)
+        case "pinecone": return AnyView(pinecone)
+        case "shell": return AnyView(shell)
+        default: return AnyView(bear)
         }
     }
     // Animals
