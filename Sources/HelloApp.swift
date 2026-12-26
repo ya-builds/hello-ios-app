@@ -164,6 +164,7 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
                     let store = TaskStore()
                     return store.occurrences.first {
                         $0.definitionID == definitionID
+                            && !$0.manuallyCreated
                             && Calendar.current.startOfDay(for: $0.scheduledDay) == scheduledDay
                             && $0.status == .pending
                     }?.id

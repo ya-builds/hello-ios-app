@@ -1833,25 +1833,48 @@ struct RemainingDynamicIslandPieces {
         overdueColor ?? Color(hex: state.accentHex)
     }
 
-    /// Character in the camera row's left region and the
-    /// count in its right region, which are otherwise empty:
-    /// the rows below keep their full height budget, so
-    /// three rows plus the Pomodoro button still fit. The
-    /// count sits on the right because the left region is
-    /// too narrow for character and count side by side (the
-    /// count was dropped on device). The count is always
+    /// Character and count in the camera row's left region,
+    /// which is otherwise empty: the rows below keep their
+    /// full height budget, so three rows plus the Pomodoro
+    /// button still fit. Both are deliberately smaller than
+    /// the earlier 32pt character plus subheadline count,
+    /// which did not fit side by side on device (the count
+    /// was dropped, and at the right it clipped). The count
+    /// font also shrinks as the numbers grow, and the text
+    /// is fixed horizontally so SwiftUI does not truncate it
+    /// before the system region does. The count is always
     /// near/total, whatever the pattern setting says, and
     /// stays hidden while the lock display hides content.
-    /// Character off or size なし leaves the left empty.
-    @ViewBuilder
+    /// Character off or size なし leaves the count alone.
+    private var expandedCountFontSize: CGFloat {
+        let text = state.expandedCountText
+        // Digits and the slash are about 0.6em wide; 件 is 1em.
+        let units = text.reduce(CGFloat(0)) { total, character in
+            total + (character == "件" ? 1 : 0.62)
+        }
+        return min(13, max(9, 42 / max(units, 1)))
+    }
+
     var expandedLeading: some View {
-        if state.showsCharacter,
-           state.lockCharacterSize != .none {
-            WidgetCharacterFace(
-                characterID: state.characterID,
-                sleeping: state.remainingCount == 0,
-                size: 32,
-                accent: Color(hex: state.accentHex))
+        HStack(spacing: 2) {
+            if state.showsCharacter,
+               state.lockCharacterSize != .none {
+                WidgetCharacterFace(
+                    characterID: state.characterID,
+                    sleeping: state.remainingCount == 0,
+                    size: 20,
+                    accent: Color(hex: state.accentHex))
+            }
+            if state.appLockDisplay != .hide {
+                Text(state.expandedCountText)
+                    .font(.system(size: expandedCountFontSize,
+                                  weight: .bold)
+                        .monospacedDigit())
+                    .foregroundStyle(overdueColor ?? .white)
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+                    .layoutPriority(1)
+            }
         }
     }
 
@@ -1862,10 +1885,7 @@ struct RemainingDynamicIslandPieces {
         if state.appLockDisplay == .hide {
             Image(systemName: "lock.fill")
         } else {
-            Text(state.expandedCountText)
-                .font(.subheadline.monospacedDigit().weight(.bold))
-                .foregroundStyle(overdueColor ?? .white)
-                .lineLimit(1)
+            EmptyView()
         }
     }
 

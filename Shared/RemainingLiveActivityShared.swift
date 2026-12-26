@@ -583,6 +583,28 @@ actor RemainingLiveActivityManager {
             }
             return
         }
+        // An activity the system already ended (eight-hour
+        // limit) still appears in `activities` and can still
+        // be on the Lock Screen, but it is gone from the
+        // Dynamic Island and ignores updates. That is the
+        // "Lock Screen shows it, Dynamic Island does not"
+        // state: clear the ended activity and fall through
+        // to requesting a fresh one below, instead of
+        // updating the ended one forever.
+        let liveActivities = activities.filter {
+            LiveActivityDynamicIslandPriority.isLive($0)
+        }
+        for ended in activities where !liveActivities.contains(
+            where: { $0.id == ended.id }) {
+            await ended.end(
+                ActivityContent(state: ended.content.state, staleDate: nil),
+                dismissalPolicy: .immediate
+            )
+        }
+        if liveActivities.isEmpty, !activities.isEmpty {
+            lastAppliedRelevanceScore = nil
+            LiveActivityLastAppliedContent.remaining = nil
+        }
         let context = displayContext ?? .fromSnapshot()
         let settings = PomodoroStore.loadSettings()
         let normalizedTasks = Array(
@@ -663,15 +685,22 @@ actor RemainingLiveActivityManager {
             staleDate: staleDate,
             relevanceScore: relevanceScore
         )
-        if let activity = activities.first {
-            for duplicate in activities.dropFirst() {
+        if let activity = liveActivities.first {
+            for duplicate in liveActivities.dropFirst() {
                 await duplicate.end(
                     ActivityContent(state: duplicate.content.state, staleDate: nil),
                     dismissalPolicy: .immediate
                 )
             }
+            // A stale activity, or one whose stale date has
+            // moved, is updated even when the content itself
+            // is unchanged; otherwise it stays stale and can
+            // drop out of the Dynamic Island while remaining
+            // on the Lock Screen.
             guard activity.content.state != content
-                    || lastAppliedRelevanceScore != relevanceScore else {
+                    || lastAppliedRelevanceScore != relevanceScore
+                    || activity.activityState == .stale
+                    || activity.content.staleDate != staleDate else {
                 return
             }
             await activity.update(activityContent)

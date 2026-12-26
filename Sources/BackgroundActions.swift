@@ -1239,10 +1239,19 @@ enum BackgroundHomeUpdater {
                         startTimeText: effective.hasStartTime
                             ? effective.timeText : nil))
                 }
+                // Scheduled repeat occurrences only: a one-off
+                // task and a manually created occurrence are
+                // real occurrences already added above, and a
+                // manual occurrence does not stand in for the
+                // scheduled one (with skipping while pending
+                // off, both appear; with it on, the pending
+                // manual occurrence blocks the scheduled one).
                 for definition in taskStore.definitions where definition.generatesOccurrences
+                    && definition.repeatKind != .once
                     && TaskStore.isScheduled(definition, on: logicalDay) {
                     let existing = taskStore.occurrences.first {
                         $0.definitionID == definition.id
+                            && !$0.manuallyCreated
                             && calendar.startOfDay(for: $0.scheduledDay) == logicalDay
                     }
                     if let existing {

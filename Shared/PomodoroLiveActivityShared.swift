@@ -171,6 +171,23 @@ struct PomodoroLiveActivityDisplayContext: Equatable {
 /// presentation. The content choices (task name, character, time
 /// only, ...) are separate settings and are not changed here.
 enum LiveActivityDynamicIslandPriority {
+    /// Whether an activity can still be updated and shown in
+    /// the Dynamic Island. The system ends a Live Activity
+    /// after eight hours and immediately removes it from the
+    /// Dynamic Island, while it can remain on the Lock Screen
+    /// for up to four more hours. An ended or dismissed
+    /// activity ignores updates, so managers must not treat
+    /// its mere presence in `activities` as a live display:
+    /// they end it for good and request a fresh one instead.
+    /// A stale activity is still live; updating it with a new
+    /// stale date brings it back.
+    static func isLive<Attributes: ActivityAttributes>(
+        _ activity: Activity<Attributes>
+    ) -> Bool {
+        activity.activityState == .active
+            || activity.activityState == .stale
+    }
+
     private enum Kind {
         case pomodoro
         case startedEntry
@@ -241,7 +258,8 @@ enum LiveActivityDynamicIslandPriority {
     /// to be updated last. Callers must hold `LiveActivitySyncGate`.
     static func refreshAllWhileLocked() async {
         let mode = PomodoroStore.loadSettings().dynamicIslandPriorityMode
-        for activity in Activity<PomodoroLiveActivityAttributes>.activities {
+        for activity in Activity<PomodoroLiveActivityAttributes>.activities
+            where isLive(activity) {
             let state = LiveActivityLastAppliedContent.pomodoro
                 ?? activity.content.state
             PomodoroDiagnostic.recordIfChanged(
@@ -260,6 +278,7 @@ enum LiveActivityDynamicIslandPriority {
             ))
         }
         let started = Activity<StartedEntryLiveActivityAttributes>.activities
+            .filter { isLive($0) }
             .sorted {
                 if $0.content.state.startedAt != $1.content.state.startedAt {
                     return $0.content.state.startedAt > $1.content.state.startedAt
@@ -275,7 +294,8 @@ enum LiveActivityDynamicIslandPriority {
                 relevanceScore: startedScore(mode: mode, rank: rank)
             ))
         }
-        for activity in Activity<RemainingLiveActivityAttributes>.activities {
+        for activity in Activity<RemainingLiveActivityAttributes>.activities
+            where isLive(activity) {
             await activity.update(ActivityContent(
                 state: LiveActivityLastAppliedContent.remaining
                     ?? activity.content.state,
@@ -457,6 +477,27 @@ actor PomodoroLiveActivityManager {
             return
         }
 
+        // An activity the system already ended (eight-hour
+        // limit) still appears in `activities` and can still
+        // be on the Lock Screen, but it is gone from the
+        // Dynamic Island and ignores updates. Clear it and
+        // fall through to requesting a fresh one below.
+        let liveActivities = activities.filter {
+            LiveActivityDynamicIslandPriority.isLive($0)
+        }
+        for ended in activities where !liveActivities.contains(
+            where: { $0.id == ended.id }) {
+            await ended.end(
+                ActivityContent(state: ended.content.state, staleDate: nil),
+                dismissalPolicy: .immediate
+            )
+        }
+        if liveActivities.isEmpty, !activities.isEmpty {
+            lastAppliedContent = nil
+            lastAppliedRelevanceScore = nil
+            LiveActivityLastAppliedContent.pomodoro = nil
+        }
+
         let context = displayContext ?? .fromSnapshot()
         let content = PomodoroLiveActivityAttributes.ContentState(
             phaseRaw: state.phase.rawValue,
@@ -494,9 +535,9 @@ actor PomodoroLiveActivityManager {
             relevanceScore: relevanceScore
         )
 
-        if let activity = activities.first {
+        if let activity = liveActivities.first {
             // End duplicates defensively; Pomodoro has one session.
-            for duplicate in activities.dropFirst() {
+            for duplicate in liveActivities.dropFirst() {
                 await duplicate.end(
                     ActivityContent(state: duplicate.content.state, staleDate: nil),
                     dismissalPolicy: .immediate
@@ -505,7 +546,9 @@ actor PomodoroLiveActivityManager {
             guard lastAppliedEnabled != true
                     || lastAppliedContent != content
                     || lastAppliedRelevanceScore != relevanceScore
-                    || activity.content.state != content else {
+                    || activity.content.state != content
+                    || activity.activityState == .stale
+                    || activity.content.staleDate != staleDate else {
                 if isOperationSource {
                     PomodoroDiagnostic.record(
                         "同期見送り \(source) 内容が同じため"

@@ -2110,6 +2110,8 @@ struct ContentView: View {
     @State private var pastedLinkMessage: String?
     @State private var editingTaskDefinition: TaskDefinition?
     @State private var editingTaskOccurrence: TaskCardData?
+    /// Repeat whose 「タスクを作成」 creation screen is open.
+    @State private var creatingTaskDefinition: TaskDefinition?
     /// Task whose settings are being saved as a template (name alert).
     @State private var templateSaveDefinition: TaskDefinition?
     @State private var templateSaveName = ""
@@ -2442,13 +2444,6 @@ struct ContentView: View {
         }
     }
 
-    /// Every future task, whatever tag is selected. Shown in
-    /// the future-task list opened from the bottom row, not
-    /// folded into the main list any more.
-    private var futureTaskDefinitions: [TaskDefinition] {
-        taskStore.futureDefinitions()
-    }
-
     private enum VisibleEntry: Identifiable {
         case site(LinkItem)
         case task(TaskCardData)
@@ -2734,8 +2729,16 @@ struct ContentView: View {
                 if frames != cardFrames { cardFrames = frames }
             }
             .safeAreaInset(edge: .bottom) {
-                searchRow
-                    .background(.regularMaterial)
+                // The update result, completion toast and undo
+                // bar sit directly above the search row, in the
+                // same bottom inset, so they never cover the
+                // search bar or its icons and follow it above
+                // the keyboard while searching.
+                VStack(spacing: 0) {
+                    bottomOverlay
+                    searchRow
+                        .background(.regularMaterial)
+                }
             }
             .transaction(value: characterDisplayModeRaw) { transaction in
                 transaction.animation = nil
@@ -2971,7 +2974,6 @@ struct ContentView: View {
             .onChange(of: browserSession.checkingIDs) { oldIDs, newIDs in
                 handleCheckingFinished(removed: oldIDs.subtracting(newIDs))
             }
-            .overlay(alignment: .bottom) { bottomOverlay }
             .toolbar { mainToolbar }
         }
     }
@@ -3131,6 +3133,10 @@ struct ContentView: View {
                 }
 
 
+    /// Notices shown directly above the search row: the
+    /// update result, the completion toast and the undo bar.
+    /// One placement for all three, inside the bottom safe
+    /// area inset with the search row.
     private var bottomOverlay: some View {
                 VStack(spacing: 8) {
                 if let checkResultText {
@@ -3151,10 +3157,15 @@ struct ContentView: View {
                         .background(.regularMaterial, in: Capsule())
                         .shadow(radius: 6)
                 }
-                undoBar
+                undoBar(bottomPadding: 0)
                 }
-                .padding(.bottom, pendingUndo == nil ? 12 : 0)
+                .padding(.bottom, hasBottomNotice ? 8 : 0)
                 }
+
+    private var hasBottomNotice: Bool {
+        checkResultText != nil || showingCompletionToast
+            || pendingUndo != nil
+    }
 
     private func presentations<V: View>(_ content: V) -> some View {
         alertPresentations(sheetPresentations(content))
@@ -3244,7 +3255,21 @@ struct ContentView: View {
                 saveTaskDefinition(updated)
             }, onDelete: {
                 deleteTaskDefinitionWithUndo(definition)
+            }, onCreateTask: { saved in
+                creatingTaskDefinition = saved
             })
+            .preferredColorScheme(appearanceColorScheme)
+        }
+        .sheet(item: $creatingTaskDefinition) { definition in
+            TaskManualCreationView(
+                definition: definition,
+                taskTags: taskCategories,
+                onCreate: { values in
+                    let result = createManualTask(
+                        definition: definition, values: values)
+                    message = result
+                    return result
+                })
             .preferredColorScheme(appearanceColorScheme)
         }
         .sheet(item: $editingTaskOccurrence) { card in
@@ -3292,10 +3317,9 @@ struct ContentView: View {
         .sheet(isPresented: $showingFutureTasks) {
             TaskDefinitionListView(
                 kind: .future,
-                definitions: futureTaskDefinitions,
                 futureCards: taskStore.futureOccurrenceCards(),
                 taskTags: taskCategories,
-                subtitle: { futureTaskScheduleText($0) },
+                subtitle: { _ in "" },
                 onSaveDefinition: { saveTaskDefinition($0) },
                 onDeleteDefinition: { deleteTaskDefinitionWithUndo($0) },
                 onSaveTemplate: { name, definition in
@@ -3306,6 +3330,9 @@ struct ContentView: View {
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
                         editingTaskOccurrence = card
                     }
+                },
+                onDeleteOccurrence: { card in
+                    deleteTaskOccurrenceWithUndo(card)
                 })
             .preferredColorScheme(appearanceColorScheme)
         }
@@ -3324,11 +3351,9 @@ struct ContentView: View {
                     taskStore.setDefinitionEnabled(definition, enabled)
                     refreshNotifications()
                 },
-                onCreateManually: { definition in
-                    let created = taskStore.createManualOccurrence(
-                        definitionID: definition.id)
-                    if created { refreshNotifications() }
-                    return created
+                onCreateTaskOccurrence: { definition, values in
+                    createManualTask(definition: definition,
+                                     values: values)
                 })
             .preferredColorScheme(appearanceColorScheme)
         }
@@ -4065,10 +4090,19 @@ struct ContentView: View {
                         estimateMinutes: effective.estimateMinutes,
                         startTimeText: effective.hasStartTime ? effective.timeText : nil))
                 }
+                // Scheduled repeat occurrences only: a one-off
+                // task and a manually created occurrence are
+                // real occurrences already added above, and a
+                // manual occurrence does not stand in for the
+                // scheduled one (with skipping while pending
+                // off, both appear; with it on, the pending
+                // manual occurrence blocks the scheduled one).
                 for definition in taskStore.definitions where definition.generatesOccurrences
+                    && definition.repeatKind != .once
                     && TaskStore.isScheduled(definition, on: logicalDay) {
                     let existing = taskStore.occurrences.first {
                         $0.definitionID == definition.id
+                            && !$0.manuallyCreated
                             && calendar.startOfDay(for: $0.scheduledDay) == logicalDay
                     }
                     if let existing {
@@ -4310,6 +4344,7 @@ struct ContentView: View {
                             for: Date(timeIntervalSince1970: epoch))
                         if let occurrence = taskStore.occurrences.first(where: {
                             $0.definitionID == definitionID
+                                && !$0.manuallyCreated
                                 && Calendar.current.startOfDay(for: $0.scheduledDay) == scheduledDay
                                 && (action.action.hasPrefix("undo")
                                     ? $0.status != .deleted
@@ -4819,6 +4854,33 @@ struct ContentView: View {
         updateBadge()
         saveTodayRecord()
         refreshNotifications(requestPermission: true)
+    }
+
+    /// 「タスクを作成」 from a repeat, shared by the repeating
+    /// list's long-press menu, the repeat editor opened from
+    /// that list, and the repeat editor opened from a task in
+    /// the normal list. Returns the message saying which list
+    /// the created task went into.
+    private func createManualTask(
+        definition: TaskDefinition,
+        values: TaskOccurrenceEditValues
+    ) -> String {
+        guard let created = taskStore.createManualOccurrence(
+            definitionID: definition.id, values: values) else {
+            return "「\(values.text)」を作れませんでした。"
+        }
+        let trimmedTag = values.tag.trimmingCharacters(
+            in: .whitespacesAndNewlines)
+        if !trimmedTag.isEmpty, !store.categories.contains(trimmedTag) {
+            store.addCategory(trimmedTag)
+            taskStore.setKind(.task, for: trimmedTag)
+        }
+        updateBadge()
+        refreshNotifications(requestPermission: true)
+        let logicalToday = DayBoundary.current.logicalDate(for: Date())
+        let destination = created.occurrence.effectiveDay > logicalToday
+            ? "未来のタスク一覧" : "通常の一覧"
+        return "「\(created.effective.text)」を\(destination)に作りました。"
     }
 
     private func openPendingRemainingListIfNeeded() {
@@ -6005,7 +6067,7 @@ struct ContentView: View {
         } message: {
             Text("Wi-Fi時のみ確認するサイトがあります。モバイル通信でどうしますか？")
         }
-        .overlay(alignment: .bottom) { undoBar }
+        .overlay(alignment: .bottom) { undoBar() }
     }
 
     private var characterSheet: some View {
@@ -7215,23 +7277,6 @@ struct ContentView: View {
         refreshNotifications()
     }
 
-    private func futureTaskScheduleText(_ definition: TaskDefinition) -> String {
-        var parts: [String] = []
-        if let day = taskStore.nextScheduledDay(for: definition) {
-            parts.append(day.formatted(.dateTime.year(.twoDigits).month(.twoDigits).day(.twoDigits)))
-        }
-        if definition.hasStartTimeValue {
-            parts.append(definition.timeText)
-        }
-        if let deadlineText = definition.deadlineText {
-            parts.append(deadlineText)
-        }
-        if let estimate = definition.estimateMinutes {
-            parts.append("目安\(estimate)分")
-        }
-        return parts.joined(separator: "・")
-    }
-
     private func repeatingTaskSubtitle(_ definition: TaskDefinition) -> String {
         var parts = [definition.summaryText]
         if !definition.tag.isEmpty { parts.append("#\(definition.tag)") }
@@ -7490,7 +7535,7 @@ struct ContentView: View {
     }
 
     @ViewBuilder
-    private var undoBar: some View {
+    private func undoBar(bottomPadding: CGFloat = 12) -> some View {
         if let pendingUndo {
             HStack(spacing: 16) {
                 Text(pendingUndo.message).lineLimit(1)
@@ -7503,7 +7548,7 @@ struct ContentView: View {
             .background(.regularMaterial, in: Capsule())
             .shadow(radius: 6)
             .padding(.horizontal)
-            .padding(.bottom, 12)
+            .padding(.bottom, bottomPadding)
         }
     }
 
@@ -9881,6 +9926,7 @@ extension URL: @retroactive Identifiable { public var id: String { absoluteStrin
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("7.27", ["Dynamic Islandの展開表示の件数をキャラクターの右に出し、表示が続かないことがある問題を直しました。", "未来のタスク一覧を独立したタスクだけにし、繰り返しから日付を選んでタスクを作れるようにしました。", "更新結果などの表示を検索バーの上に出すようにしました。"]),
         ("7.26", ["繰り返しタスクと未来のタスクの一覧を追加し、今回分の日付を変更できるようにしました。"]),
         ("7.25", ["Dynamic Islandの展開表示で、件数を右上に出すようにしました。"]),
         ("7.24", ["Dynamic Islandの展開表示の左上に、キャラクターと件数を出すようにしました。"]),

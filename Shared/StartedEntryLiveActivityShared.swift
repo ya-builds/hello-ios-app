@@ -651,9 +651,29 @@ actor StartedEntryLiveActivityManager {
             staleDate: content.estimateEndsAt,
             relevanceScore: relevanceScore)
 
-        if let activity = activities.first {
-            var changed = false
-            for duplicate in activities.dropFirst() {
+        // Ended activities (eight-hour limit) ignore updates
+        // and are gone from the Dynamic Island while possibly
+        // remaining on the Lock Screen; clear them and request
+        // a fresh one below instead of updating them forever.
+        let liveActivities = activities.filter {
+            LiveActivityDynamicIslandPriority.isLive($0)
+        }
+        var endedChanged = false
+        for ended in activities where !liveActivities.contains(
+            where: { $0.id == ended.id }) {
+            await ended.end(
+                ActivityContent(state: ended.content.state,
+                                staleDate: nil),
+                dismissalPolicy: .immediate)
+            endedChanged = true
+        }
+        if liveActivities.isEmpty, endedChanged {
+            lastAppliedRelevanceScore = nil
+            LiveActivityLastAppliedContent.startedByEntryID = [:]
+        }
+        if let activity = liveActivities.first {
+            var changed = endedChanged
+            for duplicate in liveActivities.dropFirst() {
                 await duplicate.end(
                     ActivityContent(state: duplicate.content.state,
                                     staleDate: nil),
@@ -662,6 +682,8 @@ actor StartedEntryLiveActivityManager {
             }
             guard activity.content.state != content
                     || lastAppliedRelevanceScore != relevanceScore
+                    || activity.activityState == .stale
+                    || activity.content.staleDate != content.estimateEndsAt
             else {
                 if changed {
                     await LiveActivityDynamicIslandPriority
@@ -681,7 +703,7 @@ actor StartedEntryLiveActivityManager {
             lastAppliedRelevanceScore = nil
             await LiveActivityDynamicIslandPriority
                 .refreshAllWhileLocked()
-            return false
+            return endedChanged
         }
         do {
             let activity = try Activity.request(

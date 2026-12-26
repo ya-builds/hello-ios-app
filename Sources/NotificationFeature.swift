@@ -1473,7 +1473,12 @@ final class RemainingNotificationStore: ObservableObject {
             // occurrence's effective tag, so the assumed-future
             // pass below does not invent a second chain for a
             // day whose real occurrence follows another tag.
-            existingKeys.insert("\(card.definition.id.uuidString)|\(scheduledDay.timeIntervalSince1970)")
+            // A manually created occurrence is a separate task
+            // and does not suppress the scheduled occurrence's
+            // chain for the same day.
+            if !card.occurrence.manuallyCreated {
+                existingKeys.insert("\(card.definition.id.uuidString)|\(scheduledDay.timeIntervalSince1970)")
+            }
             guard covers(card.effective.tag) else { continue }
             // No start time and not started: no start notification.
             // Once started, completion checks still apply.
@@ -1506,10 +1511,16 @@ final class RemainingNotificationStore: ObservableObject {
             let effectiveDay = occurrence.effectiveDay
             guard effectiveDay > logicalToday else { continue }
             let key = "\(definition.id.uuidString)|\(scheduledDay.timeIntervalSince1970)"
-            guard !existingKeys.contains(key) else { continue }
+            guard occurrence.manuallyCreated
+                    || !existingKeys.contains(key) else { continue }
             // Recorded even when this rule does not cover the
             // occurrence's effective tag (see the card pass).
-            existingKeys.insert(key)
+            // Manual occurrences do not record the key, so the
+            // scheduled occurrence for the same day still gets
+            // its own assumed chain below.
+            if !occurrence.manuallyCreated {
+                existingKeys.insert(key)
+            }
             guard covers(effective.tag) else { continue }
             guard effective.hasStartTime
                     || occurrence.startedAt != nil else { continue }
