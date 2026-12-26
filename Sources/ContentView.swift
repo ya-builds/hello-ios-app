@@ -308,7 +308,7 @@ enum CheckValidatorStore {
         if let lastModified = validator?.lastModified {
             request.setValue(lastModified, forHTTPHeaderField: "If-Modified-Since")
         }
-        guard let (_, response) = try? await URLSession.shared.data(for: request) else { return nil }
+        guard let (_, response) = try? await BrowserCookieSession.data(for: request) else { return nil }
         return response as? HTTPURLResponse
     }
 
@@ -3386,7 +3386,7 @@ struct ContentView: View {
                 estimateMinutes, deadlineKind, deadlineHour,
                 deadlineMinute, autoExpire, memo, shortcutName,
                 effectiveDay in
-                taskStore.applyOccurrenceEdit(
+                let savedCard = taskStore.applyOccurrenceEdit(
                     cardID: card.id, text: text, tag: tag,
                     hasStartTime: hasStartTime, hour: hour, minute: minute,
                     estimateMinutes: estimateMinutes,
@@ -3404,6 +3404,7 @@ struct ContentView: View {
                     taskStore.setKind(.task, for: trimmedTag)
                 }
                 refreshNotifications()
+                return savedCard
             }, onResetOverrides: { card in
                 taskStore.clearOccurrenceOverrides(cardID: card.id)
                 refreshNotifications()
@@ -3420,6 +3421,10 @@ struct ContentView: View {
                 onDeleteDefinition: { deleteTaskDefinitionWithUndo($0) },
                 onSaveTemplate: { name, definition in
                     taskStore.saveTemplate(from: definition, name: name)
+                },
+                onCreateTaskOccurrence: { definition, values in
+                    createManualTask(definition: definition,
+                                     values: values)
                 },
                 onEditOccurrence: { card, navigationItems in
                     returnToFutureTasks = true
@@ -6173,7 +6178,12 @@ struct ContentView: View {
                 NovelDomainSheetItem(domain: $0) } },
             set: { novelEditingDomain = $0?.domain }
         )) { item in
-            NovelDomainSettingsView(domain: item.domain)
+            NovelDomainSettingsView(
+                domain: item.domain,
+                registeredSites: store.items.filter {
+                    $0.url?.host?.lowercased()
+                        == item.domain.lowercased()
+                })
         }
         .fileImporter(isPresented: presentedBinding($showingImporter, fromSettings: true), allowedContentTypes: [.json]) { result in
             importFile(result)
@@ -9105,7 +9115,7 @@ struct ContentView: View {
             var request = URLRequest(url: url, timeoutInterval: TimeInterval(TimeoutSettingsStore.parameters(for: .screen).updateCheckSeconds))
             request.httpMethod = "HEAD"
             do {
-                let (_, response) = try await URLSession.shared.data(for: request)
+                let (_, response) = try await BrowserCookieSession.data(for: request)
                 if let http = response as? HTTPURLResponse {
                     store.setLinkBroken(item.id, broken: http.statusCode >= 400 && http.statusCode != 401 && http.statusCode != 403 && http.statusCode != 405)
                 }
@@ -10169,6 +10179,7 @@ extension URL: @retroactive Identifiable { public var id: String { absoluteStrin
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("7.38", ["小説ドメイン設定から登録済みサイトを開いて、ログインや確認画面を進められるようにしました。更新確認でも同じCookieを使うようにし、タスク編集の前後切り替えと未来一覧からのタスク作成を直しました。"]),
         ("7.37", ["タスク編集画面で前後のタスクへ切り替えられるようにし、未来のタスク一覧に日付の区切りを付けました。繰り返し設定のタイトルをそろえ、作成予定の日数の初期値を7日にしました。"]),
         ("7.36", ["タスクの期限まわりのよく使う組み合わせをプリセットで選べるようにし、今回分だけショートカットを設定できるようにしました。"]),
         ("7.35", ["日替わり処理で前日分の通知を消すかどうかを設定できるようにしました。"]),

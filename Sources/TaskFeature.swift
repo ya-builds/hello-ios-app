@@ -3632,6 +3632,10 @@ final class TaskStore: ObservableObject {
     /// the definition value clears its override, so the occurrence
     /// follows later definition edits again; only differing items
     /// are stored as overrides.
+    /// Applies one occurrence edit and returns the saved card,
+    /// so an editor moving between tasks can show the saved
+    /// values when it comes back instead of its opening copy.
+    @discardableResult
     func applyOccurrenceEdit(cardID: UUID, text: String, tag: String,
                              hasStartTime: Bool, hour: Int, minute: Int,
                              estimateMinutes: Int?,
@@ -3639,11 +3643,12 @@ final class TaskStore: ObservableObject {
                              deadlineHour: Int?, deadlineMinute: Int?,
                              autoExpire: Bool, memo: String,
                              shortcutName: String,
-                             effectiveDay: Date? = nil) {
+                             effectiveDay: Date? = nil)
+        -> TaskCardData? {
         guard let index = occurrences.firstIndex(where: { $0.id == cardID }),
               let definition = definitions.first(where: {
                   $0.id == occurrences[index].definitionID
-              }) else { return }
+              }) else { return nil }
         var occurrence = occurrences[index]
 
         let trimmedText = text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -3777,6 +3782,11 @@ final class TaskStore: ObservableObject {
 
         occurrences[index] = occurrence
         save()
+        let savedDefinition = definitions.first(where: {
+            $0.id == occurrence.definitionID
+        }) ?? definition
+        return TaskCardData(
+            occurrence: occurrence, definition: savedDefinition)
     }
 
     /// 「繰り返し設定に戻す」: drops every override of one
@@ -5600,7 +5610,7 @@ struct TaskOccurrenceEditView: View {
 /// opened, so filtering or sorting changes behind the sheet
 /// do not change where previous/next goes.
 struct TaskOccurrenceNavigationView: View {
-    let items: [TaskEditNavigationItem]
+    @State private var items: [TaskEditNavigationItem]
     let navigationEnabled: Bool
     var taskTags: [String] = []
     let onSaveMemo: (TaskCardData, String) -> Void
@@ -5609,7 +5619,7 @@ struct TaskOccurrenceNavigationView: View {
     let onEditDefinition: (TaskCardData) -> Void
     var onSaveEdit: ((TaskCardData, String, String, Bool, Int, Int,
                       Int?, TaskDeadlineKind, Int?, Int?, Bool,
-                      String, String, Date) -> Void)? = nil
+                      String, String, Date) -> TaskCardData?)? = nil
     var onResetOverrides: ((TaskCardData) -> Void)? = nil
 
     @State private var index: Int
@@ -5624,9 +5634,9 @@ struct TaskOccurrenceNavigationView: View {
          onEditDefinition: @escaping (TaskCardData) -> Void,
          onSaveEdit: ((TaskCardData, String, String, Bool, Int, Int,
                        Int?, TaskDeadlineKind, Int?, Int?, Bool,
-                       String, String, Date) -> Void)? = nil,
+                       String, String, Date) -> TaskCardData?)? = nil,
          onResetOverrides: ((TaskCardData) -> Void)? = nil) {
-        self.items = items
+        _items = State(initialValue: items)
         self.navigationEnabled = navigationEnabled
         self.taskTags = taskTags
         self.onSaveMemo = onSaveMemo
@@ -5673,11 +5683,21 @@ struct TaskOccurrenceNavigationView: View {
                               estimateMinutes, deadlineKind,
                               deadlineHour, deadlineMinute, autoExpire,
                               memo, shortcutName, effectiveDay in
-                    onSaveEdit?(
+                    if let saved = onSaveEdit?(
                         card, text, tag, hasStartTime, hour, minute,
                         estimateMinutes, deadlineKind, deadlineHour,
                         deadlineMinute, autoExpire, memo,
-                        shortcutName, effectiveDay)
+                        shortcutName, effectiveDay),
+                       let savedIndex = items.firstIndex(where: {
+                           if case .card(let itemCard) = $0 {
+                               return itemCard.id == saved.id
+                           }
+                           return false
+                       }) {
+                        // Coming back to this task must show the
+                        // saved values, not the opening snapshot.
+                        items[savedIndex] = .card(saved)
+                    }
                 },
                 onResetOverrides: onResetOverrides.map { reset in
                     { reset(card) }
@@ -5918,9 +5938,9 @@ struct TaskDefinitionListView: View {
                     initialTag: definition.tag,
                     onSave: { updated in onSaveDefinition(updated) },
                     onDelete: { onDeleteDefinition(definition) },
-                    onCreateTask: kind == .repeating
-                        ? { saved in creatingDefinition = saved }
-                        : nil)
+                    onCreateTask: onCreateTaskOccurrence == nil
+                        ? nil
+                        : { saved in creatingDefinition = saved })
             }
             .sheet(item: $creatingDefinition) { definition in
                 TaskManualCreationView(

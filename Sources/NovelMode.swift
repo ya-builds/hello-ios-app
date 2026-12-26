@@ -1,4 +1,5 @@
 import SwiftUI
+import WebKit
 
 // MARK: - Novel mode models
 
@@ -529,7 +530,7 @@ final class NovelStore: ObservableObject {
             var request = URLRequest(url: candidate)
             request.httpMethod = "HEAD"
             request.timeoutInterval = timeout
-            if let (_, response) = try? await URLSession.shared.data(for: request),
+            if let (_, response) = try? await BrowserCookieSession.data(for: request),
                let http = response as? HTTPURLResponse {
                 if (200..<400).contains(http.statusCode) {
                     exists = true
@@ -541,7 +542,7 @@ final class NovelStore: ObservableObject {
             var request = URLRequest(url: currentURL)
             request.cachePolicy = .reloadRevalidatingCacheData
             request.timeoutInterval = timeout
-            if let (data, _) = try? await URLSession.shared.data(for: request) {
+            if let (data, _) = try? await BrowserCookieSession.data(for: request) {
                 let html = String(decoding: data, as: UTF8.self)
                 exists = NovelLinkDetector.nextURL(fromHTML: html, currentURL: currentURL, store: self) != nil
             }
@@ -1078,7 +1079,7 @@ final class NovelBrowserController: ObservableObject {
         request.cachePolicy = .returnCacheDataElseLoad
         request.timeoutInterval = TimeInterval(TimeoutSettingsStore.parameters(for: .screen).nextEpisodeSeconds)
         do {
-            let (data, _) = try await URLSession.shared.data(for: request)
+            let (data, _) = try await BrowserCookieSession.data(for: request)
             let html = String(decoding: data, as: UTF8.self)
             let episodes = NovelLinkDetector.episodeURLs(fromHTML: html, contentsURL: contentsURL)
             guard !episodes.isEmpty else {
@@ -1136,7 +1137,7 @@ final class NovelBrowserController: ObservableObject {
         request.cachePolicy = .returnCacheDataElseLoad
         request.timeoutInterval = TimeInterval(TimeoutSettingsStore.parameters(for: .screen).nextEpisodeSeconds)
         do {
-            let (data, _) = try await URLSession.shared.data(for: request)
+            let (data, _) = try await BrowserCookieSession.data(for: request)
             let html = String(decoding: data, as: UTF8.self)
             let episodes = NovelLinkDetector.episodeURLs(fromHTML: html, contentsURL: contentsURL)
             guard !episodes.isEmpty else {
@@ -2069,7 +2070,7 @@ final class NovelPrefetchCoordinator: ObservableObject {
             if let lastModified = validators.lastModified {
                 request.setValue(lastModified, forHTTPHeaderField: "If-Modified-Since")
             }
-            if let (_, response) = try? await URLSession.shared.data(for: request),
+            if let (_, response) = try? await BrowserCookieSession.data(for: request),
                (response as? HTTPURLResponse)?.statusCode == 304,
                let html = PageArchiveStore.savedHTML(itemID: item.id, pageURL: url) {
                 return PageSaver.LoadedPage(
@@ -2210,6 +2211,10 @@ struct NovelDomainSettingsView: View {
     @Environment(\.dismiss) private var dismiss
     @ObservedObject private var store = NovelStore.shared
     let domain: String
+    /// Registered sites on this exact host, in list order.
+    /// Empty means no confirmation button is shown.
+    var registeredSites: [LinkItem] = []
+    @State private var confirmationSite: LinkItem?
 
     private var settings: NovelDomainSettings {
         store.domainSettings(forHost: domain)
@@ -2218,6 +2223,35 @@ struct NovelDomainSettingsView: View {
     var body: some View {
         NavigationStack {
             Form {
+                if !registeredSites.isEmpty {
+                    Section {
+                        ForEach(registeredSites) { site in
+                            Button {
+                                confirmationSite = site
+                            } label: {
+                                HStack(spacing: 8) {
+                                    Text(site.title)
+                                        .lineLimit(1)
+                                        .truncationMode(.tail)
+                                    Spacer(minLength: 8)
+                                    Text("開く")
+                                        .foregroundStyle(.secondary)
+                                    Image(systemName: "chevron.right")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel(
+                                "\(site.title)を開いてログインや確認をする")
+                        }
+                    } header: {
+                        Text("ログイン・確認")
+                    } footer: {
+                        Text("登録済みサイトを開いて、ログインや確認画面を進められます。Cookieはアプリのブラウザに保存され、更新確認や先取りでも使われます。ここで開いただけでは保存ページや続き位置は変わらず、閉じても自動更新しません。")
+                    }
+                }
                 Section("取得") {
                     Picker("同時アクセス最大数", selection: binding(\.maxConcurrent)) {
                         Text("1").tag(1)
@@ -2275,6 +2309,9 @@ struct NovelDomainSettingsView: View {
                     Button("完了") { dismiss() }
                 }
             }
+            .sheet(item: $confirmationSite) { site in
+                NovelDomainConfirmationView(item: site)
+            }
         }
     }
 
@@ -2290,4 +2327,170 @@ struct NovelDomainSettingsView: View {
             }
         )
     }
+}
+
+/// Confirmation-only browser opened from novel domain
+/// settings. It shares the in-app browser's cookie store so a
+/// login or confirmation the user completes here is kept, but
+/// it deliberately has no saved-page, progress or checked
+/// handling: opening it changes none of those, and closing it
+/// starts no update.
+struct NovelDomainConfirmationView: View {
+    @Environment(\.dismiss) private var dismiss
+    let item: LinkItem
+    @StateObject private var controller =
+        NovelDomainConfirmationController()
+
+    var body: some View {
+        NavigationStack {
+            NovelDomainConfirmationWebView(
+                controller: controller,
+                initialURL: item.url)
+            .navigationTitle(item.title)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("閉じる") { dismiss() }
+                }
+                ToolbarItemGroup(placement: .bottomBar) {
+                    Button {
+                        controller.goBack()
+                    } label: {
+                        Image(systemName: "chevron.left")
+                    }
+                    .disabled(!controller.canGoBack)
+                    .accessibilityLabel("戻る")
+                    Button {
+                        controller.goForward()
+                    } label: {
+                        Image(systemName: "chevron.right")
+                    }
+                    .disabled(!controller.canGoForward)
+                    .accessibilityLabel("進む")
+                    Spacer()
+                    if controller.isLoading {
+                        ProgressView()
+                    }
+                    Button {
+                        controller.reload()
+                    } label: {
+                        Image(systemName: "arrow.clockwise")
+                    }
+                    .accessibilityLabel("再読み込み")
+                }
+            }
+        }
+    }
+}
+
+@MainActor
+private final class NovelDomainConfirmationController:
+    NSObject, ObservableObject, WKNavigationDelegate,
+    WKUIDelegate {
+    @Published private(set) var canGoBack = false
+    @Published private(set) var canGoForward = false
+    @Published private(set) var isLoading = false
+
+    let webView: WKWebView
+    private var didLoadInitialURL = false
+
+    override init() {
+        let configuration = WKWebViewConfiguration()
+        configuration.websiteDataStore = .default()
+        configuration.allowsInlineMediaPlayback = true
+        webView = WKWebView(
+            frame: .zero, configuration: configuration)
+        super.init()
+        webView.navigationDelegate = self
+        webView.uiDelegate = self
+        webView.allowsBackForwardNavigationGestures = true
+    }
+
+    func loadIfNeeded(_ url: URL?) {
+        guard !didLoadInitialURL, let url,
+              url.scheme == "http" || url.scheme == "https"
+        else { return }
+        didLoadInitialURL = true
+        webView.load(URLRequest(url: url))
+    }
+
+    func goBack() { webView.goBack() }
+    func goForward() { webView.goForward() }
+    func reload() { webView.reload() }
+
+    private func refreshState() {
+        canGoBack = webView.canGoBack
+        canGoForward = webView.canGoForward
+        isLoading = webView.isLoading
+    }
+
+    func webView(
+        _ webView: WKWebView,
+        decidePolicyFor navigationAction: WKNavigationAction,
+        decisionHandler: @escaping (WKNavigationActionPolicy) -> Void
+    ) {
+        let scheme = navigationAction.request.url?.scheme
+        decisionHandler(
+            scheme == "http" || scheme == "https"
+                || scheme == "about" ? .allow : .cancel)
+    }
+
+    func webView(
+        _ webView: WKWebView,
+        didStartProvisionalNavigation navigation: WKNavigation!
+    ) {
+        refreshState()
+    }
+
+    func webView(
+        _ webView: WKWebView,
+        didFinish navigation: WKNavigation!
+    ) {
+        refreshState()
+    }
+
+    func webView(
+        _ webView: WKWebView,
+        didFail navigation: WKNavigation!,
+        withError error: Error
+    ) {
+        refreshState()
+    }
+
+    func webView(
+        _ webView: WKWebView,
+        didFailProvisionalNavigation navigation: WKNavigation!,
+        withError error: Error
+    ) {
+        refreshState()
+    }
+
+    func webView(
+        _ webView: WKWebView,
+        createWebViewWith configuration: WKWebViewConfiguration,
+        for navigationAction: WKNavigationAction,
+        windowFeatures: WKWindowFeatures
+    ) -> WKWebView? {
+        // Login and confirmation flows sometimes open a new
+        // window; keep them in this sheet and cookie store.
+        if navigationAction.targetFrame == nil,
+           let url = navigationAction.request.url,
+           url.scheme == "http" || url.scheme == "https" {
+            webView.load(URLRequest(url: url))
+        }
+        return nil
+    }
+}
+
+private struct NovelDomainConfirmationWebView:
+    UIViewRepresentable {
+    let controller: NovelDomainConfirmationController
+    let initialURL: URL?
+
+    func makeUIView(context: Context) -> WKWebView {
+        controller.loadIfNeeded(initialURL)
+        return controller.webView
+    }
+
+    func updateUIView(_ webView: WKWebView, context: Context) {}
 }

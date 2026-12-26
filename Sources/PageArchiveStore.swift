@@ -335,6 +335,165 @@ enum PageArchiveStore {
 
 import WebKit
 
+/// URLSession requests that must see the same login state as
+/// the in-app browser. Cookies are copied into an ephemeral
+/// session storage, so URLSession itself applies the domain,
+/// path, Secure and expiry rules (including across redirects)
+/// instead of a hand-built Cookie header leaking to a redirect
+/// target. Cookies the server sets or deletes during the
+/// request are written back to the browser's store.
+@MainActor
+enum BrowserCookieSession {
+    static func data(for request: URLRequest) async throws
+        -> (Data, URLResponse) {
+        guard let url = request.url,
+              url.scheme == "http" || url.scheme == "https" else {
+            return try await URLSession.shared.data(for: request)
+        }
+
+        let cookieStore = WKWebsiteDataStore.default().httpCookieStore
+        let browserCookies: [HTTPCookie] =
+            await withCheckedContinuation { continuation in
+                cookieStore.getAllCookies {
+                    continuation.resume(returning: $0)
+                }
+            }
+
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.httpShouldSetCookies = true
+        configuration.httpCookieAcceptPolicy = .always
+        if let storage = configuration.httpCookieStorage {
+            for cookie in browserCookies {
+                storage.setCookie(cookie)
+            }
+        }
+
+        var request = request
+        // The ephemeral storage supplies the current value;
+        // a stale header from the caller must not duplicate it.
+        request.setValue(nil, forHTTPHeaderField: "Cookie")
+
+        let capture = BrowserCookieRedirectCapture()
+        let session = URLSession(
+            configuration: configuration,
+            delegate: capture,
+            delegateQueue: nil)
+        do {
+            let result = try await session.data(for: request)
+            session.finishTasksAndInvalidate()
+            await applyResponseCookies(
+                capture.cookies
+                    + cookies(from: result.1),
+                to: cookieStore)
+            return result
+        } catch {
+            session.finishTasksAndInvalidate()
+            await applyResponseCookies(
+                capture.cookies, to: cookieStore)
+            throw error
+        }
+    }
+
+    private static func cookies(from response: URLResponse)
+        -> [HTTPCookie] {
+        guard let http = response as? HTTPURLResponse,
+              let url = http.url else { return [] }
+        return BrowserCookieRedirectCapture.cookies(
+            from: http, fallbackURL: url)
+    }
+
+    private static func applyResponseCookies(
+        _ cookies: [HTTPCookie],
+        to store: WKHTTPCookieStore
+    ) async {
+        guard !cookies.isEmpty else { return }
+        let current: [HTTPCookie] =
+            await withCheckedContinuation { continuation in
+                store.getAllCookies {
+                    continuation.resume(returning: $0)
+                }
+            }
+        for cookie in cookies {
+            if let expires = cookie.expiresDate,
+               expires <= Date() {
+                // An expired Set-Cookie deletes the matching
+                // browser cookie instead of being stored.
+                for existing in current where
+                    existing.name == cookie.name
+                    && normalizedDomain(existing.domain)
+                        == normalizedDomain(cookie.domain)
+                    && existing.path == cookie.path {
+                    await withCheckedContinuation { continuation in
+                        store.delete(existing) {
+                            continuation.resume()
+                        }
+                    }
+                }
+            } else {
+                await withCheckedContinuation { continuation in
+                    store.setCookie(cookie) {
+                        continuation.resume()
+                    }
+                }
+            }
+        }
+    }
+
+    private static func normalizedDomain(_ domain: String)
+        -> String {
+        var value = domain.lowercased()
+        if value.hasPrefix(".") { value.removeFirst() }
+        return value
+    }
+}
+
+/// Captures Set-Cookie headers from redirect responses, which
+/// the final response alone would not show.
+private final class BrowserCookieRedirectCapture:
+    NSObject, URLSessionTaskDelegate {
+    private let lock = NSLock()
+    private var captured: [HTTPCookie] = []
+
+    var cookies: [HTTPCookie] {
+        lock.lock()
+        defer { lock.unlock() }
+        return captured
+    }
+
+    static func cookies(from response: HTTPURLResponse,
+                        fallbackURL: URL) -> [HTTPCookie] {
+        var fields: [String: String] = [:]
+        for (key, value) in response.allHeaderFields {
+            if let key = key as? String,
+               let value = value as? String {
+                fields[key] = value
+            }
+        }
+        return HTTPCookie.cookies(
+            withResponseHeaderFields: fields,
+            for: response.url ?? fallbackURL)
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        if let url = response.url ?? request.url {
+            let cookies = Self.cookies(
+                from: response, fallbackURL: url)
+            if !cookies.isEmpty {
+                lock.lock()
+                captured.append(contentsOf: cookies)
+                lock.unlock()
+            }
+        }
+        completionHandler(request)
+    }
+}
+
 /// The one place that turns a loaded page into a saved page.
 /// A page the user opens and a page prefetch loads in the
 /// background both go through here, so the saved copy (images

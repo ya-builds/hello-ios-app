@@ -274,14 +274,14 @@ enum BackgroundSiteChecker {
         request.httpMethod = "HEAD"
         request.cachePolicy = .reloadIgnoringLocalCacheData
         var statusCode: Int?
-        if let (_, response) = try? await URLSession.shared.data(for: request),
+        if let (_, response) = try? await BrowserCookieSession.data(for: request),
            let http = response as? HTTPURLResponse {
             statusCode = http.statusCode
             if http.statusCode == 405 || http.statusCode == 501 {
                 var getRequest = URLRequest(url: url, timeoutInterval: perSiteTimeout)
                 getRequest.httpMethod = "GET"
                 getRequest.cachePolicy = .reloadIgnoringLocalCacheData
-                if let (_, getResponse) = try? await URLSession.shared.data(for: getRequest),
+                if let (_, getResponse) = try? await BrowserCookieSession.data(for: getRequest),
                    let getHTTP = getResponse as? HTTPURLResponse {
                     statusCode = getHTTP.statusCode
                 }
