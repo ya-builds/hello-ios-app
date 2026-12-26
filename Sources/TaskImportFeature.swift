@@ -446,6 +446,21 @@ struct TaskImportPreviewView: View {
         preview.items.filter { selectedIDs.contains($0.id) }
     }
 
+    private var importGroups: [(title: String, items: [TaskImportItem])] {
+        let repeating = preview.items.filter {
+            $0.definition.map { $0.repeatKind != .once } ?? false
+        }
+        let oneOff = preview.items.filter {
+            $0.definition.map { $0.repeatKind == .once } ?? false
+        }
+        let templates = preview.items.filter { $0.template != nil }
+        return [
+            ("繰り返しの定義", repeating),
+            ("タスク定義", oneOff),
+            ("テンプレート", templates),
+        ].filter { !$0.items.isEmpty }
+    }
+
     var body: some View {
         NavigationStack {
             Form {
@@ -454,8 +469,12 @@ struct TaskImportPreviewView: View {
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                 }
-                Section("取り込むもの（\(selectedItems.count)/\(preview.items.count)件）") {
-                    ForEach(preview.items) { item in
+                // Repeat definitions, one-off tasks and templates
+                // are separated under their own headings so it is
+                // clear which entries repeat.
+                ForEach(importGroups, id: \.title) { group in
+                Section("\(group.title)（\(group.items.filter { selectedIDs.contains($0.id) }.count)/\(group.items.count)件）") {
+                    ForEach(group.items) { item in
                         Toggle(isOn: Binding(
                             get: { selectedIDs.contains(item.id) },
                             set: { isOn in
@@ -478,6 +497,7 @@ struct TaskImportPreviewView: View {
                             }
                         }
                     }
+                }
                 }
                 if !preview.problems.isEmpty {
                     Section("取り込めないもの") {
