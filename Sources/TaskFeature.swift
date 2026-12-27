@@ -2026,6 +2026,32 @@ struct TaskDefinitionArchiveBackup: Codable, Equatable {
     }
 }
 
+
+/// What reflecting a 通常の日／休みの日 change into today's
+/// tasks would do, counted before the user chooses. Only
+/// today's occurrences are ever created or removed by this;
+/// past days are remembered as skipped when the change makes
+/// them newly scheduled, so no later generation backfills
+/// them, and future occurrences are left alone (their
+/// creation schedule and notifications follow the new
+/// periods as before).
+struct DayPeriodTaskReflectionPlan: Equatable {
+    var day: Date
+    var createDefinitionIDs: [UUID] = []
+    var deleteOccurrenceIDs: [UUID] = []
+    /// Occurrences that stopped being scheduled today but
+    /// stay because they were started, edited, finished, or
+    /// otherwise carry the user's own work.
+    var keepCount: Int = 0
+
+    var createCount: Int { createDefinitionIDs.count }
+    var deleteCount: Int { deleteOccurrenceIDs.count }
+    var isEmpty: Bool {
+        createDefinitionIDs.isEmpty
+            && deleteOccurrenceIDs.isEmpty && keepCount == 0
+    }
+}
+
 @MainActor
 final class TaskStore: ObservableObject {
     /// Only current task tags are stored; a missing tag is
@@ -3733,6 +3759,259 @@ final class TaskStore: ObservableObject {
         return (changed, startedExpired)
     }
 
+
+    /// Prepares a 通常の日／休みの日 period change without
+    /// creating or deleting any of today's tasks yet.
+    ///
+    /// Past days the change makes newly scheduled are
+    /// remembered in `skippedScheduledDays` (the same record
+    /// generation already uses for days it must not
+    /// backfill), so a later launch or foreground generation
+    /// does not create them. When today's own kind changed,
+    /// definitions newly scheduled today are likewise held
+    /// as skipped until the user chooses: choosing 反映しない,
+    /// or the app ending before the choice, therefore never
+    /// creates that day's task. The returned plan counts
+    /// what 反映する would create, safely delete, and keep;
+    /// nil means today's kind did not change, or nothing
+    /// would change, so no confirmation is needed.
+    func prepareDayPeriodChange(
+        oldPeriods: [DayPeriodOverride],
+        newPeriods: [DayPeriodOverride],
+        now: Date = Date()
+    ) -> DayPeriodTaskReflectionPlan? {
+        let calendar = Calendar.current
+        let logicalToday = dayBoundary.logicalDate(for: now)
+        let todayChanged = DayTypeCalendar.kind(
+            for: logicalToday, overrides: oldPeriods)
+            != DayTypeCalendar.kind(
+                for: logicalToday, overrides: newPeriods)
+        var state = currentState
+        var changed = false
+        var plan = DayPeriodTaskReflectionPlan(day: logicalToday)
+
+        func rememberSkipped(_ day: Date, definitionID: UUID) {
+            guard let index = state.definitions.firstIndex(
+                where: { $0.id == definitionID }) else { return }
+            var days = state.definitions[index]
+                .skippedScheduledDays ?? []
+            guard !days.contains(where: {
+                calendar.startOfDay(for: $0) == day
+            }) else { return }
+            days.append(day)
+            state.definitions[index].skippedScheduledDays = days
+            changed = true
+        }
+
+        // Loaded once, only when a deletion candidate needs
+        // them: a task with done history or a points award
+        // is never deleted here.
+        var historyIDs: Set<UUID>?
+        var points: RewardPointsStore?
+        func hasHistoryOrPoints(_ occurrenceID: UUID) -> Bool {
+            if historyIDs == nil {
+                historyIDs = Set(DoneHistoryStore.load()
+                    .filter { $0.kind == .task }
+                    .map(\.sourceID))
+            }
+            if historyIDs?.contains(occurrenceID) == true {
+                return true
+            }
+            if points == nil { points = RewardPointsStore() }
+            return points?.hasAwarded(
+                key: "task-\(occurrenceID.uuidString)|done") == true
+        }
+
+        func isSafelyDeletable(
+            _ occurrence: TaskOccurrence,
+            definition: TaskDefinition
+        ) -> Bool {
+            occurrence.status == .pending
+                && definition.repeatKind != .once
+                && definition.originDefinitionID == nil
+                && definition.deletedAt == nil
+                && !state.isDeletedDefinition(id: definition.id)
+                && occurrence.startedAt == nil
+                && occurrence.actualSeconds == nil
+                && occurrence.completedAt == nil
+                && occurrence.skippedAt == nil
+                && occurrence.expiredAt == nil
+                && occurrence.postponedToDay == nil
+                && !occurrence.hasOverrides
+                && occurrence.extraMemo
+                    .trimmingCharacters(
+                        in: .whitespacesAndNewlines).isEmpty
+                && !occurrence.manuallyCreated
+                && occurrence.actualCalendarDay == nil
+                && occurrence.hasFinishedBefore != true
+                && occurrence.frozenVersionID == nil
+                && occurrence.pausedCompletion != true
+                && !hasHistoryOrPoints(occurrence.id)
+        }
+
+        let yesterday = calendar.date(
+            byAdding: .day, value: -1, to: logicalToday)
+        for definition in state.allDefinitions
+        where definition.repeatKind != .once
+            && definition.originDefinitionID == nil
+            && Self.needsDayPeriods(definition.repeatSchedule) {
+            let schedule = definition.repeatSchedule
+            let isCurrent = state.definitions.contains {
+                $0.id == definition.id
+            }
+
+            // Past days: never created, never deleted. Only
+            // the newly scheduled ones need remembering, so
+            // generation cannot backfill them later.
+            if isCurrent, definition.generatesOccurrences,
+               let yesterday, yesterday >= definition.startDay {
+                let oldDays = Set(Self.occurrenceDates(
+                    for: schedule, from: definition.startDay,
+                    through: yesterday, overrides: oldPeriods))
+                let newDays = Set(Self.occurrenceDates(
+                    for: schedule, from: definition.startDay,
+                    through: yesterday, overrides: newPeriods))
+                let existingDays = Set(state.occurrences
+                    .filter {
+                        $0.definitionID == definition.id
+                            && !$0.manuallyCreated
+                    }
+                    .map { calendar.startOfDay(for: $0.scheduledDay) })
+                for day in newDays.subtracting(oldDays)
+                where !existingDays.contains(day) {
+                    rememberSkipped(day, definitionID: definition.id)
+                }
+            }
+
+            guard todayChanged else { continue }
+            let wasScheduled = Self.isScheduled(
+                schedule, on: logicalToday, overrides: oldPeriods)
+            let isScheduledNow = Self.isScheduled(
+                schedule, on: logicalToday, overrides: newPeriods)
+            guard wasScheduled != isScheduledNow else { continue }
+            let todayOccurrences = state.occurrences.filter {
+                $0.definitionID == definition.id
+                    && !$0.manuallyCreated
+                    && calendar.startOfDay(for: $0.scheduledDay)
+                        == logicalToday
+            }
+
+            if isScheduledNow {
+                guard isCurrent, definition.generatesOccurrences,
+                      todayOccurrences.isEmpty else { continue }
+                if definition.skipsNextIfPendingExists,
+                   Self.hasPendingInState(
+                    state,
+                    forRepeatOriginID: definition.repeatOriginID) {
+                    // Generation would skip today while the
+                    // earlier occurrence is pending; remember
+                    // it the same way, and do not offer to
+                    // create against that setting.
+                    rememberSkipped(
+                        logicalToday, definitionID: definition.id)
+                } else {
+                    // Held as skipped until the user chooses
+                    // 反映する, which removes the record again.
+                    rememberSkipped(
+                        logicalToday, definitionID: definition.id)
+                    plan.createDefinitionIDs.append(definition.id)
+                }
+            } else {
+                for occurrence in todayOccurrences
+                where occurrence.status != .deleted {
+                    if isCurrent,
+                       isSafelyDeletable(occurrence,
+                                         definition: definition) {
+                        plan.deleteOccurrenceIDs.append(occurrence.id)
+                    } else {
+                        plan.keepCount += 1
+                    }
+                }
+            }
+        }
+
+        if changed {
+            adopt(state)
+            save()
+        }
+        return todayChanged && !plan.isEmpty ? plan : nil
+    }
+
+    /// Applies a plan the user chose to reflect: today's
+    /// newly scheduled occurrences are created (their held
+    /// skipped record is removed first), and today's safely
+    /// deletable occurrences are removed outright, so
+    /// changing the kind back can create that day again.
+    /// Started, edited and finished occurrences, and every
+    /// record, photo and point, stay untouched.
+    func applyDayPeriodTaskReflection(
+        _ plan: DayPeriodTaskReflectionPlan, now: Date = Date()
+    ) {
+        let calendar = Calendar.current
+        let day = calendar.startOfDay(for: plan.day)
+        var state = currentState
+        var changed = false
+
+        let deleteIDs = Set(plan.deleteOccurrenceIDs)
+        let beforeCount = state.occurrences.count
+        state.occurrences.removeAll {
+            deleteIDs.contains($0.id) && $0.status == .pending
+                && $0.startedAt == nil && !$0.hasOverrides
+                && !$0.manuallyCreated
+                && $0.postponedToDay == nil
+                && calendar.startOfDay(for: $0.scheduledDay) == day
+        }
+        changed = changed || state.occurrences.count != beforeCount
+
+        let periods = DayPeriodStore.load()
+        for definitionID in plan.createDefinitionIDs {
+            guard let index = state.definitions.firstIndex(
+                where: { $0.id == definitionID }) else { continue }
+            let definition = state.definitions[index]
+            guard definition.generatesOccurrences,
+                  definition.repeatKind != .once,
+                  Self.isScheduled(
+                    definition.repeatSchedule, on: day,
+                    overrides: periods),
+                  !state.occurrences.contains(where: {
+                      $0.definitionID == definitionID
+                          && !$0.manuallyCreated
+                          && calendar.startOfDay(
+                            for: $0.scheduledDay) == day
+                  }) else { continue }
+            if definition.skipsNextIfPendingExists,
+               Self.hasPendingInState(
+                state,
+                forRepeatOriginID: definition.repeatOriginID) {
+                continue
+            }
+            if var days = state.definitions[index]
+                .skippedScheduledDays,
+               days.contains(where: {
+                   calendar.startOfDay(for: $0) == day
+               }) {
+                days.removeAll {
+                    calendar.startOfDay(for: $0) == day
+                }
+                state.definitions[index].skippedScheduledDays =
+                    days.isEmpty ? nil : days
+                changed = true
+            }
+            state.occurrences.append(TaskOccurrence(
+                definitionID: definitionID, scheduledDay: day))
+            changed = true
+        }
+
+        if changed {
+            adopt(state)
+            save()
+            // A task created after its deadline ends as
+            // 期限切れ right away, as generation would do,
+            // without generating any other day here.
+            expireOverdueTasks(now: now)
+        }
+    }
+
     /// Creates due occurrences for enabled definitions, from their start day
     /// through the logical today (or their end day, whichever is earlier).
     /// Existing occurrences are never duplicated, whatever their status, so
@@ -3860,6 +4139,14 @@ final class TaskStore: ObservableObject {
             let beforeRemoval = state.occurrences.count
             state.occurrences.removeAll { occurrence in
                 occurrence.definitionID == definition.id
+                    // A schedule judged by 通常の日／休みの日
+                    // keeps its future occurrences: changing
+                    // the periods reflects into today only,
+                    // and generation must not take a future
+                    // task back for the new kind. The
+                    // creation schedule and notifications
+                    // still follow the new periods.
+                    && !needsDayPeriods(definition.repeatSchedule)
                     && occurrence.status == .pending
                     // An occurrence edited for that time only is
                     // kept even when the edited definition no

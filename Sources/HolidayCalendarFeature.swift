@@ -185,9 +185,8 @@ final class HolidayCalendarService {
         }
         for dayKey in addedDays {
             guard markedEvents(on: dayKey, in: calendar).isEmpty,
-                  let day = DayTypeCalendar.date(forDayKey: dayKey),
-                  let nextDay = Calendar.current.date(
-                    byAdding: .day, value: 1, to: day) else {
+                  let day = DayTypeCalendar.date(forDayKey: dayKey)
+            else {
                 continue
             }
             let event = EKEvent(eventStore: store)
@@ -195,7 +194,10 @@ final class HolidayCalendarService {
             event.title = HolidayCalendarSettings.eventTitle
             event.isAllDay = true
             event.startDate = day
-            event.endDate = nextDay
+            // The same day, not the next: an end on the next
+            // day shows as spanning into it. Events already
+            // registered keep their old end until re-entered.
+            event.endDate = day
             event.notes = HolidayCalendarSettings.marker
             event.alarms = []
             do {

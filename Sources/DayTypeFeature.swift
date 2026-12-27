@@ -32,7 +32,13 @@ struct DayPeriodManagementView: View {
 
     @Binding var periods: [DayPeriodOverride]
     var themeColor: Color = .teal
-    var onChange: () -> Void = {}
+    /// Called with the periods before and after each add,
+    /// change or delete. Returns a plan when today's kind
+    /// changed and reflecting it into today's tasks needs
+    /// the user's choice, shown right away on this screen.
+    var onChange: ([DayPeriodOverride], [DayPeriodOverride])
+        -> DayPeriodTaskReflectionPlan? = { _, _ in nil }
+    var onReflectTasks: (DayPeriodTaskReflectionPlan) -> Void = { _ in }
 
     @State private var editingID: UUID?
     @State private var kind: DayKind = .rest
@@ -46,6 +52,8 @@ struct DayPeriodManagementView: View {
     @State private var hasSelection = true
     @State private var displayedMonth: Date
     @State private var showingDeleteConfirm = false
+    @State private var pendingReflection:
+        DayPeriodTaskReflectionPlan?
     @State private var destinationStatus:
         HolidayCalendarDestinationStatus = .unselected
     @State private var showingCalendarPicker = false
@@ -57,10 +65,15 @@ struct DayPeriodManagementView: View {
 
     init(periods: Binding<[DayPeriodOverride]>,
          themeColor: Color = .teal,
-         onChange: @escaping () -> Void = {}) {
+         onChange: @escaping ([DayPeriodOverride],
+                              [DayPeriodOverride])
+            -> DayPeriodTaskReflectionPlan? = { _, _ in nil },
+         onReflectTasks: @escaping (DayPeriodTaskReflectionPlan)
+            -> Void = { _ in }) {
         _periods = periods
         self.themeColor = themeColor
         self.onChange = onChange
+        self.onReflectTasks = onReflectTasks
         let calendar = Calendar.current
         let today = DayBoundary.logicalDate(for: Date())
         _startDay = State(initialValue: today)
@@ -164,13 +177,14 @@ struct DayPeriodManagementView: View {
     /// button both come here), so the calendar side cannot
     /// be removed by one entrance and left by the other.
     private func deletePeriod(_ period: DayPeriodOverride) {
+        let oldPeriods = periods
         periods.removeAll { $0.id == period.id }
         if editingID == period.id {
             editingID = nil
             pickingEnd = false
             hasSelection = false
         }
-        onChange()
+        pendingReflection = onChange(oldPeriods, periods)
         syncCalendar(oldPeriod: period, newPeriod: nil)
     }
 
@@ -264,6 +278,7 @@ struct DayPeriodManagementView: View {
         guard hasSelection, !overlapsExisting else { return }
         commitEventTitle()
         let saved = draft
+        let oldPeriods = periods
         let oldPeriod = periods.first { $0.id == saved.id }
         if let index = periods.firstIndex(where: { $0.id == saved.id }) {
             periods[index] = saved
@@ -271,7 +286,7 @@ struct DayPeriodManagementView: View {
             periods.append(saved)
         }
         periods.sort { $0.startDayKey < $1.startDayKey }
-        onChange()
+        pendingReflection = onChange(oldPeriods, periods)
         resetToNew()
         syncCalendar(oldPeriod: oldPeriod, newPeriod: saved)
     }
@@ -482,6 +497,26 @@ struct DayPeriodManagementView: View {
                 Button("閉じる", role: .cancel) {}
             } message: {
                 Text(calendarFailure ?? "")
+            }
+            .confirmationDialog(
+                "今日の区分が変わりました",
+                isPresented: Binding(
+                    get: { pendingReflection != nil },
+                    set: { if !$0 { pendingReflection = nil } }),
+                titleVisibility: .visible) {
+                Button("タスクへ反映する") {
+                    if let plan = pendingReflection {
+                        pendingReflection = nil
+                        onReflectTasks(plan)
+                    }
+                }
+                Button("反映しない", role: .cancel) {
+                    pendingReflection = nil
+                }
+            } message: {
+                if let plan = pendingReflection {
+                    Text("新しく対象になる今日のタスクを\(plan.createCount)件作成し、不要になった未着手タスクを\(plan.deleteCount)件削除します。開始済み・編集済み・完了済みのタスク\(plan.keepCount)件は残します。記録、写真、ポイントは削除しません。反映しない場合、その日分のタスクは作りません。")
+                }
             }
             .confirmationDialog("この期間を削除しますか？",
                                 isPresented: $showingDeleteConfirm,

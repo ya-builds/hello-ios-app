@@ -7324,15 +7324,32 @@ struct ContentView: View {
         }
     }
 
+    /// Surfaces after a 通常の日／休みの日 change: badge,
+    /// today's record and notifications follow the new
+    /// periods. Task creation itself is not generated here;
+    /// only today's reflection, chosen on the management
+    /// screen, creates or deletes today's tasks.
+    private func refreshAfterDayPeriodChange() {
+        updateBadge()
+        saveTodayRecord()
+        wasAllDone = isAllBadgeTargetsDone
+        refreshNotifications()
+    }
+
     private var dayPeriodSheetView: some View {
-        DayPeriodManagementView(periods: $dayPeriods, themeColor: themeColor, onChange: {
-            DayPeriodStore.save(dayPeriods)
-            taskStore.generateOccurrences()
-            updateBadge()
-            saveTodayRecord()
-            wasAllDone = isAllBadgeTargetsDone
-            refreshNotifications()
-        })
+        DayPeriodManagementView(
+            periods: $dayPeriods, themeColor: themeColor,
+            onChange: { oldPeriods, newPeriods in
+                DayPeriodStore.save(dayPeriods)
+                let plan = taskStore.prepareDayPeriodChange(
+                    oldPeriods: oldPeriods, newPeriods: newPeriods)
+                refreshAfterDayPeriodChange()
+                return plan
+            },
+            onReflectTasks: { plan in
+                taskStore.applyDayPeriodTaskReflection(plan)
+                refreshAfterDayPeriodChange()
+            })
         .preferredColorScheme(appearanceColorScheme)
     }
 
@@ -13424,6 +13441,7 @@ extension URL: @retroactive Identifiable { public var id: String { absoluteStrin
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("7.57", ["休みの日のカレンダー登録と、当日の区分変更時のタスク反映を直しました。"]),
         ("7.56", ["直近がないときのDynamic Island表示を直し、0件のときの表示を設定できるようにしました。"]),
         ("7.55", ["休みの日を選んだカレンダーへ登録できるようにしました。"]),
         ("7.54", ["保存ページが目録だけ残る問題の診断と、保存成功の確認を見直しました。"]),
