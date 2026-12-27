@@ -152,7 +152,7 @@ enum BackupZipArchive {
                 dst_ptr: UnsafeMutablePointer<UInt8>(
                     bitPattern: 1)!,
                 dst_size: 0,
-                src_ptr: UnsafeMutablePointer<UInt8>(
+                src_ptr: UnsafePointer<UInt8>(
                     bitPattern: 1)!,
                 src_size: 0, state: nil)
             guard compression_stream_init(
@@ -181,7 +181,7 @@ enum BackupZipArchive {
                 try chunk.withUnsafeBytes { raw in
                     stream.src_ptr = raw.baseAddress?
                         .assumingMemoryBound(to: UInt8.self)
-                        ?? UnsafeMutablePointer<UInt8>(
+                        ?? UnsafePointer<UInt8>(
                             bitPattern: 1)!
                     stream.src_size = chunk.count
                     while true {
