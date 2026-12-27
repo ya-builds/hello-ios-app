@@ -28,11 +28,12 @@ targets:
       - name: Diagnose build environment
         basedOnDependencyAnalysis: false
         script: |
-          echo "::warning file=project.yml,line=1::DIAG xcode=$(xcodebuild -version | head -1) sdk=$(xcrun --sdk iphoneos --show-sdk-path)"
           SDK=$(xcrun --sdk iphoneos --show-sdk-path)
-          ls "$SDK/usr/lib/libsqlite3"* >/dev/null 2>&1 && echo "::warning file=project.yml,line=2::DIAG libsqlite3 in SDK: $(ls $SDK/usr/lib/libsqlite3*)" || echo "::warning file=project.yml,line=2::DIAG libsqlite3 NOT in SDK usr/lib"
-          grep -o "libsqlite3[^ ]*" "$SRCROOT/HelloApp.xcodeproj/project.pbxproj" | sort -u | while read -r line; do echo "::warning file=project.yml,line=3::DIAG pbxproj: $line"; done
-          grep -c "CoreDatabase.swift" "$SRCROOT/HelloApp.xcodeproj/project.pbxproj" | while read -r n; do echo "::warning file=project.yml,line=4::DIAG CoreDatabase refs in pbxproj: $n"; done
+          cd "$SRCROOT"
+          xcrun swiftc -typecheck -sdk "$SDK" -target arm64-apple-ios17.0 -swift-version 5 -D MAIN_APP Sources/*.swift Shared/*.swift > /tmp/diag-main.log 2>&1
+          echo "::warning file=project.yml,line=1::DIAG main typecheck exit=$?"
+          grep -m 25 "error:" /tmp/diag-main.log | while IFS= read -r line; do echo "::warning file=project.yml,line=2::DIAGERR $line"; done
+          tail -5 /tmp/diag-main.log | while IFS= read -r line; do echo "::warning file=project.yml,line=3::DIAGTAIL $line"; done
       - name: Remove stale generated sources
         basedOnDependencyAnalysis: false
         script: |
