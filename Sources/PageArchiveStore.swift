@@ -1631,6 +1631,159 @@ enum PageArchiveStore {
         }
     }
 
+    /// One saved page in the read-only inventory below.
+    struct InventoryPage: Equatable {
+        var pageURL: URL
+        /// Archive plus its metadata file.
+        var bytes: Int64
+        var savedAt: Date
+        var firstSavedAt: Date
+    }
+
+    /// One storage group in the read-only inventory: a
+    /// shared directory (one registered URL, possibly
+    /// several registrations), a per-site directory, or
+    /// legacy one-archive files of one site.
+    struct InventoryGroup: Equatable {
+        /// Registered URL from the owners record, when the
+        /// group has one.
+        var registeredURL: URL?
+        /// Registrations recorded as owning the group; for
+        /// per-site and legacy groups, that one site.
+        var siteIDs: [UUID]
+        var pages: [InventoryPage]
+        /// Every file in the group, incomplete pages and
+        /// the owners record included, so the groups add
+        /// up to `totalBytes()`.
+        var bytes: Int64
+        var fileCount: Int
+    }
+
+    /// Read-only inventory of every saved page, for the
+    /// storage breakdown screen. Unlike `backupPageInfos`
+    /// this never migrates or moves anything: legacy files
+    /// are listed as they are, and a shared directory with
+    /// no owners record is listed too (it is still held
+    /// storage, even when no registration claims it).
+    static func inventory() -> [InventoryGroup] {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let directory = Self.directory,
+              let entries = try? FileManager.default
+                .contentsOfDirectory(
+                    at: directory,
+                    includingPropertiesForKeys: [.isDirectoryKey])
+        else { return [] }
+        func fileBytes(_ url: URL) -> Int64 {
+            Int64((try? url.resourceValues(
+                forKeys: [.fileSizeKey]))?.fileSize ?? 0)
+        }
+        func groupBytes(_ dir: URL) -> (Int64, Int) {
+            var bytes: Int64 = 0
+            var count = 0
+            if let enumerator = FileManager.default.enumerator(
+                at: dir,
+                includingPropertiesForKeys: [
+                    .isRegularFileKey, .fileSizeKey]) {
+                for case let url as URL in enumerator {
+                    let values = try? url.resourceValues(
+                        forKeys: [.isRegularFileKey, .fileSizeKey])
+                    if values?.isRegularFile == true {
+                        bytes += Int64(values?.fileSize ?? 0)
+                        count += 1
+                    }
+                }
+            }
+            return (bytes, count)
+        }
+        func inventoryPages(_ dir: URL) -> [InventoryPage] {
+            deduplicated(pagesInDirectoryLocked(dir)).map {
+                InventoryPage(
+                    pageURL: $0.pageURL,
+                    bytes: fileBytes($0.archiveURL)
+                        + fileBytes($0.metadataURL),
+                    savedAt: $0.savedAt,
+                    firstSavedAt: $0.firstSavedAt)
+            }
+        }
+        var groups: [InventoryGroup] = []
+        var legacyFiles: [UUID: [URL]] = [:]
+        for entry in entries {
+            let isDirectory = (try? entry.resourceValues(
+                forKeys: [.isDirectoryKey]))?.isDirectory == true
+            if isDirectory {
+                if entry.lastPathComponent == "shared" {
+                    continue
+                }
+                guard let siteID = UUID(
+                    uuidString: entry.lastPathComponent)
+                else {
+                    // A directory this layout does not know:
+                    // still held storage, listed unattributed
+                    // so the groups add up to the total.
+                    let (bytes, count) = groupBytes(entry)
+                    groups.append(InventoryGroup(
+                        registeredURL: nil, siteIDs: [],
+                        pages: inventoryPages(entry),
+                        bytes: bytes, fileCount: count))
+                    continue
+                }
+                let (bytes, count) = groupBytes(entry)
+                groups.append(InventoryGroup(
+                    registeredURL: nil, siteIDs: [siteID],
+                    pages: inventoryPages(entry),
+                    bytes: bytes, fileCount: count))
+            } else if let siteID = UUID(uuidString: entry
+                .deletingPathExtension().lastPathComponent) {
+                legacyFiles[siteID, default: []].append(entry)
+            } else {
+                groups.append(InventoryGroup(
+                    registeredURL: nil, siteIDs: [], pages: [],
+                    bytes: fileBytes(entry), fileCount: 1))
+            }
+        }
+        for (siteID, files) in legacyFiles {
+            var pages: [InventoryPage] = []
+            for file in files
+            where file.pathExtension.lowercased() == "json" {
+                guard let data = try? Data(contentsOf: file),
+                      let metadata = try? JSONDecoder().decode(
+                        Metadata.self, from: data),
+                      let pageURL = URL(string: metadata.url)
+                else { continue }
+                let archive = files.first {
+                    $0.pathExtension.lowercased() == "webarchive"
+                }
+                pages.append(InventoryPage(
+                    pageURL: pageURL,
+                    bytes: fileBytes(file)
+                        + (archive.map(fileBytes) ?? 0),
+                    savedAt: metadata.savedAt,
+                    firstSavedAt: metadata.firstSavedAt
+                        ?? metadata.savedAt))
+            }
+            groups.append(InventoryGroup(
+                registeredURL: nil, siteIDs: [siteID],
+                pages: pages,
+                bytes: files.reduce(Int64(0)) {
+                    $0 + fileBytes($1)
+                },
+                fileCount: files.count))
+        }
+        for (sharedDir, owners) in sharedDirectoriesLocked() {
+            let (bytes, count) = groupBytes(sharedDir)
+            groups.append(InventoryGroup(
+                registeredURL: owners.flatMap {
+                    URL(string: $0.registeredURL)
+                },
+                siteIDs: (owners?.siteIDs ?? [])
+                    .compactMap { UUID(uuidString: $0) },
+                pages: inventoryPages(sharedDir),
+                bytes: bytes, fileCount: count))
+        }
+        return groups
+    }
+
     /// Total bytes of all saved pages, shown separately from
     /// website data.
     static func totalBytes() -> Int64 {

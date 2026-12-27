@@ -8053,6 +8053,11 @@ struct ContentView: View {
             })
         BackgroundShortcutGuideSection()
         Section("その他") {
+            NavigationLink {
+                StorageBreakdownView()
+            } label: {
+                Label("保存内容の内訳", systemImage: "chart.pie")
+            }
             Button { browserSession.clearOpened() } label: { Label("開いたサイトを全部閉じる（\(browserSession.openedIDs.count)件）", systemImage: "xmark.circle") }
                 .disabled(browserSession.openedIDs.isEmpty)
             Button(role: .destructive) { showingWebsiteDataClearConfirm = true } label: { Label("サイトの記録とログイン 約\(websiteDataSizeText)", systemImage: "internaldrive") }
@@ -13358,6 +13363,7 @@ extension URL: @retroactive Identifiable { public var id: String { absoluteStrin
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("7.52", ["設定→データに保存内容の内訳を追加し、保存ページをサイト別・話ページ単位で確認できるようにしました。"]),
         ("7.51", ["小説の先取りを作品トップから始めるとき、目次の1話目から取得するようにし、取得できないまま止まる問題を直しました。登録URLを変更するときは、保存ページと続き位置が削除されることを確認するようにしました。"]),
         ("7.50", ["シンプル一覧で、やらないにしたタスクの行だけ高くなる問題を直しました。"]),
         ("7.49", ["小説の先取りが途中で止まる問題と、取得直後に一覧へ話数が出ない問題を直し、先取りで読んでいる位置が進まないようにしました。"]),

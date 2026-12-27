@@ -3925,6 +3925,43 @@ extension CoreDatabase {
         return result
     }
 
+    /// Row counts of the centre-data tables, for the
+    /// storage breakdown screen. Read-only: tables that do
+    /// not exist yet (before migration) are simply absent,
+    /// and nothing is created or written here.
+    static func tableRowCounts() -> [(table: String, count: Int)] {
+        let tables = [
+            "sites", "tags", "site_tags",
+            "task_definitions", "task_definition_versions",
+            "task_occurrences", "task_templates",
+            "day_records", "done_history",
+            "novel_progress", "novel_episodes",
+            "novel_episode_chains", "saved_pages",
+            "points_account", "point_unlocks",
+            "point_awards", "health_awards",
+            "reminders", "day_periods", "meta"
+        ]
+        prepareForUse()
+        guard databaseExists,
+              let counts = try? withDatabase({ db in
+                  let existing = Set(try db.query(
+                      "SELECT name FROM sqlite_master "
+                          + "WHERE type = 'table'")
+                      .compactMap { $0.first?.string })
+                  return try tables.compactMap {
+                      table -> (String, Int)? in
+                      guard existing.contains(table) else {
+                          return nil
+                      }
+                      let rows = try db.query(
+                          "SELECT COUNT(*) FROM \(table)")
+                      return (table, Int(rows.first?.first?.int ?? 0))
+                  }
+              })
+        else { return [] }
+        return counts.map { (table: $0.0, count: $0.1) }
+    }
+
     static func savedPageCatalog(
         siteID: UUID? = nil
     ) -> [SavedPageCatalogEntry] {
