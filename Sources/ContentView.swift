@@ -760,10 +760,39 @@ final class LinkStore: ObservableObject {
         }) else { return [] }
         let finalized = CoreDatabase
             .finalizeExpiredSiteDeletions(now: now)
+        // Deleting a site cancels its saved-page pending
+        // entries. (Saved pages themselves stay while a
+        // same-URL registration remains; that judgement
+        // is in the database finalisation.)
+        SavedPagePendingStore.removeForSites(Set(finalized))
         // Reload either way: another entrance may already
         // have finalised them in the database.
         reloadFromDefaults()
         return finalized
+    }
+
+    /// Every registration, archived and deletion-pending
+    /// included, for same-URL shared-page judgements.
+    var allRegistrations: [LinkItem] {
+        items + deletionPendingItems
+    }
+
+    /// Fetch condition for the shared saved pages: the
+    /// strictest among same-URL registrations.
+    func effectiveTiming(
+        for item: LinkItem, global: CheckTiming
+    ) -> CheckTiming {
+        SameURLSiteGroup.effectiveTiming(
+            for: item, in: allRegistrations, global: global)
+    }
+
+    /// Saved-page deletion scope for the shared pages:
+    /// the hardest to delete among same-URL registrations.
+    func effectiveSavedPageDeleteScope(
+        for item: LinkItem
+    ) -> String {
+        SameURLSiteGroup.effectiveDeleteScope(
+            for: item, in: allRegistrations)
     }
 
     // MARK: Tags
@@ -1148,9 +1177,25 @@ final class LinkStore: ObservableObject {
             item.deletionPendingAt = nil
             deletionPendingItems.removeAll { $0.id == item.id }
             if let index = items.firstIndex(where: { $0.id == item.id }) {
-                if items[index].urlString != item.urlString {
+                // A URL change to a different page clears
+                // this registration's reading position. The
+                // saved pages go only when no same-URL
+                // registration remains on the old URL
+                // (archived / deletion-pending included);
+                // otherwise they are that registration's
+                // shared pages now. Saved-page pending
+                // entries keep their queued URL either way.
+                let oldKey = SameURLSiteGroup.key(for: items[index])
+                let newKey = SameURLSiteGroup.key(for: item)
+                if oldKey != newKey {
                     NovelStore.shared.clearProgress(for: item.id)
-                    PageArchiveStore.remove(itemID: item.id)
+                    let oldURLRemains = allRegistrations.contains {
+                        $0.id != item.id
+                            && SameURLSiteGroup.key(for: $0) == oldKey
+                    }
+                    if !oldURLRemains {
+                        PageArchiveStore.remove(itemID: item.id)
+                    }
                 }
                 items[index] = item
             } else {
@@ -2516,7 +2561,20 @@ struct PendingBackup: Identifiable {
     /// saved pages. Nil for a JSON backup and for a ZIP
     /// without saved pages: those restore no saved pages
     /// and leave the current ones alone, even on a replace.
+    /// Saved pages are extracted only when the catalogue's
+    /// `includesSavedPages` is set; a catalogue by itself
+    /// never clears them.
     var savedPagesManifest: SavedPageBackupManifest? = nil
+    /// 保存待ち recorded in a ZIP backup's catalogue,
+    /// kept apart from the saved pages so a ZIP without
+    /// saved-page bodies still restores it. Nil means the
+    /// backup never recorded it (a JSON backup, or a ZIP
+    /// written before 保存待ち existed): the current
+    /// queue is left alone even on a replace. An empty
+    /// array means it was recorded and nothing was
+    /// waiting, so a replace clears the queue.
+    var pendingSavedPages:
+        [SavedPageBackupManifest.PendingSavedPage]? = nil
     /// Temporary copy of the chosen ZIP, kept until the
     /// restore is applied or the sheet is dismissed (the
     /// picked file itself is only reachable while picking).
@@ -3250,6 +3308,13 @@ struct ContentView: View {
     @State private var pendingIndividualCheckIDs: Set<UUID> = []
     @State private var individualCheckKinds: [UUID: CheckFetchKind] = [:]
     @State private var successfulCheckIDs: Set<UUID> = []
+    /// Sites being manually updated; their 手動 saved-page
+    /// pending entries are fetched when the update ends.
+    @State private var manualCheckSiteIDs: Set<UUID> = []
+    /// Sites whose prefetch opened a page but could not
+    /// keep it as the saved body (save failed / login
+    /// screen); the update result counts them as failed.
+    @State private var prefetchBodyFailureIDs: Set<UUID> = []
     @State private var didRestoreStartup = false
     private var globalCheckTiming: CheckTiming { CheckTiming(rawValue: globalCheckTimingRaw) ?? .always }
     @State private var selectedTags: Set<String> = []
@@ -3395,6 +3460,11 @@ struct ContentView: View {
     @State private var stopCheckItem: LinkItem?
     @State private var checkBatchItems: [LinkItem] = []
     @State private var checkBatchPrefetchStarted = false
+    /// Whether this batch is a manual update (the user
+    /// pressed update) rather than the automatic Wi-Fi
+    /// update; 手動 saved-page pending entries are fetched
+    /// only for manual batches.
+    @State private var checkBatchManual = false
     /// Batch targets not started yet (並列数) and the batch's
     /// overall deadline (更新全体の制限).
     @State private var checkBatchQueue: [LinkItem] = []
@@ -3912,6 +3982,7 @@ struct ContentView: View {
                     }
                 }
                 Task { await prefetchOnWiFi() }
+                    processSavedPagePendingOnConnectivity()
                 Task { await updateWebsiteDataSize() }
                 refreshNotifications(firstLaunch: true)
                 Task { await checkLinkStatuses() }
@@ -4005,6 +4076,7 @@ struct ContentView: View {
             .onReceive(NotificationCenter.default.publisher(for: Notification.Name("pocketLink.pendingTaskConfirmation"))) { _ in if !appLockGate.isLocked { showPendingTaskConfirmation() } }
             .onReceive(NotificationCenter.default.publisher(for: Notification.Name("pocketLink.openSettings"))) { _ in if !appLockGate.isLocked { openSettingsFromNotification() } }
             .onReceive(NotificationCenter.default.publisher(for: Notification.Name("pocketLink.openPomodoro"))) { _ in if !appLockGate.isLocked { openPomodoroIfNeeded() } }
+            .onReceive(NotificationCenter.default.publisher(for: Notification.Name("pocketLink.connectivityRestored"))) { _ in processSavedPagePendingOnConnectivity() }
             .onChange(of: doneDisplayModeRaw) { _, value in
                 if !value.isEmpty { applyDoneDisplayMode(value) }
             }
@@ -4040,6 +4112,7 @@ struct ContentView: View {
                     checkWeatherTasks()
                     refreshNotifications()
                     Task { await prefetchOnWiFi() }
+                    processSavedPagePendingOnConnectivity()
                 }
             }
             .onChange(of: store.items) { _, newItems in
@@ -4380,9 +4453,23 @@ struct ContentView: View {
                 .preferredColorScheme(appearanceColorScheme)
         }
         .sheet(item: $editingItem) { item in
-            LinkEditView(item: item, categories: normalCategories,
-                         onSave: { store.upsert($0) },
-                         onCardChanged: { cardDidChange() })
+            LinkEditView(
+                item: item, categories: normalCategories,
+                onSave: { store.upsert($0) },
+                onCardChanged: { cardDidChange() },
+                otherRegistrationsDeleteScope: SameURLSiteGroup
+                    .registrations(
+                        of: item, in: store.allRegistrations)
+                    .filter { $0.id != item.id }
+                    .map(\.savedPageDeleteScope)
+                    .max {
+                        SameURLSiteGroup.deleteHardness(of: $0)
+                            < SameURLSiteGroup.deleteHardness(of: $1)
+                    } ?? "all",
+                groupRegistrationIDs: SameURLSiteGroup
+                    .registrations(
+                        of: item, in: store.allRegistrations)
+                    .map(\.id))
                 .id(item.id)
                 .preferredColorScheme(appearanceColorScheme)
         }
@@ -4609,7 +4696,7 @@ struct ContentView: View {
             .preferredColorScheme(appearanceColorScheme)
         }
         .fullScreenCover(item: $browsingItem) { item in
-            BrowserView(item: item, session: browserSession, items: store.items, globalCheckTiming: globalCheckTiming, globalPageZoom: globalPageZoom, sequenceRemaining: sequenceQueue.count, onSequenceAction: sequenceQueue.isEmpty ? nil : { action in sequenceAdvance(action) }, onExitSequence: { sequenceQueue = [] }, onChecked: { id, date, kind in handleChecked(id, at: date, kind: kind) }, onZoomChanged: { id, zoom in store.setZoom(id, zoom: zoom) })
+            BrowserView(item: item, session: browserSession, items: store.items, effectiveTiming: { effectiveTiming(for: $0) }, globalPageZoom: globalPageZoom, sequenceRemaining: sequenceQueue.count, onSequenceAction: sequenceQueue.isEmpty ? nil : { action in sequenceAdvance(action) }, onExitSequence: { sequenceQueue = [] }, onChecked: { id, date, kind in handleChecked(id, at: date, kind: kind) }, onZoomChanged: { id, zoom in store.setZoom(id, zoom: zoom) })
                 .preferredColorScheme(appearanceColorScheme)
         }
         .fullScreenCover(item: $sequenceTaskCard) { card in
@@ -4737,7 +4824,7 @@ struct ContentView: View {
             Button("削除", role: .destructive) {
                 if let item = savedPageDeleteItem {
                     deleteSavedPages(item)
-                    message = item.savedPageDeleteScope == "read"
+                    message = store.effectiveSavedPageDeleteScope(for: item) == "read"
                         ? "「\(item.title)」の既読の保存ページを削除しました。"
                         : "「\(item.title)」の保存ページを削除しました。"
                 }
@@ -4745,7 +4832,7 @@ struct ContentView: View {
                 Task { await updateWebsiteDataSize() }
             }
         } message: {
-            Text(savedPageDeleteItem?.savedPageDeleteScope == "read"
+            Text(savedPageDeleteItem.map { store.effectiveSavedPageDeleteScope(for: $0) } == "read"
                  ? "現在のページより前の保存ページだけを削除します。登録や記録は消えません。"
                  : "このサイトの保存ページだけを削除します。登録や記録は消えません。")
         }
@@ -6024,7 +6111,24 @@ struct ContentView: View {
         }
     }
 
+    /// Queued saved pages due on connectivity (常時, and
+    /// Wi-Fi時のみ on Wi-Fi). Called on launch, foreground
+    /// return, connectivity return and unlock, so an entry
+    /// queued offline is fetched once reachable even if
+    /// the app was killed in between.
+    private func processSavedPagePendingOnConnectivity() {
+        guard !appLockGate.isLocked else { return }
+        browserSession.refreshWiFiJudgement()
+        guard browserSession.isOnline else { return }
+        let isWiFi = browserSession.isWiFi
+        Task {
+            await SavedPagePendingProcessor.process(
+                opportunity: .connectivity(isWiFi: isWiFi))
+        }
+    }
+
     private func processDeferredAfterUnlock() {
+        processSavedPagePendingOnConnectivity()
         checkAppGroupAtLaunch()
         openPendingLinkIfNeeded()
         if UserDefaults.standard.bool(forKey: "pocketLink.pendingOpenSettings") {
@@ -7689,7 +7793,7 @@ struct ContentView: View {
             item.isArchived != true &&
             (siteTimingFilterRaw == "all" ||
              (siteTimingFilterRaw == "excluded" ? item.isUpdateExcludedSite :
-              (!item.isUpdateExcludedSite && (item.checkTiming.flatMap(CheckTiming.init(rawValue:)) ?? globalCheckTiming).rawValue == siteTimingFilterRaw)))
+              (!item.isUpdateExcludedSite && store.effectiveTiming(for: item, global: globalCheckTiming).rawValue == siteTimingFilterRaw)))
         }
         switch siteSettingsSortRaw {
         case "added":
@@ -7864,7 +7968,7 @@ struct ContentView: View {
         Button("やめる", role: .cancel) {}
         Button("消す", role: .destructive) { clearSavedPages() }
     } message: {
-        Text("保存したページだけを消します。「消さない」設定のサイトの保存ページと、各サイトの記録は消えません。")
+        Text("保存したページを全部消します。「消さない」設定のサイトや、同じアドレスの登録で共有している分も消えます。各サイトの記録は消えません。")
     }
     .alert("設定を初期に戻しますか？", isPresented: $showingResetSettingsConfirm) {
         Button("やめる", role: .cancel) {}
@@ -9519,11 +9623,11 @@ struct ContentView: View {
         Button(role: .destructive) {
             savedPageDeleteItem = item
         } label: {
-            Label(item.savedPageDeleteScope == "read"
+            Label(store.effectiveSavedPageDeleteScope(for: item) == "read"
                   ? "既読の保存ページを削除" : "保存ページを削除",
                   systemImage: "trash.slash")
         }
-        .disabled(item.savedPageDeleteScope == "never")
+        .disabled(store.effectiveSavedPageDeleteScope(for: item) == "never")
         Button {
             browserSession.close(item.id)
             store.setArchived(item, true)
@@ -9978,14 +10082,13 @@ struct ContentView: View {
     }
 
     private func clearSavedPages() {
-        // Sites set to 「消さない」 keep their saved pages even
-        // in this all-sites clear.
-        let keptIDs = Set(store.items
-            .filter { $0.savedPageDeleteScope == "never" }
-            .map(\.id))
-        PageArchiveStore.removeAll(except: keptIDs)
+        // The settings clear deletes every saved page,
+        // shared same-URL pages included. A site's
+        // 「消さない」 setting governs only the usual
+        // per-site deletion menu, never this clear.
+        PageArchiveStore.removeAll()
         cardDidChange()
-        message = "保存したページを消しました。「消さない」設定のサイトと各サイトの記録は消していません。"
+        message = "保存したページを全部消しました。各サイトの記録は消していません。"
         Task { await updateWebsiteDataSize() }
     }
 
@@ -10029,17 +10132,25 @@ struct ContentView: View {
         }
     }
 
-    /// Deletes saved pages in the site's chosen scope. Read scope
-    /// keeps the TOP and the current page onward. Never called
+    /// Deletes saved pages in the shared scope: the
+    /// hardest-to-delete setting among same-URL
+    /// registrations. Read scope keeps the TOP and the
+    /// frontmost current page onward. Never called
     /// automatically.
     private func deleteSavedPages(_ item: LinkItem) {
-        switch item.savedPageDeleteScope {
+        switch store.effectiveSavedPageDeleteScope(for: item) {
         case "never":
             return
         case "read":
             novelStore.deleteReadSavedPages(for: item)
         default:
-            PageArchiveStore.remove(itemID: item.id)
+            // All scope for the whole group: remove
+            // through every registration so no shared
+            // copy is left under another one.
+            for registration in SameURLSiteGroup.registrations(
+                of: item, in: store.allRegistrations) {
+                PageArchiveStore.remove(itemID: registration.id)
+            }
         }
         cardDidChange()
     }
@@ -10066,7 +10177,7 @@ struct ContentView: View {
     private func prefetchEligible(_ item: LinkItem) -> Bool {
         guard novelStore.isNovel(item),
               novelStore.domainSettings(for: item).prefetchCount > 0 else { return false }
-        let timing = item.checkTiming.flatMap(CheckTiming.init(rawValue:)) ?? globalCheckTiming
+        let timing = store.effectiveTiming(for: item, global: globalCheckTiming)
         switch timing {
         case .always: return true
         case .wifiOnly: return browserSession.isWiFi
@@ -10076,7 +10187,7 @@ struct ContentView: View {
 
     private func timingLabel(for item: LinkItem) -> String {
         if item.isUpdateExcludedSite { return "更新対象外" }
-        return (item.checkTiming.flatMap(CheckTiming.init(rawValue:)) ?? globalCheckTiming).label
+        return store.effectiveTiming(for: item, global: globalCheckTiming).label
     }
 
     private func pullToRefresh() async {
@@ -10103,7 +10214,7 @@ struct ContentView: View {
         browserSession.refreshWiFiJudgement()
         pendingCheckAllIDs = nil
         let hasWiFiOnly = visibleItems.contains {
-            !$0.isUpdateExcludedSite && ($0.checkTiming.flatMap(CheckTiming.init(rawValue:)) ?? globalCheckTiming) == .wifiOnly
+            !$0.isUpdateExcludedSite && store.effectiveTiming(for: $0, global: globalCheckTiming) == .wifiOnly
         }
         if hasWiFiOnly && !browserSession.isWiFi {
             showingCheckAllAccessPrompt = true
@@ -10118,7 +10229,7 @@ struct ContentView: View {
         guard !targets.isEmpty else { return }
         pendingCheckAllIDs = Set(targets.map(\.id))
         let hasWiFiOnly = targets.contains {
-            ($0.checkTiming.flatMap(CheckTiming.init(rawValue:)) ?? globalCheckTiming) == .wifiOnly
+            store.effectiveTiming(for: $0, global: globalCheckTiming) == .wifiOnly
         }
         if hasWiFiOnly && !browserSession.isWiFi {
             showingCheckAllAccessPrompt = true
@@ -10133,18 +10244,21 @@ struct ContentView: View {
         pendingCheckAllIDs = nil
         let eligible = baseItems.filter { !$0.isUpdateExcludedSite }
         let targets = eligible.filter { item in
-            let timing = item.checkTiming.flatMap(CheckTiming.init(rawValue:)) ?? globalCheckTiming
+            let timing = store.effectiveTiming(for: item, global: globalCheckTiming)
             return includeWiFiOnly || timing != .wifiOnly
         }
         let skipped = eligible.count - targets.count
-        beginCheckBatch(targets: targets, skippedCount: skipped)
+        beginCheckBatch(
+            targets: targets, skippedCount: skipped, manual: true)
     }
 
     /// One update = site checks, then prefetch, then one
     /// re-notification at the very end (finishCheckBatch).
     /// Screen parameters cap how many checks run at once and
     /// how long the whole update may take.
-    private func beginCheckBatch(targets: [LinkItem], skippedCount: Int) {
+    private func beginCheckBatch(
+        targets: [LinkItem], skippedCount: Int, manual: Bool
+    ) {
         let parameters = TimeoutSettingsStore.parameters(for: .screen)
         checkBatchGeneration += 1
         let generation = checkBatchGeneration
@@ -10153,6 +10267,8 @@ struct ContentView: View {
         checkBatchDeadline = Date().addingTimeInterval(
             TimeInterval(parameters.overallSeconds))
         checkBatchPrefetchStarted = false
+        checkBatchManual = manual
+        prefetchBodyFailureIDs.subtract(targets.map(\.id))
         checkAllIDs = Set(targets.map(\.id))
         checkBatchTargetCount = targets.count + skippedCount
         checkBatchSkippedCount = skippedCount
@@ -10197,14 +10313,25 @@ struct ContentView: View {
               browserSession.checkingIDs.intersection(checkAllIDs).count
                 < max(1, parameters.parallelCount) {
             let item = checkBatchQueue.removeFirst()
-            performCheck(item, individual: false)
+            performCheck(
+                item, individual: false, manual: checkBatchManual)
         }
     }
 
     private func finishCheckBatch() {
-        let fresh = checkBatchFreshIDs.intersection(checkAllIDs).count
-        let cache = checkBatchCacheIDs.intersection(checkAllIDs).count
+        // A site whose prefetch opened a page but could
+        // not keep it as the saved body (save failed /
+        // login screen) counts as failed, not as fetched.
+        let bodyFailed = prefetchBodyFailureIDs
+            .intersection(checkAllIDs)
+        let fresh = checkBatchFreshIDs
+            .intersection(checkAllIDs)
+            .subtracting(bodyFailed).count
+        let cache = checkBatchCacheIDs
+            .intersection(checkAllIDs)
+            .subtracting(bodyFailed).count
         let failed = max(0, checkAllIDs.count - fresh - cache)
+        prefetchBodyFailureIDs.subtract(checkAllIDs)
         if checkBatchTargetCount > 0 {
             showCheckResult("更新 対象\(checkBatchTargetCount)・新規取得\(fresh)・キャッシュ\(cache)・失敗\(failed)・見送り\(checkBatchSkippedCount)")
         }
@@ -10335,11 +10462,20 @@ struct ContentView: View {
                !deletedTags.isEmpty {
                 preview.linkText! += "・削除済みタグ \(deletedTags.count)件"
             }
-            if let manifest = backup.savedPagesManifest {
+            if let manifest = backup.savedPagesManifest,
+               manifest.includesSavedPages {
                 preview.linkText! += "・保存ページ \(manifest.pages.count)件"
+            }
+            if let pending = backup.pendingSavedPages {
+                preview.linkText! += "・保存待ち \(pending.count)件"
             }
         } else if backup.settings != nil {
             preview.linkText = "タグ \(backup.settings?.categories?.count ?? 0)件（リンクは含まれていません）"
+            if let pending = backup.pendingSavedPages {
+                preview.linkText! += "・保存待ち \(pending.count)件"
+            }
+        } else if let pending = backup.pendingSavedPages {
+            preview.linkText = "保存待ち \(pending.count)件"
         }
         if let tasks = backup.settings?.tasks {
             preview.taskText = "タスク \(tasks.definitions.count)件・回 \(tasks.occurrences.count)件・テンプレート \(tasks.templates?.count ?? 0)件・追加後 \(taskStore.definitions.count + tasks.definitions.count)件／置換後 \(tasks.definitions.count)件"
@@ -10792,7 +10928,15 @@ struct ContentView: View {
         // anything is changed, so a broken ZIP abandons the
         // whole restore with current data untouched. A
         // backup without saved pages (JSON, or a ZIP whose
-        // catalogue says none) never touches them.
+        // catalogue says none) never touches them: pages
+        // are extracted only when the catalogue's
+        // `includesSavedPages` is set, so a catalogue
+        // carrying only 保存待ち cannot clear them.
+        // 保存待ち itself follows the links choice too
+        // (applied below, after the links): 置換 takes the
+        // recorded list as written and keeps the current
+        // queue when none was recorded, 追加 adds only
+        // what is missing, 読み込まない leaves it alone.
         var stagedSavedPages: [(
             page: SavedPageBackupManifest.Page, url: URL)]?
         var savedPagesStagingDirectory: URL?
@@ -10806,6 +10950,7 @@ struct ContentView: View {
             }
         }
         if let manifest = backup.savedPagesManifest,
+           manifest.includesSavedPages,
            backup.links != nil, options.links != .skip {
             guard let archiveURL = backup.savedPagesArchiveURL
             else {
@@ -10834,6 +10979,12 @@ struct ContentView: View {
         // Notices shown with the completion message (a
         // restored backup folder that could not be opened).
         var restoreNotices: [String] = []
+        // Cookies to restore, held until the completion
+        // message is set below: the import is asynchronous,
+        // and its result notice is added to that message,
+        // so it must not race the synchronous assignment.
+        var cookieRestore: (cookies: [BackupCookie],
+                            replace: Bool)?
         // Weather / health states the backup carries as on:
         // checked once after the restore, without asking
         // for any permission.
@@ -10904,7 +11055,13 @@ struct ContentView: View {
                         store.items.map { ($0.urlString, $0.id) },
                         uniquingKeysWith: { first, _ in first })
                     store.importItems(uniqueLinks, merge: false)
-                    if backup.savedPagesManifest == nil {
+                    // Only a backup that actually carries
+                    // saved pages replaces them below; a
+                    // catalogue without them (保存待ち
+                    // only) keeps the current pages, handed
+                    // to the same-URL site as here.
+                    if backup.savedPagesManifest?
+                        .includesSavedPages != true {
                         for item in uniqueLinks {
                             if let previousID = previousIDByURL[item.urlString],
                                previousID != item.id {
@@ -11323,13 +11480,11 @@ struct ContentView: View {
             // Cookies (login state) likewise. No cookie
             // field keeps the current cookies; a written
             // empty list clears them under 上書き / 置換 and
-            // leaves them under 今ある記録を残す.
+            // leaves them under 今ある記録を残す. The
+            // import itself runs after the completion
+            // message is set (see `cookieRestore`).
             if let cookies = backup.cookies {
-                let replace = overwriteRecords
-                Task { @MainActor in
-                    await BackupCookieStore.importCookies(
-                        cookies, replace: replace)
-                }
+                cookieRestore = (cookies, overwriteRecords)
             }
         }
 
@@ -11663,6 +11818,25 @@ struct ContentView: View {
                     "保存ページを最後まで戻せませんでした。")
             }
         }
+        // 保存待ち follows the links choice, against the
+        // sites as restored (deletion-pending included,
+        // so an entry for such a site pauses with it and
+        // is cancelled if its deletion is finalised
+        // below). No recorded 保存待ち (nil) leaves the
+        // current queue alone even on a replace; a
+        // recorded empty list clears it on a replace.
+        if options.links != .skip,
+           let pendingSavedPages = backup.pendingSavedPages {
+            let destinations = store.items
+                + store.deletionPendingItems
+            if options.links == .replace {
+                SavedPagePendingStore.replaceWithRestored(
+                    pendingSavedPages, sites: destinations)
+            } else {
+                SavedPagePendingStore.addMissingRestored(
+                    pendingSavedPages, sites: destinations)
+            }
+        }
         _ = store.finalizeExpiredSiteDeletions()
         // Novel data the restore did not touch (小説を
         // リストアしない, or a file without it) stays in the
@@ -11683,8 +11857,32 @@ struct ContentView: View {
         updateBadge()
         refreshUnlockNotice()
         refreshNotifications()
-        message = (["リストアしました。"] + restoreNotices)
-            .joined(separator: "\n")
+        let completionMessage =
+            (["リストアしました。"] + restoreNotices)
+                .joined(separator: "\n")
+        message = completionMessage
+        if let cookieRestore {
+            // Started only now, so the notice below is
+            // added to the completion message instead of
+            // racing its assignment. If that message has
+            // already been dismissed, the notice is shown
+            // on its own; if another message replaced it,
+            // the notice joins that one rather than being
+            // lost or overwriting it.
+            Task { @MainActor in
+                let result = await BackupCookieStore
+                    .importCookies(
+                        cookieRestore.cookies,
+                        replace: cookieRestore.replace)
+                guard let notice = result.noticeText
+                else { return }
+                if let current = message {
+                    message = current + "\n" + notice
+                } else {
+                    message = notice
+                }
+            }
+        }
         // One check each for the weather / health states
         // the backup carried as on. Neither asks for a
         // permission; results use the usual small message.
@@ -11717,7 +11915,7 @@ struct ContentView: View {
 
     private func requestCheck(_ item: LinkItem) {
         browserSession.refreshWiFiJudgement()
-        let timing = item.checkTiming.flatMap(CheckTiming.init(rawValue:)) ?? globalCheckTiming
+        let timing = store.effectiveTiming(for: item, global: globalCheckTiming)
         if timing == .wifiOnly && !browserSession.isWiFi {
             pendingCheckItem = item
         } else {
@@ -11725,7 +11923,10 @@ struct ContentView: View {
         }
     }
 
-    private func performCheck(_ item: LinkItem, individual: Bool = true) {
+    private func performCheck(
+        _ item: LinkItem, individual: Bool = true,
+        manual: Bool = true
+    ) {
         stoppedCheckIDs.remove(item.id)
         // Shared with background checks: never check the same site
         // twice at once. A stale mark (60s+) is ignored.
@@ -11745,13 +11946,21 @@ struct ContentView: View {
             pendingIndividualCheckIDs.insert(item.id)
             individualCheckKinds[item.id] = nil
             successfulCheckIDs.remove(item.id)
+            prefetchBodyFailureIDs.remove(item.id)
+        }
+        if manual {
+            manualCheckSiteIDs.insert(item.id)
         }
         let isNovel = novelStore.isNovel(item)
         if isNovel {
             // Keep the spinner going until the next-episode check ends.
             browserSession.retainChecking(item.id)
         }
-        browserSession.check(item, globalCheckTiming: globalCheckTiming) { id, date, kind in
+        browserSession.check(
+            item,
+            timing: store.effectiveTiming(
+                for: item, global: globalCheckTiming)
+        ) { id, date, kind in
             handleChecked(id, at: date, kind: kind)
         }
         if isNovel {
@@ -11762,7 +11971,9 @@ struct ContentView: View {
                 // only after every update check has settled.
                 if individual, !stoppedCheckIDs.contains(item.id),
                    prefetchEligible(item) {
-                    await novelPrefetch.run(items: [item], mode: .screen)
+                    let failed = await novelPrefetch.run(
+                        items: [item], mode: .screen)
+                    prefetchBodyFailureIDs.formUnion(failed)
                 }
                 browserSession.releaseChecking(item.id)
             }
@@ -11797,15 +12008,47 @@ struct ContentView: View {
             successfulCheckIDs.remove(id)
         }
         if !finishedIndividualIDs.isEmpty {
-            let fresh = finishedIndividualIDs.filter { individualCheckKinds[$0] == .fresh }.count
-            let cache = finishedIndividualIDs.filter { individualCheckKinds[$0] == .cache }.count
+            // Prefetch that opened a page but could not
+            // keep it as the saved body counts as failed.
+            let bodyFailed = prefetchBodyFailureIDs
+                .intersection(finishedIndividualIDs)
+            let fresh = finishedIndividualIDs.filter {
+                individualCheckKinds[$0] == .fresh
+                    && !bodyFailed.contains($0)
+            }.count
+            let cache = finishedIndividualIDs.filter {
+                individualCheckKinds[$0] == .cache
+                    && !bodyFailed.contains($0)
+            }.count
             let failed = max(0, finishedIndividualIDs.count - fresh - cache)
+            prefetchBodyFailureIDs.subtract(finishedIndividualIDs)
             showCheckResult("更新 対象\(finishedIndividualIDs.count)・新規取得\(fresh)・キャッシュ\(cache)・失敗\(failed)・見送り0")
             Task { await updateWebsiteDataSize() }
             // Individual update (check + prefetch) ended.
             cardDidChange()
         }
         for id in removed { individualCheckKinds[id] = nil }
+        // A manual update of a site is the opportunity for
+        // its 手動 saved-page pending entries (and any
+        // other condition's, as explicit access). A check
+        // the user stopped does not count.
+        let manualFinishedIDs = removed.filter {
+            manualCheckSiteIDs.contains($0)
+                && !stoppedCheckIDs.contains($0)
+        }
+        manualCheckSiteIDs.subtract(removed)
+        if !manualFinishedIDs.isEmpty {
+            let isOnline = browserSession.isOnline
+            let isWiFi = browserSession.isWiFi
+            Task {
+                for id in manualFinishedIDs {
+                    await SavedPagePendingProcessor.process(
+                        opportunity: .manualUpdate(
+                            siteID: id, isOnline: isOnline,
+                            isWiFi: isWiFi))
+                }
+            }
+        }
         if !checkAllIDs.isEmpty {
             startQueuedChecks()
         }
@@ -11825,9 +12068,10 @@ struct ContentView: View {
                 }
                 let deadline = checkBatchDeadline
                 Task {
-                    await novelPrefetch.run(
+                    let failed = await novelPrefetch.run(
                         items: prefetchItems, mode: .screen,
                         deadline: deadline)
+                    prefetchBodyFailureIDs.formUnion(failed)
                     for item in prefetchItems {
                         browserSession.releaseChecking(item.id)
                     }
@@ -12284,7 +12528,7 @@ struct ContentView: View {
             }) ?? false {
                 return false
             }
-            let timing = item.checkTiming.flatMap(CheckTiming.init(rawValue:)) ?? globalCheckTiming
+            let timing = store.effectiveTiming(for: item, global: globalCheckTiming)
             return timing == .always || timing == .wifiOnly
         }
         guard !eligible.isEmpty else { return }
@@ -12294,7 +12538,7 @@ struct ContentView: View {
             let day = Self.dayKey(for: Date())
             if lastPrefetchSkippedNoticeDay != day {
                 lastPrefetchSkippedNoticeDay = day
-                beginCheckBatch(targets: [], skippedCount: eligible.count)
+                beginCheckBatch(targets: [], skippedCount: eligible.count, manual: false)
             }
             return
         }
@@ -12305,7 +12549,7 @@ struct ContentView: View {
         }
         guard !targets.isEmpty else { return }
         for item in targets { lastPrefetchAttempts[item.id] = now }
-        beginCheckBatch(targets: targets, skippedCount: 0)
+        beginCheckBatch(targets: targets, skippedCount: 0, manual: false)
     }
 
     private func updateBadge() {
@@ -12373,9 +12617,17 @@ struct ContentView: View {
         updateBadge()
     }
 
+    /// Fetch condition for a site's shared saved pages:
+    /// the strictest among same-URL registrations.
+    private func effectiveTiming(for item: LinkItem) -> CheckTiming {
+        store.effectiveTiming(for: item, global: globalCheckTiming)
+    }
+
     private func open(_ item: LinkItem) {
         store.markOpened(item)
-        browserSession.open(item, globalCheckTiming: globalCheckTiming) { id, date, kind in handleChecked(id, at: date, kind: kind) }
+        browserSession.open(
+            item, timing: effectiveTiming(for: item)
+        ) { id, date, kind in handleChecked(id, at: date, kind: kind) }
         browsingItem = item
     }
 
@@ -12432,7 +12684,9 @@ struct ContentView: View {
                     }
                 } else if browsingItem != nil {
                     store.markOpened(item)
-                    browserSession.open(item, globalCheckTiming: globalCheckTiming) { id, date, kind in
+                    browserSession.open(
+                        item, timing: effectiveTiming(for: item)
+                    ) { id, date, kind in
                         handleChecked(id, at: date, kind: kind)
                     }
                 } else {
@@ -12547,12 +12801,21 @@ struct ContentView: View {
                     || (head[2] == 0x07 && head[3] == 0x08))
             let data: Data
             var savedPagesManifest: SavedPageBackupManifest?
+            var pendingSavedPages:
+                [SavedPageBackupManifest.PendingSavedPage]?
             if isZip {
                 // An empty ZIP, one without the catalogue,
                 // a broken one, or an unrelated ZIP is
                 // rejected here, before anything is shown.
                 let read = try BackupArchiveFile.read(at: url)
                 data = read.backupJSON
+                // 保存待ち is recorded in the catalogue
+                // whether or not saved-page bodies are
+                // included, so it is kept either way; the
+                // catalogue itself (and the ZIP copy) is
+                // kept only for a saved-page restore.
+                pendingSavedPages =
+                    read.manifest.pendingSavedPages
                 if read.manifest.includesSavedPages {
                     savedPagesManifest = read.manifest
                     let copy = FileManager.default
@@ -12717,6 +12980,7 @@ struct ContentView: View {
                 throw CocoaError(.fileReadCorruptFile)
             }
             pending.savedPagesManifest = savedPagesManifest
+            pending.pendingSavedPages = pendingSavedPages
             pending.savedPagesArchiveURL = keptArchiveURL
             pending.prepareForRestore()
             pendingBackup = pending
@@ -12739,7 +13003,11 @@ struct ImportBackupView: View {
     @State private var options = ImportOptions()
 
     private var hasLinksOrTags: Bool {
+        // 保存待ち follows the links choice, so its
+        // section (and the count in the preview) shows
+        // even when the file carries no links or settings.
         backup.links != nil || backup.settings != nil
+            || backup.pendingSavedPages != nil
     }
     private var hasTasks: Bool { backup.settings?.tasks != nil }
     private var hasNotifications: Bool { backup.settings != nil }
@@ -12961,6 +13229,7 @@ extension URL: @retroactive Identifiable { public var id: String { absoluteStrin
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("7.45", ["保存ページを同じURLで共有し、オフラインで開けなかったページを保存待ちに入れるようにしました。ログイン画面で前の保存を残し、保存ページの記録も離れる前に回収します。"]),
         ("7.44", ["更新直後にデータを読めない画面が出る不具合を直しました。"]),
         ("7.43", ["過去のタスク一覧と、タグを『すべて』に含めるかどうかを設定できるようにしました。ポイントの二重付与を防ぎ、通知を開けたあとに消えるようにし、終わったデータの再表示を3段階にしました。"]),
         ("7.42", ["設定とバックアップの仕組みを整理し、保存ページも含めたZIPバックアップを作れるようにしました。タグ編集画面を追加し、対象にする／しないと対象の日を分けて設定できるようにしました。"]),
@@ -14835,14 +15104,29 @@ struct LinkEditView: View {
     let categories: [String]
     let onSave: (LinkItem) -> Void
     var onCardChanged: () -> Void = {}
+    /// Hardest saved-page deletion scope among the other
+    /// same-URL registrations, and the group's IDs: the
+    /// shared pages follow the hardest setting, so the
+    /// clear button here must too.
+    var otherRegistrationsDeleteScope: String = "all"
+    var groupRegistrationIDs: [UUID] = []
 
     @StateObject private var draft: LinkEditDraft
-    init(item: LinkItem?, categories: [String], onSave: @escaping (LinkItem) -> Void, onCardChanged: @escaping () -> Void = {}) {
+    init(item: LinkItem?, categories: [String], onSave: @escaping (LinkItem) -> Void, onCardChanged: @escaping () -> Void = {}, otherRegistrationsDeleteScope: String = "all", groupRegistrationIDs: [UUID] = []) {
         original = item
         self.categories = categories
         self.onSave = onSave
         self.onCardChanged = onCardChanged
+        self.otherRegistrationsDeleteScope =
+            otherRegistrationsDeleteScope
+        self.groupRegistrationIDs = groupRegistrationIDs
         _draft = StateObject(wrappedValue: LinkEditDraft(item: item, categories: categories))
+    }
+
+    private var effectiveDeleteScope: String {
+        SameURLSiteGroup.harderScope(
+            draft.savedPageDeleteMode,
+            otherRegistrationsDeleteScope)
     }
 
     var body: some View {
@@ -14930,18 +15214,23 @@ struct LinkEditView: View {
                         Button(role: .destructive) {
                             var target = original
                             target.savedPageDeleteMode = draft.savedPageDeleteMode
-                            if target.savedPageDeleteScope == "read" {
+                            if effectiveDeleteScope == "read" {
                                 NovelStore.shared
                                     .deleteReadSavedPages(for: target)
-                            } else {
-                                PageArchiveStore.remove(itemID: target.id)
+                            } else if effectiveDeleteScope != "never" {
+                                for id in groupRegistrationIDs.isEmpty
+                                    ? [target.id]
+                                    : groupRegistrationIDs {
+                                    PageArchiveStore.remove(
+                                        itemID: id)
+                                }
                             }
                             draft.novelCacheCleared = true
                             onCardChanged()
                         } label: {
                             Label("保存ページをクリア", systemImage: "trash")
                         }
-                        .disabled(draft.savedPageDeleteMode == "never")
+                        .disabled(effectiveDeleteScope == "never")
                         if draft.novelCacheCleared {
                             Text("保存ページを消しました。続き位置は残っています。")
                                 .font(.caption)
@@ -15339,7 +15628,10 @@ final class ReminderStore: ObservableObject {
         if items.contains(where: {
             $0.isEnabled && $0.condition == .cleanupTarget
         }) {
-            results[.cleanupTarget] = !OrphanCleanup.scan().isEmpty
+            // Includes saved-page pending entries that
+            // failed three or more times.
+            results[.cleanupTarget] =
+                OrphanCleanup.hasCleanupTarget()
         }
         conditionResults = results
     }
@@ -16196,8 +16488,13 @@ final class BrowserSession: ObservableObject {
     private let pathMonitor = NWPathMonitor()
     private let wifiPathMonitor = NWPathMonitor(requiredInterfaceType: .wifi)
     @Published private(set) var isWiFi = false
+    /// Whether any network path is usable. Saved-page
+    /// pending entries due on connectivity return are
+    /// fetched when this turns true (or Wi-Fi appears).
+    @Published private(set) var isOnline = false
     private var defaultPathUsesWiFi = false
     private var wifiPathSatisfied = false
+    private var pathSatisfied = false
 
     init() {
         if let ids = StoredJSON.load(
@@ -16215,28 +16512,51 @@ final class BrowserSession: ObservableObject {
             // only satisfied when Wi-Fi is actually usable, so mobile
             // data + VPN is not mistaken for Wi-Fi.
             let usesWiFi = path.usesInterfaceType(.wifi)
+            let satisfied = path.status == .satisfied
             Task { @MainActor in
                 guard let self else { return }
-                self.applyWiFiJudgement(defaultPathUsesWiFi: usesWiFi, wifiPathSatisfied: self.wifiPathSatisfied)
+                self.applyConnectivity(
+                    pathSatisfied: satisfied,
+                    defaultPathUsesWiFi: usesWiFi,
+                    wifiPathSatisfied: self.wifiPathSatisfied)
             }
         }
         wifiPathMonitor.pathUpdateHandler = { [weak self] path in
             let satisfied = path.status == .satisfied
             Task { @MainActor in
                 guard let self else { return }
-                self.applyWiFiJudgement(defaultPathUsesWiFi: self.defaultPathUsesWiFi, wifiPathSatisfied: satisfied)
+                self.applyConnectivity(
+                    pathSatisfied: self.pathSatisfied,
+                    defaultPathUsesWiFi: self.defaultPathUsesWiFi,
+                    wifiPathSatisfied: satisfied)
             }
         }
         pathMonitor.start(queue: DispatchQueue(label: "pocketLink.pathMonitor"))
         wifiPathMonitor.start(queue: DispatchQueue(label: "pocketLink.wifiPathMonitor"))
     }
 
-    private func applyWiFiJudgement(defaultPathUsesWiFi: Bool, wifiPathSatisfied: Bool) {
+    private func applyConnectivity(
+        pathSatisfied: Bool, defaultPathUsesWiFi: Bool,
+        wifiPathSatisfied: Bool
+    ) {
+        let wasOnline = isOnline
+        let wasWiFi = isWiFi
+        self.pathSatisfied = pathSatisfied
+        isOnline = pathSatisfied || wifiPathSatisfied
         let changed = self.defaultPathUsesWiFi != defaultPathUsesWiFi
             || self.wifiPathSatisfied != wifiPathSatisfied
         self.defaultPathUsesWiFi = defaultPathUsesWiFi
         self.wifiPathSatisfied = wifiPathSatisfied
         isWiFi = defaultPathUsesWiFi || wifiPathSatisfied
+        // Connectivity returning (or Wi-Fi appearing) is
+        // the opportunity for queued saved pages.
+        if (!wasOnline && isOnline) || (!wasWiFi && isWiFi) {
+            NotificationCenter.default.post(
+                name: Notification.Name(
+                    "pocketLink.connectivityRestored"),
+                object: nil,
+                userInfo: ["isWiFi": isWiFi])
+        }
         if changed {
             PageDiagnostic.record(
                 "Wi-Fi判定変化 通常経路Wi-Fi=" + String(defaultPathUsesWiFi)
@@ -16251,7 +16571,8 @@ final class BrowserSession: ObservableObject {
     /// path update was delayed or arrived out of order.
     @discardableResult
     func refreshWiFiJudgement() -> Bool {
-        applyWiFiJudgement(
+        applyConnectivity(
+            pathSatisfied: pathMonitor.currentPath.status == .satisfied,
             defaultPathUsesWiFi: pathMonitor.currentPath.usesInterfaceType(.wifi),
             wifiPathSatisfied: wifiPathMonitor.currentPath.status == .satisfied
         )
@@ -16266,9 +16587,29 @@ final class BrowserSession: ObservableObject {
     }
 
     func clearOpened() {
+        // Closing every site leaves each page: collect
+        // records and re-save late content first. Pages
+        // stay alive in the task until that finishes.
+        let leaving = Array(pages.values)
         openedIDs = []
         currentID = nil
         pages.removeAll()
+        Task { @MainActor in
+            for page in leaving {
+                await page.leaveCurrentPage()
+            }
+        }
+    }
+
+    /// Leaves the currently shown page (back to the list):
+    /// records are collected and late content re-saved.
+    /// The page stays retained for reopening.
+    func leaveCurrentPage() {
+        guard let currentID, let page = pages[currentID]
+        else { return }
+        Task { @MainActor in
+            await page.leaveCurrentPage()
+        }
     }
 
     /// Pulls every open page's localStorage into the app's held
@@ -16280,10 +16621,19 @@ final class BrowserSession: ObservableObject {
         }
     }
 
-    func open(_ item: LinkItem, globalCheckTiming: CheckTiming, onChecked: @escaping (UUID, Date, CheckFetchKind) -> Void) {
+    /// `timing` is the site's effective fetch condition
+    /// (strictest among same-URL registrations), resolved
+    /// by the caller that owns the site list.
+    func open(_ item: LinkItem, timing: CheckTiming, onChecked: @escaping (UUID, Date, CheckFetchKind) -> Void) {
         refreshWiFiJudgement()
+        // Opening another site leaves the current page.
+        if let currentID, currentID != item.id,
+           let leaving = pages[currentID] {
+            Task { @MainActor in
+                await leaving.leaveCurrentPage()
+            }
+        }
         if let existing = pages[item.id], existing.url == item.url {
-            let timing: CheckTiming = item.isUpdateExcludedSite ? .manual : (item.checkTiming.flatMap(CheckTiming.init(rawValue:)) ?? globalCheckTiming)
             if existing.loadFailed || existing.needsAccessPrompt {
                 pages[item.id] = nil
                 PageDiagnostic.record("失敗した保持ページを破棄 host=" + (item.url?.host ?? "-") + " Wi-Fi判定=" + String(isWiFi) + " 実効タイミング=" + timing.label)
@@ -16295,10 +16645,21 @@ final class BrowserSession: ObservableObject {
             openedIDs.append(item.id)
         }
         currentID = item.id
-        _ = page(for: item, globalCheckTiming: globalCheckTiming, onChecked: onChecked)
+        _ = page(for: item, timing: timing, onChecked: onChecked)
         while openedIDs.count > maxOpened {
             guard let oldest = openedIDs.first(where: { $0 != currentID }) else { break }
             close(oldest)
+        }
+        // Opening the site is the opportunity for its
+        // キャッシュ利用 saved-page pending entries (and
+        // 常時 / Wi-Fi時のみ ones while reachable).
+        let isOnline = self.isOnline
+        let isWiFi = self.isWiFi
+        Task { @MainActor in
+            await SavedPagePendingProcessor.process(
+                opportunity: .siteOpened(
+                    siteID: item.id, isOnline: isOnline,
+                    isWiFi: isWiFi))
         }
     }
 
@@ -16339,7 +16700,7 @@ final class BrowserSession: ObservableObject {
         checkingIDs.remove(id)
     }
 
-    func check(_ item: LinkItem, globalCheckTiming: CheckTiming, onChecked: @escaping (UUID, Date, CheckFetchKind) -> Void) {
+    func check(_ item: LinkItem, timing: CheckTiming, onChecked: @escaping (UUID, Date, CheckFetchKind) -> Void) {
         refreshWiFiJudgement()
         checkingIDs.insert(item.id)
         let generation = (checkGenerations[item.id] ?? 0) + 1
@@ -16361,7 +16722,6 @@ final class BrowserSession: ObservableObject {
             }
             return
         }
-        let timing = item.isUpdateExcludedSite ? .manual : (item.checkTiming.flatMap(CheckTiming.init(rawValue:)) ?? globalCheckTiming)
         // Checking pages load only once, directly from the network:
         // the initial load is deferred so there is no first load to
         // cancel (its cancellation used to end the second load).
@@ -16407,6 +16767,13 @@ final class BrowserSession: ObservableObject {
     }
 
     func close(_ id: UUID) {
+        // Closing a site leaves its page: collect records
+        // and re-save late content before dropping it.
+        if let leaving = pages[id] {
+            Task { @MainActor in
+                await leaving.leaveCurrentPage()
+            }
+        }
         openedIDs.removeAll { $0 == id }
         pages[id] = nil
         if currentID == id { currentID = openedIDs.last }
@@ -16417,15 +16784,31 @@ final class BrowserSession: ObservableObject {
         refreshWiFiJudgement()
         let next = (index + offset + openedIDs.count) % openedIDs.count
         let nextID = openedIDs[next]
+        // Switching sites leaves the current page and
+        // opens the next one.
+        if nextID != currentID, let leaving = pages[currentID] {
+            Task { @MainActor in
+                await leaving.leaveCurrentPage()
+            }
+        }
         if let existing = pages[nextID], existing.loadFailed || existing.needsAccessPrompt {
             pages[nextID] = nil
             PageDiagnostic.record("失敗した保持ページを破棄 host=" + (existing.url?.host ?? "-") + " Wi-Fi判定=" + String(isWiFi))
         }
         self.currentID = nextID
+        if nextID != currentID {
+            let isOnline = self.isOnline
+            let isWiFi = self.isWiFi
+            Task { @MainActor in
+                await SavedPagePendingProcessor.process(
+                    opportunity: .siteOpened(
+                        siteID: nextID, isOnline: isOnline,
+                        isWiFi: isWiFi))
+            }
+        }
     }
 
-    func page(for item: LinkItem, globalCheckTiming: CheckTiming, globalPageZoom: Double = 1, onChecked: @escaping (UUID, Date, CheckFetchKind) -> Void) -> WebPage {
-        let timing = item.isUpdateExcludedSite ? .manual : (item.checkTiming.flatMap(CheckTiming.init(rawValue:)) ?? globalCheckTiming)
+    func page(for item: LinkItem, timing: CheckTiming, globalPageZoom: Double = 1, onChecked: @escaping (UUID, Date, CheckFetchKind) -> Void) -> WebPage {
         if let page = pages[item.id], page.url == item.url, page.timing == timing {
             page.webView.pageZoom = item.pageZoom ?? globalPageZoom
             return page
@@ -16491,9 +16874,21 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
     private var manualGateToken: String?
     private var manualGateBypass = false
     private var manualPauseActive = false
+    private let itemTitle: String
+    /// How the page on screen was reached. Only a page
+    /// the user opened themselves is saved as-is (login
+    /// screen included) and re-saved when leaving it; an
+    /// automatic check must not overwrite the previous
+    /// body with a login screen.
+    private enum PageOrigin { case manual, autoCheck, archive }
+    private var pageOrigin: PageOrigin = .manual
+    private var lastFinishedURL: URL?
+    private var lastNavigationType: WKNavigationType = .other
+    private var leaveTask: Task<Void, Never>?
 
     init(item: LinkItem, timing: CheckTiming, isWiFi: Bool, globalPageZoom: Double = 1, initialURL: URL? = nil, allowArchive: Bool = true, deferInitialLoad: Bool = false, novelGateHost: String? = nil, onChecked: @escaping (UUID, Date, CheckFetchKind) -> Void, onCheckEnded: @escaping (UUID) -> Void = { _ in }) {
         itemID = item.id
+        itemTitle = item.title
         self.allowArchive = allowArchive
         self.novelGateHost = novelGateHost
         allowsSavedPageFallback = !deferInitialLoad
@@ -16526,7 +16921,7 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
             // Nothing is fetched from the network in these cases.
             let offline = timing == .cache || (timing == .wifiOnly && !isWiFi)
             let savedPage = (offline && allowArchive)
-                ? PageArchiveStore.load(itemID: item.id, expectedURL: loadURL) : nil
+                ? groupSavedPage(expectedURL: loadURL) : nil
             let archiveState: String
             if savedPage != nil { archiveState = "読み込み開始" }
             else if offline && allowArchive { archiveState = "なし" }
@@ -16534,6 +16929,7 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
             else { archiveState = "通常読み込み" }
             PageDiagnostic.record("新規ページ host=" + (loadURL.host ?? "-") + " Wi-Fi判定=" + String(isWiFi) + " 実効タイミング=" + timing.label + " 保存ページ=" + archiveState)
             if let saved = savedPage {
+                pageOrigin = .archive
                 loadedFromArchive = true
                 offlineArchiveMode = true
                 archiveFallback = saved
@@ -16629,11 +17025,130 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
         guard allowArchive else { completion(); return }
         webView.evaluateJavaScript(
             "window.__savedPageStorageSnapshot ? window.__savedPageStorageSnapshot(\(onlyIfChanged)) : null"
-        ) { result, _ in
+        ) { [weak self] result, _ in
             if let result {
-                SavedPageStorageBridge.handleCapture(result)
+                // Part of the records could not be held
+                // (too large); say so instead of letting
+                // them vanish unnoticed. Background
+                // safety-net captures stay quiet: leaving
+                // the page captures again and tells.
+                let captureResult =
+                    SavedPageStorageBridge.handleCapture(result)
+                if !onlyIfChanged,
+                   let captureResult,
+                   !captureResult.rejectedKinds.isEmpty {
+                    self?.showTransientMessage(
+                        "記録が大きすぎて預かれませんでした")
+                }
             }
             completion()
+        }
+    }
+
+    private func captureStorage() async {
+        await withCheckedContinuation { continuation in
+            captureCurrentStorage {
+                continuation.resume()
+            }
+        }
+    }
+
+    func showTransientMessage(_ text: String) {
+        savedPageFallbackMessage = text
+        let token = UUID()
+        savedPageFallbackMessageToken = token
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(5))
+            guard let self,
+                  self.savedPageFallbackMessageToken == token
+            else { return }
+            self.savedPageFallbackMessage = nil
+        }
+    }
+
+    private func savedPageOwnerID(for pageURL: URL) -> UUID? {
+        // Saved pages are shared between same-URL
+        // registrations, so the store answers for the
+        // whole group when the registered URL is given.
+        PageArchiveStore.hasSavedPage(
+            itemID: itemID, registeredURL: url, pageURL: pageURL)
+            ? itemID : nil
+    }
+
+    private func groupSavedPage(
+        expectedURL: URL
+    ) -> (data: Data, pageURL: URL)? {
+        PageArchiveStore.load(
+            itemID: itemID, registeredURL: url,
+            expectedURL: expectedURL)
+    }
+
+    /// Queues an unsaved page the user tried to open
+    /// offline and tells them it is not saved. External
+    /// links are queued too; the entry keeps the fetch
+    /// condition in effect now.
+    func registerSavedPagePending(url targetURL: URL) {
+        guard allowArchive,
+              targetURL.scheme == "http" || targetURL.scheme == "https",
+              savedPageOwnerID(for: targetURL) == nil else { return }
+        SavedPagePendingStore.add(
+            siteID: itemID, siteTitle: itemTitle,
+            url: targetURL, timing: timing)
+        showTransientMessage("このページは保存されていません")
+        PageDiagnostic.record(
+            "保存待ちへ登録 host=" + (targetURL.host ?? "-")
+                + " タイミング=" + timing.label)
+    }
+
+    /// Leaving the page the user opened: collect its
+    /// records first, then save it again so content that
+    /// appeared late is kept. A failure is retried once;
+    /// after that the previous save stays and nothing is
+    /// shown. Backgrounding never calls this.
+    func leaveCurrentPage() async {
+        if let leaveTask {
+            await leaveTask.value
+            return
+        }
+        let task = Task { @MainActor in
+            await performLeave()
+        }
+        leaveTask = task
+        await task.value
+        leaveTask = nil
+    }
+
+    private func performLeave() async {
+        await captureStorage()
+        guard allowArchive, pageOrigin == .manual,
+              !offlineArchiveMode, !loadedFromArchive,
+              let pageURL = webView.url,
+              pageURL.scheme == "http" || pageURL.scheme == "https",
+              let finished = lastFinishedURL,
+              PageArchiveStore.normalizedPageKey(finished)
+                == PageArchiveStore.normalizedPageKey(pageURL)
+        else { return }
+        for _ in 0..<2 {
+            guard webView.url == pageURL else { return }
+            guard let data = await createArchiveData(),
+                  !data.isEmpty, webView.url == pageURL
+            else { continue }
+            if PageArchiveStore.save(
+                itemID: itemID, registeredURL: url,
+                pageURL: pageURL, data: data) {
+                SavedPagePendingStore.remove(
+                    siteID: itemID, url: pageURL)
+                return
+            }
+        }
+    }
+
+    private func createArchiveData() async -> Data? {
+        await withCheckedContinuation { continuation in
+            webView.createWebArchiveData { result in
+                continuation.resume(
+                    returning: try? result.get())
+            }
         }
     }
 
@@ -16643,58 +17158,110 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
     }
 
     func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction, decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
-        if !offlineArchiveMode,
-           navigationAction.targetFrame?.isMainFrame == true,
-           let targetURL = navigationAction.request.url,
-           targetURL.scheme == "http" || targetURL.scheme == "https" {
-            lastNetworkURL = targetURL
-            savedPageFallbackAttempted = false
-            // Re-seed for the destination origin so in-site moves
-            // and cross-origin links keep the storage bridge.
-            installStorageBridge(for: targetURL)
-        }
-        if !offlineArchiveMode, !manualGateBypass,
-           let host = novelGateHost,
-           navigationAction.targetFrame?.isMainFrame == true,
-           let targetURL = navigationAction.request.url,
-           targetURL.scheme == "http" || targetURL.scheme == "https",
-           targetURL.host?.lowercased() == host.lowercased(),
-           navigationAction.navigationType != .backForward {
-            decisionHandler(.cancel)
-            loadManualGated(navigationAction.request)
-            return
-        }
-        guard offlineArchiveMode,
-              let targetURL = navigationAction.request.url,
-              targetURL.scheme == "http" || targetURL.scheme == "https" else {
-            decisionHandler(.allow)
-            return
-        }
-        // The saved page itself arrives as a local main-frame
-        // navigation to its original URL; let that one through.
-        // Links, redirects, script navigations and subframes must
-        // not fetch from the network while offline.
-        if allowNextLocalArchiveNavigation,
-           navigationAction.navigationType == .other,
-           navigationAction.targetFrame?.isMainFrame == true,
-           targetURL.host?.lowercased() == archivePageURL?.host?.lowercased() {
-            allowNextLocalArchiveNavigation = false
-            decisionHandler(.allow)
-            return
-        }
-        // Moving to another saved page of the same site (next /
-        // previous episode, TOP, episode jump) is served from
-        // storage instead of the network, so saved episodes can be
-        // read offline in order. Unsaved targets stay blocked.
-        if navigationAction.targetFrame?.isMainFrame == true,
-           PageArchiveStore.hasSavedPage(itemID: itemID, pageURL: targetURL) {
-            decisionHandler(.cancel)
-            Task { @MainActor [weak self] in
-                self?.loadSavedPage(url: targetURL)
+        let targetURL = navigationAction.request.url
+        let isMainFrame = navigationAction.targetFrame?.isMainFrame == true
+        let isHTTP = targetURL?.scheme == "http"
+            || targetURL?.scheme == "https"
+        if offlineArchiveMode, let targetURL, isHTTP {
+            // The saved page itself arrives as a local
+            // main-frame navigation to its original URL;
+            // let that one through. Links, redirects,
+            // script navigations and subframes must not
+            // fetch from the network while offline.
+            if allowNextLocalArchiveNavigation,
+               navigationAction.navigationType == .other,
+               isMainFrame,
+               targetURL.host?.lowercased()
+                   == archivePageURL?.host?.lowercased() {
+                allowNextLocalArchiveNavigation = false
+                decisionHandler(.allow)
+                return
             }
+            // Moving to another saved page of the same
+            // site (next / previous episode, TOP, episode
+            // jump) is served from storage instead of the
+            // network, so saved episodes can be read
+            // offline in order. A page saved under another
+            // registration of the same URL counts too.
+            if isMainFrame,
+               let ownerID = savedPageOwnerID(for: targetURL) {
+                decisionHandler(.cancel)
+                Task { @MainActor [weak self] in
+                    self?.loadSavedPage(
+                        url: targetURL, ownerID: ownerID)
+                }
+                return
+            }
+            // An unsaved page the user tapped is queued
+            // for saving at the next fetch opportunity,
+            // external links included, and the saved page
+            // on screen stays.
+            if isMainFrame,
+               navigationAction.navigationType == .linkActivated
+                   || navigationAction.navigationType == .backForward {
+                registerSavedPagePending(url: targetURL)
+            }
+            decisionHandler(.cancel)
             return
         }
-        decisionHandler(.cancel)
+        guard isMainFrame, let targetURL, isHTTP else {
+            decisionHandler(.allow)
+            return
+        }
+        lastNavigationType = navigationAction.navigationType
+        let request = navigationAction.request
+        let proceed = { [weak self] in
+            guard let self else {
+                decisionHandler(.cancel)
+                return
+            }
+            self.lastNetworkURL = targetURL
+            self.savedPageFallbackAttempted = false
+            // Re-seed for the destination origin so
+            // in-site moves and cross-origin links keep
+            // the storage bridge.
+            self.installStorageBridge(for: targetURL)
+            if navigationAction.navigationType == .linkActivated
+                || navigationAction.navigationType == .backForward
+                || navigationAction.navigationType == .formSubmitted
+                || navigationAction.navigationType == .formResubmitted {
+                self.pageOrigin = .manual
+            }
+            if !self.manualGateBypass,
+               let host = self.novelGateHost,
+               targetURL.host?.lowercased() == host.lowercased(),
+               navigationAction.navigationType != .backForward {
+                decisionHandler(.cancel)
+                self.loadManualGated(request)
+                return
+            }
+            decisionHandler(.allow)
+        }
+        // Moving to another page leaves the current one:
+        // collect its records and save it again first so
+        // late content is kept, then continue.
+        let userMove: Bool = {
+            switch navigationAction.navigationType {
+            case .linkActivated, .backForward,
+                 .formSubmitted, .formResubmitted:
+                return true
+            default:
+                return false
+            }
+        }()
+        if userMove, pageOrigin == .manual,
+           let currentURL = webView.url,
+           currentURL.scheme == "http"
+               || currentURL.scheme == "https",
+           PageArchiveStore.normalizedPageKey(currentURL)
+               != PageArchiveStore.normalizedPageKey(targetURL) {
+            Task { @MainActor [weak self] in
+                await self?.leaveCurrentPage()
+                proceed()
+            }
+        } else {
+            proceed()
+        }
     }
 
     func webView(_ webView: WKWebView, decidePolicyFor navigationResponse: WKNavigationResponse, decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void) {
@@ -16728,31 +17295,86 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
         let targetURL = webView.url ?? url
         let statusCode = mainFrameStatusCode
         mainFrameStatusCode = nil
+        lastFinishedURL = targetURL
+        let origin = pageOrigin
         // Save before reporting the check as done: checking pages are
         // discarded right after onChecked, so the archive must be in
         // storage by then. Archive-loaded pages are not re-saved.
+        // A page that opened but could not be saved, or an
+        // automatic check that fetched a login screen, ends
+        // as a failed check instead of a fresh one.
         let suppressSave = suppressNextArchiveSave
         suppressNextArchiveSave = false
         Task { @MainActor in
+            var saved = true
             if !wasArchive && !suppressSave {
-                await saveArchiveIfNeeded(pageURL: targetURL, statusCode: statusCode)
+                saved = await saveArchiveIfNeeded(
+                    pageURL: targetURL, statusCode: statusCode,
+                    origin: origin)
             }
             if shouldCheck {
-                let kind: CheckFetchKind
-                if let targetURL {
-                    kind = await CheckValidatorStore.check(itemID: itemID, url: targetURL)
+                if saved {
+                    let kind: CheckFetchKind
+                    if let targetURL {
+                        kind = await CheckValidatorStore.check(itemID: itemID, url: targetURL)
+                    } else {
+                        kind = .fresh
+                    }
+                    onChecked(itemID, Date(), kind)
                 } else {
-                    kind = .fresh
+                    onCheckEnded(itemID)
                 }
-                onChecked(itemID, Date(), kind)
             }
         }
     }
 
-    private func saveArchiveIfNeeded(pageURL: URL?, statusCode: Int?) async {
-        guard allowArchive, let pageURL else { return }
-        await PageSaver.save(webView: webView, itemID: itemID,
-                             pageURL: pageURL, statusCode: statusCode)
+    /// Saves the shown page and reports whether it was
+    /// kept. An automatic check that fetched a login
+    /// screen keeps the previous body instead; a page the
+    /// user opened themselves is saved as before, login
+    /// screen included.
+    private func saveArchiveIfNeeded(
+        pageURL: URL?, statusCode: Int?, origin: PageOrigin
+    ) async -> Bool {
+        guard allowArchive else { return true }
+        guard let pageURL,
+              pageURL.scheme == "http" || pageURL.scheme == "https"
+        else { return false }
+        if let statusCode, statusCode >= 400 { return false }
+        if origin == .autoCheck {
+            let html = await currentHTML()
+            if LoginPageDetector.isLikelyLoginPage(
+                url: pageURL, html: html) {
+                PageDiagnostic.record(
+                    "自動更新でログイン画面のため保存せず host="
+                        + (pageURL.host ?? "-"))
+                return false
+            }
+        }
+        let before = SavedPageSaveVerifier.snapshot(
+            pageURL: pageURL)
+        await PageSaver.save(
+            webView: webView, itemID: itemID,
+            registeredURL: url, pageURL: pageURL,
+            statusCode: statusCode)
+        let saved = SavedPageSaveVerifier.didSave(
+            itemID: itemID, registeredURL: url,
+            pageURL: pageURL, before: before)
+        if saved {
+            SavedPagePendingStore.remove(
+                siteID: itemID, url: pageURL)
+        }
+        return saved
+    }
+
+    private func currentHTML() async -> String? {
+        await withCheckedContinuation { continuation in
+            webView.evaluateJavaScript(
+                "document.documentElement ? document.documentElement.outerHTML : null"
+            ) { result, _ in
+                continuation.resume(returning: result as? String)
+            }
+        }
     }
 
     /// The archive load itself can fail when the app has no network
@@ -16774,6 +17396,7 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
         }
         PageDiagnostic.record("本文取り出し=成功 " + String(html.count) + "文字")
         archiveFallbackAttempted = true
+        pageOrigin = .archive
         loadedFromArchive = true
         offlineArchiveMode = true
         allowNextLocalArchiveNavigation = true
@@ -16810,8 +17433,12 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
 
     /// Shows the saved archive for a specific page of this site,
     /// staying in offline archive mode.
-    func loadSavedPage(url: URL) {
-        guard let saved = PageArchiveStore.load(itemID: itemID, expectedURL: url) else { return }
+    func loadSavedPage(url: URL, ownerID: UUID? = nil) {
+        guard let saved = PageArchiveStore.load(
+            itemID: ownerID ?? itemID, registeredURL: self.url,
+            expectedURL: url)
+        else { return }
+        pageOrigin = .archive
         loadedFromArchive = true
         offlineArchiveMode = true
         archiveFallback = saved
@@ -16839,12 +17466,13 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
         guard allowsSavedPageFallback, allowArchive, !loadedFromArchive,
               !savedPageFallbackAttempted,
               let targetURL = lastNetworkURL ?? webView.url ?? url,
-              let saved = PageArchiveStore.load(itemID: itemID, expectedURL: targetURL) else {
+              let saved = groupSavedPage(expectedURL: targetURL) else {
             return false
         }
         savedPageFallbackAttempted = true
         suppressNextArchiveSave = false
         mainFrameStatusCode = nil
+        pageOrigin = .archive
         loadedFromArchive = true
         offlineArchiveMode = true
         archiveFallback = saved
@@ -16862,14 +17490,8 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
             "通信失敗から保存ページへ切替 host=" + (saved.pageURL.host ?? "-")
                 + " error=" + String(errorCode)
         )
-        savedPageFallbackMessage = "通信できなかったため保存ページを表示しています"
-        let token = UUID()
-        savedPageFallbackMessageToken = token
-        Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .seconds(5))
-            guard let self, self.savedPageFallbackMessageToken == token else { return }
-            self.savedPageFallbackMessage = nil
-        }
+        showTransientMessage(
+            "通信できなかったため保存ページを表示しています")
         installStorageBridge(for: saved.pageURL)
         webView.load(saved.data, mimeType: "application/x-webarchive", characterEncodingName: "utf-8", baseURL: saved.pageURL)
         return true
@@ -16877,6 +17499,11 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
 
     func loadFromNetwork(saveArchive: Bool = true) {
         guard let targetURL = webView.url ?? url else { return }
+        // A checking-only page, and a check reload of an
+        // open page, are automatic fetches; a reload the
+        // user asked for on the shown page is theirs.
+        pageOrigin = (allowsSavedPageFallback && saveArchive)
+            ? .manual : .autoCheck
         suppressNextArchiveSave = !saveArchive
         lastNetworkURL = targetURL
         savedPageFallbackAttempted = false
@@ -16900,6 +17527,25 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
         }
     }
 
+    /// A page the user tried to open that could not be
+    /// fetched and is not saved is queued for saving.
+    /// Checking-only pages never queue: an automatic
+    /// check failing is not the user pressing a link.
+    /// Cache-only loads that miss the cache report
+    /// -2000 / -1008 instead of a connectivity error.
+    private func registerPendingAfterFailure(code: Int) {
+        guard allowsSavedPageFallback, allowArchive,
+              !loadedFromArchive,
+              Self.isConnectivityError(code)
+                  || code == -2000 || code == -1008,
+              lastNavigationType != .formSubmitted,
+              lastNavigationType != .formResubmitted,
+              lastNavigationType != .reload,
+              let targetURL = lastNetworkURL
+        else { return }
+        registerSavedPagePending(url: targetURL)
+    }
+
     private static func isConnectivityError(_ code: Int) -> Bool {
         [
             NSURLErrorTimedOut, NSURLErrorCannotFindHost,
@@ -16921,6 +17567,7 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
            showSavedPageAfterNetworkFailure(errorCode: nsError.code) {
             return
         }
+        registerPendingAfterFailure(code: nsError.code)
         suppressNextArchiveSave = false
         isLoading = false
         loadFailed = true
@@ -16954,6 +17601,7 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
            showSavedPageAfterNetworkFailure(errorCode: code) {
             return
         }
+        registerPendingAfterFailure(code: code)
         suppressNextArchiveSave = false
         isLoading = false
         loadFailed = true
@@ -16980,11 +17628,26 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
         windowFeatures: WKWindowFeatures
     ) -> WKWebView? {
         if offlineArchiveMode {
-            // Saved-page display must not fetch from the network.
+            // Saved-page display must not fetch from the
+            // network; an unsaved target is queued instead.
+            if let url = navigationAction.request.url {
+                registerSavedPagePending(url: url)
+            }
             return nil
         }
-        if navigationAction.targetFrame == nil, let url = navigationAction.request.url {
-            webView.load(URLRequest(url: url))
+        if navigationAction.targetFrame == nil,
+           let url = navigationAction.request.url {
+            // Leaving the current page for this link:
+            // collect records and re-save it first.
+            let currentURL = webView.url
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                await self.leaveCurrentPage()
+                guard self.webView.url == currentURL else { return }
+                self.pageOrigin = .manual
+                self.lastNavigationType = .linkActivated
+                self.webView.load(URLRequest(url: url))
+            }
         }
         return nil
     }
@@ -17100,7 +17763,10 @@ struct BrowserView: View {
     let item: LinkItem
     @ObservedObject var session: BrowserSession
     let items: [LinkItem]
-    let globalCheckTiming: CheckTiming
+    /// Effective fetch condition (strictest among
+    /// same-URL registrations), resolved by the owner of
+    /// the site list.
+    let effectiveTiming: (LinkItem) -> CheckTiming
     let globalPageZoom: Double
     var sequenceRemaining: Int = 0
     var onSequenceAction: ((SequenceAction) -> Void)? = nil
@@ -17115,7 +17781,7 @@ struct BrowserView: View {
 
     private func startNovelControllerIfNeeded() {
         if novelStore.isNovel(currentItem) {
-            let page = session.page(for: currentItem, globalCheckTiming: globalCheckTiming, globalPageZoom: globalPageZoom, onChecked: onChecked)
+            let page = session.page(for: currentItem, timing: effectiveTiming(currentItem), globalPageZoom: globalPageZoom, onChecked: onChecked)
             novelController.start(item: currentItem, page: page)
         } else {
             novelController.stop()
@@ -17123,7 +17789,7 @@ struct BrowserView: View {
     }
 
     var body: some View {
-        let page = session.page(for: currentItem, globalCheckTiming: globalCheckTiming, globalPageZoom: globalPageZoom, onChecked: onChecked)
+        let page = session.page(for: currentItem, timing: effectiveTiming(currentItem), globalPageZoom: globalPageZoom, onChecked: onChecked)
         let isNovel = novelStore.isNovel(currentItem)
         NavigationStack {
             VStack(spacing: 0) {
@@ -17160,6 +17826,10 @@ struct BrowserView: View {
             }
             .onDisappear {
                 novelController.stop()
+                // Back to the list (button or swipe): leave
+                // the page. Backgrounding does not disappear
+                // this view, so it is not included.
+                session.leaveCurrentPage()
             }
             .navigationBarTitleDisplayMode(.inline)
             .safeAreaInset(edge: .top) {
@@ -17191,6 +17861,7 @@ struct BrowserView: View {
                 ToolbarItem(placement: .topBarLeading) {
                     Button {
                         onExitSequence()
+                        session.leaveCurrentPage()
                         dismiss()
                     } label: {
                         Image(systemName: "chevron.left")
@@ -17222,7 +17893,7 @@ struct BrowserView: View {
                 ToolbarItemGroup(placement: .topBarTrailing) {
                     Button {
                         session.refreshWiFiJudgement()
-                        let timing = currentItem.checkTiming.flatMap(CheckTiming.init(rawValue:)) ?? globalCheckTiming
+                        let timing = effectiveTiming(currentItem)
                         if timing == .wifiOnly && !session.isWiFi {
                             showingReloadAccessPrompt = true
                         } else {

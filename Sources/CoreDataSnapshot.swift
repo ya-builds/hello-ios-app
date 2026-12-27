@@ -353,9 +353,28 @@ enum CoreDataSnapshotNormalizer {
                 .map(\.id))
         snapshot.savedPages = snapshot.savedPages
             .filter { siteIDs.contains($0.siteID) }
+        // The catalogue key is recomputed with the current
+        // normalisation (one place: PageArchiveStore), so
+        // rows written under older rules meet rows written
+        // now. Duplicates of one page under one site keep
+        // the newest save, matching the file-side sharing
+        // migration. Registrations of the same URL each
+        // keep their own row: the body is shared, the
+        // catalogue entry belongs to the registration.
         var catalogByKey: [String: SavedPageCatalogEntry] = [:]
-        for entry in snapshot.savedPages {
-            catalogByKey[entry.id] = entry
+        for var entry in snapshot.savedPages {
+            if let pageURL = URL(string: entry.urlString) {
+                entry.normalizedURL = PageArchiveStore
+                    .normalizedPageKey(pageURL)
+            }
+            if let existing = catalogByKey[entry.id] {
+                let keepNew = entry.savedAt > existing.savedAt
+                    || (entry.savedAt == existing.savedAt
+                        && entry.byteCount > existing.byteCount)
+                if keepNew { catalogByKey[entry.id] = entry }
+            } else {
+                catalogByKey[entry.id] = entry
+            }
         }
         snapshot.savedPages = catalogByKey.values.sorted {
             if $0.siteID != $1.siteID {

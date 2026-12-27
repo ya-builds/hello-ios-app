@@ -29,6 +29,54 @@ struct SavedPageBackupManifest: Codable {
     var appBuild: String?
     var includesSavedPages: Bool
     var pages: [Page]
+    /// Pages still waiting to be saved (保存待ち) when the
+    /// backup was made: the URL to fetch, the fetch
+    /// condition kept with it, and how many attempts have
+    /// failed. This travels in every ZIP backup, whether
+    /// or not saved-page bodies are included, because the
+    /// catalogue itself is in every ZIP. Optional so
+    /// backups written before 保存待ち existed still
+    /// decode; nil means the backup never recorded it
+    /// (restore then leaves the current queue alone),
+    /// while an empty array means it was recorded and
+    /// nothing was waiting.
+    var pendingSavedPages: [PendingSavedPage]? = nil
+
+    /// One 保存待ち entry as a backup carries it. The
+    /// live queue's own record type belongs to the
+    /// pending store; this is only the backup form, so
+    /// the two can change independently as long as the
+    /// store converts to and from this shape.
+    struct PendingSavedPage: Codable, Equatable {
+        /// Site the page was queued for, mapped on
+        /// restore by this ID first and by
+        /// `siteURLString` second, like `Page`. Nil when
+        /// the queue entry is not tied to a registration.
+        var siteID: UUID? = nil
+        var siteTitle: String? = nil
+        var siteURLString: String? = nil
+        var pageURLString: String
+        /// `PageArchiveStore.normalizedPageKey` of the
+        /// page URL; the identity a restore merges by.
+        var normalizedURL: String
+        /// Fetch condition kept with the entry, as the
+        /// raw value of the site's 取得条件 at queue
+        /// time. Nil means no condition was kept (the
+        /// restored entry follows the site's current
+        /// condition, exactly as a fresh queue entry
+        /// without one does).
+        var checkTimingRawValue: String? = nil
+        /// Update-check validators kept with the entry,
+        /// when it has any.
+        var etag: String? = nil
+        var lastModified: String? = nil
+        /// Failed save attempts so far. Kept across a
+        /// restore so the お掃除確認 threshold (3 or
+        /// more failures) is not reset by moving device.
+        var failureCount: Int = 0
+        var queuedAt: Date? = nil
+        var lastAttemptAt: Date? = nil
+    }
 
     struct Page: Codable {
         /// Site the page belonged to when the backup was
@@ -43,7 +91,15 @@ struct SavedPageBackupManifest: Codable {
         var siteURLString: String?
         var pageURLString: String
         var normalizedURL: String
-        /// Entry name inside the ZIP.
+        /// Entry name inside the ZIP. Several pages with
+        /// the same `normalizedURL` (the same page held
+        /// through more than one registration) share one
+        /// entry: they carry the same `archivePath`,
+        /// `fileName` and `byteCount`, and the archive
+        /// body is stored once. Older backups instead
+        /// carry one entry per registration
+        /// (`saved-pages/<siteID>/...`); both forms read
+        /// the same way, page by page.
         var archivePath: String
         /// Archive file name inside the app's saved-page
         /// storage (the last component of `archivePath`).
@@ -53,6 +109,30 @@ struct SavedPageBackupManifest: Codable {
         var etag: String?
         var lastModified: String?
         var byteCount: Int64
+    }
+}
+
+/// How a backup's 保存待ち meets the queue already on
+/// this device, following the same rule as the other
+/// add-only restores: what is already held is never
+/// overwritten, only what is missing is added. Identity
+/// is the normalized page URL, because the same page
+/// queued through two registrations is one 保存待ち
+/// under saved-page sharing. A replace restore does not
+/// use this: it takes the backup's list as written
+/// (when the backup recorded one at all).
+enum PendingSavedPageBackupMerge {
+    static func addingMissing(
+        current: [SavedPageBackupManifest.PendingSavedPage],
+        restored: [SavedPageBackupManifest.PendingSavedPage]
+    ) -> [SavedPageBackupManifest.PendingSavedPage] {
+        var seen = Set(current.map(\.normalizedURL))
+        var merged = current
+        for entry in restored
+        where seen.insert(entry.normalizedURL).inserted {
+            merged.append(entry)
+        }
+        return merged
     }
 }
 
@@ -864,10 +944,28 @@ enum BackupArchiveFile {
             .init(name: SavedPageBackupManifest.manifestEntryName,
                   source: .data(manifestData))
         ]
-        entries.append(contentsOf: pageFiles.map {
-            .init(name: $0.page.archivePath,
-                  source: .file($0.fileURL))
-        })
+        // A page shared by several registrations appears
+        // once per registration in the catalogue but its
+        // body is stored once, under the one archivePath
+        // they all carry. Two different bodies under one
+        // name would make the ZIP unreadable (the reader
+        // rejects duplicate entry names), so that is a
+        // write failure here rather than a broken backup.
+        var fileByArchivePath: [String: URL] = [:]
+        for pageFile in pageFiles {
+            let path = pageFile.page.archivePath
+            if let existing = fileByArchivePath[path] {
+                guard existing.standardizedFileURL
+                        == pageFile.fileURL.standardizedFileURL
+                else {
+                    throw BackupZipError.writeFailed
+                }
+            } else {
+                fileByArchivePath[path] = pageFile.fileURL
+                entries.append(.init(
+                    name: path, source: .file(pageFile.fileURL)))
+            }
+        }
         try BackupZipArchive.write(
             entries: entries, to: destination,
             date: manifest.createdAt)
@@ -915,6 +1013,13 @@ enum BackupArchiveFile {
             SavedPageBackupManifest.manifestEntryName
         ]
         var seenPages: Set<String> = []
+        // Pages sharing one archive entry must be the
+        // same page: one normalized URL, one file name,
+        // one size. Anything else claiming one entry for
+        // two different pages is not a backup this app
+        // wrote. (Older backups never share an entry, so
+        // this only ever sees the shared form.)
+        var sharedEntryOwner: [String: String] = [:]
         for page in manifest.pages {
             guard page.archivePath.hasPrefix("saved-pages/"),
                   !page.archivePath.contains(".."),
@@ -936,7 +1041,34 @@ enum BackupArchiveFile {
             else {
                 throw BackupZipError.invalidArchive
             }
+            let owner = page.normalizedURL + "|"
+                + page.fileName + "|" + String(page.byteCount)
+            if let existing = sharedEntryOwner[page.archivePath],
+               existing != owner {
+                throw BackupZipError.invalidArchive
+            }
+            sharedEntryOwner[page.archivePath] = owner
             expectedNames.insert(page.archivePath)
+        }
+        // 保存待ち travels whether or not saved-page
+        // bodies are included. Each entry must name a
+        // fetchable page, once: a repeated normalized
+        // URL would queue the same page twice.
+        var seenPending: Set<String> = []
+        for pending in manifest.pendingSavedPages ?? [] {
+            guard pending.failureCount >= 0,
+                  let pageURL = URL(
+                      string: pending.pageURLString),
+                  pageURL.scheme == "http"
+                      || pageURL.scheme == "https",
+                  pending.normalizedURL
+                      == PageArchiveStore
+                          .normalizedPageKey(pageURL),
+                  seenPending.insert(
+                      pending.normalizedURL).inserted
+            else {
+                throw BackupZipError.invalidArchive
+            }
         }
         guard Set(byName.keys) == expectedNames else {
             throw BackupZipError.invalidArchive
@@ -950,10 +1082,14 @@ enum BackupArchiveFile {
     }
 
     /// Extracts every listed saved page into `directory`
-    /// (one file per manifest page, in manifest order),
+    /// (one staged file per archive entry, returned once
+    /// per manifest page in manifest order, so pages
+    /// sharing an entry share the staged file too),
     /// verifying sizes and CRCs. Throws before returning
     /// anything when a page is broken, so the caller can
     /// abandon the restore with current data untouched.
+    /// The caller copies out of the staged files, never
+    /// moves them, so sharing one is safe.
     static func extractSavedPages(
         zipURL: URL, manifest: SavedPageBackupManifest,
         to directory: URL
@@ -964,8 +1100,13 @@ enum BackupArchiveFile {
             uniqueKeysWithValues: entries.map { ($0.name, $0) })
         try FileManager.default.createDirectory(
             at: directory, withIntermediateDirectories: true)
+        var stagedByArchivePath: [String: URL] = [:]
         var staged: [URL] = []
         for (index, page) in manifest.pages.enumerated() {
+            if let shared = stagedByArchivePath[page.archivePath] {
+                staged.append(shared)
+                continue
+            }
             guard let entry = byName[page.archivePath] else {
                 throw BackupZipError.invalidArchive
             }
@@ -973,6 +1114,7 @@ enum BackupArchiveFile {
                 "\(index).webarchive")
             try BackupZipArchive.extractFile(
                 entry: entry, from: zipURL, to: destination)
+            stagedByArchivePath[page.archivePath] = destination
             staged.append(destination)
         }
         return staged

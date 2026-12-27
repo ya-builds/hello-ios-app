@@ -598,11 +598,58 @@ enum CoreDatabaseSchema {
 
     /// In-place additions for databases created by earlier
     /// builds of schema version 1: the tag 「すべて」 switch
-    /// column (existing tags stay included) and dropping the
-    /// non-negative balance check (revoking points after they
-    /// were spent may take the balance below zero). Runs on
-    /// every open; each step is a no-op once applied.
+    /// column (existing tags stay included), the saved-page
+    /// catalogue table and its ETag / Last-Modified columns
+    /// (a database from before the catalogue existed gains
+    /// an empty one, which the file-side migration then
+    /// fills), and dropping the non-negative balance check
+    /// (revoking points after they were spent may take the
+    /// balance below zero). Runs on every open, including
+    /// the pre-startup-check migration
+    /// (`migrateExistingDatabaseForStartupCheck`), so the
+    /// read-only snapshot that follows always sees the
+    /// newest columns; each step is a no-op once applied.
     static func migrateInPlace(in db: SQLiteConnection) throws {
+        try db.execute("""
+            CREATE TABLE IF NOT EXISTS saved_pages (
+                site_id TEXT NOT NULL REFERENCES sites(id) ON DELETE CASCADE,
+                normalized_url TEXT NOT NULL,
+                url TEXT NOT NULL,
+                file_name TEXT NOT NULL,
+                saved_at REAL NOT NULL,
+                first_saved_at REAL NOT NULL,
+                etag TEXT,
+                last_modified TEXT,
+                byte_count INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (site_id, normalized_url)
+            )
+            """)
+        try db.execute(
+            "CREATE INDEX IF NOT EXISTS saved_pages_site_order "
+                + "ON saved_pages(site_id, first_saved_at)")
+        let savedPageColumns = try db.query(
+            "PRAGMA table_info(saved_pages)")
+            .compactMap { $0.count > 1 ? $0[1].string : nil }
+        // Columns a catalogue table from an earlier build
+        // may not have yet. Added columns carry defaults so
+        // existing rows stay readable; the validators of a
+        // page saved before they existed are simply absent
+        // until the page is saved again.
+        let savedPageAdditions: [(String, String)] = [
+            ("url", "TEXT NOT NULL DEFAULT ''"),
+            ("file_name", "TEXT NOT NULL DEFAULT ''"),
+            ("saved_at", "REAL NOT NULL DEFAULT 0"),
+            ("first_saved_at", "REAL NOT NULL DEFAULT 0"),
+            ("etag", "TEXT"),
+            ("last_modified", "TEXT"),
+            ("byte_count", "INTEGER NOT NULL DEFAULT 0"),
+        ]
+        for (column, definition) in savedPageAdditions
+        where !savedPageColumns.contains(column) {
+            try db.execute(
+                "ALTER TABLE saved_pages ADD COLUMN "
+                    + "\(column) \(definition)")
+        }
         let tagColumns = try db.query("PRAGMA table_info(tags)")
             .compactMap { $0.count > 1 ? $0[1].string : nil }
         if !tagColumns.isEmpty,
@@ -2929,12 +2976,32 @@ extension CoreDatabase {
     static func readSavedPages(
         in db: SQLiteConnection
     ) throws -> [SavedPageCatalogEntry] {
-        try db.query(
-            """
-            SELECT site_id,url,normalized_url,file_name,saved_at,
-                   first_saved_at,etag,last_modified,byte_count
-            FROM saved_pages ORDER BY site_id,first_saved_at
-            """
+        // A database that has not been through the in-place
+        // migration yet (a read-only inspection before the
+        // startup migration, or no catalogue table at all)
+        // still reads: missing columns come back as NULL
+        // and a missing table as an empty catalogue, never
+        // as a failure that would look like broken data.
+        let tables = try db.query(
+            "SELECT name FROM sqlite_master "
+                + "WHERE type = 'table' AND name = 'saved_pages'")
+        guard !tables.isEmpty else { return [] }
+        let columns = Set(try db.query(
+            "PRAGMA table_info(saved_pages)")
+            .compactMap { $0.count > 1 ? $0[1].string : nil })
+        func column(_ name: String) -> String {
+            columns.contains(name) ? name : "NULL"
+        }
+        let order = columns.contains("first_saved_at")
+            ? "site_id,first_saved_at" : "site_id"
+        return try db.query(
+            "SELECT site_id,\(column("url")),"
+                + "\(column("normalized_url")),"
+                + "\(column("file_name")),\(column("saved_at")),"
+                + "\(column("first_saved_at")),\(column("etag")),"
+                + "\(column("last_modified")),"
+                + "\(column("byte_count")) "
+                + "FROM saved_pages ORDER BY \(order)"
         ).compactMap { row in
             guard row.count == 9,
                   let siteText = row[0].string,
@@ -3667,6 +3734,31 @@ extension CoreDatabase {
 
     // MARK: Saved-page catalog
 
+    /// Registered URL of every site (deletion-pending
+    /// included), by site ID. Saved pages are shared by
+    /// registrations whose registered URL normalises to
+    /// the same key, so the archive store resolves a site
+    /// ID to its registered URL through here when a caller
+    /// did not pass one. Empty when there is no readable
+    /// database; callers then fall back to the per-site
+    /// layout instead of guessing.
+    static func siteRegisteredURLs() -> [UUID: String] {
+        prepareForUse()
+        guard databaseExists,
+              let rows = try? withDatabase({ db in
+                  try db.query("SELECT id,url FROM sites")
+              })
+        else { return [:] }
+        var result: [UUID: String] = [:]
+        for row in rows where row.count == 2 {
+            guard let idText = row[0].string,
+                  let id = UUID(uuidString: idText),
+                  let url = row[1].string else { continue }
+            result[id] = url
+        }
+        return result
+    }
+
     static func savedPageCatalog(
         siteID: UUID? = nil
     ) -> [SavedPageCatalogEntry] {
@@ -3684,6 +3776,17 @@ extension CoreDatabase {
         _ entry: SavedPageCatalogEntry
     ) {
         guard !protected("sites") else { return }
+        // One normalisation, in one place: the stored key
+        // is always recomputed from the page URL, so a row
+        // written before the normalisation rules settled
+        // (trailing slash kept, default port dropped, ...)
+        // is replaced by the current form on its next save
+        // instead of living beside it as a second row.
+        var entry = entry
+        if let pageURL = URL(string: entry.urlString) {
+            entry.normalizedURL = PageArchiveStore
+                .normalizedPageKey(pageURL)
+        }
         try? transaction {
             try withDatabase { db in
                 // A page can be saved for a site that is still
@@ -3694,6 +3797,30 @@ extension CoreDatabase {
                     "SELECT 1 FROM sites WHERE id = ?",
                     values: [.text(entry.siteID.uuidString)])
                 guard !exists.isEmpty else { return }
+                // Drop a same-page row stored under an older
+                // normalisation, so the catalogue never holds
+                // the page twice.
+                let sameSite = try db.query(
+                    "SELECT normalized_url,url FROM saved_pages "
+                        + "WHERE site_id = ?",
+                    values: [.text(entry.siteID.uuidString)])
+                for row in sameSite where row.count == 2 {
+                    guard let storedKey = row[0].string,
+                          storedKey != entry.normalizedURL,
+                          let storedURL = row[1].string,
+                          URL(string: storedURL).map(
+                            PageArchiveStore.normalizedPageKey)
+                            == entry.normalizedURL
+                    else { continue }
+                    try db.execute(
+                        "DELETE FROM saved_pages "
+                            + "WHERE site_id = ? "
+                            + "AND normalized_url = ?",
+                        values: [
+                            .text(entry.siteID.uuidString),
+                            .text(storedKey)
+                        ])
+                }
                 try upsertSavedPage(entry, in: db)
             }
         }
@@ -3735,14 +3862,36 @@ extension CoreDatabase {
         siteID: UUID, normalizedURLs: [String]
     ) {
         guard !protected("sites") else { return }
+        let keys = Set(normalizedURLs)
         try? transaction {
             try withDatabase { db in
-                for url in normalizedURLs {
+                // Match on the stored key, and also on the
+                // page URL re-normalised with the current
+                // rules, so a row written under an older
+                // normalisation is removed with its page
+                // instead of surviving as a catalogue-only
+                // orphan.
+                let rows = try db.query(
+                    "SELECT normalized_url,url FROM saved_pages "
+                        + "WHERE site_id = ?",
+                    values: [.text(siteID.uuidString)])
+                for row in rows where row.count == 2 {
+                    guard let storedKey = row[0].string else {
+                        continue
+                    }
+                    let currentKey = row[1].string
+                        .flatMap { URL(string: $0) }
+                        .map(PageArchiveStore.normalizedPageKey)
+                    guard keys.contains(storedKey)
+                        || currentKey.map(keys.contains) == true
+                    else { continue }
                     try db.execute(
                         "DELETE FROM saved_pages "
-                            + "WHERE site_id = ? AND normalized_url = ?",
+                            + "WHERE site_id = ? "
+                            + "AND normalized_url = ?",
                         values: [
-                            .text(siteID.uuidString), .text(url)
+                            .text(siteID.uuidString),
+                            .text(storedKey)
                         ])
                 }
             }

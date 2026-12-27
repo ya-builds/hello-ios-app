@@ -276,6 +276,12 @@ final class NovelStore: ObservableObject {
     /// touches both position and episode lists is written once,
     /// never as a half-updated pair.
     private var suppressNovelSave = false
+    /// Same-URL registrations, read from the database and
+    /// cached briefly: list rendering asks for totals per
+    /// row, and group membership changes only when sites
+    /// are edited. Destructive judgements (read-page
+    /// deletion) bypass the cache.
+    private var groupCache: (at: Date, items: [LinkItem])?
 
     private init() {
         // Settings stay in UserDefaults; reading position and
@@ -391,8 +397,51 @@ final class NovelStore: ObservableObject {
         saveNovelData()
     }
 
+    /// Every registration of the same URL as `item`,
+    /// archived and deletion-pending included: saved
+    /// pages and the total episode count are shared by
+    /// the group, while the current position stays per
+    /// registration.
+    func sameURLRegistrations(
+        for item: LinkItem, fresh: Bool = false
+    ) -> [LinkItem] {
+        SameURLSiteGroup.registrations(
+            of: item, in: allRegistrations(fresh: fresh))
+    }
+
+    private func allRegistrations(fresh: Bool) -> [LinkItem] {
+        if !fresh, let groupCache,
+           Date().timeIntervalSince(groupCache.at) < 2 {
+            return groupCache.items
+        }
+        let data = CoreDatabase.loadLinkData()
+        let items = data.items + data.deletionPendingItems
+        groupCache = (Date(), items)
+        return items
+    }
+
+    private func registration(for itemID: UUID) -> LinkItem? {
+        allRegistrations(fresh: false)
+            .first { $0.id == itemID }
+    }
+
+    /// The remembered episode list is shared by same-URL
+    /// registrations: the longest list any of them holds
+    /// is the work's list.
     func episodeList(for itemID: UUID) -> [URL] {
-        (episodeListsByItem[itemID.uuidString] ?? []).compactMap { URL(string: $0) }
+        var lists: [[URL]] = [
+            (episodeListsByItem[itemID.uuidString] ?? [])
+                .compactMap { URL(string: $0) }
+        ]
+        if let item = registration(for: itemID) {
+            for other in sameURLRegistrations(for: item)
+            where other.id != itemID {
+                lists.append(
+                    (episodeListsByItem[other.id.uuidString] ?? [])
+                        .compactMap { URL(string: $0) })
+            }
+        }
+        return lists.max { $0.count < $1.count } ?? []
     }
 
     func saveEpisodeList(itemID: UUID, urls: [URL]) {
@@ -579,12 +628,28 @@ final class NovelStore: ObservableObject {
 
     /// Saved episode pages of this work, in first-saved order. The
     /// registered URL (TOP) is a saved page too, but it is not an
-    /// episode, so it is not counted.
+    /// episode, so it is not counted. Same-URL registrations
+    /// share the saved pages, so the union of the group's
+    /// pages (deduplicated by page URL) is the work's set,
+    /// whichever registration a page was saved under.
     func savedEpisodeURLs(for item: LinkItem) -> [URL] {
-        PageArchiveStore.savedPageURLs(itemID: item.id).filter { saved in
-            guard let top = item.url else { return true }
-            return !NovelLinkDetector.samePath(saved, top)
+        var seen: Set<String> = []
+        var result: [URL] = []
+        for registration in sameURLRegistrations(for: item) {
+            for saved in PageArchiveStore.savedPageURLs(
+                itemID: registration.id,
+                registeredURL: registration.url) {
+                if let top = item.url,
+                   NovelLinkDetector.samePath(saved, top) {
+                    continue
+                }
+                let key = PageArchiveStore.normalizedPageKey(saved)
+                if seen.insert(key).inserted {
+                    result.append(saved)
+                }
+            }
         }
+        return result
     }
 
     /// The furthest saved episode page, by episode order
@@ -641,13 +706,30 @@ final class NovelStore: ObservableObject {
     /// current/total pair and keeps the remaining count.
     func totalEpisode(for item: LinkItem) -> Int? {
         let savedCount = savedEpisodeURLs(for: item).count
-        let progress = progress(for: item)
-        let remembered = progress?.rememberedTotalEpisodes
-            ?? progress?.maxEpisode
-            ?? progress?.currentEpisode
-            ?? 0
+        // The total is shared by same-URL registrations:
+        // the largest remembered total among them counts,
+        // while each registration's current position is
+        // its own.
+        let remembered = sameURLRegistrations(for: item)
+            .compactMap { progress(for: $0) }
+            .map {
+                $0.rememberedTotalEpisodes
+                    ?? $0.maxEpisode
+                    ?? $0.currentEpisode
+                    ?? 0
+            }
+            .max() ?? 0
         let total = max(savedCount, remembered)
         return total > 0 ? total : nil
+    }
+
+    /// Largest episode reached among same-URL
+    /// registrations (original episode numbers), shared
+    /// like the total.
+    func sharedMaxEpisode(for item: LinkItem) -> Int {
+        sameURLRegistrations(for: item)
+            .compactMap { progress(for: $0)?.maxEpisode }
+            .max() ?? 0
     }
 
     /// Records the current saved-page count as the remembered
@@ -668,26 +750,60 @@ final class NovelStore: ObservableObject {
     /// and lowers the remembered total by the same count, so
     /// current and total both drop and the remaining count is
     /// unchanged. Returns how many pages were deleted.
+    ///
+    /// Same-URL registrations share the pages, so only
+    /// pages before the frontmost current position among
+    /// them are deleted: a page another registration has
+    /// not reached yet is never removed. A registration
+    /// with no position yet counts as standing before the
+    /// first page, so nothing is deleted for the group
+    /// until every registration has moved past it.
     @discardableResult
     func deleteReadSavedPages(for item: LinkItem) -> Int {
+        let group = sameURLRegistrations(for: item, fresh: true)
         let saved = savedEpisodeURLs(for: item)
-        guard let currentURL = progress(for: item)
-            .flatMap({ URL(string: $0.urlString) }),
-              let index = saved.firstIndex(where: {
-                  PageArchiveStore.normalizedPageKey($0)
-                      == PageArchiveStore.normalizedPageKey(currentURL)
-              }), index > 0 else { return 0 }
-        PageArchiveStore.removePages(
-            itemID: item.id, pageURLs: Array(saved[..<index]))
-        if var progress = progressByItem[item.id.uuidString] {
-            let remembered = progress.rememberedTotalEpisodes
-                ?? progress.maxEpisode
-                ?? saved.count
-            progress.rememberedTotalEpisodes = max(
-                saved.count - index, remembered - index)
-            progressByItem[item.id.uuidString] = progress
+        guard !saved.isEmpty else { return 0 }
+        var frontmostIndex = saved.count
+        for registration in group {
+            guard let currentURL = progress(for: registration)
+                .flatMap({ URL(string: $0.urlString) }),
+                  let index = saved.firstIndex(where: {
+                      PageArchiveStore.normalizedPageKey($0)
+                          == PageArchiveStore.normalizedPageKey(
+                              currentURL)
+                  }) else {
+                // No position (or a position outside the
+                // saved pages): this registration may still
+                // need every saved page.
+                return 0
+            }
+            frontmostIndex = min(frontmostIndex, index)
         }
-        return index
+        guard frontmostIndex > 0 else { return 0 }
+        let targets = Array(saved[..<frontmostIndex])
+        // Pages may sit under any registration of the
+        // group; remove through each so the shared set
+        // actually loses them.
+        for registration in group {
+            PageArchiveStore.removePages(
+                itemID: registration.id,
+                registeredURL: registration.url,
+                pageURLs: targets)
+        }
+        updateNovelData {
+            for registration in group {
+                guard var progress = progressByItem[
+                    registration.id.uuidString] else { continue }
+                let remembered = progress.rememberedTotalEpisodes
+                    ?? progress.maxEpisode
+                    ?? saved.count
+                progress.rememberedTotalEpisodes = max(
+                    saved.count - frontmostIndex,
+                    remembered - frontmostIndex)
+                progressByItem[registration.id.uuidString] = progress
+            }
+        }
+        return frontmostIndex
     }
 
     /// Difference shown in the list: total - current, only when >= 1.
@@ -1165,6 +1281,9 @@ final class NovelBrowserController: ObservableObject {
     private var scanAttempts = 0
     private var lastScanAttemptAt = Date.distantPast
     private var lastTickAt: Date?
+    /// While the current page is being re-saved before a
+    /// move, ticks must not rescan it as a new page.
+    private var isLeavingPage = false
 
     func start(item: LinkItem, page: WebPage) {
         if self.item?.id == item.id, self.page === page, task != nil {
@@ -1192,6 +1311,7 @@ final class NovelBrowserController: ObservableObject {
         reloadRestoreY = nil
         scanAttempts = 0
         lastTickAt = nil
+        isLeavingPage = false
         lastSavedY = -1
         lastStyleSignature = ""
         task = Task { [weak self] in
@@ -1269,7 +1389,9 @@ final class NovelBrowserController: ObservableObject {
     /// after read pages are deleted.
     var originalTotalEpisodes: Int? {
         let listCount = episodeURLs.count
-        let remembered = item.flatMap { NovelStore.shared.progress(for: $0)?.maxEpisode } ?? 0
+        let remembered = item.map {
+            NovelStore.shared.sharedMaxEpisode(for: $0)
+        } ?? 0
         let total = max(listCount, remembered)
         return total > 0 ? total : nil
     }
@@ -1445,7 +1567,11 @@ final class NovelBrowserController: ObservableObject {
         // by the page, and the rescan of the current page would
         // then scroll it back to the top, losing the reading place.
         if page.isOfflineArchiveMode, let item,
-           !PageArchiveStore.hasSavedPage(itemID: item.id, pageURL: url) {
+           !PageArchiveStore.hasSavedPage(itemID: item.id, registeredURL: item.url, pageURL: url) {
+            // Not saved and cannot be fetched now: queue
+            // it for the next update opportunity and say
+            // so, instead of silently staying.
+            page.registerSavedPagePending(url: url)
             return false
         }
         if !force {
@@ -1464,11 +1590,25 @@ final class NovelBrowserController: ObservableObject {
         scanAttempts = 0
         var request = URLRequest(url: url)
         request.cachePolicy = .useProtocolCachePolicy
-        page.webView.load(request)
+        // Content that arrives late is saved again before
+        // moving, and the page's records are collected;
+        // the move itself waits for that, so the archive
+        // is of the page being left, not the next one.
+        isLeavingPage = true
+        let targetItemID = item?.id
+        Task { @MainActor [weak self] in
+            await page.leaveCurrentPage()
+            guard let self else { return }
+            self.isLeavingPage = false
+            guard self.item?.id == targetItemID,
+                  self.page === page else { return }
+            page.webView.load(request)
+        }
         return true
     }
 
     private func tick() async {
+        guard !isLeavingPage else { return }
         guard let page, let item else { return }
         let store = NovelStore.shared
         guard store.isNovel(item) else {
@@ -2147,19 +2287,29 @@ final class NovelPrefetchCoordinator: ObservableObject {
     private var cancelledIDs: Set<UUID> = []
     private var runningIDs: Set<UUID> = []
     private var manualPauseCount = 0
+    /// Sites whose prefetch opened a page but could not
+    /// keep it as the saved body (save failed, or a login
+    /// screen was fetched instead) in the latest run.
+    /// The update result counts these as failed; a plain
+    /// fetch failure keeps its existing silent handling.
+    private var bodyFailureIDs: Set<UUID> = []
 
     func cancel(_ id: UUID) { cancelledIDs.insert(id) }
     func cancelAll() { cancelledIDs.formUnion(runningIDs) }
     func beginManualOpen() { manualPauseCount += 1 }
     func endManualOpen() { manualPauseCount = max(0, manualPauseCount - 1) }
 
+    /// Returns the sites that failed to keep a fetched
+    /// page as the saved body (see `bodyFailureIDs`).
+    @discardableResult
     func run(items: [LinkItem], mode: UpdateMode = .screen,
-             deadline: Date? = nil) async {
+             deadline: Date? = nil) async -> Set<UUID> {
         let parameters = TimeoutSettingsStore.parameters(for: mode)
         let deadline = deadline ?? Date().addingTimeInterval(
             TimeInterval(parameters.overallSeconds))
         let novels = items.filter { NovelStore.shared.isNovel($0) }
-        guard !novels.isEmpty else { return }
+        guard !novels.isEmpty else { return [] }
+        bodyFailureIDs.subtract(novels.map(\.id))
         var hosts: [String] = []
         var byHost: [String: [LinkItem]] = [:]
         for item in novels {
@@ -2191,6 +2341,7 @@ final class NovelPrefetchCoordinator: ObservableObject {
                 }
             }
         }
+        return bodyFailureIDs.intersection(novels.map(\.id))
     }
 
     private func prefetchOne(_ item: LinkItem, mode: UpdateMode,
@@ -2217,7 +2368,8 @@ final class NovelPrefetchCoordinator: ObservableObject {
             .flatMap({ URL(string: $0.urlString) }),
            item.url.map({ !NovelLinkDetector.samePath(progressURL, $0) }) == true,
            !PageArchiveStore.hasSavedPage(
-               itemID: item.id, pageURL: progressURL) {
+               itemID: item.id, registeredURL: item.url,
+               pageURL: progressURL) {
             guard await fetchAndSave(
                 progressURL, item: item, host: host,
                 settings: settings, mode: mode) != nil
@@ -2267,7 +2419,7 @@ final class NovelPrefetchCoordinator: ObservableObject {
            index + 1 < list.count {
             return list[index + 1]
         }
-        if let html = PageArchiveStore.savedHTML(itemID: item.id, pageURL: base) {
+        if let html = PageArchiveStore.savedHTML(itemID: item.id, registeredURL: item.url, pageURL: base) {
             if let next = NovelLinkDetector.nextURL(fromHTML: html, currentURL: base, store: store) {
                 return next
             }
@@ -2307,7 +2459,10 @@ final class NovelPrefetchCoordinator: ObservableObject {
     /// opens, images included. An unchanged saved page (304) is
     /// skipped. Failures, timeouts and loads that outlive the
     /// domain lease return nil without saving, so the next update
-    /// retries the same page.
+    /// retries the same page. A login-looking result never
+    /// replaces the previous saved body, and a save that did
+    /// not land is a failure, not a fetched page: both stop
+    /// this work and count in the update result as failed.
     private func fetchPage(_ url: URL, item: LinkItem, host: String,
                            settings: NovelDomainSettings,
                            mode: UpdateMode,
@@ -2321,20 +2476,14 @@ final class NovelPrefetchCoordinator: ObservableObject {
         let timeout = TimeInterval(parameters.prefetchSeconds)
         // Unchanged check first, so a saved page that has not
         // changed is not loaded and saved all over again.
-        let validators = PageArchiveStore.validators(itemID: item.id, pageURL: url)
+        // Validators may sit under a same-URL registration,
+        // so the group is consulted, not only this site.
+        let validators = groupValidators(for: item, url: url)
         if validators.etag != nil || validators.lastModified != nil {
-            var request = URLRequest(url: url, timeoutInterval: timeout)
-            request.httpMethod = "HEAD"
-            request.cachePolicy = .reloadIgnoringLocalCacheData
-            if let etag = validators.etag {
-                request.setValue(etag, forHTTPHeaderField: "If-None-Match")
-            }
-            if let lastModified = validators.lastModified {
-                request.setValue(lastModified, forHTTPHeaderField: "If-Modified-Since")
-            }
-            if let (_, response) = try? await BrowserCookieSession.data(for: request),
-               (response as? HTTPURLResponse)?.statusCode == 304,
-               let html = PageArchiveStore.savedHTML(itemID: item.id, pageURL: url) {
+            if await isUnchanged(
+                url: url, validators: validators,
+                timeout: timeout),
+               let html = groupSavedHTML(for: item, url: url) {
                 return PageSaver.LoadedPage(
                     html: html, finalURL: url, statusCode: 304)
             }
@@ -2342,11 +2491,127 @@ final class NovelPrefetchCoordinator: ObservableObject {
             guard NovelDomainGate.isLeaseValid(host: host, token: token)
             else { return nil }
         }
-        return await PageSaver.load(
-            itemID: item.id, url: url, timeout: timeout, save: save,
+        if save {
+            let outcome = await AutoPageFetcher.fetchAndSave(
+                itemID: item.id, registeredURL: item.url,
+                url: url, timeout: timeout,
+                acceptResult: {
+                    NovelDomainGate.isLeaseValid(
+                        host: host, token: token)
+                })
+            switch outcome {
+            case .saved(let loaded):
+                return loaded
+            case .loginPage, .saveFailed:
+                bodyFailureIDs.insert(item.id)
+                return nil
+            case .fetchFailed:
+                return nil
+            }
+        }
+        guard let loaded = await PageSaver.load(
+            itemID: item.id, registeredURL: item.url,
+            url: url, timeout: timeout,
+            save: false,
             acceptResult: {
                 NovelDomainGate.isLeaseValid(host: host, token: token)
-            })
+            }) else { return nil }
+        if LoginPageDetector.isLikelyLoginPage(
+            url: loaded.finalURL, html: loaded.html) {
+            bodyFailureIDs.insert(item.id)
+            return nil
+        }
+        return loaded
+    }
+
+    /// ETag / Last-Modified held for this page under any
+    /// same-URL registration.
+    private func groupValidators(
+        for item: LinkItem, url: URL
+    ) -> (etag: String?, lastModified: String?) {
+        for registration in NovelStore.shared
+            .sameURLRegistrations(for: item) {
+            let validators = PageArchiveStore.validators(
+                itemID: registration.id,
+                registeredURL: registration.url, pageURL: url)
+            if validators.etag != nil
+                || validators.lastModified != nil {
+                return validators
+            }
+        }
+        return (nil, nil)
+    }
+
+    private func groupSavedHTML(
+        for item: LinkItem, url: URL
+    ) -> String? {
+        for registration in NovelStore.shared
+            .sameURLRegistrations(for: item) {
+            if let html = PageArchiveStore.savedHTML(
+                itemID: registration.id,
+                registeredURL: registration.url, pageURL: url) {
+                return html
+            }
+        }
+        return nil
+    }
+
+    /// Conditional request judgement, like the update
+    /// check's: HEAD first (GET when HEAD is refused),
+    /// and when both validators are held but the ETag did
+    /// not match, one retry with Last-Modified only,
+    /// because some servers vary the ETag between edge
+    /// copies of an unchanged page.
+    private func isUnchanged(
+        url: URL,
+        validators: (etag: String?, lastModified: String?),
+        timeout: TimeInterval
+    ) async -> Bool {
+        if await conditionalStatus(
+            url: url, validators: validators,
+            includeETag: true, timeout: timeout) == 304 {
+            return true
+        }
+        guard validators.etag != nil,
+              validators.lastModified != nil else { return false }
+        return await conditionalStatus(
+            url: url, validators: validators,
+            includeETag: false, timeout: timeout) == 304
+    }
+
+    private func conditionalStatus(
+        url: URL,
+        validators: (etag: String?, lastModified: String?),
+        includeETag: Bool, timeout: TimeInterval
+    ) async -> Int? {
+        func request(method: String) -> URLRequest {
+            var request = URLRequest(
+                url: url, timeoutInterval: timeout)
+            request.httpMethod = method
+            request.cachePolicy = .reloadIgnoringLocalCacheData
+            if includeETag, let etag = validators.etag {
+                request.setValue(
+                    etag, forHTTPHeaderField: "If-None-Match")
+            }
+            if let lastModified = validators.lastModified {
+                request.setValue(
+                    lastModified,
+                    forHTTPHeaderField: "If-Modified-Since")
+            }
+            return request
+        }
+        var status: Int?
+        if let (_, response) = try? await BrowserCookieSession
+            .data(for: request(method: "HEAD")) {
+            status = (response as? HTTPURLResponse)?.statusCode
+        }
+        if status == 405 || status == 501 {
+            if let (_, response) = try? await BrowserCookieSession
+                .data(for: request(method: "GET")) {
+                status = (response as? HTTPURLResponse)?.statusCode
+            }
+        }
+        return status
     }
 }
 

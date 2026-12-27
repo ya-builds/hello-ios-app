@@ -145,12 +145,28 @@ enum OrphanCleanup {
         }
     }
 
-    /// Count and size for the settings row.
+    /// Count and size for the settings row. Saved-page
+    /// pending entries that failed three or more times
+    /// count as cleanup targets too; they are not deletion
+    /// targets (the cleanup screen lists them separately
+    /// and only the user cancels them), so they add to the
+    /// count but not to the size.
     static func summary() -> Summary {
         let items = scan()
         return Summary(
-            count: items.count,
+            count: items.count
+                + SavedPagePendingStore.cleanupTargetCount(),
             totalBytes: items.reduce(0) { $0 + $1.bytes })
+    }
+
+    /// Whether anything counts as a cleanup target: an
+    /// orphaned file / unused version, or a saved-page
+    /// pending entry that failed three or more times. The
+    /// reminder condition judges through here so every
+    /// entrance counts the same targets.
+    static func hasCleanupTarget() -> Bool {
+        SavedPagePendingStore.cleanupTargetCount() > 0
+            || !scan().isEmpty
     }
 
     /// Deletes the given items, returning how many were removed
@@ -572,6 +588,12 @@ enum OrphanCleanup {
 /// restore warning is shown whatever kinds are listed.
 struct CleanupView: View {
     @State private var items: [CleanupItem] = []
+    /// Saved-page pending entries, listed apart from the
+    /// deletion targets: cancelling one is its own
+    /// confirmed action, never part of まとめて削除/全削除.
+    @State private var pendingEntries: [SavedPagePendingEntry] = []
+    @State private var pendingSiteTitles: [UUID: String] = [:]
+    @State private var pendingCancelEntry: SavedPagePendingEntry?
     @State private var selectedIDs: Set<String> = []
     @State private var expandedIDs: Set<String> = []
     @State private var pendingDelete: DeleteScope?
@@ -610,6 +632,21 @@ struct CleanupView: View {
         items.filter { selectedIDs.contains($0.id) }
     }
 
+    @ViewBuilder
+    private var pendingSection: some View {
+        if !pendingEntries.isEmpty {
+            Section {
+                ForEach(pendingEntries) { entry in
+                    pendingRow(for: entry)
+                }
+            } header: {
+                Text("保存待ち")
+            } footer: {
+                Text("保存できていないページです。取得できる機会に自動で取り直します。3回以上失敗した分はお掃除対象の件数に入ります。")
+            }
+        }
+    }
+
     var body: some View {
         List {
             Section {
@@ -629,6 +666,8 @@ struct CleanupView: View {
                 }
                 .disabled(prunablePointCount == 0)
             }
+
+            pendingSection
 
             if items.isEmpty {
                 Section {
@@ -687,6 +726,32 @@ struct CleanupView: View {
             Text("別のバックアップをリストアすれば参照が戻る可能性があります。削除した保存ページや写真、使われていない固定版は戻せません。")
         }
         .confirmationDialog(
+            "保存待ちをやめますか？",
+            isPresented: Binding(
+                get: { pendingCancelEntry != nil },
+                set: { if !$0 { pendingCancelEntry = nil } }),
+            titleVisibility: .visible
+        ) {
+            Button("保存待ちをやめる", role: .destructive) {
+                if let entry = pendingCancelEntry {
+                    SavedPagePendingStore.remove(id: entry.id)
+                }
+                pendingCancelEntry = nil
+                reload()
+                NotificationCenter.default.post(
+                    name: Notification.Name(
+                        "pocketLink.notificationsChanged"),
+                    object: nil)
+            }
+            Button("キャンセル", role: .cancel) {
+                pendingCancelEntry = nil
+            }
+        } message: {
+            if let entry = pendingCancelEntry {
+                Text("「\(pendingSiteTitle(for: entry))」のこのページは保存されなくなります。\n\(entry.urlString)")
+            }
+        }
+        .confirmationDialog(
             "古いポイント記録\(prunablePointCount)件を消しますか？",
             isPresented: $showingPointDeleteConfirm,
             titleVisibility: .visible
@@ -705,6 +770,49 @@ struct CleanupView: View {
     }
 
     // MARK: Rows
+
+    private func pendingSiteTitle(
+        for entry: SavedPagePendingEntry
+    ) -> String {
+        pendingSiteTitles[entry.siteID] ?? entry.siteTitle
+    }
+
+    private func pendingRow(
+        for entry: SavedPagePendingEntry
+    ) -> some View {
+        HStack(alignment: .top, spacing: 12) {
+            Image(systemName: "clock.arrow.circlepath")
+                .font(.title3)
+                .foregroundStyle(
+                    entry.failureCount >= 3
+                        ? Color.orange : Color.secondary)
+                .frame(width: 48, height: 48)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(pendingSiteTitle(for: entry))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+                Text(entry.urlString)
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                Text(entry.failureCount > 0
+                     ? "失敗\(entry.failureCount)回"
+                     : "まだ取得できていません")
+                    .font(.footnote)
+                    .foregroundStyle(
+                        entry.failureCount >= 3
+                            ? Color.orange : Color.secondary)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            Button("やめる", role: .destructive) {
+                pendingCancelEntry = entry
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+        }
+        .padding(.vertical, 2)
+    }
 
     private func row(for item: CleanupItem) -> some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -898,6 +1006,16 @@ struct CleanupView: View {
         let points = RewardPointsStore()
         pointRecordCount = points.settledAwardCount
         prunablePointCount = points.prunableAwardKeys.count
+        // Entries of sites deleted for good are cancelled,
+        // not listed.
+        SavedPagePendingStore.pruneDeletedSites()
+        pendingEntries = SavedPagePendingStore.sortedForCleanup(
+            SavedPagePendingStore.all())
+        let linkData = CoreDatabase.loadLinkData()
+        pendingSiteTitles = Dictionary(
+            (linkData.items + linkData.deletionPendingItems)
+                .map { ($0.id, $0.title) },
+            uniquingKeysWith: { first, _ in first })
         items = OrphanCleanup.scan()
         let currentIDs = Set(items.map(\.id))
         selectedIDs.formIntersection(currentIDs)

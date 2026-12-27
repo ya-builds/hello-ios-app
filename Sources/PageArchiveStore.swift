@@ -1,11 +1,23 @@
 import Foundation
 
 /// Saves loaded pages as web archives in the app's own storage, one
-/// archive per page (episode), grouped by site. A novel has many
-/// pages; an ordinary site simply has one. Pages therefore never
-/// overwrite each other: the TOP and an episode, or two episodes,
-/// are separate saved pages, and a novel's total episode count is
-/// the number of saved episode pages.
+/// archive per page (episode). A novel has many pages; an ordinary
+/// site simply has one. Pages therefore never overwrite each other:
+/// the TOP and an episode, or two episodes, are separate saved
+/// pages, and a novel's total episode count is the number of saved
+/// episode pages.
+///
+/// The storage key is the registered URL, not the registration:
+/// several registrations of the same URL share one set of saved
+/// pages under `PageArchives/shared/<hash of the normalised
+/// registered URL>/`, so opening or prefetching through one
+/// registration makes the pages available to the others, and the
+/// bodies are stored once. Registrations whose registered URL is
+/// not known (no database yet, or a site that no longer exists)
+/// keep the older per-site directory `PageArchives/<siteID>/`;
+/// those pages move into the shared directory, duplicates keeping
+/// the newest save, the first time the site's pages are read or
+/// written with a known registered URL.
 ///
 /// WKWebView's automatic HTTP cache is not guaranteed to survive
 /// (especially for pages loaded only for checking), so offline
@@ -14,9 +26,10 @@ import Foundation
 /// The archive bodies stay as files; the catalogue (site, URL,
 /// file name, saved dates, ETag / Last-Modified, byte count) is
 /// centre data in the SQLite database and is kept in step with
-/// the files on every save and removal below. The small metadata
-/// JSON beside each archive remains as the file-side record the
-/// catalogue is rebuilt from during migration.
+/// the files on every save and removal below. Each registration
+/// keeps its own catalogue rows for the shared pages. The small
+/// metadata JSON beside each archive remains as the file-side
+/// record the catalogue is rebuilt from during migration.
 enum PageArchiveStore {
     private struct Metadata: Codable {
         var url: String
@@ -28,11 +41,44 @@ enum PageArchiveStore {
         var lastModified: String?
     }
 
+    /// Who a shared directory belongs to, kept beside the pages
+    /// so backup, cleanup and deletion finalisation can attribute
+    /// the pages even when the database cannot be read.
+    private struct SharedOwners: Codable {
+        var registeredURL: String
+        var siteIDs: [String]
+    }
+
     private static let maxBytes = 20 * 1024 * 1024
     /// Recursive: catalogue sync can trigger migration, which
     /// scans these same files through `catalogEntriesFromFiles`
     /// on the same thread.
     private static let lock = NSRecursiveLock()
+
+    /// Bumped by every all-pages clear (and single-site clear).
+    /// A save that began before the clear carries the old
+    /// generation in its token and is discarded when it tries
+    /// to write, so a page that was still loading while the
+    /// user cleared saved pages does not reappear afterwards.
+    private static var clearGeneration = 0
+
+    /// Proof of when a save began, for the clear race above.
+    /// Capture it before the asynchronous work (loading,
+    /// archive creation) and pass it to `save`.
+    struct SaveToken: Equatable {
+        fileprivate var generation: Int
+    }
+
+    static func saveToken() -> SaveToken {
+        lock.lock()
+        defer { lock.unlock() }
+        return SaveToken(generation: clearGeneration)
+    }
+
+    /// Caller must hold the lock.
+    private static func bumpClearGenerationLocked() {
+        clearGeneration += 1
+    }
 
     /// Catalogue writes never create the database before the
     /// first-launch flow, and never write into a database the
@@ -50,35 +96,66 @@ enum PageArchiveStore {
         return base.appendingPathComponent("PageArchives", isDirectory: true)
     }
 
-    private static func itemDirectory(for itemID: UUID) -> URL? {
+    private static var sharedRoot: URL? {
+        directory?.appendingPathComponent("shared", isDirectory: true)
+    }
+
+    /// The older per-registration directory.
+    private static func siteDirectory(for itemID: UUID) -> URL? {
         directory?.appendingPathComponent(itemID.uuidString, isDirectory: true)
     }
 
-    /// Identity of a page within a site: scheme/host/path/query,
-    /// without the fragment, and without a trailing slash, so the
-    /// registered URL and the final URL after a redirect still
-    /// match for ordinary sites.
-    static func normalizedPageKey(_ url: URL) -> String {
-        guard var components = URLComponents(url: url, resolvingAgainstBaseURL: false) else {
-            return url.absoluteString
-        }
+    private static func sharedDirectory(
+        forNormalizedRegisteredKey key: String
+    ) -> URL? {
+        sharedRoot?.appendingPathComponent(
+            fileName(forKey: key), isDirectory: true)
+    }
+
+    // MARK: - URL normalisation (the one place)
+
+    /// Identity of a URL for saving, matching and sharing.
+    /// Only the safe equivalences are folded: scheme and host
+    /// case, a default port, and the fragment. A trailing
+    /// slash is a different address and stays different, and
+    /// the query is never touched, so two pages a server
+    /// could answer differently never share a saved copy.
+    static func normalizedURLKey(_ url: URL) -> String {
+        guard var components = URLComponents(
+            url: url, resolvingAgainstBaseURL: false)
+        else { return url.absoluteString }
         components.fragment = nil
-        if let scheme = components.scheme { components.scheme = scheme.lowercased() }
-        if let host = components.host { components.host = host.lowercased() }
-        var path = components.path
-        if path.count > 1, path.hasSuffix("/") {
-            path.removeLast()
-            components.path = path
+        if let scheme = components.scheme {
+            components.scheme = scheme.lowercased()
+        }
+        if let host = components.host {
+            components.host = host.lowercased()
+        }
+        if let port = components.port,
+           (components.scheme == "https" && port == 443)
+            || (components.scheme == "http" && port == 80) {
+            components.port = nil
         }
         return components.string ?? url.absoluteString
     }
 
-    private static func pageFileName(for url: URL) -> String {
-        // FNV-1a over the normalized URL, plus its length. The
-        // metadata next to the archive records the exact URL, and
-        // load() matches on that, so a hash collision would only
-        // ever show the page whose metadata matches.
-        let key = normalizedPageKey(url)
+    /// Identity of a page within a site; the same
+    /// normalisation as `normalizedURLKey`.
+    static func normalizedPageKey(_ url: URL) -> String {
+        normalizedURLKey(url)
+    }
+
+    /// Identity of a registration for sharing saved pages;
+    /// the same normalisation as `normalizedURLKey`.
+    static func normalizedRegisteredURLKey(_ url: URL) -> String {
+        normalizedURLKey(url)
+    }
+
+    private static func fileName(forKey key: String) -> String {
+        // FNV-1a over the normalised key, plus its length. The
+        // metadata beside an archive records the exact URL and
+        // matching is done on that, so a hash collision would
+        // only ever show the page whose metadata matches.
         var hash: UInt64 = 0xcbf29ce484222325
         for byte in key.utf8 {
             hash ^= UInt64(byte)
@@ -87,12 +164,121 @@ enum PageArchiveStore {
         return String(hash, radix: 16) + "-" + String(key.utf8.count)
     }
 
-    private static func archiveURL(for itemID: UUID, pageURL: URL) -> URL? {
-        itemDirectory(for: itemID)?.appendingPathComponent("\(pageFileName(for: pageURL)).webarchive")
+    private static func pageFileName(for url: URL) -> String {
+        fileName(forKey: normalizedURLKey(url))
     }
 
-    private static func metadataURL(for itemID: UUID, pageURL: URL) -> URL? {
-        itemDirectory(for: itemID)?.appendingPathComponent("\(pageFileName(for: pageURL)).json")
+    // MARK: - Storage resolution
+
+    /// Where one registration's pages live, and which other
+    /// registrations share them.
+    private struct Context {
+        var itemID: UUID
+        var registeredURL: URL?
+        var normalizedRegisteredKey: String?
+        /// Registrations with the same registered URL,
+        /// including this one; just this one when the
+        /// registered URL or the database is unknown.
+        var siblingIDs: [UUID]
+        /// Registered URL by site ID, as read from the
+        /// database; empty when it could not be read.
+        var registeredURLsBySite: [UUID: String]
+
+        var isShared: Bool { normalizedRegisteredKey != nil }
+
+        var storageDirectory: URL? {
+            if let key = normalizedRegisteredKey {
+                return PageArchiveStore.sharedDirectory(
+                    forNormalizedRegisteredKey: key)
+            }
+            return PageArchiveStore.siteDirectory(for: itemID)
+        }
+    }
+
+    /// Resolves a registration to its storage. A caller that
+    /// knows the registered URL passes it; otherwise it is
+    /// read from the database, and when neither is available
+    /// the per-site directory is used exactly as before.
+    private static func makeContext(
+        itemID: UUID, registeredURL provided: URL?
+    ) -> Context {
+        let bySite = CoreDatabase.databaseExists
+            ? CoreDatabase.siteRegisteredURLs() : [:]
+        let registered = provided
+            ?? bySite[itemID].flatMap { URL(string: $0) }
+        guard let registered else {
+            return Context(
+                itemID: itemID, registeredURL: nil,
+                normalizedRegisteredKey: nil,
+                siblingIDs: [itemID],
+                registeredURLsBySite: bySite)
+        }
+        let key = normalizedRegisteredURLKey(registered)
+        var siblings = bySite.compactMap { id, urlString -> UUID? in
+            guard let url = URL(string: urlString),
+                  normalizedRegisteredURLKey(url) == key
+            else { return nil }
+            return id
+        }
+        if !siblings.contains(itemID) { siblings.append(itemID) }
+        return Context(
+            itemID: itemID, registeredURL: registered,
+            normalizedRegisteredKey: key,
+            siblingIDs: siblings.sorted {
+                $0.uuidString < $1.uuidString
+            },
+            registeredURLsBySite: bySite)
+    }
+
+    private static func ownersURL(in directory: URL) -> URL {
+        directory.appendingPathComponent("shared-owners.json")
+    }
+
+    private static func readOwners(
+        in directory: URL
+    ) -> SharedOwners? {
+        guard let data = try? Data(
+            contentsOf: ownersURL(in: directory))
+        else { return nil }
+        return try? JSONDecoder().decode(
+            SharedOwners.self, from: data)
+    }
+
+    /// Records the registrations a shared directory belongs
+    /// to, merging with whoever was recorded before.
+    /// Caller must hold the lock.
+    private static func recordOwnersLocked(
+        in directory: URL, registeredURL: URL,
+        adding siteIDs: [UUID]
+    ) {
+        var ids = Set(readOwners(in: directory)?.siteIDs ?? [])
+        ids.formUnion(siteIDs.map(\.uuidString))
+        let owners = SharedOwners(
+            registeredURL: registeredURL.absoluteString,
+            siteIDs: ids.sorted())
+        if let encoded = try? JSONEncoder().encode(owners) {
+            try? encoded.write(
+                to: ownersURL(in: directory), options: .atomic)
+        }
+    }
+
+    /// Every shared directory with its owners record.
+    /// Caller must hold the lock.
+    private static func sharedDirectoriesLocked()
+        -> [(directory: URL, owners: SharedOwners?)]
+    {
+        guard let sharedRoot,
+              let entries = try? FileManager.default
+                .contentsOfDirectory(
+                    at: sharedRoot,
+                    includingPropertiesForKeys: [.isDirectoryKey])
+        else { return [] }
+        return entries.compactMap { entry in
+            let isDirectory = (try? entry.resourceValues(
+                forKeys: [.isDirectoryKey]))?.isDirectory == true
+            guard isDirectory else { return nil }
+            return (entry, readOwners(in: entry))
+        }
     }
 
     // MARK: - Legacy (one archive per site) migration
@@ -114,9 +300,10 @@ enum PageArchiveStore {
               let metadataData = try? Data(contentsOf: legacyMetadata),
               let metadata = try? JSONDecoder().decode(Metadata.self, from: metadataData),
               let pageURL = URL(string: metadata.url),
-              let itemDir = itemDirectory(for: itemID),
-              let archiveURL = archiveURL(for: itemID, pageURL: pageURL),
-              let metadataURL = metadataURL(for: itemID, pageURL: pageURL) else { return }
+              let itemDir = siteDirectory(for: itemID) else { return }
+        let base = pageFileName(for: pageURL)
+        let archiveURL = itemDir.appendingPathComponent("\(base).webarchive")
+        let metadataURL = itemDir.appendingPathComponent("\(base).json")
         do {
             try FileManager.default.createDirectory(at: itemDir, withIntermediateDirectories: true)
             if !FileManager.default.fileExists(atPath: archiveURL.path) {
@@ -136,61 +323,11 @@ enum PageArchiveStore {
         }
     }
 
-    // MARK: - Save / load
+    // MARK: - Scanning
 
-    /// Writes the archive for this page atomically, replacing only
-    /// the same page's previous archive. Failures are ignored so
-    /// display and records are never broken.
-    static func save(itemID: UUID, pageURL: URL, data: Data,
-                     etag: String? = nil, lastModified: String? = nil) {
-        guard !data.isEmpty, data.count <= maxBytes,
-              let itemDir = itemDirectory(for: itemID),
-              let archiveURL = archiveURL(for: itemID, pageURL: pageURL),
-              let metadataURL = metadataURL(for: itemID, pageURL: pageURL) else { return }
-        lock.lock()
-        defer { lock.unlock() }
-        migrateLegacyLocked(itemID: itemID)
-        do {
-            try FileManager.default.createDirectory(at: itemDir, withIntermediateDirectories: true)
-            var firstSavedAt = Date()
-            var keptETag = etag
-            var keptLastModified = lastModified
-            if let existingData = try? Data(contentsOf: metadataURL),
-               let existing = try? JSONDecoder().decode(Metadata.self, from: existingData) {
-                firstSavedAt = existing.firstSavedAt ?? existing.savedAt
-                if keptETag == nil { keptETag = existing.etag }
-                if keptLastModified == nil { keptLastModified = existing.lastModified }
-            }
-            try data.write(to: archiveURL, options: .atomic)
-            let savedAt = Date()
-            let metadata = Metadata(url: pageURL.absoluteString, savedAt: savedAt,
-                                    firstSavedAt: firstSavedAt,
-                                    etag: keptETag, lastModified: keptLastModified)
-            if let encoded = try? JSONEncoder().encode(metadata) {
-                try? encoded.write(to: metadataURL, options: .atomic)
-            }
-            if Self.canSyncCatalog {
-                CoreDatabase.upsertSavedPageCatalog(
-                    SavedPageCatalogEntry(
-                        siteID: itemID,
-                        urlString: pageURL.absoluteString,
-                        normalizedURL: normalizedPageKey(pageURL),
-                        fileName: archiveURL.lastPathComponent,
-                        savedAt: savedAt,
-                        firstSavedAt: firstSavedAt,
-                        etag: keptETag,
-                        lastModified: keptLastModified,
-                        byteCount: Int64(data.count)))
-            }
-        } catch {
-            // Keep the previous archive if the write failed midway.
-        }
-    }
-
-    /// All saved pages of a site, in first-saved order, without
-    /// reading the archive bodies. Caller must hold the lock.
     private struct SavedPage {
         var archiveURL: URL
+        var metadataURL: URL
         var pageURL: URL
         var firstSavedAt: Date
         var savedAt: Date
@@ -198,35 +335,398 @@ enum PageArchiveStore {
         var lastModified: String?
     }
 
-    private static func savedPagesLocked(itemID: UUID) -> [SavedPage] {
-        migrateLegacyLocked(itemID: itemID)
-        guard let itemDir = itemDirectory(for: itemID),
-              let files = try? FileManager.default.contentsOfDirectory(at: itemDir, includingPropertiesForKeys: nil) else { return [] }
+    /// Every complete saved page in one directory, duplicates
+    /// of one page included. Caller must hold the lock.
+    private static func pagesInDirectoryLocked(
+        _ directory: URL?
+    ) -> [SavedPage] {
+        guard let directory,
+              let files = try? FileManager.default
+                .contentsOfDirectory(
+                    at: directory,
+                    includingPropertiesForKeys: nil)
+        else { return [] }
         var pages: [SavedPage] = []
         for file in files where file.pathExtension == "json" {
             guard let metadataData = try? Data(contentsOf: file),
-                  let metadata = try? JSONDecoder().decode(Metadata.self, from: metadataData),
-                  let pageURL = URL(string: metadata.url) else { continue }
-            let archive = file.deletingPathExtension().appendingPathExtension("webarchive")
-            guard FileManager.default.fileExists(atPath: archive.path) else { continue }
+                  let metadata = try? JSONDecoder().decode(
+                    Metadata.self, from: metadataData),
+                  let pageURL = URL(string: metadata.url)
+            else { continue }
+            let archive = file.deletingPathExtension()
+                .appendingPathExtension("webarchive")
+            guard FileManager.default.fileExists(
+                atPath: archive.path) else { continue }
             pages.append(SavedPage(
-                archiveURL: archive, pageURL: pageURL,
-                firstSavedAt: metadata.firstSavedAt ?? metadata.savedAt,
+                archiveURL: archive, metadataURL: file,
+                pageURL: pageURL,
+                firstSavedAt: metadata.firstSavedAt
+                    ?? metadata.savedAt,
                 savedAt: metadata.savedAt,
                 etag: metadata.etag,
                 lastModified: metadata.lastModified))
         }
-        return pages.sorted {
-            if $0.firstSavedAt != $1.firstSavedAt { return $0.firstSavedAt < $1.firstSavedAt }
-            return $0.pageURL.absoluteString < $1.pageURL.absoluteString
+        return pages
+    }
+
+    /// One entry per page, the newest save winning a
+    /// duplicate, in first-saved order.
+    private static func deduplicated(
+        _ pages: [SavedPage]
+    ) -> [SavedPage] {
+        var byKey: [String: SavedPage] = [:]
+        for page in pages {
+            let key = normalizedURLKey(page.pageURL)
+            if let existing = byKey[key] {
+                var winner = page.savedAt > existing.savedAt
+                    ? page : existing
+                winner.firstSavedAt = min(
+                    page.firstSavedAt, existing.firstSavedAt)
+                if winner.etag == nil {
+                    winner.etag = page.etag ?? existing.etag
+                }
+                if winner.lastModified == nil {
+                    winner.lastModified = page.lastModified
+                        ?? existing.lastModified
+                }
+                byKey[key] = winner
+            } else {
+                byKey[key] = page
+            }
+        }
+        return byKey.values.sorted {
+            if $0.firstSavedAt != $1.firstSavedAt {
+                return $0.firstSavedAt < $1.firstSavedAt
+            }
+            return $0.pageURL.absoluteString
+                < $1.pageURL.absoluteString
         }
     }
 
-    /// Saved page URLs of a site, in first-saved order.
-    static func savedPageURLs(itemID: UUID) -> [URL] {
+    // MARK: - Sharing migration
+
+    /// Moves the per-site pages of every registration of
+    /// this URL into the shared directory. A page the shared
+    /// directory already has keeps the newest save; only
+    /// the older duplicate is deleted, nothing else is.
+    /// Runs on the ordinary read/write paths for the site,
+    /// and not while the startup check protects the sites
+    /// unit (reads then merge both layouts without moving
+    /// anything). Caller must hold the lock.
+    private static func migrateToSharedLocked(_ context: Context) {
+        guard context.isShared,
+              let registeredURL = context.registeredURL,
+              let sharedDir = context.storageDirectory,
+              !StartupGuard.isProtected("sites")
+        else { return }
+        let fileManager = FileManager.default
+        var changed = false
+        // The shared side, indexed once: a novel can hold
+        // many pages, and rescanning per moved page would
+        // make the first access quadratic.
+        var sharedByKey: [String: SavedPage] = [:]
+        for page in deduplicated(
+            pagesInDirectoryLocked(sharedDir)) {
+            sharedByKey[normalizedURLKey(page.pageURL)] = page
+        }
+        for siteID in context.siblingIDs {
+            migrateLegacyLocked(itemID: siteID)
+            guard let legacyDir = siteDirectory(for: siteID),
+                  fileManager.fileExists(atPath: legacyDir.path)
+            else { continue }
+            for page in pagesInDirectoryLocked(legacyDir) {
+                let key = normalizedURLKey(page.pageURL)
+                let sharedPage = sharedByKey[key]
+                if let sharedPage,
+                   sharedPage.savedAt >= page.savedAt {
+                    // Duplicate, and the shared copy is the
+                    // newest: the per-site copy goes.
+                    try? fileManager.removeItem(
+                        at: page.archiveURL)
+                    try? fileManager.removeItem(
+                        at: page.metadataURL)
+                    changed = true
+                    continue
+                }
+                do {
+                    try fileManager.createDirectory(
+                        at: sharedDir,
+                        withIntermediateDirectories: true)
+                    if let sharedPage {
+                        // The per-site copy is newer and
+                        // replaces the shared one, keeping
+                        // the earliest first-saved date and
+                        // any validators only the old copy
+                        // had.
+                        try? fileManager.removeItem(
+                            at: sharedPage.archiveURL)
+                        try? fileManager.removeItem(
+                            at: sharedPage.metadataURL)
+                        let metadata = Metadata(
+                            url: page.pageURL.absoluteString,
+                            savedAt: page.savedAt,
+                            firstSavedAt: min(
+                                page.firstSavedAt,
+                                sharedPage.firstSavedAt),
+                            etag: page.etag ?? sharedPage.etag,
+                            lastModified: page.lastModified
+                                ?? sharedPage.lastModified)
+                        let base = pageFileName(for: page.pageURL)
+                        try fileManager.moveItem(
+                            at: page.archiveURL,
+                            to: sharedDir.appendingPathComponent(
+                                "\(base).webarchive"))
+                        try? fileManager.removeItem(
+                            at: page.metadataURL)
+                        if let encoded = try? JSONEncoder()
+                            .encode(metadata) {
+                            try? encoded.write(
+                                to: sharedDir
+                                    .appendingPathComponent(
+                                        "\(base).json"),
+                                options: .atomic)
+                        }
+                    } else {
+                        let base = pageFileName(for: page.pageURL)
+                        let archiveDestination = sharedDir
+                            .appendingPathComponent(
+                                "\(base).webarchive")
+                        let metadataDestination = sharedDir
+                            .appendingPathComponent("\(base).json")
+                        // An archive file with no metadata is
+                        // not a usable page; it does not block
+                        // the real page moving in.
+                        if fileManager.fileExists(
+                            atPath: archiveDestination.path) {
+                            try? fileManager.removeItem(
+                                at: archiveDestination)
+                        }
+                        if fileManager.fileExists(
+                            atPath: metadataDestination.path) {
+                            try? fileManager.removeItem(
+                                at: metadataDestination)
+                        }
+                        try fileManager.moveItem(
+                            at: page.archiveURL,
+                            to: archiveDestination)
+                        try? fileManager.moveItem(
+                            at: page.metadataURL,
+                            to: metadataDestination)
+                    }
+                    let base = pageFileName(for: page.pageURL)
+                    sharedByKey[key] = SavedPage(
+                        archiveURL: sharedDir
+                            .appendingPathComponent(
+                                "\(base).webarchive"),
+                        metadataURL: sharedDir
+                            .appendingPathComponent(
+                                "\(base).json"),
+                        pageURL: page.pageURL,
+                        firstSavedAt: min(
+                            page.firstSavedAt,
+                            sharedPage?.firstSavedAt
+                                ?? page.firstSavedAt),
+                        savedAt: page.savedAt,
+                        etag: page.etag ?? sharedPage?.etag,
+                        lastModified: page.lastModified
+                            ?? sharedPage?.lastModified)
+                    changed = true
+                } catch {
+                    // Leave that page where it is; the merged
+                    // read below still finds it, and the next
+                    // access retries the move.
+                    continue
+                }
+            }
+            // The per-site directory goes only when nothing
+            // is left in it.
+            if let remaining = try? fileManager
+                .contentsOfDirectory(atPath: legacyDir.path),
+               remaining.isEmpty {
+                try? fileManager.removeItem(at: legacyDir)
+            }
+        }
+        if fileManager.fileExists(atPath: sharedDir.path) {
+            recordOwnersLocked(
+                in: sharedDir, registeredURL: registeredURL,
+                adding: context.siblingIDs)
+        }
+        if changed, canSyncCatalog {
+            syncCatalogLocked(
+                context: context,
+                pages: deduplicated(
+                    pagesInDirectoryLocked(sharedDir)))
+        }
+    }
+
+    /// Catalogue rows for every registration sharing these
+    /// pages. Caller must hold the lock and have checked
+    /// `canSyncCatalog`.
+    private static func syncCatalogLocked(
+        context: Context, pages: [SavedPage]
+    ) {
+        for page in pages {
+            let byteCount = Int64(
+                (try? page.archiveURL.resourceValues(
+                    forKeys: [.fileSizeKey]))?.fileSize ?? 0)
+            for siteID in context.siblingIDs {
+                CoreDatabase.upsertSavedPageCatalog(
+                    SavedPageCatalogEntry(
+                        siteID: siteID,
+                        urlString: page.pageURL.absoluteString,
+                        normalizedURL: normalizedURLKey(
+                            page.pageURL),
+                        fileName: page.archiveURL
+                            .lastPathComponent,
+                        savedAt: page.savedAt,
+                        firstSavedAt: page.firstSavedAt,
+                        etag: page.etag,
+                        lastModified: page.lastModified,
+                        byteCount: byteCount))
+            }
+        }
+    }
+
+    /// All saved pages of a registration, in first-saved
+    /// order, without reading the archive bodies. Merges
+    /// the shared directory with any per-site pages not yet
+    /// migrated. Caller must hold the lock.
+    private static func savedPagesLocked(
+        _ context: Context
+    ) -> [SavedPage] {
+        migrateToSharedLocked(context)
+        var pages = pagesInDirectoryLocked(
+            context.storageDirectory)
+        if context.isShared {
+            for siteID in context.siblingIDs {
+                migrateLegacyLocked(itemID: siteID)
+                pages += pagesInDirectoryLocked(
+                    siteDirectory(for: siteID))
+            }
+        } else {
+            migrateLegacyLocked(itemID: context.itemID)
+            pages = pagesInDirectoryLocked(
+                context.storageDirectory)
+        }
+        return deduplicated(pages)
+    }
+
+    // MARK: - Save / load
+
+    /// Writes the archive for this page atomically, replacing
+    /// only the same page's previous archive, in the shared
+    /// directory for `registeredURL` when one is known.
+    /// Returns false when the data was refused or the save
+    /// began before a clear (`token`) and was discarded.
+    /// Failures are otherwise ignored so display and records
+    /// are never broken.
+    @discardableResult
+    static func save(itemID: UUID, registeredURL: URL?,
+                     pageURL: URL, data: Data,
+                     etag: String? = nil,
+                     lastModified: String? = nil,
+                     token: SaveToken? = nil) -> Bool {
+        guard !data.isEmpty, data.count <= maxBytes else {
+            return false
+        }
         lock.lock()
         defer { lock.unlock() }
-        return savedPagesLocked(itemID: itemID).map(\.pageURL)
+        if let token, token.generation != clearGeneration {
+            return false
+        }
+        let context = makeContext(
+            itemID: itemID, registeredURL: registeredURL)
+        guard let storageDir = context.storageDirectory
+        else { return false }
+        migrateToSharedLocked(context)
+        do {
+            try FileManager.default.createDirectory(
+                at: storageDir, withIntermediateDirectories: true)
+            let key = normalizedURLKey(pageURL)
+            let existing = deduplicated(
+                pagesInDirectoryLocked(storageDir))
+                .first { normalizedURLKey($0.pageURL) == key }
+            let firstSavedAt = existing?.firstSavedAt ?? Date()
+            let keptETag = etag ?? existing?.etag
+            let keptLastModified = lastModified
+                ?? existing?.lastModified
+            let base = pageFileName(for: pageURL)
+            let archiveURL = storageDir.appendingPathComponent(
+                "\(base).webarchive")
+            let metadataURL = storageDir.appendingPathComponent(
+                "\(base).json")
+            try data.write(to: archiveURL, options: .atomic)
+            let savedAt = Date()
+            let metadata = Metadata(
+                url: pageURL.absoluteString, savedAt: savedAt,
+                firstSavedAt: firstSavedAt,
+                etag: keptETag, lastModified: keptLastModified)
+            if let encoded = try? JSONEncoder().encode(metadata) {
+                try? encoded.write(
+                    to: metadataURL, options: .atomic)
+            }
+            // An older duplicate of this page under another
+            // file name (written before the normalisation
+            // rules settled) goes now that the new copy is
+            // in place.
+            for page in pagesInDirectoryLocked(storageDir)
+            where normalizedURLKey(page.pageURL) == key
+                && page.archiveURL != archiveURL {
+                try? FileManager.default.removeItem(
+                    at: page.archiveURL)
+                try? FileManager.default.removeItem(
+                    at: page.metadataURL)
+            }
+            if context.isShared,
+               let registered = context.registeredURL {
+                recordOwnersLocked(
+                    in: storageDir, registeredURL: registered,
+                    adding: context.siblingIDs)
+            }
+            if canSyncCatalog {
+                for siteID in context.siblingIDs {
+                    CoreDatabase.upsertSavedPageCatalog(
+                        SavedPageCatalogEntry(
+                            siteID: siteID,
+                            urlString: pageURL.absoluteString,
+                            normalizedURL: key,
+                            fileName: archiveURL
+                                .lastPathComponent,
+                            savedAt: savedAt,
+                            firstSavedAt: firstSavedAt,
+                            etag: keptETag,
+                            lastModified: keptLastModified,
+                            byteCount: Int64(data.count)))
+                }
+            }
+            return true
+        } catch {
+            // Keep the previous archive if the write failed midway.
+            return false
+        }
+    }
+
+    static func save(itemID: UUID, pageURL: URL, data: Data,
+                     etag: String? = nil,
+                     lastModified: String? = nil) {
+        save(itemID: itemID, registeredURL: nil,
+             pageURL: pageURL, data: data,
+             etag: etag, lastModified: lastModified)
+    }
+
+    /// Saved page URLs of a site, in first-saved order.
+    static func savedPageURLs(
+        itemID: UUID, registeredURL: URL?
+    ) -> [URL] {
+        lock.lock()
+        defer { lock.unlock() }
+        return savedPagesLocked(
+            makeContext(itemID: itemID, registeredURL: registeredURL)
+        ).map(\.pageURL)
+    }
+
+    static func savedPageURLs(itemID: UUID) -> [URL] {
+        savedPageURLs(itemID: itemID, registeredURL: nil)
     }
 
     /// Catalogue entries rebuilt from the files on disk, for the
@@ -242,14 +742,17 @@ enum PageArchiveStore {
         defer { lock.unlock() }
         var entries: [SavedPageCatalogEntry] = []
         for siteID in validSiteIDs {
-            for page in savedPagesLocked(itemID: siteID) {
+            let context = makeContext(
+                itemID: siteID, registeredURL: nil)
+            for page in savedPagesLocked(context) {
                 let byteCount = Int64(
                     (try? page.archiveURL.resourceValues(
                         forKeys: [.fileSizeKey]))?.fileSize ?? 0)
                 entries.append(SavedPageCatalogEntry(
                     siteID: siteID,
                     urlString: page.pageURL.absoluteString,
-                    normalizedURL: normalizedPageKey(page.pageURL),
+                    normalizedURL: normalizedURLKey(
+                        page.pageURL),
                     fileName: page.archiveURL.lastPathComponent,
                     savedAt: page.savedAt,
                     firstSavedAt: page.firstSavedAt,
@@ -288,11 +791,17 @@ enum PageArchiveStore {
         var etag: String?
         var lastModified: String?
         var byteCount: Int64
+        /// Registered URL of the site this page is shared
+        /// under, when known.
+        var registeredURL: URL? = nil
     }
 
     /// Every saved page currently held, including pages of
     /// deletion-pending and no-longer-registered sites, in
     /// a stable order. A full backup is exactly this set.
+    /// A shared page is listed once per registration that
+    /// shares it, so the backup keeps each registration's
+    /// pages whole; restore folds them back together.
     static func backupPageInfos() -> [BackupPageInfo] {
         lock.lock()
         defer { lock.unlock() }
@@ -302,19 +811,12 @@ enum PageArchiveStore {
                     at: directory,
                     includingPropertiesForKeys: [.isDirectoryKey])
         else { return [] }
-        var siteIDs: Set<UUID> = []
-        for file in files {
-            // Site directories, and legacy one-archive files
-            // (<siteID>.webarchive) not yet migrated.
-            if let id = UUID(
-                uuidString: file.deletingPathExtension()
-                    .lastPathComponent) {
-                siteIDs.insert(id)
-            }
-        }
         var infos: [BackupPageInfo] = []
-        for siteID in siteIDs {
-            for page in savedPagesLocked(itemID: siteID) {
+        func append(
+            siteID: UUID, pages: [SavedPage],
+            registeredURL: URL?
+        ) {
+            for page in pages {
                 let byteCount = Int64(
                     (try? page.archiveURL.resourceValues(
                         forKeys: [.fileSizeKey]))?.fileSize ?? 0)
@@ -326,10 +828,63 @@ enum PageArchiveStore {
                     firstSavedAt: page.firstSavedAt,
                     etag: page.etag,
                     lastModified: page.lastModified,
-                    byteCount: byteCount))
+                    byteCount: byteCount,
+                    registeredURL: registeredURL))
             }
         }
-        return infos.sorted {
+        var siteIDs: Set<UUID> = []
+        for file in files {
+            // Site directories, and legacy one-archive files
+            // (<siteID>.webarchive) not yet migrated.
+            if let id = UUID(
+                uuidString: file.deletingPathExtension()
+                    .lastPathComponent) {
+                siteIDs.insert(id)
+            }
+        }
+        for siteID in siteIDs {
+            migrateLegacyLocked(itemID: siteID)
+            append(
+                siteID: siteID,
+                pages: deduplicated(pagesInDirectoryLocked(
+                    siteDirectory(for: siteID))),
+                registeredURL: nil)
+        }
+        for (sharedDir, owners) in sharedDirectoriesLocked() {
+            let pages = deduplicated(
+                pagesInDirectoryLocked(sharedDir))
+            guard !pages.isEmpty else { continue }
+            let ownerIDs = (owners?.siteIDs ?? [])
+                .compactMap { UUID(uuidString: $0) }
+            let registered = owners.flatMap {
+                URL(string: $0.registeredURL)
+            }
+            if ownerIDs.isEmpty {
+                // No owners record: the pages are still
+                // held, but there is no registration to
+                // attribute them to in a backup. They stay
+                // for the cleanup confirmation.
+                continue
+            }
+            for ownerID in ownerIDs {
+                append(siteID: ownerID, pages: pages,
+                       registeredURL: registered)
+            }
+        }
+        // One registration can hold the same page in both
+        // layouts while migration is pending; the newest
+        // copy is the backup's.
+        var byKey: [String: BackupPageInfo] = [:]
+        for info in infos {
+            let key = info.siteID.uuidString + "|"
+                + normalizedURLKey(info.pageURL)
+            if let existing = byKey[key],
+               existing.savedAt >= info.savedAt {
+                continue
+            }
+            byKey[key] = info
+        }
+        return byKey.values.sorted {
             if $0.siteID != $1.siteID {
                 return $0.siteID.uuidString
                     < $1.siteID.uuidString
@@ -337,8 +892,8 @@ enum PageArchiveStore {
             if $0.firstSavedAt != $1.firstSavedAt {
                 return $0.firstSavedAt < $1.firstSavedAt
             }
-            return normalizedPageKey($0.pageURL)
-                < normalizedPageKey($1.pageURL)
+            return normalizedURLKey($0.pageURL)
+                < normalizedURLKey($1.pageURL)
         }
     }
 
@@ -355,6 +910,10 @@ enum PageArchiveStore {
         var etag: String?
         var lastModified: String?
         var byteCount: Int64
+        /// Registered URL of the destination site, when the
+        /// caller knows it; otherwise it is read from the
+        /// database, which a restore has already committed.
+        var registeredURL: URL? = nil
     }
 
     /// Replace restore: the held saved pages become exactly
@@ -363,10 +922,9 @@ enum PageArchiveStore {
     /// so a failure while building leaves the current pages
     /// untouched, and a failure during the swap puts the
     /// old tree back. The catalogue is rebuilt to match.
-    /// Pages for the same destination site and page URL are
-    /// kept once (the first), which is how several
-    /// registrations of one URL meet the single restored
-    /// registration a replace produces.
+    /// Pages for the same registered URL and page URL are
+    /// kept once (the newest), which is how several
+    /// registrations of one URL meet in the shared layout.
     static func replaceAllSavedPages(
         with restored: [RestoredSavedPage]
     ) throws {
@@ -383,24 +941,53 @@ enum PageArchiveStore {
             isDirectory: true)
         lock.lock()
         defer { lock.unlock() }
+        bumpClearGenerationLocked()
+        // Resolve each destination once, before building.
+        var contexts: [UUID: Context] = [:]
+        for page in restored where contexts[page.destinationID] == nil {
+            contexts[page.destinationID] = makeContext(
+                itemID: page.destinationID,
+                registeredURL: page.registeredURL)
+        }
         var placed: [RestoredSavedPage] = []
         do {
             try fileManager.createDirectory(
                 at: newTree, withIntermediateDirectories: true)
-            var seen: Set<String> = []
-            for page in restored {
-                let key = page.destinationID.uuidString + "|"
-                    + normalizedPageKey(page.pageURL)
-                guard seen.insert(key).inserted else { continue }
-                let siteDir = newTree.appendingPathComponent(
-                    page.destinationID.uuidString,
-                    isDirectory: true)
+            var seen: [String: Date] = [:]
+            // Newest first, so a duplicate page from another
+            // registration of the same URL never replaces a
+            // newer copy with an older one.
+            for page in restored.sorted(
+                by: { $0.savedAt > $1.savedAt }) {
+                guard let context = contexts[page.destinationID]
+                else { continue }
+                let storageKey = context.normalizedRegisteredKey
+                    ?? page.destinationID.uuidString
+                let key = storageKey + "|"
+                    + normalizedURLKey(page.pageURL)
+                guard seen[key] == nil else { continue }
+                seen[key] = page.savedAt
+                let storageDir: URL
+                if let registeredKey =
+                    context.normalizedRegisteredKey {
+                    storageDir = newTree
+                        .appendingPathComponent(
+                            "shared", isDirectory: true)
+                        .appendingPathComponent(
+                            fileName(forKey: registeredKey),
+                            isDirectory: true)
+                } else {
+                    storageDir = newTree.appendingPathComponent(
+                        page.destinationID.uuidString,
+                        isDirectory: true)
+                }
                 try fileManager.createDirectory(
-                    at: siteDir, withIntermediateDirectories: true)
+                    at: storageDir,
+                    withIntermediateDirectories: true)
                 let base = pageFileName(for: page.pageURL)
                 try fileManager.copyItem(
                     at: page.stagedArchiveURL,
-                    to: siteDir.appendingPathComponent(
+                    to: storageDir.appendingPathComponent(
                         "\(base).webarchive"))
                 let metadata = Metadata(
                     url: page.pageURL.absoluteString,
@@ -409,9 +996,16 @@ enum PageArchiveStore {
                     etag: page.etag,
                     lastModified: page.lastModified)
                 try JSONEncoder().encode(metadata).write(
-                    to: siteDir.appendingPathComponent(
+                    to: storageDir.appendingPathComponent(
                         "\(base).json"),
                     options: .atomic)
+                if context.isShared,
+                   let registered = context.registeredURL {
+                    recordOwnersLocked(
+                        in: storageDir,
+                        registeredURL: registered,
+                        adding: context.siblingIDs)
+                }
                 placed.append(page)
             }
         } catch {
@@ -445,19 +1039,25 @@ enum PageArchiveStore {
         if canSyncCatalog {
             CoreDatabase.removeSavedPageCatalog(except: [])
             for page in placed {
-                CoreDatabase.upsertSavedPageCatalog(
-                    SavedPageCatalogEntry(
-                        siteID: page.destinationID,
-                        urlString: page.pageURL.absoluteString,
-                        normalizedURL: normalizedPageKey(
-                            page.pageURL),
-                        fileName: pageFileName(for: page.pageURL)
-                            + ".webarchive",
-                        savedAt: page.savedAt,
-                        firstSavedAt: page.firstSavedAt,
-                        etag: page.etag,
-                        lastModified: page.lastModified,
-                        byteCount: page.byteCount))
+                guard let context = contexts[page.destinationID]
+                else { continue }
+                for siteID in context.siblingIDs {
+                    CoreDatabase.upsertSavedPageCatalog(
+                        SavedPageCatalogEntry(
+                            siteID: siteID,
+                            urlString: page.pageURL
+                                .absoluteString,
+                            normalizedURL: normalizedURLKey(
+                                page.pageURL),
+                            fileName: pageFileName(
+                                for: page.pageURL)
+                                + ".webarchive",
+                            savedAt: page.savedAt,
+                            firstSavedAt: page.firstSavedAt,
+                            etag: page.etag,
+                            lastModified: page.lastModified,
+                            byteCount: page.byteCount))
+                }
             }
         }
     }
@@ -475,32 +1075,44 @@ enum PageArchiveStore {
         lock.lock()
         defer { lock.unlock() }
         let fileManager = FileManager.default
-        var existingBySite: [UUID: Set<String>] = [:]
+        var contexts: [UUID: Context] = [:]
+        var existingByStorage: [String: Set<String>] = [:]
         var added = 0
-        for page in restored {
-            if existingBySite[page.destinationID] == nil {
-                existingBySite[page.destinationID] = Set(
-                    savedPagesLocked(
-                        itemID: page.destinationID).map {
-                        normalizedPageKey($0.pageURL)
+        // Newest first: when the backup holds one page
+        // under several registrations of the same URL, the
+        // newest copy is the one added.
+        for page in restored.sorted(
+            by: { $0.savedAt > $1.savedAt }) {
+            if contexts[page.destinationID] == nil {
+                contexts[page.destinationID] = makeContext(
+                    itemID: page.destinationID,
+                    registeredURL: page.registeredURL)
+            }
+            guard let context = contexts[page.destinationID],
+                  let storageDir = context.storageDirectory
+            else { continue }
+            let storageKey = context.normalizedRegisteredKey
+                ?? page.destinationID.uuidString
+            if existingByStorage[storageKey] == nil {
+                existingByStorage[storageKey] = Set(
+                    savedPagesLocked(context).map {
+                        normalizedURLKey($0.pageURL)
                     })
             }
-            let key = normalizedPageKey(page.pageURL)
-            guard existingBySite[page.destinationID]?
-                .contains(key) == false,
-                  let siteDir = itemDirectory(
-                    for: page.destinationID) else { continue }
+            let key = normalizedURLKey(page.pageURL)
+            guard existingByStorage[storageKey]?
+                .contains(key) == false else { continue }
             try fileManager.createDirectory(
-                at: siteDir, withIntermediateDirectories: true)
+                at: storageDir, withIntermediateDirectories: true)
             let base = pageFileName(for: page.pageURL)
-            let archiveDestination = siteDir
+            let archiveDestination = storageDir
                 .appendingPathComponent("\(base).webarchive")
             // Write beside the destination first, then move
             // into place, so an interrupted copy never
             // leaves a half-written archive under the real
             // name. An orphan archive file without metadata
             // (not a usable page) is replaced.
-            let temporary = siteDir.appendingPathComponent(
+            let temporary = storageDir.appendingPathComponent(
                 ".restore-\(UUID().uuidString).tmp")
             do {
                 try fileManager.copyItem(
@@ -523,93 +1135,203 @@ enum PageArchiveStore {
                 etag: page.etag,
                 lastModified: page.lastModified)
             try JSONEncoder().encode(metadata).write(
-                to: siteDir.appendingPathComponent(
+                to: storageDir.appendingPathComponent(
                     "\(base).json"),
                 options: .atomic)
-            existingBySite[page.destinationID]?.insert(key)
+            if context.isShared,
+               let registered = context.registeredURL {
+                recordOwnersLocked(
+                    in: storageDir, registeredURL: registered,
+                    adding: context.siblingIDs)
+            }
+            existingByStorage[storageKey]?.insert(key)
             added += 1
             if canSyncCatalog {
-                CoreDatabase.upsertSavedPageCatalog(
-                    SavedPageCatalogEntry(
-                        siteID: page.destinationID,
-                        urlString: page.pageURL.absoluteString,
-                        normalizedURL: key,
-                        fileName: "\(base).webarchive",
-                        savedAt: page.savedAt,
-                        firstSavedAt: page.firstSavedAt,
-                        etag: page.etag,
-                        lastModified: page.lastModified,
-                        byteCount: page.byteCount))
+                for siteID in context.siblingIDs {
+                    CoreDatabase.upsertSavedPageCatalog(
+                        SavedPageCatalogEntry(
+                            siteID: siteID,
+                            urlString: page.pageURL
+                                .absoluteString,
+                            normalizedURL: key,
+                            fileName: "\(base).webarchive",
+                            savedAt: page.savedAt,
+                            firstSavedAt: page.firstSavedAt,
+                            etag: page.etag,
+                            lastModified: page.lastModified,
+                            byteCount: page.byteCount))
+                }
             }
         }
         return added
     }
 
-    /// Returns the saved archive for the page being opened. When the
-    /// exact page is not saved but the site has exactly one saved
-    /// page on the same host (an ordinary one-page site whose final
-    /// URL differs from the registered one), that page is used.
-    /// With several saved pages, a different page is never shown in
-    /// place of the requested one.
-    static func load(itemID: UUID, expectedURL: URL) -> (data: Data, pageURL: URL)? {
+    /// Returns the saved archive for the page being opened.
+    /// Only that exact page (under the normalisation above)
+    /// is returned: a different page of the same host is
+    /// "not saved", never shown in its place.
+    static func load(itemID: UUID, registeredURL: URL?,
+                     expectedURL: URL)
+        -> (data: Data, pageURL: URL)?
+    {
         lock.lock()
         defer { lock.unlock() }
-        let pages = savedPagesLocked(itemID: itemID)
-        let expectedKey = normalizedPageKey(expectedURL)
-        var match = pages.first(where: { normalizedPageKey($0.pageURL) == expectedKey })
-        if match == nil, pages.count == 1, let only = pages.first,
-           only.pageURL.host?.lowercased() == expectedURL.host?.lowercased() {
-            match = only
-        }
-        guard let match, let data = try? Data(contentsOf: match.archiveURL), !data.isEmpty else { return nil }
+        let context = makeContext(
+            itemID: itemID, registeredURL: registeredURL)
+        let expectedKey = normalizedURLKey(expectedURL)
+        guard let match = savedPagesLocked(context).first(
+            where: {
+                normalizedURLKey($0.pageURL) == expectedKey
+            }),
+            let data = try? Data(contentsOf: match.archiveURL),
+            !data.isEmpty
+        else { return nil }
         return (data, match.pageURL)
     }
 
-    /// Whether this exact page is saved (no one-page fallback).
-    static func hasSavedPage(itemID: UUID, pageURL: URL) -> Bool {
-        lock.lock()
-        defer { lock.unlock() }
-        let key = normalizedPageKey(pageURL)
-        return savedPagesLocked(itemID: itemID).contains { normalizedPageKey($0.pageURL) == key }
+    static func load(itemID: UUID, expectedURL: URL)
+        -> (data: Data, pageURL: URL)?
+    {
+        load(itemID: itemID, registeredURL: nil,
+             expectedURL: expectedURL)
     }
 
-    static func validators(itemID: UUID, pageURL: URL) -> (etag: String?, lastModified: String?) {
+    /// Whether this exact page is saved.
+    static func hasSavedPage(
+        itemID: UUID, registeredURL: URL?, pageURL: URL
+    ) -> Bool {
         lock.lock()
         defer { lock.unlock() }
-        let key = normalizedPageKey(pageURL)
-        var fileETag: String?
-        var fileLastModified: String?
-        if let metadataURL = metadataURL(for: itemID, pageURL: pageURL),
-           let data = try? Data(contentsOf: metadataURL),
-           let metadata = try? JSONDecoder().decode(Metadata.self, from: data),
-           normalizedPageKey(URL(string: metadata.url) ?? pageURL) == key {
-            fileETag = metadata.etag
-            fileLastModified = metadata.lastModified
+        let context = makeContext(
+            itemID: itemID, registeredURL: registeredURL)
+        let key = normalizedURLKey(pageURL)
+        return savedPagesLocked(context).contains {
+            normalizedURLKey($0.pageURL) == key
         }
-        // The catalogue is the centre-data record; the metadata
-        // file is the fallback for a page saved while catalogue
-        // sync was not possible.
+    }
+
+    static func hasSavedPage(itemID: UUID, pageURL: URL) -> Bool {
+        hasSavedPage(
+            itemID: itemID, registeredURL: nil, pageURL: pageURL)
+    }
+
+    /// ETag / Last-Modified held for this exact page, from
+    /// the catalogue with the metadata file as fallback for
+    /// a page saved while catalogue sync was not possible.
+    static func validators(
+        itemID: UUID, registeredURL: URL?, pageURL: URL
+    ) -> (etag: String?, lastModified: String?) {
+        lock.lock()
+        defer { lock.unlock() }
+        let context = makeContext(
+            itemID: itemID, registeredURL: registeredURL)
+        let key = normalizedURLKey(pageURL)
+        let page = savedPagesLocked(context).first {
+            normalizedURLKey($0.pageURL) == key
+        }
+        var etag = page?.etag
+        var lastModified = page?.lastModified
         if CoreDatabase.databaseExists
-            || CoreDatabase.legacyDataExists,
-           let entry = CoreDatabase.savedPageCatalog(siteID: itemID)
-               .first(where: { $0.normalizedURL == key }) {
-            return (entry.etag ?? fileETag,
-                    entry.lastModified ?? fileLastModified)
+            || CoreDatabase.legacyDataExists {
+            // The catalogue is the centre-data record. Rows
+            // written under an older normalisation match by
+            // their page URL re-normalised.
+            let entries = CoreDatabase.savedPageCatalog(
+                siteID: itemID)
+            if let entry = entries.first(where: {
+                $0.normalizedURL == key
+                    || URL(string: $0.urlString).map(
+                        normalizedURLKey) == key
+            }) {
+                etag = entry.etag ?? etag
+                lastModified = entry.lastModified ?? lastModified
+            }
         }
-        return (fileETag, fileLastModified)
+        return (etag, lastModified)
+    }
+
+    static func validators(itemID: UUID, pageURL: URL)
+        -> (etag: String?, lastModified: String?)
+    {
+        validators(
+            itemID: itemID, registeredURL: nil, pageURL: pageURL)
+    }
+
+    /// Records the update-check validators a response
+    /// carried for an already-saved page, in the metadata
+    /// file and the catalogue. A page that is not saved
+    /// gains nothing: validators without a body would make
+    /// an unchanged check answer from a page that is not
+    /// there. Returns whether the page was found.
+    @discardableResult
+    static func updateValidators(
+        itemID: UUID, registeredURL: URL?, pageURL: URL,
+        etag: String?, lastModified: String?
+    ) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        let context = makeContext(
+            itemID: itemID, registeredURL: registeredURL)
+        let key = normalizedURLKey(pageURL)
+        guard let page = savedPagesLocked(context).first(
+            where: { normalizedURLKey($0.pageURL) == key })
+        else { return false }
+        let metadata = Metadata(
+            url: page.pageURL.absoluteString,
+            savedAt: page.savedAt,
+            firstSavedAt: page.firstSavedAt,
+            etag: etag ?? page.etag,
+            lastModified: lastModified ?? page.lastModified)
+        if let encoded = try? JSONEncoder().encode(metadata) {
+            try? encoded.write(
+                to: page.metadataURL, options: .atomic)
+        }
+        if canSyncCatalog {
+            let byteCount = Int64(
+                (try? page.archiveURL.resourceValues(
+                    forKeys: [.fileSizeKey]))?.fileSize ?? 0)
+            for siteID in context.siblingIDs {
+                CoreDatabase.upsertSavedPageCatalog(
+                    SavedPageCatalogEntry(
+                        siteID: siteID,
+                        urlString: page.pageURL.absoluteString,
+                        normalizedURL: key,
+                        fileName: page.archiveURL
+                            .lastPathComponent,
+                        savedAt: page.savedAt,
+                        firstSavedAt: page.firstSavedAt,
+                        etag: metadata.etag,
+                        lastModified: metadata.lastModified,
+                        byteCount: byteCount))
+            }
+        }
+        return true
     }
 
     /// Main-resource HTML of a saved page, for next-link lookup and
     /// unchanged comparison during prefetch.
-    static func savedHTML(itemID: UUID, pageURL: URL) -> String? {
-        guard let saved = load(itemID: itemID, expectedURL: pageURL),
-              normalizedPageKey(saved.pageURL) == normalizedPageKey(pageURL),
-              let plist = try? PropertyListSerialization.propertyList(
-                  from: saved.data, options: [], format: nil),
-              let archive = plist as? [String: Any],
-              let main = archive["WebMainResource"] as? [String: Any],
-              let htmlData = main["WebResourceData"] as? Data else { return nil }
+    static func savedHTML(
+        itemID: UUID, registeredURL: URL?, pageURL: URL
+    ) -> String? {
+        guard let saved = load(
+            itemID: itemID, registeredURL: registeredURL,
+            expectedURL: pageURL),
+            normalizedURLKey(saved.pageURL)
+                == normalizedURLKey(pageURL),
+            let plist = try? PropertyListSerialization
+                .propertyList(
+                    from: saved.data, options: [], format: nil),
+            let archive = plist as? [String: Any],
+            let main = archive["WebMainResource"]
+                as? [String: Any],
+            let htmlData = main["WebResourceData"] as? Data
+        else { return nil }
         return String(decoding: htmlData, as: UTF8.self)
+    }
+
+    static func savedHTML(itemID: UUID, pageURL: URL) -> String? {
+        savedHTML(
+            itemID: itemID, registeredURL: nil, pageURL: pageURL)
     }
 
     /// Hands a site's saved pages to the same-URL site a
@@ -618,25 +1340,41 @@ enum PageArchiveStore {
     /// with their catalogue rows, pages it already has stay
     /// as they are, and nothing is deleted. The source
     /// site's remaining files are left for the cleanup
-    /// confirmation, like any other orphan.
+    /// confirmation, like any other orphan. When both
+    /// registrations share one registered URL the pages are
+    /// already shared and only the destination's catalogue
+    /// rows are filled in.
     static func transferSavedPages(
         from sourceID: UUID, to destinationID: UUID
     ) {
         guard sourceID != destinationID else { return }
         lock.lock()
         defer { lock.unlock() }
-        let pages = savedPagesLocked(itemID: sourceID)
-        guard !pages.isEmpty,
-              let destinationDir = itemDirectory(
-                for: destinationID) else { return }
+        let source = makeContext(itemID: sourceID, registeredURL: nil)
+        let destination = makeContext(
+            itemID: destinationID, registeredURL: nil)
+        let pages = savedPagesLocked(source)
+        guard !pages.isEmpty else { return }
+        if source.isShared, destination.isShared,
+           source.normalizedRegisteredKey
+            == destination.normalizedRegisteredKey {
+            if canSyncCatalog {
+                syncCatalogLocked(
+                    context: destination, pages: pages)
+            }
+            return
+        }
+        guard let destinationDir = destination.storageDirectory
+        else { return }
         let destinationKeys = Set(
-            savedPagesLocked(itemID: destinationID).map {
-                normalizedPageKey($0.pageURL)
+            savedPagesLocked(destination).map {
+                normalizedURLKey($0.pageURL)
             })
         var moved: [SavedPage] = []
+        var copied: [SavedPage] = []
         for page in pages
         where !destinationKeys.contains(
-            normalizedPageKey(page.pageURL)) {
+            normalizedURLKey(page.pageURL)) {
             do {
                 try FileManager.default.createDirectory(
                     at: destinationDir,
@@ -644,100 +1382,195 @@ enum PageArchiveStore {
                 let archiveDestination = destinationDir
                     .appendingPathComponent(
                         page.archiveURL.lastPathComponent)
-                let metadataSource = page.archiveURL
-                    .deletingPathExtension()
-                    .appendingPathExtension("json")
                 let metadataDestination = destinationDir
                     .appendingPathComponent(
-                        metadataSource.lastPathComponent)
+                        page.metadataURL.lastPathComponent)
                 guard !FileManager.default.fileExists(
                     atPath: archiveDestination.path) else {
                     continue
                 }
-                try FileManager.default.moveItem(
-                    at: page.archiveURL, to: archiveDestination)
-                if FileManager.default.fileExists(
-                    atPath: metadataSource.path) {
-                    try? FileManager.default.moveItem(
-                        at: metadataSource,
-                        to: metadataDestination)
+                if source.isShared {
+                    // Shared pages stay for the registrations
+                    // that still share them; the destination
+                    // gets its own copy.
+                    try FileManager.default.copyItem(
+                        at: page.archiveURL,
+                        to: archiveDestination)
+                    if FileManager.default.fileExists(
+                        atPath: page.metadataURL.path) {
+                        try? FileManager.default.copyItem(
+                            at: page.metadataURL,
+                            to: metadataDestination)
+                    }
+                    copied.append(page)
+                } else {
+                    try FileManager.default.moveItem(
+                        at: page.archiveURL,
+                        to: archiveDestination)
+                    if FileManager.default.fileExists(
+                        atPath: page.metadataURL.path) {
+                        try? FileManager.default.moveItem(
+                            at: page.metadataURL,
+                            to: metadataDestination)
+                    }
+                    moved.append(page)
                 }
-                moved.append(page)
             } catch {
                 // Leave that page where it is; the restore
                 // itself must not fail over a saved page.
                 continue
             }
         }
-        guard !moved.isEmpty, canSyncCatalog else { return }
-        CoreDatabase.removeSavedPageCatalog(
-            siteID: sourceID,
-            normalizedURLs: moved.map {
-                normalizedPageKey($0.pageURL)
-            })
-        for page in moved {
+        if destination.isShared,
+           let registered = destination.registeredURL,
+           !(moved.isEmpty && copied.isEmpty) {
+            recordOwnersLocked(
+                in: destinationDir, registeredURL: registered,
+                adding: destination.siblingIDs)
+        }
+        guard canSyncCatalog else { return }
+        if !moved.isEmpty {
+            CoreDatabase.removeSavedPageCatalog(
+                siteID: sourceID,
+                normalizedURLs: moved.map {
+                    normalizedURLKey($0.pageURL)
+                })
+        }
+        for page in moved + copied {
             let byteCount = Int64(
                 (try? destinationDir.appendingPathComponent(
                     page.archiveURL.lastPathComponent)
                     .resourceValues(forKeys: [.fileSizeKey]))?
                     .fileSize ?? 0)
-            CoreDatabase.upsertSavedPageCatalog(
-                SavedPageCatalogEntry(
-                    siteID: destinationID,
-                    urlString: page.pageURL.absoluteString,
-                    normalizedURL: normalizedPageKey(
-                        page.pageURL),
-                    fileName: page.archiveURL.lastPathComponent,
-                    savedAt: page.savedAt,
-                    firstSavedAt: page.firstSavedAt,
-                    etag: page.etag,
-                    lastModified: page.lastModified,
-                    byteCount: byteCount))
+            for siteID in destination.siblingIDs {
+                CoreDatabase.upsertSavedPageCatalog(
+                    SavedPageCatalogEntry(
+                        siteID: siteID,
+                        urlString: page.pageURL.absoluteString,
+                        normalizedURL: normalizedURLKey(
+                            page.pageURL),
+                        fileName: page.archiveURL
+                            .lastPathComponent,
+                        savedAt: page.savedAt,
+                        firstSavedAt: page.firstSavedAt,
+                        etag: page.etag,
+                        lastModified: page.lastModified,
+                        byteCount: byteCount))
+            }
         }
+    }
+
+    // MARK: - Removal
+
+    /// Which of the ordered pages 「既読は消せる」 may
+    /// delete: the pages before the current one. When the
+    /// current page is not in the list at all, nothing may
+    /// be deleted — its position is unknown, so every page
+    /// might still be unread.
+    static func readPageURLsToDelete(
+        orderedPageURLs: [URL], currentPageURL: URL
+    ) -> [URL] {
+        let currentKey = normalizedURLKey(currentPageURL)
+        guard let index = orderedPageURLs.firstIndex(where: {
+            normalizedURLKey($0) == currentKey
+        }) else { return [] }
+        return Array(orderedPageURLs[..<index])
+    }
+
+    /// Deletes the read pages before `currentPageURL` among
+    /// `orderedPageURLs` (the saved episode pages, in
+    /// order). Deletes nothing and returns 0 when the
+    /// current page is not among them.
+    @discardableResult
+    static func removeReadPages(
+        itemID: UUID, registeredURL: URL?,
+        orderedPageURLs: [URL], currentPageURL: URL
+    ) -> Int {
+        let targets = readPageURLsToDelete(
+            orderedPageURLs: orderedPageURLs,
+            currentPageURL: currentPageURL)
+        guard !targets.isEmpty else { return 0 }
+        removePages(
+            itemID: itemID, registeredURL: registeredURL,
+            pageURLs: targets)
+        return targets.count
     }
 
     /// Removes only the named saved pages of a site (the read
     /// pages of a novel, for example), catalogue included.
-    static func removePages(itemID: UUID, pageURLs: [URL]) {
+    /// Shared pages go for every registration of the URL:
+    /// they are the same pages.
+    static func removePages(
+        itemID: UUID, registeredURL: URL?, pageURLs: [URL]
+    ) {
         lock.lock()
         defer { lock.unlock() }
-        for pageURL in pageURLs {
-            if let archiveURL = archiveURL(for: itemID, pageURL: pageURL) {
-                try? FileManager.default.removeItem(at: archiveURL)
+        let context = makeContext(
+            itemID: itemID, registeredURL: registeredURL)
+        let keys = Set(pageURLs.map(normalizedURLKey))
+        var directories: [URL] = []
+        if let storageDir = context.storageDirectory {
+            directories.append(storageDir)
+        }
+        if context.isShared {
+            directories += context.siblingIDs.compactMap {
+                siteDirectory(for: $0)
             }
-            if let metadataURL = metadataURL(for: itemID, pageURL: pageURL) {
-                try? FileManager.default.removeItem(at: metadataURL)
+        }
+        for directory in directories {
+            for page in pagesInDirectoryLocked(directory)
+            where keys.contains(normalizedURLKey(page.pageURL)) {
+                try? FileManager.default.removeItem(
+                    at: page.archiveURL)
+                try? FileManager.default.removeItem(
+                    at: page.metadataURL)
             }
         }
         if canSyncCatalog {
-            CoreDatabase.removeSavedPageCatalog(
-                siteID: itemID,
-                normalizedURLs: pageURLs.map(normalizedPageKey))
+            for siteID in context.siblingIDs {
+                CoreDatabase.removeSavedPageCatalog(
+                    siteID: siteID,
+                    normalizedURLs: Array(keys))
+            }
         }
     }
 
-    /// Removes a site's saved pages and their catalogue rows.
-    static func remove(itemID: UUID) {
+    static func removePages(itemID: UUID, pageURLs: [URL]) {
+        removePages(
+            itemID: itemID, registeredURL: nil,
+            pageURLs: pageURLs)
+    }
+
+    /// Removes a site's saved pages and their catalogue
+    /// rows. When another registration of the same URL
+    /// remains, the shared pages stay for it and only this
+    /// registration's rows and per-site files go.
+    static func remove(itemID: UUID, registeredURL: URL?) {
         lock.lock()
         defer { lock.unlock() }
-        removeFilesOnlyLocked(itemID: itemID)
+        bumpClearGenerationLocked()
+        let context = makeContext(
+            itemID: itemID, registeredURL: registeredURL)
+        removeFilesOnlyLocked(context: context)
         if canSyncCatalog {
             CoreDatabase.removeSavedPageCatalog(siteID: itemID)
         }
     }
 
+    static func remove(itemID: UUID) {
+        remove(itemID: itemID, registeredURL: nil)
+    }
+
     /// Removes only the files. Used when the database layer has
     /// already removed the site and its catalogue rows together
     /// (finalising an expired deletion), so the catalogue must
-    /// not be touched again here.
+    /// not be touched again here. Shared pages stay while
+    /// another owner registration still exists.
     static func removeFilesOnly(itemID: UUID) {
         lock.lock()
         defer { lock.unlock() }
-        removeFilesOnlyLocked(itemID: itemID)
-    }
-
-    private static func removeFilesOnlyLocked(itemID: UUID) {
-        if let itemDir = itemDirectory(for: itemID) {
+        bumpClearGenerationLocked()
+        if let itemDir = siteDirectory(for: itemID) {
             try? FileManager.default.removeItem(at: itemDir)
         }
         if let legacyArchive = legacyArchiveURL(for: itemID) {
@@ -745,6 +1578,56 @@ enum PageArchiveStore {
         }
         if let legacyMetadata = legacyMetadataURL(for: itemID) {
             try? FileManager.default.removeItem(at: legacyMetadata)
+        }
+        let existingSiteIDs = Set(
+            CoreDatabase.siteRegisteredURLs().keys)
+        for (sharedDir, owners) in sharedDirectoriesLocked() {
+            let ownerIDs = (owners?.siteIDs ?? [])
+                .compactMap { UUID(uuidString: $0) }
+            guard ownerIDs.contains(itemID) else { continue }
+            let remainingOwners = ownerIDs.filter {
+                $0 != itemID && existingSiteIDs.contains($0)
+            }
+            if remainingOwners.isEmpty {
+                try? FileManager.default.removeItem(
+                    at: sharedDir)
+            }
+        }
+    }
+
+    /// Caller must hold the lock.
+    private static func removeFilesOnlyLocked(context: Context) {
+        if let itemDir = siteDirectory(for: context.itemID) {
+            try? FileManager.default.removeItem(at: itemDir)
+        }
+        if let legacyArchive = legacyArchiveURL(
+            for: context.itemID) {
+            try? FileManager.default.removeItem(at: legacyArchive)
+        }
+        if let legacyMetadata = legacyMetadataURL(
+            for: context.itemID) {
+            try? FileManager.default.removeItem(at: legacyMetadata)
+        }
+        guard context.isShared,
+              let sharedDir = context.storageDirectory
+        else { return }
+        // Other registrations of the same URL keep the
+        // shared pages. Owners recorded in the directory
+        // count too when the database could not be read:
+        // keeping pages is recoverable, deleting another
+        // registration's pages is not.
+        let recordedOwners = (readOwners(in: sharedDir)?.siteIDs
+            ?? []).compactMap { UUID(uuidString: $0) }
+        let otherSiblings = context.siblingIDs.filter {
+            $0 != context.itemID
+        }
+        let otherRecorded = recordedOwners.filter {
+            $0 != context.itemID
+                && (context.registeredURLsBySite.isEmpty
+                    || context.registeredURLsBySite[$0] != nil)
+        }
+        if otherSiblings.isEmpty, otherRecorded.isEmpty {
+            try? FileManager.default.removeItem(at: sharedDir)
         }
     }
 
@@ -767,42 +1650,94 @@ enum PageArchiveStore {
     }
 
     /// Removes every saved page except the named sites' pages
-    /// (the settings clear keeps 「消さない」 sites). Orphaned
-    /// pages of sites that no longer exist are removed too.
+    /// (the settings clear keeps 「消さない」 sites).
+    /// Orphaned pages of sites that no longer exist are
+    /// removed too. A shared directory is kept when any
+    /// registration of its URL is kept; when the kept
+    /// sites' URLs cannot all be resolved, shared pages are
+    /// kept rather than risk deleting a 「消さない」
+    /// site's pages. Saves that began before the clear are
+    /// discarded by generation, kept sites included: the
+    /// page is saved again on its next open.
     static func removeAll(except keptItemIDs: Set<UUID>) {
         lock.lock()
         defer { lock.unlock() }
+        bumpClearGenerationLocked()
         guard let directory = Self.directory else { return }
-        var removedFiles = false
+        let fileManager = FileManager.default
         if keptItemIDs.isEmpty {
-            try? FileManager.default.removeItem(at: directory)
-            removedFiles = true
-        } else if let files = try? FileManager.default
-            .contentsOfDirectory(at: directory,
-                                 includingPropertiesForKeys: nil) {
+            try? fileManager.removeItem(at: directory)
+            if canSyncCatalog {
+                CoreDatabase.removeSavedPageCatalog(except: [])
+            }
+            return
+        }
+        let bySite = CoreDatabase.databaseExists
+            ? CoreDatabase.siteRegisteredURLs() : [:]
+        var keptKeys: Set<String> = []
+        var keptCatalogIDs = keptItemIDs
+        for id in keptItemIDs {
+            guard let urlString = bySite[id],
+                  let url = URL(string: urlString)
+            else { continue }
+            let key = normalizedRegisteredURLKey(url)
+            keptKeys.insert(key)
+            for (siteID, otherString) in bySite {
+                if let other = URL(string: otherString),
+                   normalizedRegisteredURLKey(other) == key {
+                    keptCatalogIDs.insert(siteID)
+                }
+            }
+        }
+        let resolvedAllKept = keptItemIDs.allSatisfy {
+            bySite[$0] != nil
+        }
+        var removedFiles = false
+        if let files = try? fileManager.contentsOfDirectory(
+            at: directory, includingPropertiesForKeys: nil) {
             for file in files {
+                if file.lastPathComponent == "shared" {
+                    continue
+                }
                 let name = file.deletingPathExtension()
                     .lastPathComponent
                 if let id = UUID(uuidString: name),
                    keptItemIDs.contains(id) {
                     continue
                 }
-                try? FileManager.default.removeItem(at: file)
+                try? fileManager.removeItem(at: file)
             }
             removedFiles = true
+        }
+        if resolvedAllKept {
+            for (sharedDir, owners)
+                in sharedDirectoriesLocked() {
+                let key = owners.flatMap {
+                    URL(string: $0.registeredURL)
+                }.map(normalizedRegisteredURLKey)
+                if let key, keptKeys.contains(key) {
+                    continue
+                }
+                try? fileManager.removeItem(at: sharedDir)
+            }
         }
         // Only sync the catalogue when the files were actually
         // dealt with; a listing failure must not drop catalogue
         // rows for files that are still there.
         if removedFiles, canSyncCatalog {
-            CoreDatabase.removeSavedPageCatalog(except: keptItemIDs)
+            CoreDatabase.removeSavedPageCatalog(
+                except: keptCatalogIDs)
         }
     }
 
     /// Drops saved pages whose site no longer exists (deleted or
     /// replaced by an import), so storage cannot grow without
     /// bound. Legacy single archives of surviving sites are
-    /// migrated into the page-unit layout here.
+    /// migrated into the page-unit layout here, and per-site
+    /// pages of surviving sites into the shared layout.
+    /// Shared directories are dropped only when every valid
+    /// site's registered URL could be resolved, so an
+    /// unreadable database never costs a live site its pages.
     static func prune(validItemIDs: Set<UUID>) {
         guard let directory = Self.directory,
               let files = try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: [.isDirectoryKey]) else { return }
@@ -817,8 +1752,39 @@ enum PageArchiveStore {
                 try? FileManager.default.removeItem(at: file)
             }
         }
+        // Shared migration for the surviving sites, then
+        // shared directories no surviving site points at.
+        let bySite = CoreDatabase.databaseExists
+            ? CoreDatabase.siteRegisteredURLs() : [:]
+        var validKeys: Set<String> = []
+        var resolvedAllValid = true
+        for id in validItemIDs {
+            if let urlString = bySite[id],
+               let url = URL(string: urlString) {
+                validKeys.insert(
+                    normalizedRegisteredURLKey(url))
+            } else {
+                resolvedAllValid = false
+            }
+            migrateToSharedLocked(
+                makeContext(itemID: id, registeredURL: nil))
+        }
+        if resolvedAllValid {
+            for (sharedDir, owners)
+                in sharedDirectoriesLocked() {
+                let key = owners.flatMap {
+                    URL(string: $0.registeredURL)
+                }.map(normalizedRegisteredURLKey)
+                if let key, validKeys.contains(key) {
+                    continue
+                }
+                try? FileManager.default.removeItem(
+                    at: sharedDir)
+            }
+        }
         if canSyncCatalog {
-            CoreDatabase.removeSavedPageCatalog(except: validItemIDs)
+            CoreDatabase.removeSavedPageCatalog(
+                except: validItemIDs)
             // A legacy archive just moved into the page-unit
             // layout joins the catalogue as well.
             for entry in catalogEntriesFromFiles(
@@ -1008,19 +1974,42 @@ enum PageSaver {
     }
 
     /// Saves the page currently shown in `webView` (the manual
-    /// open path). Error pages are not saved.
+    /// open path). Error pages are not saved. The clear
+    /// generation is captured before the archive is created,
+    /// so clearing saved pages while creation is in flight
+    /// discards this save instead of resurrecting the page.
+    /// `etag` / `lastModified` are the main response's
+    /// validators when the caller saw them.
     static func save(webView: WKWebView, itemID: UUID,
+                     registeredURL: URL?,
                      pageURL: URL, statusCode: Int?,
+                     etag: String? = nil,
+                     lastModified: String? = nil,
+                     token: PageArchiveStore.SaveToken? = nil,
                      acceptResult: () -> Bool = { true }) async {
         guard shouldSave(finalURL: pageURL, html: nil) else { return }
         if let statusCode, statusCode >= 400 { return }
+        let token = token ?? PageArchiveStore.saveToken()
         let data: Data? = await withCheckedContinuation { continuation in
             webView.createWebArchiveData { result in
                 continuation.resume(returning: try? result.get())
             }
         }
         guard let data, webView.url == pageURL, acceptResult() else { return }
-        PageArchiveStore.save(itemID: itemID, pageURL: pageURL, data: data)
+        PageArchiveStore.save(
+            itemID: itemID, registeredURL: registeredURL,
+            pageURL: pageURL, data: data,
+            etag: etag, lastModified: lastModified,
+            token: token)
+    }
+
+    static func save(webView: WKWebView, itemID: UUID,
+                     pageURL: URL, statusCode: Int?,
+                     acceptResult: () -> Bool = { true }) async {
+        await save(
+            webView: webView, itemID: itemID,
+            registeredURL: nil, pageURL: pageURL,
+            statusCode: statusCode, acceptResult: acceptResult)
     }
 
     struct LoadedPage {
@@ -1036,13 +2025,25 @@ enum PageSaver {
     /// the next update retries it. `acceptResult` is checked
     /// after the load and before saving, so a caller whose
     /// domain lease expired mid-load can discard the result.
+    static func load(itemID: UUID, registeredURL: URL?,
+                     url: URL, timeout: TimeInterval,
+                     save: Bool,
+                     acceptResult: @escaping () -> Bool = { true })
+        async -> LoadedPage? {
+        let loader = PageLoader(
+            itemID: itemID, registeredURL: registeredURL)
+        return await loader.load(url: url, timeout: timeout,
+                                 save: save, acceptResult: acceptResult)
+    }
+
     static func load(itemID: UUID, url: URL, timeout: TimeInterval,
                      save: Bool,
                      acceptResult: @escaping () -> Bool = { true })
         async -> LoadedPage? {
-        let loader = PageLoader(itemID: itemID)
-        return await loader.load(url: url, timeout: timeout,
-                                 save: save, acceptResult: acceptResult)
+        await load(
+            itemID: itemID, registeredURL: nil, url: url,
+            timeout: timeout, save: save,
+            acceptResult: acceptResult)
     }
 }
 
@@ -1051,15 +2052,24 @@ enum PageSaver {
 @MainActor
 private final class PageLoader: NSObject, WKNavigationDelegate {
     private let itemID: UUID
+    private let registeredURL: URL?
     private var webView: WKWebView?
     private var continuation: CheckedContinuation<PageSaver.LoadedPage?, Never>?
     private var statusCode: Int?
+    /// Main response validators, held with the saved page
+    /// for the next unchanged check.
+    private var etag: String?
+    private var lastModified: String?
+    /// Captured when the load begins: a clear of saved
+    /// pages during the load discards the save at the end.
+    private var saveToken: PageArchiveStore.SaveToken?
     private var finished = false
     private var save = true
     private var acceptResult: () -> Bool = { true }
 
-    init(itemID: UUID) {
+    init(itemID: UUID, registeredURL: URL?) {
         self.itemID = itemID
+        self.registeredURL = registeredURL
     }
 
     func load(url: URL, timeout: TimeInterval, save: Bool,
@@ -1067,6 +2077,7 @@ private final class PageLoader: NSObject, WKNavigationDelegate {
         async -> PageSaver.LoadedPage? {
         self.save = save
         self.acceptResult = acceptResult
+        saveToken = PageArchiveStore.saveToken()
         let configuration = WKWebViewConfiguration()
         configuration.websiteDataStore = .default()
         configuration.allowsInlineMediaPlayback = true
@@ -1110,6 +2121,9 @@ private final class PageLoader: NSObject, WKNavigationDelegate {
         if navigationResponse.isForMainFrame,
            let http = navigationResponse.response as? HTTPURLResponse {
             statusCode = http.statusCode
+            etag = http.value(forHTTPHeaderField: "ETag")
+            lastModified = http.value(
+                forHTTPHeaderField: "Last-Modified")
         }
         decisionHandler(.allow)
     }
@@ -1138,7 +2152,11 @@ private final class PageLoader: NSObject, WKNavigationDelegate {
                 if self.save {
                     await PageSaver.save(
                         webView: webView, itemID: self.itemID,
+                        registeredURL: self.registeredURL,
                         pageURL: finalURL, statusCode: status,
+                        etag: self.etag,
+                        lastModified: self.lastModified,
+                        token: self.saveToken,
                         acceptResult: { [weak self] in
                             guard let self, !self.finished else { return false }
                             return self.acceptResult()

@@ -112,6 +112,21 @@ enum BackgroundSiteChecker {
             rawValue: AppSettings.string(.checkTiming, defaults: defaults)
         ) ?? .always
         let items = loadItems()
+        // Same-URL registrations share saved pages, so the
+        // strictest fetch condition of the group governs
+        // Wi-Fi skipping and prefetch here too. Archived
+        // and deletion-pending registrations still count.
+        let allRegistrations = {
+            let data = CoreDatabase.loadLinkData()
+            return data.hasData
+                ? data.items + data.deletionPendingItems
+                : items
+        }()
+        func effectiveTiming(_ item: LinkItem) -> CheckTiming {
+            SameURLSiteGroup.effectiveTiming(
+                for: item, in: allRegistrations,
+                global: globalTiming)
+        }
         let failures = loadFailures()
         let minAge = TimeInterval(max(0, minAgeHours)) * 3600
 
@@ -164,23 +179,30 @@ enum BackgroundSiteChecker {
         case .registered:
             break
         }
-        guard !targets.isEmpty else { return }
-
         // Wi-Fi-only sites are skipped silently when not on Wi-Fi;
         // no confirmation dialog can be shown while locked.
+        // Saved-page pending entries due on Wi-Fi need the
+        // same judgement even when no site is a target.
         let needsWiFiJudgement = targets.contains {
-            ($0.checkTiming.flatMap(CheckTiming.init(rawValue:)) ?? globalTiming) == .wifiOnly
+            effectiveTiming($0) == .wifiOnly
+        } || SavedPagePendingStore.all().contains {
+            $0.timing == .wifiOnly
         }
         let isWiFi = needsWiFiJudgement ? await currentIsWiFi() : false
         if needsWiFiJudgement, !isWiFi {
-            targets.removeAll {
-                ($0.checkTiming.flatMap(CheckTiming.init(rawValue:)) ?? globalTiming) == .wifiOnly
-            }
+            targets.removeAll { effectiveTiming($0) == .wifiOnly }
         }
-        guard !targets.isEmpty else { return }
 
         let deadline = now.addingTimeInterval(
             TimeInterval(parameters.overallSeconds))
+        guard !targets.isEmpty else {
+            // No site to check, but queued saved pages due
+            // at this update opportunity are still fetched.
+            await SavedPagePendingProcessor.process(
+                opportunity: .background(isWiFi: isWiFi),
+                mode: .batch, deadline: deadline, tag: tag)
+            return
+        }
         var index = 0
         await withTaskGroup(of: Void.self) { group in
             func startNext() {
@@ -202,8 +224,7 @@ enum BackgroundSiteChecker {
         let targetIDs = Set(targets.map(\.id))
         let prefetchItems = items.filter { item in
             guard targetIDs.contains(item.id) else { return false }
-            let timing = item.checkTiming.flatMap(CheckTiming.init(rawValue:)) ?? globalTiming
-            switch timing {
+            switch effectiveTiming(item) {
             case .always: return true
             case .wifiOnly: return isWiFi
             case .cache, .manual: return false
@@ -212,6 +233,16 @@ enum BackgroundSiteChecker {
         if !prefetchItems.isEmpty, Date() < deadline {
             await NovelPrefetchCoordinator.shared.run(
                 items: prefetchItems, mode: .batch, deadline: deadline)
+        }
+        // Queued saved pages due at this update opportunity
+        // (常時, and Wi-Fi時のみ on Wi-Fi), within the same
+        // time budget. 手動 entries wait for a manual
+        // update and キャッシュ利用 entries for the site
+        // to be opened, as on screen.
+        if Date() < deadline {
+            await SavedPagePendingProcessor.process(
+                opportunity: .background(isWiFi: isWiFi),
+                mode: .batch, deadline: deadline, tag: tag)
         }
         NotificationCenter.default.post(
             name: Notification.Name("pocketLink.notificationsChanged"),
@@ -2081,10 +2112,23 @@ final class BackupSettingsStore: ObservableObject {
         let includeSavedPages = shouldIncludeSavedPages(
             at: runDate, forced: forceIncludeSavedPages)
         do {
+            // 保存待ち travels in every ZIP, saved-page
+            // bodies or not; an empty queue is recorded
+            // as an empty array, never left unrecorded.
+            // Sites come from the stored data the backup
+            // itself is built from, so each entry carries
+            // its site's registered URL for the restore
+            // mapping.
+            let linkData = CoreDatabase.loadLinkData()
             let zipURL = try await CombinedBackupBuilder
                 .makeBackupZipFile(
                     includeSavedPages: includeSavedPages,
-                    date: runDate)
+                    date: runDate,
+                    pendingSavedPages: SavedPagePendingStore
+                        .backupEntries(
+                            sites: linkData.items
+                                + linkData
+                                    .deletionPendingItems))
             defer { try? FileManager.default.removeItem(at: zipURL) }
             try writeAndPrune(
                 zipURL: zipURL,
@@ -2374,7 +2418,16 @@ enum CombinedBackupBuilder {
         notificationStore: RemainingNotificationStore? = nil,
         rewardPoints: RewardPointsStore? = nil,
         healthSteps: HealthStepsStore? = nil,
-        weatherTasks: WeatherTaskStore? = nil
+        weatherTasks: WeatherTaskStore? = nil,
+        // 保存待ち as the pending store holds it, in
+        // backup form. The backup run passes the current
+        // queue (an empty array when nothing is waiting,
+        // which records exactly that); nil records
+        // nothing, exactly like a backup written before
+        // 保存待ち existed. The catalogue carries it
+        // whether or not saved-page bodies are included.
+        pendingSavedPages:
+            [SavedPageBackupManifest.PendingSavedPage]? = nil
     ) async throws -> URL {
         let combined = await makeCombinedBackup(
             linkStore: linkStore, taskStore: taskStore,
@@ -2394,29 +2447,9 @@ enum CombinedBackupBuilder {
                     + (combined.deletionPendingLinks ?? []))
                     .map { ($0.id, $0) },
                 uniquingKeysWith: { first, _ in first })
-            pageFiles = PageArchiveStore.backupPageInfos()
-                .map { info in
-                    let site = sitesByID[info.siteID]
-                    return BackupArchiveFile.PageFile(
-                        page: SavedPageBackupManifest.Page(
-                            siteID: info.siteID,
-                            siteTitle: site?.title,
-                            siteURLString: site?.urlString,
-                            pageURLString:
-                                info.pageURL.absoluteString,
-                            normalizedURL: PageArchiveStore
-                                .normalizedPageKey(info.pageURL),
-                            archivePath: "saved-pages/"
-                                + info.siteID.uuidString
-                                + "/" + info.fileName,
-                            fileName: info.fileName,
-                            savedAt: info.savedAt,
-                            firstSavedAt: info.firstSavedAt,
-                            etag: info.etag,
-                            lastModified: info.lastModified,
-                            byteCount: info.byteCount),
-                        fileURL: info.archiveURL)
-                }
+            pageFiles = Self.backupPageFiles(
+                infos: PageArchiveStore.backupPageInfos(),
+                sitesByID: sitesByID)
         }
         let manifest = SavedPageBackupManifest(
             format: SavedPageBackupManifest.formatName,
@@ -2428,7 +2461,8 @@ enum CombinedBackupBuilder {
             appBuild: Bundle.main.object(
                 forInfoDictionaryKey: "CFBundleVersion") as? String,
             includesSavedPages: includeSavedPages,
-            pages: pageFiles.map(\.page))
+            pages: pageFiles.map(\.page),
+            pendingSavedPages: pendingSavedPages)
         let destination = FileManager.default.temporaryDirectory
             .appendingPathComponent(
                 "mainichi-chotto-backup-\(UUID().uuidString).zip")
@@ -2443,6 +2477,98 @@ enum CombinedBackupBuilder {
             throw error
         }
         return destination
+    }
+
+    /// Catalogue pages for a full backup. The same page
+    /// held through several registrations (same
+    /// normalized URL) is stored once: every registration
+    /// keeps its own catalogue row, so a restore can hand
+    /// the page to each restored site, but the rows share
+    /// one archive entry under `saved-pages/shared/`.
+    /// The body kept is the most recently saved copy;
+    /// its saved date, validators and size are the ones
+    /// recorded, while each row keeps its own
+    /// first-saved date (never later than that copy).
+    /// A page held through one registration keeps the
+    /// older per-site entry name, so a backup without
+    /// sharing looks exactly as it did before.
+    private static func backupPageFiles(
+        infos: [PageArchiveStore.BackupPageInfo],
+        sitesByID: [UUID: LinkItem]
+    ) -> [BackupArchiveFile.PageFile] {
+        func normalized(
+            _ info: PageArchiveStore.BackupPageInfo
+        ) -> String {
+            PageArchiveStore.normalizedPageKey(info.pageURL)
+        }
+        var groups: [String: [PageArchiveStore.BackupPageInfo]] = [:]
+        for info in infos {
+            groups[normalized(info), default: []].append(info)
+        }
+        // One entry name per normalized URL. File names
+        // come from a hash of the URL, so two different
+        // pages can in principle want the same shared
+        // name; the later one (in normalized-URL order,
+        // so the choice is stable) gets a numbered name
+        // instead of silently sharing the wrong body.
+        var entryByNormalized: [String: (
+            archivePath: String, fileName: String,
+            canonical: PageArchiveStore.BackupPageInfo)] = [:]
+        var usedArchivePaths: Set<String> = []
+        for key in groups.keys.sorted() {
+            let group = groups[key] ?? []
+            let canonical = group.sorted {
+                if $0.savedAt != $1.savedAt {
+                    return $0.savedAt > $1.savedAt
+                }
+                if $0.firstSavedAt != $1.firstSavedAt {
+                    return $0.firstSavedAt < $1.firstSavedAt
+                }
+                return $0.siteID.uuidString
+                    < $1.siteID.uuidString
+            }.first ?? group[0]
+            var fileName = canonical.fileName
+            var archivePath = group.count > 1
+                ? "saved-pages/shared/" + fileName
+                : "saved-pages/" + canonical.siteID.uuidString
+                    + "/" + fileName
+            var suffix = 2
+            while usedArchivePaths.contains(archivePath) {
+                let base = (canonical.fileName as NSString)
+                    .deletingPathExtension
+                fileName = "\(base)-\(suffix).webarchive"
+                archivePath = (archivePath as NSString)
+                    .deletingLastPathComponent + "/" + fileName
+                suffix += 1
+            }
+            usedArchivePaths.insert(archivePath)
+            entryByNormalized[key] = (
+                archivePath, fileName, canonical)
+        }
+        return infos.map { info in
+            let key = normalized(info)
+            // Every info is in its own group by
+            // construction, so the entry always exists.
+            let entry = entryByNormalized[key]!
+            let site = sitesByID[info.siteID]
+            return BackupArchiveFile.PageFile(
+                page: SavedPageBackupManifest.Page(
+                    siteID: info.siteID,
+                    siteTitle: site?.title,
+                    siteURLString: site?.urlString,
+                    pageURLString: info.pageURL.absoluteString,
+                    normalizedURL: key,
+                    archivePath: entry.archivePath,
+                    fileName: entry.fileName,
+                    savedAt: entry.canonical.savedAt,
+                    firstSavedAt: min(
+                        info.firstSavedAt,
+                        entry.canonical.savedAt),
+                    etag: entry.canonical.etag,
+                    lastModified: entry.canonical.lastModified,
+                    byteCount: entry.canonical.byteCount),
+                fileURL: entry.canonical.archiveURL)
+        }
     }
 
     static func makeCombinedBackup(
@@ -2734,22 +2860,65 @@ enum BackupCookieStore {
         }
     }
 
+    /// What a cookie restore actually did, in counts
+    /// only: cookie names and values are login state and
+    /// are never shown. `notRestoredCount` covers every
+    /// cookie that could not be put back as written —
+    /// already expired, not constructible from its
+    /// stored properties, or accepted by `setCookie`
+    /// but not held by the store afterwards (which is
+    /// how restrictions the backup form cannot express,
+    /// such as SameSite or host-only scope, surface).
+    /// Cookies kept because 今ある記録を残す already had
+    /// them are neither restored nor failed.
+    struct ImportResult: Equatable {
+        var restoredCount: Int = 0
+        var notRestoredCount: Int = 0
+        var skippedExistingCount: Int = 0
+
+        /// One line for the restore completion message,
+        /// or nil when everything that was to be restored
+        /// was restored.
+        var noticeText: String? {
+            guard notRestoredCount > 0 else { return nil }
+            return "Cookieは\(restoredCount)件戻し、"
+                + "\(notRestoredCount)件は戻せませんでした。"
+        }
+    }
+
     /// Restores cookies from a backup under the records
     /// choice. Replace (上書き / 置換) deletes every current
     /// cookie first, so an empty backup leaves none; adding
     /// with 今ある記録を残す keeps current cookies and only
     /// adds name/domain/path combinations not present yet.
+    /// Whatever can be put back is; the rest is counted
+    /// in the result instead of failing the restore.
     /// Note: HTTPCookie created from properties cannot be
     /// marked HttpOnly, so a restored cookie that was
     /// HttpOnly becomes readable from page scripts until
     /// the site sets it again.
+    @discardableResult
     static func importCookies(_ cookies: [BackupCookie],
-                              replace: Bool) async {
+                              replace: Bool) async -> ImportResult {
         let store = WKWebsiteDataStore.default().httpCookieStore
-        let current: [HTTPCookie] = await withCheckedContinuation {
-            continuation in
-            store.getAllCookies { continuation.resume(returning: $0) }
+        func allCookies() async -> [HTTPCookie] {
+            await withCheckedContinuation { continuation in
+                store.getAllCookies {
+                    continuation.resume(returning: $0)
+                }
+            }
         }
+        // The store may report a domain with or without
+        // its leading dot, so identity ignores that (and
+        // case) while the stored domain itself is passed
+        // through exactly as written.
+        func key(name: String, domain: String,
+                 path: String) -> String {
+            var host = domain.lowercased()
+            if host.hasPrefix(".") { host.removeFirst() }
+            return "\(name)\u{1}\(host)\u{1}\(path.isEmpty ? "/" : path)"
+        }
+        let current = await allCookies()
         if replace {
             for cookie in current {
                 await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
@@ -2757,12 +2926,41 @@ enum BackupCookieStore {
                 }
             }
         }
-        let existingKeys: Set<String> = replace ? [] : Set(current.map {
-            "\($0.name)\u{1}\($0.domain)\u{1}\($0.path)"
-        })
-        for backup in cookies
-        where !existingKeys.contains(
-            "\(backup.name)\u{1}\(backup.domain)\u{1}\(backup.path.isEmpty ? "/" : backup.path)") {
+        let existingKeys: Set<String> = replace ? [] : Set(
+            current.map {
+                key(name: $0.name, domain: $0.domain,
+                    path: $0.path)
+            })
+        // One cookie per name/domain/path: when a backup
+        // somehow carries the same one twice, the later
+        // entry is the one restored and counted.
+        var deduped: [BackupCookie] = []
+        var seenKeys: Set<String> = []
+        for backup in cookies.reversed() {
+            let backupKey = key(
+                name: backup.name, domain: backup.domain,
+                path: backup.path)
+            if seenKeys.insert(backupKey).inserted {
+                deduped.append(backup)
+            }
+        }
+        deduped.reverse()
+
+        var result = ImportResult()
+        var attempted: [(key: String, value: String)] = []
+        for backup in deduped {
+            let backupKey = key(
+                name: backup.name, domain: backup.domain,
+                path: backup.path)
+            if existingKeys.contains(backupKey) {
+                result.skippedExistingCount += 1
+                continue
+            }
+            if let expiresAt = backup.expiresAt,
+               expiresAt <= Date() {
+                result.notRestoredCount += 1
+                continue
+            }
             var properties: [HTTPCookiePropertyKey: Any] = [
                 .name: backup.name,
                 .value: backup.value,
@@ -2776,11 +2974,36 @@ enum BackupCookieStore {
                 properties[.secure] = "TRUE"
             }
             guard let cookie = HTTPCookie(properties: properties)
-            else { continue }
+            else {
+                result.notRestoredCount += 1
+                continue
+            }
             await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
                 store.setCookie(cookie) { continuation.resume() }
             }
+            attempted.append((backupKey, backup.value))
         }
+        // `setCookie` reports no error, so what was
+        // actually restored is read back from the store:
+        // an attempted cookie that is not held afterwards
+        // (same name, domain, path and value) counts as
+        // not restored, whatever the reason was.
+        if !attempted.isEmpty {
+            let held = await allCookies()
+            let heldKeys = Set(held.map {
+                key(name: $0.name, domain: $0.domain,
+                    path: $0.path) + "\u{1}" + $0.value
+            })
+            for attempt in attempted {
+                if heldKeys.contains(
+                    attempt.key + "\u{1}" + attempt.value) {
+                    result.restoredCount += 1
+                } else {
+                    result.notRestoredCount += 1
+                }
+            }
+        }
+        return result
     }
 }
 
