@@ -13358,6 +13358,7 @@ extension URL: @retroactive Identifiable { public var id: String { absoluteStrin
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("7.49", ["小説の先取りが途中で止まる問題と、取得直後に一覧へ話数が出ない問題を直し、先取りで読んでいる位置が進まないようにしました。"]),
         ("7.48", ["小説の先取り基準『保存済みのページ』で、保存ページを消したあとは1ページ目から取り直すようにしました。直近のタスクの通知が作られないことがある問題を直し、通知は署名を先に、残りは近い順に入れるようにしました。"]),
         ("7.47", ["個別通知からタスクとサイトを直接開けるようにし、保存ページを全部消したときに最大話数も消すようにしました。"]),
         ("7.46", ["小説の話数を前後のつながりで数えるようにし、位置が分からないときは『?』と表示します。未保存のページでは別の保存ページを表示しないようにしました。"]),
@@ -17010,6 +17011,17 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
     /// Set when a check reloads an already-open novel page: that
     /// reload is not a page the user opened, so it is not saved.
     private var suppressNextArchiveSave = false
+    /// Set while an update check reloads the open page:
+    /// the novel controller must not record the reading
+    /// position from that reload, because updating must
+    /// never move the reader's place. Consumed by the
+    /// controller's scan of the reloaded page.
+    private(set) var autoCheckReloadInFlight = false
+
+    func consumeAutoCheckReload() -> Bool {
+        defer { autoCheckReloadInFlight = false }
+        return autoCheckReloadInFlight
+    }
     private var mainFrameStatusCode: Int?
     /// Checking-only pages must report a failed check as failed;
     /// only a page shown to the user falls back to its saved copy.
@@ -17735,6 +17747,7 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
         pageOrigin = (allowsSavedPageFallback && saveArchive)
             ? .manual : .autoCheck
         suppressNextArchiveSave = !saveArchive
+        autoCheckReloadInFlight = !saveArchive
         lastNetworkURL = targetURL
         savedPageFallbackAttempted = false
         savedPageFallbackMessage = nil
