@@ -1564,6 +1564,26 @@ enum CoreDatabase {
         return opened
     }
 
+    /// Runs the in-place schema additions on the existing
+    /// production database through the normal writable open,
+    /// for the startup check: a database created by an older
+    /// build must gain the newest columns before the
+    /// read-only snapshot reads it. Only a database that
+    /// preparation already judged ready is touched, nothing
+    /// is created, and every migration step is a no-op once
+    /// applied, so calling this on every launch is safe.
+    static func migrateExistingDatabaseForStartupCheck() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard preparation() == .ready else { return false }
+        do {
+            _ = try openLocked()
+            return true
+        } catch {
+            return false
+        }
+    }
+
     static func withDatabase<T>(
         _ body: (SQLiteConnection) throws -> T
     ) throws -> T {
@@ -1881,12 +1901,27 @@ extension CoreDatabase {
             deletedAt: row[7].date)
     }
 
+    /// Databases from builds before the 「すべて」 switch have
+    /// no `include_in_all` column. Reading them (the startup
+    /// snapshot, a restore validation copy) treats every tag
+    /// as included, which is how those builds behaved,
+    /// instead of failing the whole read.
+    private static func includeInAllExpression(
+        in db: SQLiteConnection
+    ) throws -> String {
+        let columns = try db.query("PRAGMA table_info(tags)")
+            .compactMap { $0.count > 1 ? $0[1].string : nil }
+        return columns.contains("include_in_all")
+            ? "include_in_all" : "1 AS include_in_all"
+    }
+
     static func readTags(
         in db: SQLiteConnection
     ) throws -> [CoreTagRecord] {
-        try db.query(
+        let includeInAll = try includeInAllExpression(in: db)
+        return try db.query(
             "SELECT id,name,kind,color,display_order,"
-                + "hidden_from_tag_bar,include_in_all,deleted_at FROM tags "
+                + "hidden_from_tag_bar,\(includeInAll),deleted_at FROM tags "
                 + "ORDER BY display_order,name"
         ).compactMap { tagRecord(from: $0) }
     }
@@ -1894,9 +1929,10 @@ extension CoreDatabase {
     static func readDeletedTags(
         in db: SQLiteConnection
     ) throws -> [CoreTagRecord] {
-        try db.query(
+        let includeInAll = try includeInAllExpression(in: db)
+        return try db.query(
             "SELECT id,name,kind,color,display_order,"
-                + "hidden_from_tag_bar,include_in_all,deleted_at FROM tags "
+                + "hidden_from_tag_bar,\(includeInAll),deleted_at FROM tags "
                 + "WHERE deleted_at IS NOT NULL "
                 + "ORDER BY display_order,name"
         ).compactMap { tagRecord(from: $0) }
@@ -3953,8 +3989,11 @@ extension CoreDatabase {
     }
 
     /// Snapshot through a read-only connection, for the
-    /// startup check: it neither migrates nor reconciles
-    /// legacy data nor touches a broken file.
+    /// startup check: it neither reconciles legacy data nor
+    /// touches a broken file. The startup check runs the
+    /// in-place migration first (see
+    /// `migrateExistingDatabaseForStartupCheck`), and the tag
+    /// read also tolerates a missing `include_in_all`.
     static func snapshotReadOnly() -> CoreDataSnapshot? {
         guard let databaseURL, databaseExists,
               let db = try? SQLiteConnection(

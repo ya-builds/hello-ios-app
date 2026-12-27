@@ -12961,6 +12961,7 @@ extension URL: @retroactive Identifiable { public var id: String { absoluteStrin
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("7.44", ["更新直後にデータを読めない画面が出る不具合を直しました。"]),
         ("7.43", ["過去のタスク一覧と、タグを『すべて』に含めるかどうかを設定できるようにしました。ポイントの二重付与を防ぎ、通知を開けたあとに消えるようにし、終わったデータの再表示を3段階にしました。"]),
         ("7.42", ["設定とバックアップの仕組みを整理し、保存ページも含めたZIPバックアップを作れるようにしました。タグ編集画面を追加し、対象にする／しないと対象の日を分けて設定できるようにしました。"]),
         ("7.41", ["アプリの動作を軽くし、小説の先取り基準『保存済みのページ』が一番先の保存済み話の次から取るように直しました。先取り件数の初期値は1件です。"]),

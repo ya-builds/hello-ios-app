@@ -207,8 +207,10 @@ enum StartupGuard {
 
     // MARK: - Evaluation
 
-    /// Read-only decision for startup. Writes nothing: neither the
-    /// marker nor the protected-units list is touched here.
+    /// Startup decision. For a ready database this first runs
+    /// the in-place schema additions an older build's database
+    /// may still lack, so the snapshot below can read it; the
+    /// marker and the protected-units list are not touched here.
     static func evaluate() -> Decision {
         evaluateDetailed().decision
     }
@@ -252,7 +254,14 @@ enum StartupGuard {
             break
         }
 
-        guard let snapshot = CoreDatabase.snapshotReadOnly() else {
+        // A database from an older build may not have the
+        // newest in-place columns yet. Migrate through a
+        // writable connection before the read-only snapshot,
+        // or reading the tags fails and a healthy database
+        // looks unreadable. Each migration step is a no-op
+        // once applied.
+        guard CoreDatabase.migrateExistingDatabaseForStartupCheck(),
+              let snapshot = CoreDatabase.snapshotReadOnly() else {
             return Evaluation(
                 decision: .contradiction([
                     "データベース：保存されているデータを読めませんでした。"
