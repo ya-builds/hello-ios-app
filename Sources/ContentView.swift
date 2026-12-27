@@ -13358,6 +13358,7 @@ extension URL: @retroactive Identifiable { public var id: String { absoluteStrin
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("7.51", ["小説の先取りを作品トップから始めるとき、目次の1話目から取得するようにし、取得できないまま止まる問題を直しました。登録URLを変更するときは、保存ページと続き位置が削除されることを確認するようにしました。"]),
         ("7.50", ["シンプル一覧で、やらないにしたタスクの行だけ高くなる問題を直しました。"]),
         ("7.49", ["小説の先取りが途中で止まる問題と、取得直後に一覧へ話数が出ない問題を直し、先取りで読んでいる位置が進まないようにしました。"]),
         ("7.48", ["小説の先取り基準『保存済みのページ』で、保存ページを消したあとは1ページ目から取り直すようにしました。直近のタスクの通知が作られないことがある問題を直し、通知は署名を先に、残りは近い順に入れるようにしました。"]),
@@ -15251,6 +15252,11 @@ struct LinkEditView: View {
     var groupRegistrationIDs: [UUID] = []
 
     @StateObject private var draft: LinkEditDraft
+    /// Shown when the registered URL is about to change
+    /// while saved pages exist: the pages live under the
+    /// old URL, so changing without deleting them would
+    /// leave them invisible to this registration.
+    @State private var showingURLChangeConfirmation = false
     init(item: LinkItem?, categories: [String], onSave: @escaping (LinkItem) -> Void, onCardChanged: @escaping () -> Void = {}, otherRegistrationsDeleteScope: String = "all", groupRegistrationIDs: [UUID] = []) {
         original = item
         self.categories = categories
@@ -15402,6 +15408,15 @@ struct LinkEditView: View {
                         .disabled(normalizedURL == nil)
                 }
             }
+            .alert("URLの変更",
+                   isPresented: $showingURLChangeConfirmation) {
+                Button("キャンセル", role: .cancel) {}
+                Button("削除して変更", role: .destructive) {
+                    save(confirmedURLChange: true)
+                }
+            } message: {
+                Text("URLを変更すると、保存ページと続き位置は削除されます。よろしいですか？")
+            }
         }
     }
 
@@ -15456,7 +15471,34 @@ struct LinkEditView: View {
         return url
     }
 
-    private func save() {
+    /// Whether saving would change the registered URL
+    /// while saved pages exist under the old one. The
+    /// pages are stored per registered URL, so they
+    /// would become invisible to this registration
+    /// (the episode count showed 「不明」); the change
+    /// therefore asks first and deletes them on OK.
+    /// No saved pages, no dialog.
+    private var urlChangeNeedsConfirmation: Bool {
+        guard let original, let url = normalizedURL
+        else { return false }
+        let changed: Bool
+        if let originalURL = original.url {
+            changed = PageArchiveStore.normalizedURLKey(
+                originalURL)
+                != PageArchiveStore.normalizedURLKey(url)
+        } else {
+            changed = original.urlString
+                .trimmingCharacters(
+                    in: .whitespacesAndNewlines)
+                != url.absoluteString
+        }
+        guard changed else { return false }
+        return !PageArchiveStore.savedPageURLs(
+            itemID: original.id,
+            registeredURL: original.url).isEmpty
+    }
+
+    private func save(confirmedURLChange: Bool = false) {
         guard let url = normalizedURL else {
             draft.errorMessage = "URLを確認してください。"
             return
@@ -15470,8 +15512,35 @@ struct LinkEditView: View {
             }
             estimateMinutes = estimate
         }
+        if !confirmedURLChange,
+           urlChangeNeedsConfirmation {
+            showingURLChangeConfirmation = true
+            return
+        }
         let startParts = Calendar.current.dateComponents([.hour, .minute], from: draft.startTime)
         let finalTitle = draft.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        if confirmedURLChange, let original {
+            // Delete before the URL change is saved, while
+            // the old URL still identifies the pages. When
+            // another registration of the old URL remains,
+            // the shared pages stay for it and only this
+            // registration's catalogue rows go (the usual
+            // per-registration removal). The remembered
+            // total of this registration goes too, like a
+            // full saved-page clear. The reading position
+            // goes as well (user's decision): the new URL
+            // may point at a different work, and opening
+            // it at the old work's place would be wrong.
+            // clearProgress also drops the episode list
+            // and chain, which belong to the old work.
+            PageArchiveStore.remove(
+                itemID: original.id,
+                registeredURL: original.url)
+            NovelStore.shared.clearProgress(
+                for: original.id)
+            NovelStore.shared.noteSavedPagesChanged()
+            onCardChanged()
+        }
         onSave(LinkItem(
             id: original?.id ?? UUID(),
             title: finalTitle.isEmpty ? (url.host ?? "リンク") : finalTitle,

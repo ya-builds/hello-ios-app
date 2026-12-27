@@ -1770,19 +1770,160 @@ enum NovelLinkDetector {
         return result
     }
 
+    /// One anchor in fetched HTML: resolved URL, normalized
+    /// link text (aria-label / title included, the same
+    /// basis as the DOM classification), rel, and where in
+    /// the document it sits.
+    struct HTMLAnchor {
+        var url: URL
+        var text: String
+        var rel: String
+        var position: Int
+    }
+
+    static func anchors(fromHTML html: String,
+                        baseURL: URL) -> [HTMLAnchor] {
+        guard let regex = try? NSRegularExpression(
+            pattern: "<a\\b([^>]*)>(.*?)</a>",
+            options: [.caseInsensitive, .dotMatchesLineSeparators]
+        ) else { return [] }
+        let range = NSRange(html.startIndex..., in: html)
+        var result: [HTMLAnchor] = []
+        for match in regex.matches(in: html, range: range) {
+            guard match.numberOfRanges > 2,
+                  let attributesRange = Range(
+                    match.range(at: 1), in: html),
+                  let textRange = Range(
+                    match.range(at: 2), in: html)
+            else { continue }
+            let attributes = String(html[attributesRange])
+            guard let href = attributeValue(
+                    "href", in: attributes),
+                  let url = URL(
+                    string: href,
+                    relativeTo: baseURL)?.absoluteURL
+            else { continue }
+            let rawText = String(html[textRange])
+                .replacingOccurrences(
+                    of: "<[^>]+>", with: "",
+                    options: .regularExpression)
+            let label = attributeValue(
+                "aria-label", in: attributes)
+                ?? attributeValue("title", in: attributes)
+                ?? ""
+            result.append(HTMLAnchor(
+                url: url,
+                text: normalize(rawText + " " + label),
+                rel: (attributeValue("rel", in: attributes)
+                    ?? "").lowercased(),
+                position: match.range.location))
+        }
+        return result
+    }
+
+    /// Link texts that point at the first episode itself,
+    /// shared by the contents entry and the next-link
+    /// scoring so both judge the same way.
+    static let startReadingTexts = [
+        "1話目から読む", "第1話から読む", "1話から読む",
+        "第一話から読む", "最初から読む", "はじめから読む",
+        "始めから読む",
+    ]
+
+    /// Episode links of a contents (TOP) page, in contents
+    /// order. The first href in the document is not the
+    /// first episode: work tops put 続きから読む / 最新話
+    /// links before the contents, and taking the first
+    /// href starts prefetching mid-work (Kakuyomu). So the
+    /// contents section decides: episode links after the
+    /// 目次 heading, in order. Without a 目次 heading, a
+    /// 1話目から読む-style entry link leads, and resume /
+    /// latest links never enter the list (they would also
+    /// corrupt the remembered episode list order).
+    static func contentsEpisodeURLs(fromHTML html: String,
+                                    contentsURL: URL) -> [URL] {
+        let anchors = anchors(fromHTML: html,
+                              baseURL: contentsURL)
+        let episodes = anchors.filter {
+            episodeURLs(from: [$0.url],
+                        prefix: contentsURL).count == 1
+        }
+        guard !episodes.isEmpty else { return [] }
+        if let heading = contentsHeadingPosition(in: html) {
+            let inContents = episodes.filter {
+                $0.position > heading
+            }
+            if !inContents.isEmpty {
+                return episodeURLs(
+                    from: inContents.map(\.url),
+                    prefix: contentsURL)
+            }
+        }
+        let resumeTexts = ["続きから", "最新話", "前回",
+                           "しおり", "ブックマーク"]
+        let listed = episodes.filter { anchor in
+            !resumeTexts.contains(where: {
+                anchor.text.contains($0)
+            })
+        }
+        let start = listed.first { anchor in
+            startReadingTexts.contains(where: {
+                anchor.text.contains($0)
+            })
+        }
+        var ordered = listed.map(\.url)
+        if let start {
+            ordered.removeAll {
+                samePath($0, start.url)
+            }
+            ordered.insert(start.url, at: 0)
+        }
+        return episodeURLs(from: ordered,
+                           prefix: contentsURL)
+    }
+
+    /// Where the 目次 heading sits in the document, if the
+    /// page has one. Only a heading (or a standalone 目次
+    /// label) counts, not the word inside a synopsis.
+    private static func contentsHeadingPosition(
+        in html: String
+    ) -> Int? {
+        let patterns = [
+            "<h[1-6]\\b[^>]*>[^<]*目次",
+            ">\\s*目次\\s*(?:全\\s*[0-9０-９]+\\s*話)?\\s*<",
+        ]
+        var best: Int?
+        for pattern in patterns {
+            guard let regex = try? NSRegularExpression(
+                pattern: pattern,
+                options: [.caseInsensitive]
+            ) else { continue }
+            let range = NSRange(html.startIndex...,
+                                in: html)
+            if let match = regex.firstMatch(
+                in: html, range: range),
+               best == nil || match.range.location < best! {
+                best = match.range.location
+            }
+        }
+        return best
+    }
+
+    /// The entry episode when starting from the TOP: the
+    /// first episode of the contents, never the first
+    /// episode href in the document. Every page after the
+    /// entry is reached by next links only.
+    static func firstEpisodeURL(fromHTML html: String,
+                                contentsURL: URL) -> URL? {
+        contentsEpisodeURLs(fromHTML: html,
+                            contentsURL: contentsURL).first
+    }
+
     /// Extract episode links from a fetched contents page HTML (one page,
     /// only when the user asks to jump). No episode bodies are fetched.
     static func episodeURLs(fromHTML html: String, contentsURL: URL) -> [URL] {
-        guard let regex = try? NSRegularExpression(pattern: "href\\s*=\\s*[\'\"]([^\'\"]+)[\'\"]", options: [.caseInsensitive]) else { return [] }
-        let range = NSRange(html.startIndex..., in: html)
-        var urls: [URL] = []
-        for match in regex.matches(in: html, range: range) {
-            guard match.numberOfRanges > 1,
-                  let r = Range(match.range(at: 1), in: html),
-                  let url = URL(string: String(html[r]), relativeTo: contentsURL)?.absoluteURL else { continue }
-            urls.append(url)
-        }
-        return episodeURLs(from: urls, prefix: contentsURL)
+        contentsEpisodeURLs(fromHTML: html,
+                            contentsURL: contentsURL)
     }
 
     /// Next-episode link from a page's HTML, used only to learn whether
@@ -1808,32 +1949,17 @@ enum NovelLinkDetector {
     /// a label is still found without opening the page.
     @MainActor
     private static func linkURL(fromHTML html: String, currentURL: URL, store: NovelStore, kind: Kind) -> URL? {
-        guard let regex = try? NSRegularExpression(
-            pattern: "<a\\b([^>]*)>(.*?)</a>",
-            options: [.caseInsensitive, .dotMatchesLineSeparators]
-        ) else { return nil }
-        let range = NSRange(html.startIndex..., in: html)
         var best: (score: Int, url: URL)?
-        for match in regex.matches(in: html, range: range) {
-            guard match.numberOfRanges > 2,
-                  let attributesRange = Range(match.range(at: 1), in: html),
-                  let textRange = Range(match.range(at: 2), in: html)
+        for anchor in anchors(fromHTML: html,
+                              baseURL: currentURL) {
+            guard store.matchesDomain(anchor.url),
+                  !isSamePage(anchor.url, currentURL)
             else { continue }
-            let attributes = String(html[attributesRange])
-            guard let href = attributeValue("href", in: attributes),
-                  let url = URL(string: href, relativeTo: currentURL)?.absoluteURL,
-                  store.matchesDomain(url),
-                  !isSamePage(url, currentURL) else { continue }
-            let rawText = String(html[textRange])
-                .replacingOccurrences(of: "<[^>]+>", with: "", options: .regularExpression)
-            let label = attributeValue("aria-label", in: attributes)
-                ?? attributeValue("title", in: attributes) ?? ""
-            let rel = (attributeValue("rel", in: attributes) ?? "")
-                .lowercased()
-            let text = normalize(rawText + " " + label)
-            if let value = score(text: text, rel: rel, kind: kind),
+            if let value = score(text: anchor.text,
+                                 rel: anchor.rel,
+                                 kind: kind),
                best == nil || value > best!.score {
-                best = (value, url)
+                best = (value, anchor.url)
             }
         }
         return best?.url
@@ -1877,8 +2003,7 @@ enum NovelLinkDetector {
             let contains = ["次の話", "次話", "次のエピソード", "次のページ", "次ページへ", "次へ進む"]
             if contains.contains(where: { text.contains($0) }) { return 70 }
             if text.hasPrefix("次へ") || text.hasSuffix("次へ") { return 60 }
-            let startReading = ["最初から読む", "はじめから読む", "第1話から読む", "1話から読む"]
-            if startReading.contains(where: { text.contains($0) }) { return 50 }
+            if startReadingTexts.contains(where: { text.contains($0) }) { return 50 }
             return nil
         case .previous:
             if rel.split(separator: " ").contains("prev") || rel.split(separator: " ").contains("previous") { return 100 }
@@ -3275,9 +3400,19 @@ final class NovelPrefetchCoordinator: ObservableObject {
     /// read its next link. The episode list and URL
     /// numbers never decide the next page. The one
     /// exception is starting from the TOP, which has no
-    /// next link: its first episode link is the entry,
-    /// and every page after that is reached by next
-    /// links only.
+    /// next link: the first episode of its contents
+    /// (目次) is the entry, and every page after that is
+    /// reached by next links only. The first episode
+    /// href in the document is not the entry: work tops
+    /// put 続きから読む / 最新話 links before the
+    /// contents, so that started mid-work (Kakuyomu).
+    ///
+    /// When a saved copy exists but its entry / next
+    /// link cannot be read from it, the base page is
+    /// loaded again with the unchanged check bypassed:
+    /// a 304 would hand back the same unreadable saved
+    /// HTML and prefetching would fetch nothing, every
+    /// time (the TOP-registered work fetched 0 pages).
     private func candidateNext(after base: URL, item: LinkItem, host: String,
                                settings: NovelDomainSettings,
                                mode: UpdateMode) async -> URL? {
@@ -3285,10 +3420,10 @@ final class NovelPrefetchCoordinator: ObservableObject {
         let isTop = item.url.map {
             NovelLinkDetector.samePath(base, $0)
         } == true
+        var savedCopyUnreadable = false
         if let html = PageArchiveStore.savedHTML(itemID: item.id, registeredURL: item.url, pageURL: base) {
             if isTop {
-                let episodes = NovelLinkDetector.episodeURLs(fromHTML: html, contentsURL: base)
-                if let first = episodes.first {
+                if let first = NovelLinkDetector.firstEpisodeURL(fromHTML: html, contentsURL: base) {
                     return first
                 }
             } else if let next = NovelLinkDetector.nextURL(fromHTML: html, currentURL: base, store: store) {
@@ -3296,13 +3431,16 @@ final class NovelPrefetchCoordinator: ObservableObject {
                     itemID: item.id, from: base, to: next)
                 return next
             }
+            savedCopyUnreadable = true
         }
         guard let loaded = await fetchPage(
             base, item: item, host: host, settings: settings,
-            mode: mode, save: false) else { return nil }
+            mode: mode, save: false,
+            bypassUnchangedCheck: savedCopyUnreadable)
+        else { return nil }
         let html = loaded.html
         if isTop {
-            let episodes = NovelLinkDetector.episodeURLs(fromHTML: html, contentsURL: base)
+            let episodes = NovelLinkDetector.contentsEpisodeURLs(fromHTML: html, contentsURL: base)
             if episodes.count >= 2 {
                 store.saveEpisodeList(itemID: item.id, urls: episodes)
             }
@@ -3334,7 +3472,8 @@ final class NovelPrefetchCoordinator: ObservableObject {
     private func fetchPage(_ url: URL, item: LinkItem, host: String,
                            settings: NovelDomainSettings,
                            mode: UpdateMode,
-                           save: Bool) async -> PageSaver.LoadedPage? {
+                           save: Bool,
+                           bypassUnchangedCheck: Bool = false) async -> PageSaver.LoadedPage? {
         let parameters = TimeoutSettingsStore.parameters(for: mode)
         guard let token = await NovelDomainGate.acquire(
             host: host, settings: settings, priority: .prefetch,
@@ -3347,7 +3486,8 @@ final class NovelPrefetchCoordinator: ObservableObject {
         // Validators may sit under a same-URL registration,
         // so the group is consulted, not only this site.
         let validators = groupValidators(for: item, url: url)
-        if validators.etag != nil || validators.lastModified != nil {
+        if !bypassUnchangedCheck,
+           validators.etag != nil || validators.lastModified != nil {
             if await isUnchanged(
                 url: url, validators: validators,
                 timeout: timeout),
