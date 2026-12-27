@@ -818,13 +818,15 @@ enum PendingActionApplier {
             taskStore.complete(occurrenceID: occurrenceID, at: date)
         case "skip":
             taskStore.skip(occurrenceID: occurrenceID, at: date)
-        case "undoDone", "undoSkip" where allowsUndo:
-            taskStore.reopen(occurrenceID: occurrenceID)
-            if let restoreStartedAt {
-                taskStore.start(occurrenceID: occurrenceID, at: restoreStartedAt)
-            }
-            if action == "undoDone" {
-                hooks.revokeTaskDone(occurrenceID)
+        case "undoDone", "undoSkip":
+            if allowsUndo {
+                taskStore.reopen(occurrenceID: occurrenceID)
+                if let restoreStartedAt {
+                    taskStore.start(occurrenceID: occurrenceID, at: restoreStartedAt)
+                }
+                if action == "undoDone" {
+                    hooks.revokeTaskDone(occurrenceID)
+                }
             }
         default:
             break
@@ -948,9 +950,9 @@ enum BackgroundWatchPublisher {
             sortMode: sortMode,
             linkStore: linkStore,
             dayBoundaryMinutes: taskStore.dayBoundaryMinutes)
-        let logicalToday = DayBoundary(
+        let boundary = DayBoundary(
             minutes: taskStore.dayBoundaryMinutes)
-            .logicalDate(for: Date())
+        let logicalToday = boundary.logicalDate(for: Date())
         let dayRecords = CoreDatabase.loadDayRecords()
         let record = dayRecords[
             DayRecordRefresher.dayKey(forLogicalDay: logicalToday)]
