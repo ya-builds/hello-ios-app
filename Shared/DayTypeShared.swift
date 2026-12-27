@@ -304,9 +304,13 @@ extension Dictionary where Key == String, Value == DaySelection {
         })
         guard let all = self["すべて"], all.isTargetEnabled,
               !excluded.isEmpty else {
-            return Dictionary(uniqueKeysWithValues: keys.map {
-                ($0, coveredWeekdays(for: $0))
-            })
+            // Inside this Dictionary extension, plain
+            // `Dictionary(...)` would mean Dictionary<String,
+            // DaySelection>; spell out the legacy value type.
+            return [String: Set<Int>](
+                uniqueKeysWithValues: keys.map {
+                    ($0, coveredWeekdays(for: $0))
+                })
         }
         var result: [String: Set<Int>] = [:]
         for tag in knownTags.union(keys) {
