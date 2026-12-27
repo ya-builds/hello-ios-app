@@ -870,7 +870,7 @@ enum PageArchiveStore {
         let base = fileName(forKey: key)
         let host = pageURL.host ?? "-"
         let hash = shortHash(forKey: key)
-        let context = contextLocked(
+        let context = makeContext(
             itemID: itemID, registeredURL: registeredURL)
         let before = diagnosticStateLocked(
             context: context, key: key, base: base)
@@ -886,7 +886,7 @@ enum PageArchiveStore {
             return fail("保存先なし")
         }
         if let token,
-           token.generation != context.generation {
+           token.generation != clearGeneration {
             return fail("世代不一致")
         }
         guard !data.isEmpty, data.count <= maxBytes else {
@@ -1033,7 +1033,7 @@ enum PageArchiveStore {
         }
         var catalogAttempted = false
         var catalogSucceeded = false
-        if context.canSyncCatalog {
+        if canSyncCatalog {
             catalogAttempted = true
             catalogSucceeded = true
             for sibling in context.siblingIDs {
