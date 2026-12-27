@@ -3030,7 +3030,17 @@ final class NovelPrefetchCoordinator: ObservableObject {
         // the following pages would be saved out of order. This
         // does not consume the prefetch count, which is for the
         // pages after the basis.
-        if Date() < deadline,
+        //
+        // The "saved pages" basis is the exception: its basis
+        // is the saved pages themselves, so refilling the
+        // reading position first would turn the position into
+        // the basis. After every saved page was cleared that
+        // made prefetching restart after the reading position
+        // (for example at episode 28) instead of from the
+        // first episode. With that basis the position page is
+        // only saved when prefetching reaches it in order.
+        if settings.prefetchBasis != "loaded",
+           Date() < deadline,
            !cancelledIDs.contains(item.id),
            let progressURL = store.progress(for: item)
             .flatMap({ URL(string: $0.urlString) }),
@@ -3056,14 +3066,14 @@ final class NovelPrefetchCoordinator: ObservableObject {
         if settings.prefetchBasis == "loaded" {
             // The basis is the furthest page actually
             // saved right now, never the remembered
-            // maximum: after every saved page was cleared
-            // (maximum cleared with them), the refill
-            // above re-saves the current page first and
-            // prefetching continues after it, not after
-            // the deleted furthest page. With nothing
-            // saved and no current page, it starts at TOP.
+            // maximum and never the reading position:
+            // after every saved page was cleared, nothing
+            // is saved, so it starts at TOP and the first
+            // episode is fetched first, however far the
+            // reading position had advanced. When pages
+            // are saved, it continues after the furthest
+            // saved episode.
             currentURL = store.furthestSavedEpisodeURL(for: item)
-                ?? store.progress(for: item).flatMap { URL(string: $0.urlString) }
                 ?? item.url
         } else {
             currentURL = store.progress(for: item).flatMap { URL(string: $0.urlString) }

@@ -13358,6 +13358,7 @@ extension URL: @retroactive Identifiable { public var id: String { absoluteStrin
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("7.48", ["小説の先取り基準『保存済みのページ』で、保存ページを消したあとは1ページ目から取り直すようにしました。直近のタスクの通知が作られないことがある問題を直し、通知は署名を先に、残りは近い順に入れるようにしました。"]),
         ("7.47", ["個別通知からタスクとサイトを直接開けるようにし、保存ページを全部消したときに最大話数も消すようにしました。"]),
         ("7.46", ["小説の話数を前後のつながりで数えるようにし、位置が分からないときは『?』と表示します。未保存のページでは別の保存ページを表示しないようにしました。"]),
         ("7.45", ["保存ページを同じURLで共有し、オフラインで開けなかったページを保存待ちに入れるようにしました。ログイン画面で前の保存を残し、保存ページの記録も離れる前に回収します。"]),
@@ -16000,25 +16001,22 @@ final class ReminderStore: ObservableObject {
                 }
             }
         }
-        // Backup reminder, reserved before ordinary reminders
-        // like the signing notice.
-        if scheduled < effectivePendingLimit,
-           let request = backupReminderRequest() {
-            if await NotificationBudget.add(request) {
-                scheduled += 1
-            }
-        }
-        // Ordinary reminders reserve only their next one
-        // occurrence, and only while their condition holds.
-        // Reservations are rebuilt when the app opens, state
-        // changes, and at day rollover, which is what moves
-        // the next occurrence forward.
+        // After the signing notice, the backup reminder and
+        // ordinary reminders compete by fire date, soonest
+        // first, instead of list order. Ordinary reminders
+        // reserve only their next one occurrence, and only
+        // while their condition holds; reservations are rebuilt
+        // when the app opens, state changes, and at day
+        // rollover, which is what moves the next occurrence
+        // forward.
         let boundary = DayBoundary.current
         let now = Date()
+        var pooled: [(date: Date, request: UNNotificationRequest)] = []
+        if let request = backupReminderRequest() {
+            pooled.append((NotificationBudget.fireDate(of: request), request))
+        }
         for item in items where item.isEnabled
             && conditionIsMet(item.condition) {
-            guard scheduled < effectivePendingLimit else { break }
-            guard generation == scheduleGeneration, !Task.isCancelled else { return }
             guard let fireDate = item.nextFireDate(
                 boundary: boundary, after: now) else { continue }
             let content = UNMutableNotificationContent()
@@ -16031,9 +16029,18 @@ final class ReminderStore: ObservableObject {
                 [.year, .month, .day, .hour, .minute], from: fireDate)
             let trigger = UNCalendarNotificationTrigger(
                 dateMatching: components, repeats: false)
-            if await NotificationBudget.add(UNNotificationRequest(
+            pooled.append((fireDate, UNNotificationRequest(
                 identifier: "reminder.\(item.id.uuidString)",
-                content: content, trigger: trigger)) {
+                content: content, trigger: trigger)))
+        }
+        for entry in pooled.sorted(by: {
+            $0.date != $1.date
+                ? $0.date < $1.date
+                : $0.request.identifier < $1.request.identifier
+        }) {
+            guard scheduled < effectivePendingLimit else { break }
+            guard generation == scheduleGeneration, !Task.isCancelled else { return }
+            if await NotificationBudget.add(entry.request) {
                 scheduled += 1
             }
         }

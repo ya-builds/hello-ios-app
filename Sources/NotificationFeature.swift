@@ -1482,49 +1482,62 @@ final class RemainingNotificationStore: ObservableObject {
         return hasCurrentRemaining(rule: rule, context: context, now: now)
     }
 
-    /// Fair allocation across groups (remaining rules and individual task
-    /// definitions): first reserve every group's earliest notification,
-    /// then the first notification of chains starting within 48 hours (so
-    /// tomorrow's occurrence is not crowded out by today's repeats), then
-    /// fill round-robin, one candidate per group per round.
+    /// Allocation across groups (remaining rules and individual task
+    /// definitions), in priority order:
+    ///
+    /// 1. Every group's earliest notification, soonest first. A task
+    ///    starting soon is a group of its own, so its first
+    ///    notification is reserved before any other group's repeats,
+    ///    however long those repeats have been running. When there
+    ///    are more groups than the budget, the soonest groups win.
+    /// 2. Every remaining candidate in fire-date order. A nearer
+    ///    repeat therefore always wins over a farther repeat or a
+    ///    farther chain's first notification; no round-robin or
+    ///    per-group cap may let a later notification take the slot
+    ///    of an earlier one.
     private func allocate(groups: [[Candidate]], budget: Int, now: Date) -> [Candidate] {
+        guard budget > 0 else { return [] }
         var selected: [Candidate] = []
         var selectedKeys = Set<String>()
 
-        func add(_ candidate: Candidate) {
+        let sortedGroups = groups.map { $0.sorted { $0.date < $1.date } }.filter { !$0.isEmpty }
+
+        func add(_ candidate: Candidate, group: Int) {
             guard selected.count < budget, !selectedKeys.contains(candidate.key) else { return }
             selected.append(candidate)
             selectedKeys.insert(candidate.key)
         }
 
-        let sortedGroups = groups.map { $0.sorted { $0.date < $1.date } }.filter { !$0.isEmpty }
-        for first in sortedGroups.compactMap(\.first).sorted(by: { $0.date < $1.date }) {
-            add(first)
-        }
-        let chainFirstHorizon = now.addingTimeInterval(48 * 60 * 60)
-        for candidate in sortedGroups.flatMap({ $0 })
-            .filter({ $0.isChainFirst && $0.date <= chainFirstHorizon })
-            .sorted(by: { $0.date < $1.date }) {
-            add(candidate)
-        }
-        var pointers = [Int](repeating: 0, count: sortedGroups.count)
-        while selected.count < budget {
-            var nextRound: [(group: Int, candidate: Candidate)] = []
-            for index in sortedGroups.indices {
-                while pointers[index] < sortedGroups[index].count,
-                      selectedKeys.contains(sortedGroups[index][pointers[index]].key) {
-                    pointers[index] += 1
-                }
-                if pointers[index] < sortedGroups[index].count {
-                    nextRound.append((index, sortedGroups[index][pointers[index]]))
-                }
+        // Soonest first; a chain's first notification wins a tie
+        // against a repeat firing at the same moment, and the
+        // group index / key keep the order deterministic.
+        func byPriority(_ lhs: (group: Int, candidate: Candidate),
+                        _ rhs: (group: Int, candidate: Candidate)) -> Bool {
+            if lhs.candidate.date != rhs.candidate.date {
+                return lhs.candidate.date < rhs.candidate.date
             }
-            guard !nextRound.isEmpty else { break }
-            for entry in nextRound.sorted(by: { $0.candidate.date < $1.candidate.date }) {
-                guard selected.count < budget else { break }
-                add(entry.candidate)
-                pointers[entry.group] += 1
+            if lhs.candidate.isChainFirst != rhs.candidate.isChainFirst {
+                return lhs.candidate.isChainFirst
             }
+            if lhs.group != rhs.group { return lhs.group < rhs.group }
+            return lhs.candidate.key < rhs.candidate.key
+        }
+
+        let indexed = sortedGroups.enumerated().flatMap { group, candidates in
+            candidates.map { (group: group, candidate: $0) }
+        }
+
+        // 1. Each group's earliest notification.
+        for entry in sortedGroups.enumerated()
+            .compactMap({ group, candidates in
+                candidates.first.map { (group: group, candidate: $0) }
+            })
+            .sorted(by: byPriority) {
+            add(entry.candidate, group: entry.group)
+        }
+        // 2. Everything else, soonest first.
+        for entry in indexed.sorted(by: byPriority) {
+            add(entry.candidate, group: entry.group)
         }
         return selected.sorted { $0.date < $1.date }
     }
@@ -2143,7 +2156,11 @@ final class RemainingNotificationStore: ObservableObject {
             var result: [Candidate] = []
             for (index, chain) in badgeChains.enumerated() {
                 let nextStart = index + 1 < badgeChains.count ? badgeChains[index + 1].start : nil
-                if rule.stopMode == .sameDay, chain.scheduledDay < logicalToday {
+                // "当日中" is judged by the day the occurrence
+                // belongs to now (effectiveDay), not its original
+                // scheduled day: an occurrence postponed to today
+                // is today's occurrence and must notify today.
+                if rule.stopMode == .sameDay, chain.effectiveDay < logicalToday {
                     continue
                 }
                 if rule.stopMode == .untilStoppedOrCompleted, let nextStart, nextStart <= now,
@@ -2178,7 +2195,7 @@ final class RemainingNotificationStore: ObservableObject {
                         title: chain.effective.text,
                         notificationKind: "task",
                         entryID: entryID,
-                        logicalDay: chain.scheduledDay,
+                        logicalDay: chain.effectiveDay,
                         occurrenceID: chain.occurrenceID,
                         definitionID: chain.definition.id,
                         scheduledDay: chain.scheduledDay,
@@ -2212,7 +2229,7 @@ final class RemainingNotificationStore: ObservableObject {
                         notificationKind: "task",
                         phase: "start",
                         entryID: entryID,
-                        logicalDay: chain.scheduledDay,
+                        logicalDay: chain.effectiveDay,
                         into: &result
                     )
                 }
@@ -2556,13 +2573,12 @@ final class RemainingNotificationStore: ObservableObject {
 
     private func isStoppedTiming(_ rule: RemainingNotificationRule, entryID: String, phase: String, chainStart: Date) -> Bool {
         if settings.stoppedRuleIDs.contains(rule.id.uuidString) { return true }
-        if settings.stoppedChains["\(rule.id.uuidString)|\(entryID)|\(phase)"] != nil {
-            return true
-        }
-        if let legacy = settings.stoppedChains[rule.id.uuidString] {
-            return abs(legacy - chainStart.timeIntervalSince1970) < 1
-        }
-        return false
+        // Only this entry's own stop record counts. The legacy
+        // rule-level record (key is the rule ID) belongs to the
+        // aggregate chain; matching it by start time here would
+        // silently suppress an unrelated task/site chain that
+        // happens to start at the aggregate rule's time.
+        return settings.stoppedChains["\(rule.id.uuidString)|\(entryID)|\(phase)"] != nil
     }
 
     private func chainBoundaryDate(rule: RemainingNotificationRule, scheduledDay: Date, boundary: DayBoundary) -> Date {
@@ -2788,9 +2804,9 @@ final class RemainingNotificationStore: ObservableObject {
                 return true
             }
         }
-        if let legacy = settings.stoppedChains[rule.id.uuidString] {
-            return abs(legacy - chainStart.timeIntervalSince1970) < 1
-        }
+        // As in isStoppedTiming, the legacy rule-level record
+        // is the aggregate chain's stop and must not suppress
+        // a task chain starting at the same moment.
         return false
     }
 
