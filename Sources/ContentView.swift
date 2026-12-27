@@ -13358,6 +13358,7 @@ extension URL: @retroactive Identifiable { public var id: String { absoluteStrin
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("7.50", ["シンプル一覧で、やらないにしたタスクの行だけ高くなる問題を直しました。"]),
         ("7.49", ["小説の先取りが途中で止まる問題と、取得直後に一覧へ話数が出ない問題を直し、先取りで読んでいる位置が進まないようにしました。"]),
         ("7.48", ["小説の先取り基準『保存済みのページ』で、保存ページを消したあとは1ページ目から取り直すようにしました。直近のタスクの通知が作られないことがある問題を直し、通知は署名を先に、残りは近い順に入れるようにしました。"]),
         ("7.47", ["個別通知からタスクとサイトを直接開けるようにし、保存ページを全部消したときに最大話数も消すようにしました。"]),

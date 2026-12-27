@@ -4972,19 +4972,26 @@ func taskTimingText(for card: TaskCardData) -> String? {
     return parts.isEmpty ? nil : parts.joined(separator: "・")
 }
 
+/// Icon-only status mark, the same shape as the site
+/// rows: a text label squeezed beside the title wraps
+/// one character per line and makes the row taller
+/// (「やらない」 taller than 「完了」).
 private struct TaskStatusMark: View {
     let card: TaskCardData
 
     var body: some View {
         if card.isCompleted {
-            Label("完了", systemImage: "checkmark.circle.fill")
+            Image(systemName: "checkmark.circle.fill")
                 .foregroundStyle(.green)
+                .accessibilityLabel("完了")
         } else if card.isSkipped {
-            Label("やらない", systemImage: "moon.fill")
+            Image(systemName: "moon.fill")
                 .foregroundStyle(.indigo)
+                .accessibilityLabel("やらない")
         } else if card.isExpired {
-            Label("期限切れ", systemImage: "clock.badge.xmark")
+            Image(systemName: "clock.badge.xmark")
                 .foregroundStyle(.red)
+                .accessibilityLabel("期限切れ")
         }
     }
 }
