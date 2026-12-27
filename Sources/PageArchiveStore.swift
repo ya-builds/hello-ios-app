@@ -459,18 +459,24 @@ enum PageArchiveStore {
     /// Records the registrations a shared directory belongs
     /// to, merging with whoever was recorded before.
     /// Caller must hold the lock.
+    @discardableResult
     private static func recordOwnersLocked(
         in directory: URL, registeredURL: URL,
         adding siteIDs: [UUID]
-    ) {
+    ) -> Bool {
         var ids = Set(readOwners(in: directory)?.siteIDs ?? [])
         ids.formUnion(siteIDs.map(\.uuidString))
         let owners = SharedOwners(
             registeredURL: registeredURL.absoluteString,
             siteIDs: ids.sorted())
-        if let encoded = try? JSONEncoder().encode(owners) {
-            try? encoded.write(
+        guard let encoded = try? JSONEncoder().encode(owners)
+        else { return false }
+        do {
+            try encoded.write(
                 to: ownersURL(in: directory), options: .atomic)
+            return true
+        } catch {
+            return false
         }
     }
 
@@ -883,7 +889,9 @@ enum PageArchiveStore {
            token.generation != context.generation {
             return fail("世代不一致")
         }
-        guard !data.isEmpty else { return fail("本文0") }
+        guard !data.isEmpty, data.count <= maxBytes else {
+            return fail("本文容量")
+        }
         migrateLegacyLocked(itemID: itemID)
         migrateToSharedLocked(context)
         let existing = pagesInDirectoryLocked(directory)
@@ -1017,9 +1025,11 @@ enum PageArchiveStore {
             return fail("保存後確認")
         }
         var ownersSucceeded = true
-        if context.isShared {
-            ownersSucceeded = recordOwnerLocked(
-                directory: directory, context: context)
+        if context.isShared,
+           let registeredURL = context.registeredURL {
+            ownersSucceeded = recordOwnersLocked(
+                in: directory, registeredURL: registeredURL,
+                adding: context.siblingIDs)
         }
         var catalogAttempted = false
         var catalogSucceeded = false
