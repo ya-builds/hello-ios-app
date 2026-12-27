@@ -356,7 +356,19 @@ struct RemainingNotificationSettings: Codable, Equatable {
             "pocketLink.signingReminder.enabled",
             "pocketLink.displayMode"
         ]
-        defaults.set(oldKeys.contains { defaults.object(forKey: $0) != nil }, forKey: existedBeforeFeatureKey)
+        // Centre data lives in the database now and migration
+        // deletes the old keys, so an existing install is also
+        // recognised by the database / marker / any legacy data
+        // still waiting to migrate. A genuinely new install has
+        // none of these at this point (this runs before the
+        // first database is created).
+        let existed = oldKeys.contains {
+                defaults.object(forKey: $0) != nil
+            }
+            || CoreDatabase.databaseExists
+            || CoreDatabase.legacyDataExists
+            || StartupGuard.markerExists
+        defaults.set(existed, forKey: existedBeforeFeatureKey)
     }
 
     static var isFreshInstall: Bool {
@@ -446,9 +458,9 @@ struct RemainingNotificationSettings: Codable, Equatable {
             masterEnabled = true
         } else if UserDefaults.standard.bool(forKey: "pocketLink.signingReminder.enabled") {
             masterEnabled = true
-        } else if let data = UserDefaults.standard.data(forKey: "pocketLink.reminders.v1"),
-                  let reminders = try? JSONDecoder().decode([ReminderItem].self, from: data) {
-            masterEnabled = reminders.contains(where: \.isEnabled)
+        } else if CoreDatabase.loadReminders()
+            .contains(where: \.isEnabled) {
+            masterEnabled = true
         } else {
             masterEnabled = false
         }
@@ -509,9 +521,30 @@ struct RemainingNotificationContext {
     /// Task cards currently visible (pending occurrences are the ones that
     /// count as remaining). Defaulted so existing call sites keep working.
     var taskCards: [TaskCardData] = []
-    /// All task definitions, used to assume future occurrences when
-    /// reserving notifications ahead of time.
+    /// Active task definitions only, used to assume future
+    /// occurrences when reserving notifications ahead of time.
+    /// A deleted definition must never be assumed to schedule
+    /// anything new, so generation-style loops use this list.
     var taskDefinitions: [TaskDefinition] = []
+    /// The definition each existing occurrence is shown and
+    /// judged with, keyed by occurrence ID
+    /// (`TaskStore.displayDefinitionsByOccurrenceID()`): the
+    /// frozen version for a finished occurrence or one left
+    /// behind by a deleted definition, otherwise the latest
+    /// definition. Real occurrences (a future pending one
+    /// included) are judged by this, so their notification
+    /// text, time and tag stay at the values of the time.
+    /// Callers that have a task store must pass it; when it is
+    /// empty, lookups fall back to `taskDefinitions`, which
+    /// cannot see a deleted definition's occurrences.
+    var displayDefinitionsByOccurrenceID: [UUID: TaskDefinition] = [:]
+    /// Active and deleted definitions together
+    /// (`TaskStore.definitionsIncludingDeleted`), for origin
+    /// lookups only: a pending occurrence left behind by a
+    /// deleted definition still belongs to its repeat, so it
+    /// still blocks the next scheduled occurrence. Never use
+    /// this list to assume future occurrences.
+    var definitionsIncludingDeleted: [TaskDefinition] = []
     /// All task occurrences, including future pending ones moved ahead,
     /// used to skip creating/reserving the next repeat occurrence.
     var taskOccurrences: [TaskOccurrence] = []
@@ -1057,10 +1090,124 @@ final class RemainingNotificationStore: ObservableObject {
         }
     }
 
+    /// The definition an existing occurrence is judged with:
+    /// its frozen version when it has one, otherwise the
+    /// latest definition, deleted definitions included. The
+    /// fallbacks keep callers that do not pass the display
+    /// definitions yet working for active definitions.
+    private func displayDefinition(
+        for occurrence: TaskOccurrence,
+        context: RemainingNotificationContext
+    ) -> TaskDefinition? {
+        if let definition =
+            context.displayDefinitionsByOccurrenceID[occurrence.id] {
+            return definition
+        }
+        return context.definitionsIncludingDeleted.first {
+            $0.id == occurrence.definitionID
+        } ?? context.taskDefinitions.first {
+            $0.id == occurrence.definitionID
+        }
+    }
+
+    /// Definitions by ID for origin lookups, deleted ones
+    /// included. Falls back to the active definitions when
+    /// the caller did not pass the combined list.
+    private func originDefinitionsByID(
+        context: RemainingNotificationContext
+    ) -> [UUID: TaskDefinition] {
+        let definitions = context.definitionsIncludingDeleted.isEmpty
+            ? context.taskDefinitions
+            : context.definitionsIncludingDeleted
+        return Dictionary(definitions.map { ($0.id, $0) },
+                          uniquingKeysWith: { first, _ in first })
+    }
+
+    /// Start moments of the occurrences of one definition
+    /// after `scheduledDay`, for ending the current chain
+    /// where the next occurrence begins. Occurrences that
+    /// already exist start at their effective time judged by
+    /// their display (frozen) definition, so a future pending
+    /// occurrence left behind by a deleted definition still
+    /// replaces the chain; occurrences that have not been
+    /// generated yet are assumed from the active definition
+    /// only, so a deleted definition assumes nothing.
+    private func nextTaskStarts(
+        definitionID: UUID,
+        after scheduledDay: Date,
+        logicalToday: Date,
+        context: RemainingNotificationContext,
+        boundary: DayBoundary
+    ) -> [Date] {
+        let calendar = Calendar.current
+        var starts: [Date] = []
+        var existingDays: Set<Date> = []
+        for occurrence in context.taskOccurrences
+        where occurrence.definitionID == definitionID
+            && occurrence.status == .pending
+            && !occurrence.manuallyCreated {
+            let day = calendar.startOfDay(for: occurrence.scheduledDay)
+            guard day > scheduledDay else { continue }
+            existingDays.insert(day)
+            guard let definition = displayDefinition(
+                for: occurrence, context: context),
+                  let start = EffectiveTaskValues(
+                    definition: definition, occurrence: occurrence)
+                    .scheduledStartDate(
+                        effectiveDay: occurrence.effectiveDay,
+                        boundary: boundary)
+            else { continue }
+            starts.append(start)
+        }
+        if let definition = context.taskDefinitions.first(where: {
+            $0.id == definitionID
+        }) {
+            let from = calendar.date(
+                byAdding: .day, value: 1, to: scheduledDay)
+                ?? scheduledDay
+            let through = calendar.date(
+                byAdding: .day, value: 400, to: logicalToday)
+                ?? logicalToday
+            for day in TaskStore.occurrenceDates(
+                for: definition, from: from, through: through)
+            where !existingDays.contains(day) {
+                // An occurrence that exists but is not pending
+                // (finished or deleted that day) still decides
+                // that day, as before; only a day with no
+                // occurrence at all is assumed.
+                let occurrence = context.taskOccurrences.first {
+                    $0.definitionID == definitionID
+                        && calendar.startOfDay(
+                            for: $0.scheduledDay) == day
+                }
+                if let occurrence,
+                   let definition = displayDefinition(
+                    for: occurrence, context: context),
+                   let start = EffectiveTaskValues(
+                    definition: definition, occurrence: occurrence)
+                    .scheduledStartDate(
+                        effectiveDay: occurrence.effectiveDay,
+                        boundary: boundary) {
+                    starts.append(start)
+                } else if occurrence == nil,
+                          let start = EffectiveTaskValues(
+                            definition: definition)
+                            .scheduledStartDate(
+                                effectiveDay: day,
+                                boundary: boundary) {
+                    starts.append(start)
+                }
+            }
+        }
+        return starts
+    }
+
     private func hasPendingTask(forRepeatOriginID originID: UUID,
                                 context: RemainingNotificationContext) -> Bool {
-        let definitionsByID = Dictionary(context.taskDefinitions.map { ($0.id, $0) },
-                                         uniquingKeysWith: { first, _ in first })
+        // Deleted definitions included: a pending occurrence
+        // left behind by one still belongs to its repeat and
+        // still blocks the next scheduled occurrence.
+        let definitionsByID = originDefinitionsByID(context: context)
         return context.taskOccurrences.contains { occurrence in
             occurrence.status == .pending
                 && definitionsByID[occurrence.definitionID]?.repeatOriginID == originID
@@ -1102,40 +1249,47 @@ final class RemainingNotificationStore: ObservableObject {
             let phase = userInfo["phase"] as? String
             let stillPending = context.taskCards.contains { card in
                 card.isPending
-                    && card.definition.id == definitionID
+                    && card.occurrence.definitionID == definitionID
                     && (rule.tag == nil || card.effective.tag == rule.tag)
                     && calendar.startOfDay(for: card.occurrence.scheduledDay) == scheduledDay
                     && (phase != "completion" || card.occurrence.startedAt != nil)
                     && (phase != "start" || card.occurrence.startedAt == nil)
             }
             if stillPending { return true }
-            // A snooze of a future occurrence that has not been generated
-            // yet: keep it while the definition still schedules that day.
             let boundary = DayBoundary(minutes: context.dayBoundaryMinutes)
             guard scheduledDay > boundary.logicalDate(for: now),
                   rule.tag.map({
                       isBadgeTargetTag($0, on: scheduledDay, context: context)
-                  }) ?? true,
-                  let definition = context.taskDefinitions.first(where: {
-                      $0.id == definitionID && $0.isEnabled
-                  }) else { return false }
-            let exactPendingOccurrence = context.taskOccurrences.first {
+                  }) ?? true else { return false }
+            // A real future pending occurrence keeps its snooze
+            // even when its definition was deleted: it is judged
+            // by its frozen version, not by whether the
+            // definition is still active or enabled.
+            if let exactPendingOccurrence = context.taskOccurrences.first(where: {
                 $0.definitionID == definitionID
                     && $0.status == .pending
                     && calendar.startOfDay(for: $0.scheduledDay) == scheduledDay
+            }) {
+                guard let definition = displayDefinition(
+                    for: exactPendingOccurrence, context: context)
+                else { return false }
+                let effectiveTag = EffectiveTaskValues(
+                    definition: definition,
+                    occurrence: exactPendingOccurrence).tag
+                return rule.tag == nil || effectiveTag == rule.tag
             }
-            // A real occurrence follows its effective tag; an
-            // occurrence that has not been generated yet follows
-            // the definition's tag.
-            let effectiveTag = EffectiveTaskValues(
-                definition: definition,
-                occurrence: exactPendingOccurrence).tag
-            guard rule.tag == nil || effectiveTag == rule.tag else {
+            // A snooze of a future occurrence that has not been
+            // generated yet: keep it while the active definition
+            // still schedules that day. A deleted definition
+            // schedules nothing new, so it is not looked up here.
+            guard let definition = context.taskDefinitions.first(where: {
+                $0.id == definitionID && $0.isEnabled
+            }) else { return false }
+            guard rule.tag == nil || definition.tag == rule.tag else {
                 return false
             }
-            if exactPendingOccurrence != nil { return true }
             if definition.skipsNextIfPendingExists,
-               hasPendingTask(forRepeatOriginID: definition.id, context: context) {
+               hasPendingTask(forRepeatOriginID: definition.repeatOriginID, context: context) {
                 return false
             }
             if (definition.skippedScheduledDays ?? []).contains(where: {
@@ -1447,29 +1601,13 @@ final class RemainingNotificationStore: ObservableObject {
                     // its effective time (and does not replace this
                     // chain when it has no start time); one that has
                     // not been generated yet follows the definition.
-                    let nextStarts = context.taskDefinitions
-                        .filter { $0.id == card.definition.id }
-                        .flatMap { definition in
-                            TaskStore.occurrenceDates(
-                                for: definition,
-                                from: calendar.date(byAdding: .day, value: 1, to: scheduledDay) ?? scheduledDay,
-                                through: calendar.date(byAdding: .day, value: 400, to: logicalToday) ?? logicalToday
-                            ).compactMap { day -> Date? in
-                                let occurrence = context.taskOccurrences.first {
-                                    $0.definitionID == definition.id
-                                        && calendar.startOfDay(
-                                            for: $0.scheduledDay) == day
-                                }
-                                return EffectiveTaskValues(
-                                    definition: definition,
-                                    occurrence: occurrence)
-                                    .scheduledStartDate(
-                                        effectiveDay: occurrence?
-                                            .effectiveDay ?? day,
-                                        boundary: boundary)
-                            }
-                        }
-                        .filter { $0 > start }
+                    let nextStarts = nextTaskStarts(
+                        definitionID: card.occurrence.definitionID,
+                        after: scheduledDay,
+                        logicalToday: logicalToday,
+                        context: context,
+                        boundary: boundary
+                    ).filter { $0 > start }
                     if let nextStart = nextStarts.min() {
                         chainBoundary = min(chainBoundary, nextStart.addingTimeInterval(-1))
                     }
@@ -1756,11 +1894,14 @@ final class RemainingNotificationStore: ObservableObject {
             )
         }
         // Future pending occurrences (for example moved to a later day)
-        // get their own chain on their scheduled day.
-        let definitionsByID = Dictionary(context.taskDefinitions.map { ($0.id, $0) },
-                                         uniquingKeysWith: { first, _ in first })
+        // get their own chain on their scheduled day. They are
+        // judged by their display definition, so one left
+        // behind by a deleted definition still gets its
+        // individual notification, with the text, time and tag
+        // of its frozen version.
         for occurrence in context.taskOccurrences where occurrence.status == .pending {
-            guard let definition = definitionsByID[occurrence.definitionID]
+            guard let definition = displayDefinition(
+                for: occurrence, context: context)
             else { continue }
             let effective = EffectiveTaskValues(
                 definition: definition, occurrence: occurrence)
@@ -1796,9 +1937,21 @@ final class RemainingNotificationStore: ObservableObject {
                       startedAt: occurrence.startedAt)
             )
         }
+        // Assumed future occurrences come from active
+        // definitions only: a deleted definition schedules
+        // nothing new, however many pending occurrences it
+        // left behind above.
         if let tomorrow = calendar.date(byAdding: .day, value: 1, to: logicalToday),
            let horizon = calendar.date(byAdding: .day, value: 400, to: logicalToday) {
             for definition in context.taskDefinitions where covers(definition.tag) && definition.generatesOccurrences {
+                // Judged once per definition, not once per
+                // assumed day: the answer cannot change
+                // within this pass.
+                let blockedByPending =
+                    definition.skipsNextIfPendingExists
+                    && hasPendingTask(
+                        forRepeatOriginID: definition.repeatOriginID,
+                        context: context)
                 for scheduledDay in TaskStore.occurrenceDates(for: definition, from: tomorrow, through: horizon) {
                     let key = "\(definition.id.uuidString)|\(scheduledDay.timeIntervalSince1970)"
                     guard !existingKeys.contains(key) else { continue }
@@ -1807,8 +1960,7 @@ final class RemainingNotificationStore: ObservableObject {
                     }) {
                         continue
                     }
-                    if definition.skipsNextIfPendingExists,
-                       hasPendingTask(forRepeatOriginID: definition.id, context: context) {
+                    if blockedByPending {
                         continue
                     }
                     // No start time: no start notification for
@@ -2620,15 +2772,17 @@ final class RemainingNotificationStore: ObservableObject {
                 return true
             }
             // A pending occurrence moved to a future day is not in the
-            // visible cards yet, but it still counts as remaining then.
-            let definitionsByID = Dictionary(context.taskDefinitions.map { ($0.id, $0) },
-                                             uniquingKeysWith: { first, _ in first })
+            // visible cards yet, but it still counts as remaining
+            // then, judged by its display definition so one left
+            // behind by a deleted definition counts with the tag
+            // of its frozen version.
             let futureBadgeTags = badgeTags(on: logicalDay, context: context)
             if rule.tag == nil,
                context.taskOccurrences.contains(where: { occurrence in
                    guard occurrence.status == .pending,
                          occurrence.effectiveDay <= logicalDay,
-                         let definition = definitionsByID[occurrence.definitionID] else {
+                         let definition = displayDefinition(
+                            for: occurrence, context: context) else {
                        return false
                    }
                    if rule.scope == .todayTarget {
@@ -2648,7 +2802,8 @@ final class RemainingNotificationStore: ObservableObject {
             let tagsWithIndividualRule = tagsWithIndividualTaskRule(context: context)
             let hasOverallRule = enabledOverallRule != nil
             // Assumed future occurrences have no occurrence yet,
-            // so the definition values decide here.
+            // so the active definition values decide here; a
+            // deleted definition assumes nothing.
             return context.taskDefinitions.contains { definition in
                 guard definition.generatesOccurrences,
                       !(taskTagHasIndividualCoverage(
@@ -2663,7 +2818,7 @@ final class RemainingNotificationStore: ObservableObject {
                     return false
                 }
                 if definition.skipsNextIfPendingExists,
-                   hasPendingTask(forRepeatOriginID: definition.id, context: context) {
+                   hasPendingTask(forRepeatOriginID: definition.repeatOriginID, context: context) {
                     return false
                 }
                 if rule.scope == .todayTarget,

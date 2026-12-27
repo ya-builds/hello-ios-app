@@ -21,6 +21,9 @@ targets:
         embed: true
       - target: HelloShare
         embed: true
+      # The main app uses the system SQLite directly
+      # (import SQLite3). Extensions never open the database.
+      - sdk: libsqlite3.tbd
     preBuildScripts:
       - name: Remove stale generated sources
         basedOnDependencyAnalysis: false
@@ -75,8 +78,8 @@ targets:
       properties:
         CFBundleDisplayName: Mainichi Chotto
         CFBundleName: MainichiChotto
-        CFBundleShortVersionString: "7.39"
-        CFBundleVersion: "239"
+        CFBundleShortVersionString: "7.40"
+        CFBundleVersion: "240"
         ALTAppGroups:
           - group.com.ya-builds.mainichi-chotto.widget
         NSSupportsLiveActivities: true
@@ -195,8 +198,8 @@ targets:
         TARGETED_DEVICE_FAMILY: "1,2"
         SWIFT_VERSION: "5.0"
         SWIFT_ACTIVE_COMPILATION_CONDITIONS: "MAIN_APP $(inherited)"
-        MARKETING_VERSION: "7.39"
-        CURRENT_PROJECT_VERSION: "239"
+        MARKETING_VERSION: "7.40"
+        CURRENT_PROJECT_VERSION: "240"
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         ASSETCATALOG_COMPILER_ALTERNATE_APPICON_NAMES: "WhiteBear PawIcon BookStarIcon CheckIcon MaiIcon HeartPawIcon RibbonStarIcon PuddingIcon ProgressCheckIcon CalendarBookmarkIcon FlatCalendarBookmarkIcon GreenCalendarBookmarkIcon WideBookmarkCheckIcon"
         ASSETCATALOG_COMPILER_INCLUDE_ALL_APPICON_ASSETS: "YES"
@@ -225,8 +228,8 @@ targets:
       properties:
         CFBundleDisplayName: Mainichi Chotto
         CFBundleName: MainichiChotto
-        CFBundleShortVersionString: "7.39"
-        CFBundleVersion: "239"
+        CFBundleShortVersionString: "7.40"
+        CFBundleVersion: "240"
         CFBundleIconName: AppIcon
         WKApplication: true
         WKCompanionAppBundleIdentifier: com.example.helloapp
@@ -244,8 +247,8 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: com.example.helloapp.watchkitapp
         TARGETED_DEVICE_FAMILY: "4"
         SWIFT_VERSION: "5.0"
-        MARKETING_VERSION: "7.39"
-        CURRENT_PROJECT_VERSION: "239"
+        MARKETING_VERSION: "7.40"
+        CURRENT_PROJECT_VERSION: "240"
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         SKIP_INSTALL: "YES"
         ENABLE_USER_SCRIPT_SANDBOXING: "NO"
@@ -261,8 +264,8 @@ targets:
       properties:
         CFBundleDisplayName: Remaining Count
         CFBundleName: RemainingCount
-        CFBundleShortVersionString: "7.39"
-        CFBundleVersion: "239"
+        CFBundleShortVersionString: "7.40"
+        CFBundleVersion: "240"
         NSExtension:
           NSExtensionPointIdentifier: com.apple.widgetkit-extension
     entitlements:
@@ -275,8 +278,8 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: com.example.helloapp.watchkitapp.widget
         TARGETED_DEVICE_FAMILY: "4"
         SWIFT_VERSION: "5.0"
-        MARKETING_VERSION: "7.39"
-        CURRENT_PROJECT_VERSION: "239"
+        MARKETING_VERSION: "7.40"
+        CURRENT_PROJECT_VERSION: "240"
         SKIP_INSTALL: "YES"
   HelloWidget:
     type: app-extension
@@ -306,8 +309,8 @@ targets:
       properties:
         CFBundleDisplayName: Mainichi Chotto
         CFBundleName: MainichiChotto
-        CFBundleShortVersionString: "7.39"
-        CFBundleVersion: "239"
+        CFBundleShortVersionString: "7.40"
+        CFBundleVersion: "240"
         ALTAppGroups:
           - group.com.ya-builds.mainichi-chotto.widget
         NSExtension:
@@ -322,8 +325,8 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: com.example.helloapp.widget
         TARGETED_DEVICE_FAMILY: "1,2"
         SWIFT_VERSION: "5.0"
-        MARKETING_VERSION: "7.39"
-        CURRENT_PROJECT_VERSION: "239"
+        MARKETING_VERSION: "7.40"
+        CURRENT_PROJECT_VERSION: "240"
         SKIP_INSTALL: "YES"
         ENABLE_USER_SCRIPT_SANDBOXING: "NO"
   HelloShare:
@@ -356,8 +359,8 @@ targets:
         CFBundleDisplayName: Mainichi Chotto
         NSFaceIDUsageDescription: 共有シートからサイトを追加するときに、本人かどうか確認するためにFace IDを使います。
         CFBundleName: MainichiChottoShare
-        CFBundleShortVersionString: "7.39"
-        CFBundleVersion: "239"
+        CFBundleShortVersionString: "7.40"
+        CFBundleVersion: "240"
         ALTAppGroups:
           - group.com.ya-builds.mainichi-chotto.widget
         NSExtension:
@@ -381,7 +384,7 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: com.example.helloapp.share
         TARGETED_DEVICE_FAMILY: "1,2"
         SWIFT_VERSION: "5.0"
-        MARKETING_VERSION: "7.39"
-        CURRENT_PROJECT_VERSION: "239"
+        MARKETING_VERSION: "7.40"
+        CURRENT_PROJECT_VERSION: "240"
         SKIP_INSTALL: "YES"
         ENABLE_USER_SCRIPT_SANDBOXING: "NO"

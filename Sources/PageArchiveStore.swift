@@ -10,6 +10,13 @@ import Foundation
 /// WKWebView's automatic HTTP cache is not guaranteed to survive
 /// (especially for pages loaded only for checking), so offline
 /// display must not rely on it.
+///
+/// The archive bodies stay as files; the catalogue (site, URL,
+/// file name, saved dates, ETag / Last-Modified, byte count) is
+/// centre data in the SQLite database and is kept in step with
+/// the files on every save and removal below. The small metadata
+/// JSON beside each archive remains as the file-side record the
+/// catalogue is rebuilt from during migration.
 enum PageArchiveStore {
     private struct Metadata: Codable {
         var url: String
@@ -22,7 +29,21 @@ enum PageArchiveStore {
     }
 
     private static let maxBytes = 20 * 1024 * 1024
-    private static let lock = NSLock()
+    /// Recursive: catalogue sync can trigger migration, which
+    /// scans these same files through `catalogEntriesFromFiles`
+    /// on the same thread.
+    private static let lock = NSRecursiveLock()
+
+    /// Catalogue writes never create the database before the
+    /// first-launch flow, and never write into a database the
+    /// startup check is protecting. The files themselves keep
+    /// their existing behaviour either way; a later migration
+    /// rebuilds the catalogue from them.
+    private static var canSyncCatalog: Bool {
+        !StartupGuard.isProtected("sites")
+            && (CoreDatabase.databaseExists
+                || CoreDatabase.legacyDataExists)
+    }
 
     static var directory: URL? {
         guard let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first else { return nil }
@@ -141,11 +162,25 @@ enum PageArchiveStore {
                 if keptLastModified == nil { keptLastModified = existing.lastModified }
             }
             try data.write(to: archiveURL, options: .atomic)
-            let metadata = Metadata(url: pageURL.absoluteString, savedAt: Date(),
+            let savedAt = Date()
+            let metadata = Metadata(url: pageURL.absoluteString, savedAt: savedAt,
                                     firstSavedAt: firstSavedAt,
                                     etag: keptETag, lastModified: keptLastModified)
             if let encoded = try? JSONEncoder().encode(metadata) {
                 try? encoded.write(to: metadataURL, options: .atomic)
+            }
+            if Self.canSyncCatalog {
+                CoreDatabase.upsertSavedPageCatalog(
+                    SavedPageCatalogEntry(
+                        siteID: itemID,
+                        urlString: pageURL.absoluteString,
+                        normalizedURL: normalizedPageKey(pageURL),
+                        fileName: archiveURL.lastPathComponent,
+                        savedAt: savedAt,
+                        firstSavedAt: firstSavedAt,
+                        etag: keptETag,
+                        lastModified: keptLastModified,
+                        byteCount: Int64(data.count)))
             }
         } catch {
             // Keep the previous archive if the write failed midway.
@@ -158,6 +193,9 @@ enum PageArchiveStore {
         var archiveURL: URL
         var pageURL: URL
         var firstSavedAt: Date
+        var savedAt: Date
+        var etag: String?
+        var lastModified: String?
     }
 
     private static func savedPagesLocked(itemID: UUID) -> [SavedPage] {
@@ -171,7 +209,12 @@ enum PageArchiveStore {
                   let pageURL = URL(string: metadata.url) else { continue }
             let archive = file.deletingPathExtension().appendingPathExtension("webarchive")
             guard FileManager.default.fileExists(atPath: archive.path) else { continue }
-            pages.append(SavedPage(archiveURL: archive, pageURL: pageURL, firstSavedAt: metadata.firstSavedAt ?? metadata.savedAt))
+            pages.append(SavedPage(
+                archiveURL: archive, pageURL: pageURL,
+                firstSavedAt: metadata.firstSavedAt ?? metadata.savedAt,
+                savedAt: metadata.savedAt,
+                etag: metadata.etag,
+                lastModified: metadata.lastModified))
         }
         return pages.sorted {
             if $0.firstSavedAt != $1.firstSavedAt { return $0.firstSavedAt < $1.firstSavedAt }
@@ -184,6 +227,46 @@ enum PageArchiveStore {
         lock.lock()
         defer { lock.unlock() }
         return savedPagesLocked(itemID: itemID).map(\.pageURL)
+    }
+
+    /// Catalogue entries rebuilt from the files on disk, for the
+    /// named sites only. Migration uses this to fill the
+    /// database catalogue; pages of sites that no longer exist
+    /// stay orphan files for the cleanup screen, exactly as
+    /// before. Legacy one-archive-per-site files of a named site
+    /// are moved into the page-unit layout first, as on load.
+    static func catalogEntriesFromFiles(
+        validSiteIDs: Set<UUID>
+    ) -> [SavedPageCatalogEntry] {
+        lock.lock()
+        defer { lock.unlock() }
+        var entries: [SavedPageCatalogEntry] = []
+        for siteID in validSiteIDs {
+            for page in savedPagesLocked(itemID: siteID) {
+                let byteCount = Int64(
+                    (try? page.archiveURL.resourceValues(
+                        forKeys: [.fileSizeKey]))?.fileSize ?? 0)
+                entries.append(SavedPageCatalogEntry(
+                    siteID: siteID,
+                    urlString: page.pageURL.absoluteString,
+                    normalizedURL: normalizedPageKey(page.pageURL),
+                    fileName: page.archiveURL.lastPathComponent,
+                    savedAt: page.savedAt,
+                    firstSavedAt: page.firstSavedAt,
+                    etag: page.etag,
+                    lastModified: page.lastModified,
+                    byteCount: byteCount))
+            }
+        }
+        return entries.sorted {
+            if $0.siteID != $1.siteID {
+                return $0.siteID.uuidString < $1.siteID.uuidString
+            }
+            if $0.firstSavedAt != $1.firstSavedAt {
+                return $0.firstSavedAt < $1.firstSavedAt
+            }
+            return $0.normalizedURL < $1.normalizedURL
+        }
     }
 
     /// Returns the saved archive for the page being opened. When the
@@ -217,12 +300,27 @@ enum PageArchiveStore {
     static func validators(itemID: UUID, pageURL: URL) -> (etag: String?, lastModified: String?) {
         lock.lock()
         defer { lock.unlock() }
-        guard let metadataURL = metadataURL(for: itemID, pageURL: pageURL),
-              let data = try? Data(contentsOf: metadataURL),
-              let metadata = try? JSONDecoder().decode(Metadata.self, from: data),
-              normalizedPageKey(URL(string: metadata.url) ?? pageURL) == normalizedPageKey(pageURL)
-        else { return (nil, nil) }
-        return (metadata.etag, metadata.lastModified)
+        let key = normalizedPageKey(pageURL)
+        var fileETag: String?
+        var fileLastModified: String?
+        if let metadataURL = metadataURL(for: itemID, pageURL: pageURL),
+           let data = try? Data(contentsOf: metadataURL),
+           let metadata = try? JSONDecoder().decode(Metadata.self, from: data),
+           normalizedPageKey(URL(string: metadata.url) ?? pageURL) == key {
+            fileETag = metadata.etag
+            fileLastModified = metadata.lastModified
+        }
+        // The catalogue is the centre-data record; the metadata
+        // file is the fallback for a page saved while catalogue
+        // sync was not possible.
+        if CoreDatabase.databaseExists
+            || CoreDatabase.legacyDataExists,
+           let entry = CoreDatabase.savedPageCatalog(siteID: itemID)
+               .first(where: { $0.normalizedURL == key }) {
+            return (entry.etag ?? fileETag,
+                    entry.lastModified ?? fileLastModified)
+        }
+        return (fileETag, fileLastModified)
     }
 
     /// Main-resource HTML of a saved page, for next-link lookup and
@@ -238,7 +336,8 @@ enum PageArchiveStore {
         return String(decoding: htmlData, as: UTF8.self)
     }
 
-    /// Removes only the named saved pages of a site.
+    /// Removes only the named saved pages of a site (the read
+    /// pages of a novel, for example), catalogue included.
     static func removePages(itemID: UUID, pageURLs: [URL]) {
         lock.lock()
         defer { lock.unlock() }
@@ -250,11 +349,34 @@ enum PageArchiveStore {
                 try? FileManager.default.removeItem(at: metadataURL)
             }
         }
+        if canSyncCatalog {
+            CoreDatabase.removeSavedPageCatalog(
+                siteID: itemID,
+                normalizedURLs: pageURLs.map(normalizedPageKey))
+        }
     }
 
+    /// Removes a site's saved pages and their catalogue rows.
     static func remove(itemID: UUID) {
         lock.lock()
         defer { lock.unlock() }
+        removeFilesOnlyLocked(itemID: itemID)
+        if canSyncCatalog {
+            CoreDatabase.removeSavedPageCatalog(siteID: itemID)
+        }
+    }
+
+    /// Removes only the files. Used when the database layer has
+    /// already removed the site and its catalogue rows together
+    /// (finalising an expired deletion), so the catalogue must
+    /// not be touched again here.
+    static func removeFilesOnly(itemID: UUID) {
+        lock.lock()
+        defer { lock.unlock() }
+        removeFilesOnlyLocked(itemID: itemID)
+    }
+
+    private static func removeFilesOnlyLocked(itemID: UUID) {
         if let itemDir = itemDirectory(for: itemID) {
             try? FileManager.default.removeItem(at: itemDir)
         }
@@ -291,22 +413,29 @@ enum PageArchiveStore {
         lock.lock()
         defer { lock.unlock() }
         guard let directory = Self.directory else { return }
+        var removedFiles = false
         if keptItemIDs.isEmpty {
             try? FileManager.default.removeItem(at: directory)
-            return
-        }
-        guard let files = try? FileManager.default
+            removedFiles = true
+        } else if let files = try? FileManager.default
             .contentsOfDirectory(at: directory,
-                                 includingPropertiesForKeys: nil)
-        else { return }
-        for file in files {
-            let name = file.deletingPathExtension()
-                .lastPathComponent
-            if let id = UUID(uuidString: name),
-               keptItemIDs.contains(id) {
-                continue
+                                 includingPropertiesForKeys: nil) {
+            for file in files {
+                let name = file.deletingPathExtension()
+                    .lastPathComponent
+                if let id = UUID(uuidString: name),
+                   keptItemIDs.contains(id) {
+                    continue
+                }
+                try? FileManager.default.removeItem(at: file)
             }
-            try? FileManager.default.removeItem(at: file)
+            removedFiles = true
+        }
+        // Only sync the catalogue when the files were actually
+        // dealt with; a listing failure must not drop catalogue
+        // rows for files that are still there.
+        if removedFiles, canSyncCatalog {
+            CoreDatabase.removeSavedPageCatalog(except: keptItemIDs)
         }
     }
 
@@ -326,6 +455,15 @@ enum PageArchiveStore {
                 migrateLegacyLocked(itemID: id)
             } else {
                 try? FileManager.default.removeItem(at: file)
+            }
+        }
+        if canSyncCatalog {
+            CoreDatabase.removeSavedPageCatalog(except: validItemIDs)
+            // A legacy archive just moved into the page-unit
+            // layout joins the catalogue as well.
+            for entry in catalogEntriesFromFiles(
+                validSiteIDs: validItemIDs) {
+                CoreDatabase.upsertSavedPageCatalog(entry)
             }
         }
     }

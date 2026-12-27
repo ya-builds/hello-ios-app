@@ -4,15 +4,13 @@ import WidgetKit
 
 private enum PocketLinkIntentData {
     static var items: [LinkItem] {
-        guard let data = UserDefaults.standard.data(forKey: "pocketLink.items.v1"),
-              let decoded = try? JSONDecoder().decode([LinkItem].self, from: data) else {
-            return LinkStore.defaults
-        }
-        return decoded.filter { $0.isArchived != true }
+        let data = CoreDatabase.loadLinkData()
+        guard data.hasData else { return LinkStore.defaults }
+        return data.items.filter { $0.isArchived != true }
     }
 
     static var tags: [String] {
-        UserDefaults.standard.stringArray(forKey: "pocketLink.categories.v1") ?? []
+        CoreDatabase.loadLinkData().categories
     }
 
     /// Tags that count as today's targets, following the same badge
@@ -29,7 +27,7 @@ private enum PocketLinkIntentData {
            let data = raw.data(using: .utf8),
            let decoded = try? JSONDecoder().decode([String: DaySelection].self, from: data),
            !decoded.isEmpty {
-            let overrides = DayPeriodStore.load(defaults: defaults)
+            let overrides = CoreDatabase.loadDayPeriods()
             return Set(decoded.filter {
                 $0.value.matches(logicalToday, overrides: overrides)
             }.keys)

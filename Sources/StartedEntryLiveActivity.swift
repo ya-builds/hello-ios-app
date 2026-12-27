@@ -186,14 +186,7 @@ enum StartedEntryLiveActivityActionHandler {
         // Today's finished / target counts for the fixed-text
         // %6 / %7 values, from the same day-record calculation
         // as the screen and the widget snapshot.
-        let storedDayRecords: [String: DayRecord] = {
-            guard let data = UserDefaults.standard.data(
-                    forKey: "pocketLink.dayRecords.v1"),
-                  let decoded = try? JSONDecoder().decode(
-                    [String: DayRecord].self, from: data)
-            else { return [:] }
-            return decoded
-        }()
+        let storedDayRecords = CoreDatabase.loadDayRecords()
         let todayRecord = DayRecordRefresher.refreshed(
             existing: storedDayRecords,
             items: linkStore.items,

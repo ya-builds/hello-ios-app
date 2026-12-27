@@ -67,6 +67,7 @@ enum StartupGuard {
     enum Decision: Equatable {
         case normal
         case firstLaunch
+        case migrationRequired
         /// Human-readable problems, grouped by data unit.
         case contradiction([String])
 
@@ -130,9 +131,6 @@ enum StartupGuard {
     private static let seededKey = "pocketLink.seeded.v1"
     private static let protectedUnitsKey =
         "pocketLink.startupProtectedUnits"
-    /// Tag list used when no tag list has been saved yet. Includes
-    /// the task tag, which the site list's own defaults omit.
-    private static let initialTags = ["勉強", "ゲーム", "ナレッジ", "タスク"]
 
     // MARK: - Marker file
 
@@ -216,193 +214,125 @@ enum StartupGuard {
     }
 
     static func evaluateDetailed() -> Evaluation {
-        let defaults = UserDefaults.standard
-
-        let sitesLoad = load([LinkItem].self, key: Unit.sites.defaultsKey)
-        let tasksLoad = load(TaskSnapshot.self, key: Unit.tasks.defaultsKey)
-        let recordsLoad = load(
-            [String: DayRecord].self, key: Unit.records.defaultsKey)
-        let novelLoad = load(
-            [String: NovelProgress].self, key: Unit.novel.defaultsKey)
-        let pointsLoad = load(
-            PointsBackupState.self, key: Unit.points.defaultsKey)
-
-        var states: [Unit: UnitState] = [:]
-        states[.sites] = state(of: sitesLoad) { $0.count }
-        states[.tasks] = state(of: tasksLoad) { $0.recordCount }
-        states[.records] = state(of: recordsLoad) { $0.count }
-        states[.novel] = state(of: novelLoad) { $0.count }
-        // Points are a single record (balance, unlocks, theme);
-        // a decoded state is one record even at balance zero.
-        states[.points] = state(of: pointsLoad) { _ in 1 }
-
-        let unitStates = Dictionary(
-            uniqueKeysWithValues: states.map { ($0.key.rawValue, $0.value) })
         let marker = markerExists
-        let missingUnits = Unit.allCases.filter { states[$0] == .missing }
-        let unreadableUnits = Unit.allCases.filter {
-            states[$0] == .unreadable
-        }
-        let hasAnyRecords = states.values.contains(where: \.hasRecords)
-        let hasUnreadable = !unreadableUnits.isEmpty
-
-        // A genuine first launch: no marker, no primary records,
-        // and no trace of earlier use. Empty-but-saved units hold
-        // no records, so they do not rule this out on their own.
-        if !marker, !hasAnyRecords, !hasUnreadable,
-           !hasEvidenceOfEarlierUse(defaults: defaults) {
+        switch CoreDatabase.preparation() {
+        case .migrationRequired:
+            return Evaluation(
+                decision: .migrationRequired,
+                unitStates: [:],
+                protectedUnits: Set(Unit.allCases.map(\.rawValue)),
+                markerExists: marker)
+        case .anomaly(let messages, let protectAll):
+            // Only an untrustworthy database protects every
+            // unit. A missing marker / missing database is
+            // repaired by the user's choice on this screen,
+            // after which the readable data is used normally.
+            return Evaluation(
+                decision: .contradiction(messages),
+                unitStates: [:],
+                protectedUnits: protectAll
+                    ? Set(Unit.allCases.map(\.rawValue)) : [],
+                markerExists: marker)
+        case .newInstall:
+            if hasEvidenceOfEarlierUse(defaults: .standard) {
+                return Evaluation(
+                    decision: .contradiction([
+                        "主要データ：以前使っていた形跡があるのに、サイト・タスク・記録などのデータが見つかりません。"
+                    ]),
+                    unitStates: [:],
+                    protectedUnits: [],
+                    markerExists: marker)
+            }
             return Evaluation(
                 decision: .firstLaunch,
-                unitStates: unitStates,
+                unitStates: [:],
                 protectedUnits: [],
                 markerExists: marker)
+        case .ready:
+            break
         }
 
-        var messages: [String] = []
-
-        for unit in unreadableUnits {
-            messages.append("\(unit.label)：保存されているデータを読めませんでした。")
-        }
-
-        // Tag linkage: a tag used by a site or a task must exist
-        // in the tag list. Settings alone returning to the initial
-        // tags while records keep custom tags is exactly the
-        // "settings changed, data stayed" shape this check is for.
-        let storedCategories = defaults.stringArray(forKey: categoriesKey)
-        if defaults.object(forKey: categoriesKey) != nil,
-           storedCategories == nil {
-            messages.append("タグ一覧：保存されているタグ一覧を読めませんでした。")
-        }
-        let knownTags = Set(
-            (storedCategories?.isEmpty == false)
-                ? storedCategories! : initialTags)
-        if case .value(let items) = sitesLoad {
-            let unknown = unknownTags(
-                in: items.flatMap(\.tagNames), knownTags: knownTags)
-            if !unknown.isEmpty {
-                messages.append(
-                    "サイト：タグ一覧にないタグ（\(unknown.joined(separator: "、"))）が付いています。")
-            }
-        }
-        if case .value(let tasks) = tasksLoad {
-            let usedTags = tasks.definitions.map(\.tag)
-                + tasks.templates.map(\.tag)
-                + Array(tasks.tagKinds.keys)
-            let unknown = unknownTags(in: usedTags, knownTags: knownTags)
-            if !unknown.isEmpty {
-                messages.append(
-                    "タスク：タグ一覧にないタグ（\(unknown.joined(separator: "、"))）が付いています。")
-            }
-
-            let definitionIDs = Set(tasks.definitions.map(\.id))
-            let orphanOccurrences = tasks.occurrences.filter {
-                !definitionIDs.contains($0.definitionID)
-            }.count
-            if orphanOccurrences > 0 {
-                messages.append(
-                    "タスク：元のタスク定義がない回が\(orphanOccurrences)件あります。")
-            }
-
-            let photoNames = tasks.definitions.compactMap(\.photoFileName)
-                + tasks.templates.compactMap(\.photoFileName)
-            let missingPhotos = missingPhotoCount(
-                names: photoNames, directoryName: "TaskPhotos")
-            if missingPhotos > 0 {
-                messages.append(
-                    "タスク：写真の参照先ファイルが\(missingPhotos)件見つかりません。")
-            }
-        }
-        if case .value(let records) = recordsLoad {
-            let photoNames = records.values.compactMap(\.dailyPhotoFileName)
-            let missingPhotos = missingPhotoCount(
-                names: photoNames, directoryName: "DailyNotePhotos")
-            if missingPhotos > 0 {
-                messages.append(
-                    "記録：写真の参照先ファイルが\(missingPhotos)件見つかりません。")
-            }
-        }
-
-        // The marker proves the app ran before; most primary keys
-        // vanishing together after that is not a fresh start.
-        // One or two missing units are ordinary (a unit that was
-        // never saved), so they are not reported on their own.
-        if marker, missingUnits.count >= 3 {
-            let labels = missingUnits.map(\.label)
-                .joined(separator: "、")
-            messages.append(
-                "主要データ：以前使っていた形跡があるのに、\(labels)のデータがまとめて見つかりません。")
-        }
-
-        // No marker and no records, yet something shows the app
-        // was used before: that is a contradiction, not a first
-        // launch, so the initial data must not be seeded silently.
-        if !marker, !hasAnyRecords, !hasUnreadable,
-           hasEvidenceOfEarlierUse(defaults: defaults) {
-            messages.append(
-                "主要データ：以前使っていた形跡があるのに、サイト・タスク・記録などのデータが見つかりません。")
-        }
-
-        guard !messages.isEmpty else {
+        guard let snapshot = CoreDatabase.snapshotReadOnly() else {
             return Evaluation(
-                decision: .normal,
-                unitStates: unitStates,
+                decision: .contradiction([
+                    "データベース：保存されているデータを読めませんでした。"
+                ]),
+                unitStates: [:],
+                protectedUnits: Set(Unit.allCases.map(\.rawValue)),
+                markerExists: marker)
+        }
+        var messages: [String] = []
+        let definitionIDs = Set(
+            (snapshot.definitions + snapshot.deletedDefinitions)
+                .map(\.id))
+        let versionIDs = Set(snapshot.versions.map(\.id))
+        let orphanOccurrences = snapshot.occurrences.filter {
+            !definitionIDs.contains($0.definitionID)
+                || ($0.frozenVersionID != nil
+                    && !versionIDs.contains($0.frozenVersionID!))
+        }.count
+        if orphanOccurrences > 0 {
+            messages.append(
+                "タスク：元のタスク定義または固定した版がない回が\(orphanOccurrences)件あります。")
+        }
+        let taskPhotoNames = snapshot.definitions.compactMap(\.photoFileName)
+            + snapshot.deletedDefinitions.compactMap(\.photoFileName)
+            + snapshot.templates.compactMap(\.photoFileName)
+            + snapshot.versions.compactMap { $0.definition.photoFileName }
+            // Same reference rule as cleanup: a
+            // per-occurrence override counts only while set.
+            + snapshot.occurrences
+                .filter { $0.overridePhotoSet == true }
+                .compactMap(\.overridePhotoFileName)
+        let missingTaskPhotos = missingPhotoCount(
+            names: Array(Set(taskPhotoNames)),
+            directoryName: "TaskPhotos")
+        if missingTaskPhotos > 0 {
+            messages.append(
+                "タスク：写真の参照先ファイルが\(missingTaskPhotos)件見つかりません。")
+        }
+        let missingDailyPhotos = missingPhotoCount(
+            names: snapshot.dayRecords.values.compactMap(\.dailyPhotoFileName),
+            directoryName: "DailyNotePhotos")
+        if missingDailyPhotos > 0 {
+            messages.append(
+                "記録：写真の参照先ファイルが\(missingDailyPhotos)件見つかりません。")
+        }
+        let states: [String: UnitState] = [
+            Unit.sites.rawValue: snapshot.items.isEmpty
+                && snapshot.deletionPendingItems.isEmpty
+                ? .empty : .read(count: snapshot.items.count
+                    + snapshot.deletionPendingItems.count),
+            Unit.tasks.rawValue: snapshot.definitions.isEmpty
+                && snapshot.deletedDefinitions.isEmpty
+                && snapshot.occurrences.isEmpty
+                && snapshot.templates.isEmpty
+                ? .empty : .read(count: snapshot.definitions.count
+                    + snapshot.deletedDefinitions.count
+                    + snapshot.occurrences.count
+                    + snapshot.templates.count),
+            Unit.records.rawValue: snapshot.dayRecords.isEmpty
+                ? .empty : .read(count: snapshot.dayRecords.count),
+            Unit.novel.rawValue: snapshot.novel.progressByItem.isEmpty
+                ? .empty : .read(count: snapshot.novel.progressByItem.count),
+            Unit.points.rawValue: snapshot.points == nil
+                ? .missing : .read(count: 1)
+        ]
+        guard messages.isEmpty else {
+            // The database read fine, so nothing is protected:
+            // choosing 「このまま使う」 keeps using the readable
+            // data normally instead of freezing every store.
+            return Evaluation(
+                decision: .contradiction(messages),
+                unitStates: states,
                 protectedUnits: [],
                 markerExists: marker)
         }
-
-        let protected = Set(
-            (missingUnits + unreadableUnits).map(\.rawValue))
         return Evaluation(
-            decision: .contradiction(messages),
-            unitStates: unitStates,
-            protectedUnits: protected,
+            decision: .normal,
+            unitStates: states,
+            protectedUnits: [],
             markerExists: marker)
-    }
-
-    // MARK: - Loading helpers
-
-    private enum LoadResult<Value> {
-        case missing
-        case unreadable
-        case value(Value)
-    }
-
-    private static func load<Value: Decodable>(
-        _ type: Value.Type, key: String
-    ) -> LoadResult<Value> {
-        let defaults = UserDefaults.standard
-        guard defaults.object(forKey: key) != nil else { return .missing }
-        guard let data = defaults.data(forKey: key),
-              let decoded = try? JSONDecoder().decode(type, from: data)
-        else { return .unreadable }
-        return .value(decoded)
-    }
-
-    private static func state<Value>(
-        of load: LoadResult<Value>, count: (Value) -> Int
-    ) -> UnitState {
-        switch load {
-        case .missing: return .missing
-        case .unreadable: return .unreadable
-        case .value(let value):
-            let records = count(value)
-            return records > 0 ? .read(count: records) : .empty
-        }
-    }
-
-    private static func unknownTags(
-        in usedTags: [String], knownTags: Set<String>
-    ) -> [String] {
-        var unknown: [String] = []
-        for rawTag in usedTags {
-            let tag = rawTag.trimmingCharacters(in: .whitespacesAndNewlines)
-            // 「すべて」「なし」 are list filters, not stored tags.
-            guard !tag.isEmpty, tag != "すべて", tag != "なし",
-                  !knownTags.contains(tag),
-                  !unknown.contains(tag) else { continue }
-            unknown.append(tag)
-        }
-        return unknown
     }
 
     private static func missingPhotoCount(
@@ -472,17 +402,20 @@ enum StartupGuard {
 /// was found.
 struct StartupGuardView: View {
     let decision: StartupGuard.Decision
+    var errorMessage: String? = nil
     var onInitialData: () -> Void
     var onUseAsIs: () -> Void
     var onRestore: () -> Void
 
     init(
         decision: StartupGuard.Decision,
+        errorMessage: String? = nil,
         onInitialData: @escaping () -> Void,
         onUseAsIs: @escaping () -> Void,
         onRestore: @escaping () -> Void
     ) {
         self.decision = decision
+        self.errorMessage = errorMessage
         self.onInitialData = onInitialData
         self.onUseAsIs = onUseAsIs
         self.onRestore = onRestore
@@ -494,10 +427,17 @@ struct StartupGuardView: View {
                 switch decision {
                 case .firstLaunch:
                     firstLaunchContent
+                case .migrationRequired:
+                    migrationContent
                 case .contradiction(let messages):
                     contradictionContent(messages: messages)
                 case .normal:
                     normalContent
+                }
+                if let errorMessage {
+                    Text(errorMessage)
+                        .font(.footnote)
+                        .foregroundStyle(.red)
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -518,6 +458,14 @@ struct StartupGuardView: View {
                     .buttonStyle(.bordered)
             }
             .frame(maxWidth: .infinity)
+        }
+    }
+
+    private var migrationContent: some View {
+        VStack(alignment: .leading, spacing: 20) {
+            title("データを移行しています")
+            Text("終わるまでこの画面でお待ちください。")
+                .foregroundStyle(.secondary)
         }
     }
 

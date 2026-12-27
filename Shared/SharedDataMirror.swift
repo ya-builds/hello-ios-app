@@ -1,19 +1,12 @@
 import Foundation
 import UserNotifications
 
-/// Mirror of the data needed to rebuild badge/notifications, kept
-/// in the App Group shared area so the widget extension can see
-/// the same state as the app. The originals stay in the app's
-/// standard defaults untouched; this is a copy, refreshed whenever
-/// the app refreshes notifications (foreground, background home
-/// update, restore/reset through the same refresh path). Old
-/// backups restore into the standard defaults as before and are
-/// mirrored on the next refresh.
+/// Names of the old unused shared copies. They are kept only so
+/// migration can remove stale `mirror.*` values once; nothing
+/// writes them any more. Widget / Watch display copies and
+/// pending actions below are separate and remain in use.
 enum SharedDataMirror {
-    /// Standard-defaults keys copied into the shared suite:
-    /// sites, categories/tags, tasks, notification rules and
-    /// reminders, badge targeting and the day boundary.
-    static let mirroredKeys = [
+    static let legacyMirroredKeys = [
         "pocketLink.items.v1",
         "pocketLink.categories.v1",
         "pocketLink.tagDisplayOrder",
@@ -34,25 +27,9 @@ enum SharedDataMirror {
         "pocketLink.backupReminder.days",
         "pocketLink.backupReminder.hour",
         "pocketLink.backupReminder.minute",
-        "pocketLink.backupReminder.enabledAt"
+        "pocketLink.backupReminder.enabledAt",
+        "pocketLink.remainingNotifications.v1"
     ]
-
-    /// Notification-rule settings live under their own key in
-    /// NotificationFeature; mirror it too when present.
-    static let notificationSettingsKey = "pocketLink.remainingNotifications.v1"
-
-    static func mirrorFromStandardDefaults() {
-        guard let shared = PhoneWidgetAppGroup.defaults else { return }
-        let standard = UserDefaults.standard
-        for key in mirroredKeys + [notificationSettingsKey] {
-            if let value = standard.object(forKey: key) {
-                shared.set(value, forKey: "mirror." + key)
-            } else {
-                shared.removeObject(forKey: "mirror." + key)
-            }
-        }
-        shared.synchronize()
-    }
 }
 
 /// Immediate badge/notification reconciliation for actions taken

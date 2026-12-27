@@ -69,17 +69,19 @@ enum TagKind: String, Codable, CaseIterable, Equatable {
 /// originals in the photo library are never modified. Files live in
 /// the app container under Application Support/TaskPhotos and are
 /// named with a fresh UUID on every change, so a changed photo never
-/// shows a stale cached image. Files no definition references any
-/// more (photo removed or changed, task or tag deleted, backup
-/// replaced) are pruned by the store after each save.
+/// shows a stale cached image. Saving never deletes photo files:
+/// a photo can still be referenced by a deleted definition or a
+/// frozen definition version, and files nothing references any
+/// more are left for お掃除確認 (the undo-expiry prune in the store
+/// also keeps every referenced file, deleted and frozen included).
 enum TaskPhotoStore {
     private static let cache = NSCache<NSString, UIImage>()
     /// Files just written by the editor or an import, not yet
     /// referenced by a saved definition. Pruning skips these so a
     /// save that happens between writing the file and upserting the
     /// definition cannot delete the new photo. Protection is
-    /// in-memory only: an orphan left by a killed app is pruned on
-    /// the next launch.
+    /// in-memory only: an orphan left by a killed app is left for
+    /// お掃除確認, never deleted automatically.
     private static var protectedNames: Set<String> = []
     private static let protectedLock = NSLock()
 
@@ -135,7 +137,7 @@ enum TaskPhotoStore {
 
     /// Keeps photo files alive while an undo bar is showing, so a
     /// deleted task can be restored with its photo. Protection is
-    /// in-memory only; orphans are pruned on the next launch.
+    /// in-memory only; orphans are left for お掃除確認.
     static func protect(fileNames: Set<String>) {
         protectedLock.lock()
         protectedNames.formUnion(fileNames)
@@ -158,9 +160,10 @@ enum TaskPhotoStore {
         return image
     }
 
-    /// Deletes every stored photo file that no task definition
-    /// references, so removed photos and deleted tasks do not leave
-    /// files behind.
+    /// Deletes every stored photo file outside `referenced`.
+    /// Only called when an undo bar expires, with the full
+    /// reference set (active and deleted definitions, frozen
+    /// versions and templates); ordinary saves never prune.
     static func pruneUnreferenced(referenced: Set<String>) {
         protectedLock.lock()
         protectedNames.subtract(referenced)
@@ -773,6 +776,10 @@ struct TaskDefinition: Identifiable, Codable, Equatable {
     /// long-press menu. Optional so definitions saved before this
     /// existed (and old backups) decode as having none.
     var shortcutName: String?
+    /// Set when the definition itself was deleted. Its existing
+    /// occurrences stay, shown from the version frozen at that
+    /// moment; only new generation stops.
+    var deletedAt: Date? = nil
 
     init(id: UUID = UUID(),
          tag: String,
@@ -801,7 +808,8 @@ struct TaskDefinition: Identifiable, Codable, Equatable {
          deadlineHour: Int? = nil,
          deadlineMinute: Int? = nil,
          autoExpire: Bool? = nil,
-         shortcutName: String? = nil) {
+         shortcutName: String? = nil,
+         deletedAt: Date? = nil) {
         self.id = id
         self.tag = tag
         self.text = text
@@ -836,6 +844,7 @@ struct TaskDefinition: Identifiable, Codable, Equatable {
             .trimmingCharacters(in: .whitespacesAndNewlines)
         self.shortcutName = (trimmedShortcut?.isEmpty ?? true)
             ? nil : trimmedShortcut
+        self.deletedAt = deletedAt
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -845,7 +854,7 @@ struct TaskDefinition: Identifiable, Codable, Equatable {
         case estimateMinutes, lastActualSeconds, skipNextIfPendingExists
         case originDefinitionID, skippedScheduledDays, hasStartTime
         case deadlineKindRaw, deadlineHour, deadlineMinute, autoExpire
-        case photoFileName, shortcutName
+        case photoFileName, shortcutName, deletedAt
     }
 
     /// Tolerant decoding: a missing or mistyped field falls back to
@@ -930,6 +939,9 @@ struct TaskDefinition: Identifiable, Codable, Equatable {
             recordMissing: false)?
             .trimmingCharacters(in: .whitespacesAndNewlines)
         shortcutName = (trimmedShortcut?.isEmpty ?? true) ? nil : trimmedShortcut
+        deletedAt = container.tolerantOptional(
+            Date.self, forKey: .deletedAt,
+            label: "タスク定義の削除日時", recordMissing: false)
     }
 
     /// Existing definitions without the stored setting default to on.
@@ -1149,6 +1161,22 @@ struct TaskOccurrence: Identifiable, Codable, Equatable {
     /// shortcut this time), unlike a nil override, which
     /// follows the definition.
     var overrideShortcutName: String?
+    /// Immutable definition version used once this occurrence
+    /// has finished, or after its definition was deleted.
+    var frozenVersionID: UUID? = nil
+    /// True when the photo itself is overridden;
+    /// `overridePhotoFileName` nil then means no photo for
+    /// this occurrence. Set when a finished occurrence is
+    /// revived and its frozen photo differs from the latest
+    /// definition's, so reviving never changes the picture.
+    var overridePhotoSet: Bool?
+    var overridePhotoFileName: String?
+    /// True once this occurrence has finished and been
+    /// revived. Generation must not remove it for falling
+    /// outside an edited schedule, nor move a one-off's day
+    /// to the definition date: the user brought this exact
+    /// occurrence back.
+    var hasFinishedBefore: Bool?
 
     init(id: UUID = UUID(),
          definitionID: UUID,
@@ -1177,7 +1205,11 @@ struct TaskOccurrence: Identifiable, Codable, Equatable {
          actualCalendarDay: Date? = nil,
          finishedLogicalDay: Date? = nil,
          overrideMemo: String? = nil,
-         overrideShortcutName: String? = nil) {
+         overrideShortcutName: String? = nil,
+         frozenVersionID: UUID? = nil,
+         overridePhotoSet: Bool? = nil,
+         overridePhotoFileName: String? = nil,
+         hasFinishedBefore: Bool? = nil) {
         self.id = id
         self.definitionID = definitionID
         self.scheduledDay = Calendar.current.startOfDay(for: scheduledDay)
@@ -1215,6 +1247,10 @@ struct TaskOccurrence: Identifiable, Codable, Equatable {
         self.overrideMemo = overrideMemo
         self.overrideShortcutName = overrideShortcutName?
             .trimmingCharacters(in: .whitespacesAndNewlines)
+        self.frozenVersionID = frozenVersionID
+        self.overridePhotoSet = overridePhotoSet
+        self.overridePhotoFileName = overridePhotoFileName
+        self.hasFinishedBefore = hasFinishedBefore
     }
 
     /// Whether any per-occurrence override is stored.
@@ -1226,6 +1262,7 @@ struct TaskOccurrence: Identifiable, Codable, Equatable {
             || overrideDeadlineKindRaw != nil || overrideDeadlineHour != nil
             || overrideDeadlineMinute != nil || overrideAutoExpire != nil
             || overrideMemo != nil || overrideShortcutName != nil
+            || overridePhotoSet != nil
     }
 
     /// Drops every per-occurrence override, back to the definition.
@@ -1244,6 +1281,8 @@ struct TaskOccurrence: Identifiable, Codable, Equatable {
         overrideAutoExpire = nil
         overrideMemo = nil
         overrideShortcutName = nil
+        overridePhotoSet = nil
+        overridePhotoFileName = nil
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -1256,7 +1295,9 @@ struct TaskOccurrence: Identifiable, Codable, Equatable {
         case overrideDeadlineKindRaw, overrideDeadlineHour
         case overrideDeadlineMinute, overrideAutoExpire, isManuallyCreated
         case actualCalendarDay, finishedLogicalDay, overrideMemo
-        case overrideShortcutName
+        case overrideShortcutName, frozenVersionID
+        case overridePhotoSet, overridePhotoFileName
+        case hasFinishedBefore
     }
 
     /// Tolerant decoding, like the definition: a missing or
@@ -1351,6 +1392,19 @@ struct TaskOccurrence: Identifiable, Codable, Equatable {
             label: "タスク回の今回分のショートカット名",
             recordMissing: false)?
             .trimmingCharacters(in: .whitespacesAndNewlines)
+        frozenVersionID = container.tolerantOptional(
+            UUID.self, forKey: .frozenVersionID,
+            label: "タスク回の固定した定義の版", recordMissing: false)
+        overridePhotoSet = container.tolerantOptional(
+            Bool.self, forKey: .overridePhotoSet,
+            label: "タスク回の今回分の写真の上書き",
+            recordMissing: false)
+        overridePhotoFileName = container.tolerantOptional(
+            String.self, forKey: .overridePhotoFileName,
+            label: "タスク回の今回分の写真", recordMissing: false)
+        hasFinishedBefore = container.tolerantOptional(
+            Bool.self, forKey: .hasFinishedBefore,
+            label: "タスク回の復活済み", recordMissing: false)
     }
 
     /// When it was completed, skipped or expired, if it was.
@@ -1385,6 +1439,8 @@ struct EffectiveTaskValues: Equatable {
     var autoExpires: Bool
     /// Shortcut name / URL this occurrence runs, if any.
     var shortcutName: String?
+    /// Photo file this occurrence shows, if any.
+    var photoFileName: String?
 
     init(definition: TaskDefinition, occurrence: TaskOccurrence? = nil) {
         text = occurrence?.overrideText ?? definition.text
@@ -1431,6 +1487,12 @@ struct EffectiveTaskValues: Equatable {
                 ? nil : overrideShortcutName
         } else {
             shortcutName = definition.shortcutName
+        }
+        if occurrence?.overridePhotoSet == true {
+            // Nil here means no photo for this occurrence.
+            photoFileName = occurrence?.overridePhotoFileName
+        } else {
+            photoFileName = definition.photoFileName
         }
     }
 
@@ -1498,13 +1560,34 @@ typealias TaskOccurrenceEditValues = (
 
 struct TaskCardData: Identifiable, Equatable {
     var occurrence: TaskOccurrence
+    /// The definition this occurrence is shown with: the latest
+    /// definition while it is pending, or the frozen version's
+    /// definition once it has finished or its definition was
+    /// deleted. Callers never need to look the definition up
+    /// again (and must not: the active definition may differ
+    /// or no longer exist).
     var definition: TaskDefinition
+    /// True when `definition` is a frozen version, not the
+    /// latest definition. Editing such a card edits only this
+    /// occurrence's overrides; there is no repeat definition
+    /// behind it to edit or resume.
+    var usesFrozenDefinition: Bool = false
 
     var id: UUID { occurrence.id }
     var isPending: Bool { occurrence.status == .pending }
     var isCompleted: Bool { occurrence.status == .completed }
     var isSkipped: Bool { occurrence.status == .skipped }
     var isExpired: Bool { occurrence.status == .expired }
+
+    /// Whether 「繰り返し設定を編集」 can be offered for this
+    /// card: only a pending occurrence following the latest
+    /// repeat definition. A finished occurrence is edited
+    /// through its overrides only, and a deleted definition
+    /// has no repeat left to edit.
+    var canEditRepeatDefinition: Bool {
+        isPending && !usesFrozenDefinition
+            && definition.repeatKind != .once
+    }
 
     /// Definition values with this occurrence's overrides applied.
     var effective: EffectiveTaskValues {
@@ -1960,23 +2043,212 @@ struct TaskAddParameters {
 
 // MARK: - Store
 
+/// The part of a task backup that the older `TaskBackup`
+/// shape has no fields for: deleted definitions, the frozen
+/// definition versions finished / left-behind occurrences
+/// point at, and the photo data those definitions and
+/// versions reference (keyed by photo file name, so a file
+/// shared by several of them travels once). The backup
+/// format owner embeds this next to `TaskBackup`; importing
+/// it is `TaskStore.importBackup(_:archive:replace:)`.
+struct TaskDefinitionArchiveBackup: Codable, Equatable {
+    var deletedDefinitions: [TaskDefinition] = []
+    var versions: [TaskDefinitionVersion] = []
+    var photoDataByFileName: [String: Data]? = nil
+
+    init(deletedDefinitions: [TaskDefinition] = [],
+         versions: [TaskDefinitionVersion] = [],
+         photoDataByFileName: [String: Data]? = nil) {
+        self.deletedDefinitions = deletedDefinitions
+        self.versions = versions
+        self.photoDataByFileName = photoDataByFileName
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case deletedDefinitions, versions, photoDataByFileName
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        deletedDefinitions = container.tolerantArray(
+            TaskDefinition.self, forKey: .deletedDefinitions,
+            label: "削除したタスク定義")
+        versions = container.tolerantArray(
+            TaskDefinitionVersion.self, forKey: .versions,
+            label: "タスク定義の固定した版")
+        photoDataByFileName = container.tolerantOptionalDictionary(
+            Data.self, forKey: .photoDataByFileName,
+            label: "削除したタスク・固定した版の写真")
+    }
+}
+
 @MainActor
 final class TaskStore: ObservableObject {
-    /// Only task tags are stored; a missing tag is `.normal`.
+    /// Only current task tags are stored; a missing tag is
+    /// `.normal`. A deleted tag's row keeps its kind on the
+    /// database side, so recreating the same name revives
+    /// it as a task tag, and the tasks under it are never
+    /// deleted with the tag.
     @Published var tagKinds: [String: TagKind] = [:]
+    /// Definitions that still exist. Deleted definitions are
+    /// in `deletedDefinitions`, never mixed in here, so every
+    /// existing list, count and generation loop that reads
+    /// `definitions` keeps meaning "current tasks only".
     @Published var definitions: [TaskDefinition] = []
+    /// Definitions the user deleted. They generate nothing
+    /// new, but every occurrence they left behind (past,
+    /// today, pending and future) stays and is shown from
+    /// the version frozen at deletion time.
+    @Published var deletedDefinitions: [TaskDefinition] = []
     @Published var occurrences: [TaskOccurrence] = []
+    /// Frozen definition versions. A finished occurrence,
+    /// and every occurrence left behind by a deleted
+    /// definition, points at one of these. Versions nothing
+    /// points at any more are kept; removing them is an
+    /// explicit お掃除確認 choice, never automatic.
+    @Published var definitionVersions: [TaskDefinitionVersion] = []
     @Published var templates: [TaskTemplate] = []
     @Published var dayBoundaryMinutes: Int = 0
 
-    static let defaultsKey = "pocketLink.taskFeature.v1"
-
-    private struct State: Codable {
+    /// The whole task state in one value, so the instance
+    /// store and the nonisolated entrances (notification
+    /// actions, Shortcut / Siri adds) run exactly the same
+    /// load, repair, freeze and save code. Persistence is
+    /// SQLite through `CoreDatabase`; the old UserDefaults
+    /// JSON key is only read by the one-time migration on
+    /// the database side.
+    private struct State: Equatable {
         var tagKinds: [String: TagKind] = [:]
         var definitions: [TaskDefinition] = []
+        var deletedDefinitions: [TaskDefinition] = []
         var occurrences: [TaskOccurrence] = []
-        /// Optional so state saved before templates existed decodes.
-        var templates: [TaskTemplate]? = nil
+        var versions: [TaskDefinitionVersion] = []
+        var templates: [TaskTemplate] = []
+
+        init(tagKinds: [String: TagKind] = [:],
+             definitions: [TaskDefinition] = [],
+             deletedDefinitions: [TaskDefinition] = [],
+             occurrences: [TaskOccurrence] = [],
+             versions: [TaskDefinitionVersion] = [],
+             templates: [TaskTemplate] = []) {
+            self.tagKinds = tagKinds
+            self.definitions = definitions
+            self.deletedDefinitions = deletedDefinitions
+            self.occurrences = occurrences
+            self.versions = versions
+            self.templates = templates
+        }
+
+        init(_ data: CoreTaskData) {
+            tagKinds = data.tagKinds
+            definitions = data.definitions
+            deletedDefinitions = data.deletedDefinitions
+            occurrences = data.occurrences
+            versions = data.versions
+            templates = data.templates
+        }
+
+        var coreData: CoreTaskData {
+            CoreTaskData(
+                tagKinds: tagKinds,
+                definitions: definitions,
+                deletedDefinitions: deletedDefinitions,
+                occurrences: occurrences,
+                templates: templates,
+                versions: versions)
+        }
+
+        /// Every definition that exists, deleted included.
+        var allDefinitions: [TaskDefinition] {
+            definitions + deletedDefinitions
+        }
+
+        func definition(id: UUID) -> TaskDefinition? {
+            definitions.first { $0.id == id }
+                ?? deletedDefinitions.first { $0.id == id }
+        }
+
+        func isDeletedDefinition(id: UUID) -> Bool {
+            !definitions.contains { $0.id == id }
+                && deletedDefinitions.contains { $0.id == id }
+        }
+
+        /// The definition an occurrence is shown and judged
+        /// with: its frozen version when it has one (finished,
+        /// or left behind by a deleted definition, or revived
+        /// from one as a one-off), otherwise the latest
+        /// definition. Nil only when neither exists, which
+        /// the load/save repair prevents for stored data.
+        func displayDefinition(
+            for occurrence: TaskOccurrence
+        ) -> TaskDefinition? {
+            var result: TaskDefinition?
+            if let versionID = occurrence.frozenVersionID,
+               let version = versions.first(where: {
+                   $0.id == versionID
+               }) {
+                result = version.definition
+            } else {
+                result = definition(id: occurrence.definitionID)
+            }
+            if occurrence.overridePhotoSet == true {
+                result?.photoFileName =
+                    occurrence.overridePhotoFileName
+            }
+            return result
+        }
+
+        func usesFrozenDefinition(
+            _ occurrence: TaskOccurrence
+        ) -> Bool {
+            guard let versionID = occurrence.frozenVersionID
+            else { return false }
+            return versions.contains { $0.id == versionID }
+        }
+
+        /// Display definition for every occurrence, keyed by
+        /// occurrence ID, built with dictionaries so callers
+        /// that judge many occurrences (notifications,
+        /// widget / Watch snapshots, records) do not each
+        /// scan the versions.
+        func displayDefinitionsByOccurrenceID()
+            -> [UUID: TaskDefinition] {
+            let versionsByID = Dictionary(
+                versions.map { ($0.id, $0) },
+                uniquingKeysWith: { first, _ in first })
+            let definitionsByID = Dictionary(
+                allDefinitions.map { ($0.id, $0) },
+                uniquingKeysWith: { first, _ in first })
+            var result: [UUID: TaskDefinition] = [:]
+            for occurrence in occurrences {
+                var definition: TaskDefinition?
+                if let versionID = occurrence.frozenVersionID,
+                   let version = versionsByID[versionID] {
+                    definition = version.definition
+                } else {
+                    definition = definitionsByID[
+                        occurrence.definitionID]
+                }
+                if occurrence.overridePhotoSet == true {
+                    definition?.photoFileName =
+                        occurrence.overridePhotoFileName
+                }
+                if let definition {
+                    result[occurrence.id] = definition
+                }
+            }
+            return result
+        }
+
+        func card(for occurrence: TaskOccurrence) -> TaskCardData? {
+            guard let definition = displayDefinition(
+                for: occurrence) else { return nil }
+            return TaskCardData(
+                occurrence: occurrence,
+                definition: definition,
+                usesFrozenDefinition: usesFrozenDefinition(
+                    occurrence))
+        }
     }
 
     /// `generateOnInit: false` is for the background day-rollover
@@ -1984,9 +2256,9 @@ final class TaskStore: ObservableObject {
     /// record, then generate), where generating in init would run
     /// expiry/generation before the pending actions are applied.
     init(generateOnInit: Bool = true) {
-        loadFromDefaults()
-        // No photo pruning at launch: orphaned photos are left
-        // for お掃除確認. Pruning still runs as part of save().
+        loadFromDatabase()
+        // No photo pruning at launch or on save: orphaned
+        // photos are left for お掃除確認.
         if generateOnInit, !StartupGuard.isProtected("tasks") {
             generateOccurrences()
         }
@@ -1997,8 +2269,9 @@ final class TaskStore: ObservableObject {
     /// action on a future entry whose occurrence has not been
     /// generated). A manually created occurrence for the same
     /// day is a separate task and is never returned here.
-    /// Returns nil when the definition is gone or that day was
-    /// deleted.
+    /// Returns nil when the definition is gone or deleted, or
+    /// that day was deleted: a deleted definition generates
+    /// nothing new, not even through a widget action.
     func ensureOccurrence(definitionID: UUID, scheduledDay: Date) -> UUID? {
         let day = Calendar.current.startOfDay(for: scheduledDay)
         if let existing = occurrences.first(where: {
@@ -2019,70 +2292,319 @@ final class TaskStore: ObservableObject {
 
     var dayBoundary: DayBoundary { DayBoundary(minutes: dayBoundaryMinutes) }
 
-    // MARK: Persistence
+    /// The current state as one value, for the shared
+    /// state-based helpers below.
+    private var currentState: State {
+        State(tagKinds: tagKinds, definitions: definitions,
+              deletedDefinitions: deletedDefinitions,
+              occurrences: occurrences,
+              versions: definitionVersions,
+              templates: templates)
+    }
 
-    private func loadFromDefaults() {
-        dayBoundaryMinutes = DayBoundary.currentMinutes
-        let state = Self.loadState()
+    /// Adopts a state produced by a shared helper. Only the
+    /// fields that helper can change are written back by the
+    /// caller; this adopts all of them, which is the same
+    /// state the helper started from plus its change.
+    private func adopt(_ state: State) {
         tagKinds = state.tagKinds
         definitions = state.definitions
+        deletedDefinitions = state.deletedDefinitions
         occurrences = state.occurrences
-        templates = state.templates ?? []
+        definitionVersions = state.versions
+        templates = state.templates
     }
 
+    /// The definition an occurrence is shown with, for
+    /// entrances outside this file (notifications, widget and
+    /// Watch snapshots, records) that currently look the
+    /// definition up in `definitions` only: a finished
+    /// occurrence follows its frozen version and an
+    /// occurrence left behind by a deleted definition is
+    /// still found. Generation-style loops must keep using
+    /// `definitions` (active only) so a deleted definition
+    /// never schedules anything new.
+    func displayDefinition(
+        for occurrence: TaskOccurrence
+    ) -> TaskDefinition? {
+        currentState.displayDefinition(for: occurrence)
+    }
+
+    /// The card for one occurrence, shown with its frozen
+    /// version when it has one.
+    func card(for occurrence: TaskOccurrence) -> TaskCardData? {
+        currentState.card(for: occurrence)
+    }
+
+    /// Display definition for every occurrence, keyed by
+    /// occurrence ID. For entrances that judge occurrences
+    /// in bulk; generation-style loops must keep using
+    /// `definitions` (active only).
+    func displayDefinitionsByOccurrenceID()
+        -> [UUID: TaskDefinition] {
+        currentState.displayDefinitionsByOccurrenceID()
+    }
+
+    /// Active and deleted definitions together, for origin
+    /// lookups (a pending occurrence left behind by a
+    /// deleted definition still belongs to its repeat).
+    /// Never use this for generation or scheduling.
+    var definitionsIncludingDeleted: [TaskDefinition] {
+        definitions + deletedDefinitions
+    }
+
+    // MARK: Persistence
+
+    private func loadFromDatabase() {
+        dayBoundaryMinutes = DayBoundary.currentMinutes
+        adopt(Self.loadState())
+    }
+
+    /// Saves the whole state, deleted definitions and frozen
+    /// versions included, so an ordinary save can never drop
+    /// them. Photo files are not pruned here.
     private func save() {
-        Self.saveState(State(tagKinds: tagKinds, definitions: definitions,
-                             occurrences: occurrences, templates: templates))
-        prunePhotoFiles()
+        let repaired = Self.repairedState(currentState)
+        if repaired != currentState {
+            adopt(repaired)
+        }
+        Self.saveState(repaired)
     }
 
-    /// Removes photo files no definition or template references any
-    /// more (photo changed or removed, task or tag deleted, backup
-    /// replaced).
-    private func prunePhotoFiles() {
+    /// Photo files referenced by anything that must keep
+    /// showing its photo: active and deleted definitions,
+    /// frozen versions and templates.
+    private var referencedPhotoFileNames: Set<String> {
+        Set(definitions.compactMap(\.photoFileName))
+            .union(deletedDefinitions.compactMap(\.photoFileName))
+            .union(definitionVersions.compactMap {
+                $0.definition.photoFileName
+            })
+            .union(occurrences.compactMap(
+                \.overridePhotoFileName))
+            .union(templates.compactMap(\.photoFileName))
+    }
+
+    /// Prunes photo files that are no longer referenced (used when
+    /// an undo bar expires after a deletion). Referenced files,
+    /// deleted-definition and frozen-version photos included,
+    /// are always kept.
+    func prunePhotoFilesNow() {
         TaskPhotoStore.pruneUnreferenced(
-            referenced: Set(definitions.compactMap(\.photoFileName))
-                .union(templates.compactMap(\.photoFileName))
-        )
+            referenced: referencedPhotoFileNames)
     }
 
     private nonisolated static func loadState() -> State {
-        guard let data = UserDefaults.standard.data(forKey: defaultsKey),
-              let state = try? JSONDecoder().decode(State.self, from: data) else {
-            return State()
+        repairedState(State(CoreDatabase.loadTaskData()))
+    }
+
+    private nonisolated static func saveState(_ state: State) {
+        CoreDatabase.saveTaskData(
+            repairedState(state).coreData)
+    }
+
+    /// Makes a state safe to store and to show, without
+    /// dropping anything:
+    ///
+    /// - active and deleted definitions are disjoint (an ID
+    ///   in both is the undo-restore shape; the active copy
+    ///   wins and the stale deleted copy goes);
+    /// - an occurrence whose definition row is missing
+    ///   entirely (a broken import) gets that definition
+    ///   back as a deleted definition, rebuilt from its
+    ///   frozen version when there is one, so the occurrence
+    ///   itself is never deleted to satisfy the database;
+    /// - a finished occurrence, and a pending occurrence of
+    ///   a deleted definition, without a frozen version is
+    ///   frozen from the definition as it stands (the shape
+    ///   older data and older backups arrive in);
+    /// - a frozen version ID that points nowhere is frozen
+    ///   again from the definition instead of failing the
+    ///   whole save.
+    ///
+    /// Unused versions are kept as they are.
+    private nonisolated static func repairedState(
+        _ input: State
+    ) -> State {
+        var state = input
+
+        var seenDefinitionIDs: Set<UUID> = []
+        state.definitions = state.definitions.filter {
+            seenDefinitionIDs.insert($0.id).inserted
+        }
+        for index in state.definitions.indices {
+            state.definitions[index].deletedAt = nil
+        }
+        let activeIDs = Set(state.definitions.map(\.id))
+        var seenDeletedIDs: Set<UUID> = []
+        state.deletedDefinitions = state.deletedDefinitions.filter {
+            !activeIDs.contains($0.id)
+                && seenDeletedIDs.insert($0.id).inserted
+        }
+        for index in state.deletedDefinitions.indices
+        where state.deletedDefinitions[index].deletedAt == nil {
+            state.deletedDefinitions[index].deletedAt = Date()
+        }
+
+        var seenVersionIDs: Set<UUID> = []
+        state.versions = state.versions.filter {
+            seenVersionIDs.insert($0.id).inserted
+        }
+        for index in state.versions.indices {
+            // The frozen tag name is the snapshot; the
+            // definition inside the version shows that name
+            // even if a later rename touched the copy, and
+            // deletion time is state, not version content.
+            state.versions[index].definition.tag =
+                state.versions[index].tagName
+            state.versions[index].definition.id =
+                state.versions[index].definitionID
+            state.versions[index].definition.deletedAt = nil
+        }
+
+        // Rebuild a missing definition row as deleted, from
+        // the frozen version that still carries its content
+        // when there is one.
+        let knownIDs = Set(state.allDefinitions.map(\.id))
+        var rebuiltIDs: Set<UUID> = []
+        for occurrence in state.occurrences
+        where !knownIDs.contains(occurrence.definitionID)
+            && rebuiltIDs.insert(occurrence.definitionID).inserted {
+            if let version = state.versions.first(where: {
+                $0.definitionID == occurrence.definitionID
+            }) {
+                var definition = version.definition
+                definition.deletedAt = Date()
+                state.deletedDefinitions.append(definition)
+            } else {
+                state.deletedDefinitions.append(TaskDefinition(
+                    id: occurrence.definitionID,
+                    tag: occurrence.overrideTag ?? "",
+                    text: occurrence.overrideText ?? "",
+                    repeatKind: .once,
+                    startDay: occurrence.scheduledDay,
+                    isEnabled: false,
+                    createdAt: occurrence.scheduledDay,
+                    deletedAt: Date()))
+            }
+        }
+
+        let versionIDs = Set(state.versions.map(\.id))
+        for index in state.occurrences.indices {
+            let occurrence = state.occurrences[index]
+            let frozenIsValid = occurrence.frozenVersionID.map {
+                versionIDs.contains($0)
+            } ?? false
+            let needsFreeze = !frozenIsValid
+                && (occurrence.status != .pending
+                    || state.isDeletedDefinition(
+                        id: occurrence.definitionID))
+            if needsFreeze,
+               let definition = state.definition(
+                   id: occurrence.definitionID) {
+                state.occurrences[index].frozenVersionID =
+                    freezeVersionID(for: definition, in: &state)
+            } else if occurrence.frozenVersionID != nil,
+                      !frozenIsValid {
+                // A pending occurrence of a live definition
+                // follows the latest definition; a dangling
+                // version ID must not fail the save.
+                state.occurrences[index].frozenVersionID = nil
+            }
         }
         return state
     }
 
-    private nonisolated static func saveState(_ state: State) {
-        guard let data = try? JSONEncoder().encode(state) else { return }
-        UserDefaults.standard.set(data, forKey: defaultsKey)
+    /// The version ID for `definition` as it stands now,
+    /// reusing an identical existing version (same definition,
+    /// every field including the repeat conditions and the
+    /// tag name; only deletion time is not content) instead
+    /// of storing the same snapshot twice.
+    @discardableResult
+    private nonisolated static func freezeVersionID(
+        for definition: TaskDefinition,
+        in state: inout State
+    ) -> UUID {
+        var content = definition
+        content.deletedAt = nil
+        if let existing = state.versions.first(where: {
+            $0.definitionID == content.id
+                && $0.tagName == content.tag
+                && $0.definition == content
+        }) {
+            return existing.id
+        }
+        let version = TaskDefinitionVersion(definition: content)
+        state.versions.append(version)
+        return version.id
     }
 
-    /// Re-reads UserDefaults (e.g. after a notification action changed an
-    /// occurrence while the app was in the background), then generates any
-    /// occurrences that have become due.
+    /// Freezes one occurrence at the definition it is
+    /// currently shown with, when it ends. An occurrence
+    /// already frozen (left behind by a deleted definition,
+    /// or revived from one) keeps its version: ending it
+    /// again must not move it to a newer definition.
+    private nonisolated static func freezeOccurrence(
+        at index: Int, in state: inout State
+    ) {
+        guard state.occurrences[index].frozenVersionID == nil,
+              let definition = state.definition(
+                  id: state.occurrences[index].definitionID)
+        else { return }
+        state.occurrences[index].frozenVersionID =
+            freezeVersionID(for: definition, in: &state)
+    }
+
+    /// Re-reads the database (e.g. after a notification action
+    /// changed an occurrence while the app was in the
+    /// background), then generates any occurrences that have
+    /// become due. The name is kept for existing callers.
     func reloadFromDefaults() {
-        loadFromDefaults()
+        loadFromDatabase()
         generateOccurrences()
     }
 
     /// Restores a snapshot taken before an undoable action.
+    /// The snapshot shape predates deleted definitions and
+    /// frozen versions, so those are reconciled instead of
+    /// dropped: a definition the snapshot has as active is
+    /// active again (undoing its deletion), occurrences in
+    /// the snapshot keep pointing at versions that are all
+    /// still here, and versions the undone action created
+    /// stay as unused versions (never auto-deleted).
     func restoreSnapshot(tagKinds: [String: TagKind],
                          definitions: [TaskDefinition],
                          occurrences: [TaskOccurrence],
                          templates: [TaskTemplate]) {
-        self.tagKinds = tagKinds
-        self.definitions = definitions
-        self.occurrences = occurrences
-        self.templates = templates
+        let restoredIDs = Set(definitions.map(\.id))
+        adopt(State(
+            tagKinds: tagKinds,
+            definitions: definitions,
+            deletedDefinitions: deletedDefinitions.filter {
+                !restoredIDs.contains($0.id)
+            },
+            occurrences: occurrences,
+            versions: definitionVersions,
+            templates: templates))
         save()
     }
 
-    /// Prunes photo files that are no longer referenced (used when
-    /// an undo bar expires after a deletion).
-    func prunePhotoFilesNow() {
-        prunePhotoFiles()
+    /// Full snapshot restore including deleted definitions
+    /// and frozen versions, for callers that capture them.
+    func restoreSnapshot(tagKinds: [String: TagKind],
+                         definitions: [TaskDefinition],
+                         deletedDefinitions: [TaskDefinition],
+                         occurrences: [TaskOccurrence],
+                         definitionVersions: [TaskDefinitionVersion],
+                         templates: [TaskTemplate]) {
+        adopt(State(
+            tagKinds: tagKinds,
+            definitions: definitions,
+            deletedDefinitions: deletedDefinitions,
+            occurrences: occurrences,
+            versions: definitionVersions,
+            templates: templates))
+        save()
     }
 
     func setDayBoundaryMinutes(_ minutes: Int) {
@@ -2093,6 +2615,8 @@ final class TaskStore: ObservableObject {
 
     /// Applies a notification action directly to the stored state, without
     /// needing a live store. `action` is "start", "pause", "complete" or "skip".
+    /// Ending an occurrence freezes its definition version here
+    /// exactly as the in-app actions do, through the same state.
     nonisolated static func applyNotificationAction(occurrenceID: UUID, action: String, at date: Date = Date()) -> Bool {
         var state = loadState()
         guard let index = state.occurrences.firstIndex(where: { $0.id == occurrenceID }),
@@ -2123,15 +2647,17 @@ final class TaskStore: ObservableObject {
                     state.definitions[definitionIndex].lastActualSeconds = actual
                 }
             }
+            // Freeze before the status flips, at the
+            // definition this occurrence is shown with now.
+            freezeOccurrence(at: index, in: &state)
             state.occurrences[index].status = .completed
             state.occurrences[index].completedAt = date
             state.occurrences[index].finishedLogicalDay =
                 DayBoundary.current.logicalDate(for: date)
             state.occurrences[index].skippedAt = nil
             state.occurrences[index].startedAt = nil
-            if let definition = state.definitions.first(where: {
-                $0.id == state.occurrences[index].definitionID
-            }) {
+            if let definition = state.displayDefinition(
+                for: state.occurrences[index]) {
                 DoneHistoryStore.record(
                     kind: .task, sourceID: occurrenceID,
                     name: EffectiveTaskValues(
@@ -2141,6 +2667,7 @@ final class TaskStore: ObservableObject {
             }
         case "skip", "skipped":
             guard state.occurrences[index].status == .pending else { return false }
+            freezeOccurrence(at: index, in: &state)
             state.occurrences[index].status = .skipped
             state.occurrences[index].skippedAt = date
             state.occurrences[index].finishedLogicalDay =
@@ -2164,8 +2691,9 @@ final class TaskStore: ObservableObject {
     /// tag kinds. Used to resolve a parameter-specified tag and to
     /// pick the first task tag when none is specified.
     private nonisolated static func storedTaskTags(state: State? = nil) -> [String] {
-        let categories = UserDefaults.standard
-            .stringArray(forKey: "pocketLink.categories.v1") ?? []
+        // Categories live in SQLite now; the link data is the
+        // same list the screens show, deleted tags excluded.
+        let categories = CoreDatabase.loadLinkData().categories
         let kinds = (state ?? loadState()).tagKinds
         return categories.filter { kinds[$0] == .task }
     }
@@ -2213,7 +2741,9 @@ final class TaskStore: ObservableObject {
     func exportBackup() -> TaskBackup {
         // Photo files themselves are not in the definition, so the
         // compressed image data travels with the backup keyed by
-        // definition ID.
+        // definition ID. Deleted definitions and frozen
+        // versions travel in `exportDefinitionArchiveBackup()`,
+        // which the backup format embeds next to this.
         var photoData: [String: Data] = [:]
         for definition in definitions {
             if let data = TaskPhotoStore.loadData(fileName: definition.photoFileName) {
@@ -2233,8 +2763,37 @@ final class TaskStore: ObservableObject {
             dayBoundaryMinutes: dayBoundaryMinutes,
             photoDataByDefinitionID: photoData.isEmpty ? nil : photoData,
             templates: templates.isEmpty ? nil : templates,
-            templatePhotoDataByTemplateID: templatePhotoData.isEmpty ? nil : templatePhotoData
+            templatePhotoDataByTemplateID: templatePhotoData.isEmpty ? nil : templatePhotoData,
+            definitionArchive: exportDefinitionArchiveBackup()
         )
+    }
+
+    /// Deleted definitions, frozen versions and the photo
+    /// data they reference, for the backup format to embed
+    /// next to `exportBackup()`. Without this, a restore
+    /// would lose every past occurrence's frozen definition
+    /// and every occurrence a deleted definition left behind.
+    func exportDefinitionArchiveBackup()
+        -> TaskDefinitionArchiveBackup {
+        var photoData: [String: Data] = [:]
+        let fileNames = Set(
+            deletedDefinitions.compactMap(\.photoFileName))
+            .union(definitionVersions.compactMap {
+                $0.definition.photoFileName
+            })
+            .union(occurrences.compactMap(
+                \.overridePhotoFileName))
+        for fileName in fileNames {
+            if let data = TaskPhotoStore.loadData(
+                fileName: fileName) {
+                photoData[fileName] = data
+            }
+        }
+        return TaskDefinitionArchiveBackup(
+            deletedDefinitions: deletedDefinitions,
+            versions: definitionVersions,
+            photoDataByFileName: photoData.isEmpty
+                ? nil : photoData)
     }
 
     /// Writes an imported photo to a fresh file and returns its name.
@@ -2261,16 +2820,104 @@ final class TaskStore: ObservableObject {
     /// same tag and text already exist), with fresh IDs so occurrences
     /// stay attached to the imported copy. In replace mode the imported
     /// state, including tag kinds and the day boundary, replaces the
-    /// current one.
-    func importBackup(_ backup: TaskBackup, replace: Bool) {
+    /// current one. Returns the definition ID map used (identity
+    /// in replace mode).
+    ///
+    /// `archive` carries the deleted definitions and frozen
+    /// versions from the same backup and must be passed in the
+    /// same call: importing the occurrences first and the
+    /// archive afterwards would leave their frozen version IDs
+    /// dangling in between. A nil archive is an older backup:
+    /// replace mode then has no deleted definitions or
+    /// versions (finished occurrences freeze from their
+    /// definition on save, as they did before versions
+    /// existed), and add mode keeps the current ones.
+    @discardableResult
+    func importBackup(_ backup: TaskBackup,
+                      archive: TaskDefinitionArchiveBackup?,
+                      replace: Bool) -> [UUID: UUID] {
+        // The archive embedded in the backup itself is used
+        // when the caller did not pass one separately.
+        let archive = archive ?? backup.definitionArchive
+        // A definition carrying a deletion time is a deleted
+        // definition wherever the backup put it.
+        let activeImported = backup.definitions.filter {
+            $0.deletedAt == nil
+        }
+        let deletedImported = backup.definitions.filter {
+            $0.deletedAt != nil
+        } + (archive?.deletedDefinitions ?? [])
+        let versionsImported = archive?.versions ?? []
+
+        // Archive photos are keyed by file name; each file is
+        // written once under a fresh name, however many
+        // deleted definitions / versions share it.
+        var archivePhotoNames: [String: String] = [:]
+        func archivePhotoName(
+            for fileName: String?
+        ) -> String? {
+            guard let fileName,
+                  let data = archive?.photoDataByFileName?[
+                      fileName]
+            else { return nil }
+            if let existing = archivePhotoNames[fileName] {
+                return existing
+            }
+            guard let saved = TaskPhotoStore.save(data: data)
+            else { return nil }
+            archivePhotoNames[fileName] = saved
+            return saved
+        }
+
+        var definitionIDMap: [UUID: UUID] = [:]
+        var versionIDMap: [UUID: UUID] = [:]
+        // Ordinary saves preserve deleted definitions and
+        // versions they do not mention, so a replace import
+        // removes the ones the backup does not carry
+        // explicitly below; otherwise they would come back
+        // on the next load.
+        let existingTaskData = replace
+            ? CoreDatabase.loadTaskData() : CoreTaskData()
+        let existingDeletedIDs = Set(
+            existingTaskData.deletedDefinitions.map(\.id))
+        let existingVersionIDs = Set(
+            existingTaskData.versions.map(\.id))
         if replace {
+            for definition in activeImported + deletedImported {
+                definitionIDMap[definition.id] = definition.id
+            }
+            for version in versionsImported {
+                versionIDMap[version.id] = version.id
+            }
             tagKinds = backup.tagKinds
-            definitions = backup.definitions.map { definition in
+            definitions = activeImported.map { definition in
                 var copy = definition
                 copy.photoFileName = importedPhotoFileName(for: definition, in: backup)
                 return copy
             }
-            occurrences = backup.occurrences
+            deletedDefinitions = deletedImported.map { definition in
+                var copy = definition
+                copy.photoFileName = archivePhotoName(
+                    for: definition.photoFileName)
+                    ?? importedPhotoFileName(
+                        for: definition, in: backup)
+                return copy
+            }
+            definitionVersions = versionsImported.map { version in
+                var copy = version
+                copy.definition.photoFileName = archivePhotoName(
+                    for: version.definition.photoFileName)
+                return copy
+            }
+            occurrences = backup.occurrences.map { occurrence in
+                var copy = occurrence
+                if copy.overridePhotoSet == true {
+                    copy.overridePhotoFileName =
+                        archivePhotoName(
+                            for: copy.overridePhotoFileName)
+                }
+                return copy
+            }
             // Old backups carry no templates, so a replace import of
             // one leaves no templates, like its definitions.
             templates = (backup.templates ?? []).map { template in
@@ -2281,32 +2928,80 @@ final class TaskStore: ObservableObject {
             for template in templates where !template.tag.isEmpty {
                 tagKinds[template.tag] = .task
             }
+            for definition in deletedDefinitions
+            where !definition.tag.isEmpty {
+                tagKinds[definition.tag] = .task
+            }
             dayBoundaryMinutes = DayBoundary.normalised(backup.dayBoundaryMinutes)
             UserDefaults.standard.set(dayBoundaryMinutes, forKey: DayBoundary.defaultsKey)
         } else {
-            var definitionIDMap: [UUID: UUID] = [:]
-            for definition in backup.definitions {
-                var copy = definition
-                copy.id = UUID()
-                definitionIDMap[definition.id] = copy.id
+            for definition in activeImported + deletedImported {
+                definitionIDMap[definition.id] = UUID()
             }
-            for definition in backup.definitions {
+            for version in versionsImported {
+                versionIDMap[version.id] = UUID()
+            }
+            func remapped(
+                _ definition: TaskDefinition
+            ) -> TaskDefinition {
                 var copy = definition
-                copy.id = definitionIDMap[definition.id] ?? UUID()
-                copy.originDefinitionID = definition.originDefinitionID.map {
-                    definitionIDMap[$0] ?? $0
-                }
+                copy.id = definitionIDMap[definition.id]
+                    ?? UUID()
+                copy.originDefinitionID =
+                    definition.originDefinitionID.map {
+                        definitionIDMap[$0] ?? $0
+                    }
+                return copy
+            }
+            for definition in activeImported {
+                var copy = remapped(definition)
                 copy.photoFileName = importedPhotoFileName(for: definition, in: backup)
                 definitions.append(copy)
                 if !copy.tag.isEmpty {
                     tagKinds[copy.tag] = .task
                 }
             }
+            for definition in deletedImported {
+                var copy = remapped(definition)
+                copy.photoFileName = archivePhotoName(
+                    for: definition.photoFileName)
+                    ?? importedPhotoFileName(
+                        for: definition, in: backup)
+                deletedDefinitions.append(copy)
+                if !copy.tag.isEmpty {
+                    tagKinds[copy.tag] = .task
+                }
+            }
+            for version in versionsImported {
+                var copy = version
+                copy.id = versionIDMap[version.id] ?? UUID()
+                copy.definitionID = definitionIDMap[
+                    version.definitionID] ?? version.definitionID
+                copy.definition = remapped(version.definition)
+                copy.definition.id = copy.definitionID
+                copy.definition.deletedAt = nil
+                copy.definition.photoFileName =
+                    archivePhotoName(
+                        for: version.definition.photoFileName)
+                definitionVersions.append(copy)
+            }
             for occurrence in backup.occurrences {
                 guard let definitionID = definitionIDMap[occurrence.definitionID] else { continue }
                 var copy = occurrence
                 copy.id = UUID()
                 copy.definitionID = definitionID
+                // A frozen version from the same backup
+                // follows its remapped copy; one the backup
+                // does not carry is left for the save repair
+                // to freeze from the imported definition.
+                if let frozen = occurrence.frozenVersionID {
+                    copy.frozenVersionID = versionIDMap[frozen]
+                }
+                if copy.overridePhotoSet == true {
+                    copy.overridePhotoFileName =
+                        archivePhotoName(
+                            for: copy.overridePhotoFileName)
+                }
                 occurrences.append(copy)
             }
             for (tag, kind) in backup.tagKinds where kind == .task {
@@ -2323,7 +3018,34 @@ final class TaskStore: ObservableObject {
             }
         }
         save()
+        if replace {
+            let deletedToRemove = existingDeletedIDs
+                .subtracting(deletedDefinitions.map(\.id))
+                .subtracting(definitions.map(\.id))
+            if !deletedToRemove.isEmpty {
+                CoreDatabase.deleteDeletedTaskDefinitions(
+                    ids: deletedToRemove)
+            }
+            let versionsToRemove = existingVersionIDs
+                .subtracting(definitionVersions.map(\.id))
+            if !versionsToRemove.isEmpty {
+                // Refuses any version an occurrence still
+                // references, so a version the imported
+                // occurrences need is never removed here.
+                CoreDatabase.deleteUnusedTaskVersions(
+                    ids: versionsToRemove)
+            }
+        }
         generateOccurrences()
+        return definitionIDMap
+    }
+
+    /// Older call shape without the archive; see the
+    /// archive-taking form above.
+    @discardableResult
+    func importBackup(_ backup: TaskBackup,
+                      replace: Bool) -> [UUID: UUID] {
+        importBackup(backup, archive: nil, replace: replace)
     }
 
     /// Adds checked entries from a generic task import file
@@ -2336,6 +3058,8 @@ final class TaskStore: ObservableObject {
     func addImportedItems(_ items: [TaskImportItem]) {
         for item in items {
             if let definition = item.definition {
+                var definition = definition
+                definition.deletedAt = nil
                 definitions.append(definition)
                 if !definition.tag.isEmpty {
                     tagKinds[definition.tag] = .task
@@ -2373,6 +3097,14 @@ final class TaskStore: ObservableObject {
         save()
     }
 
+    /// Renames a tag for everything still following it: active
+    /// and deleted definitions, templates and pending
+    /// occurrences whose tag override names it. The past is
+    /// not rewritten: frozen versions (with the tag name
+    /// frozen into them) and finished occurrences keep the
+    /// name they had, so a left-behind occurrence still
+    /// shows the tag name from when its definition was
+    /// deleted.
     func renameTag(_ old: String, to new: String) {
         let newName = new.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !newName.isEmpty, old != newName else { return }
@@ -2383,31 +3115,51 @@ final class TaskStore: ObservableObject {
         for index in definitions.indices where definitions[index].tag == old {
             definitions[index].tag = newName
         }
+        for index in deletedDefinitions.indices
+        where deletedDefinitions[index].tag == old {
+            deletedDefinitions[index].tag = newName
+        }
         for index in templates.indices where templates[index].tag == old {
             templates[index].tag = newName
         }
-        // An occurrence whose tag is overridden to the old name
-        // follows the rename too, like a definition tag does.
-        for index in occurrences.indices where occurrences[index].overrideTag == old {
+        let state = currentState
+        for index in occurrences.indices
+        where occurrences[index].overrideTag == old
+            && occurrences[index].status == .pending
+            && !state.usesFrozenDefinition(occurrences[index]) {
             occurrences[index].overrideTag = newName
         }
         save()
     }
 
-    /// Removes the tag kind together with its task definitions and their
-    /// occurrences.
+    /// A tag being deleted never deletes its tasks: active
+    /// definitions keep the tag name, pending occurrences
+    /// keep showing under it, and past occurrences keep
+    /// their frozen tag name. The tag row itself (and with
+    /// it the tag bar entry) is deleted on the link-store /
+    /// database side, where its row keeps the kind so
+    /// recreating the same name revives the same task tag.
+    /// Nothing in
+    /// the task state changes, so there is nothing to save
+    /// (saving here could also revive the tag row before
+    /// the link store has marked it deleted).
     func deleteTag(_ tag: String) {
-        tagKinds.removeValue(forKey: tag)
-        let removedIDs = Set(definitions.filter { $0.tag == tag }.map(\.id))
-        definitions.removeAll { removedIDs.contains($0.id) }
-        occurrences.removeAll { removedIDs.contains($0.definitionID) }
-        save()
+        _ = tag
     }
 
     // MARK: Definitions
 
     func upsertDefinition(_ definition: TaskDefinition) {
+        // A deleted definition is never resurrected by an
+        // edit: its occurrences stay on the version frozen
+        // at deletion time, and only new generation stopped.
+        // (An editor opened from a frozen card must not be
+        // offered at all; this is the data-side guard.)
+        guard !deletedDefinitions.contains(where: {
+            $0.id == definition.id
+        }) else { return }
         var definition = definition
+        definition.deletedAt = nil
         definition.tag = definition.tag.trimmingCharacters(in: .whitespacesAndNewlines)
         definition.text = definition.text.trimmingCharacters(in: .whitespacesAndNewlines)
         definition.startDay = Calendar.current.startOfDay(for: definition.startDay)
@@ -2448,7 +3200,9 @@ final class TaskStore: ObservableObject {
         // generating a second one for the new date.
         if definition.repeatKind == .once,
            let index = occurrences.firstIndex(where: {
-               $0.definitionID == definition.id && $0.status == .pending
+               $0.definitionID == definition.id
+                   && $0.status == .pending
+                   && $0.frozenVersionID == nil
            }) {
             // The definition date is the actual calendar date;
             // the occurrence belongs to the logical day that
@@ -2472,9 +3226,33 @@ final class TaskStore: ObservableObject {
         deleteDefinition(id: definition.id)
     }
 
+    /// Deletes a definition without deleting any of its
+    /// occurrences: past, today, pending and future
+    /// occurrences all stay and only new generation stops.
+    /// Occurrences not frozen yet freeze at the definition
+    /// as it stands now (plus each occurrence's own
+    /// overrides); ones already finished keep the version
+    /// from when they finished. The definition row itself
+    /// is kept as deleted, with its photo reference.
     func deleteDefinition(id: UUID) {
-        definitions.removeAll { $0.id == id }
-        occurrences.removeAll { $0.definitionID == id }
+        guard let index = definitions.firstIndex(
+            where: { $0.id == id }) else { return }
+        var state = currentState
+        let definition = state.definitions[index]
+        let versionID = Self.freezeVersionID(
+            for: definition, in: &state)
+        for occurrenceIndex in state.occurrences.indices
+        where state.occurrences[occurrenceIndex].definitionID == id
+            && state.occurrences[occurrenceIndex]
+                .frozenVersionID == nil {
+            state.occurrences[occurrenceIndex].frozenVersionID =
+                versionID
+        }
+        var deleted = definition
+        deleted.deletedAt = Date()
+        state.definitions.remove(at: index)
+        state.deletedDefinitions.append(deleted)
+        adopt(state)
         save()
     }
 
@@ -2828,12 +3606,10 @@ final class TaskStore: ObservableObject {
     /// Pomodoro timer / Live Activity for it.
     @discardableResult
     func expireOverdueTasks(now: Date = Date()) -> Bool {
-        var state = State(tagKinds: tagKinds, definitions: definitions,
-                          occurrences: occurrences, templates: templates)
+        var state = currentState
         let result = Self.expireInState(&state, boundary: dayBoundary, now: now)
         if result.changed {
-            definitions = state.definitions
-            occurrences = state.occurrences
+            adopt(state)
             save()
         }
         return result.startedExpired
@@ -2842,14 +3618,16 @@ final class TaskStore: ObservableObject {
     private nonisolated static func expireInState(
         _ state: inout State, boundary: DayBoundary, now: Date
     ) -> (changed: Bool, startedExpired: Bool) {
-        let definitionsByID = Dictionary(state.definitions.map { ($0.id, $0) },
-                                         uniquingKeysWith: { first, _ in first })
         var changed = false
         var startedExpired = false
         for index in state.occurrences.indices {
             let occurrence = state.occurrences[index]
+            // A pending occurrence left behind by a deleted
+            // definition expires by its frozen definition,
+            // like any other pending occurrence.
             guard occurrence.status == .pending,
-                  let definition = definitionsByID[occurrence.definitionID]
+                  let definition = state.displayDefinition(
+                      for: occurrence)
             else { continue }
             // The deadline and automatic expiry this occurrence
             // follows, with its overrides applied.
@@ -2866,6 +3644,7 @@ final class TaskStore: ObservableObject {
                         Int(deadline.timeIntervalSince(startedAt))
                 }
             }
+            freezeOccurrence(at: index, in: &state)
             state.occurrences[index].status = .expired
             state.occurrences[index].expiredAt = deadline
             state.occurrences[index].finishedLogicalDay =
@@ -2888,12 +3667,10 @@ final class TaskStore: ObservableObject {
     /// as 期限切れ first. Returns true when a started occurrence expired.
     @discardableResult
     func generateOccurrences(now: Date = Date()) -> Bool {
-        var state = State(tagKinds: tagKinds, definitions: definitions,
-                          occurrences: occurrences, templates: templates)
+        var state = currentState
         let result = Self.generateInState(&state, boundary: dayBoundary, now: now)
         if result.changed {
-            definitions = state.definitions
-            occurrences = state.occurrences
+            adopt(state)
             save()
         }
         return result.startedExpired
@@ -2904,14 +3681,14 @@ final class TaskStore: ObservableObject {
     ) -> (changed: Bool, startedExpired: Bool) {
         let calendar = Calendar.current
         let logicalToday = boundary.logicalDate(for: now)
-        let definitionIDs = Set(state.definitions.map(\.id))
         let expiry = expireInState(&state, boundary: boundary, now: now)
         var changed = expiry.changed
 
-        // Drop occurrences whose definition no longer exists.
-        let beforeOrphans = state.occurrences.count
-        state.occurrences.removeAll { !definitionIDs.contains($0.definitionID) }
-        changed = changed || state.occurrences.count != beforeOrphans
+        // Occurrences are never dropped here for having no
+        // active definition: a deleted definition's
+        // occurrences stay on their frozen version, and a
+        // definition row missing entirely is rebuilt as
+        // deleted by the load/save repair, not deleted here.
 
         // Finished occurrences keep the logical day they were
         // finished on. Ones finished before that day was kept
@@ -2932,14 +3709,11 @@ final class TaskStore: ObservableObject {
         // logical-day classification is recomputed. Manual
         // occurrences saved before the actual date was kept
         // freeze the date derived under the current boundary.
-        let definitionsByIDForActual = Dictionary(
-            state.definitions.map { ($0.id, $0) },
-            uniquingKeysWith: { first, _ in first })
         for index in state.occurrences.indices
         where state.occurrences[index].status == .pending {
             var occurrence = state.occurrences[index]
-            guard let definition = definitionsByIDForActual[
-                occurrence.definitionID],
+            guard let definition = state.displayDefinition(
+                for: occurrence),
                   definition.repeatKind != .once else { continue }
             let effective = EffectiveTaskValues(
                 definition: definition, occurrence: occurrence)
@@ -2995,6 +3769,11 @@ final class TaskStore: ObservableObject {
                     // whatever day they chose for it.
                     && !occurrence.hasOverrides
                     && !occurrence.manuallyCreated
+                    // A frozen occurrence is left behind, not
+                    // a schedule entry the edited definition
+                    // can take back.
+                    && occurrence.frozenVersionID == nil
+                    && occurrence.hasFinishedBefore != true
                     && calendar.startOfDay(for: occurrence.scheduledDay) > logicalToday
                     && !isScheduled(definition, on: occurrence.scheduledDay)
             }
@@ -3045,6 +3824,8 @@ final class TaskStore: ObservableObject {
                     $0.definitionID == definition.id
                         && $0.status == .pending
                         && $0.postponedToDay == nil
+                        && $0.frozenVersionID == nil
+                        && $0.hasFinishedBefore != true
                 }) {
                     let effective = EffectiveTaskValues(
                         definition: definition,
@@ -3131,8 +3912,12 @@ final class TaskStore: ObservableObject {
     private nonisolated static func hasPendingInState(
         _ state: State, forRepeatOriginID originID: UUID
     ) -> Bool {
-        let definitionsByID = Dictionary(state.definitions.map { ($0.id, $0) },
-                                         uniquingKeysWith: { first, _ in first })
+        // Deleted definitions included: a pending occurrence
+        // left behind by one still belongs to its repeat and
+        // still blocks the next scheduled occurrence.
+        let definitionsByID = Dictionary(
+            state.allDefinitions.map { ($0.id, $0) },
+            uniquingKeysWith: { first, _ in first })
         return state.occurrences.contains { occurrence in
             occurrence.status == .pending
                 && definitionsByID[occurrence.definitionID]?.repeatOriginID == originID
@@ -3158,9 +3943,15 @@ final class TaskStore: ObservableObject {
         logicalDay: Date,
         boundary: DayBoundary
     ) -> [PhoneWidgetEntry] {
+        // Future entries are scheduled repeats, so only
+        // active definitions resolve them; real occurrences
+        // resolve through their frozen version when they
+        // have one, so a deleted definition's pending
+        // occurrence keeps its start / deadline moments.
         let definitionsByID = Dictionary(
             definitions.map { ($0.id, $0) },
             uniquingKeysWith: { first, _ in first })
+        let state = currentState
         let occurrencesByID = Dictionary(
             occurrences.map { ($0.id, $0) },
             uniquingKeysWith: { first, _ in first })
@@ -3182,7 +3973,7 @@ final class TaskStore: ObservableObject {
                       let occurrenceID = UUID(
                         uuidString: String(entry.id.dropFirst(5))),
                       let found = occurrencesByID[occurrenceID] {
-                definition = definitionsByID[found.definitionID]
+                definition = state.displayDefinition(for: found)
                 occurrence = found
                 effectiveDay = found.effectiveDay
             } else {
@@ -3228,14 +4019,14 @@ final class TaskStore: ObservableObject {
     /// comes.
     func futureOccurrenceCards(now: Date = Date()) -> [TaskCardData] {
         let logicalToday = dayBoundary.logicalDate(for: now)
-        let definitionsByID = Dictionary(definitions.map { ($0.id, $0) },
-                                         uniquingKeysWith: { first, _ in first })
+        let state = currentState
         return occurrences.compactMap { occurrence in
+            // A future occurrence left behind by a deleted
+            // definition stays in this list, frozen.
             guard occurrence.status == .pending,
-                  occurrence.effectiveDay > logicalToday,
-                  let definition = definitionsByID[occurrence.definitionID]
+                  occurrence.effectiveDay > logicalToday
             else { return nil }
-            return TaskCardData(occurrence: occurrence, definition: definition)
+            return state.card(for: occurrence)
         }.sorted {
             if $0.occurrence.effectiveDay != $1.occurrence.effectiveDay {
                 return $0.occurrence.effectiveDay < $1.occurrence.effectiveDay
@@ -3335,10 +4126,14 @@ final class TaskStore: ObservableObject {
         guard let created = occurrences.first(where: {
             $0.id == occurrence.id
         }) else { return nil }
-        return TaskCardData(occurrence: created, definition: definition)
+        return currentState.card(for: created)
     }
 
     func nextScheduledDay(for definition: TaskDefinition, now: Date = Date()) -> Date? {
+        // A deleted definition schedules nothing new.
+        guard !deletedDefinitions.contains(where: {
+            $0.id == definition.id
+        }) else { return nil }
         let calendar = Calendar.current
         let logicalToday = dayBoundary.logicalDate(for: now)
         // Long intervals (n months / n years) can put the next
@@ -3361,10 +4156,8 @@ final class TaskStore: ObservableObject {
         let calendar = Calendar.current
         let boundary = dayBoundary
         let logicalToday = boundary.logicalDate(for: now)
-        let definitionsByID = Dictionary(definitions.map { ($0.id, $0) },
-                                         uniquingKeysWith: { first, _ in first })
+        let state = currentState
         let result = occurrences.compactMap { occurrence -> TaskCardData? in
-            guard let definition = definitionsByID[occurrence.definitionID] else { return nil }
             let scheduledDay = occurrence.effectiveDay
             guard scheduledDay <= logicalToday else { return nil }
             switch occurrence.status {
@@ -3382,7 +4175,11 @@ final class TaskStore: ObservableObject {
             case .deleted:
                 return nil
             }
-            return TaskCardData(occurrence: occurrence, definition: definition)
+            // Pending follows the latest definition; finished
+            // and left-behind occurrences show their frozen
+            // version. Neither is dropped for its definition
+            // having been deleted since.
+            return state.card(for: occurrence)
         }
         return result.sorted { lhs, rhs in
             let lhsDay = lhs.occurrence.effectiveDay
@@ -3424,45 +4221,55 @@ final class TaskStore: ObservableObject {
     func complete(_ card: TaskCardData, at date: Date = Date()) { complete(occurrenceID: card.id, at: date) }
     func complete(_ occurrence: TaskOccurrence, at date: Date = Date()) { complete(occurrenceID: occurrence.id, at: date) }
     func complete(occurrenceID: UUID, at date: Date = Date()) {
+        var state = currentState
+        guard let index = state.occurrences.firstIndex(
+            where: { $0.id == occurrenceID }),
+              state.occurrences[index].status == .pending
+        else { return }
         var actual: Int?
-        var definitionID: UUID?
-        var completedOccurrence: TaskOccurrence?
-        updateOccurrence(id: occurrenceID) { occurrence in
-            guard occurrence.status == .pending else { return }
-            if let startedAt = occurrence.startedAt, date >= startedAt {
-                actual = Int(date.timeIntervalSince(startedAt))
-                occurrence.actualSeconds = actual
-            }
-            definitionID = occurrence.definitionID
-            completedOccurrence = occurrence
-            occurrence.status = .completed
-            occurrence.completedAt = date
-            occurrence.finishedLogicalDay =
-                DayBoundary.current.logicalDate(for: date)
-            occurrence.skippedAt = nil
-            occurrence.startedAt = nil
+        if let startedAt = state.occurrences[index].startedAt,
+           date >= startedAt {
+            actual = Int(date.timeIntervalSince(startedAt))
+            state.occurrences[index].actualSeconds = actual
         }
-        if let definitionID,
-           let definition = definitions.first(where: { $0.id == definitionID }) {
+        // Freeze the whole definition (repeat conditions and
+        // tag name included) as it stands at completion;
+        // later definition edits never rewrite this record.
+        Self.freezeOccurrence(at: index, in: &state)
+        state.occurrences[index].status = .completed
+        state.occurrences[index].completedAt = date
+        state.occurrences[index].finishedLogicalDay =
+            DayBoundary.current.logicalDate(for: date)
+        state.occurrences[index].skippedAt = nil
+        state.occurrences[index].startedAt = nil
+        let completedOccurrence = state.occurrences[index]
+        let shownDefinition = state.displayDefinition(
+            for: completedOccurrence)
+        if let actual,
+           let definitionIndex = state.definitions.firstIndex(
+               where: { $0.id == completedOccurrence.definitionID }) {
+            state.definitions[definitionIndex]
+                .lastActualSeconds = actual
+        }
+        adopt(state)
+        save()
+        if let shownDefinition {
             DoneHistoryStore.record(
                 kind: .task, sourceID: occurrenceID,
                 name: EffectiveTaskValues(
-                    definition: definition,
+                    definition: shownDefinition,
                     occurrence: completedOccurrence).text,
                 at: date)
-        }
-        if let actual, let definitionID,
-           let index = definitions.firstIndex(where: { $0.id == definitionID }) {
-            definitions[index].lastActualSeconds = actual
-            save()
         }
     }
 
     /// Whether any pending occurrence belongs to the repeat definition
     /// `originID`, including a remaining task created by pausing.
     func hasPendingOccurrence(forRepeatOriginID originID: UUID) -> Bool {
-        let definitionsByID = Dictionary(definitions.map { ($0.id, $0) },
-                                         uniquingKeysWith: { first, _ in first })
+        let definitionsByID = Dictionary(
+            (definitions + deletedDefinitions)
+                .map { ($0.id, $0) },
+            uniquingKeysWith: { first, _ in first })
         return occurrences.contains { occurrence in
             occurrence.status == .pending
                 && definitionsByID[occurrence.definitionID]?.repeatOriginID == originID
@@ -3483,11 +4290,9 @@ final class TaskStore: ObservableObject {
     /// itself a repeat definition.
     @discardableResult
     func pause(occurrenceID: UUID, at date: Date = Date()) -> Bool {
-        var state = State(tagKinds: tagKinds, definitions: definitions,
-                          occurrences: occurrences, templates: templates)
+        var state = currentState
         guard Self.pauseInState(&state, occurrenceID: occurrenceID, at: date) else { return false }
-        definitions = state.definitions
-        occurrences = state.occurrences
+        adopt(state)
         save()
         return true
     }
@@ -3499,12 +4304,13 @@ final class TaskStore: ObservableObject {
               state.occurrences[occurrenceIndex].status == .pending,
               let startedAt = state.occurrences[occurrenceIndex].startedAt,
               date >= startedAt,
-              let definitionIndex = state.definitions.firstIndex(where: {
-                  $0.id == state.occurrences[occurrenceIndex].definitionID
-              }) else {
+              // A pending occurrence left behind by a deleted
+              // definition pauses by its frozen definition,
+              // like any other pending occurrence.
+              let definition = state.displayDefinition(
+                  for: state.occurrences[occurrenceIndex]) else {
             return false
         }
-        let definition = state.definitions[definitionIndex]
         let occurrence = state.occurrences[occurrenceIndex]
         // The remaining task inherits this occurrence's effective
         // values, so an edited name, tag, time, deadline, memo or
@@ -3517,13 +4323,18 @@ final class TaskStore: ObservableObject {
         let remainingMinutes = (remainingSeconds + 59) / 60
 
         state.occurrences[occurrenceIndex].actualSeconds = actual
+        freezeOccurrence(at: occurrenceIndex, in: &state)
         state.occurrences[occurrenceIndex].status = .completed
         state.occurrences[occurrenceIndex].completedAt = date
         state.occurrences[occurrenceIndex].finishedLogicalDay =
             DayBoundary.current.logicalDate(for: date)
         state.occurrences[occurrenceIndex].skippedAt = nil
         state.occurrences[occurrenceIndex].startedAt = nil
-        state.definitions[definitionIndex].lastActualSeconds = actual
+        if let definitionIndex = state.definitions.firstIndex(
+            where: { $0.id == occurrence.definitionID }) {
+            state.definitions[definitionIndex]
+                .lastActualSeconds = actual
+        }
 
         // The effective memo already includes the extra memo (or
         // replaces it), and the new occurrence starts with no
@@ -3560,40 +4371,200 @@ final class TaskStore: ObservableObject {
     func skip(_ card: TaskCardData, at date: Date = Date()) { skip(occurrenceID: card.id, at: date) }
     func skip(_ occurrence: TaskOccurrence, at date: Date = Date()) { skip(occurrenceID: occurrence.id, at: date) }
     func skip(occurrenceID: UUID, at date: Date = Date()) {
-        updateOccurrence(id: occurrenceID) { occurrence in
-            guard occurrence.status == .pending else { return }
-            occurrence.status = .skipped
-            occurrence.skippedAt = date
-            occurrence.finishedLogicalDay =
-                DayBoundary.current.logicalDate(for: date)
-            occurrence.completedAt = nil
-            occurrence.startedAt = nil
-        }
+        var state = currentState
+        guard let index = state.occurrences.firstIndex(
+            where: { $0.id == occurrenceID }),
+              state.occurrences[index].status == .pending
+        else { return }
+        Self.freezeOccurrence(at: index, in: &state)
+        state.occurrences[index].status = .skipped
+        state.occurrences[index].skippedAt = date
+        state.occurrences[index].finishedLogicalDay =
+            DayBoundary.current.logicalDate(for: date)
+        state.occurrences[index].completedAt = nil
+        state.occurrences[index].startedAt = nil
+        adopt(state)
+        save()
         DoneHistoryStore.removeAll(kind: .task, sourceID: occurrenceID)
     }
 
     func deleteOccurrence(_ card: TaskCardData) { deleteOccurrence(occurrenceID: card.id) }
     func deleteOccurrence(_ occurrence: TaskOccurrence) { deleteOccurrence(occurrenceID: occurrence.id) }
     func deleteOccurrence(occurrenceID: UUID) {
-        updateOccurrence(id: occurrenceID) { occurrence in
-            occurrence.status = .deleted
-        }
+        var state = currentState
+        guard let index = state.occurrences.firstIndex(
+            where: { $0.id == occurrenceID }) else { return }
+        // Deleting this occurrence ends it at the definition
+        // as it stands, so reviving it later shows the same
+        // task. The occurrence row itself is kept, which is
+        // also what stops generation recreating its day.
+        Self.freezeOccurrence(at: index, in: &state)
+        state.occurrences[index].status = .deleted
+        adopt(state)
+        save()
         DoneHistoryStore.removeAll(kind: .task, sourceID: occurrenceID)
     }
 
     func reopen(_ card: TaskCardData) { reopen(occurrenceID: card.id) }
     func reopen(_ occurrence: TaskOccurrence) { reopen(occurrenceID: occurrence.id) }
+
+    /// Revives a finished (or deleted) occurrence without
+    /// changing what it shows.
+    ///
+    /// When the definition still exists, the occurrence goes
+    /// back to following the latest definition, and only the
+    /// items whose shown value differs from the latest
+    /// definition move into this occurrence's overrides.
+    /// That includes reviving after the repeat's end day:
+    /// the occurrence itself comes back, the repeat does
+    /// not resume (generation still stops at the end day).
+    ///
+    /// When the definition itself was deleted, the
+    /// occurrence revives as a one-off on its frozen
+    /// version, shown exactly as before; nothing generates
+    /// from it again.
     func reopen(occurrenceID: UUID) {
-        updateOccurrence(id: occurrenceID) { occurrence in
-            occurrence.status = .pending
-            occurrence.completedAt = nil
-            occurrence.skippedAt = nil
-            occurrence.expiredAt = nil
-            occurrence.finishedLogicalDay = nil
-            occurrence.startedAt = nil
-            occurrence.actualSeconds = nil
+        var state = currentState
+        guard let index = state.occurrences.firstIndex(
+            where: { $0.id == occurrenceID }),
+              state.occurrences[index].status != .pending
+        else { return }
+        let occurrence = state.occurrences[index]
+        if let latest = state.definitions.first(where: {
+            $0.id == occurrence.definitionID
+        }) {
+            if let shownDefinition = state.displayDefinition(
+                for: occurrence) {
+                Self.moveShownValuesToOverrides(
+                    occurrence: &state.occurrences[index],
+                    shownDefinition: shownDefinition,
+                    latest: latest)
+            }
+            state.occurrences[index].frozenVersionID = nil
+        } else {
+            // Deleted definition: freeze first if this
+            // occurrence somehow has no version yet, then
+            // keep that version as its one-off definition.
+            Self.freezeOccurrence(at: index, in: &state)
         }
+        state.occurrences[index].status = .pending
+        state.occurrences[index].completedAt = nil
+        state.occurrences[index].skippedAt = nil
+        state.occurrences[index].expiredAt = nil
+        state.occurrences[index].finishedLogicalDay = nil
+        state.occurrences[index].startedAt = nil
+        state.occurrences[index].actualSeconds = nil
+        state.occurrences[index].hasFinishedBefore = true
+        adopt(state)
+        save()
         DoneHistoryStore.removeAll(kind: .task, sourceID: occurrenceID)
+    }
+
+    /// Rewrites an occurrence's overrides so that, following
+    /// `latest` from now on, it still shows exactly the
+    /// values it showed under `shownDefinition`: an item
+    /// equal to the latest definition clears its override
+    /// (and follows later edits again), a differing item
+    /// keeps its shown value as the override.
+    private nonisolated static func moveShownValuesToOverrides(
+        occurrence: inout TaskOccurrence,
+        shownDefinition: TaskDefinition,
+        latest: TaskDefinition
+    ) {
+        let shown = EffectiveTaskValues(
+            definition: shownDefinition, occurrence: occurrence)
+
+        occurrence.overrideText =
+            shown.text == latest.text ? nil : shown.text
+        occurrence.overrideTag =
+            shown.tag == latest.tag ? nil : shown.tag
+
+        if shown.hasStartTime == latest.hasStartTimeValue,
+           shown.hour == latest.hour,
+           shown.minute == latest.minute {
+            occurrence.overrideHasStartTime = nil
+            occurrence.overrideHour = nil
+            occurrence.overrideMinute = nil
+        } else {
+            occurrence.overrideHasStartTime = shown.hasStartTime
+            occurrence.overrideHour = shown.hour
+            occurrence.overrideMinute = shown.minute
+        }
+
+        if shown.estimateMinutes == latest.estimateMinutes {
+            occurrence.overrideEstimateSet = nil
+            occurrence.overrideEstimateMinutes = nil
+        } else {
+            occurrence.overrideEstimateSet = true
+            occurrence.overrideEstimateMinutes =
+                shown.estimateMinutes
+        }
+
+        func deadlineValues(
+            kind: TaskDeadlineKind, hour: Int?, minute: Int?,
+            autoExpires: Bool
+        ) -> (TaskDeadlineKind, Int?, Int?, Bool) {
+            guard kind == .time else {
+                return (kind, nil, nil,
+                        kind == .none ? false : autoExpires)
+            }
+            return (kind, min(max(hour ?? 23, 0), 23),
+                    min(max(minute ?? 59, 0), 59), autoExpires)
+        }
+        let shownDeadline = deadlineValues(
+            kind: shown.deadlineKind, hour: shown.deadlineHour,
+            minute: shown.deadlineMinute,
+            autoExpires: shown.autoExpires)
+        let latestDeadline = deadlineValues(
+            kind: latest.deadlineKind, hour: latest.deadlineHour,
+            minute: latest.deadlineMinute,
+            autoExpires: latest.autoExpires)
+        if shownDeadline == latestDeadline {
+            occurrence.overrideDeadlineSet = nil
+            occurrence.overrideDeadlineKindRaw = nil
+            occurrence.overrideDeadlineHour = nil
+            occurrence.overrideDeadlineMinute = nil
+            occurrence.overrideAutoExpire = nil
+        } else {
+            occurrence.overrideDeadlineSet = true
+            occurrence.overrideDeadlineKindRaw =
+                shownDeadline.0.rawValue
+            occurrence.overrideDeadlineHour = shownDeadline.1
+            occurrence.overrideDeadlineMinute = shownDeadline.2
+            occurrence.overrideAutoExpire = shownDeadline.3
+        }
+
+        // Memo: with no override memo, the extra memo is
+        // this occurrence's own and stays, as long as the
+        // definition memo itself did not change. When it
+        // did, the whole shown memo becomes the override so
+        // nothing joins or drops.
+        let shownMemo = shownDefinition.memo
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let latestMemo = latest.memo
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if occurrence.overrideMemo == nil,
+           shownMemo == latestMemo {
+            // Keep extraMemo as it is.
+        } else if shown.memo == latestMemo {
+            occurrence.overrideMemo = nil
+            occurrence.extraMemo = ""
+        } else {
+            occurrence.overrideMemo = shown.memo
+            occurrence.extraMemo = ""
+        }
+
+        occurrence.overrideShortcutName =
+            (shown.shortcutName ?? "") == (latest.shortcutName ?? "")
+            ? nil : (shown.shortcutName ?? "")
+
+        if shown.photoFileName == latest.photoFileName {
+            occurrence.overridePhotoSet = nil
+            occurrence.overridePhotoFileName = nil
+        } else {
+            occurrence.overridePhotoSet = true
+            occurrence.overridePhotoFileName = shown.photoFileName
+        }
     }
 
     /// 「明日にする」: moves only this occurrence (and with it its
@@ -3631,7 +4602,12 @@ final class TaskStore: ObservableObject {
     /// Saves 「今回分を編集」 for one occurrence. An item equal to
     /// the definition value clears its override, so the occurrence
     /// follows later definition edits again; only differing items
-    /// are stored as overrides.
+    /// are stored as overrides. The comparison base is the
+    /// definition this occurrence is shown with: the latest
+    /// definition while pending, its frozen version once
+    /// finished or left behind by a deleted definition, so
+    /// editing a past occurrence changes only its overrides
+    /// and never the latest definition.
     /// Applies one occurrence edit and returns the saved card,
     /// so an editor moving between tasks can show the saved
     /// values when it comes back instead of its opening copy.
@@ -3646,9 +4622,9 @@ final class TaskStore: ObservableObject {
                              effectiveDay: Date? = nil)
         -> TaskCardData? {
         guard let index = occurrences.firstIndex(where: { $0.id == cardID }),
-              let definition = definitions.first(where: {
-                  $0.id == occurrences[index].definitionID
-              }) else { return nil }
+              let definition = currentState.displayDefinition(
+                  for: occurrences[index])
+        else { return nil }
         var occurrence = occurrences[index]
 
         let trimmedText = text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -3763,10 +4739,15 @@ final class TaskStore: ObservableObject {
                     // occurrence: move the occurrence itself
                     // and keep its definition date (the actual
                     // calendar date) in step, so generation
-                    // never recreates the old date.
+                    // never recreates the old date. A finished
+                    // or frozen occurrence moves only itself:
+                    // editing the past must not move the
+                    // latest definition.
                     occurrence.scheduledDay = newDay
                     occurrence.postponedToDay = nil
-                    if let definitionIndex = definitions.firstIndex(
+                    if occurrence.status == .pending,
+                       occurrence.frozenVersionID == nil,
+                       let definitionIndex = definitions.firstIndex(
                         where: { $0.id == definition.id }) {
                         definitions[definitionIndex].startDay = calendarDay
                     }
@@ -3782,15 +4763,13 @@ final class TaskStore: ObservableObject {
 
         occurrences[index] = occurrence
         save()
-        let savedDefinition = definitions.first(where: {
-            $0.id == occurrence.definitionID
-        }) ?? definition
-        return TaskCardData(
-            occurrence: occurrence, definition: savedDefinition)
+        return currentState.card(for: occurrence)
     }
 
     /// 「繰り返し設定に戻す」: drops every override of one
-    /// occurrence, including its extra memo.
+    /// occurrence, including its extra memo, back to the
+    /// definition it is shown with (the latest definition,
+    /// or its frozen version when finished / left behind).
     func clearOccurrenceOverrides(cardID: UUID) {
         guard let index = occurrences.firstIndex(where: { $0.id == cardID })
         else { return }
@@ -5523,9 +6502,17 @@ struct TaskOccurrenceEditView: View {
                         }
                     }
                 }
+                // Repeat settings can only be edited from a
+                // pending occurrence following the latest
+                // definition. A finished occurrence, or one
+                // left behind by a deleted definition, is
+                // edited through its overrides only; resetting
+                // those overrides is still offered.
                 if mode == .editOccurrence,
-                   card.definition.repeatKind != .once {
+                   card.canEditRepeatDefinition
+                       || card.occurrence.hasOverrides {
                     Section {
+                    if card.canEditRepeatDefinition {
                     Button {
                         saveAll()
                         dismiss()
@@ -5538,6 +6525,7 @@ struct TaskOccurrenceEditView: View {
                         Label("繰り返し設定を編集", systemImage: "repeat")
                     }
                     .disabled(validationMessage != nil)
+                    }
                     if card.occurrence.hasOverrides {
                         Button {
                             onResetOverrides?()

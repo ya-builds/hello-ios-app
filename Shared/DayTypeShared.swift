@@ -211,21 +211,46 @@ extension DaySelection {
     }
 }
 
-/// Storage for the registered day periods. The main app owns editing;
-/// task scheduling and App Intents read the same defaults key.
+/// Storage for the registered day periods. The main app owns
+/// editing and registers SQLite-backed handlers at launch;
+/// extensions never open the database and simply have no
+/// handler. The legacy defaults value is read only before
+/// migration has run, so an old install is not shown as empty.
 enum DayPeriodStore {
     static let defaultsKey = "pocketLink.dayPeriodOverrides"
+    static var loadHandler: (() -> [DayPeriodOverride])?
+    static var saveHandler: (([DayPeriodOverride]) -> Void)?
+
+    /// Empty day keys match no day; such inert periods are
+    /// dropped at this boundary instead of being stored.
+    private static func usable(
+        _ periods: [DayPeriodOverride]
+    ) -> [DayPeriodOverride] {
+        periods.filter {
+            !$0.startDayKey.isEmpty && !$0.endDayKey.isEmpty
+                && $0.startDayKey <= $0.endDayKey
+        }
+    }
 
     static func load(defaults: UserDefaults = .standard) -> [DayPeriodOverride] {
+        if let loadHandler {
+            return usable(loadHandler())
+                .sorted { $0.startDayKey < $1.startDayKey }
+        }
         guard let data = defaults.data(forKey: defaultsKey),
               let decoded = try? JSONDecoder().decode([DayPeriodOverride].self, from: data) else {
             return []
         }
-        return decoded.sorted { $0.startDayKey < $1.startDayKey }
+        return usable(decoded).sorted { $0.startDayKey < $1.startDayKey }
     }
 
     static func save(_ periods: [DayPeriodOverride], defaults: UserDefaults = .standard) {
-        let sorted = periods.sorted { $0.startDayKey < $1.startDayKey }
+        let sorted = usable(periods)
+            .sorted { $0.startDayKey < $1.startDayKey }
+        if let saveHandler {
+            saveHandler(sorted)
+            return
+        }
         if let data = try? JSONEncoder().encode(sorted) {
             defaults.set(data, forKey: defaultsKey)
         }

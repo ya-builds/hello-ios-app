@@ -1,0 +1,3539 @@
+import Foundation
+import SQLite3
+
+/// A tag as stored in SQLite. The name remains the value used by
+/// the existing screens and backup format, while the stable ID is
+/// what relationships use inside the database. Deleted tags stay
+/// as rows so past tasks keep their tag and recreating the same
+/// name revives the same tag.
+struct CoreTagRecord: Codable, Equatable, Identifiable {
+    var id: UUID
+    var name: String
+    var kind: TagKind
+    var color: String?
+    var displayOrder: Int
+    var hiddenFromTagBar: Bool
+    var deletedAt: Date?
+}
+
+/// One immutable definition snapshot. A finished occurrence, and
+/// every occurrence left behind by deleting its definition,
+/// points at one of these instead of following later edits.
+struct TaskDefinitionVersion: Codable, Equatable, Identifiable {
+    var id: UUID
+    var definitionID: UUID
+    /// The tag name at the moment the version was frozen. This is
+    /// deliberately a name snapshot, not only a tag ID: renaming
+    /// or deleting the tag later must not rewrite the past.
+    var tagName: String
+    var definition: TaskDefinition
+    var createdAt: Date
+
+    init(id: UUID = UUID(), definition: TaskDefinition,
+         createdAt: Date = Date()) {
+        self.id = id
+        self.definitionID = definition.id
+        self.tagName = definition.tag
+        self.definition = definition
+        self.createdAt = createdAt
+    }
+}
+
+struct CoreLinkData: Equatable {
+    var items: [LinkItem] = []
+    var deletionPendingItems: [LinkItem] = []
+    var categories: [String] = []
+    var tagColors: [String: String] = [:]
+    var hiddenFromTagBarTags: Set<String> = []
+    var displayOrder: [String] = []
+    /// False only before the first database has been created.
+    /// An intentionally empty category list is still data.
+    var hasData: Bool = false
+}
+
+struct CoreTaskData: Equatable {
+    var tagKinds: [String: TagKind] = [:]
+    var definitions: [TaskDefinition] = []
+    var deletedDefinitions: [TaskDefinition] = []
+    var occurrences: [TaskOccurrence] = []
+    var templates: [TaskTemplate] = []
+    var versions: [TaskDefinitionVersion] = []
+}
+
+struct CoreNovelData: Equatable {
+    var progressByItem: [String: NovelProgress] = [:]
+    var episodeListsByItem: [String: [String]] = [:]
+}
+
+struct SavedPageCatalogEntry: Codable, Equatable, Identifiable {
+    var siteID: UUID
+    var urlString: String
+    var normalizedURL: String
+    var fileName: String
+    var savedAt: Date
+    var firstSavedAt: Date
+    var etag: String?
+    var lastModified: String?
+    var byteCount: Int64
+
+    var id: String { siteID.uuidString + "|" + normalizedURL }
+}
+
+/// Everything that used to be spread over the centre-data
+/// UserDefaults keys, in the model shapes the rest of the app
+/// already uses. Migration and restore build one of these first,
+/// validate it, and only then write it in one transaction.
+struct CoreDataSnapshot: Equatable {
+    var tags: [CoreTagRecord] = []
+    var displayOrder: [String] = []
+    var items: [LinkItem] = []
+    var deletionPendingItems: [LinkItem] = []
+    var tagKinds: [String: TagKind] = [:]
+    var definitions: [TaskDefinition] = []
+    var deletedDefinitions: [TaskDefinition] = []
+    var occurrences: [TaskOccurrence] = []
+    var templates: [TaskTemplate] = []
+    var versions: [TaskDefinitionVersion] = []
+    var dayRecords: [String: DayRecord] = [:]
+    var doneHistory: [DoneHistoryEntry] = []
+    var doneHistorySeeded: Bool = false
+    var novel = CoreNovelData()
+    var savedPages: [SavedPageCatalogEntry] = []
+    var points: PointsBackupState?
+    var healthAwardedPeriodKeys: [String] = []
+    var reminders: [ReminderItem] = []
+    var dayPeriods: [DayPeriodOverride] = []
+    var seeded: Bool = false
+}
+
+enum CoreDatabaseError: LocalizedError {
+    case unavailable(String)
+    case invalidData(String)
+    case sqlite(String)
+
+    var errorDescription: String? {
+        switch self {
+        case .unavailable(let message),
+             .invalidData(let message),
+             .sqlite(let message):
+            return message
+        }
+    }
+}
+
+enum CoreDatabaseValue: Equatable {
+    case null
+    case int(Int64)
+    case double(Double)
+    case text(String)
+    case blob(Data)
+}
+
+/// Minimal SQLite wrapper. The app links the system SQLite
+/// directly; there is no package dependency and no database in
+/// the App Group. Widget / Watch / share surfaces keep using
+/// their display copies and pending actions, and only the main
+/// app opens this file.
+final class SQLiteConnection {
+    private var handle: OpaquePointer?
+    let url: URL
+
+    /// `createIfMissing` is only for building a new database
+    /// file on purpose (the temporary migration / restore
+    /// database). Opening the production database passes
+    /// false, so a save that runs before the first database
+    /// exists, or after it was removed, fails instead of
+    /// silently creating an empty file that would then look
+    /// like a broken database. A read-only open likewise
+    /// creates nothing: it is how a possibly broken / empty
+    /// database file is inspected before anyone touches it.
+    init(url: URL, readOnly: Bool = false,
+         createIfMissing: Bool = true) throws {
+        self.url = url
+        if !readOnly, createIfMissing {
+            let directory = url.deletingLastPathComponent()
+            try FileManager.default.createDirectory(
+                at: directory, withIntermediateDirectories: true)
+        }
+        var opened: OpaquePointer?
+        let flags: Int32
+        if readOnly {
+            flags = SQLITE_OPEN_READONLY | SQLITE_OPEN_FULLMUTEX
+        } else if createIfMissing {
+            flags = SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE
+                | SQLITE_OPEN_FULLMUTEX
+        } else {
+            flags = SQLITE_OPEN_READWRITE | SQLITE_OPEN_FULLMUTEX
+        }
+        let result = sqlite3_open_v2(url.path, &opened, flags, nil)
+        guard result == SQLITE_OK, let opened else {
+            let message = opened.map {
+                String(cString: sqlite3_errmsg($0))
+            } ?? "SQLiteを開けませんでした"
+            if let opened { sqlite3_close(opened) }
+            throw CoreDatabaseError.sqlite(message)
+        }
+        handle = opened
+        sqlite3_busy_timeout(opened, 5_000)
+        do {
+            try execute("PRAGMA foreign_keys = ON")
+            if !readOnly {
+                try execute("PRAGMA journal_mode = WAL")
+                try execute("PRAGMA synchronous = FULL")
+            }
+        } catch {
+            sqlite3_close(opened)
+            handle = nil
+            throw error
+        }
+    }
+
+    deinit { close() }
+
+    /// Folds the WAL back into the main file so the database
+    /// can be moved as a single file.
+    func checkpoint() throws {
+        _ = try query("PRAGMA wal_checkpoint(TRUNCATE)")
+    }
+
+    func close() {
+        if let handle {
+            sqlite3_close(handle)
+            self.handle = nil
+        }
+    }
+
+    private var lastError: String {
+        guard let handle else { return "SQLiteが閉じています" }
+        return String(cString: sqlite3_errmsg(handle))
+    }
+
+    func execute(_ sql: String,
+                 values: [CoreDatabaseValue] = []) throws {
+        _ = try query(sql, values: values)
+    }
+
+    @discardableResult
+    func query(_ sql: String,
+               values: [CoreDatabaseValue] = [])
+        throws -> [[CoreDatabaseValue]] {
+        guard let handle else {
+            throw CoreDatabaseError.sqlite("SQLiteが閉じています")
+        }
+        var statement: OpaquePointer?
+        let prepare = sqlite3_prepare_v2(
+            handle, sql, -1, &statement, nil)
+        guard prepare == SQLITE_OK, let statement else {
+            throw CoreDatabaseError.sqlite(lastError)
+        }
+        defer { sqlite3_finalize(statement) }
+        for (offset, value) in values.enumerated() {
+            let index = Int32(offset + 1)
+            let bound: Int32
+            switch value {
+            case .null:
+                bound = sqlite3_bind_null(statement, index)
+            case .int(let number):
+                bound = sqlite3_bind_int64(statement, index, number)
+            case .double(let number):
+                bound = sqlite3_bind_double(statement, index, number)
+            case .text(let text):
+                bound = text.withCString {
+                    sqlite3_bind_text(
+                        statement, index, $0, -1,
+                        unsafeBitCast(
+                            -1, to: sqlite3_destructor_type.self))
+                }
+            case .blob(let data):
+                bound = data.withUnsafeBytes { bytes in
+                    sqlite3_bind_blob(
+                        statement, index, bytes.baseAddress,
+                        Int32(data.count),
+                        unsafeBitCast(
+                            -1, to: sqlite3_destructor_type.self))
+                }
+            }
+            guard bound == SQLITE_OK else {
+                throw CoreDatabaseError.sqlite(lastError)
+            }
+        }
+        var rows: [[CoreDatabaseValue]] = []
+        while true {
+            let step = sqlite3_step(statement)
+            if step == SQLITE_ROW {
+                let count = sqlite3_column_count(statement)
+                var row: [CoreDatabaseValue] = []
+                for column in 0..<count {
+                    switch sqlite3_column_type(statement, column) {
+                    case SQLITE_INTEGER:
+                        row.append(.int(
+                            sqlite3_column_int64(statement, column)))
+                    case SQLITE_FLOAT:
+                        row.append(.double(
+                            sqlite3_column_double(statement, column)))
+                    case SQLITE_TEXT:
+                        if let text = sqlite3_column_text(
+                            statement, column) {
+                            row.append(.text(String(cString: text)))
+                        } else {
+                            row.append(.null)
+                        }
+                    case SQLITE_BLOB:
+                        let length = Int(sqlite3_column_bytes(
+                            statement, column))
+                        if length > 0,
+                           let bytes = sqlite3_column_blob(
+                               statement, column) {
+                            row.append(.blob(Data(
+                                bytes: bytes, count: length)))
+                        } else {
+                            row.append(.blob(Data()))
+                        }
+                    default:
+                        row.append(.null)
+                    }
+                }
+                rows.append(row)
+            } else if step == SQLITE_DONE {
+                return rows
+            } else {
+                throw CoreDatabaseError.sqlite(lastError)
+            }
+        }
+    }
+}
+
+extension CoreDatabaseValue {
+    var string: String? {
+        if case .text(let value) = self { return value }
+        return nil
+    }
+    var int: Int64? {
+        if case .int(let value) = self { return value }
+        return nil
+    }
+    var double: Double? {
+        switch self {
+        case .double(let value): return value
+        case .int(let value): return Double(value)
+        default: return nil
+        }
+    }
+    var data: Data? {
+        if case .blob(let value) = self { return value }
+        return nil
+    }
+    var date: Date? {
+        double.map { Date(timeIntervalSince1970: $0) }
+    }
+}
+
+enum CoreJSON {
+    static func encode<T: Encodable>(_ value: T) throws -> Data {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        return try encoder.encode(value)
+    }
+
+    static func decode<T: Decodable>(_ type: T.Type,
+                                     from data: Data) throws -> T {
+        try JSONDecoder().decode(type, from: data)
+    }
+
+    static func payload<T: Encodable>(_ value: T) -> CoreDatabaseValue {
+        .blob((try? encode(value)) ?? Data())
+    }
+
+    static func text(_ value: String?) -> CoreDatabaseValue {
+        value.map(CoreDatabaseValue.text) ?? .null
+    }
+
+    static func date(_ value: Date?) -> CoreDatabaseValue {
+        value.map { .double($0.timeIntervalSince1970) } ?? .null
+    }
+
+    static func bool(_ value: Bool) -> CoreDatabaseValue {
+        .int(value ? 1 : 0)
+    }
+}
+
+enum CoreDatabaseSchema {
+    static let version = 1
+
+    static func create(in db: SQLiteConnection) throws {
+        let statements = [
+            """
+            CREATE TABLE IF NOT EXISTS meta (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            )
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS tags (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL UNIQUE,
+                kind TEXT NOT NULL CHECK (kind IN ('normal','task')),
+                color TEXT,
+                display_order INTEGER NOT NULL,
+                hidden_from_tag_bar INTEGER NOT NULL DEFAULT 0,
+                deleted_at REAL
+            )
+            """,
+            "CREATE INDEX IF NOT EXISTS tags_active_order ON tags(deleted_at, display_order)",
+            """
+            CREATE TABLE IF NOT EXISTS sites (
+                id TEXT PRIMARY KEY,
+                title TEXT NOT NULL,
+                url TEXT NOT NULL,
+                sort_order INTEGER NOT NULL,
+                deletion_pending_at REAL,
+                payload_json BLOB NOT NULL
+            )
+            """,
+            "CREATE INDEX IF NOT EXISTS sites_order ON sites(deletion_pending_at, sort_order)",
+            "CREATE INDEX IF NOT EXISTS sites_url ON sites(url)",
+            """
+            CREATE TABLE IF NOT EXISTS site_tags (
+                site_id TEXT NOT NULL REFERENCES sites(id) ON DELETE CASCADE,
+                tag_id TEXT NOT NULL REFERENCES tags(id) ON DELETE RESTRICT,
+                sort_order INTEGER NOT NULL,
+                PRIMARY KEY (site_id, tag_id),
+                UNIQUE (site_id, sort_order)
+            )
+            """,
+            "CREATE INDEX IF NOT EXISTS site_tags_tag ON site_tags(tag_id, site_id)",
+            """
+            CREATE TABLE IF NOT EXISTS task_definitions (
+                id TEXT PRIMARY KEY,
+                tag_id TEXT REFERENCES tags(id) ON DELETE RESTRICT,
+                tag_name TEXT NOT NULL,
+                text TEXT NOT NULL,
+                repeat_kind TEXT NOT NULL,
+                start_day REAL NOT NULL,
+                end_day REAL,
+                is_enabled INTEGER NOT NULL,
+                deleted_at REAL,
+                sort_order INTEGER NOT NULL,
+                payload_json BLOB NOT NULL
+            )
+            """,
+            "CREATE INDEX IF NOT EXISTS task_definitions_active ON task_definitions(deleted_at, sort_order)",
+            "CREATE INDEX IF NOT EXISTS task_definitions_tag ON task_definitions(tag_id, deleted_at)",
+            """
+            CREATE TABLE IF NOT EXISTS task_definition_versions (
+                id TEXT PRIMARY KEY,
+                definition_id TEXT NOT NULL,
+                tag_id TEXT REFERENCES tags(id) ON DELETE RESTRICT,
+                tag_name TEXT NOT NULL,
+                content_hash TEXT NOT NULL UNIQUE,
+                created_at REAL NOT NULL,
+                payload_json BLOB NOT NULL
+            )
+            """,
+            "CREATE INDEX IF NOT EXISTS task_versions_definition ON task_definition_versions(definition_id)",
+            """
+            CREATE TABLE IF NOT EXISTS task_occurrences (
+                id TEXT PRIMARY KEY,
+                definition_id TEXT NOT NULL REFERENCES task_definitions(id) ON DELETE RESTRICT,
+                version_id TEXT REFERENCES task_definition_versions(id) ON DELETE RESTRICT,
+                status TEXT NOT NULL,
+                scheduled_day REAL NOT NULL,
+                effective_day REAL NOT NULL,
+                finished_logical_day REAL,
+                sort_order INTEGER NOT NULL,
+                payload_json BLOB NOT NULL
+            )
+            """,
+            "CREATE INDEX IF NOT EXISTS task_occurrences_status_day ON task_occurrences(status, effective_day, sort_order)",
+            "CREATE INDEX IF NOT EXISTS task_occurrences_definition ON task_occurrences(definition_id, scheduled_day)",
+            "CREATE INDEX IF NOT EXISTS task_occurrences_version ON task_occurrences(version_id)",
+            """
+            CREATE TABLE IF NOT EXISTS task_templates (
+                id TEXT PRIMARY KEY,
+                tag_id TEXT REFERENCES tags(id) ON DELETE RESTRICT,
+                tag_name TEXT NOT NULL,
+                sort_order INTEGER NOT NULL,
+                payload_json BLOB NOT NULL
+            )
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS day_records (
+                day_key TEXT PRIMARY KEY,
+                photo_file_name TEXT,
+                payload_json BLOB NOT NULL
+            )
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS done_history (
+                id TEXT PRIMARY KEY,
+                kind TEXT NOT NULL CHECK (kind IN ('site','task')),
+                source_id TEXT NOT NULL,
+                logical_day REAL NOT NULL,
+                completed_at REAL NOT NULL,
+                name TEXT NOT NULL,
+                sort_order INTEGER NOT NULL,
+                payload_json BLOB NOT NULL,
+                UNIQUE (kind, source_id, logical_day)
+            )
+            """,
+            "CREATE INDEX IF NOT EXISTS done_history_day ON done_history(logical_day, completed_at)",
+            """
+            CREATE TABLE IF NOT EXISTS novel_progress (
+                site_id TEXT PRIMARY KEY,
+                url TEXT NOT NULL,
+                payload_json BLOB NOT NULL
+            )
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS novel_episodes (
+                site_id TEXT NOT NULL,
+                sort_order INTEGER NOT NULL,
+                url TEXT NOT NULL,
+                PRIMARY KEY (site_id, sort_order)
+            )
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS saved_pages (
+                site_id TEXT NOT NULL REFERENCES sites(id) ON DELETE CASCADE,
+                normalized_url TEXT NOT NULL,
+                url TEXT NOT NULL,
+                file_name TEXT NOT NULL,
+                saved_at REAL NOT NULL,
+                first_saved_at REAL NOT NULL,
+                etag TEXT,
+                last_modified TEXT,
+                byte_count INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (site_id, normalized_url)
+            )
+            """,
+            "CREATE INDEX IF NOT EXISTS saved_pages_site_order ON saved_pages(site_id, first_saved_at)",
+            """
+            CREATE TABLE IF NOT EXISTS points_account (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                balance INTEGER NOT NULL CHECK (balance >= 0),
+                activated_at REAL NOT NULL,
+                unlock_price_version INTEGER
+            )
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS point_unlocks (
+                unlock_id TEXT PRIMARY KEY
+            )
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS point_awards (
+                award_key TEXT PRIMARY KEY,
+                points INTEGER,
+                awarded_at REAL
+            )
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS health_awards (
+                period_key TEXT PRIMARY KEY
+            )
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS reminders (
+                id TEXT PRIMARY KEY,
+                sort_order INTEGER NOT NULL,
+                is_enabled INTEGER NOT NULL,
+                link_id TEXT,
+                payload_json BLOB NOT NULL
+            )
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS day_periods (
+                id TEXT PRIMARY KEY,
+                start_day_key TEXT NOT NULL,
+                end_day_key TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                payload_json BLOB NOT NULL,
+                CHECK (start_day_key <= end_day_key)
+            )
+            """,
+            """
+            CREATE TRIGGER IF NOT EXISTS day_periods_no_overlap_insert
+            BEFORE INSERT ON day_periods
+            WHEN EXISTS (
+                SELECT 1 FROM day_periods
+                WHERE NEW.start_day_key <= end_day_key
+                  AND start_day_key <= NEW.end_day_key
+            )
+            BEGIN
+                SELECT RAISE(ABORT, 'day period overlap');
+            END
+            """,
+            """
+            CREATE TRIGGER IF NOT EXISTS day_periods_no_overlap_update
+            BEFORE UPDATE ON day_periods
+            WHEN EXISTS (
+                SELECT 1 FROM day_periods
+                WHERE id <> NEW.id
+                  AND NEW.start_day_key <= end_day_key
+                  AND start_day_key <= NEW.end_day_key
+            )
+            BEGIN
+                SELECT RAISE(ABORT, 'day period overlap');
+            END
+            """
+        ]
+        for statement in statements {
+            try db.execute(statement)
+        }
+        try db.execute(
+            "INSERT INTO meta(key,value) VALUES('schema_version',?) "
+                + "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            values: [.text(String(version))])
+    }
+}
+
+enum CoreDatabasePreparation: Equatable {
+    case ready
+    case newInstall
+    case migrationRequired
+    /// `protectAll` is true when the database itself cannot
+    /// be trusted (unreadable, broken relations, missing
+    /// first-launch flag), so no unit may be overwritten. It
+    /// is false when the data read fine and only the marker
+    /// file is missing, which the user's choice can repair.
+    case anomaly([String], protectAll: Bool)
+}
+
+enum CoreDatabase {
+    static let fileName = "mainichi-chotto.sqlite3"
+    static let temporaryFileName = "mainichi-chotto-migration.sqlite3"
+
+    static let legacyKeys = [
+        "pocketLink.items.v1",
+        "pocketLink.categories.v1",
+        "pocketLink.tagColors.v1",
+        "pocketLink.hiddenFromTagBarTags.v1",
+        "pocketLink.tagDisplayOrder",
+        "pocketLink.taskFeature.v1",
+        "pocketLink.dayRecords.v1",
+        "pocketLink.doneHistory.v1",
+        "pocketLink.doneHistorySeeded.v1",
+        "pocketLink.novelProgress.v1",
+        "pocketLink.novelEpisodeLists.v1",
+        "pocketLink.points.v1",
+        "pocketLink.reminders.v1",
+        "pocketLink.dayPeriodOverrides",
+        "pocketLink.seeded.v1"
+    ]
+
+    private static let lock = NSRecursiveLock()
+    private static var connection: SQLiteConnection?
+    private static var transactionDepth = 0
+    private static var restoreTransactionActive = false
+
+    static var directory: URL? {
+        FileManager.default.urls(
+            for: .applicationSupportDirectory,
+            in: .userDomainMask).first
+    }
+
+    static var databaseURL: URL? {
+        directory?.appendingPathComponent(fileName)
+    }
+
+    static var temporaryDatabaseURL: URL? {
+        directory?.appendingPathComponent(temporaryFileName)
+    }
+
+    static var databaseExists: Bool {
+        guard let databaseURL else { return false }
+        return FileManager.default.fileExists(atPath: databaseURL.path)
+    }
+
+    static var legacyDataExists: Bool {
+        let defaults = UserDefaults.standard
+        if legacyKeys.contains(where: {
+            defaults.object(forKey: $0) != nil
+        }) {
+            return true
+        }
+        // Health settings stay in UserDefaults, but an awarded
+        // period key inside the old combined value is centre
+        // data and must be migrated before it can be separated.
+        if let data = defaults.data(
+            forKey: "pocketLink.healthSteps.v1"),
+           let state = try? JSONDecoder().decode(
+               HealthStepsState.self, from: data),
+           !state.awardedPeriodKeys.isEmpty {
+            return true
+        }
+        return false
+    }
+
+    /// Identity of a file on disk (device + inode), used to
+    /// tell "the same database file as last time" apart from
+    /// "a different file was put in its place". Normal SQLite
+    /// writes keep the identity; replacing, moving or
+    /// deleting the file changes or removes it. Size and
+    /// modification time are deliberately not part of this:
+    /// our own writes change those on every save, so keying
+    /// the cache on them would re-run a full integrity check
+    /// after every write. The remaining gap is an external
+    /// in-place overwrite of the same file, which no identity
+    /// check can see; SQLite itself reports that on access.
+    private struct FileIdentity: Equatable {
+        var device: UInt64
+        var inode: UInt64
+    }
+
+    private static func fileIdentity(
+        at url: URL?
+    ) -> FileIdentity? {
+        guard let url,
+              let attributes = try? FileManager.default
+                  .attributesOfItem(atPath: url.path),
+              let device = attributes[.systemNumber]
+                  as? NSNumber,
+              let inode = attributes[.systemFileNumber]
+                  as? NSNumber
+        else { return nil }
+        return FileIdentity(
+            device: device.uint64Value,
+            inode: inode.uint64Value)
+    }
+
+    /// Cached startup decision for one database file and one
+    /// marker file. Routine loads and saves are frequent, and
+    /// inspecting the database means a full integrity and
+    /// foreign-key check, so a decision (ready or anomaly,
+    /// including a newer `schema_version`) is reused while
+    /// both files are still the same files. Any change to
+    /// either identity discards the cache and the stale
+    /// connection with it, so an externally swapped or
+    /// deleted database is never trusted on an old `ready`.
+    private struct PreparationCache {
+        var database: FileIdentity
+        var marker: FileIdentity?
+        var result: CoreDatabasePreparation
+        /// Known once the database has been inspected or
+        /// installed by us; nil when inspection failed before
+        /// the flags could be read.
+        var migrationCompleted: Bool?
+    }
+
+    private static var preparationCache: PreparationCache?
+    /// Identity of the file the open connection points at.
+    private static var connectionDatabaseIdentity: FileIdentity?
+    /// Database identity whose legacy values have already
+    /// been checked (and reconciled away when migration had
+    /// completed) in this process, so `prepareForUse` does
+    /// not scan the legacy defaults keys, or re-inspect the
+    /// database, on every load. A different database file, or
+    /// the next process launch, checks again. Legacy values
+    /// written after this point in the same process (the
+    /// health awarded keys held in settings while points are
+    /// protected are the known case) are therefore left for
+    /// their owner to save into the database, never cleared
+    /// by reconciliation behind its back.
+    private static var legacyReconciledDatabase: FileIdentity?
+
+    /// Drops the cached decision and, outside a transaction,
+    /// the connection that pointed at the old file. Inside a
+    /// transaction the connection is left alone here;
+    /// `openLocked` refuses to keep using it instead.
+    private static func invalidatePreparationCacheLocked() {
+        preparationCache = nil
+        legacyReconciledDatabase = nil
+        if transactionDepth == 0, connection != nil {
+            connection?.close()
+            connection = nil
+            connectionDatabaseIdentity = nil
+        }
+    }
+
+    /// Records a database that has just passed inspection
+    /// (or was just installed and marked) as ready, keyed to
+    /// the files as they are now.
+    private static func markVerifiedReadyLocked(
+        migrationCompleted: Bool
+    ) {
+        guard let database = fileIdentity(at: databaseURL),
+              let marker = fileIdentity(
+                  at: StartupGuard.markerURL)
+        else {
+            preparationCache = nil
+            return
+        }
+        if legacyReconciledDatabase != database {
+            legacyReconciledDatabase = nil
+        }
+        preparationCache = PreparationCache(
+            database: database, marker: marker,
+            result: .ready,
+            migrationCompleted: migrationCompleted)
+    }
+
+    private struct DatabaseInspection {
+        var firstLaunchCompleted: Bool
+        var migrationCompleted: Bool
+    }
+
+    /// Inspects the database file through a read-only
+    /// connection. Nothing is created or repaired here: an
+    /// empty file, a file without the schema, or a corrupt
+    /// file is reported exactly as found.
+    private static func inspectDatabaseReadOnly(
+    ) throws -> DatabaseInspection {
+        guard let databaseURL else {
+            throw CoreDatabaseError.unavailable(
+                "データベースの保存先が見つかりません。")
+        }
+        let db = try SQLiteConnection(
+            url: databaseURL, readOnly: true)
+        defer { db.close() }
+        let integrity = try db.query(
+            "PRAGMA integrity_check").first?.first?.string
+        guard integrity == "ok" else {
+            throw CoreDatabaseError.invalidData(
+                "データベース：保存されているデータの関係が壊れています。")
+        }
+        let foreignKeys = try db.query("PRAGMA foreign_key_check")
+        guard foreignKeys.isEmpty else {
+            throw CoreDatabaseError.invalidData(
+                "データベース：保存されているデータの関係が壊れています。")
+        }
+        let hasMeta = try db.query(
+            "SELECT 1 FROM sqlite_master "
+                + "WHERE type = 'table' AND name = 'meta'")
+        guard !hasMeta.isEmpty else {
+            throw CoreDatabaseError.invalidData(
+                "データベース：保存されているデータを読めませんでした。")
+        }
+        let schemaVersion = try metaValue(
+            "schema_version", in: db)
+        // A different version, newer included, is an anomaly
+        // for the startup screen, never something to repair,
+        // downgrade or migrate here: future schema migration
+        // is out of scope for this version, and opening the
+        // file for writing must not rewrite its version.
+        guard schemaVersion == String(CoreDatabaseSchema.version)
+        else {
+            throw CoreDatabaseError.invalidData(
+                "データベース：保存されているデータを読めませんでした。")
+        }
+        return DatabaseInspection(
+            firstLaunchCompleted: try metaValue(
+                "first_launch_completed", in: db) == "1",
+            migrationCompleted: try metaValue(
+                "migration_completed", in: db) == "1")
+    }
+
+    /// Read-only startup decision. It never creates, repairs
+    /// or deletes anything: a stale temporary migration
+    /// database is left for the next migration / creation to
+    /// discard, and is never promoted.
+    static func preparation() -> CoreDatabasePreparation {
+        lock.lock()
+        defer { lock.unlock() }
+        let databaseIdentity = fileIdentity(at: databaseURL)
+        let markerIdentity = fileIdentity(
+            at: StartupGuard.markerURL)
+        if let databaseIdentity {
+            if let cache = preparationCache,
+               cache.database == databaseIdentity,
+               cache.marker == markerIdentity {
+                return cache.result
+            }
+            // A different database or marker file than the
+            // cached decision was made for: the old decision,
+            // and any connection to the old file, are stale.
+            if preparationCache != nil {
+                invalidatePreparationCacheLocked()
+            }
+            func cacheAndReturn(
+                _ result: CoreDatabasePreparation,
+                migrationCompleted: Bool?
+            ) -> CoreDatabasePreparation {
+                preparationCache = PreparationCache(
+                    database: databaseIdentity,
+                    marker: markerIdentity, result: result,
+                    migrationCompleted: migrationCompleted)
+                return result
+            }
+            do {
+                let inspection = try inspectDatabaseReadOnly()
+                if !inspection.firstLaunchCompleted {
+                    return cacheAndReturn(
+                        .anomaly([
+                            "データベース：初回起動の完了記録が見つかりません。"
+                        ], protectAll: true),
+                        migrationCompleted:
+                            inspection.migrationCompleted)
+                }
+                if markerIdentity == nil {
+                    return cacheAndReturn(
+                        .anomaly([
+                            "データベース：以前使っていた目印が見つかりません。"
+                        ], protectAll: false),
+                        migrationCompleted:
+                            inspection.migrationCompleted)
+                }
+                return cacheAndReturn(
+                    .ready,
+                    migrationCompleted:
+                        inspection.migrationCompleted)
+            } catch let error as CoreDatabaseError {
+                return cacheAndReturn(
+                    .anomaly(
+                        [error.localizedDescription],
+                        protectAll: true),
+                    migrationCompleted: nil)
+            } catch {
+                return cacheAndReturn(
+                    .anomaly([
+                        "データベース：保存されているデータを読めませんでした。"
+                    ], protectAll: true),
+                    migrationCompleted: nil)
+            }
+        }
+        if databaseExists {
+            // The file is there but its identity cannot be
+            // read, so no cached decision may stand in for
+            // inspecting it, and it is not a new install.
+            if preparationCache != nil {
+                invalidatePreparationCacheLocked()
+            }
+            return .anomaly([
+                "データベース：保存されているデータを読めませんでした。"
+            ], protectAll: true)
+        }
+        // No database file: a cached ready/anomaly decision
+        // and a connection to the removed file are stale.
+        if preparationCache != nil
+            || connectionDatabaseIdentity != nil {
+            invalidatePreparationCacheLocked()
+        }
+        if legacyDataExists {
+            return .migrationRequired
+        }
+        if StartupGuard.markerExists {
+            if !backupDatabaseURLs().isEmpty {
+                return .anomaly([
+                    "主要データ：データベースの置き換えが途中で止まった形跡があります。置き換え前のデータベースが残っています。"
+                ], protectAll: false)
+            }
+            return .anomaly([
+                "主要データ：以前使っていた形跡があるのに、データベースが見つかりません。"
+            ], protectAll: false)
+        }
+        return .newInstall
+    }
+
+    static var isReady: Bool {
+        preparation() == .ready
+    }
+
+    /// Creates the first database for a genuine new install, or
+    /// after the user explicitly chose to use / initialise /
+    /// restore when only the marker remained. The database flag
+    /// is written before the marker file.
+    @discardableResult
+    static func createEmptyDatabase() throws -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        if databaseExists {
+            // Only a database that passes read-only inspection
+            // may gain the marker and have legacy data
+            // reconciled away. A broken / unflagged database
+            // is left exactly as found.
+            let inspection = try inspectDatabaseReadOnly()
+            guard inspection.firstLaunchCompleted else {
+                throw CoreDatabaseError.invalidData(
+                    "既存のデータベースを読めませんでした。")
+            }
+            guard StartupGuard.createMarker() else {
+                throw CoreDatabaseError.unavailable(
+                    "初回起動の目印を作れませんでした。")
+            }
+            markVerifiedReadyLocked(
+                migrationCompleted: inspection.migrationCompleted)
+            removeTemporaryDatabaseLocked()
+            reconcileLegacyAfterMigrationLocked()
+            removeStaleBackupDatabasesLocked()
+            return true
+        }
+        if recoverBackupDatabaseLocked() {
+            // An interrupted swap set the previous database
+            // aside; putting it back is not creating an empty
+            // one, whatever the user chose on the screen.
+            return try createEmptyDatabase()
+        }
+        if legacyDataExists {
+            try migrateLocked()
+            return true
+        }
+        var snapshot = CoreDataSnapshot()
+        snapshot.tags = [
+            CoreTagRecord(
+                id: UUID(), name: "勉強", kind: .normal,
+                color: nil, displayOrder: 0,
+                hiddenFromTagBar: false, deletedAt: nil),
+            CoreTagRecord(
+                id: UUID(), name: "ゲーム", kind: .normal,
+                color: nil, displayOrder: 1,
+                hiddenFromTagBar: false, deletedAt: nil),
+            CoreTagRecord(
+                id: UUID(), name: "ナレッジ", kind: .normal,
+                color: nil, displayOrder: 2,
+                hiddenFromTagBar: false, deletedAt: nil),
+            CoreTagRecord(
+                id: UUID(), name: "タスク", kind: .task,
+                color: nil, displayOrder: 3,
+                hiddenFromTagBar: false, deletedAt: nil)
+        ]
+        snapshot.displayOrder = ["すべて", "勉強", "ゲーム", "ナレッジ", "タスク", "なし"]
+        snapshot.tagKinds = ["タスク": .task]
+        try installSnapshotLocked(snapshot, migrationCompleted: false)
+        return true
+    }
+
+    /// Migrates legacy centre data. Legacy values are only read
+    /// until the temporary database has been validated, moved
+    /// into place, flagged and marked; they are deleted last.
+    static func migrateIfNeeded() throws {
+        lock.lock()
+        defer { lock.unlock() }
+        switch preparation() {
+        case .ready:
+            // A crash between marking and deleting legacy
+            // data leaves both copies; finish that last step.
+            removeTemporaryDatabaseLocked()
+            reconcileLegacyAfterMigrationLocked()
+            removeStaleBackupDatabasesLocked()
+        case .newInstall:
+            removeTemporaryDatabaseLocked()
+        case .migrationRequired:
+            try migrateLocked()
+        case .anomaly(let messages, _):
+            throw CoreDatabaseError.invalidData(
+                messages.joined(separator: "\n"))
+        }
+    }
+
+    /// Used by background entrances that can run before the
+    /// startup screen. It performs the same safe migration, but
+    /// never creates a database over an anomaly.
+    static func prepareForUse() {
+        registerDayPeriodHandlers()
+        lock.lock()
+        defer { lock.unlock() }
+        switch preparation() {
+        case .ready:
+            // Once per database file in this process: finish
+            // a migration interrupted after marking (legacy
+            // centre values), and remove the unread old
+            // `mirror.*` shared copies even when the legacy
+            // centre values are already gone. Later loads
+            // take the cached decision and skip both scans.
+            if legacyReconciledDatabase
+                != preparationCache?.database {
+                reconcileLegacyAfterMigrationLocked()
+            }
+        case .migrationRequired:
+            try? migrateLocked()
+        case .newInstall, .anomaly:
+            return
+        }
+    }
+
+    private static func migrateLocked() throws {
+        // A previous production database set aside by an
+        // interrupted swap is newer than the legacy values;
+        // recover it instead of migrating over it.
+        if !databaseExists, recoverBackupDatabaseLocked() {
+            let inspection = try inspectDatabaseReadOnly()
+            guard inspection.firstLaunchCompleted else {
+                throw CoreDatabaseError.invalidData(
+                    "既存のデータベースを読めませんでした。")
+            }
+            guard StartupGuard.createMarker() else {
+                throw CoreDatabaseError.unavailable(
+                    "初回起動の目印を作れませんでした。")
+            }
+            markVerifiedReadyLocked(
+                migrationCompleted: inspection.migrationCompleted)
+            removeTemporaryDatabaseLocked()
+            reconcileLegacyAfterMigrationLocked()
+            removeStaleBackupDatabasesLocked()
+            return
+        }
+        let snapshot = try LegacyCoreDataReader.read()
+        try installSnapshotLocked(snapshot, migrationCompleted: true)
+        removeLegacyDataLocked()
+        removeLegacyMirrorCopiesLocked()
+    }
+
+    /// Builds the snapshot in a temporary database, validates
+    /// it, and only then swaps it into place. The previous
+    /// production database (with its WAL sidecars) is moved
+    /// aside first and put back if the swap or the reopen
+    /// fails, so a failed install never leaves the app
+    /// without the database it had. The aside copy is removed
+    /// only after the new database is in place and marked.
+    private static func installSnapshotLocked(
+        _ snapshot: CoreDataSnapshot,
+        migrationCompleted: Bool
+    ) throws {
+        guard let directory, let databaseURL,
+              let temporaryDatabaseURL else {
+            throw CoreDatabaseError.unavailable(
+                "データベースの保存先が見つかりません。")
+        }
+        // Normalise before touching anything on disk.
+        let normalized = try CoreDataSnapshotNormalizer
+            .normalized(snapshot)
+        closeConnectionLocked()
+        removeTemporaryDatabaseLocked()
+        let backupURL = directory.appendingPathComponent(
+            "mainichi-chotto-previous-\(UUID().uuidString).sqlite3")
+        var movedProductionAside = false
+        var movedTemporaryIntoPlace = false
+        var markerFailed = false
+        do {
+            let temporary = try SQLiteConnection(
+                url: temporaryDatabaseURL)
+            do {
+                try CoreDatabaseSchema.create(in: temporary)
+                try writeSnapshot(normalized, in: temporary)
+                try setMeta(
+                    "first_launch_completed", "1", in: temporary)
+                try setMeta(
+                    "migration_completed",
+                    migrationCompleted ? "1" : "0", in: temporary)
+                try validateDatabase(temporary, against: normalized)
+                try temporary.checkpoint()
+            } catch {
+                temporary.close()
+                removeTemporaryDatabaseLocked()
+                throw error
+            }
+            temporary.close()
+            if FileManager.default.fileExists(
+                atPath: databaseURL.path) {
+                try moveDatabaseFiles(
+                    from: databaseURL, to: backupURL)
+                movedProductionAside = true
+            }
+            do {
+                try moveDatabaseFiles(
+                    from: temporaryDatabaseURL, to: databaseURL)
+                movedTemporaryIntoPlace = true
+            } catch {
+                if movedProductionAside {
+                    try? moveDatabaseFiles(
+                        from: backupURL, to: databaseURL)
+                }
+                throw error
+            }
+            _ = try openLocked(allowUnmarked: true)
+            guard StartupGuard.createMarker() else {
+                // The database and its flag are complete, but
+                // legacy data (and the aside copy) are
+                // deliberately kept. The next launch reports
+                // the marker mismatch instead of silently
+                // deleting the only other copies.
+                markerFailed = true
+                throw CoreDatabaseError.unavailable(
+                    "初回起動の目印を作れませんでした。")
+            }
+            markVerifiedReadyLocked(
+                migrationCompleted: migrationCompleted)
+            // The new database is in place and marked, so
+            // the unread old shared copies can go now. On
+            // the marker-failure path above they are kept
+            // with the legacy data.
+            removeLegacyMirrorCopiesLocked()
+            removeDatabaseFiles(at: backupURL)
+            removeStaleBackupDatabasesLocked()
+            removeTemporaryDatabaseLocked()
+        } catch {
+            closeConnectionLocked()
+            if movedTemporaryIntoPlace, movedProductionAside,
+               !markerFailed {
+                // The new database could not be reopened;
+                // put the previous one back.
+                removeDatabaseFiles(at: databaseURL)
+                try? moveDatabaseFiles(
+                    from: backupURL, to: databaseURL)
+            }
+            removeTemporaryDatabaseLocked()
+            throw error
+        }
+    }
+
+    private static let databaseFileSuffixes = [
+        "", "-wal", "-shm", "-journal"
+    ]
+
+    /// Moves a database and its sidecars together. Leaving a
+    /// stale `-wal` behind would let SQLite replay the old
+    /// database's journal into the new file.
+    private static func moveDatabaseFiles(
+        from source: URL, to destination: URL
+    ) throws {
+        var moved: [String] = []
+        do {
+            for suffix in databaseFileSuffixes {
+                let from = URL(
+                    fileURLWithPath: source.path + suffix)
+                guard FileManager.default.fileExists(
+                    atPath: from.path) else { continue }
+                try FileManager.default.moveItem(
+                    at: from,
+                    to: URL(
+                        fileURLWithPath: destination.path + suffix))
+                moved.append(suffix)
+            }
+        } catch {
+            for suffix in moved {
+                try? FileManager.default.moveItem(
+                    at: URL(
+                        fileURLWithPath: destination.path + suffix),
+                    to: URL(fileURLWithPath: source.path + suffix))
+            }
+            throw error
+        }
+    }
+
+    private static func removeDatabaseFiles(at url: URL) {
+        for suffix in databaseFileSuffixes {
+            try? FileManager.default.removeItem(
+                at: URL(fileURLWithPath: url.path + suffix))
+        }
+    }
+
+    private static func backupDatabaseURLs() -> [URL] {
+        guard let directory,
+              let names = try? FileManager.default
+                  .contentsOfDirectory(atPath: directory.path)
+        else { return [] }
+        return names
+            .filter {
+                $0.hasPrefix("mainichi-chotto-previous-")
+                    && $0.hasSuffix(".sqlite3")
+            }
+            .map { directory.appendingPathComponent($0) }
+    }
+
+    /// Puts back a production database that an interrupted
+    /// swap set aside. Only called when no production
+    /// database is in place.
+    @discardableResult
+    private static func recoverBackupDatabaseLocked() -> Bool {
+        guard let databaseURL, !databaseExists else {
+            return false
+        }
+        let candidates = backupDatabaseURLs().sorted {
+            let left = (try? $0.resourceValues(
+                forKeys: [.contentModificationDateKey]))?
+                .contentModificationDate ?? .distantPast
+            let right = (try? $1.resourceValues(
+                forKeys: [.contentModificationDateKey]))?
+                .contentModificationDate ?? .distantPast
+            return left > right
+        }
+        guard let newest = candidates.first else { return false }
+        do {
+            try moveDatabaseFiles(from: newest, to: databaseURL)
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    /// Aside copies are superseded once a production database
+    /// is verified in place.
+    private static func removeStaleBackupDatabasesLocked() {
+        guard databaseExists else { return }
+        for url in backupDatabaseURLs() {
+            removeDatabaseFiles(at: url)
+        }
+    }
+
+    /// Finishes the cleanup that follows a usable database:
+    /// legacy centre values are removed only when migration
+    /// completed (they are the migration source until then),
+    /// while the unread old `mirror.*` shared copies are
+    /// removed on any ready startup, including a migrated
+    /// install whose legacy centre values are already gone
+    /// and a fresh-install database. Callers only reach here
+    /// with an inspected database and its marker in place
+    /// (ready preparation, or the user's explicit choice in
+    /// `createEmptyDatabase`), never during migration or
+    /// over an anomaly, so nothing a startup decision still
+    /// needs is deleted. Runs once per database file in this
+    /// process; an inspection failure is not remembered, so
+    /// a later launch retries.
+    private static func reconcileLegacyAfterMigrationLocked() {
+        guard let identity = fileIdentity(at: databaseURL),
+              legacyReconciledDatabase != identity,
+              StartupGuard.markerExists
+        else { return }
+        let migrationCompleted: Bool
+        if let cache = preparationCache,
+           cache.database == identity,
+           cache.marker == fileIdentity(
+               at: StartupGuard.markerURL),
+           let known = cache.migrationCompleted {
+            migrationCompleted = known
+        } else if let inspection = try? inspectDatabaseReadOnly(),
+                  inspection.firstLaunchCompleted {
+            migrationCompleted = inspection.migrationCompleted
+        } else {
+            return
+        }
+        if migrationCompleted, legacyDataExists {
+            removeLegacyDataLocked()
+        }
+        removeLegacyMirrorCopiesLocked()
+        legacyReconciledDatabase = identity
+    }
+
+    private static func removeLegacyDataLocked() {
+        let defaults = UserDefaults.standard
+        // Split the two values that mixed settings with centre
+        // data before deleting the old combined keys. Theme
+        // choice and health settings remain settings; balances,
+        // unlocks, awards and health award keys now live in DB.
+        if let data = defaults.data(forKey: "pocketLink.points.v1"),
+           let state = try? JSONDecoder().decode(
+               PointsBackupState.self, from: data) {
+            RewardPointsStore.saveThemeSettings(
+                themeMode: state.themeMode,
+                selectedThemeID: state.selectedThemeID,
+                initialFreeThemeID: state.initialFreeThemeID,
+                specialBackgroundID: state.specialBackgroundID)
+        }
+        if let data = defaults.data(
+            forKey: "pocketLink.healthSteps.v1"),
+           var state = try? JSONDecoder().decode(
+               HealthStepsState.self, from: data),
+           !state.awardedPeriodKeys.isEmpty,
+           // Only clear the setting copy once the database
+           // ledger actually holds these keys. Keys written
+           // while points were protected, or left behind by
+           // a restore whose snapshot did not carry them,
+           // stay in the setting for the health store to
+           // union in and save, instead of being dropped
+           // here and paid a second time.
+           healthAwardedKeysAreInDatabaseLocked(
+               state.awardedPeriodKeys) {
+            state.awardedPeriodKeys = []
+            if let encoded = try? JSONEncoder().encode(state) {
+                defaults.set(
+                    encoded, forKey: "pocketLink.healthSteps.v1")
+            }
+        }
+        for key in legacyKeys {
+            defaults.removeObject(forKey: key)
+        }
+    }
+
+    private static func healthAwardedKeysAreInDatabaseLocked(
+        _ keys: [String]
+    ) -> Bool {
+        guard let databaseURL, databaseExists,
+              let db = try? SQLiteConnection(
+                  url: databaseURL, readOnly: true)
+        else { return false }
+        defer { db.close() }
+        guard let rows = try? db.query(
+            "SELECT period_key FROM health_awards")
+        else { return false }
+        let stored = Set(rows.compactMap { $0.first?.string })
+        return Set(keys).isSubset(of: stored)
+    }
+
+    /// Removes only the known unread old shared copies:
+    /// exactly `mirror.` plus each name in
+    /// `SharedDataMirror.legacyMirroredKeys`, in the App
+    /// Group defaults. Nothing writes or reads those keys
+    /// any more. This is deliberately not a prefix sweep,
+    /// and the shared data still in use (widget / Watch
+    /// display copies, badge count and entry IDs,
+    /// notification reconciliation, pending actions) lives
+    /// under other keys and is never touched here.
+    private static func removeLegacyMirrorCopiesLocked() {
+        guard let shared = PhoneWidgetAppGroup.defaults else {
+            return
+        }
+        for key in SharedDataMirror.legacyMirroredKeys {
+            shared.removeObject(forKey: "mirror." + key)
+        }
+        shared.synchronize()
+    }
+
+    private static func removeTemporaryDatabaseLocked() {
+        guard let temporaryDatabaseURL else { return }
+        removeDatabaseSidecars(for: temporaryDatabaseURL)
+        try? FileManager.default.removeItem(
+            at: temporaryDatabaseURL)
+    }
+
+    private static func removeDatabaseSidecars(for url: URL) {
+        for suffix in ["-wal", "-shm", "-journal"] {
+            try? FileManager.default.removeItem(
+                at: URL(fileURLWithPath: url.path + suffix))
+        }
+    }
+
+    private static func closeConnectionLocked() {
+        connection?.close()
+        connection = nil
+        connectionDatabaseIdentity = nil
+        transactionDepth = 0
+        restoreTransactionActive = false
+        preparationCache = nil
+        legacyReconciledDatabase = nil
+    }
+
+    /// Opens the production database for writing. It never
+    /// creates the file or the schema: a missing, empty,
+    /// broken, unflagged or newer-version database is an
+    /// anomaly for the startup screen, not something a
+    /// background entrance may silently turn into a fresh
+    /// database. This is the guard every save funnels
+    /// through, so callers do not need their own
+    /// database-exists check to avoid creating one.
+    /// `allowUnmarked` is only for reopening a just-swapped
+    /// database before its marker file is created.
+    private static func openLocked(
+        allowUnmarked: Bool = false
+    ) throws -> SQLiteConnection {
+        let databaseIdentity = fileIdentity(at: databaseURL)
+        let markerIdentity = fileIdentity(
+            at: StartupGuard.markerURL)
+        if let connection {
+            guard let databaseIdentity,
+                  databaseIdentity
+                      == connectionDatabaseIdentity
+            else {
+                // The file the connection points at was
+                // removed or replaced outside the app.
+                // Writing through it would silently write
+                // to the old file, so refuse inside a
+                // transaction (rolling it back) and reopen
+                // after inspection outside one.
+                guard transactionDepth == 0 else {
+                    throw CoreDatabaseError.invalidData(
+                        "データベース：保存されているデータを読めませんでした。")
+                }
+                connection.close()
+                CoreDatabase.connection = nil
+                connectionDatabaseIdentity = nil
+                preparationCache = nil
+                legacyReconciledDatabase = nil
+                return try openLocked(
+                    allowUnmarked: allowUnmarked)
+            }
+            if let cache = preparationCache,
+               cache.database == databaseIdentity,
+               cache.marker == markerIdentity {
+                if cache.result == .ready || allowUnmarked {
+                    return connection
+                }
+                if case .anomaly(let messages, _)
+                    = cache.result {
+                    throw CoreDatabaseError.invalidData(
+                        messages.joined(separator: "\n"))
+                }
+                return connection
+            }
+            if allowUnmarked {
+                // Just swapped in, marker not created yet.
+                return connection
+            }
+            // No current decision for these files (the marker
+            // appeared or vanished, or the connection was
+            // opened unmarked): inspect before trusting it.
+            let inspection = try inspectDatabaseReadOnly()
+            guard inspection.firstLaunchCompleted else {
+                throw CoreDatabaseError.invalidData(
+                    "データベース：初回起動の完了記録が見つかりません。")
+            }
+            guard markerIdentity != nil else {
+                throw CoreDatabaseError.invalidData(
+                    "データベース：以前使っていた目印が見つかりません。")
+            }
+            markVerifiedReadyLocked(
+                migrationCompleted: inspection.migrationCompleted)
+            return connection
+        }
+        guard let databaseURL, let databaseIdentity else {
+            throw CoreDatabaseError.unavailable(
+                "データベースが見つかりません。")
+        }
+        if let cache = preparationCache,
+           cache.database == databaseIdentity,
+           cache.marker == markerIdentity {
+            if case .anomaly(let messages, _) = cache.result,
+               !allowUnmarked {
+                throw CoreDatabaseError.invalidData(
+                    messages.joined(separator: "\n"))
+            }
+        } else {
+            let inspection = try inspectDatabaseReadOnly()
+            guard inspection.firstLaunchCompleted else {
+                throw CoreDatabaseError.invalidData(
+                    "データベース：初回起動の完了記録が見つかりません。")
+            }
+            guard allowUnmarked || markerIdentity != nil else {
+                throw CoreDatabaseError.invalidData(
+                    "データベース：以前使っていた目印が見つかりません。")
+            }
+            if markerIdentity != nil {
+                markVerifiedReadyLocked(
+                    migrationCompleted:
+                        inspection.migrationCompleted)
+            }
+        }
+        // No CREATE flag: if the file vanished after the
+        // checks above, this fails instead of creating an
+        // empty database.
+        let opened = try SQLiteConnection(
+            url: databaseURL, createIfMissing: false)
+        connection = opened
+        connectionDatabaseIdentity = databaseIdentity
+        return opened
+    }
+
+    static func withDatabase<T>(
+        _ body: (SQLiteConnection) throws -> T
+    ) throws -> T {
+        lock.lock()
+        defer { lock.unlock() }
+        prepareForUseLocked()
+        let db = try openLocked()
+        return try body(db)
+    }
+
+    static func registerDayPeriodHandlers() {
+        if DayPeriodStore.loadHandler == nil {
+            DayPeriodStore.loadHandler = { loadDayPeriods() }
+        }
+        if DayPeriodStore.saveHandler == nil {
+            DayPeriodStore.saveHandler = { saveDayPeriods($0) }
+        }
+    }
+
+    /// The one place a save or load may bring a database
+    /// into existence: migrating legacy centre data that is
+    /// still present. With no database and no legacy data,
+    /// or with a database that inspection rejects,
+    /// `openLocked` throws and nothing is created; creating
+    /// the first database is the startup screen's decision.
+    private static func prepareForUseLocked() {
+        if databaseExists || !legacyDataExists { return }
+        try? migrateLocked()
+    }
+
+    /// First failure inside the current outermost transaction,
+    /// including nested domain saves that swallow their own
+    /// error. A restore checks this before committing.
+    private static var transactionFailure: Error?
+
+    static func transaction<T>(
+        _ body: () throws -> T
+    ) throws -> T {
+        lock.lock()
+        defer { lock.unlock() }
+        prepareForUseLocked()
+        let db = try openLocked()
+        if transactionDepth > 0 {
+            // Nested saves get a savepoint so one failing
+            // domain does not leave its partial writes inside
+            // an outer (restore) transaction.
+            let savepoint = "core_nested_\(transactionDepth)"
+            try db.execute("SAVEPOINT \(savepoint)")
+            transactionDepth += 1
+            do {
+                let result = try body()
+                try db.execute("RELEASE \(savepoint)")
+                transactionDepth -= 1
+                return result
+            } catch {
+                try? db.execute("ROLLBACK TO \(savepoint)")
+                try? db.execute("RELEASE \(savepoint)")
+                transactionDepth -= 1
+                if transactionFailure == nil {
+                    transactionFailure = error
+                }
+                throw error
+            }
+        }
+        try db.execute("BEGIN IMMEDIATE")
+        transactionDepth = 1
+        transactionFailure = nil
+        do {
+            let result = try body()
+            try db.execute("COMMIT")
+            transactionDepth = 0
+            return result
+        } catch {
+            try? db.execute("ROLLBACK")
+            transactionDepth = 0
+            throw error
+        }
+    }
+
+    /// Restore writes many domains through their normal stores.
+    /// Holding one transaction across the whole confirmed
+    /// restore means centre data is not left half-replaced if a
+    /// database write fails. Settings in UserDefaults are not
+    /// part of SQLite and keep their existing behaviour.
+    /// Beginning a confirmed restore is also what lifts the
+    /// startup protection: the user has chosen to replace the
+    /// data. Returns false when no transaction could start
+    /// (for example a broken database, which a full
+    /// `replaceAllData` restore can still swap over).
+    @discardableResult
+    static func beginRestoreTransaction() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !restoreTransactionActive else { return true }
+        do {
+            prepareForUseLocked()
+            if !databaseExists {
+                _ = try createEmptyDatabase()
+            }
+            let db = try openLocked()
+            if transactionDepth == 0 {
+                try db.execute("BEGIN IMMEDIATE")
+                transactionDepth = 1
+                transactionFailure = nil
+            }
+            restoreTransactionActive = true
+            StartupGuard.clearProtectedUnits()
+            return true
+        } catch {
+            restoreTransactionActive = false
+            return false
+        }
+    }
+
+    /// Commits only when the caller reports success and no
+    /// nested domain save failed along the way.
+    @discardableResult
+    static func endRestoreTransaction(
+        success: Bool = true
+    ) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard restoreTransactionActive,
+              let db = try? openLocked() else { return false }
+        restoreTransactionActive = false
+        let shouldCommit = success && transactionFailure == nil
+        transactionFailure = nil
+        if transactionDepth == 1 {
+            do {
+                try db.execute(
+                    shouldCommit ? "COMMIT" : "ROLLBACK")
+            } catch {
+                try? db.execute("ROLLBACK")
+                transactionDepth = 0
+                return false
+            }
+            transactionDepth = 0
+        }
+        return shouldCommit
+    }
+
+    static func metaValue(
+        _ key: String, in db: SQLiteConnection
+    ) throws -> String? {
+        try db.query(
+            "SELECT value FROM meta WHERE key = ?",
+            values: [.text(key)]).first?.first?.string
+    }
+
+    static func setMeta(
+        _ key: String, _ value: String,
+        in db: SQLiteConnection
+    ) throws {
+        try db.execute(
+            "INSERT INTO meta(key,value) VALUES(?,?) "
+                + "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            values: [.text(key), .text(value)])
+    }
+
+    static func validateDatabase(
+        _ db: SQLiteConnection,
+        against snapshot: CoreDataSnapshot
+    ) throws {
+        let integrity = try db.query(
+            "PRAGMA integrity_check").first?.first?.string
+        guard integrity == "ok" else {
+            throw CoreDatabaseError.invalidData(
+                "データベースの整合性確認に失敗しました。")
+        }
+        let foreignKeys = try db.query("PRAGMA foreign_key_check")
+        guard foreignKeys.isEmpty else {
+            throw CoreDatabaseError.invalidData(
+                "データ同士のつながりを確認できませんでした。")
+        }
+        func count(_ table: String) throws -> Int {
+            Int(try db.query(
+                "SELECT COUNT(*) FROM \(table)")
+                .first?.first?.int ?? -1)
+        }
+        let expected: [(String, Int)] = [
+            ("tags", snapshot.tags.count),
+            ("sites", snapshot.items.count
+                + snapshot.deletionPendingItems.count),
+            ("task_definitions", snapshot.definitions.count
+                + snapshot.deletedDefinitions.count),
+            ("task_definition_versions", snapshot.versions.count),
+            ("task_occurrences", snapshot.occurrences.count),
+            ("task_templates", snapshot.templates.count),
+            ("day_records", snapshot.dayRecords.count),
+            ("done_history", snapshot.doneHistory.count),
+            ("novel_progress", snapshot.novel.progressByItem.count),
+            ("novel_episodes", snapshot.novel.episodeListsByItem
+                .values.reduce(0) { $0 + $1.count }),
+            ("saved_pages", snapshot.savedPages.count),
+            ("reminders", snapshot.reminders.count),
+            ("day_periods", snapshot.dayPeriods.count)
+        ]
+        for (table, expectedCount) in expected {
+            guard try count(table) == expectedCount else {
+                throw CoreDatabaseError.invalidData(
+                    "移行したデータの件数が一致しませんでした。")
+            }
+        }
+    }
+}
+
+extension CoreDatabase {
+    static func writeSnapshot(
+        _ snapshot: CoreDataSnapshot,
+        in db: SQLiteConnection
+    ) throws {
+        try db.execute("BEGIN IMMEDIATE")
+        do {
+            for table in [
+                "saved_pages", "site_tags", "task_occurrences",
+                "task_definition_versions", "task_templates",
+                "task_definitions", "sites", "tags",
+                "day_records", "done_history", "novel_progress",
+                "novel_episodes", "points_account", "point_unlocks",
+                "point_awards", "health_awards", "reminders",
+                "day_periods"
+            ] {
+                try db.execute("DELETE FROM \(table)")
+            }
+            try writeTags(snapshot.tags, displayOrder: snapshot.displayOrder, in: db)
+            try writeSites(
+                items: snapshot.items,
+                pending: snapshot.deletionPendingItems, in: db)
+            try writeTaskData(
+                CoreTaskData(
+                    tagKinds: snapshot.tagKinds,
+                    definitions: snapshot.definitions,
+                    deletedDefinitions: snapshot.deletedDefinitions,
+                    occurrences: snapshot.occurrences,
+                    templates: snapshot.templates,
+                    versions: snapshot.versions),
+                in: db, replaceTags: false)
+            try writeDayRecords(snapshot.dayRecords, in: db)
+            try writeDoneHistory(snapshot.doneHistory, in: db)
+            try writeNovel(snapshot.novel, in: db)
+            try writeSavedPages(snapshot.savedPages, in: db)
+            if let points = snapshot.points {
+                try writePoints(points, in: db)
+            }
+            try writeHealthAwards(
+                snapshot.healthAwardedPeriodKeys, in: db)
+            try writeReminders(snapshot.reminders, in: db)
+            try writeDayPeriods(snapshot.dayPeriods, in: db)
+            try setMeta(
+                "done_history_seeded",
+                snapshot.doneHistorySeeded ? "1" : "0", in: db)
+            try setMeta(
+                "seeded", snapshot.seeded ? "1" : "0", in: db)
+            try db.execute("COMMIT")
+        } catch {
+            try? db.execute("ROLLBACK")
+            throw error
+        }
+    }
+
+    static func readSnapshot(
+        in db: SQLiteConnection
+    ) throws -> CoreDataSnapshot {
+        var snapshot = CoreDataSnapshot()
+        snapshot.tags = try readTags(in: db)
+        snapshot.displayOrder = try readDisplayOrder(
+            tags: snapshot.tags, in: db)
+        let links = try readLinkData(in: db)
+        snapshot.items = links.items
+        snapshot.deletionPendingItems = links.deletionPendingItems
+        let tasks = try readTaskData(in: db)
+        snapshot.tagKinds = tasks.tagKinds
+        snapshot.definitions = tasks.definitions
+        snapshot.deletedDefinitions = tasks.deletedDefinitions
+        snapshot.occurrences = tasks.occurrences
+        snapshot.templates = tasks.templates
+        snapshot.versions = tasks.versions
+        snapshot.dayRecords = try readDayRecords(in: db)
+        snapshot.doneHistory = try readDoneHistory(in: db)
+        snapshot.doneHistorySeeded = try metaValue(
+            "done_history_seeded", in: db) == "1"
+        snapshot.novel = try readNovel(in: db)
+        snapshot.savedPages = try readSavedPages(in: db)
+        snapshot.points = try readPoints(in: db)
+        snapshot.healthAwardedPeriodKeys = try readHealthAwards(in: db)
+        snapshot.reminders = try readReminders(in: db)
+        snapshot.dayPeriods = try readDayPeriods(in: db)
+        snapshot.seeded = try metaValue("seeded", in: db) == "1"
+        return snapshot
+    }
+
+    // MARK: Tags
+
+    private static func tagRecord(
+        from row: [CoreDatabaseValue]
+    ) -> CoreTagRecord? {
+        guard row.count == 7,
+              let idText = row[0].string,
+              let id = UUID(uuidString: idText),
+              let name = row[1].string,
+              let kindText = row[2].string,
+              let kind = TagKind(rawValue: kindText)
+        else { return nil }
+        return CoreTagRecord(
+            id: id, name: name, kind: kind,
+            color: row[3].string,
+            displayOrder: Int(row[4].int ?? 0),
+            hiddenFromTagBar: row[5].int == 1,
+            deletedAt: row[6].date)
+    }
+
+    static func readTags(
+        in db: SQLiteConnection
+    ) throws -> [CoreTagRecord] {
+        try db.query(
+            "SELECT id,name,kind,color,display_order,"
+                + "hidden_from_tag_bar,deleted_at FROM tags "
+                + "ORDER BY display_order,name"
+        ).compactMap { tagRecord(from: $0) }
+    }
+
+    static func readDeletedTags(
+        in db: SQLiteConnection
+    ) throws -> [CoreTagRecord] {
+        try db.query(
+            "SELECT id,name,kind,color,display_order,"
+                + "hidden_from_tag_bar,deleted_at FROM tags "
+                + "WHERE deleted_at IS NOT NULL "
+                + "ORDER BY display_order,name"
+        ).compactMap { tagRecord(from: $0) }
+    }
+
+    /// Writes tag rows exactly as given, kind included: a
+    /// `.normal` row demotes the tag, and no reference from
+    /// a site or task is consulted here to promote it back.
+    /// Rows the caller did not mention are marked deleted
+    /// with their kind kept, so recreating the name revives
+    /// the same kind.
+    static func writeTags(
+        _ tags: [CoreTagRecord],
+        displayOrder: [String],
+        in db: SQLiteConnection
+    ) throws {
+        let existing = try readTags(in: db)
+        let existingByName = Dictionary(
+            uniqueKeysWithValues: existing.map { ($0.name, $0) })
+        let incomingNames = Set(tags.map(\.name))
+        // A tag row is never physically deleted by a domain
+        // save. Removing it from the active list marks it
+        // deleted, preserving past references.
+        for old in existing where !incomingNames.contains(old.name)
+            && old.deletedAt == nil {
+            try db.execute(
+                "UPDATE tags SET deleted_at = ? WHERE id = ?",
+                values: [
+                    .double(Date().timeIntervalSince1970),
+                    .text(old.id.uuidString)
+                ])
+        }
+        for tag in tags {
+            let id = existingByName[tag.name]?.id ?? tag.id
+            try db.execute(
+                """
+                INSERT INTO tags(
+                    id,name,kind,color,display_order,
+                    hidden_from_tag_bar,deleted_at)
+                VALUES(?,?,?,?,?,?,?)
+                ON CONFLICT(name) DO UPDATE SET
+                    kind=excluded.kind,
+                    color=excluded.color,
+                    display_order=excluded.display_order,
+                    hidden_from_tag_bar=excluded.hidden_from_tag_bar,
+                    deleted_at=excluded.deleted_at
+                """,
+                values: [
+                    .text(id.uuidString), .text(tag.name),
+                    .text(tag.kind.rawValue), CoreJSON.text(tag.color),
+                    // The caller's order is stored as given: a
+                    // deleted tag keeps its old position so
+                    // recreating the name revives it in place,
+                    // instead of being renumbered after the
+                    // active tags on every save.
+                    .int(Int64(tag.displayOrder)),
+                    CoreJSON.bool(tag.hiddenFromTagBar),
+                    CoreJSON.date(tag.deletedAt)
+                ])
+        }
+        if let data = try? CoreJSON.encode(displayOrder),
+           let text = String(data: data, encoding: .utf8) {
+            try setMeta("tag_display_order", text, in: db)
+        }
+    }
+
+    static func readDisplayOrder(
+        tags: [CoreTagRecord],
+        in db: SQLiteConnection
+    ) throws -> [String] {
+        let active = tags.filter { $0.deletedAt == nil }.map(\.name)
+        var order: [String] = []
+        if let raw = try metaValue("tag_display_order", in: db),
+           let data = raw.data(using: .utf8),
+           let decoded = try? JSONDecoder().decode(
+               [String].self, from: data) {
+            let valid = Set(["すべて", "なし"] + active)
+            for name in decoded
+            where valid.contains(name) && !order.contains(name) {
+                order.append(name)
+            }
+        }
+        if !order.contains("すべて") { order.insert("すべて", at: 0) }
+        for name in active where !order.contains(name) {
+            if let noneIndex = order.firstIndex(of: "なし") {
+                order.insert(name, at: noneIndex)
+            } else {
+                order.append(name)
+            }
+        }
+        if !order.contains("なし") { order.append("なし") }
+        return order
+    }
+
+    /// Finds a tag row by name, creating a deleted row for a
+    /// name only a reference mentions. `kind` is the kind
+    /// that reference implies (`.task` for task references,
+    /// as before); callers that already decided the kind
+    /// explicitly pass it so a demoted tag is not recreated
+    /// as a task tag. An existing row, deleted included, is
+    /// returned as it is: creating or finding a reference
+    /// never revives it and never changes its kind.
+    static func tagID(
+        named name: String, kind: TagKind = .task,
+        in db: SQLiteConnection
+    ) throws -> UUID? {
+        let trimmed = name.trimmingCharacters(
+            in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        if let text = try db.query(
+            "SELECT id FROM tags WHERE name = ?",
+            values: [.text(trimmed)]).first?.first?.string,
+           let id = UUID(uuidString: text) {
+            return id
+        }
+        let id = UUID()
+        let order = Int(try db.query(
+            "SELECT COALESCE(MAX(display_order),-1)+1 FROM tags")
+            .first?.first?.int ?? 0)
+        try db.execute(
+            "INSERT INTO tags(id,name,kind,color,display_order,"
+                + "hidden_from_tag_bar,deleted_at) "
+                + "VALUES(?,?,?, NULL, ?, 0, ?)",
+            values: [
+                .text(id.uuidString), .text(trimmed),
+                .text(kind.rawValue),
+                .int(Int64(order)),
+                .double(Date().timeIntervalSince1970)
+            ])
+        return id
+    }
+
+    // MARK: Sites
+
+    static func readLinkData(
+        in db: SQLiteConnection
+    ) throws -> CoreLinkData {
+        let tags = try readTags(in: db)
+        let active = tags.filter { $0.deletedAt == nil }
+        var data = CoreLinkData()
+        data.hasData = true
+        data.categories = active.map(\.name)
+        data.tagColors = Dictionary(
+            uniqueKeysWithValues: active.compactMap { tag in
+                tag.color.map { (tag.name, $0) }
+            })
+        data.hiddenFromTagBarTags = Set(
+            active.filter(\.hiddenFromTagBar).map(\.name))
+        data.displayOrder = try readDisplayOrder(tags: tags, in: db)
+        let rows = try db.query(
+            "SELECT payload_json,deletion_pending_at FROM sites "
+                + "ORDER BY sort_order")
+        for row in rows {
+            guard let payload = row.first?.data,
+                  var item = try? CoreJSON.decode(
+                      LinkItem.self, from: payload)
+            else { continue }
+            item.deletionPendingAt = row.count > 1 ? row[1].date : nil
+            // Site-tag relationships are authoritative for the
+            // tag list and its order.
+            let names = try db.query(
+                """
+                SELECT tags.name FROM site_tags
+                JOIN tags ON tags.id = site_tags.tag_id
+                WHERE site_tags.site_id = ?
+                  AND tags.deleted_at IS NULL
+                ORDER BY site_tags.sort_order
+                """,
+                values: [.text(item.id.uuidString)])
+                .compactMap { $0.first?.string }
+            item.tags = names
+            item.category = names.first
+            if item.deletionPendingAt == nil {
+                data.items.append(item)
+            } else {
+                data.deletionPendingItems.append(item)
+            }
+        }
+        return data
+    }
+
+    /// Writes the caller's sites. A deletion-pending site
+    /// that the caller did not mention is kept: omitting it
+    /// (for example saving only the visible list) must not
+    /// finalise its deletion early. Finalising is explicit
+    /// (`deleteSites` / `finalizeExpiredSiteDeletions`), as
+    /// is a full snapshot replace, which clears the table
+    /// before calling this.
+    static func writeSites(
+        items: [LinkItem],
+        pending: [LinkItem],
+        in db: SQLiteConnection
+    ) throws {
+        var byID: [UUID: LinkItem] = [:]
+        var order: [UUID] = []
+        for item in items {
+            if byID[item.id] == nil { order.append(item.id) }
+            byID[item.id] = item
+        }
+        for item in pending {
+            if byID[item.id] == nil { order.append(item.id) }
+            var copy = item
+            copy.deletionPendingAt = copy.deletionPendingAt
+                ?? byID[item.id]?.deletionPendingAt
+                ?? Date()
+            byID[item.id] = copy
+        }
+        let all = order.compactMap { byID[$0] }
+        let incomingIDs = Set(all.map { $0.id.uuidString })
+        let existing = try db.query(
+            "SELECT id,deletion_pending_at FROM sites")
+        for row in existing {
+            guard let id = row.first?.string,
+                  !incomingIDs.contains(id) else { continue }
+            let isPending = row.count > 1 && row[1] != .null
+            if isPending { continue }
+            try db.execute(
+                "DELETE FROM sites WHERE id = ?",
+                values: [.text(id)])
+        }
+        for (index, item) in all.enumerated() {
+            var stored = item
+            let pendingAt = stored.deletionPendingAt
+            stored.deletionPendingAt = nil
+            try db.execute(
+                """
+                INSERT INTO sites(
+                    id,title,url,sort_order,
+                    deletion_pending_at,payload_json)
+                VALUES(?,?,?,?,?,?)
+                ON CONFLICT(id) DO UPDATE SET
+                    title=excluded.title,
+                    url=excluded.url,
+                    sort_order=excluded.sort_order,
+                    deletion_pending_at=excluded.deletion_pending_at,
+                    payload_json=excluded.payload_json
+                """,
+                values: [
+                    .text(item.id.uuidString), .text(item.title),
+                    .text(item.urlString), .int(Int64(index)),
+                    CoreJSON.date(pendingAt),
+                    CoreJSON.payload(stored)
+                ])
+            try db.execute(
+                "DELETE FROM site_tags WHERE site_id = ?",
+                values: [.text(item.id.uuidString)])
+            for (tagIndex, name) in item.tagNames.enumerated() {
+                guard let tagID = try tagID(named: name, in: db)
+                else { continue }
+                // A site can only link to an active tag. If the
+                // tag was deleted, the link is removed while
+                // the site itself remains.
+                let active = try db.query(
+                    "SELECT deleted_at FROM tags WHERE id = ?",
+                    values: [.text(tagID.uuidString)])
+                    .first?.first
+                guard active == .null else { continue }
+                try db.execute(
+                    "INSERT OR IGNORE INTO site_tags"
+                        + "(site_id,tag_id,sort_order) VALUES(?,?,?)",
+                    values: [
+                        .text(item.id.uuidString),
+                        .text(tagID.uuidString),
+                        .int(Int64(tagIndex))
+                    ])
+            }
+        }
+    }
+
+    // MARK: Tasks
+
+    static func readTaskData(
+        in db: SQLiteConnection
+    ) throws -> CoreTaskData {
+        var data = CoreTaskData()
+        let tags = try readTags(in: db)
+        // Deleted task tags stay as rows for past tasks, but
+        // are not reported as current task tags.
+        data.tagKinds = Dictionary(
+            uniqueKeysWithValues: tags
+                .filter { $0.kind == .task && $0.deletedAt == nil }
+                .map { ($0.name, TagKind.task) })
+        let definitionRows = try db.query(
+            "SELECT payload_json,deleted_at FROM task_definitions "
+                + "ORDER BY sort_order")
+        for row in definitionRows {
+            guard let payload = row.first?.data,
+                  var definition = try? CoreJSON.decode(
+                      TaskDefinition.self, from: payload)
+            else { continue }
+            definition.deletedAt = row.count > 1 ? row[1].date : nil
+            if definition.deletedAt == nil {
+                data.definitions.append(definition)
+            } else {
+                data.deletedDefinitions.append(definition)
+            }
+        }
+        data.versions = try db.query(
+            "SELECT payload_json FROM task_definition_versions "
+                + "ORDER BY created_at"
+        ).compactMap { row in
+            row.first?.data.flatMap {
+                try? CoreJSON.decode(
+                    TaskDefinitionVersion.self, from: $0)
+            }
+        }
+        data.occurrences = try db.query(
+            "SELECT payload_json FROM task_occurrences "
+                + "ORDER BY sort_order"
+        ).compactMap { row in
+            row.first?.data.flatMap {
+                try? CoreJSON.decode(TaskOccurrence.self, from: $0)
+            }
+        }
+        data.templates = try db.query(
+            "SELECT payload_json FROM task_templates "
+                + "ORDER BY sort_order"
+        ).compactMap { row in
+            row.first?.data.flatMap {
+                try? CoreJSON.decode(TaskTemplate.self, from: $0)
+            }
+        }
+        return data
+    }
+
+    /// Writes the caller's task data. Deleted definitions
+    /// (with their occurrences) and frozen versions that the
+    /// caller did not mention are kept: saving only the
+    /// visible definitions must not erase the past. Removing
+    /// them is explicit (`deleteDeletedTaskDefinitions`,
+    /// `deleteUnusedTaskVersions`), as is a full snapshot
+    /// replace, which clears the tables before calling this.
+    ///
+    /// With `replaceTags` (the domain save), `tagKinds` is
+    /// the complete set of current task tags, which is how
+    /// `setKind(.normal)` arrives: the entry is removed.
+    /// An active tag absent from it is therefore an explicit
+    /// demotion and is handed to the normalizer as
+    /// `.normal`, so definitions still referencing it do
+    /// not promote it back on the next load. A deleted tag
+    /// absent from it keeps its stored kind, so recreating
+    /// the name revives the same kind; an explicit entry
+    /// for a deleted tag changes its kind without reviving
+    /// it. A full snapshot replace (`replaceTags` false)
+    /// keeps the snapshot's own tag rows and explicit
+    /// entries as they are.
+    static func writeTaskData(
+        _ input: CoreTaskData,
+        in db: SQLiteConnection,
+        replaceTags: Bool = true
+    ) throws {
+        let existing = try readTaskData(in: db)
+        let incomingDefinitionIDs = Set(
+            (input.definitions + input.deletedDefinitions)
+                .map(\.id))
+        let preservedDeleted = existing.deletedDefinitions
+            .filter { !incomingDefinitionIDs.contains($0.id) }
+        let preservedDeletedIDs = Set(preservedDeleted.map(\.id))
+        let incomingOccurrenceIDs = Set(input.occurrences.map(\.id))
+        let preservedOccurrences = existing.occurrences.filter {
+            preservedDeletedIDs.contains($0.definitionID)
+                && !incomingOccurrenceIDs.contains($0.id)
+        }
+        let incomingVersionIDs = Set(input.versions.map(\.id))
+        let preservedVersions = existing.versions.filter {
+            !incomingVersionIDs.contains($0.id)
+        }
+        var snapshot = CoreDataSnapshot()
+        snapshot.tags = try readTags(in: db)
+        snapshot.tagKinds = input.tagKinds
+        if replaceTags {
+            let mentioned = Set(input.tagKinds.keys.map {
+                $0.trimmingCharacters(
+                    in: .whitespacesAndNewlines)
+            })
+            for tag in snapshot.tags
+            where tag.deletedAt == nil
+                && !mentioned.contains(tag.name) {
+                snapshot.tagKinds[tag.name] = .normal
+            }
+        }
+        snapshot.definitions = input.definitions
+        snapshot.deletedDefinitions = input.deletedDefinitions
+            + preservedDeleted
+        snapshot.occurrences = input.occurrences
+            + preservedOccurrences
+        snapshot.templates = input.templates
+        snapshot.versions = input.versions + preservedVersions
+        snapshot.displayOrder = try readDisplayOrder(
+            tags: snapshot.tags, in: db)
+        let normalized = try CoreDataSnapshotNormalizer
+            .normalized(snapshot)
+        let normalizedKindByTagName = Dictionary(
+            uniqueKeysWithValues: normalized.tags.map {
+                ($0.name, $0.kind)
+            })
+        func normalizedKind(for rawName: String) -> TagKind {
+            normalizedKindByTagName[
+                rawName.trimmingCharacters(
+                    in: .whitespacesAndNewlines)] ?? .task
+        }
+        if replaceTags {
+            // Preserve active/deleted state and presentation
+            // fields owned by the link store; task saving only
+            // owns kind. New referenced tags start deleted
+            // unless the link store has made them active.
+            var merged = normalized.tags
+            let oldByName = Dictionary(
+                uniqueKeysWithValues: snapshot.tags.map {
+                    ($0.name, $0)
+                })
+            for index in merged.indices {
+                if let old = oldByName[merged[index].name] {
+                    merged[index].id = old.id
+                    merged[index].color = old.color
+                    merged[index].hiddenFromTagBar =
+                        old.hiddenFromTagBar
+                    merged[index].deletedAt = old.deletedAt
+                    merged[index].displayOrder = old.displayOrder
+                }
+            }
+            try writeTags(
+                merged,
+                displayOrder: normalized.displayOrder, in: db)
+        }
+
+        let definitions = normalized.definitions
+            + normalized.deletedDefinitions
+        let normalizedDefinitionIDs = Set(
+            definitions.map { $0.id.uuidString })
+        let existingDefinitionIDs = try db.query(
+            "SELECT id FROM task_definitions")
+            .compactMap { $0.first?.string }
+        // Occurrences and versions are rewritten below. Delete
+        // them first so a definition removed by a replace
+        // restore does not violate the occurrence FK.
+        try db.execute("DELETE FROM task_occurrences")
+        for id in existingDefinitionIDs
+        where !normalizedDefinitionIDs.contains(id) {
+            try db.execute(
+                "DELETE FROM task_definitions WHERE id = ?",
+                values: [.text(id)])
+        }
+        for (index, definition) in definitions.enumerated() {
+            var stored = definition
+            let deletedAt = stored.deletedAt
+            stored.deletedAt = nil
+            let tagID = try tagID(
+                named: definition.tag,
+                kind: normalizedKind(for: definition.tag),
+                in: db)
+            try db.execute(
+                """
+                INSERT INTO task_definitions(
+                    id,tag_id,tag_name,text,repeat_kind,
+                    start_day,end_day,is_enabled,deleted_at,
+                    sort_order,payload_json)
+                VALUES(?,?,?,?,?,?,?,?,?,?,?)
+                ON CONFLICT(id) DO UPDATE SET
+                    tag_id=excluded.tag_id,
+                    tag_name=excluded.tag_name,
+                    text=excluded.text,
+                    repeat_kind=excluded.repeat_kind,
+                    start_day=excluded.start_day,
+                    end_day=excluded.end_day,
+                    is_enabled=excluded.is_enabled,
+                    deleted_at=excluded.deleted_at,
+                    sort_order=excluded.sort_order,
+                    payload_json=excluded.payload_json
+                """,
+                values: [
+                    .text(definition.id.uuidString),
+                    tagID.map { .text($0.uuidString) } ?? .null,
+                    .text(definition.tag), .text(definition.text),
+                    .text(definition.repeatKind.rawValue),
+                    .double(definition.startDay.timeIntervalSince1970),
+                    CoreJSON.date(definition.endDay),
+                    CoreJSON.bool(definition.isEnabled),
+                    CoreJSON.date(deletedAt),
+                    .int(Int64(index)),
+                    CoreJSON.payload(stored)
+                ])
+        }
+
+        let normalizedVersionIDs = Set(
+            normalized.versions.map { $0.id.uuidString })
+        let existingVersionIDs = try db.query(
+            "SELECT id FROM task_definition_versions")
+            .compactMap { $0.first?.string }
+        for id in existingVersionIDs
+        where !normalizedVersionIDs.contains(id) {
+            try db.execute(
+                "DELETE FROM task_definition_versions WHERE id = ?",
+                values: [.text(id)])
+        }
+        for version in normalized.versions {
+            let tagID = try tagID(
+                named: version.tagName,
+                kind: normalizedKind(for: version.tagName),
+                in: db)
+            let hash = try CoreDataSnapshotNormalizer
+                .contentHash(
+                    version.definition, tagName: version.tagName)
+            try db.execute(
+                """
+                INSERT INTO task_definition_versions(
+                    id,definition_id,tag_id,tag_name,
+                    content_hash,created_at,payload_json)
+                VALUES(?,?,?,?,?,?,?)
+                ON CONFLICT(id) DO UPDATE SET
+                    definition_id=excluded.definition_id,
+                    tag_id=excluded.tag_id,
+                    tag_name=excluded.tag_name,
+                    content_hash=excluded.content_hash,
+                    created_at=excluded.created_at,
+                    payload_json=excluded.payload_json
+                """,
+                values: [
+                    .text(version.id.uuidString),
+                    .text(version.definitionID.uuidString),
+                    tagID.map { .text($0.uuidString) } ?? .null,
+                    .text(version.tagName), .text(hash),
+                    .double(version.createdAt.timeIntervalSince1970),
+                    CoreJSON.payload(version)
+                ])
+        }
+
+        for (index, occurrence) in normalized.occurrences.enumerated() {
+            try db.execute(
+                """
+                INSERT INTO task_occurrences(
+                    id,definition_id,version_id,status,
+                    scheduled_day,effective_day,
+                    finished_logical_day,sort_order,payload_json)
+                VALUES(?,?,?,?,?,?,?,?,?)
+                """,
+                values: [
+                    .text(occurrence.id.uuidString),
+                    .text(occurrence.definitionID.uuidString),
+                    occurrence.frozenVersionID.map {
+                        .text($0.uuidString)
+                    } ?? .null,
+                    .text(occurrence.status.rawValue),
+                    .double(occurrence.scheduledDay
+                        .timeIntervalSince1970),
+                    .double(occurrence.effectiveDay
+                        .timeIntervalSince1970),
+                    CoreJSON.date(occurrence.finishedLogicalDay),
+                    .int(Int64(index)),
+                    CoreJSON.payload(occurrence)
+                ])
+        }
+
+        let incomingTemplateIDs = Set(
+            normalized.templates.map { $0.id.uuidString })
+        let existingTemplateIDs = try db.query(
+            "SELECT id FROM task_templates")
+            .compactMap { $0.first?.string }
+        for id in existingTemplateIDs
+        where !incomingTemplateIDs.contains(id) {
+            try db.execute(
+                "DELETE FROM task_templates WHERE id = ?",
+                values: [.text(id)])
+        }
+        for (index, template) in normalized.templates.enumerated() {
+            let tagID = try tagID(
+                named: template.tag,
+                kind: normalizedKind(for: template.tag),
+                in: db)
+            try db.execute(
+                """
+                INSERT INTO task_templates(
+                    id,tag_id,tag_name,sort_order,payload_json)
+                VALUES(?,?,?,?,?)
+                ON CONFLICT(id) DO UPDATE SET
+                    tag_id=excluded.tag_id,
+                    tag_name=excluded.tag_name,
+                    sort_order=excluded.sort_order,
+                    payload_json=excluded.payload_json
+                """,
+                values: [
+                    .text(template.id.uuidString),
+                    tagID.map { .text($0.uuidString) } ?? .null,
+                    .text(template.tag), .int(Int64(index)),
+                    CoreJSON.payload(template)
+                ])
+        }
+    }
+
+    // MARK: Records and history
+
+    static func readDayRecords(
+        in db: SQLiteConnection
+    ) throws -> [String: DayRecord] {
+        var records: [String: DayRecord] = [:]
+        for row in try db.query(
+            "SELECT day_key,payload_json FROM day_records") {
+            guard let key = row.first?.string,
+                  let payload = row.dropFirst().first?.data,
+                  let record = try? CoreJSON.decode(
+                      DayRecord.self, from: payload)
+            else { continue }
+            records[key] = record
+        }
+        return records
+    }
+
+    static func writeDayRecords(
+        _ records: [String: DayRecord],
+        in db: SQLiteConnection
+    ) throws {
+        let existing = try db.query(
+            "SELECT day_key FROM day_records")
+            .compactMap { $0.first?.string }
+        for key in existing where records[key] == nil {
+            try db.execute(
+                "DELETE FROM day_records WHERE day_key = ?",
+                values: [.text(key)])
+        }
+        for (key, record) in records {
+            try db.execute(
+                """
+                INSERT INTO day_records(day_key,photo_file_name,payload_json)
+                VALUES(?,?,?)
+                ON CONFLICT(day_key) DO UPDATE SET
+                    photo_file_name=excluded.photo_file_name,
+                    payload_json=excluded.payload_json
+                """,
+                values: [
+                    .text(key),
+                    CoreJSON.text(record.dailyPhotoFileName),
+                    CoreJSON.payload(record)
+                ])
+        }
+    }
+
+    static func readDoneHistory(
+        in db: SQLiteConnection
+    ) throws -> [DoneHistoryEntry] {
+        try db.query(
+            "SELECT payload_json FROM done_history "
+                + "ORDER BY sort_order"
+        ).compactMap { row in
+            row.first?.data.flatMap {
+                try? CoreJSON.decode(DoneHistoryEntry.self, from: $0)
+            }
+        }
+    }
+
+    static func writeDoneHistory(
+        _ input: [DoneHistoryEntry],
+        in db: SQLiteConnection
+    ) throws {
+        var snapshot = CoreDataSnapshot()
+        snapshot.doneHistory = input
+        let entries = try CoreDataSnapshotNormalizer
+            .normalized(snapshot).doneHistory
+        try db.execute("DELETE FROM done_history")
+        for (index, entry) in entries.enumerated() {
+            try db.execute(
+                """
+                INSERT INTO done_history(
+                    id,kind,source_id,logical_day,completed_at,
+                    name,sort_order,payload_json)
+                VALUES(?,?,?,?,?,?,?,?)
+                """,
+                values: [
+                    .text(entry.id.uuidString),
+                    .text(entry.kind.rawValue),
+                    .text(entry.sourceID.uuidString),
+                    .double(Calendar.current.startOfDay(
+                        for: entry.logicalDay)
+                        .timeIntervalSince1970),
+                    .double(entry.completedAt.timeIntervalSince1970),
+                    .text(entry.name), .int(Int64(index)),
+                    CoreJSON.payload(entry)
+                ])
+        }
+    }
+
+    // MARK: Novel and saved pages
+
+    static func readNovel(
+        in db: SQLiteConnection
+    ) throws -> CoreNovelData {
+        var data = CoreNovelData()
+        for row in try db.query(
+            "SELECT site_id,payload_json FROM novel_progress") {
+            guard let key = row.first?.string,
+                  let payload = row.dropFirst().first?.data,
+                  let progress = try? CoreJSON.decode(
+                      NovelProgress.self, from: payload)
+            else { continue }
+            data.progressByItem[key] = progress
+        }
+        for row in try db.query(
+            "SELECT site_id,url FROM novel_episodes "
+                + "ORDER BY site_id,sort_order") {
+            guard let key = row.first?.string,
+                  let url = row.dropFirst().first?.string
+            else { continue }
+            data.episodeListsByItem[key, default: []].append(url)
+        }
+        return data
+    }
+
+    static func writeNovel(
+        _ data: CoreNovelData,
+        in db: SQLiteConnection
+    ) throws {
+        try db.execute("DELETE FROM novel_progress")
+        try db.execute("DELETE FROM novel_episodes")
+        for (key, progress) in data.progressByItem {
+            try db.execute(
+                "INSERT INTO novel_progress(site_id,url,payload_json) "
+                    + "VALUES(?,?,?)",
+                values: [
+                    .text(key), .text(progress.urlString),
+                    CoreJSON.payload(progress)
+                ])
+        }
+        for (key, urls) in data.episodeListsByItem {
+            for (index, url) in urls.enumerated() {
+                try db.execute(
+                    "INSERT INTO novel_episodes"
+                        + "(site_id,sort_order,url) VALUES(?,?,?)",
+                    values: [
+                        .text(key), .int(Int64(index)), .text(url)
+                    ])
+            }
+        }
+    }
+
+    static func readSavedPages(
+        in db: SQLiteConnection
+    ) throws -> [SavedPageCatalogEntry] {
+        try db.query(
+            """
+            SELECT site_id,url,normalized_url,file_name,saved_at,
+                   first_saved_at,etag,last_modified,byte_count
+            FROM saved_pages ORDER BY site_id,first_saved_at
+            """
+        ).compactMap { row in
+            guard row.count == 9,
+                  let siteText = row[0].string,
+                  let siteID = UUID(uuidString: siteText),
+                  let url = row[1].string,
+                  let normalized = row[2].string,
+                  let fileName = row[3].string,
+                  let savedAt = row[4].date,
+                  let firstSavedAt = row[5].date
+            else { return nil }
+            return SavedPageCatalogEntry(
+                siteID: siteID, urlString: url,
+                normalizedURL: normalized, fileName: fileName,
+                savedAt: savedAt, firstSavedAt: firstSavedAt,
+                etag: row[6].string,
+                lastModified: row[7].string,
+                byteCount: row[8].int ?? 0)
+        }
+    }
+
+    static func writeSavedPages(
+        _ entries: [SavedPageCatalogEntry],
+        in db: SQLiteConnection
+    ) throws {
+        try db.execute("DELETE FROM saved_pages")
+        for entry in entries {
+            try upsertSavedPage(entry, in: db)
+        }
+    }
+
+    static func upsertSavedPage(
+        _ entry: SavedPageCatalogEntry,
+        in db: SQLiteConnection
+    ) throws {
+        try db.execute(
+            """
+            INSERT INTO saved_pages(
+                site_id,normalized_url,url,file_name,saved_at,
+                first_saved_at,etag,last_modified,byte_count)
+            VALUES(?,?,?,?,?,?,?,?,?)
+            ON CONFLICT(site_id,normalized_url) DO UPDATE SET
+                url=excluded.url,
+                file_name=excluded.file_name,
+                saved_at=excluded.saved_at,
+                first_saved_at=excluded.first_saved_at,
+                etag=excluded.etag,
+                last_modified=excluded.last_modified,
+                byte_count=excluded.byte_count
+            """,
+            values: [
+                .text(entry.siteID.uuidString),
+                .text(entry.normalizedURL), .text(entry.urlString),
+                .text(entry.fileName),
+                .double(entry.savedAt.timeIntervalSince1970),
+                .double(entry.firstSavedAt.timeIntervalSince1970),
+                CoreJSON.text(entry.etag),
+                CoreJSON.text(entry.lastModified),
+                .int(entry.byteCount)
+            ])
+    }
+
+    // MARK: Points, health, reminders, periods
+
+    static func readPoints(
+        in db: SQLiteConnection
+    ) throws -> PointsBackupState? {
+        guard let row = try db.query(
+            "SELECT balance,activated_at,unlock_price_version "
+                + "FROM points_account WHERE id = 1").first,
+              let balance = row.first?.int,
+              let activatedAt = row.dropFirst().first?.date
+        else { return nil }
+        let unlocked = try db.query(
+            "SELECT unlock_id FROM point_unlocks ORDER BY unlock_id")
+            .compactMap { $0.first?.string }
+        let awarded = try db.query(
+            "SELECT award_key FROM point_awards ORDER BY award_key")
+            .compactMap { $0.first?.string }
+        let theme = RewardPointsStore.loadThemeSettings()
+        return PointsBackupState(
+            balance: Int(balance),
+            unlockedIDs: unlocked,
+            awardedKeys: awarded,
+            activatedAt: activatedAt,
+            themeMode: theme.themeMode,
+            selectedThemeID: theme.selectedThemeID,
+            initialFreeThemeID: theme.initialFreeThemeID,
+            specialBackgroundID: theme.specialBackgroundID,
+            unlockPriceVersion: row.count > 2
+                ? row[2].int.map(Int.init) : nil)
+    }
+
+    static func writePoints(
+        _ state: PointsBackupState,
+        in db: SQLiteConnection
+    ) throws {
+        try db.execute(
+            """
+            INSERT INTO points_account(
+                id,balance,activated_at,unlock_price_version)
+            VALUES(1,?,?,?)
+            ON CONFLICT(id) DO UPDATE SET
+                balance=excluded.balance,
+                activated_at=excluded.activated_at,
+                unlock_price_version=excluded.unlock_price_version
+            """,
+            values: [
+                .int(Int64(max(0, state.balance))),
+                .double(state.activatedAt.timeIntervalSince1970),
+                state.unlockPriceVersion.map {
+                    .int(Int64($0))
+                } ?? .null
+            ])
+        try db.execute("DELETE FROM point_unlocks")
+        for id in Set(state.unlockedIDs) {
+            try db.execute(
+                "INSERT INTO point_unlocks(unlock_id) VALUES(?)",
+                values: [.text(id)])
+        }
+        try db.execute("DELETE FROM point_awards")
+        for key in Set(state.awardedKeys) {
+            try db.execute(
+                "INSERT INTO point_awards(award_key) VALUES(?)",
+                values: [.text(key)])
+        }
+    }
+
+    static func readHealthAwards(
+        in db: SQLiteConnection
+    ) throws -> [String] {
+        try db.query(
+            "SELECT period_key FROM health_awards ORDER BY period_key")
+            .compactMap { $0.first?.string }
+    }
+
+    static func writeHealthAwards(
+        _ keys: [String],
+        in db: SQLiteConnection
+    ) throws {
+        try db.execute("DELETE FROM health_awards")
+        for key in Set(keys) {
+            try db.execute(
+                "INSERT INTO health_awards(period_key) VALUES(?)",
+                values: [.text(key)])
+        }
+    }
+
+    static func readReminders(
+        in db: SQLiteConnection
+    ) throws -> [ReminderItem] {
+        try db.query(
+            "SELECT payload_json FROM reminders ORDER BY sort_order"
+        ).compactMap { row in
+            row.first?.data.flatMap {
+                try? CoreJSON.decode(ReminderItem.self, from: $0)
+            }
+        }
+    }
+
+    static func writeReminders(
+        _ reminders: [ReminderItem],
+        in db: SQLiteConnection
+    ) throws {
+        let incoming = Set(reminders.map { $0.id.uuidString })
+        let existing = try db.query("SELECT id FROM reminders")
+            .compactMap { $0.first?.string }
+        for id in existing where !incoming.contains(id) {
+            try db.execute(
+                "DELETE FROM reminders WHERE id = ?",
+                values: [.text(id)])
+        }
+        for (index, reminder) in reminders.enumerated() {
+            try db.execute(
+                """
+                INSERT INTO reminders(
+                    id,sort_order,is_enabled,link_id,payload_json)
+                VALUES(?,?,?,?,?)
+                ON CONFLICT(id) DO UPDATE SET
+                    sort_order=excluded.sort_order,
+                    is_enabled=excluded.is_enabled,
+                    link_id=excluded.link_id,
+                    payload_json=excluded.payload_json
+                """,
+                values: [
+                    .text(reminder.id.uuidString),
+                    .int(Int64(index)),
+                    CoreJSON.bool(reminder.isEnabled),
+                    reminder.linkID.map {
+                        .text($0.uuidString)
+                    } ?? .null,
+                    CoreJSON.payload(reminder)
+                ])
+        }
+    }
+
+    static func readDayPeriods(
+        in db: SQLiteConnection
+    ) throws -> [DayPeriodOverride] {
+        try db.query(
+            "SELECT payload_json FROM day_periods "
+                + "ORDER BY start_day_key"
+        ).compactMap { row in
+            row.first?.data.flatMap {
+                try? CoreJSON.decode(
+                    DayPeriodOverride.self, from: $0)
+            }
+        }
+    }
+
+    static func writeDayPeriods(
+        _ input: [DayPeriodOverride],
+        in db: SQLiteConnection
+    ) throws {
+        let periods = CoreDataSnapshotNormalizer
+            .normalizedDayPeriods(input)
+        try db.execute("DELETE FROM day_periods")
+        for period in periods {
+            try db.execute(
+                """
+                INSERT INTO day_periods(
+                    id,start_day_key,end_day_key,kind,payload_json)
+                VALUES(?,?,?,?,?)
+                """,
+                values: [
+                    .text(period.id.uuidString),
+                    .text(period.startDayKey),
+                    .text(period.endDayKey),
+                    .text(period.kind.rawValue),
+                    CoreJSON.payload(period)
+                ])
+        }
+    }
+}
+
+extension CoreDatabase {
+    // Every save below funnels through `transaction` and
+    // `openLocked`: with no database and no migratable
+    // legacy data, or over an anomaly, they write nothing
+    // and create no database file, whether or not the
+    // caller checked first. Migrating present legacy data
+    // is the one existing exception.
+    private static func protected(_ unit: String) -> Bool {
+        StartupGuard.isProtected(unit)
+    }
+
+    static func loadLinkData() -> CoreLinkData {
+        prepareForUse()
+        guard databaseExists,
+              let data = try? withDatabase({ try readLinkData(in: $0) })
+        else { return CoreLinkData() }
+        return data
+    }
+
+    /// Deleted tag rows only, in display order, for backup
+    /// export and for reviving a tag's presentation when
+    /// its name is recreated. Reads just those rows instead
+    /// of a whole snapshot. Nil when there is no readable
+    /// database (not created yet, or an anomaly), so a
+    /// caller never records "there were none" for a
+    /// database it could not see; an empty array is a read
+    /// database with no deleted tags.
+    static func loadDeletedTags() -> [CoreTagRecord]? {
+        prepareForUse()
+        guard databaseExists else { return nil }
+        return try? withDatabase {
+            try readDeletedTags(in: $0)
+        } ?? nil
+    }
+
+    static func saveLinkData(_ data: CoreLinkData) {
+        guard !protected("sites") else { return }
+        try? transaction {
+            try withDatabase { db in
+                let existingTags = try readTags(in: db)
+                let existingByName = Dictionary(
+                    uniqueKeysWithValues: existingTags.map {
+                        ($0.name, $0)
+                    })
+                // Recreating a deleted tag's name revives the
+                // same tag: its colour, hidden state and
+                // position come back unless the caller set a
+                // colour explicitly. (The caller only ever
+                // sees active tags, so it cannot know the
+                // deleted tag's presentation values.)
+                var categories: [String] = []
+                for name in data.categories
+                where !categories.contains(name) {
+                    categories.append(name)
+                }
+                var displayOrder = data.displayOrder
+                let revived = categories
+                    .compactMap { existingByName[$0] }
+                    .filter { $0.deletedAt != nil }
+                    .sorted { $0.displayOrder < $1.displayOrder }
+                for tag in revived {
+                    categories.removeAll { $0 == tag.name }
+                    let insertAt = categories.filter {
+                        (existingByName[$0]?.displayOrder
+                            ?? Int.max) < tag.displayOrder
+                    }.count
+                    categories.insert(
+                        tag.name,
+                        at: min(insertAt, categories.count))
+                    displayOrder.removeAll { $0 == tag.name }
+                    if let before = displayOrder.firstIndex(where: {
+                        $0 != "すべて" && $0 != "なし"
+                            && (existingByName[$0]?.displayOrder
+                                ?? Int.max) > tag.displayOrder
+                    }) {
+                        displayOrder.insert(tag.name, at: before)
+                    } else if let none = displayOrder
+                        .firstIndex(of: "なし") {
+                        displayOrder.insert(tag.name, at: none)
+                    } else {
+                        displayOrder.append(tag.name)
+                    }
+                }
+                var tags: [CoreTagRecord] = []
+                for (index, name) in categories.enumerated() {
+                    let old = existingByName[name]
+                    let isRevival = old?.deletedAt != nil
+                    tags.append(CoreTagRecord(
+                        id: old?.id ?? UUID(), name: name,
+                        kind: old?.kind ?? .normal,
+                        color: data.tagColors[name]
+                            ?? (isRevival ? old?.color : nil),
+                        displayOrder: index,
+                        hiddenFromTagBar:
+                            data.hiddenFromTagBarTags.contains(name)
+                            || (isRevival
+                                && (old?.hiddenFromTagBar ?? false)),
+                        deletedAt: nil))
+                }
+                // Referenced deleted tags remain rows. Their
+                // presentation values are retained for revival,
+                // except a category explicitly removed above is
+                // marked deleted by writeTags.
+                for old in existingTags
+                where !categories.contains(old.name) {
+                    var copy = old
+                    if copy.deletedAt == nil {
+                        copy.deletedAt = Date()
+                    }
+                    tags.append(copy)
+                }
+                try writeTags(
+                    tags, displayOrder: displayOrder, in: db)
+                try writeSites(
+                    items: data.items,
+                    pending: data.deletionPendingItems, in: db)
+                try setMeta("seeded", "1", in: db)
+            }
+        }
+    }
+
+    static func loadTaskData() -> CoreTaskData {
+        prepareForUse()
+        guard databaseExists,
+              let data = try? withDatabase({ try readTaskData(in: $0) })
+        else { return CoreTaskData() }
+        return data
+    }
+
+    static func saveTaskData(_ data: CoreTaskData) {
+        guard !protected("tasks") else { return }
+        try? transaction {
+            try withDatabase { db in
+                try writeTaskData(data, in: db)
+            }
+        }
+    }
+
+    static func loadDayRecords() -> [String: DayRecord] {
+        prepareForUse()
+        guard databaseExists,
+              let records = try? withDatabase({
+                  try readDayRecords(in: $0)
+              })
+        else { return [:] }
+        return records
+    }
+
+    static func saveDayRecords(_ records: [String: DayRecord]) {
+        guard !protected("records") else { return }
+        try? transaction {
+            try withDatabase { db in
+                try writeDayRecords(records, in: db)
+            }
+        }
+    }
+
+    static func loadDoneHistory() -> [DoneHistoryEntry] {
+        prepareForUse()
+        guard databaseExists,
+              let entries = try? withDatabase({
+                  try readDoneHistory(in: $0)
+              })
+        else { return [] }
+        return entries
+    }
+
+    static func saveDoneHistory(
+        _ entries: [DoneHistoryEntry],
+        seeded: Bool? = nil
+    ) {
+        guard !protected("records") else { return }
+        try? transaction {
+            try withDatabase { db in
+                try writeDoneHistory(entries, in: db)
+                if let seeded {
+                    try setMeta(
+                        "done_history_seeded",
+                        seeded ? "1" : "0", in: db)
+                }
+            }
+        }
+    }
+
+    static var doneHistorySeeded: Bool {
+        prepareForUse()
+        guard databaseExists,
+              let value = try? withDatabase({
+                  try metaValue("done_history_seeded", in: $0)
+              })
+        else { return false }
+        return value == "1"
+    }
+
+    static func loadNovelData() -> CoreNovelData {
+        prepareForUse()
+        guard databaseExists,
+              let data = try? withDatabase({ try readNovel(in: $0) })
+        else { return CoreNovelData() }
+        return data
+    }
+
+    static func saveNovelData(_ data: CoreNovelData) {
+        guard !protected("novel") else { return }
+        try? transaction {
+            try withDatabase { db in
+                try writeNovel(data, in: db)
+            }
+        }
+    }
+
+    static func loadPoints() -> PointsBackupState? {
+        prepareForUse()
+        guard databaseExists else { return nil }
+        return try? withDatabase { try readPoints(in: $0) } ?? nil
+    }
+
+    static func savePoints(_ state: PointsBackupState) {
+        guard !protected("points") else { return }
+        try? transaction {
+            try withDatabase { db in
+                try writePoints(state, in: db)
+            }
+        }
+    }
+
+    static func loadHealthAwards() -> [String] {
+        prepareForUse()
+        guard databaseExists,
+              let keys = try? withDatabase({
+                  try readHealthAwards(in: $0)
+              })
+        else { return [] }
+        return keys
+    }
+
+    static func saveHealthAwards(_ keys: [String]) {
+        // The awarded-period ledger is points data: while
+        // points are protected it stays in the health
+        // setting, exactly as the caller already arranges.
+        guard !protected("points") else { return }
+        try? transaction {
+            try withDatabase { db in
+                try writeHealthAwards(keys, in: db)
+            }
+        }
+    }
+
+    static func loadReminders() -> [ReminderItem] {
+        prepareForUse()
+        guard databaseExists,
+              let reminders = try? withDatabase({
+                  try readReminders(in: $0)
+              })
+        else { return [] }
+        return reminders
+    }
+
+    static func saveReminders(_ reminders: [ReminderItem]) {
+        try? transaction {
+            try withDatabase { db in
+                try writeReminders(reminders, in: db)
+            }
+        }
+    }
+
+    static func loadDayPeriods() -> [DayPeriodOverride] {
+        prepareForUse()
+        guard databaseExists,
+              let periods = try? withDatabase({
+                  try readDayPeriods(in: $0)
+              })
+        else { return [] }
+        return periods
+    }
+
+    static func saveDayPeriods(_ periods: [DayPeriodOverride]) {
+        try? transaction {
+            try withDatabase { db in
+                try writeDayPeriods(periods, in: db)
+            }
+        }
+    }
+
+    static func loadTagDisplayOrder(
+        categories: [String]
+    ) -> [String] {
+        let data = loadLinkData()
+        if data.hasData { return data.displayOrder }
+        return ["すべて"] + categories + ["なし"]
+    }
+
+    static func saveTagDisplayOrder(_ order: [String]) {
+        var data = loadLinkData()
+        guard data.hasData else { return }
+        data.displayOrder = order
+        let real = order.filter {
+            $0 != "すべて" && $0 != "なし"
+        }
+        if real != data.categories {
+            data.categories = real
+        }
+        saveLinkData(data)
+    }
+
+    static func renameTag(from old: String, to new: String) {
+        guard !protected("sites") else { return }
+        let trimmed = new.trimmingCharacters(
+            in: .whitespacesAndNewlines)
+        guard !old.isEmpty, !trimmed.isEmpty, old != trimmed
+        else { return }
+        try? transaction {
+            try withDatabase { db in
+                let tags = try readTags(in: db)
+                guard let oldTag = tags.first(where: {
+                    $0.name == old
+                }) else { return }
+                if tags.contains(where: { $0.name == trimmed }) {
+                    // Merge: the old row becomes deleted. Its
+                    // site links are not moved here; the link
+                    // store rewrites the sites it holds to the
+                    // surviving name and saves them, which is
+                    // what relinks them. Frozen versions keep
+                    // the old name snapshot.
+                    try db.execute(
+                        "UPDATE tags SET deleted_at = ? WHERE id = ?",
+                        values: [
+                            .double(Date().timeIntervalSince1970),
+                            .text(oldTag.id.uuidString)
+                        ])
+                } else {
+                    try db.execute(
+                        "UPDATE tags SET name = ?, deleted_at = NULL "
+                            + "WHERE id = ?",
+                        values: [
+                            .text(trimmed),
+                            .text(oldTag.id.uuidString)
+                        ])
+                }
+                let order = try readDisplayOrder(tags: tags, in: db)
+                    .map { $0 == old ? trimmed : $0 }
+                var uniqueOrder: [String] = []
+                for name in order where !uniqueOrder.contains(name) {
+                    uniqueOrder.append(name)
+                }
+                if let data = try? CoreJSON.encode(uniqueOrder),
+                   let text = String(data: data, encoding: .utf8) {
+                    try setMeta("tag_display_order", text, in: db)
+                }
+            }
+        }
+    }
+
+    /// Marks a tag deleted and removes its site links, as
+    /// specified: recreating the same name revives the tag
+    /// row (kind, colour, hidden state, position) and tasks
+    /// under it, but the site links removed here do not
+    /// come back.
+    static func deleteTag(named name: String) {
+        guard !protected("sites") else { return }
+        try? transaction {
+            try withDatabase { db in
+                try db.execute(
+                    "UPDATE tags SET deleted_at = ? WHERE name = ?",
+                    values: [
+                        .double(Date().timeIntervalSince1970),
+                        .text(name)
+                    ])
+                try db.execute(
+                    """
+                    DELETE FROM site_tags
+                    WHERE tag_id IN (
+                        SELECT id FROM tags WHERE name = ?
+                    )
+                    """,
+                    values: [.text(name)])
+            }
+        }
+    }
+
+    // MARK: Saved-page catalog
+
+    static func savedPageCatalog(
+        siteID: UUID? = nil
+    ) -> [SavedPageCatalogEntry] {
+        prepareForUse()
+        guard databaseExists,
+              let entries = try? withDatabase({
+                  try readSavedPages(in: $0)
+              })
+        else { return [] }
+        guard let siteID else { return entries }
+        return entries.filter { $0.siteID == siteID }
+    }
+
+    static func upsertSavedPageCatalog(
+        _ entry: SavedPageCatalogEntry
+    ) {
+        guard !protected("sites") else { return }
+        try? transaction {
+            try withDatabase { db in
+                // A page can be saved for a site that is still
+                // deletion-pending; the row exists either way.
+                // Unknown sites are left as orphan files for
+                // cleanup rather than creating a site.
+                let exists = try db.query(
+                    "SELECT 1 FROM sites WHERE id = ?",
+                    values: [.text(entry.siteID.uuidString)])
+                guard !exists.isEmpty else { return }
+                try upsertSavedPage(entry, in: db)
+            }
+        }
+    }
+
+    static func replaceSavedPageCatalog(
+        siteID: UUID,
+        entries: [SavedPageCatalogEntry]
+    ) {
+        guard !protected("sites") else { return }
+        try? transaction {
+            try withDatabase { db in
+                try db.execute(
+                    "DELETE FROM saved_pages WHERE site_id = ?",
+                    values: [.text(siteID.uuidString)])
+                let exists = try db.query(
+                    "SELECT 1 FROM sites WHERE id = ?",
+                    values: [.text(siteID.uuidString)])
+                guard !exists.isEmpty else { return }
+                for entry in entries where entry.siteID == siteID {
+                    try upsertSavedPage(entry, in: db)
+                }
+            }
+        }
+    }
+
+    static func removeSavedPageCatalog(siteID: UUID) {
+        guard !protected("sites") else { return }
+        try? transaction {
+            try withDatabase { db in
+                try db.execute(
+                    "DELETE FROM saved_pages WHERE site_id = ?",
+                    values: [.text(siteID.uuidString)])
+            }
+        }
+    }
+
+    static func removeSavedPageCatalog(
+        siteID: UUID, normalizedURLs: [String]
+    ) {
+        guard !protected("sites") else { return }
+        try? transaction {
+            try withDatabase { db in
+                for url in normalizedURLs {
+                    try db.execute(
+                        "DELETE FROM saved_pages "
+                            + "WHERE site_id = ? AND normalized_url = ?",
+                        values: [
+                            .text(siteID.uuidString), .text(url)
+                        ])
+                }
+            }
+        }
+    }
+
+    static func removeSavedPageCatalog(
+        except keptSiteIDs: Set<UUID>
+    ) {
+        guard !protected("sites") else { return }
+        try? transaction {
+            try withDatabase { db in
+                let entries = try readSavedPages(in: db)
+                for entry in entries
+                where !keptSiteIDs.contains(entry.siteID) {
+                    try db.execute(
+                        "DELETE FROM saved_pages "
+                            + "WHERE site_id = ? AND normalized_url = ?",
+                        values: [
+                            .text(entry.siteID.uuidString),
+                            .text(entry.normalizedURL)
+                        ])
+                }
+            }
+        }
+    }
+
+    // MARK: Cleanup and deletion-pending sites
+
+    static func unusedTaskVersions() -> [TaskDefinitionVersion] {
+        let data = loadTaskData()
+        let used = Set(data.occurrences.compactMap(\.frozenVersionID))
+        return data.versions.filter { !used.contains($0.id) }
+    }
+
+    /// Explicit removal, for confirmed cleanup. Ordinary task
+    /// saves preserve unused versions, so this deletes rows
+    /// directly and still refuses any version an occurrence
+    /// references.
+    static func deleteUnusedTaskVersions(ids: Set<UUID>) {
+        guard !ids.isEmpty, !protected("tasks") else { return }
+        try? transaction {
+            try withDatabase { db in
+                for id in ids {
+                    try db.execute(
+                        """
+                        DELETE FROM task_definition_versions
+                        WHERE id = ? AND NOT EXISTS (
+                            SELECT 1 FROM task_occurrences
+                            WHERE version_id = ?
+                        )
+                        """,
+                        values: [
+                            .text(id.uuidString),
+                            .text(id.uuidString)
+                        ])
+                }
+            }
+        }
+    }
+
+    /// Explicitly removes site rows (with their tag links,
+    /// saved-page catalog rows and novel position / episode
+    /// list). Ordinary site saves preserve deletion-pending
+    /// sites they do not mention; this is how a pending
+    /// deletion is finalised.
+    static func deleteSites(ids: Set<UUID>) {
+        guard !ids.isEmpty, !protected("sites"),
+              !protected("novel") else { return }
+        try? transaction {
+            try withDatabase { db in
+                for id in ids {
+                    try db.execute(
+                        "DELETE FROM novel_progress "
+                            + "WHERE site_id = ?",
+                        values: [.text(id.uuidString)])
+                    try db.execute(
+                        "DELETE FROM novel_episodes "
+                            + "WHERE site_id = ?",
+                        values: [.text(id.uuidString)])
+                    try db.execute(
+                        "DELETE FROM sites WHERE id = ?",
+                        values: [.text(id.uuidString)])
+                }
+            }
+        }
+    }
+
+    /// Explicitly removes deleted definitions and their
+    /// occurrences, for confirmed cleanup. Frozen versions
+    /// are left for `deleteUnusedTaskVersions`. Active
+    /// definitions are never removed here.
+    static func deleteDeletedTaskDefinitions(ids: Set<UUID>) {
+        guard !ids.isEmpty, !protected("tasks") else { return }
+        try? transaction {
+            try withDatabase { db in
+                for id in ids {
+                    try db.execute(
+                        """
+                        DELETE FROM task_occurrences
+                        WHERE definition_id = ? AND EXISTS (
+                            SELECT 1 FROM task_definitions
+                            WHERE id = ? AND deleted_at IS NOT NULL
+                        )
+                        """,
+                        values: [
+                            .text(id.uuidString),
+                            .text(id.uuidString)
+                        ])
+                    try db.execute(
+                        "DELETE FROM task_definitions "
+                            + "WHERE id = ? "
+                            + "AND deleted_at IS NOT NULL",
+                        values: [.text(id.uuidString)])
+                }
+            }
+        }
+    }
+
+    /// Finalises deletion-pending sites whose undo moment has
+    /// passed. This is the one place that removes the site row,
+    /// novel position / episode list, catalog rows and saved
+    /// page files together. It also runs after an app restart,
+    /// so a pending deletion is never forgotten.
+    ///
+    /// While any unit is protected by the startup check,
+    /// nothing runs at all: no site or novel rows, no
+    /// catalog rows, no saved-page files, and no in-memory
+    /// novel state are discarded, however long ago the undo
+    /// moment passed. The pending sites stay pending and
+    /// are finalised after the user resolves the problem.
+    /// The database deletions commit first; files and
+    /// in-memory state are removed only after that commit
+    /// has succeeded, so a failed transaction leaves every
+    /// copy in place for the next attempt.
+    @discardableResult
+    static func finalizeExpiredSiteDeletions(
+        now: Date = Date()
+    ) -> [UUID] {
+        // Inside an outer transaction the commit has not
+        // happened yet, so finalising here could delete
+        // files for a deletion that later rolls back. Leave
+        // the sites pending for a call outside it.
+        guard StartupGuard.protectedUnits.isEmpty,
+              transactionDepth == 0 else {
+            return []
+        }
+        let data = loadLinkData()
+        let expired = data.deletionPendingItems.filter {
+            ($0.deletionPendingAt ?? .distantFuture) <= now
+        }
+        guard !expired.isEmpty else { return [] }
+        let expiredIDs = expired.map(\.id)
+        do {
+            try transaction {
+                try withDatabase { db in
+                    for id in expiredIDs {
+                        try db.execute(
+                            "DELETE FROM novel_progress "
+                                + "WHERE site_id = ?",
+                            values: [.text(id.uuidString)])
+                        try db.execute(
+                            "DELETE FROM novel_episodes "
+                                + "WHERE site_id = ?",
+                            values: [.text(id.uuidString)])
+                        try db.execute(
+                            "DELETE FROM saved_pages "
+                                + "WHERE site_id = ?",
+                            values: [.text(id.uuidString)])
+                        // Site-tag links cascade with the
+                        // site row.
+                        try db.execute(
+                            "DELETE FROM sites WHERE id = ?",
+                            values: [.text(id.uuidString)])
+                    }
+                }
+                if let transactionFailure {
+                    throw transactionFailure
+                }
+            }
+        } catch {
+            return []
+        }
+        // Committed. Only now remove the files and the
+        // in-memory novel state.
+        for id in expiredIDs {
+            PageArchiveStore.removeFilesOnly(itemID: id)
+        }
+        NovelStore.forgetDeletedSites(Set(expiredIDs))
+        return expiredIDs
+    }
+
+    static func referencedPhotoNames() -> (
+        task: Set<String>, daily: Set<String>
+    ) {
+        let tasks = loadTaskData()
+        let taskNames = Set(
+            (tasks.definitions.compactMap(\.photoFileName)
+                + tasks.deletedDefinitions.compactMap(\.photoFileName)
+                + tasks.templates.compactMap(\.photoFileName)
+                + tasks.versions.compactMap {
+                    $0.definition.photoFileName
+                }
+                // A per-occurrence photo override is a
+                // reference only while it is set; a leftover
+                // file name with the override unset is not.
+                + tasks.occurrences
+                    .filter { $0.overridePhotoSet == true }
+                    .compactMap(\.overridePhotoFileName))
+                .map {
+                    $0.trimmingCharacters(
+                        in: .whitespacesAndNewlines)
+                }
+                .filter { !$0.isEmpty })
+        let dailyNames = Set(
+            loadDayRecords().values
+                .compactMap(\.dailyPhotoFileName)
+                .map {
+                    $0.trimmingCharacters(
+                        in: .whitespacesAndNewlines)
+                }
+                .filter { !$0.isEmpty })
+        return (taskNames, dailyNames)
+    }
+
+    static func currentSnapshot() -> CoreDataSnapshot? {
+        prepareForUse()
+        guard databaseExists else { return nil }
+        return try? withDatabase { try readSnapshot(in: $0) } ?? nil
+    }
+
+    /// Throwing snapshot read for backup export, so a failed
+    /// read is never exported as empty data.
+    static func loadSnapshot() throws -> CoreDataSnapshot {
+        prepareForUse()
+        guard databaseExists else {
+            throw CoreDatabaseError.unavailable(
+                "データベースが見つかりません。")
+        }
+        return try withDatabase { try readSnapshot(in: $0) }
+    }
+
+    /// Snapshot through a read-only connection, for the
+    /// startup check: it neither migrates nor reconciles
+    /// legacy data nor touches a broken file.
+    static func snapshotReadOnly() -> CoreDataSnapshot? {
+        guard let databaseURL, databaseExists,
+              let db = try? SQLiteConnection(
+                  url: databaseURL, readOnly: true)
+        else { return nil }
+        defer { db.close() }
+        return try? readSnapshot(in: db)
+    }
+
+    /// Full centre-data replace for a confirmed restore: the
+    /// snapshot is built and validated in a temporary
+    /// database and swapped in with the previous database
+    /// kept aside until the swap succeeds, so it also works
+    /// over a broken database. Settings in UserDefaults are
+    /// not part of the snapshot. Legacy centre values and
+    /// stale `mirror.*` copies are removed last, as the
+    /// restored data supersedes them.
+    static func replaceAllData(
+        with snapshot: CoreDataSnapshot
+    ) throws {
+        lock.lock()
+        defer { lock.unlock() }
+        try installSnapshotLocked(
+            snapshot, migrationCompleted: true)
+        StartupGuard.clearProtectedUnits()
+        removeLegacyDataLocked()
+        removeLegacyMirrorCopiesLocked()
+    }
+}

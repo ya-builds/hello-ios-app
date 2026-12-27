@@ -300,22 +300,30 @@ enum BackgroundSiteChecker {
     }
 
     private static func applyResult(itemID: UUID, checkedAt: Date, broken: Bool) {
-        let key = "pocketLink.items.v1"
-        guard let data = UserDefaults.standard.data(forKey: key),
-              var items = try? JSONDecoder().decode([LinkItem].self, from: data),
-              let index = items.firstIndex(where: { $0.id == itemID }) else { return }
-        items[index].lastCheckedAt = checkedAt
-        items[index].isLinkBroken = broken
-        if let encoded = try? JSONEncoder().encode(items) {
-            UserDefaults.standard.set(encoded, forKey: key)
+        // Re-read the latest centre data right before saving, so
+        // foreground state (opened / read progress) is never
+        // clobbered; only the check-result fields change.
+        guard CoreDatabase.databaseExists
+                || CoreDatabase.legacyDataExists else { return }
+        // One transaction across read-modify-write: parallel
+        // checks finishing together must not clobber each
+        // other's result.
+        try? CoreDatabase.transaction {
+            var data = CoreDatabase.loadLinkData()
+            guard data.hasData,
+                  let index = data.items.firstIndex(
+                      where: { $0.id == itemID }) else { return }
+            data.items[index].lastCheckedAt = checkedAt
+            data.items[index].isLinkBroken = broken
+            CoreDatabase.saveLinkData(data)
         }
     }
 
     private static func loadItems() -> [LinkItem] {
-        guard let data = UserDefaults.standard.data(forKey: "pocketLink.items.v1"),
-              let decoded = try? JSONDecoder().decode([LinkItem].self, from: data)
-        else { return LinkStore.defaults }
-        return decoded
+        let data = CoreDatabase.loadLinkData()
+        // Before the first database exists, the initial sites
+        // are the targets, as when no stored items existed.
+        return data.hasData ? data.items : LinkStore.defaults
     }
 
     private static func loadFailures() -> [String: Double] {
@@ -454,7 +462,7 @@ enum BackgroundBadgeTargets {
     }
 
     static func tags(on logicalDay: Date, defaults: UserDefaults = .standard) -> Set<String> {
-        let overrides = DayPeriodStore.load(defaults: defaults)
+        let overrides = CoreDatabase.loadDayPeriods()
         return Set(selections(defaults: defaults).filter {
             $0.value.matches(logicalDay, overrides: overrides)
         }.keys)
@@ -462,14 +470,14 @@ enum BackgroundBadgeTargets {
 
     static func tagDisplayOrder(categories: [String],
                                 defaults: UserDefaults = .standard) -> [String] {
+        _ = defaults
         let valid = Set(["すべて", "なし"] + categories)
         var order: [String] = []
-        if let raw = defaults.string(forKey: "pocketLink.tagDisplayOrder"),
-           let data = raw.data(using: .utf8),
-           let decoded = try? JSONDecoder().decode([String].self, from: data) {
-            for tag in decoded where valid.contains(tag) && !order.contains(tag) {
-                order.append(tag)
-            }
+        // Tag order is centre data in the database now.
+        for tag in CoreDatabase.loadTagDisplayOrder(
+            categories: categories)
+        where valid.contains(tag) && !order.contains(tag) {
+            order.append(tag)
         }
         if !order.contains("すべて") { order.insert("すべて", at: 0) }
         for tag in categories where !order.contains(tag) {
@@ -650,18 +658,12 @@ enum BackgroundPendingActions {
 @MainActor
 enum BackgroundDayRecordSaver {
     static func saveYesterday(linkStore: LinkStore, taskStore: TaskStore) {
-        let defaults = UserDefaults.standard
         let boundary = DayBoundary(minutes: taskStore.dayBoundaryMinutes)
         let logicalToday = boundary.logicalDate(for: Date())
         let calendar = Calendar.current
         guard let yesterday = calendar.date(byAdding: .day, value: -1,
                                             to: logicalToday) else { return }
-        var records: [String: DayRecord] = [:]
-        if let data = defaults.data(forKey: "pocketLink.dayRecords.v1"),
-           let decoded = try? JSONDecoder().decode(
-               [String: DayRecord].self, from: data) {
-            records = decoded
-        }
+        var records = CoreDatabase.loadDayRecords()
         let key = DayRecordRefresher.dayKey(forLogicalDay: yesterday)
         let badgeTags = BackgroundBadgeTargets.tags(on: yesterday)
         func inScope(_ item: LinkItem) -> Bool {
@@ -679,13 +681,16 @@ enum BackgroundDayRecordSaver {
         let optionalTargets = linkStore.items.filter {
             $0.isArchived != true && $0.isOptionalSite && inScope($0)
         }
-        let definitionsByID = Dictionary(
-            taskStore.definitions.map { ($0.id, $0) },
-            uniquingKeysWith: { first, _ in first })
+        // Yesterday's occurrences are judged by their
+        // display definition: a finished one by its frozen
+        // version, and one left behind by a deleted
+        // definition still counts in yesterday's record.
+        let displayDefinitions =
+            taskStore.displayDefinitionsByOccurrenceID()
         let taskOccurrences = taskStore.occurrences.filter { occurrence in
             guard occurrence.effectiveDay == yesterday,
                   occurrence.status != .deleted,
-                  let definition = definitionsByID[occurrence.definitionID]
+                  let definition = displayDefinitions[occurrence.id]
             else { return false }
             return badgeTags.contains("すべて")
                 || badgeTags.contains(EffectiveTaskValues(
@@ -709,8 +714,9 @@ enum BackgroundDayRecordSaver {
         guard existing != nil || record.targetCount > 0 else { return }
         guard records[key] != record else { return }
         records[key] = record
-        if let data = try? JSONEncoder().encode(records) {
-            defaults.set(data, forKey: "pocketLink.dayRecords.v1")
+        if CoreDatabase.databaseExists
+            || CoreDatabase.legacyDataExists {
+            CoreDatabase.saveDayRecords(records)
         }
     }
 }
@@ -826,12 +832,7 @@ enum BackgroundWatchPublisher {
         } else {
             entries = candidates.map(\.entry)
         }
-        var dayRecords: [String: DayRecord] = [:]
-        if let data = defaults.data(forKey: "pocketLink.dayRecords.v1"),
-           let decoded = try? JSONDecoder().decode(
-               [String: DayRecord].self, from: data) {
-            dayRecords = decoded
-        }
+        let dayRecords = CoreDatabase.loadDayRecords()
         let record = dayRecords[
             DayRecordRefresher.dayKey(forLogicalDay: logicalToday)]
         var note = DailyNoteDisplaySnapshot(
@@ -1017,9 +1018,13 @@ enum BackgroundNotificationUpdater {
         let context = RemainingNotificationContext(
             items: linkStore.items,
             badgeDaySelectionsByTag: BackgroundBadgeTargets.selections(),
-            dayPeriodOverrides: DayPeriodStore.load(),
+            dayPeriodOverrides: CoreDatabase.loadDayPeriods(),
             taskCards: taskStore.visibleCards(),
             taskDefinitions: taskStore.definitions,
+            displayDefinitionsByOccurrenceID:
+                taskStore.displayDefinitionsByOccurrenceID(),
+            definitionsIncludingDeleted:
+                taskStore.definitionsIncludingDeleted,
             taskOccurrences: taskStore.occurrences,
             taskTags: Set(linkStore.categories.filter { taskStore.isTaskTag($0) }),
             tagOrder: BackgroundBadgeTargets.tagDisplayOrder(
@@ -1119,7 +1124,6 @@ enum BackgroundHomeUpdater {
                         && (todayTags.contains("すべて") || todayTags.contains($0.effective.tag))
                 }.map { "task-\($0.id.uuidString)" }
         )
-        SharedDataMirror.mirrorFromStandardDefaults()
 
         // Widget snapshot
         publishWidgetSnapshot(linkStore: linkStore, taskStore: taskStore)
@@ -1198,14 +1202,7 @@ enum BackgroundHomeUpdater {
         // Today's finished count and target total for the
         // fixed-text %6 / %7 values, recomputed exactly like
         // the screen does so the two snapshot paths agree.
-        let storedDayRecords: [String: DayRecord] = {
-            guard let data = defaults.data(
-                    forKey: "pocketLink.dayRecords.v1"),
-                  let decoded = try? JSONDecoder().decode(
-                    [String: DayRecord].self, from: data)
-            else { return [:] }
-            return decoded
-        }()
+        let storedDayRecords = CoreDatabase.loadDayRecords()
         let todayRecordForCounts = DayRecordRefresher.refreshed(
             existing: storedDayRecords,
             items: linkStore.items,
@@ -1269,8 +1266,14 @@ enum BackgroundHomeUpdater {
                     && !entries.contains(where: {
                         $0.id == "task-\(occurrence.id.uuidString)"
                     }) {
-                    guard let definition = taskStore.definitions.first(
-                        where: { $0.id == occurrence.definitionID }) else { continue }
+                    // A real occurrence is shown with its
+                    // display definition, so a future pending
+                    // occurrence left behind by a deleted
+                    // definition still appears instead of
+                    // dropping out of the widget.
+                    guard let definition = taskStore
+                        .displayDefinition(for: occurrence)
+                    else { continue }
                     let effective = EffectiveTaskValues(
                         definition: definition, occurrence: occurrence)
                     entries.append(PhoneWidgetEntry(
@@ -1301,9 +1304,18 @@ enum BackgroundHomeUpdater {
                             && calendar.startOfDay(for: $0.scheduledDay) == logicalDay
                     }
                     if let existing {
-                        guard existing.status == .pending else { continue }
+                        guard existing.status == .pending,
+                              !entries.contains(where: {
+                                  $0.id == "task-\(existing.id.uuidString)"
+                              }) else { continue }
+                        // The assumed-future pass below follows
+                        // the current definition only; a real
+                        // occurrence already here is shown with
+                        // its display definition.
                         let effective = EffectiveTaskValues(
-                            definition: definition, occurrence: existing)
+                            definition: taskStore.displayDefinition(
+                                for: existing) ?? definition,
+                            occurrence: existing)
                         entries.append(PhoneWidgetEntry(
                             id: "task-\(existing.id.uuidString)", kind: "task",
                             title: effective.text, memo: effective.memo,
@@ -1369,13 +1381,7 @@ enum BackgroundHomeUpdater {
 
         let rewardPoints = RewardPointsStore()
         let healthSteps = HealthStepsStore()
-        let dayRecords: [String: DayRecord] = {
-            guard let data = defaults.data(forKey: "pocketLink.dayRecords.v1"),
-                  let decoded = try? JSONDecoder().decode(
-                    [String: DayRecord].self, from: data)
-            else { return [:] }
-            return decoded
-        }()
+        let dayRecords = CoreDatabase.loadDayRecords()
         let formatter = DateFormatter()
         formatter.dateFormat = "yyyy-MM-dd"
         formatter.locale = Locale(identifier: "en_US_POSIX")
@@ -1977,8 +1983,34 @@ enum CombinedBackupBuilder {
         let healthSteps = healthSteps ?? HealthStepsStore()
         let weatherTasks = weatherTasks ?? WeatherTaskStore()
         let novelStore = NovelStore.shared
+        // The shared novel store may predate the database
+        // (created by a background entrance before the first
+        // launch flow, or while a contradiction protected
+        // the novel unit); align it before its positions are
+        // written into the backup.
+        novelStore.resyncFromDatabaseIfReadable()
+        // Centre-data fields are filled here, explicitly,
+        // from the same stores the rest of the backup comes
+        // from, so the exported file never depends on the
+        // encode-time safety net in ContentView. An empty
+        // array below is the real value (none pending, no
+        // deleted tags), not a placeholder: it stays
+        // distinct from an older backup that never recorded
+        // the field. Deleted tags stay nil only when the
+        // database could not be read, so "none" is never
+        // claimed for a database that was not seen.
+        var taskBackup = taskStore.exportBackup()
+        if taskBackup.definitionArchive == nil {
+            // `exportBackup` embeds the archive (deleted
+            // definitions, frozen versions and the photos
+            // they and the occurrences' photo overrides
+            // reference); this only guarantees it is present.
+            taskBackup.definitionArchive =
+                taskStore.exportDefinitionArchiveBackup()
+        }
+        let deletedTags = CoreDatabase.deletedTagsFromSnapshot()
         let notificationSettings = notificationStore.settings
-        let dayPeriods = DayPeriodStore.load()
+        let dayPeriods = CoreDatabase.loadDayPeriods()
 
         // Unified list font size, derived from the legacy pair
         // when the migration has not run yet (e.g. a background
@@ -2021,6 +2053,7 @@ enum CombinedBackupBuilder {
                 categories: linkStore.categories),
             tagColors: linkStore.tagColors,
             hiddenFromTagBarTags: Array(linkStore.hiddenFromTagBarTags).sorted(),
+            hideEmptyTags: bool("pocketLink.hideEmptyTags", false),
             novelSettings: novelStore.settings,
             novelProgress: novelStore.progressByItem,
             novelEpisodeLists: novelStore.episodeListsByItem,
@@ -2100,7 +2133,7 @@ enum CombinedBackupBuilder {
                 weather: weatherTasks.exportState(),
                 timeouts: TimeoutSettingsStore.load()
             ),
-            tasks: taskStore.exportBackup(),
+            tasks: taskBackup,
             notifications: NotificationBackup(
                 masterEnabled: notificationSettings.masterEnabled,
                 snoozeMinutes: notificationSettings.snoozeMinutes,
@@ -2135,20 +2168,15 @@ enum CombinedBackupBuilder {
             backupIncludeCookies: bool(
                 "pocketLink.autoBackup.includeCookies", false),
             backupCleanupAfterBackup: bool(
-                "pocketLink.autoBackup.cleanupAfterBackup", false)
+                "pocketLink.autoBackup.cleanupAfterBackup", false),
+            deletedTags: deletedTags
         )
 
         // Today's record and past expired counts are recomputed
         // exactly like the screen does, even when the app has not
         // been opened today, and written back so the stored
         // records and the backup agree.
-        let storedDayRecords: [String: DayRecord] = {
-            guard let data = defaults.data(forKey: "pocketLink.dayRecords.v1"),
-                  let decoded = try? JSONDecoder().decode(
-                    [String: DayRecord].self, from: data)
-            else { return [:] }
-            return decoded
-        }()
+        let storedDayRecords = CoreDatabase.loadDayRecords()
         let dayRecords = DayRecordRefresher.refreshed(
             existing: storedDayRecords,
             items: linkStore.items,
@@ -2157,8 +2185,9 @@ enum CombinedBackupBuilder {
             badgeTags: BackgroundBadgeTargets.tags(
                 on: DayBoundary.logicalDate(for: Date())))
         if dayRecords != storedDayRecords,
-           let data = try? JSONEncoder().encode(dayRecords) {
-            defaults.set(data, forKey: "pocketLink.dayRecords.v1")
+           CoreDatabase.databaseExists
+            || CoreDatabase.legacyDataExists {
+            CoreDatabase.saveDayRecords(dayRecords)
         }
         var dailyNotePhotoData: [String: Data] = [:]
         for (key, record) in dayRecords {
@@ -2184,7 +2213,11 @@ enum CombinedBackupBuilder {
                 ? nil : dailyNotePhotoData,
             doneHistory: doneHistory.isEmpty ? nil : doneHistory,
             siteStorage: siteStorage.isEmpty ? nil : siteStorage,
-            cookies: cookies)
+            cookies: cookies,
+            // Sites inside their deletion-undo window travel
+            // with the backup and restore back into the
+            // pending list, never the visible one.
+            deletionPendingLinks: linkStore.deletionPendingItems)
     }
 }
 
@@ -2260,6 +2293,13 @@ struct BackupSettingsSection: View {
     /// Opens the same file picker; a generic task import file
     /// is routed to its add-only preview by its format name.
     var onImportTasks: () -> Void = {}
+    /// Called when leaving the cleanup screen (which deletes
+    /// unused frozen versions directly in the database) and
+    /// when a backup run from this screen finishes (it works
+    /// on fresh stores and may run automatic cleanup), so
+    /// the caller can reload its live stores before they
+    /// save anything back over those changes.
+    var onCleanupFinished: () -> Void = {}
     @ObservedObject private var store = BackupSettingsStore.shared
     @State private var showingFolderPicker = false
     @State private var showingSyncFolderPicker = false
@@ -2378,6 +2418,7 @@ struct BackupSettingsSection: View {
             }
             NavigationLink {
                 CleanupView()
+                    .onDisappear { onCleanupFinished() }
             } label: {
                 HStack {
                     Label("お掃除確認", systemImage: "trash")
@@ -2390,8 +2431,13 @@ struct BackupSettingsSection: View {
             .onChange(of: store.isRunning) { _, isRunning in
                 // A backup (and its automatic cleanup) just
                 // finished on this screen; show the new count.
+                // The backup ran on fresh stores, so it may
+                // also have generated occurrences or cleaned
+                // up in the database behind the live stores:
+                // let the caller reload them either way.
                 if !isRunning {
                     cleanupSummary = OrphanCleanup.summary()
+                    onCleanupFinished()
                 }
             }
             Toggle("バックアップ後に自動お掃除",

@@ -94,13 +94,13 @@ extension DoneHistoryEntry {
     }
 }
 
-/// Storage for done history. Plain UserDefaults like the day
-/// records; functions are nonisolated (with a lock around each
-/// read-modify-write) because notification actions record
-/// completions without a live store.
+/// Storage for done history, in the SQLite centre database like
+/// the day records; functions are nonisolated (with a lock around
+/// each read-modify-write) because notification actions record
+/// completions without a live store. The lock also keeps the
+/// same-day de-duplication in `record` atomic against another
+/// entrance recording the same completion at the same moment.
 enum DoneHistoryStore {
-    private static let key = "pocketLink.doneHistory.v1"
-    private static let seededKey = "pocketLink.doneHistorySeeded.v1"
     private static let lock = NSLock()
 
     static func load() -> [DoneHistoryEntry] {
@@ -110,16 +110,20 @@ enum DoneHistoryStore {
     }
 
     private static func loadLocked() -> [DoneHistoryEntry] {
-        guard let data = UserDefaults.standard.data(forKey: key),
-              let decoded = try? JSONDecoder().decode([DoneHistoryEntry].self, from: data)
-        else { return [] }
-        return decoded
+        CoreDatabase.loadDoneHistory()
     }
 
-    private static func saveLocked(_ entries: [DoneHistoryEntry]) {
-        if let data = try? JSONEncoder().encode(entries) {
-            UserDefaults.standard.set(data, forKey: key)
-        }
+    private static func saveLocked(
+        _ entries: [DoneHistoryEntry], seeded: Bool? = nil
+    ) {
+        // Never create the database from here: before the first
+        // database exists (new install still on the startup
+        // screen, or a marker-only anomaly) there is no history
+        // to write into yet. Legacy data, when present, is
+        // migrated by the save itself first.
+        guard CoreDatabase.databaseExists
+                || CoreDatabase.legacyDataExists else { return }
+        CoreDatabase.saveDoneHistory(entries, seeded: seeded)
     }
 
     /// Records a completion. Recording the same site/task for the
@@ -175,7 +179,7 @@ enum DoneHistoryStore {
                                       scheduledDay: Date, completedAt: Date?)]) {
         lock.lock()
         defer { lock.unlock() }
-        guard !UserDefaults.standard.bool(forKey: seededKey) else { return }
+        guard !CoreDatabase.doneHistorySeeded else { return }
         var entries = loadLocked()
         func add(_ entry: DoneHistoryEntry) {
             if !entries.contains(where: { $0.isSameCompletion(as: entry) }) {
@@ -196,16 +200,14 @@ enum DoneHistoryStore {
                                  completedAt: completedAt,
                                  completedAtKnown: task.completedAt != nil))
         }
-        saveLocked(entries)
-        UserDefaults.standard.set(true, forKey: seededKey)
+        saveLocked(entries, seeded: true)
     }
 
     /// Replaces the whole history (backup import with 置換).
     static func replaceAll(_ entries: [DoneHistoryEntry]) {
         lock.lock()
         defer { lock.unlock() }
-        saveLocked(entries)
-        UserDefaults.standard.set(true, forKey: seededKey)
+        saveLocked(entries, seeded: true)
     }
 
     /// Merges imported entries in, keeping current ones on a
@@ -221,7 +223,6 @@ enum DoneHistoryStore {
                 entries.append(entry)
             }
         }
-        saveLocked(entries)
-        UserDefaults.standard.set(true, forKey: seededKey)
+        saveLocked(entries, seeded: true)
     }
 }

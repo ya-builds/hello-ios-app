@@ -90,6 +90,17 @@ extension PointsBackupState {
     }
 }
 
+/// Theme choice only: a setting, kept in UserDefaults while the
+/// points balance, unlocks and award ledger live in the SQLite
+/// centre database. `initialFreeThemeID` travels with the choice
+/// so the season that was free at first use stays free.
+struct ThemeSettingsState: Codable, Equatable {
+    var themeMode: String
+    var selectedThemeID: String
+    var initialFreeThemeID: String
+    var specialBackgroundID: String
+}
+
 /// Spendable points, kept separate from stamps. Stamps keep working
 /// exactly as before; points are an additional way to unlock things
 /// in the order the user wants. The balance starts at 0 and is never
@@ -111,24 +122,119 @@ final class RewardPointsStore: ObservableObject {
     /// done items are not paid out retroactively on first launch.
     private(set) var activatedAt: Date = Date()
 
-    private let stateKey = "pocketLink.points.v1"
+    private static let themeSettingsKey = "pocketLink.themeSettings.v1"
+    /// Points start moment, kept as a setting so it survives
+    /// until the database exists. Balance, unlocks and the
+    /// award ledger stay in the database (the ledger is what
+    /// prevents double payment); only this one date is held
+    /// here, and once a points row exists the database value
+    /// is the authority and this is its mirror.
+    private static let activatedAtKey =
+        "pocketLink.pointsActivatedAt.v1"
+    /// Pre-SQLite combined points value. Read only as a fallback
+    /// for the theme choice until migration has split it out;
+    /// never written any more.
+    private static let legacyStateKey = "pocketLink.points.v1"
+
+    /// The start moment held outside the database: the
+    /// setting above, or the pre-migration combined value
+    /// while migration has not split it out yet.
+    nonisolated static func storedActivatedAt() -> Date? {
+        let defaults = UserDefaults.standard
+        let epoch = defaults.double(forKey: activatedAtKey)
+        if epoch > 0 {
+            return Date(timeIntervalSince1970: epoch)
+        }
+        if let data = defaults.data(forKey: legacyStateKey),
+           let state = try? JSONDecoder().decode(
+               PointsBackupState.self, from: data) {
+            return state.activatedAt
+        }
+        return nil
+    }
+
+    nonisolated static func saveActivatedAt(_ date: Date) {
+        UserDefaults.standard.set(
+            date.timeIntervalSince1970, forKey: activatedAtKey)
+    }
+
+    /// Theme choice from settings. Before migration splits the
+    /// old combined points value, its theme fields are the
+    /// fallback, so reading points mid-migration (validation)
+    /// already sees the user's choice. Nonisolated: the database
+    /// layer calls this while holding its own lock.
+    nonisolated static func loadThemeSettings() -> ThemeSettingsState {
+        let defaults = UserDefaults.standard
+        if let data = defaults.data(forKey: themeSettingsKey),
+           let decoded = try? JSONDecoder().decode(
+               ThemeSettingsState.self, from: data) {
+            return decoded
+        }
+        if let data = defaults.data(forKey: legacyStateKey),
+           let state = try? JSONDecoder().decode(
+               PointsBackupState.self, from: data) {
+            return ThemeSettingsState(
+                themeMode: state.themeMode,
+                selectedThemeID: state.selectedThemeID,
+                initialFreeThemeID: state.initialFreeThemeID,
+                specialBackgroundID: state.specialBackgroundID)
+        }
+        let season = SeasonalThemeCatalog.seasonID(for: Date())
+        return ThemeSettingsState(
+            themeMode: "auto", selectedThemeID: season,
+            initialFreeThemeID: season, specialBackgroundID: "standard")
+    }
+
+    nonisolated static func saveThemeSettings(
+        themeMode: String, selectedThemeID: String,
+        initialFreeThemeID: String, specialBackgroundID: String
+    ) {
+        let state = ThemeSettingsState(
+            themeMode: themeMode, selectedThemeID: selectedThemeID,
+            initialFreeThemeID: initialFreeThemeID,
+            specialBackgroundID: specialBackgroundID)
+        if let data = try? JSONEncoder().encode(state) {
+            UserDefaults.standard.set(data, forKey: themeSettingsKey)
+        }
+    }
 
     init() {
-        if let data = UserDefaults.standard.data(forKey: stateKey),
-           let state = try? JSONDecoder().decode(PointsBackupState.self, from: data) {
+        if let state = CoreDatabase.loadPoints() {
             apply(state)
+            // Keep the setting mirror in step with the
+            // database authority (migration, a restore that
+            // wrote the row through another instance).
+            Self.saveActivatedAt(activatedAt)
         } else {
-            // One season is selectable from the start: the current one.
-            initialFreeThemeID = SeasonalThemeCatalog.seasonID(for: Date())
-            selectedThemeID = initialFreeThemeID
-            activatedAt = Date()
+            // No points row yet. The theme choice may still exist
+            // as a setting (or in the pre-migration value), so it
+            // is kept; only a genuinely fresh install starts from
+            // the current season.
+            let theme = Self.loadThemeSettings()
+            themeMode = theme.themeMode == "manual" ? "manual" : "auto"
+            selectedThemeID = SeasonalThemeCatalog.definition(
+                id: theme.selectedThemeID).id
+            initialFreeThemeID = SeasonalThemeCatalog.definition(
+                id: theme.initialFreeThemeID).id
+            specialBackgroundID = theme.specialBackgroundID
+            // The start moment is fixed the first time any
+            // entrance (screen or background) creates this
+            // store, and held as a setting until the database
+            // can take it. Without this, a fresh install whose
+            // database is only created later would move the
+            // start to that later moment on every launch, and
+            // completions in between would never earn.
+            activatedAt = Self.storedActivatedAt() ?? Date()
+            Self.saveActivatedAt(activatedAt)
             // A fresh install has nothing stamp-unlocked under the
             // old thresholds, so there is nothing to migrate.
             unlockPriceVersion = 1
-            // Do not overwrite an unreadable/missing points key
-            // while the startup check protects it.
+            // Do not create a points row while the startup check
+            // protects points, and never create the database from
+            // here before the first-launch flow has made it.
             if !StartupGuard.isProtected("points"),
-               UserDefaults.standard.data(forKey: stateKey) == nil {
+               CoreDatabase.databaseExists
+                || CoreDatabase.legacyDataExists {
                 save()
             }
         }
@@ -147,6 +253,11 @@ final class RewardPointsStore: ObservableObject {
     }
 
     func exportState() -> PointsBackupState {
+        refreshCentreState()
+        return currentState()
+    }
+
+    private func currentState() -> PointsBackupState {
         PointsBackupState(
             balance: balance,
             unlockedIDs: unlockedIDs.sorted(),
@@ -162,7 +273,7 @@ final class RewardPointsStore: ObservableObject {
 
     func importState(_ state: PointsBackupState) {
         apply(state)
-        save()
+        persist()
     }
 
     /// Settings reset: theme choice returns to automatic and the
@@ -175,10 +286,50 @@ final class RewardPointsStore: ObservableObject {
         save()
     }
 
+    /// Re-reads the centre fields from the database and merges
+    /// them in. Several store instances can exist (the screen,
+    /// a background action, a Live Activity button); without
+    /// this, a stale instance could pay an award key another
+    /// instance already paid, or write its old balance back over
+    /// a newer one. Unlocks and award keys only ever grow here;
+    /// the balance and the start moment follow the database,
+    /// so a stale instance cannot move the start either. (An
+    /// intentional change goes through `importState`, which
+    /// persists directly without refreshing first.)
+    private func refreshCentreState() {
+        guard let stored = CoreDatabase.loadPoints() else { return }
+        balance = max(0, stored.balance)
+        activatedAt = stored.activatedAt
+        unlockedIDs.formUnion(stored.unlockedIDs)
+        awardedKeys.formUnion(stored.awardedKeys)
+        unlockPriceVersion = max(
+            unlockPriceVersion, stored.unlockPriceVersion ?? 0)
+    }
+
+    /// Balance / unlocks / award ledger go to the database (the
+    /// award ledger is what makes double payment impossible);
+    /// the theme choice is a setting and stays in UserDefaults.
+    /// Centre fields are refreshed first so a theme-only change
+    /// never writes a stale balance back.
     private func save() {
-        if let data = try? JSONEncoder().encode(exportState()) {
-            UserDefaults.standard.set(data, forKey: stateKey)
-        }
+        refreshCentreState()
+        persist()
+    }
+
+    private func persist() {
+        Self.saveThemeSettings(
+            themeMode: themeMode,
+            selectedThemeID: selectedThemeID,
+            initialFreeThemeID: initialFreeThemeID,
+            specialBackgroundID: specialBackgroundID)
+        // The start moment is held as a setting even when
+        // there is no database to write the row to yet, so
+        // it cannot drift before the row exists. This also
+        // keeps the mirror in step after a restore import.
+        Self.saveActivatedAt(activatedAt)
+        guard CoreDatabase.databaseExists
+                || CoreDatabase.legacyDataExists else { return }
+        CoreDatabase.savePoints(currentState())
     }
 
     // MARK: Earning
@@ -187,10 +338,11 @@ final class RewardPointsStore: ObservableObject {
     /// the item, so undoing and redoing never pays twice.
     @discardableResult
     func award(key: String, points: Int) -> Bool {
+        refreshCentreState()
         guard points > 0, !awardedKeys.contains(key) else { return false }
         awardedKeys.insert(key)
         balance += points
-        save()
+        persist()
         return true
     }
 
@@ -201,10 +353,11 @@ final class RewardPointsStore: ObservableObject {
     /// the completion afterwards awards again, netting the same.
     @discardableResult
     func revoke(key: String, points: Int) -> Bool {
+        refreshCentreState()
         guard awardedKeys.contains(key) else { return false }
         awardedKeys.remove(key)
         balance = max(0, balance - points)
-        save()
+        persist()
         return true
     }
 
@@ -215,17 +368,19 @@ final class RewardPointsStore: ObservableObject {
     /// Records items that were already open under the old stamp
     /// thresholds so the unified prices never re-lock them.
     func recordLegacyStampUnlocks(_ ids: [String]) {
+        refreshCentreState()
         unlockedIDs.formUnion(ids)
         unlockPriceVersion = 1
-        save()
+        persist()
     }
 
     @discardableResult
     func buy(id: String, price: Int) -> Bool {
+        refreshCentreState()
         guard !unlockedIDs.contains(id), balance >= price else { return false }
         balance -= price
         unlockedIDs.insert(id)
-        save()
+        persist()
         return true
     }
 

@@ -88,9 +88,25 @@ final class HealthStepsStore: ObservableObject {
     private var rerunRequested = false
 
     init() {
+        // Awarded period keys are centre data (the ledger that
+        // prevents paying a period twice) and live in the
+        // database; the rest of the state is a setting. Loading
+        // the ledger first also runs migration when legacy data
+        // is still present, which separates the two. Any awarded
+        // keys still inside the stored setting (migration not
+        // run, e.g. a startup contradiction) are unioned in, so
+        // they are never lost or paid again.
+        let awarded = Set(CoreDatabase.loadHealthAwards())
         if let data = UserDefaults.standard.data(forKey: stateKey),
            let decoded = try? JSONDecoder().decode(HealthStepsState.self, from: data) {
-            state = Self.normalised(decoded)
+            var next = Self.normalised(decoded)
+            next.awardedPeriodKeys = Array(
+                awarded.union(next.awardedPeriodKeys)).sorted()
+            state = next
+        } else if !awarded.isEmpty {
+            var next = HealthStepsState()
+            next.awardedPeriodKeys = awarded.sorted()
+            state = next
         }
     }
 
@@ -177,15 +193,37 @@ final class HealthStepsStore: ObservableObject {
         return state
     }
 
+    /// Settings stay in UserDefaults; the awarded-period ledger
+    /// goes to the database and is written empty in the setting,
+    /// so the two never drift apart. While points are protected
+    /// by the startup check, or before the first database
+    /// exists, the ledger is kept inside the setting exactly as
+    /// before instead of being dropped.
     private func save() {
-        if let data = try? JSONEncoder().encode(state) {
+        let canSaveLedger = !StartupGuard.isProtected("points")
+            && (CoreDatabase.databaseExists
+                || CoreDatabase.legacyDataExists)
+        var stored = state
+        if canSaveLedger {
+            stored.awardedPeriodKeys = []
+        }
+        if let data = try? JSONEncoder().encode(stored) {
             UserDefaults.standard.set(data, forKey: stateKey)
+        }
+        if canSaveLedger {
+            CoreDatabase.saveHealthAwards(state.awardedPeriodKeys)
         }
     }
 
     // MARK: Backup
 
-    func exportState() -> HealthStepsState { state }
+    func exportState() -> HealthStepsState {
+        var next = state
+        next.awardedPeriodKeys = Array(
+            Set(next.awardedPeriodKeys)
+                .union(CoreDatabase.loadHealthAwards())).sorted()
+        return next
+    }
 
     /// A missing state (older backup) means the integration is off.
     /// Awarded keys already on this device are always kept, so
@@ -439,6 +477,11 @@ final class HealthStepsStore: ObservableObject {
 
     private func performCheck(points: RewardPointsStore, boundary: DayBoundary) async -> [String] {
         guard state.enabled, let activated = state.activatedLogicalDay else { return [] }
+        // Another instance may have paid a period since this
+        // store was created; the database ledger wins.
+        state.awardedPeriodKeys = Array(
+            Set(state.awardedPeriodKeys)
+                .union(CoreDatabase.loadHealthAwards())).sorted()
         let calendar = Calendar.current
         let today = boundary.logicalDate(for: Date())
         let periods = periods(today: today, activated: activated)

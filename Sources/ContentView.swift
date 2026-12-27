@@ -37,6 +37,11 @@ struct LinkItem: Identifiable, Codable, Equatable {
     var lastActualSeconds: Int?
     /// Saved-page deletion scope: nil/never (default), all, read.
     var savedPageDeleteMode: String?
+    /// Set only while a deletion can still be undone. The site
+    /// is hidden everywhere; after this moment the site, its
+    /// novel position / episode list and its saved pages are
+    /// removed together. Older backups have no such field.
+    var deletionPendingAt: Date? = nil
 
     enum CodingKeys: String, CodingKey {
         case id, title, urlString, isPinned, lastOpenedAt, category,
@@ -44,10 +49,10 @@ struct LinkItem: Identifiable, Codable, Equatable {
              isLinkBroken, createdAt, isArchived, doneAt, skippedAt,
              isOptional, isUpdateExcluded, startHour, startMinute,
              estimateMinutes, startedAt, lastActualSeconds,
-             savedPageDeleteMode
+             savedPageDeleteMode, deletionPendingAt
     }
 
-    init(id: UUID = UUID(), title: String, urlString: String, isPinned: Bool = false, lastOpenedAt: Date? = nil, category: String? = "勉強", tags: [String]? = nil, checkTiming: String? = nil, lastCheckedAt: Date? = nil, pageZoom: Double? = nil, memo: String? = nil, isLinkBroken: Bool? = nil, createdAt: Date? = nil, isArchived: Bool? = nil, doneAt: Date? = nil, skippedAt: Date? = nil, isOptional: Bool? = nil, isUpdateExcluded: Bool? = nil, startHour: Int? = nil, startMinute: Int? = nil, estimateMinutes: Int? = nil, startedAt: Date? = nil, lastActualSeconds: Int? = nil, savedPageDeleteMode: String? = nil) {
+    init(id: UUID = UUID(), title: String, urlString: String, isPinned: Bool = false, lastOpenedAt: Date? = nil, category: String? = "勉強", tags: [String]? = nil, checkTiming: String? = nil, lastCheckedAt: Date? = nil, pageZoom: Double? = nil, memo: String? = nil, isLinkBroken: Bool? = nil, createdAt: Date? = nil, isArchived: Bool? = nil, doneAt: Date? = nil, skippedAt: Date? = nil, isOptional: Bool? = nil, isUpdateExcluded: Bool? = nil, startHour: Int? = nil, startMinute: Int? = nil, estimateMinutes: Int? = nil, startedAt: Date? = nil, lastActualSeconds: Int? = nil, savedPageDeleteMode: String? = nil, deletionPendingAt: Date? = nil) {
         self.id = id
         self.title = title
         self.urlString = urlString
@@ -72,6 +77,7 @@ struct LinkItem: Identifiable, Codable, Equatable {
         self.startedAt = startedAt
         self.lastActualSeconds = lastActualSeconds
         self.savedPageDeleteMode = savedPageDeleteMode
+        self.deletionPendingAt = deletionPendingAt
     }
 
     var tagNames: [String] {
@@ -193,6 +199,9 @@ extension LinkItem {
         savedPageDeleteMode = container.tolerantOptional(
             String.self, forKey: .savedPageDeleteMode,
             label: "保存ページの消し方")
+        deletionPendingAt = container.tolerantOptional(
+            Date.self, forKey: .deletionPendingAt,
+            label: "サイトの削除待ち日時", recordMissing: false)
     }
 }
 
@@ -474,50 +483,110 @@ enum DayRecordRefresher {
     }
 }
 
+extension CoreDatabase {
+    /// Deleted tag rows, for backup export and for reviving a
+    /// tag's presentation when its name is recreated. Nil when
+    /// the database cannot be read, so callers never record
+    /// "there were none" for a database they could not see;
+    /// an empty array is a read database with no deleted tags.
+    static func deletedTagsFromSnapshot() -> [CoreTagRecord]? {
+        loadDeletedTags()
+    }
+}
+
+extension NovelStore {
+    /// Re-reads reading positions and episode lists from the
+    /// database when the in-memory copy may predate it: the
+    /// shared store can be created before the database exists
+    /// (a background entrance, the startup gate) or while a
+    /// contradiction protects the novel unit, and a later
+    /// restore / migration then puts novel data in the
+    /// database behind its back. Without this, the next
+    /// position save would write the stale copy over it.
+    /// Skipped while the novel unit is protected (the
+    /// in-memory copy is then the only writable one, and the
+    /// database copy must not be touched) and when the
+    /// database cannot be read as a whole, so an unreadable
+    /// database is never "synced" as empty. The reload
+    /// itself is `NovelStore.reloadFromDatabase()`.
+    func resyncFromDatabaseIfReadable() {
+        guard !StartupGuard.isProtected("novel"),
+              CoreDatabase.currentSnapshot() != nil
+        else { return }
+        reloadFromDatabase()
+    }
+}
+
 @MainActor
 final class LinkStore: ObservableObject {
+    /// Centre data (sites, tags, tag colours / visibility and
+    /// the tag display order) lives in SQLite through
+    /// `CoreDatabase`. Every mutation funnels into `save()`,
+    /// which writes the whole link data in one transaction;
+    /// multi-step mutations use `performBatch` so they save
+    /// once, never half-way.
     @Published var items: [LinkItem] = [] {
         didSet { save() }
     }
+    /// Sites the user deleted whose undo moment has not passed
+    /// yet. They are hidden everywhere; once the moment passes
+    /// `CoreDatabase.finalizeExpiredSiteDeletions` removes the
+    /// site, its novel position and its saved pages together.
+    /// This survives an app restart, so a deletion is never
+    /// forgotten half-way.
+    @Published var deletionPendingItems: [LinkItem] = [] {
+        didSet { save() }
+    }
     @Published var categories: [String] = ["勉強", "ゲーム", "ナレッジ"] {
-        didSet { saveCategories() }
+        didSet { save() }
     }
     @Published var tagColors: [String: String] = [:] {
-        didSet { UserDefaults.standard.set(tagColors, forKey: tagColorsKey) }
+        didSet { save() }
     }
     /// Tags kept out of the tag selection row at the top of the list.
     /// They still exist everywhere else (tag settings, site/task
     /// editing). Missing from this set means "show", so existing tags
     /// and older backups show by default.
     @Published var hiddenFromTagBarTags: Set<String> = [] {
-        didSet { UserDefaults.standard.set(Array(hiddenFromTagBarTags).sorted(), forKey: hiddenFromTagBarTagsKey) }
+        didSet { save() }
+    }
+    /// Tag display order including the pseudo tags すべて / なし,
+    /// as stored in the database. Readers reconcile it against
+    /// `categories` (missing tags take their default position).
+    @Published var displayOrder: [String] = [] {
+        didSet { save() }
     }
 
-    private let itemsKey = "pocketLink.items.v1"
-    private let seededKey = "pocketLink.seeded.v1"
-    private let categoriesKey = "pocketLink.categories.v1"
-    private let tagColorsKey = "pocketLink.tagColors.v1"
-    private let hiddenFromTagBarTagsKey = "pocketLink.hiddenFromTagBarTags.v1"
+    /// Presentation of deleted tags, remembered so recreating a
+    /// tag with the same name revives its colour and tag-bar
+    /// visibility together with the tag row itself.
+    private var deletedTagPresentation:
+        [String: (color: String?, hidden: Bool)] = [:]
+    private var saveSuppressionCount = 0
 
     init() {
-        if let saved = UserDefaults.standard.stringArray(forKey: categoriesKey), !saved.isEmpty {
-            categories = saved
-        }
-        if let savedColors = UserDefaults.standard.dictionary(forKey: tagColorsKey) as? [String: String] {
-            tagColors = savedColors
-        }
-        if let savedHidden = UserDefaults.standard.stringArray(forKey: hiddenFromTagBarTagsKey) {
-            hiddenFromTagBarTags = Set(savedHidden)
+        let data = CoreDatabase.loadLinkData()
+        if data.hasData {
+            items = data.items
+            deletionPendingItems = data.deletionPendingItems
+            categories = data.categories
+            tagColors = data.tagColors
+            hiddenFromTagBarTags = data.hiddenFromTagBarTags
+            displayOrder = data.displayOrder
+            if let deletedTags =
+                CoreDatabase.deletedTagsFromSnapshot() {
+                for tag in deletedTags {
+                    deletedTagPresentation[tag.name] = (
+                        color: tag.color,
+                        hidden: tag.hiddenFromTagBar)
+                }
+            }
         }
         // Initial sites are inserted only from the startup
         // confirmation (or 設定 -> データ), never silently here:
-        // a missing/unreadable key must not be overwritten with
-        // the initial sites, and orphaned saved pages are left
-        // for お掃除確認 instead of being pruned at launch.
-        if let data = UserDefaults.standard.data(forKey: itemsKey),
-           let decoded = try? JSONDecoder().decode([LinkItem].self, from: data) {
-            items = decoded
-        }
+        // a missing/unreadable database must not be overwritten
+        // with the initial sites, and orphaned saved pages are
+        // left for お掃除確認 instead of being pruned at launch.
     }
 
     static let defaults: [LinkItem] = [
@@ -559,50 +628,223 @@ final class LinkStore: ObservableObject {
         }.map(\.element)
     }
 
+    // MARK: Persistence
+
+    func currentLinkData() -> CoreLinkData {
+        CoreLinkData(
+            items: items,
+            deletionPendingItems: deletionPendingItems,
+            categories: categories,
+            tagColors: tagColors,
+            hiddenFromTagBarTags: hiddenFromTagBarTags,
+            displayOrder: displayOrder,
+            hasData: true)
+    }
+
+    private func save() {
+        // Never create the database from a store save: before
+        // the startup gate has created / migrated it, saving
+        // would leave a half-made database behind. A protected
+        // (unreadable) sites unit is likewise left untouched
+        // inside `saveLinkData`.
+        guard saveSuppressionCount == 0,
+              CoreDatabase.databaseExists else { return }
+        CoreDatabase.saveLinkData(currentLinkData())
+    }
+
+    /// Runs several mutations as one save.
+    func performBatch(_ body: () -> Void) {
+        saveSuppressionCount += 1
+        body()
+        saveSuppressionCount -= 1
+        if saveSuppressionCount == 0 { save() }
+    }
+
+    /// Assigns a whole link-data value with one save (undo,
+    /// restore). Deleted-tag presentation is refreshed from
+    /// the database afterwards by `reloadFromDefaults`.
+    func applyLinkData(_ data: CoreLinkData) {
+        performBatch {
+            items = data.items
+            deletionPendingItems = data.deletionPendingItems
+            categories = data.categories
+            tagColors = data.tagColors
+            hiddenFromTagBarTags = data.hiddenFromTagBarTags
+            displayOrder = data.displayOrder
+        }
+    }
+
+    /// Re-reads the database after another entrance (a
+    /// notification action, the background updater, deletion
+    /// finalisation) changed it while this store was alive.
+    /// The name is kept from the UserDefaults era.
+    func reloadFromDefaults() {
+        let data = CoreDatabase.loadLinkData()
+        guard data.hasData, data != currentLinkData() else { return }
+        if let deletedTags =
+            CoreDatabase.deletedTagsFromSnapshot() {
+            deletedTagPresentation = Dictionary(
+                uniqueKeysWithValues: deletedTags.map {
+                    ($0.name, (color: $0.color,
+                               hidden: $0.hiddenFromTagBar))
+                })
+        }
+        saveSuppressionCount += 1
+        items = data.items
+        deletionPendingItems = data.deletionPendingItems
+        categories = data.categories
+        tagColors = data.tagColors
+        hiddenFromTagBarTags = data.hiddenFromTagBarTags
+        displayOrder = data.displayOrder
+        saveSuppressionCount -= 1
+    }
+
+    /// Finalises deletion-pending sites whose undo moment has
+    /// passed, then re-reads the result. Returns the removed
+    /// site IDs. Safe to call on every foreground / minute
+    /// tick: with nothing expired it writes nothing.
+    @discardableResult
+    func finalizeExpiredSiteDeletions(
+        now: Date = Date()
+    ) -> [UUID] {
+        // Callers reload first when another entrance may have
+        // changed the pending list, so the in-memory list is
+        // the check: with nothing expired this writes and
+        // reads nothing, however often it is called.
+        guard deletionPendingItems.contains(where: {
+            ($0.deletionPendingAt ?? .distantFuture) <= now
+        }) else { return [] }
+        let finalized = CoreDatabase
+            .finalizeExpiredSiteDeletions(now: now)
+        // Reload either way: another entrance may already
+        // have finalised them in the database.
+        reloadFromDefaults()
+        return finalized
+    }
+
+    // MARK: Tags
+
     func addCategory(_ name: String) {
         let value = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !value.isEmpty, value != "すべて", value != "なし", !categories.contains(value) else { return }
-        categories.append(value)
-    }
-
-    func deleteCategory(_ name: String) {
-        categories.removeAll { $0 == name }
-        tagColors.removeValue(forKey: name)
-        hiddenFromTagBarTags.remove(name)
-        for index in items.indices {
-            let remaining = items[index].tagNames.filter { $0 != name }
-            items[index].tags = remaining
-            items[index].category = remaining.first
+        guard !value.isEmpty, value != "すべて", value != "なし",
+              !categories.contains(value) else { return }
+        performBatch {
+            categories.append(value)
+            // Recreating a deleted tag revives the same tag
+            // row, colour and tag-bar visibility included.
+            if let presentation = deletedTagPresentation[value] {
+                if let color = presentation.color,
+                   tagColors[value] == nil {
+                    tagColors[value] = color
+                }
+                if presentation.hidden {
+                    hiddenFromTagBarTags.insert(value)
+                }
+                deletedTagPresentation[value] = nil
+            }
+            if !displayOrder.contains(value) {
+                if let noneIndex = displayOrder.firstIndex(of: "なし") {
+                    displayOrder.insert(value, at: noneIndex)
+                } else {
+                    displayOrder.append(value)
+                }
+            }
         }
     }
 
+    /// Deletes a tag: the tag row stays in the database as
+    /// deleted (past tasks keep it, recreating the name
+    /// revives it) and only the site links are removed.
+    /// Tasks and past occurrences are never deleted with it.
+    func deleteCategory(_ name: String) {
+        performBatch {
+            deletedTagPresentation[name] = (
+                color: tagColors[name],
+                hidden: hiddenFromTagBarTags.contains(name))
+            if CoreDatabase.databaseExists,
+               !StartupGuard.isProtected("sites") {
+                CoreDatabase.deleteTag(named: name)
+            }
+            categories.removeAll { $0 == name }
+            tagColors.removeValue(forKey: name)
+            hiddenFromTagBarTags.remove(name)
+            displayOrder.removeAll { $0 == name }
+            stripTag(name, from: &items)
+            stripTag(name, from: &deletionPendingItems)
+        }
+    }
+
+    private func stripTag(_ name: String, from list: inout [LinkItem]) {
+        for index in list.indices {
+            let remaining = list[index].tagNames.filter { $0 != name }
+            if remaining != list[index].tagNames {
+                list[index].tags = remaining
+                list[index].category = remaining.first
+            }
+        }
+    }
+
+    /// Renames a tag, or merges it into an existing tag of the
+    /// new name. The database rename keeps the same tag ID
+    /// for a plain rename; a merge marks the old row deleted
+    /// and the site links move to the surviving tag. Frozen
+    /// task versions keep the old name snapshot either way.
     func renameCategory(_ old: String, to newName: String) {
         let new = newName.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !new.isEmpty, new != "すべて", new != "なし", old != new else { return }
-        let isMerge = categories.contains(new)
-        if isMerge {
-            categories.removeAll { $0 == old }
-        } else if let index = categories.firstIndex(of: old) {
-            categories[index] = new
-        } else {
-            categories.append(new)
+        guard !new.isEmpty, new != "すべて", new != "なし",
+              old != new else { return }
+        performBatch {
+            if CoreDatabase.databaseExists,
+               !StartupGuard.isProtected("sites") {
+                CoreDatabase.renameTag(from: old, to: new)
+            }
+            let isMerge = categories.contains(new)
+            if isMerge {
+                categories.removeAll { $0 == old }
+                deletedTagPresentation[old] = (
+                    color: tagColors[old],
+                    hidden: hiddenFromTagBarTags.contains(old))
+            } else if let index = categories.firstIndex(of: old) {
+                categories[index] = new
+            } else {
+                categories.append(new)
+            }
+            if tagColors[new] == nil { tagColors[new] = tagColors[old] }
+            tagColors.removeValue(forKey: old)
+            // A plain rename keeps the tag-bar visibility;
+            // merging into an existing tag keeps that tag's
+            // own setting.
+            if !isMerge, hiddenFromTagBarTags.contains(old) {
+                hiddenFromTagBarTags.insert(new)
+            }
+            hiddenFromTagBarTags.remove(old)
+            if displayOrder.contains(new) {
+                displayOrder.removeAll { $0 == old }
+            } else if let index = displayOrder.firstIndex(of: old) {
+                displayOrder[index] = new
+            } else if let noneIndex = displayOrder.firstIndex(of: "なし") {
+                displayOrder.insert(new, at: noneIndex)
+            } else {
+                displayOrder.append(new)
+            }
+            renameTagInSites(old, to: new, in: &items)
+            renameTagInSites(old, to: new, in: &deletionPendingItems)
         }
-        if tagColors[new] == nil { tagColors[new] = tagColors[old] }
-        tagColors.removeValue(forKey: old)
-        // A plain rename keeps the tag-bar visibility; merging into an
-        // existing tag keeps that tag's own setting.
-        if !isMerge, hiddenFromTagBarTags.contains(old) {
-            hiddenFromTagBarTags.insert(new)
-        }
-        hiddenFromTagBarTags.remove(old)
-        for index in items.indices {
+    }
+
+    private func renameTagInSites(
+        _ old: String, to new: String, in list: inout [LinkItem]
+    ) {
+        for index in list.indices {
             var tags: [String] = []
-            for tag in items[index].tagNames {
+            for tag in list[index].tagNames {
                 let value = tag == old ? new : tag
                 if !tags.contains(value) { tags.append(value) }
             }
-            items[index].tags = tags
-            items[index].category = tags.first
+            if tags != list[index].tagNames {
+                list[index].tags = tags
+                list[index].category = tags.first
+            }
         }
     }
 
@@ -610,27 +852,50 @@ final class LinkStore: ObservableObject {
     /// other tags a site has. Used so a site never keeps a task
     /// tag: task tags are for tasks, not sites.
     func removeTagsFromSites(_ tags: Set<String>) {
-        guard !tags.isEmpty else { return }
-        var changed = false
-        for index in items.indices {
-            let remaining = items[index].tagNames.filter { !tags.contains($0) }
-            if remaining != items[index].tagNames {
-                items[index].tags = remaining
-                items[index].category = remaining.first
-                changed = true
+        guard !tags.isEmpty,
+              (items + deletionPendingItems).contains(where: {
+                  !tags.isDisjoint(with: Set($0.tagNames))
+              }) else { return }
+        performBatch {
+            for tag in tags {
+                stripTag(tag, from: &items)
+                stripTag(tag, from: &deletionPendingItems)
             }
         }
-        if changed { save() }
     }
 
     func applyTags(_ tags: Set<String>, to ids: Set<UUID>) {
-        tags.forEach(addCategory)
-        for index in items.indices where ids.contains(items[index].id) {
-            var merged = items[index].tagNames
-            for tag in tags.sorted() where !merged.contains(tag) { merged.append(tag) }
-            items[index].tags = merged
-            items[index].category = merged.first
+        performBatch {
+            tags.forEach(addCategory)
+            for index in items.indices where ids.contains(items[index].id) {
+                var merged = items[index].tagNames
+                for tag in tags.sorted() where !merged.contains(tag) {
+                    merged.append(tag)
+                }
+                items[index].tags = merged
+                items[index].category = merged.first
+            }
         }
+    }
+
+    /// Stores a new tag display order. The real tags in it
+    /// also become the category order, as before.
+    func setDisplayOrder(_ order: [String]) {
+        performBatch {
+            displayOrder = order
+            let realTags = order.filter {
+                $0 != "すべて" && $0 != "なし"
+            }
+            if realTags != categories {
+                categories = realTags
+            }
+        }
+    }
+
+    /// The initial display order: すべて, the categories in
+    /// their current order, then なし.
+    func resetDisplayOrder() {
+        displayOrder = ["すべて"] + categories + ["なし"]
     }
 
     func moveCategory(_ name: String, by offset: Int) {
@@ -644,6 +909,8 @@ final class LinkStore: ObservableObject {
         categories.move(fromOffsets: fromOffsets, toOffset: toOffset)
     }
 
+    // MARK: Sites
+
     func duplicate(_ item: LinkItem) {
         var copy = item
         copy.id = UUID()
@@ -656,6 +923,7 @@ final class LinkStore: ObservableObject {
         copy.skippedAt = nil
         copy.startedAt = nil
         copy.lastActualSeconds = nil
+        copy.deletionPendingAt = nil
         if let index = items.firstIndex(where: { $0.id == item.id }) {
             items.insert(copy, at: index + 1)
         } else {
@@ -666,16 +934,6 @@ final class LinkStore: ObservableObject {
     func setArchived(_ item: LinkItem, _ archived: Bool) {
         guard let index = items.firstIndex(where: { $0.id == item.id }) else { return }
         items[index].isArchived = archived
-    }
-
-    /// Re-reads items after a notification action updated them in
-    /// UserDefaults while this store was already alive.
-    func reloadFromDefaults() {
-        if let data = UserDefaults.standard.data(forKey: itemsKey),
-           let decoded = try? JSONDecoder().decode([LinkItem].self, from: data),
-           decoded != items {
-            items = decoded
-        }
     }
 
     /// Records the actual start tap. The earliest start for the logical
@@ -749,62 +1007,61 @@ final class LinkStore: ObservableObject {
     }
 
     /// Applies a start/complete/skip notification action directly to
-    /// stored items. `action` is "start", "complete" or "skip".
+    /// the stored sites. `action` is "start", "complete", "skip"
+    /// or "pause". A deletion-pending site is not touched.
     nonisolated static func applyTimingNotificationAction(itemID: UUID, action: String, at date: Date = Date()) -> Bool {
-        let key = "pocketLink.items.v1"
-        guard let data = UserDefaults.standard.data(forKey: key),
-              var items = try? JSONDecoder().decode([LinkItem].self, from: data),
-              let index = items.firstIndex(where: { $0.id == itemID }) else {
+        var data = CoreDatabase.loadLinkData()
+        guard data.hasData,
+              let index = data.items.firstIndex(where: { $0.id == itemID }) else {
             return false
         }
         switch action {
         case "start":
-            if let doneAt = items[index].doneAt, doneAt >= date,
+            if let doneAt = data.items[index].doneAt, doneAt >= date,
                DayBoundary.isSameLogicalDay(doneAt, date) { return true }
-            if let skippedAt = items[index].skippedAt, skippedAt >= date,
+            if let skippedAt = data.items[index].skippedAt, skippedAt >= date,
                DayBoundary.isSameLogicalDay(skippedAt, date) { return true }
-            if let existing = items[index].startedAt,
+            if let existing = data.items[index].startedAt,
                DayBoundary.isSameLogicalDay(existing, date), existing <= date {
                 return true
             }
-            items[index].startedAt = date
-            items[index].doneAt = nil
-            items[index].skippedAt = nil
+            data.items[index].startedAt = date
+            data.items[index].doneAt = nil
+            data.items[index].skippedAt = nil
             DoneHistoryStore.remove(kind: .site, sourceID: itemID,
                                     logicalDay: DayBoundary.logicalDate(for: date))
         case "complete":
-            if let skippedAt = items[index].skippedAt,
+            if let skippedAt = data.items[index].skippedAt,
                DayBoundary.isSameLogicalDay(skippedAt, date) { return false }
-            if let startedAt = items[index].startedAt,
+            if let startedAt = data.items[index].startedAt,
                DayBoundary.isSameLogicalDay(startedAt, date), date >= startedAt {
-                items[index].lastActualSeconds = Int(date.timeIntervalSince(startedAt))
+                data.items[index].lastActualSeconds = Int(date.timeIntervalSince(startedAt))
             }
-            items[index].doneAt = date
-            items[index].skippedAt = nil
-            items[index].startedAt = nil
+            data.items[index].doneAt = date
+            data.items[index].skippedAt = nil
+            data.items[index].startedAt = nil
             DoneHistoryStore.record(kind: .site, sourceID: itemID,
-                                    name: items[index].title, at: date)
+                                    name: data.items[index].title, at: date)
         case "skip":
-            if let doneAt = items[index].doneAt,
+            if let doneAt = data.items[index].doneAt,
                DayBoundary.isSameLogicalDay(doneAt, date) { return false }
-            items[index].skippedAt = date
-            items[index].doneAt = nil
-            items[index].startedAt = nil
+            data.items[index].skippedAt = date
+            data.items[index].doneAt = nil
+            data.items[index].startedAt = nil
             DoneHistoryStore.remove(kind: .site, sourceID: itemID,
                                     logicalDay: DayBoundary.logicalDate(for: date))
         case "pause":
-            guard let startedAt = items[index].startedAt,
+            guard let startedAt = data.items[index].startedAt,
                   DayBoundary.isSameLogicalDay(startedAt, date),
                   date >= startedAt else {
                 return false
             }
-            items[index].lastActualSeconds = Int(date.timeIntervalSince(startedAt))
-            items[index].startedAt = nil
+            data.items[index].lastActualSeconds = Int(date.timeIntervalSince(startedAt))
+            data.items[index].startedAt = nil
         default:
             return false
         }
-        guard let encoded = try? JSONEncoder().encode(items) else { return false }
-        UserDefaults.standard.set(encoded, forKey: key)
+        CoreDatabase.saveLinkData(data)
         return true
     }
 
@@ -819,41 +1076,73 @@ final class LinkStore: ObservableObject {
     }
 
     func upsert(_ item: LinkItem) {
-        item.tagNames.forEach(addCategory)
-        if let index = items.firstIndex(where: { $0.id == item.id }) {
-            if items[index].urlString != item.urlString {
-                NovelStore.shared.clearProgress(for: item.id)
-                PageArchiveStore.remove(itemID: item.id)
+        performBatch {
+            item.tagNames.forEach(addCategory)
+            var item = item
+            item.deletionPendingAt = nil
+            deletionPendingItems.removeAll { $0.id == item.id }
+            if let index = items.firstIndex(where: { $0.id == item.id }) {
+                if items[index].urlString != item.urlString {
+                    NovelStore.shared.clearProgress(for: item.id)
+                    PageArchiveStore.remove(itemID: item.id)
+                }
+                items[index] = item
+            } else {
+                items.append(item)
             }
-            items[index] = item
-        } else {
-            items.append(item)
         }
     }
 
+    /// Deletes a site the undoable way: it moves to the
+    /// deletion-pending list (hidden everywhere, saved pages
+    /// kept) until `undoDeadline`, and is removed for good
+    /// only once that moment has passed. Undo moves it back.
+    func markDeletionPending(_ item: LinkItem, undoDeadline: Date) {
+        performBatch {
+            guard let index = items.firstIndex(where: { $0.id == item.id })
+            else { return }
+            var pending = items.remove(at: index)
+            pending.deletionPendingAt = undoDeadline
+            deletionPendingItems.removeAll { $0.id == item.id }
+            deletionPendingItems.append(pending)
+        }
+    }
+
+    /// Plain deletion entry point: the same deletion-pending
+    /// route with the standard five-second undo window, so no
+    /// entrance removes a site (or its saved pages) at once.
     func delete(_ item: LinkItem) {
-        items.removeAll { $0.id == item.id }
-        PageArchiveStore.remove(itemID: item.id)
+        markDeletionPending(
+            item, undoDeadline: Date().addingTimeInterval(5))
     }
 
     func restoreDeleted(_ item: LinkItem, at index: Int) {
-        guard !items.contains(where: { $0.id == item.id }) else { return }
-        item.tagNames.forEach(addCategory)
-        items.insert(item, at: min(max(index, 0), items.count))
+        performBatch {
+            deletionPendingItems.removeAll { $0.id == item.id }
+            guard !items.contains(where: { $0.id == item.id }) else { return }
+            item.tagNames.forEach(addCategory)
+            var restored = item
+            restored.deletionPendingAt = nil
+            items.insert(restored, at: min(max(index, 0), items.count))
+        }
     }
 
     /// Restores the initial registered sites and tags. Day records,
     /// stamps and website records are stored elsewhere and are kept.
     func resetToDefaults() {
-        categories = ["勉強", "ゲーム", "ナレッジ"]
-        tagColors = [:]
-        hiddenFromTagBarTags = []
-        items = Self.defaults.map { item in
-            var copy = item
-            copy.id = UUID()
-            return copy
+        performBatch {
+            categories = ["勉強", "ゲーム", "ナレッジ"]
+            tagColors = [:]
+            hiddenFromTagBarTags = []
+            deletionPendingItems = []
+            items = Self.defaults.map { item in
+                var copy = item
+                copy.id = UUID()
+                copy.deletionPendingAt = nil
+                return copy
+            }
+            displayOrder = ["すべて"] + categories + ["なし"]
         }
-        UserDefaults.standard.set(true, forKey: seededKey)
     }
 
     func setTagColor(_ tag: String, color: TagColor?) {
@@ -935,33 +1224,38 @@ final class LinkStore: ObservableObject {
         return try decoder.decode([LinkItem].self, from: data)
     }
 
+    /// Imports sites. A site carrying a deletion-pending
+    /// moment (from a backup made inside the undo window)
+    /// goes back to the pending list, never to the visible
+    /// list. Replacing also replaces the pending list with
+    /// whatever the file carries.
     func importItems(_ decoded: [LinkItem], merge: Bool) {
-        decoded.flatMap(\.tagNames).forEach(addCategory)
-        if merge {
-            var seenURLs = Set(items.map(\.urlString))
-            var additions: [LinkItem] = []
-            for item in decoded where !seenURLs.contains(item.urlString) {
-                seenURLs.insert(item.urlString)
-                additions.append(item)
+        performBatch {
+            decoded.flatMap(\.tagNames).forEach(addCategory)
+            if merge {
+                var seenURLs = Set(items.map(\.urlString))
+                for item in decoded where !seenURLs.contains(item.urlString) {
+                    seenURLs.insert(item.urlString)
+                    if item.deletionPendingAt != nil {
+                        if !deletionPendingItems.contains(
+                            where: { $0.id == item.id }) {
+                            deletionPendingItems.append(item)
+                        }
+                    } else {
+                        items.append(item)
+                    }
+                }
+            } else {
+                items = decoded.filter { $0.deletionPendingAt == nil }
+                deletionPendingItems = decoded.filter {
+                    $0.deletionPendingAt != nil
+                }
             }
-            items.append(contentsOf: additions)
-        } else {
-            items = decoded
         }
-        UserDefaults.standard.set(true, forKey: seededKey)
     }
 
     func importJSON(_ data: Data, merge: Bool) throws {
         importItems(try decodeImportJSON(data), merge: merge)
-    }
-
-    private func saveCategories() {
-        UserDefaults.standard.set(categories, forKey: categoriesKey)
-    }
-
-    private func save() {
-        guard let data = try? JSONEncoder().encode(items) else { return }
-        UserDefaults.standard.set(data, forKey: itemsKey)
     }
 }
 
@@ -1108,11 +1402,17 @@ struct TaskBackup: Codable {
     var templates: [TaskTemplate]? = nil
     /// Compressed template photo data keyed by template ID.
     var templatePhotoDataByTemplateID: [String: Data]? = nil
+    /// Deleted definitions and frozen versions (固定版),
+    /// with the photos they reference, so past occurrences
+    /// still resolve after a restore. Optional so older
+    /// backup files still decode; missing means the backup
+    /// predates deleted definitions / frozen versions.
+    var definitionArchive: TaskDefinitionArchiveBackup? = nil
 
     enum CodingKeys: String, CodingKey {
         case tagKinds, definitions, occurrences, dayBoundaryMinutes,
              photoDataByDefinitionID, templates,
-             templatePhotoDataByTemplateID
+             templatePhotoDataByTemplateID, definitionArchive
     }
 }
 
@@ -1183,6 +1483,11 @@ struct SettingsBackup: Codable {
     /// Tags hidden from the list tag selection row. Optional so older
     /// backup files still decode; missing means every tag shows.
     var hiddenFromTagBarTags: [String]?
+    /// Hide zero-count tags from the list tag selection row.
+    /// Optional so older backup files still decode; missing
+    /// means off when replacing, and leaves the current value
+    /// alone when adding.
+    var hideEmptyTags: Bool? = nil
     var novelSettings: NovelSettings?
     var novelProgress: [String: NovelProgress]?
     // Optional fields added for full-state backup. Older backup files
@@ -1215,6 +1520,11 @@ struct SettingsBackup: Codable {
     /// Optional so older backup files still decode; missing
     /// means off.
     var backupCleanupAfterBackup: Bool? = nil
+    /// Tags deleted on the exporting device, kept as deleted
+    /// rows so past tasks keep their tag and recreating the
+    /// name revives the same tag. Optional so older backup
+    /// files still decode; missing means none were recorded.
+    var deletedTags: [CoreTagRecord]? = nil
 
     enum CodingKeys: String, CodingKey {
         case displayMode, initialCategory, globalCheckTiming, sortMode,
@@ -1223,11 +1533,12 @@ struct SettingsBackup: Codable {
              badgeTarget, badgeTargetsByWeekday, swipeSwapped,
              badgeWeekdaysByTag, badgeDaySelectionsByTag,
              dayPeriodOverrides, badgeCountMode, tagDisplayOrder,
-             tagColors, hiddenFromTagBarTags, novelSettings,
+             tagColors, hiddenFromTagBarTags, hideEmptyTags,
+             novelSettings,
              novelProgress, novelEpisodeLists, appearance, behavior,
              tasks, notifications, taskAddPermissions, appLock,
              shareSiteConfirmation, backupSync, backupIncludeCookies,
-             backupCleanupAfterBackup
+             backupCleanupAfterBackup, deletedTags
     }
 }
 
@@ -1285,10 +1596,101 @@ struct CombinedBackup: Codable {
     /// (restore then leaves the current cookies alone). An
     /// empty array means included, but there were none.
     var cookies: [BackupCookie]? = nil
+    /// Sites inside their deletion-undo window when the
+    /// backup was made. Optional so older backup files still
+    /// decode; missing means none were recorded. They restore
+    /// back into the pending list, never the visible list.
+    var deletionPendingLinks: [LinkItem]? = nil
 
     enum CodingKeys: String, CodingKey {
         case links, settings, dayRecords, dailyNotePhotoDataByDayKey,
-             doneHistory, siteStorage, cookies
+             doneHistory, siteStorage, cookies, deletionPendingLinks
+    }
+}
+
+extension CombinedBackup {
+    /// Fills the centre-data fields the backup builder may
+    /// not have set (deletion-pending sites, deleted tags,
+    /// deleted definitions and frozen versions, plus the
+    /// photos those definitions and the occurrences'
+    /// per-occurrence photo overrides reference) from the
+    /// current database snapshot, so every exported backup
+    /// carries them whichever entrance built it. The builder
+    /// sets them itself; this is only the safety net for a
+    /// backup value built elsewhere. Fields already set are
+    /// left exactly as they are, and a field filled from a
+    /// readable snapshot records the real value, empty array
+    /// included, so "none" stays distinct from an older
+    /// backup that never recorded the field.
+    func fillingCentreDataFromDatabase() -> CombinedBackup {
+        guard deletionPendingLinks == nil
+                || settings.deletedTags == nil
+                || settings.tasks?.definitionArchive == nil,
+              let snapshot = CoreDatabase.currentSnapshot()
+        else { return self }
+        var copy = self
+        if copy.deletionPendingLinks == nil {
+            copy.deletionPendingLinks =
+                snapshot.deletionPendingItems
+        }
+        if copy.settings.deletedTags == nil {
+            copy.settings.deletedTags = snapshot.tags.filter {
+                $0.deletedAt != nil
+            }
+        }
+        if var tasks = copy.settings.tasks,
+           tasks.definitionArchive == nil {
+            // Archive photos travel keyed by file name, as
+            // `TaskStore.exportDefinitionArchiveBackup`
+            // produces them, so a restore does not point at a
+            // file that only exists on the exporting device.
+            // Per-occurrence override photos travel here too:
+            // they belong to no definition, so nothing else
+            // in the backup carries them.
+            var photoData: [String: Data] = [:]
+            let fileNames = Set(
+                snapshot.deletedDefinitions
+                    .compactMap(\.photoFileName))
+                .union(snapshot.versions.compactMap {
+                    $0.definition.photoFileName
+                })
+                .union(snapshot.occurrences.compactMap(
+                    \.overridePhotoFileName))
+            for fileName in fileNames {
+                if let data = TaskPhotoStore.loadData(
+                    fileName: fileName) {
+                    photoData[fileName] = data
+                }
+            }
+            tasks.definitionArchive = TaskDefinitionArchiveBackup(
+                deletedDefinitions: snapshot.deletedDefinitions,
+                versions: snapshot.versions,
+                photoDataByFileName:
+                    photoData.isEmpty ? nil : photoData)
+            copy.settings.tasks = tasks
+        }
+        return copy
+    }
+
+    func encode(to encoder: Encoder) throws {
+        let filled = fillingCentreDataFromDatabase()
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(filled.links, forKey: .links)
+        try container.encode(filled.settings, forKey: .settings)
+        try container.encodeIfPresent(
+            filled.dayRecords, forKey: .dayRecords)
+        try container.encodeIfPresent(
+            filled.dailyNotePhotoDataByDayKey,
+            forKey: .dailyNotePhotoDataByDayKey)
+        try container.encodeIfPresent(
+            filled.doneHistory, forKey: .doneHistory)
+        try container.encodeIfPresent(
+            filled.siteStorage, forKey: .siteStorage)
+        try container.encodeIfPresent(
+            filled.cookies, forKey: .cookies)
+        try container.encodeIfPresent(
+            filled.deletionPendingLinks,
+            forKey: .deletionPendingLinks)
     }
 }
 
@@ -1468,6 +1870,10 @@ extension TaskBackup {
             container.tolerantOptionalDictionary(
                 Data.self, forKey: .templatePhotoDataByTemplateID,
                 label: "タスクテンプレートの写真")
+        definitionArchive = container.tolerantOptional(
+            TaskDefinitionArchiveBackup.self,
+            forKey: .definitionArchive,
+            label: "削除済みタスク・固定版")
     }
 }
 
@@ -1554,6 +1960,7 @@ extension SettingsBackup {
             tagDisplayOrder: nil,
             tagColors: nil,
             hiddenFromTagBarTags: nil,
+            hideEmptyTags: nil,
             novelSettings: nil,
             novelProgress: nil,
             novelEpisodeLists: nil,
@@ -1566,7 +1973,8 @@ extension SettingsBackup {
             shareSiteConfirmation: nil,
             backupSync: nil,
             backupIncludeCookies: nil,
-            backupCleanupAfterBackup: nil)
+            backupCleanupAfterBackup: nil,
+            deletedTags: nil)
     }
 
     init(from decoder: Decoder) throws {
@@ -1637,6 +2045,9 @@ extension SettingsBackup {
         hiddenFromTagBarTags = container.tolerantOptionalArray(
             String.self, forKey: .hiddenFromTagBarTags,
             label: "タグバーに出さないタグ")
+        hideEmptyTags = container.tolerantOptional(
+            Bool.self, forKey: .hideEmptyTags,
+            label: "対象がないタグを隠す")
         novelSettings = container.tolerantOptional(
             NovelSettings.self, forKey: .novelSettings,
             label: "小説モード設定")
@@ -1673,6 +2084,9 @@ extension SettingsBackup {
         backupCleanupAfterBackup = container.tolerantOptional(
             Bool.self, forKey: .backupCleanupAfterBackup,
             label: "バックアップ後に自動お掃除")
+        deletedTags = container.tolerantOptionalArray(
+            CoreTagRecord.self, forKey: .deletedTags,
+            label: "削除済みタグ")
     }
 }
 
@@ -1741,6 +2155,9 @@ extension CombinedBackup {
             label: "サイトの記録")
         cookies = container.tolerantOptionalArray(
             BackupCookie.self, forKey: .cookies, label: "Cookie")
+        deletionPendingLinks = container.tolerantOptionalArray(
+            LinkItem.self, forKey: .deletionPendingLinks,
+            label: "削除待ちサイト")
     }
 }
 
@@ -1795,6 +2212,7 @@ struct PendingBackup: Identifiable {
     var doneHistory: [DoneHistoryEntry]? = nil
     var siteStorage: [String: [String: String]]? = nil
     var cookies: [BackupCookie]? = nil
+    var deletionPendingLinks: [LinkItem]? = nil
     /// Labels of fields that were not written in the file, and
     /// of fields that were written but could not be read. Both
     /// fell back to their initial values while decoding; the
@@ -1946,14 +2364,18 @@ extension PendingBackup {
                 "サイトの前回の実際時間", "保存ページの消し方",
                 "タグ", "タグの色", "タグの表示順",
                 "タグごとのバッジ対象曜日", "タグごとの対象の日",
-                "通常の日／休みの日期間", "タグバーに出さないタグ"
+                "通常の日／休みの日期間", "タグバーに出さないタグ",
+                "対象がないタグを隠す", "削除済みタグ", "削除待ちサイト"
             ]
             if linkLabels.contains(label) {
                 return options.links != .skip
             }
             let taskLabels = [
                 "タスク", "タスクの回", "タグの種類", "タスクの写真",
-                "タスクテンプレート", "タスクテンプレートの写真"
+                "タスクテンプレート", "タスクテンプレートの写真",
+                "削除済みタスク・固定版", "削除したタスク定義",
+                "タスク定義の固定した版",
+                "削除したタスク・固定した版の写真"
             ]
             if taskLabels.contains(label) {
                 return options.tasks != .skip
@@ -2294,6 +2716,7 @@ struct ContentView: View {
     /// list in between.
     @State private var movingToDefinitionEdit = false
     @State private var dayRecords: [String: DayRecord] = [:]
+    @State private var dayRecordsLoaded = false
     @State private var showingCompletionToast = false
     @State private var completionToastToken = UUID()
     @State private var wasAllDone: Bool?
@@ -2324,12 +2747,16 @@ struct ContentView: View {
     private struct PendingUndo {
         var message: String
         var items: [LinkItem]
+        var deletionPendingItems: [LinkItem]
         var categories: [String]
         var tagColors: [String: String]
         var hiddenFromTagBarTags: Set<String>
+        var displayOrder: [String]
         var tagKinds: [String: TagKind]
         var definitions: [TaskDefinition]
+        var deletedDefinitions: [TaskDefinition]
         var occurrences: [TaskOccurrence]
+        var definitionVersions: [TaskDefinitionVersion]
         var templates: [TaskTemplate]
         var doneHistory: [DoneHistoryEntry]
         var points: PointsBackupState
@@ -2356,7 +2783,11 @@ struct ContentView: View {
     @State private var showingChangelog = false
     @State private var showingPhrasePopup = false
     @State private var siteTimingFilterRaw = "all"
-    @AppStorage("pocketLink.tagDisplayOrder") private var tagDisplayOrderRaw = ""
+    /// Missing on an existing install means off. A genuine first
+    /// launch seeds this on before ContentView is created, and
+    /// resetting settings turns it back on.
+    @AppStorage("pocketLink.hideEmptyTags")
+    private var hideEmptyTags = false
     @AppStorage("pocketLink.defaultTaskTagEnsured") private var defaultTaskTagEnsured = false
     @State private var pendingCheckAllIDs: Set<UUID>?
     @State private var showingCharacter = false
@@ -2819,7 +3250,16 @@ struct ContentView: View {
                 if doneDisplayModeRaw.isEmpty {
                     doneDisplayModeRaw = hideDoneToday ? "hide" : (moveDoneToBottom ? "bottom" : "stay")
                 }
+                // Deletion-pending sites whose undo deadline
+                // passed while the app was away are removed
+                // for good here, saved pages included.
+                _ = store.finalizeExpiredSiteDeletions()
                 taskStore.reloadFromDefaults()
+                // The shared novel store may have been created
+                // before the database existed or was migrated;
+                // align it with the database before anything
+                // can save its stale copy back over it.
+                novelStore.resyncFromDatabaseIfReadable()
                 ensureDefaultTaskTag()
                 stripTaskTagsFromSites()
                 SiteCheckMarkStore.pruneStale()
@@ -2853,14 +3293,10 @@ struct ContentView: View {
             }
             if !appLockGate.isLocked { restoreSettingsAfterShortcutIfNeeded() }
                 if !didApplyInitialCategory {
-                    if initialCategory == "なし" {
-                        showUntaggedOnly = true
-                        selectedTags = []
-                    } else {
-                        selectedTags = (initialCategory != "すべて" && store.categories.contains(initialCategory) && store.isShownInTagBar(initialCategory)) ? [initialCategory] : []
-                    }
+                    selectTagForEntrance(initialCategory)
                     didApplyInitialCategory = true
                 }
+                reconcileTagSelectionWithTagBar()
                 updateBadge()
                 if !appLockGate.isLocked {
                     handlePendingIntentAction()
@@ -2882,10 +3318,26 @@ struct ContentView: View {
             .onReceive(NotificationCenter.default.publisher(for: WatchSyncManager.actionReceivedNotification)) { _ in if !appLockGate.isLocked { applyPendingWatchActions() } }
             .onReceive(NotificationCenter.default.publisher(for: WatchSyncManager.snapshotRequestedNotification)) { _ in publishWatchSnapshot() }
             .onReceive(NotificationCenter.default.publisher(for: PomodoroStore.changedNotification)) { _ in publishWatchSnapshot() }
+            .onReceive(NotificationCenter.default.publisher(for: OrphanCleanup.taskVersionsDeletedNotification)) { _ in
+                // Cleanup removed unused frozen versions from
+                // the database directly. Re-read it now, at
+                // deletion time, so this live store's next
+                // save cannot write them back. (Leaving the
+                // cleanup screen reloads once more, as a
+                // second guard.)
+                taskStore.reloadFromDefaults()
+            }
             .onReceive(NotificationCenter.default.publisher(for: Notification.Name("pocketLink.notificationsChanged"))) { _ in
+                // Another entrance changed the database (a
+                // notification action, cleanup deleting unused
+                // frozen versions, ...). Reload every live
+                // store from it before anything here saves, so
+                // a stale in-memory copy cannot write deleted
+                // frozen versions or novel positions back.
                 notificationStore.reloadFromDefaults()
                 store.reloadFromDefaults()
                 taskStore.reloadFromDefaults()
+                novelStore.resyncFromDatabaseIfReadable()
                 reminderStore.reloadFromDefaults()
                 updateBadge()
                 saveTodayRecord()
@@ -2895,6 +3347,7 @@ struct ContentView: View {
                 // Recolour overdue play/pause icons in the open
                 // list; at most about a minute after the moment.
                 listNow = Date()
+                _ = store.finalizeExpiredSiteDeletions()
                 // Deadline expiry is checked every minute while the
                 // app is open; a started task that expires stops the
                 // Pomodoro timer (Live Activities reconcile in
@@ -2927,6 +3380,9 @@ struct ContentView: View {
                     browserSession.captureAllStorage()
                 }
                 if phase == .active {
+                    store.reloadFromDefaults()
+                    _ = store.finalizeExpiredSiteDeletions()
+                    reminderStore.reloadFromDefaults()
                     taskStore.reloadFromDefaults()
                     generateTaskOccurrences()
                     listNow = Date()
@@ -2962,6 +3418,12 @@ struct ContentView: View {
             .onChange(of: store.categories) { _, _ in
                 publishShareSiteCatalog()
                 refreshNotifications()
+            }
+            .onChange(of: tagBarOrder) { _, _ in
+                reconcileTagSelectionWithTagBar()
+            }
+            .onChange(of: hideEmptyTags) { _, _ in
+                reconcileTagSelectionWithTagBar()
             }
             .onChange(of: shareSiteConfirmation) { _, _ in
                 publishShareSiteCatalog()
@@ -3376,10 +3838,20 @@ struct ContentView: View {
                 taskStore.postponeToTomorrow(card)
                 refreshNotifications()
             }, onEditDefinition: { card in
+                // Only a pending occurrence following the
+                // latest repeat definition reaches here, and
+                // the editor opens on that latest definition,
+                // never on the card's frozen copy.
+                guard card.canEditRepeatDefinition,
+                      let latest = latestTaskDefinition(for: card)
+                else {
+                    editingTaskOccurrence = nil
+                    return
+                }
                 movingToDefinitionEdit = true
                 editingTaskOccurrence = nil
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
-                    editingTaskDefinition = card.definition
+                    editingTaskDefinition = latest
                 }
             }, onSaveEdit: {
                 card, text, tag, hasStartTime, hour, minute,
@@ -3748,11 +4220,9 @@ struct ContentView: View {
     private var tagDisplayOrder: [String] {
         let valid = Set(["すべて", "なし"] + store.categories)
         var order: [String] = []
-        if let data = tagDisplayOrderRaw.data(using: .utf8),
-           let decoded = try? JSONDecoder().decode([String].self, from: data) {
-            for tag in decoded where valid.contains(tag) && !order.contains(tag) {
-                order.append(tag)
-            }
+        for tag in store.displayOrder
+        where valid.contains(tag) && !order.contains(tag) {
+            order.append(tag)
         }
         if !order.contains("すべて") { order.insert("すべて", at: 0) }
         for tag in store.categories where !order.contains(tag) {
@@ -3766,22 +4236,59 @@ struct ContentView: View {
         return order
     }
 
-    /// Tags actually shown in the list tag selection row. Hidden tags
-    /// stay in `tagDisplayOrder` (tag settings, editing choices) and
-    /// only drop out here. すべて / なし always show.
+    /// Tags actually shown in the list tag selection row. Tags
+    /// hidden by the eye button, and zero-count tags when that
+    /// setting is on, stay in `tagDisplayOrder` (tag settings,
+    /// editing choices) and only drop out here. すべて always
+    /// shows; なし follows the zero-count rule like a real tag.
+    /// Counts use `tagCount`, so search text never changes which
+    /// tags are shown and sites that can be re-shown keep their
+    /// tag visible.
     private var tagBarOrder: [String] {
-        tagDisplayOrder.filter { store.isShownInTagBar($0) }
+        tagDisplayOrder.filter { category in
+            store.isShownInTagBar(category)
+                && (!hideEmptyTags
+                    || category == "すべて"
+                    || tagCount(category) > 0)
+        }
+    }
+
+    /// Selects a tag arriving from an entrance outside the tag
+    /// bar (initial tag, link, notification, Shortcut). A tag
+    /// that is not currently in the bar falls back to すべて
+    /// without rewriting the stored initial-tag setting.
+    private func selectTagForEntrance(_ tag: String) {
+        if tag == "なし", tagBarOrder.contains(tag) {
+            selectedTags = []
+            showUntaggedOnly = true
+        } else if tag != "すべて", tagBarOrder.contains(tag) {
+            selectedTags = [tag]
+            showUntaggedOnly = false
+        } else {
+            selectedTags = []
+            showUntaggedOnly = false
+        }
+    }
+
+    /// If the selected tag (or any tag in an AND selection, or
+    /// なし) has left the tag bar, return to すべて. Called when
+    /// the bar contents change, so data changes, day rollover,
+    /// turning the setting on and restoring all funnel here.
+    private func reconcileTagSelectionWithTagBar() {
+        let visible = Set(tagBarOrder)
+        if showUntaggedOnly {
+            if !visible.contains("なし") {
+                selectedTags = []
+                showUntaggedOnly = false
+            }
+        } else if selectedTags.contains(where: { !visible.contains($0) }) {
+            selectedTags = []
+            showUntaggedOnly = false
+        }
     }
 
     private func saveTagDisplayOrder(_ order: [String]) {
-        if let data = try? JSONEncoder().encode(order),
-           let text = String(data: data, encoding: .utf8) {
-            tagDisplayOrderRaw = text
-        }
-        let realTags = order.filter { $0 != "すべて" && $0 != "なし" }
-        if realTags != store.categories {
-            store.categories = realTags
-        }
+        store.setDisplayOrder(order)
     }
 
     private func renameTagDisplayOrder(_ old: String, to new: String) {
@@ -4180,13 +4687,18 @@ struct ContentView: View {
                         estimateMinutes: card.effective.estimateMinutes,
                         startTimeText: card.effective.hasStartTime ? card.effective.timeText : nil))
                 }
-                // Occurrences postponed to this day.
+                // Occurrences postponed to this day. A real
+                // occurrence is shown with its display
+                // definition, so one left behind by a deleted
+                // definition (frozen at deletion) still appears
+                // on its future day instead of dropping out.
                 for occurrence in taskStore.occurrences
                 where occurrence.status == .pending
                     && occurrence.effectiveDay == logicalDay
                     && !entries.contains(where: { $0.id == "task-\(occurrence.id.uuidString)" }) {
-                    guard let definition = taskStore.definitions.first(
-                        where: { $0.id == occurrence.definitionID }) else { continue }
+                    guard let definition = taskStore
+                        .displayDefinition(for: occurrence)
+                    else { continue }
                     let effective = EffectiveTaskValues(
                         definition: definition, occurrence: occurrence)
                     entries.append(PhoneWidgetEntry(
@@ -4215,9 +4727,18 @@ struct ContentView: View {
                             && calendar.startOfDay(for: $0.scheduledDay) == logicalDay
                     }
                     if let existing {
-                        guard existing.status == .pending else { continue }
+                        guard existing.status == .pending,
+                              !entries.contains(where: {
+                                  $0.id == "task-\(existing.id.uuidString)"
+                              }) else { continue }
+                        // The assumed-future pass below follows
+                        // the current definition only; a real
+                        // occurrence already here is shown with
+                        // its display definition.
                         let effective = EffectiveTaskValues(
-                            definition: definition, occurrence: existing)
+                            definition: taskStore.displayDefinition(
+                                for: existing) ?? definition,
+                            occurrence: existing)
                         entries.append(PhoneWidgetEntry(
                             id: "task-\(existing.id.uuidString)", kind: "task",
                             title: effective.text, memo: effective.memo,
@@ -4596,13 +5117,7 @@ struct ContentView: View {
             .removingPercentEncoding ?? "すべて"
         browsingItem = nil
         searchText = ""
-        if tag == "なし" {
-            showUntaggedOnly = true
-            selectedTags = []
-        } else {
-            showUntaggedOnly = false
-            selectedTags = (tag != "すべて" && store.categories.contains(tag)) ? [tag] : []
-        }
+        selectTagForEntrance(tag)
         applyPendingWidgetActions()
     }
 
@@ -4800,7 +5315,6 @@ struct ContentView: View {
     /// remaining notifications use the rest, and the existing scheduler is
     /// then capped to whatever capacity remains.
     private func refreshNotifications(requestPermission: Bool = false, firstLaunch: Bool = false, completion: (() -> Void)? = nil) {
-        SharedDataMirror.mirrorFromStandardDefaults()
         PomodoroStore.saveNotificationEnabled(notificationStore.masterEnabled)
         PomodoroStore.schedulePhaseEndNotification(for: PomodoroStore.loadEffectiveState())
         publishWatchSnapshot()
@@ -4868,6 +5382,10 @@ struct ContentView: View {
             dayPeriodOverrides: dayPeriods,
             taskCards: taskStore.visibleCards(),
             taskDefinitions: taskStore.definitions,
+            displayDefinitionsByOccurrenceID:
+                taskStore.displayDefinitionsByOccurrenceID(),
+            definitionsIncludingDeleted:
+                taskStore.definitionsIncludingDeleted,
             taskOccurrences: taskStore.occurrences,
             taskTags: Set(taskCategories),
             tagOrder: tagDisplayOrder,
@@ -4979,7 +5497,49 @@ struct ContentView: View {
         editingTaskOccurrence = card
     }
 
+    /// The latest definition behind a card, when it still
+    /// exists. A card shown with a frozen version carries
+    /// that version's values, so opening the definition
+    /// editor from the card itself would roll the latest
+    /// definition back to the frozen one on save.
+    private func latestTaskDefinition(
+        for card: TaskCardData
+    ) -> TaskDefinition? {
+        taskStore.definitions.first {
+            $0.id == card.definition.id
+        }
+    }
+
+    /// Whether the long-press menu may offer 編集 /
+    /// 繰り返し設定を編集 for this card. Repeat settings are
+    /// edited only from a pending occurrence following the
+    /// latest definition (`canEditRepeatDefinition`); a
+    /// one-off task's own editor stays available while its
+    /// definition is the current one. A finished occurrence
+    /// or one left behind by a deleted definition is edited
+    /// through 「今回分を編集」 (its overrides) only, so the
+    /// menu does not offer an editor that would roll the
+    /// latest definition back or silently fail to save.
+    private func canEditTaskDefinition(
+        from card: TaskCardData
+    ) -> Bool {
+        if card.canEditRepeatDefinition { return true }
+        return card.definition.repeatKind == .once
+            && !card.usesFrozenDefinition
+            && latestTaskDefinition(for: card) != nil
+    }
+
     private func saveTaskDefinition(_ definition: TaskDefinition) {
+        // A deleted definition is never resurrected by an
+        // edit, and the failure must not be silent (the
+        // editor is not offered for one, but it can be
+        // deleted while the editor is open).
+        guard !taskStore.deletedDefinitions.contains(where: {
+            $0.id == definition.id
+        }) else {
+            message = "削除済みのタスクのため保存できませんでした。"
+            return
+        }
         store.addCategory(definition.tag)
         taskStore.setKind(.task, for: definition.tag)
         taskStore.upsertDefinition(definition)
@@ -5022,16 +5582,7 @@ struct ContentView: View {
         showingSettings = false
         showingReminders = false
         searchText = ""
-        if tag == "すべて" {
-            selectedTags = []
-            showUntaggedOnly = false
-        } else if tag == "なし" {
-            selectedTags = []
-            showUntaggedOnly = true
-        } else {
-            selectedTags = [tag]
-            showUntaggedOnly = false
-        }
+        selectTagForEntrance(tag)
     }
 
     private func openPomodoroIfNeeded() {
@@ -5188,8 +5739,7 @@ struct ContentView: View {
         if !existed && store.categories.contains(name) {
             taskStore.setKind(newCategoryKind, for: name)
         }
-        selectedTags = [name]
-        showUntaggedOnly = false
+        selectTagForEntrance(name)
         newCategory = ""
         newCategoryKind = .normal
     }
@@ -5703,6 +6253,11 @@ struct ContentView: View {
     private var tagSettingsForm: some View {
     Form {
         Section {
+            Toggle("対象がないタグを隠す", isOn: $hideEmptyTags)
+        } footer: {
+            Text("オンにすると、通常一覧のタグ選択で、対象のサイトもタスクもないタグを隠します。「なし」も対象で、「すべて」は常に出ます。選択中のタグがなくなったら「すべて」に戻ります。")
+        }
+        Section {
             ForEach(tagDisplayOrder, id: \.self) { category in
                 tagSettingsRow(category)
             }
@@ -5811,16 +6366,7 @@ struct ContentView: View {
                     Button {
                         store.setShownInTagBar(category, shown: true)
                         initialCategory = category
-                        if category == "すべて" {
-                            selectedTags = []
-                            showUntaggedOnly = false
-                        } else if category == "なし" {
-                            selectedTags = []
-                            showUntaggedOnly = true
-                        } else {
-                            selectedTags = [category]
-                            showUntaggedOnly = false
-                        }
+                        selectTagForEntrance(category)
                     } label: { Label("最初に表示する", systemImage: "star") }
                     if !isPseudo {
                         Button {
@@ -5860,8 +6406,11 @@ struct ContentView: View {
                     }
                     if !isPseudo {
                         Button(role: .destructive) {
+                            // Only the site links come off. The
+                            // tag row stays deleted in the
+                            // database, and tasks / past
+                            // occurrences under it are kept.
                             store.deleteCategory(category)
-                            taskStore.deleteTag(category)
                             notificationStore.deleteTag(category)
                             selectedTags.remove(category)
                             if initialCategory == category { initialCategory = "すべて" }
@@ -6037,7 +6586,22 @@ struct ContentView: View {
         }
         BackupSettingsSection(
             onRestore: { showingImporter = true },
-            onImportTasks: { showingImporter = true })
+            onImportTasks: { showingImporter = true },
+            onCleanupFinished: {
+                // Cleanup deletes unused frozen versions (and
+                // orphan files) directly in the database.
+                // Reload the live task store when leaving the
+                // cleanup screen so its next save cannot write
+                // a deleted frozen version back. The cleanup
+                // screen also posts notificationsChanged at
+                // deletion time, which reloads the same way;
+                // this covers leaving without that delivery
+                // having run yet.
+                taskStore.reloadFromDefaults()
+                novelStore.resyncFromDatabaseIfReadable()
+                updateBadge()
+                saveTodayRecord()
+            })
         BackgroundShortcutGuideSection()
         Section("その他") {
             Button { browserSession.clearOpened() } label: { Label("開いたサイトを全部閉じる（\(browserSession.openedIDs.count)件）", systemImage: "xmark.circle") }
@@ -6209,12 +6773,34 @@ struct ContentView: View {
                         return
                     }
                     store.renameCategory(old, to: new)
-                    if !new.isEmpty && new != "すべて" && new != "なし" { taskStore.renameTag(old, to: new) }
+                    if !new.isEmpty && new != "すべて" && new != "なし" {
+                        taskStore.renameTag(old, to: new)
+                        // Deleted definitions follow the rename
+                        // like active ones; frozen versions keep
+                        // the old name snapshot on purpose.
+                        if taskStore.deletedDefinitions.contains(
+                            where: { $0.tag == old }) {
+                            for index in taskStore.deletedDefinitions.indices
+                            where taskStore.deletedDefinitions[index].tag == old {
+                                taskStore.deletedDefinitions[index].tag = new
+                            }
+                            taskStore.restoreSnapshot(
+                                tagKinds: taskStore.tagKinds,
+                                definitions: taskStore.definitions,
+                                deletedDefinitions:
+                                    taskStore.deletedDefinitions,
+                                occurrences: taskStore.occurrences,
+                                definitionVersions:
+                                    taskStore.definitionVersions,
+                                templates: taskStore.templates)
+                        }
+                    }
                     if !new.isEmpty && new != "すべて" && new != "なし" { renameTagDisplayOrder(old, to: new) }
                     if selectedTags.contains(old) { selectedTags.remove(old); if !new.isEmpty && new != "すべて" && new != "なし" { selectedTags.insert(new) } }
                     if initialCategory == old && !new.isEmpty && new != "すべて" && new != "なし" { initialCategory = new }
                     if badgeTarget == old && !new.isEmpty && new != "すべて" && new != "なし" { badgeTarget = new }
                     if !new.isEmpty && new != "すべて" && new != "なし" { renameWeekdayTarget(old, to: new); renameBadgeWeekdayTag(old, to: new); notificationStore.renameTag(old, to: new) }
+                    reconcileTagSelectionWithTagBar()
                 }
                 renamingCategory = nil
             }
@@ -6683,10 +7269,15 @@ struct ContentView: View {
         // Pausing also completes the current occurrence and creates a
         // remaining task; that is not a "done", so it gets no praise.
         let doneCount = newlyCompleted.filter { occurrence in
-            !taskStore.definitions.contains { definition in
-                definition.originDefinitionID == occurrence.definitionID
-                    && definition.createdAt >= (occurrence.completedAt ?? .distantPast).addingTimeInterval(-2)
-            }
+            !taskStore.definitionsIncludingDeleted
+                .contains { definition in
+                    definition.originDefinitionID
+                        == occurrence.definitionID
+                        && definition.createdAt
+                            >= (occurrence.completedAt
+                                ?? .distantPast)
+                                .addingTimeInterval(-2)
+                }
         }.count
         guard doneCount > 0 else { return }
         showDonePraiseBubble()
@@ -7610,16 +8201,20 @@ struct ContentView: View {
         } label: {
             Label("今回分を編集", systemImage: "note.text")
         }
-        Button {
-            editingTaskDefinition = card.definition
-        } label: {
-            // A one-off task has no repeat to set; the same
-            // editor is where its start time changes, so call
-            // it 編集 instead of 繰り返し設定を編集.
-            if card.definition.repeatKind == .once {
-                Label("編集", systemImage: "pencil")
-            } else {
-                Label("繰り返し設定を編集", systemImage: "repeat")
+        if canEditTaskDefinition(from: card) {
+            Button {
+                editingTaskDefinition =
+                    latestTaskDefinition(for: card)
+                    ?? card.definition
+            } label: {
+                // A one-off task has no repeat to set; the same
+                // editor is where its start time changes, so call
+                // it 編集 instead of 繰り返し設定を編集.
+                if card.definition.repeatKind == .once {
+                    Label("編集", systemImage: "pencil")
+                } else {
+                    Label("繰り返し設定を編集", systemImage: "repeat")
+                }
             }
         }
         if let shortcutName = card.effective.shortcutName {
@@ -7751,12 +8346,16 @@ struct ContentView: View {
         let snapshot = PendingUndo(
             message: message,
             items: store.items,
+            deletionPendingItems: store.deletionPendingItems,
             categories: store.categories,
             tagColors: store.tagColors,
             hiddenFromTagBarTags: store.hiddenFromTagBarTags,
+            displayOrder: store.displayOrder,
             tagKinds: taskStore.tagKinds,
             definitions: taskStore.definitions,
+            deletedDefinitions: taskStore.deletedDefinitions,
             occurrences: taskStore.occurrences,
+            definitionVersions: taskStore.definitionVersions,
             templates: taskStore.templates,
             doneHistory: DoneHistoryStore.load(),
             points: rewardPoints.exportState(),
@@ -7765,12 +8364,28 @@ struct ContentView: View {
         // Keep task photos alive until the undo bar expires.
         TaskPhotoStore.protect(fileNames: Set(
             taskStore.definitions.compactMap(\.photoFileName)
+                + taskStore.deletedDefinitions
+                    .compactMap(\.photoFileName)
+                + taskStore.definitionVersions
+                    .compactMap(\.definition.photoFileName)
+                + taskStore.occurrences
+                    .compactMap(\.overridePhotoFileName)
                 + taskStore.templates.compactMap(\.photoFileName)))
+        // The action's centre-data writes (site / task,
+        // done history, points) commit together.
+        CoreDatabase.beginRestoreTransaction()
         action()
+        CoreDatabase.endRestoreTransaction()
         let changed = snapshot.items != store.items
+            || snapshot.deletionPendingItems
+                != store.deletionPendingItems
             || snapshot.categories != store.categories
             || snapshot.definitions != taskStore.definitions
+            || snapshot.deletedDefinitions
+                != taskStore.deletedDefinitions
             || snapshot.occurrences != taskStore.occurrences
+            || snapshot.definitionVersions
+                != taskStore.definitionVersions
             || snapshot.templates != taskStore.templates
         guard changed else { return }
         pendingUndo = snapshot
@@ -7786,6 +8401,12 @@ struct ContentView: View {
         guard let pendingUndo else { return }
         self.pendingUndo = nil
         pendingUndo.cleanup()
+        // A site deletion whose undo window just closed is
+        // finalised now (site, novel position and saved
+        // pages together). One expired early by a newer
+        // action keeps its original deadline and is finalised
+        // by the minute tick / next launch.
+        _ = store.finalizeExpiredSiteDeletions()
         taskStore.prunePhotoFilesNow()
         // The delayed cleanup can remove the last cleanup
         // target, so reminder conditions are judged again.
@@ -7796,16 +8417,35 @@ struct ContentView: View {
         guard let snapshot = pendingUndo else { return }
         pendingUndo = nil
         undoToken = UUID()
+        CoreDatabase.beginRestoreTransaction()
+        defer { CoreDatabase.endRestoreTransaction() }
         rewardPoints.importState(snapshot.points)
         DoneHistoryStore.replaceAll(snapshot.doneHistory)
-        store.categories = snapshot.categories
-        store.tagColors = snapshot.tagColors
-        store.hiddenFromTagBarTags = snapshot.hiddenFromTagBarTags
-        store.items = snapshot.items
-        taskStore.restoreSnapshot(tagKinds: snapshot.tagKinds,
-                                  definitions: snapshot.definitions,
-                                  occurrences: snapshot.occurrences,
-                                  templates: snapshot.templates)
+        // One batched write: a revived tag, its colour /
+        // visibility and the site links come back together.
+        // A deletion-pending site whose deadline passed and
+        // was finalised while this undo was showing stays
+        // deleted: only pending sites still pending now, or
+        // restored into the visible list, come back.
+        let restoredIDs = Set(snapshot.items.map(\.id))
+        let stillPending = store.deletionPendingItems.filter {
+            !restoredIDs.contains($0.id)
+        }
+        store.applyLinkData(CoreLinkData(
+            items: snapshot.items,
+            deletionPendingItems: stillPending,
+            categories: snapshot.categories,
+            tagColors: snapshot.tagColors,
+            hiddenFromTagBarTags: snapshot.hiddenFromTagBarTags,
+            displayOrder: snapshot.displayOrder,
+            hasData: true))
+        taskStore.restoreSnapshot(
+            tagKinds: snapshot.tagKinds,
+            definitions: snapshot.definitions,
+            deletedDefinitions: snapshot.deletedDefinitions,
+            occurrences: snapshot.occurrences,
+            definitionVersions: snapshot.definitionVersions,
+            templates: snapshot.templates)
         dayRecords = snapshot.dayRecords
         persistDayRecords()
         // Keep praise/toast observers from treating the restore as
@@ -7852,12 +8492,17 @@ struct ContentView: View {
     }
 
     private func deleteWithUndo(_ item: LinkItem) {
-        performUndoable(message: "「\(item.title)」を削除しました",
-                        cleanup: { PageArchiveStore.remove(itemID: item.id) }) {
+        // The site moves to the deletion-pending list until
+        // the undo deadline; saved pages and the novel
+        // position are removed only when that moment passes,
+        // so undo brings the site back whole. If the app ends
+        // first, the pending deletion is finalised on the
+        // next launch instead of being forgotten.
+        let deadline = Date().addingTimeInterval(5)
+        performUndoable(
+            message: "「\(item.title)」を削除しました") {
             browserSession.close(item.id)
-            // Saved pages are removed only when the undo bar
-            // expires, so undo brings the site back whole.
-            store.items.removeAll { $0.id == item.id }
+            store.markDeletionPending(item, undoDeadline: deadline)
         }
     }
 
@@ -7971,6 +8616,15 @@ struct ContentView: View {
     /// stamps, points and unlocks, website records, and the
     /// last export/backup times.
     private func resetSettingsToDefaults() {
+        // The centre-data parts of the reset (tag display
+        // order / colours / visibility, reminders, day
+        // periods) write in one transaction. A protected
+        // (unreadable) unit is still left untouched by the
+        // database saves themselves.
+        CoreDatabase.beginRestoreTransaction()
+        defer { CoreDatabase.endRestoreTransaction() }
+        pendingUndo = nil
+        undoToken = UUID()
         displayModeRaw = DisplayMode.list.rawValue
         initialCategory = "すべて"
         globalCheckTimingRaw = CheckTiming.always.rawValue
@@ -8031,7 +8685,8 @@ struct ContentView: View {
         // setting back on cannot bring the old photo back.
         CustomBackgroundStore.remove()
         customBackgroundVersion += 1
-        tagDisplayOrderRaw = ""
+        store.resetDisplayOrder()
+        hideEmptyTags = true
         watchScopeRaw = "all"
         watchIncludeOptional = true
         widgetTag = "すべて"
@@ -8064,8 +8719,10 @@ struct ContentView: View {
         reminderStore.resetSettings()
         BackupSettingsStore.shared.resetSettings()
         TimeoutSettingsStore.reset()
-        store.tagColors = [:]
-        store.hiddenFromTagBarTags = []
+        store.performBatch {
+            store.tagColors = [:]
+            store.hiddenFromTagBarTags = []
+        }
         novelStore.updateSettings { $0 = NovelSettings() }
         taskStore.setDayBoundaryMinutes(0)
         refreshAppLockSurfaces()
@@ -8074,6 +8731,7 @@ struct ContentView: View {
         if UIApplication.shared.supportsAlternateIcons, UIApplication.shared.alternateIconName != nil {
             setAlternateIcon(nil)
         }
+        reconcileTagSelectionWithTagBar()
         updateBadge()
         refreshNotifications()
         message = "設定を初期値に戻しました。登録サイト、タスク、済み記録やスタンプ、ポイント・解放、各サイトの記録は消していません。"
@@ -8431,11 +9089,27 @@ struct ContentView: View {
                 replaceCount += 1
             }
             preview.linkText = "ファイル内 \(links.count)件・追加 \(additions)件・重複 \(duplicates)件・追加後 \(store.items.count + additions)件／置換後 \(replaceCount)件"
+            if let pending = backup.deletionPendingLinks,
+               !pending.isEmpty {
+                preview.linkText! += "・削除待ち \(pending.count)件"
+            }
+            if let deletedTags = backup.settings?.deletedTags,
+               !deletedTags.isEmpty {
+                preview.linkText! += "・削除済みタグ \(deletedTags.count)件"
+            }
         } else if backup.settings != nil {
             preview.linkText = "タグ \(backup.settings?.categories.count ?? 0)件（リンクは含まれていません）"
         }
         if let tasks = backup.settings?.tasks {
             preview.taskText = "タスク \(tasks.definitions.count)件・回 \(tasks.occurrences.count)件・テンプレート \(tasks.templates?.count ?? 0)件・追加後 \(taskStore.definitions.count + tasks.definitions.count)件／置換後 \(tasks.definitions.count)件"
+            if let deleted = tasks.definitionArchive?
+                .deletedDefinitions, !deleted.isEmpty {
+                preview.taskText! += "・削除済み \(deleted.count)件"
+            }
+            if let versions = tasks.definitionArchive?.versions,
+               !versions.isEmpty {
+                preview.taskText! += "・固定版 \(versions.count)件"
+            }
         }
         if let settings = backup.settings {
             let rules = settings.notifications?.rules ?? []
@@ -8565,6 +9239,26 @@ struct ContentView: View {
 
     private func finishImport(_ backup: PendingBackup, options: ImportOptions) {
         let settings = backup.settings
+        // The user confirmed this restore, so it replaces
+        // centre data even where the startup check had
+        // protected an unreadable unit, and the whole centre
+        // data write runs in one transaction: a failed write
+        // does not leave sites, tasks and records half
+        // replaced. Settings in UserDefaults keep their
+        // existing behaviour outside the transaction.
+        pendingUndo = nil
+        undoToken = UUID()
+        StartupGuard.clearProtectedUnits()
+        CoreDatabase.beginRestoreTransaction()
+        defer { CoreDatabase.endRestoreTransaction() }
+        // Tags the backup carries as deleted must not be
+        // revived by the "ensure this tag exists" steps
+        // below (task definitions under a deleted tag keep
+        // the tag name without making the tag active again).
+        let deletedTagNames: Set<String> =
+            options.links == .skip
+            ? []
+            : Set((settings?.deletedTags ?? []).map(\.name))
         loadDayRecords()
         // Imported done items are not new completions: no praise.
         previousDoneIDs = nil
@@ -8615,10 +9309,12 @@ struct ContentView: View {
                     store.tagColors = settings.tagColors ?? [:]
                     store.hiddenFromTagBarTags = Set((settings.hiddenFromTagBarTags ?? [])
                         .filter { store.categories.contains($0) })
+                    // Missing in an older backup means off.
+                    hideEmptyTags = settings.hideEmptyTags ?? false
                     if let order = settings.tagDisplayOrder {
                         saveTagDisplayOrder(order)
                     } else {
-                        tagDisplayOrderRaw = ""
+                        store.resetDisplayOrder()
                     }
                     if let weekdays = settings.badgeWeekdaysByTag {
                         badgeWeekdaysByTag = Dictionary(uniqueKeysWithValues: weekdays.map { ($0.key, Set($0.value)) })
@@ -8650,6 +9346,11 @@ struct ContentView: View {
                     if let hidden = settings.hiddenFromTagBarTags {
                         store.hiddenFromTagBarTags.formUnion(
                             hidden.filter { store.categories.contains($0) })
+                    }
+                    // Adding only turns this on; an imported off
+                    // or a missing value never turns it off.
+                    if settings.hideEmptyTags == true {
+                        hideEmptyTags = true
                     }
                     if let order = settings.tagDisplayOrder {
                         var merged = tagDisplayOrder
@@ -8685,17 +9386,105 @@ struct ContentView: View {
                         }
                     }
                 }
+            } else if options.links == .replace {
+                // No settings in the file: replacing links also
+                // returns this tag setting to off, like an older
+                // backup without the field.
+                hideEmptyTags = false
             }
             // Ensure every imported link tag exists as a category.
             store.items.flatMap(\.tagNames).forEach { store.addCategory($0) }
+            // Deletion-pending sites from the backup go back
+            // to the pending list, never the visible list.
+            // Replacing replaces the pending list too; adding
+            // skips sites already present by URL or ID. An
+            // older backup without the field leaves the
+            // current pending list alone when adding, and
+            // clears it when replacing links.
+            if options.links == .replace {
+                // Pending sites carried inside `links` itself
+                // (already split out by importItems) and the
+                // dedicated field both count.
+                var pending = store.deletionPendingItems
+                var seenURLs = Set(
+                    (store.items + pending).map(\.urlString))
+                var seenIDs = Set(
+                    (store.items + pending).map(\.id))
+                for var item in backup.deletionPendingLinks ?? []
+                where !seenURLs.contains(item.urlString)
+                    && !seenIDs.contains(item.id) {
+                    seenURLs.insert(item.urlString)
+                    seenIDs.insert(item.id)
+                    if item.deletionPendingAt == nil {
+                        item.deletionPendingAt =
+                            Date().addingTimeInterval(5)
+                    }
+                    pending.append(item)
+                }
+                store.deletionPendingItems = pending
+            } else if let importedPending =
+                        backup.deletionPendingLinks {
+                var seenURLs = Set(
+                    (store.items + store.deletionPendingItems)
+                        .map(\.urlString))
+                var seenIDs = Set(
+                    (store.items + store.deletionPendingItems)
+                        .map(\.id))
+                for var item in importedPending
+                where !seenURLs.contains(item.urlString)
+                    && !seenIDs.contains(item.id) {
+                    seenURLs.insert(item.urlString)
+                    seenIDs.insert(item.id)
+                    if item.deletionPendingAt == nil {
+                        item.deletionPendingAt =
+                            Date().addingTimeInterval(5)
+                    }
+                    store.deletionPendingItems.append(item)
+                }
+            }
+            store.deletionPendingItems.flatMap(\.tagNames)
+                .forEach { store.addCategory($0) }
+            // Deleted tags restore as deleted rows: past tasks
+            // keep the tag, site links come off, and
+            // recreating the name revives it. In add mode a
+            // tag that is active here stays active.
+            if let deletedTags = settings?.deletedTags {
+                for tag in deletedTags {
+                    let name = tag.name.trimmingCharacters(
+                        in: .whitespacesAndNewlines)
+                    guard !name.isEmpty, name != "すべて",
+                          name != "なし" else { continue }
+                    if options.links == .add,
+                       store.categories.contains(name) {
+                        continue
+                    }
+                    store.addCategory(name)
+                    if let color = tag.color {
+                        store.tagColors[name] = color
+                    }
+                    if tag.hiddenFromTagBar {
+                        store.hiddenFromTagBarTags.insert(name)
+                    }
+                    taskStore.setKind(tag.kind, for: name)
+                    store.deleteCategory(name)
+                }
+            }
         }
 
         // Tasks.
         if options.tasks != .skip, let tasks = settings?.tasks {
-            tasks.tagKinds.keys.forEach { store.addCategory($0) }
-            tasks.definitions.forEach { store.addCategory($0.tag) }
-            taskStore.importBackup(tasks, replace: options.tasks == .replace)
-            tasks.definitions.forEach { store.addCategory($0.tag) }
+            tasks.tagKinds.keys
+                .filter { !deletedTagNames.contains($0) }
+                .forEach { store.addCategory($0) }
+            tasks.definitions
+                .filter { !deletedTagNames.contains($0.tag) }
+                .forEach { store.addCategory($0.tag) }
+            taskStore.importBackup(
+                tasks, archive: tasks.definitionArchive,
+                replace: options.tasks == .replace)
+            tasks.definitions
+                .filter { !deletedTagNames.contains($0.tag) }
+                .forEach { store.addCategory($0.tag) }
         }
 
         // Notifications: remaining rules, reminders and signing notice.
@@ -8937,10 +9726,12 @@ struct ContentView: View {
                 weatherTasks.importState(nil)
                 TimeoutSettingsStore.reset()
             }
-            if initialCategory != "すべて", initialCategory != "なし" {
+            if initialCategory != "すべて", initialCategory != "なし",
+               !deletedTagNames.contains(initialCategory) {
                 store.addCategory(initialCategory)
             }
-            if badgeTarget != "すべて", badgeTarget != "なし" {
+            if badgeTarget != "すべて", badgeTarget != "なし",
+               !deletedTagNames.contains(badgeTarget) {
                 store.addCategory(badgeTarget)
             }
             if let appearance = settings.appearance {
@@ -9093,18 +9884,27 @@ struct ContentView: View {
             appLockGate.markUnlocked()
         }
 
+        // Centre data is committed before the surfaces are
+        // reconciled, and a restored deletion-pending site
+        // whose deadline already passed is finalised now.
+        CoreDatabase.endRestoreTransaction()
+        _ = store.finalizeExpiredSiteDeletions()
+        // Novel data the restore did not touch (小説を
+        // リストアしない, or a file without it) stays in the
+        // database; if the shared novel store predates that
+        // database, its stale copy must not overwrite it on
+        // the next position save.
+        novelStore.resyncFromDatabaseIfReadable()
+
         // Imported sites must not end up carrying a task tag,
         // whatever the backup's tag kinds say.
         stripTaskTagsFromSites()
         selectedTags = selectedTags.filter { store.categories.contains($0) }
-        if selectedTags.contains(where: { !store.isShownInTagBar($0) }) {
-            selectedTags = []
-            showUntaggedOnly = false
-        }
         if !store.isShownInTagBar(initialCategory) { initialCategory = "すべて" }
         previousDoneIDs = Set(store.items.filter(\.isDoneToday).map(\.id))
         previousCompletedTaskIDs = Set(taskStore.occurrences.filter { $0.status == .completed }.map(\.id))
         taskStore.generateOccurrences()
+        reconcileTagSelectionWithTagBar()
         updateBadge()
         refreshUnlockNotice()
         refreshNotifications()
@@ -9513,9 +10313,13 @@ struct ContentView: View {
     }
 
     private func persistDayRecords() {
-        if let data = try? JSONEncoder().encode(dayRecords) {
-            UserDefaults.standard.set(data, forKey: "pocketLink.dayRecords.v1")
-        }
+        dayRecordsLoaded = true
+        // Day records are centre data in SQLite. Never create
+        // the database from here (the startup gate owns that),
+        // and a protected records unit is left untouched
+        // inside `saveDayRecords`.
+        guard CoreDatabase.databaseExists else { return }
+        CoreDatabase.saveDayRecords(dayRecords)
     }
 
     private func pruneDailyNotePhotos() {
@@ -9553,7 +10357,9 @@ struct ContentView: View {
     /// remaining task; that is not a "done", so it stays out of
     /// the done history seed.
     private func isPausedOccurrence(_ occurrence: TaskOccurrence) -> Bool {
-        taskStore.definitions.contains { definition in
+        // Origin lookup: the remaining task counts even if it
+        // has itself been deleted since the pause.
+        taskStore.definitionsIncludingDeleted.contains { definition in
             definition.originDefinitionID == occurrence.definitionID
                 && definition.createdAt >= (occurrence.completedAt ?? .distantPast).addingTimeInterval(-2)
         }
@@ -9570,11 +10376,14 @@ struct ContentView: View {
                 logicalDay: DayBoundary.logicalDate(for: doneAt),
                 completedAt: doneAt))
         }
-        let definitionsByID = Dictionary(taskStore.definitions.map { ($0.id, $0) },
-                                         uniquingKeysWith: { first, _ in first })
+        // A completed occurrence is named by its frozen
+        // version, and one whose definition was deleted
+        // still counts in the record.
+        let displayDefinitions =
+            taskStore.displayDefinitionsByOccurrenceID()
         for occurrence in taskStore.occurrences
         where occurrence.status == .completed && !isPausedOccurrence(occurrence) {
-            guard let definition = definitionsByID[occurrence.definitionID] else { continue }
+            guard let definition = displayDefinitions[occurrence.id] else { continue }
             entries.append(DoneHistoryEntry(
                 kind: .task, sourceID: occurrence.id,
                 name: EffectiveTaskValues(
@@ -9587,14 +10396,14 @@ struct ContentView: View {
     }
 
     private func seedDoneHistoryIfNeeded() {
-        let definitionsByID = Dictionary(taskStore.definitions.map { ($0.id, $0) },
-                                         uniquingKeysWith: { first, _ in first })
+        let displayDefinitions =
+            taskStore.displayDefinitionsByOccurrenceID()
         DoneHistoryStore.seedIfNeeded(
             sites: store.items.map { (id: $0.id, name: $0.title, doneAt: $0.doneAt) },
             tasks: taskStore.occurrences
                 .filter { $0.status == .completed && !isPausedOccurrence($0) }
                 .compactMap { occurrence in
-                    definitionsByID[occurrence.definitionID].map { definition in
+                    displayDefinitions[occurrence.id].map { definition in
                         (occurrenceID: occurrence.id,
                          name: EffectiveTaskValues(
                             definition: definition,
@@ -9606,10 +10415,12 @@ struct ContentView: View {
     }
 
     private func loadDayRecords() {
-        guard dayRecords.isEmpty,
-              let data = UserDefaults.standard.data(forKey: "pocketLink.dayRecords.v1"),
-              let decoded = try? JSONDecoder().decode([String: DayRecord].self, from: data) else { return }
-        dayRecords = decoded
+        guard !dayRecordsLoaded, dayRecords.isEmpty else {
+            dayRecordsLoaded = true
+            return
+        }
+        dayRecords = CoreDatabase.loadDayRecords()
+        dayRecordsLoaded = true
     }
 
     private func saveTodayRecord() {
@@ -9718,11 +10529,11 @@ struct ContentView: View {
         case "openTag":
             browsingItem = nil
             searchText = ""
-            selectedTags = value.isEmpty || value == "すべて" ? [] : [value]
+            selectTagForEntrance(value)
         case "refresh", "refreshAll":
             browsingItem = nil
             searchText = ""
-            selectedTags = value.isEmpty || value == "すべて" ? [] : [value]
+            selectTagForEntrance(value)
             showingTodayRemainingOnly = false
             requestCheckAll()
         case "todayRemaining":
@@ -9956,6 +10767,8 @@ struct ContentView: View {
                     doneHistory: combined.doneHistory,
                     siteStorage: combined.siteStorage,
                     cookies: combined.cookies,
+                    deletionPendingLinks:
+                        combined.deletionPendingLinks,
                     missingLabels: result.missing,
                     unreadableLabels: result.unreadable)
             } else if let result = decode([LinkItem].self) {
@@ -10183,6 +10996,7 @@ extension URL: @retroactive Identifiable { public var id: String { absoluteStrin
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("7.40", ["サイトやタスクなどの保存方法をSQLiteに変え、タグや繰り返し設定を消しても過去分が残るようにしました。対象がないタグを隠す設定も追加しました。"]),
         ("7.39", ["再生・シャッフルと、一覧下の並び替え・追加ボタンの外側の背景を消し、丸いボタンだけが見えるようにしました。"]),
         ("7.38", ["小説ドメイン設定から登録済みサイトを開いて、ログインや確認画面を進められるようにしました。更新確認でも同じCookieを使うようにし、タスク編集の前後切り替えと未来一覧からのタスク作成を直しました。"]),
         ("7.37", ["タスク編集画面で前後のタスクへ切り替えられるようにし、未来のタスク一覧に日付の区切りを付けました。繰り返し設定のタイトルをそろえ、作成予定の日数の初期値を7日にしました。"]),
@@ -12516,7 +13330,8 @@ final class ReminderStore: ObservableObject {
     /// nothing has ever been exported.
     @Published var backupEnabledAt: Date? { didSet { UserDefaults.standard.set(backupEnabledAt?.timeIntervalSince1970, forKey: "pocketLink.backupReminder.enabledAt") } }
 
-    private let itemsKey = "pocketLink.reminders.v1"
+    /// Suppresses the save while reloading from the database.
+    private var isReloading = false
     /// Set by ContentView from the notification master switch. Existing
     /// reminders/signing notifications keep their own settings, but are
     /// not reserved while notifications as a whole are off.
@@ -12684,16 +13499,9 @@ final class ReminderStore: ObservableObject {
         if let value = UserDefaults.standard.object(forKey: "pocketLink.backupReminder.enabledAt") as? Double, value > 0 {
             backupEnabledAt = Date(timeIntervalSince1970: value)
         } else { backupEnabledAt = nil }
-        if let data = UserDefaults.standard.data(forKey: itemsKey),
-           let decoded = try? JSONDecoder().decode([ReminderItem].self, from: data) {
-            items = decoded
-            // Persist the converted form right away: an old
-            // one-off's start day is derived from the next
-            // coming time at decode, so leaving the old form
-            // stored would push it forward again at every
-            // launch instead of letting it turn off.
-            save()
-        }
+        // Reminders are centre data in SQLite; the signing /
+        // backup reminder settings above stay in UserDefaults.
+        items = CoreDatabase.loadReminders()
     }
 
     var profileExpiry: Date? { Self.readProfileExpiry() }
@@ -12701,13 +13509,14 @@ final class ReminderStore: ObservableObject {
 
     /// Reloads reminders stored by a background rebuild (for
     /// example a one-off turned off at day rollover), so the
-    /// foreground copy does not overwrite it later.
+    /// foreground copy does not overwrite it later. The name
+    /// is kept from the UserDefaults era.
     func reloadFromDefaults() {
-        if let data = UserDefaults.standard.data(forKey: itemsKey),
-           let decoded = try? JSONDecoder().decode(
-            [ReminderItem].self, from: data) {
-            items = decoded
-        }
+        let loaded = CoreDatabase.loadReminders()
+        guard loaded != items else { return }
+        isReloading = true
+        items = loaded
+        isReloading = false
     }
 
     func upsert(_ item: ReminderItem) {
@@ -12872,7 +13681,10 @@ final class ReminderStore: ObservableObject {
     }
 
     private func save() {
-        if let data = try? JSONEncoder().encode(items) { UserDefaults.standard.set(data, forKey: itemsKey) }
+        // Never create the database from a store save; the
+        // startup gate owns creation / migration.
+        guard !isReloading, CoreDatabase.databaseExists else { return }
+        CoreDatabase.saveReminders(items)
     }
 
     private static func readProfileExpiry() -> Date? {

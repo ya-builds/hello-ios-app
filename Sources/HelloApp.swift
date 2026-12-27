@@ -4,6 +4,7 @@ import UserNotifications
 
 final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCenterDelegate {
     func application(_ application: UIApplication, didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil) -> Bool {
+        CoreDatabase.registerDayPeriodHandlers()
         RemainingNotificationSettings.prepareExistingUserFlag()
         WatchSyncManager.shared.activate()
         RemainingNotificationActionHandler.registerCategories()
@@ -235,38 +236,135 @@ struct HelloApp: App {
 private struct StartupGateView: View {
     @State private var evaluation = StartupGuard.evaluateDetailed()
     @State private var proceeded = false
+    @State private var migrationError: String?
+    @State private var migrationAttempt = 0
+    @State private var startupError: String?
 
     var body: some View {
         if proceeded || evaluation.decision == .normal {
             ContentView()
                 .onAppear {
                     if evaluation.decision == .normal {
+                        // Finish a migration interrupted after
+                        // marking (legacy deletion), then run
+                        // the usual startup work.
+                        try? CoreDatabase.migrateIfNeeded()
                         StartupGuard.clearProtectedUnits()
                         _ = StartupGuard.createMarker()
+                        CoreDatabase.finalizeExpiredSiteDeletions()
                     }
                 }
+        } else if evaluation.decision == .migrationRequired {
+            VStack(spacing: 16) {
+                ProgressView()
+                Text("データを移行しています")
+                    .font(.headline)
+                Text("終わるまでこの画面でお待ちください。")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                if let migrationError {
+                    Text(migrationError)
+                        .font(.footnote)
+                        .foregroundStyle(.red)
+                        .multilineTextAlignment(.center)
+                    Button("もう一度試す") {
+                        migrationError = nil
+                        migrationAttempt += 1
+                    }
+                    .buttonStyle(.borderedProminent)
+                }
+            }
+            .padding(24)
+            .task(id: migrationAttempt) {
+                guard migrationError == nil else { return }
+                do {
+                    try await Task.detached(priority: .userInitiated) {
+                        try CoreDatabase.migrateIfNeeded()
+                    }.value
+                    evaluation = StartupGuard.evaluateDetailed()
+                    if evaluation.decision == .migrationRequired {
+                        migrationError =
+                            "移行できませんでした。元のデータは消していません。"
+                    }
+                } catch {
+                    migrationError =
+                        "移行できませんでした。元のデータは消していません。\n"
+                        + error.localizedDescription
+                }
+            }
         } else {
             StartupGuardView(
                 decision: evaluation.decision,
+                errorMessage: startupError,
                 onInitialData: {
-                    insertInitialData()
-                    StartupGuard.clearProtectedUnits()
-                    _ = StartupGuard.createMarker()
-                    proceeded = true
+                    // Initial sites are added only after a
+                    // usable database exists. If the existing
+                    // database cannot be read, nothing is
+                    // created, marked or overwritten; the user
+                    // can still choose restore / use as is.
+                    do {
+                        seedNewInstallSettingsIfNeeded()
+                        _ = try CoreDatabase.createEmptyDatabase()
+                        StartupGuard.clearProtectedUnits()
+                        insertInitialData()
+                        startupError = nil
+                        proceeded = true
+                    } catch {
+                        startupError =
+                            "初期データを入れられませんでした。元のデータは消していません。\n"
+                            + error.localizedDescription
+                    }
                 },
                 onUseAsIs: {
                     // Touch nothing that was not found: protect
-                    // those units, keep using what was read.
-                    StartupGuard.setProtectedUnits(
-                        evaluation.protectedUnits)
-                    if evaluation.decision == .firstLaunch {
-                        _ = StartupGuard.createMarker()
+                    // those units, keep using what was read. For
+                    // a new install / marker-only anomaly, the
+                    // user's choice is what allows creating DB.
+                    if evaluation.decision == .firstLaunch
+                        || !CoreDatabase.databaseExists {
+                        do {
+                            seedNewInstallSettingsIfNeeded()
+                            _ = try CoreDatabase
+                                .createEmptyDatabase()
+                            StartupGuard.clearProtectedUnits()
+                            startupError = nil
+                            proceeded = true
+                        } catch {
+                            startupError =
+                                "データベースを作れませんでした。\n"
+                                + error.localizedDescription
+                        }
+                    } else {
+                        StartupGuard.setProtectedUnits(
+                            evaluation.protectedUnits)
+                        if evaluation.protectedUnits.isEmpty {
+                            // The data read fine; only the
+                            // marker was missing.
+                            _ = StartupGuard.createMarker()
+                        }
+                        proceeded = true
                     }
-                    proceeded = true
                 },
                 onRestore: {
-                    StartupGuard.setProtectedUnits(
-                        evaluation.protectedUnits)
+                    if evaluation.decision == .firstLaunch
+                        || !CoreDatabase.databaseExists {
+                        do {
+                            seedNewInstallSettingsIfNeeded()
+                            _ = try CoreDatabase
+                                .createEmptyDatabase()
+                            StartupGuard.clearProtectedUnits()
+                        } catch {
+                            startupError =
+                                "データベースを作れませんでした。\n"
+                                + error.localizedDescription
+                            return
+                        }
+                    } else {
+                        // Protection is lifted when the
+                        // confirmed restore actually begins.
+                        StartupGuard.setProtectedUnits(
+                            evaluation.protectedUnits)
+                    }
                     UserDefaults.standard.set(
                         true, forKey: "pocketLink.pendingOpenSettings")
                     proceeded = true
@@ -274,35 +372,51 @@ private struct StartupGateView: View {
         }
     }
 
+    /// Seeds new-install-only settings, but only for a
+    /// genuine first launch. An existing install that lost
+    /// its database must not gain new-install defaults.
+    private func seedNewInstallSettingsIfNeeded() {
+        guard evaluation.decision == .firstLaunch else { return }
+        seedNewInstallSettings()
+    }
+
+    /// Settings whose initial value is on only for a genuine
+    /// new install. Existing installs never pass through here,
+    /// so a missing value keeps meaning off for them.
+    private func seedNewInstallSettings() {
+        let defaults = UserDefaults.standard
+        if defaults.object(forKey: "pocketLink.hideEmptyTags") == nil {
+            defaults.set(true, forKey: "pocketLink.hideEmptyTags")
+        }
+    }
+
     /// Adds the initial sites/tags that are missing (matched by
     /// URL / tag name). Nothing else is deleted or replaced.
     private func insertInitialData() {
-        let defaults = UserDefaults.standard
-        var items: [LinkItem] = []
-        if let data = defaults.data(forKey: "pocketLink.items.v1"),
-           let decoded = try? JSONDecoder().decode(
-               [LinkItem].self, from: data) {
-            items = decoded
+        var data = CoreDatabase.loadLinkData()
+        if data.categories.isEmpty {
+            data.categories = ["勉強", "ゲーム", "ナレッジ"]
         }
-        var categories = defaults.stringArray(
-            forKey: "pocketLink.categories.v1") ?? []
-        if categories.isEmpty {
-            categories = ["勉強", "ゲーム", "ナレッジ"]
-        }
-        let existingURLs = Set(items.map(\.urlString))
+        // Deletion-pending sites count as existing: adding
+        // initial data must not resurrect a site the user is
+        // in the middle of deleting.
+        let existingURLs = Set(
+            (data.items + data.deletionPendingItems)
+                .map(\.urlString))
         for item in LinkStore.defaults
         where !existingURLs.contains(item.urlString) {
             var copy = item
             copy.id = UUID()
-            items.append(copy)
-            for tag in copy.tagNames where !categories.contains(tag) {
-                categories.append(tag)
+            copy.deletionPendingAt = nil
+            data.items.append(copy)
+            for tag in copy.tagNames
+            where !data.categories.contains(tag) {
+                data.categories.append(tag)
             }
         }
-        if let data = try? JSONEncoder().encode(items) {
-            defaults.set(data, forKey: "pocketLink.items.v1")
+        if data.displayOrder.isEmpty {
+            data.displayOrder = ["すべて"] + data.categories + ["なし"]
         }
-        defaults.set(categories, forKey: "pocketLink.categories.v1")
-        defaults.set(true, forKey: "pocketLink.seeded.v1")
+        CoreDatabase.saveLinkData(data)
     }
 }

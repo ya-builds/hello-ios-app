@@ -141,28 +141,23 @@ final class NovelStore: ObservableObject {
     }
 
     private let settingsKey = "pocketLink.novelSettings.v1"
-    private let progressKey = "pocketLink.novelProgress.v1"
-    private let episodeListsKey = "pocketLink.novelEpisodeLists.v1"
+    /// While true, didSet saves are held back so a change that
+    /// touches both position and episode lists is written once,
+    /// never as a half-updated pair.
+    private var suppressNovelSave = false
 
     private init() {
+        // Settings stay in UserDefaults; reading position and
+        // episode lists are centre data in the database.
         if let data = UserDefaults.standard.data(forKey: settingsKey),
            let decoded = try? JSONDecoder().decode(NovelSettings.self, from: data) {
             settings = decoded
         } else {
             settings = NovelSettings()
         }
-        if let data = UserDefaults.standard.data(forKey: progressKey),
-           let decoded = try? JSONDecoder().decode([String: NovelProgress].self, from: data) {
-            progressByItem = decoded
-        } else {
-            progressByItem = [:]
-        }
-        if let data = UserDefaults.standard.data(forKey: episodeListsKey),
-           let decoded = try? JSONDecoder().decode([String: [String]].self, from: data) {
-            episodeListsByItem = decoded
-        } else {
-            episodeListsByItem = [:]
-        }
+        let novel = CoreDatabase.loadNovelData()
+        progressByItem = novel.progressByItem
+        episodeListsByItem = novel.episodeListsByItem
     }
 
     private func saveSettings() {
@@ -171,10 +166,97 @@ final class NovelStore: ObservableObject {
         }
     }
 
-    private func saveEpisodeLists() {
-        if let data = try? JSONEncoder().encode(episodeListsByItem) {
-            UserDefaults.standard.set(data, forKey: episodeListsKey)
+    /// Re-reads settings, reading position and episode lists
+    /// from storage. `shared` may have been created before
+    /// the database existed, or while the startup check
+    /// protected the novel data, and so hold empty values;
+    /// after the first-launch flow creates the database, or
+    /// a restore has put novel data into it through another
+    /// path, call this before using the store so it sees
+    /// that data instead of later saving its stale empty
+    /// state over it. Unsaved in-memory changes are
+    /// discarded, as with any reload. While there is still
+    /// no database (and no legacy data to migrate), or the
+    /// novel unit is still protected, there is nothing
+    /// authoritative to read, so memory is left as it is
+    /// rather than wiped to empty.
+    func reloadFromDatabase() {
+        guard !StartupGuard.isProtected("novel"),
+              CoreDatabase.databaseExists
+                || CoreDatabase.legacyDataExists else { return }
+        if let data = UserDefaults.standard.data(forKey: settingsKey),
+           let decoded = try? JSONDecoder().decode(
+               NovelSettings.self, from: data),
+           decoded != settings {
+            settings = decoded
         }
+        let novel = CoreDatabase.loadNovelData()
+        // Both halves together, without a save in between
+        // that could write a half-updated pair back.
+        suppressNovelSave = true
+        if progressByItem != novel.progressByItem {
+            progressByItem = novel.progressByItem
+        }
+        if episodeListsByItem != novel.episodeListsByItem {
+            episodeListsByItem = novel.episodeListsByItem
+        }
+        suppressNovelSave = false
+    }
+
+    /// Position and episode lists are written together, so the
+    /// two halves can never be saved from different moments.
+    /// Never creates the database before the first-launch flow.
+    private func saveNovelData() {
+        guard !suppressNovelSave,
+              CoreDatabase.databaseExists
+                || CoreDatabase.legacyDataExists else { return }
+        CoreDatabase.saveNovelData(CoreNovelData(
+            progressByItem: progressByItem,
+            episodeListsByItem: episodeListsByItem))
+    }
+
+    private func saveEpisodeLists() {
+        saveNovelData()
+    }
+
+    /// Drops the in-memory position / episode list of sites
+    /// whose deletion was finalised in the database, so a later
+    /// save from this store cannot write them back. Called by
+    /// the database layer from any thread; the store itself is
+    /// main-actor isolated.
+    nonisolated static func forgetDeletedSites(_ ids: Set<UUID>) {
+        guard !ids.isEmpty else { return }
+        if Thread.isMainThread {
+            MainActor.assumeIsolated {
+                shared.forgetDeletedSitesInMemory(ids)
+            }
+        } else {
+            DispatchQueue.main.sync {
+                MainActor.assumeIsolated {
+                    shared.forgetDeletedSitesInMemory(ids)
+                }
+            }
+        }
+    }
+
+    private func forgetDeletedSitesInMemory(_ ids: Set<UUID>) {
+        // The database rows are already gone; only memory is
+        // dropped here, without a save that could write a
+        // half-updated pair back.
+        suppressNovelSave = true
+        for id in ids {
+            progressByItem.removeValue(forKey: id.uuidString)
+            episodeListsByItem.removeValue(forKey: id.uuidString)
+        }
+        suppressNovelSave = false
+    }
+
+    /// Applies a change to both halves, then saves once.
+    private func updateNovelData(_ change: () -> Void) {
+        suppressNovelSave = true
+        change()
+        suppressNovelSave = false
+        saveNovelData()
     }
 
     func episodeList(for itemID: UUID) -> [URL] {
@@ -194,9 +276,7 @@ final class NovelStore: ObservableObject {
     }
 
     private func saveProgress() {
-        if let data = try? JSONEncoder().encode(progressByItem) {
-            UserDefaults.standard.set(data, forKey: progressKey)
-        }
+        saveNovelData()
     }
 
     func updateSettings(_ mutate: (inout NovelSettings) -> Void) {
@@ -241,17 +321,19 @@ final class NovelStore: ObservableObject {
             updateSettings { $0 = backupSettings }
         }
         if replace {
-            if let backupProgress {
-                progressByItem = Dictionary(
-                    backupProgress.map { (mappedKey($0.key), $0.value) },
-                    uniquingKeysWith: { _, last in last }
-                )
-            }
-            if let backupEpisodeLists {
-                episodeListsByItem = Dictionary(
-                    backupEpisodeLists.map { (mappedKey($0.key), $0.value) },
-                    uniquingKeysWith: { _, last in last }
-                )
+            updateNovelData {
+                if let backupProgress {
+                    progressByItem = Dictionary(
+                        backupProgress.map { (mappedKey($0.key), $0.value) },
+                        uniquingKeysWith: { _, last in last }
+                    )
+                }
+                if let backupEpisodeLists {
+                    episodeListsByItem = Dictionary(
+                        backupEpisodeLists.map { (mappedKey($0.key), $0.value) },
+                        uniquingKeysWith: { _, last in last }
+                    )
+                }
             }
             return
         }
@@ -558,10 +640,12 @@ final class NovelStore: ObservableObject {
     }
 
     func clearProgress(for itemID: UUID) {
-        progressByItem.removeValue(forKey: itemID.uuidString)
-        // The remembered episode list belongs to the old work too;
-        // leaving it would keep the old work's episodes for jumps.
-        episodeListsByItem.removeValue(forKey: itemID.uuidString)
+        updateNovelData {
+            progressByItem.removeValue(forKey: itemID.uuidString)
+            // The remembered episode list belongs to the old work too;
+            // leaving it would keep the old work's episodes for jumps.
+            episodeListsByItem.removeValue(forKey: itemID.uuidString)
+        }
     }
 
 }
