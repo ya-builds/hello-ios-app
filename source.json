@@ -20,7 +20,7 @@
       "version": "7.56",
       "buildVersion": "256",
       "versionDate": "2026-12-27T23:41:19Z",
-      "versionDescription": "毎日ちょっとずつ 7.56",
+      "versionDescription": "直近がないときのDynamic Island表示を直し、0件のときの表示を設定できるようにしました。",
       "downloadURL": "https://github.com/ya-builds/hello-ios-app/releases/download/v7.56/HelloApp.ipa",
       "size": 12942982,
       "versions": [
@@ -28,7 +28,7 @@
           "version": "7.56",
           "buildVersion": "256",
           "date": "2026-12-27T23:41:19Z",
-          "localizedDescription": "毎日ちょっとずつ 7.56",
+          "localizedDescription": "直近がないときのDynamic Island表示を直し、0件のときの表示を設定できるようにしました。",
           "downloadURL": "https://github.com/ya-builds/hello-ios-app/releases/download/v7.56/HelloApp.ipa",
           "size": 12942982,
           "sha256": "ed17c5a2c22f6a7359045d245a829d44c8a0fa45620fb90cf372eb9f8c683693",
