@@ -903,7 +903,25 @@ enum SavedPagePendingProcessor {
                 return NovelDomainGate.isLeaseValid(
                     host: gateHost, token: gateToken)
             })
-        if case .saved = outcome { return true }
+        if case .saved(let loaded) = outcome {
+            // A novel page fetched for the pending queue
+            // joins the previous/next chain like a
+            // prefetched page.
+            if NovelStore.shared.isNovel(site) {
+                let store = NovelStore.shared
+                store.recordEpisodeLinks(
+                    itemID: site.id, current: loaded.finalURL,
+                    previous: NovelLinkDetector.previousURL(
+                        fromHTML: loaded.html,
+                        currentURL: loaded.finalURL,
+                        store: store),
+                    next: NovelLinkDetector.nextURL(
+                        fromHTML: loaded.html,
+                        currentURL: loaded.finalURL,
+                        store: store))
+            }
+            return true
+        }
         return false
     }
 }

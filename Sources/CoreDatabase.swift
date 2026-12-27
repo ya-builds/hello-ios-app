@@ -71,6 +71,18 @@ struct CoreTaskData: Equatable {
 struct CoreNovelData: Equatable {
     var progressByItem: [String: NovelProgress] = [:]
     var episodeListsByItem: [String: [String]] = [:]
+    /// Previous/next relations learned by opening or
+    /// prefetching episode pages, as ordered segments
+    /// (数珠つなぎ). Segments merge when a page joining
+    /// them is seen. Kept beside the episode list, with
+    /// the same backup / restore / shared-registration
+    /// handling, so the displayed episode number follows
+    /// the chain instead of first-saved order.
+    var episodeChainsByItem: [String: [[String]]] = [:]
+    /// Page URLs known to have no previous / no next
+    /// episode when last seen.
+    var episodeChainStartsByItem: [String: [String]] = [:]
+    var episodeChainEndsByItem: [String: [String]] = [:]
 }
 
 struct SavedPageCatalogEntry: Codable, Equatable, Identifiable {
@@ -502,6 +514,17 @@ enum CoreDatabaseSchema {
             )
             """,
             """
+            CREATE TABLE IF NOT EXISTS novel_episode_chains (
+                site_id TEXT NOT NULL,
+                chain_index INTEGER NOT NULL,
+                sort_order INTEGER NOT NULL,
+                url TEXT NOT NULL,
+                is_start INTEGER NOT NULL DEFAULT 0,
+                is_end INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (site_id, chain_index, sort_order)
+            )
+            """,
+            """
             CREATE TABLE IF NOT EXISTS saved_pages (
                 site_id TEXT NOT NULL REFERENCES sites(id) ON DELETE CASCADE,
                 normalized_url TEXT NOT NULL,
@@ -610,6 +633,22 @@ enum CoreDatabaseSchema {
     /// read-only snapshot that follows always sees the
     /// newest columns; each step is a no-op once applied.
     static func migrateInPlace(in db: SQLiteConnection) throws {
+        // Episode previous/next chains, added after the
+        // first schema-1 builds. Existing databases gain
+        // an empty table; relations are learned again by
+        // opening / prefetching pages, and nothing already
+        // stored is touched.
+        try db.execute("""
+            CREATE TABLE IF NOT EXISTS novel_episode_chains (
+                site_id TEXT NOT NULL,
+                chain_index INTEGER NOT NULL,
+                sort_order INTEGER NOT NULL,
+                url TEXT NOT NULL,
+                is_start INTEGER NOT NULL DEFAULT 0,
+                is_end INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (site_id, chain_index, sort_order)
+            )
+            """)
         try db.execute("""
             CREATE TABLE IF NOT EXISTS saved_pages (
                 site_id TEXT NOT NULL REFERENCES sites(id) ON DELETE CASCADE,
@@ -1829,6 +1868,9 @@ enum CoreDatabase {
             ("novel_progress", snapshot.novel.progressByItem.count),
             ("novel_episodes", snapshot.novel.episodeListsByItem
                 .values.reduce(0) { $0 + $1.count }),
+            ("novel_episode_chains", snapshot.novel
+                .episodeChainsByItem.values
+                .reduce(0) { $0 + $1.reduce(0) { $0 + $1.count } }),
             ("saved_pages", snapshot.savedPages.count),
             ("reminders", snapshot.reminders.count),
             ("day_periods", snapshot.dayPeriods.count)
@@ -1854,7 +1896,8 @@ extension CoreDatabase {
                 "task_definition_versions", "task_templates",
                 "task_definitions", "sites", "tags",
                 "day_records", "done_history", "novel_progress",
-                "novel_episodes", "points_account", "point_unlocks",
+                "novel_episodes", "novel_episode_chains",
+                "points_account", "point_unlocks",
                 "point_awards", "health_awards", "reminders",
                 "day_periods"
             ] {
@@ -2909,6 +2952,43 @@ extension CoreDatabase {
             else { continue }
             data.episodeListsByItem[key, default: []].append(url)
         }
+        // A database that has not been through the
+        // in-place migration yet has no chains table;
+        // that reads as no relations learned, never as
+        // broken data (same rule as the saved-page
+        // catalogue).
+        let chainTables = try db.query(
+            "SELECT name FROM sqlite_master "
+                + "WHERE type = 'table' "
+                + "AND name = 'novel_episode_chains'")
+        if !chainTables.isEmpty {
+            var chains: [String: [Int: [String]]] = [:]
+            for row in try db.query(
+                "SELECT site_id,chain_index,url,is_start,is_end "
+                    + "FROM novel_episode_chains "
+                    + "ORDER BY site_id,chain_index,sort_order") {
+                guard row.count == 5,
+                      let key = row[0].string,
+                      let chainIndex = row[1].int,
+                      let url = row[2].string
+                else { continue }
+                chains[key, default: [:]][
+                    Int(chainIndex), default: []].append(url)
+                if row[3].int == 1 {
+                    data.episodeChainStartsByItem[
+                        key, default: []].append(url)
+                }
+                if row[4].int == 1 {
+                    data.episodeChainEndsByItem[
+                        key, default: []].append(url)
+                }
+            }
+            for (key, byIndex) in chains {
+                data.episodeChainsByItem[key] = byIndex.keys
+                    .sorted().compactMap { byIndex[$0] }
+                    .filter { !$0.isEmpty }
+            }
+        }
         return data
     }
 
@@ -2969,6 +3049,92 @@ extension CoreDatabase {
                     values: [
                         .text(key), .int(Int64(index)), .text(url)
                     ])
+            }
+        }
+        // Previous/next chains, diffed per site like the
+        // episode list so an unchanged save writes nothing.
+        let chainTables = try db.query(
+            "SELECT name FROM sqlite_master "
+                + "WHERE type = 'table' "
+                + "AND name = 'novel_episode_chains'")
+        if !chainTables.isEmpty {
+            typealias ChainRows = (
+                chains: [[String]], starts: [String],
+                ends: [String])
+            var existingChains: [String: ChainRows] = [:]
+            var byIndex: [String: [Int: [String]]] = [:]
+            for row in try db.query(
+                "SELECT site_id,chain_index,url,is_start,is_end "
+                    + "FROM novel_episode_chains "
+                    + "ORDER BY site_id,chain_index,sort_order") {
+                guard row.count == 5,
+                      let key = row[0].string,
+                      let chainIndex = row[1].int,
+                      let url = row[2].string
+                else { continue }
+                byIndex[key, default: [:]][
+                    Int(chainIndex), default: []].append(url)
+                var entry = existingChains[key]
+                    ?? (chains: [], starts: [], ends: [])
+                if row[3].int == 1 { entry.starts.append(url) }
+                if row[4].int == 1 { entry.ends.append(url) }
+                existingChains[key] = entry
+            }
+            for (key, indexes) in byIndex {
+                var entry = existingChains[key]
+                    ?? (chains: [], starts: [], ends: [])
+                entry.chains = indexes.keys.sorted()
+                    .compactMap { indexes[$0] }
+                    .filter { !$0.isEmpty }
+                existingChains[key] = entry
+            }
+            let wantedKeys = Set(data.episodeChainsByItem.keys)
+                .union(data.episodeChainStartsByItem.keys)
+                .union(data.episodeChainEndsByItem.keys)
+            for key in existingChains.keys
+            where !wantedKeys.contains(key) {
+                try db.execute(
+                    "DELETE FROM novel_episode_chains "
+                        + "WHERE site_id = ?",
+                    values: [.text(key)])
+            }
+            for key in wantedKeys {
+                let chains = (data.episodeChainsByItem[key] ?? [])
+                    .filter { !$0.isEmpty }
+                let starts = data.episodeChainStartsByItem[key]
+                    ?? []
+                let ends = data.episodeChainEndsByItem[key] ?? []
+                if let existing = existingChains[key],
+                   existing.chains == chains,
+                   Set(existing.starts) == Set(starts),
+                   Set(existing.ends) == Set(ends) {
+                    continue
+                }
+                try db.execute(
+                    "DELETE FROM novel_episode_chains "
+                        + "WHERE site_id = ?",
+                    values: [.text(key)])
+                let startSet = Set(starts)
+                let endSet = Set(ends)
+                for (chainIndex, chain) in chains.enumerated() {
+                    for (index, url) in chain.enumerated() {
+                        try db.execute(
+                            "INSERT INTO novel_episode_chains"
+                                + "(site_id,chain_index,sort_order,"
+                                + "url,is_start,is_end) "
+                                + "VALUES(?,?,?,?,?,?)",
+                            values: [
+                                .text(key),
+                                .int(Int64(chainIndex)),
+                                .int(Int64(index)),
+                                .text(url),
+                                .int(startSet.contains(url)
+                                    ? 1 : 0),
+                                .int(endSet.contains(url)
+                                    ? 1 : 0)
+                            ])
+                    }
+                }
             }
         }
     }
@@ -3973,6 +4139,10 @@ extension CoreDatabase {
                             + "WHERE site_id = ?",
                         values: [.text(id.uuidString)])
                     try db.execute(
+                        "DELETE FROM novel_episode_chains "
+                            + "WHERE site_id = ?",
+                        values: [.text(id.uuidString)])
+                    try db.execute(
                         "DELETE FROM sites WHERE id = ?",
                         values: [.text(id.uuidString)])
                 }
@@ -4055,6 +4225,10 @@ extension CoreDatabase {
                             values: [.text(id.uuidString)])
                         try db.execute(
                             "DELETE FROM novel_episodes "
+                                + "WHERE site_id = ?",
+                            values: [.text(id.uuidString)])
+                        try db.execute(
+                            "DELETE FROM novel_episode_chains "
                                 + "WHERE site_id = ?",
                             values: [.text(id.uuidString)])
                         try db.execute(

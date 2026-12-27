@@ -1646,6 +1646,13 @@ struct SettingsBackup: Codable {
     // Optional fields added for full-state backup. Older backup files
     // without them still decode.
     var novelEpisodeLists: [String: [String]]?
+    /// Previous/next episode relations (ordered segments)
+    /// and the pages known to have no previous / no next.
+    /// Optional so older backup files still decode;
+    /// missing keeps the current relations on restore.
+    var novelEpisodeChains: [String: [[String]]]? = nil
+    var novelEpisodeChainStarts: [String: [String]]? = nil
+    var novelEpisodeChainEnds: [String: [String]]? = nil
     var appearance: AppearanceBackup?
     var behavior: BehaviorBackup?
     var tasks: TaskBackup?
@@ -1701,7 +1708,9 @@ struct SettingsBackup: Codable {
              tagColors, hiddenFromTagBarTags, excludedFromAllTags,
              hideEmptyTags,
              novelSettings,
-             novelProgress, novelEpisodeLists, appearance, behavior,
+             novelProgress, novelEpisodeLists,
+             novelEpisodeChains, novelEpisodeChainStarts,
+             novelEpisodeChainEnds, appearance, behavior,
              tasks, notifications, taskAddPermissions, appLock,
              shareSiteConfirmation, backupMain, backupSync,
              backupIncludeCookies,
@@ -2206,6 +2215,9 @@ extension SettingsBackup {
             novelSettings: nil,
             novelProgress: nil,
             novelEpisodeLists: nil,
+            novelEpisodeChains: nil,
+            novelEpisodeChainStarts: nil,
+            novelEpisodeChainEnds: nil,
             appearance: nil,
             behavior: nil,
             tasks: nil,
@@ -2326,6 +2338,19 @@ extension SettingsBackup {
         novelEpisodeLists = container.tolerantOptionalDictionary(
             [String].self, forKey: .novelEpisodeLists,
             label: "小説の話一覧")
+        novelEpisodeChains = container.tolerantOptionalDictionary(
+            [[String]].self, forKey: .novelEpisodeChains,
+            label: "小説の話のつながり")
+        novelEpisodeChainStarts =
+            container.tolerantOptionalDictionary(
+                [String].self,
+                forKey: .novelEpisodeChainStarts,
+                label: "小説の話のつながり")
+        novelEpisodeChainEnds =
+            container.tolerantOptionalDictionary(
+                [String].self,
+                forKey: .novelEpisodeChainEnds,
+                label: "小説の話のつながり")
         appearance = container.tolerantOptional(
             AppearanceBackup.self, forKey: .appearance, label: "見た目設定")
         behavior = container.tolerantOptional(
@@ -9623,7 +9648,9 @@ struct ContentView: View {
         Button(role: .destructive) {
             savedPageDeleteItem = item
         } label: {
-            Label(store.effectiveSavedPageDeleteScope(for: item) == "read"
+            Label(store.effectiveSavedPageDeleteScope(for: item) == "never"
+                  ? "保存ページを削除（消さない設定）"
+                  : store.effectiveSavedPageDeleteScope(for: item) == "read"
                   ? "既読の保存ページを削除" : "保存ページを削除",
                   systemImage: "trash.slash")
         }
@@ -11398,6 +11425,11 @@ struct ContentView: View {
                 settings: settings.novelSettings,
                 progress: settings.novelProgress,
                 episodeLists: settings.novelEpisodeLists,
+                episodeChains: settings.novelEpisodeChains,
+                episodeChainStarts:
+                    settings.novelEpisodeChainStarts,
+                episodeChainEnds:
+                    settings.novelEpisodeChainEnds,
                 replace: options.novel == .replace,
                 overwriteConflicts: options.novelConflict == .overwrite,
                 idMap: linkIDMap
@@ -12900,7 +12932,10 @@ struct ContentView: View {
                 "hiddenFromTagBarTags", "excludedFromAllTags",
                 "hideEmptyTags",
                 "novelSettings", "novelProgress",
-                "novelEpisodeLists", "appearance", "behavior",
+                "novelEpisodeLists", "novelEpisodeChains",
+                "novelEpisodeChainStarts",
+                "novelEpisodeChainEnds",
+                "appearance", "behavior",
                 "tasks", "notifications", "taskAddPermissions",
                 "appLock", "shareSiteConfirmation",
                 "backupMain", "backupSync",
@@ -13015,6 +13050,7 @@ struct ImportBackupView: View {
         backup.settings?.novelSettings != nil
             || backup.settings?.novelProgress != nil
             || backup.settings?.novelEpisodeLists != nil
+            || backup.settings?.novelEpisodeChains != nil
     }
     private var hasRecords: Bool {
         backup.dayRecords != nil || backup.doneHistory != nil
@@ -13229,6 +13265,7 @@ extension URL: @retroactive Identifiable { public var id: String { absoluteStrin
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("7.46", ["小説の話数を前後のつながりで数えるようにし、位置が分からないときは『?』と表示します。未保存のページでは別の保存ページを表示しないようにしました。"]),
         ("7.45", ["保存ページを同じURLで共有し、オフラインで開けなかったページを保存待ちに入れるようにしました。ログイン画面で前の保存を残し、保存ページの記録も離れる前に回収します。"]),
         ("7.44", ["更新直後にデータを読めない画面が出る不具合を直しました。"]),
         ("7.43", ["過去のタスク一覧と、タグを『すべて』に含めるかどうかを設定できるようにしました。ポイントの二重付与を防ぎ、通知を開けたあとに消えるようにし、終わったデータの再表示を3段階にしました。"]),
@@ -14985,12 +15022,17 @@ struct SiteCardBottomLine: View {
                 .foregroundColor(
                     isStale(item.lastCheckedAt)
                         ? .orange : palette.secondary)
-        if let timingLabel {
-            text = text + Text("・" + timingLabel)
-        }
+        // The episode numbers come before the timing
+        // label: this line is truncated to one line, and
+        // with the numbers last they were cut off
+        // entirely on narrow rows (the bar showed
+        // 38/44 while the list showed nothing).
         if let novelProgressText {
             text = text + Text(" " + novelProgressText)
                 .font(.caption.weight(.semibold).monospacedDigit())
+        }
+        if let timingLabel {
+            text = text + Text("・" + timingLabel)
         }
         return text
     }
@@ -16867,6 +16909,11 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
     private var lastNetworkURL: URL?
     private var savedPageFallbackAttempted = false
     private var savedPageFallbackMessageToken = UUID()
+    private var savedPageMessageIsPersistent = false
+    /// The resume page was not saved and the TOP is
+    /// being shown instead; the not-saved message is
+    /// shown again once the TOP actually appears.
+    private var unsavedResumeMessagePending = false
     /// Novel host whose manual online loads take a domain slot
     /// with priority over prefetch. Nil for other sites and for
     /// checking-only pages (gated by BrowserSession instead).
@@ -16920,14 +16967,40 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
             // storage; WebKit's automatic cache alone was not reliable.
             // Nothing is fetched from the network in these cases.
             let offline = timing == .cache || (timing == .wifiOnly && !isWiFi)
-            let savedPage = (offline && allowArchive)
+            var savedPage = (offline && allowArchive)
                 ? groupSavedPage(expectedURL: loadURL) : nil
+            var effectiveLoadURL = loadURL
+            var unsavedResumeURL: URL?
+            if offline, allowArchive, savedPage == nil,
+               let registeredURL = url,
+               PageArchiveStore.normalizedPageKey(loadURL)
+                   != PageArchiveStore.normalizedPageKey(
+                       registeredURL) {
+                // The resume page is not saved (for example
+                // saved pages were deleted, or this episode
+                // was never saved). Opening must not end on
+                // a blank failure: queue the resume page
+                // for saving, say it is not saved, and show
+                // the registered TOP instead — its saved
+                // copy when there is one. The resume
+                // position itself is left untouched, so
+                // once the page is fetched the reader
+                // returns to it.
+                unsavedResumeURL = loadURL
+                savedPage = groupSavedPage(
+                    expectedURL: registeredURL)
+                effectiveLoadURL = registeredURL
+            }
             let archiveState: String
             if savedPage != nil { archiveState = "読み込み開始" }
             else if offline && allowArchive { archiveState = "なし" }
             else if offline { archiveState = "対象外" }
             else { archiveState = "通常読み込み" }
             PageDiagnostic.record("新規ページ host=" + (loadURL.host ?? "-") + " Wi-Fi判定=" + String(isWiFi) + " 実効タイミング=" + timing.label + " 保存ページ=" + archiveState)
+            if let unsavedResumeURL {
+                registerSavedPagePending(url: unsavedResumeURL)
+                unsavedResumeMessagePending = true
+            }
             if let saved = savedPage {
                 pageOrigin = .archive
                 loadedFromArchive = true
@@ -16939,9 +17012,9 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
                 installStorageBridge(for: saved.pageURL)
                 webView.load(saved.data, mimeType: "application/x-webarchive", characterEncodingName: "utf-8", baseURL: saved.pageURL)
             } else {
-                installStorageBridge(for: loadURL)
-                lastNetworkURL = loadURL
-                var request = URLRequest(url: loadURL)
+                installStorageBridge(for: effectiveLoadURL)
+                lastNetworkURL = effectiveLoadURL
+                var request = URLRequest(url: effectiveLoadURL)
                 switch timing {
                 case .always:
                     request.cachePolicy = .useProtocolCachePolicy
@@ -17053,10 +17126,19 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
         }
     }
 
-    func showTransientMessage(_ text: String) {
+    func showTransientMessage(
+        _ text: String, persistent: Bool = false
+    ) {
         savedPageFallbackMessage = text
+        savedPageMessageIsPersistent = persistent
         let token = UUID()
         savedPageFallbackMessageToken = token
+        // A persistent message (the page the user tried
+        // to open is not saved) stays until another page
+        // actually shows, instead of fading while the
+        // previous page is still on screen looking like
+        // the page they asked for.
+        guard !persistent else { return }
         Task { @MainActor [weak self] in
             try? await Task.sleep(for: .seconds(5))
             guard let self,
@@ -17064,6 +17146,12 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
             else { return }
             self.savedPageFallbackMessage = nil
         }
+    }
+
+    private func clearSavedPageMessage() {
+        savedPageFallbackMessageToken = UUID()
+        savedPageMessageIsPersistent = false
+        savedPageFallbackMessage = nil
     }
 
     private func savedPageOwnerID(for pageURL: URL) -> UUID? {
@@ -17087,14 +17175,18 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
     /// offline and tells them it is not saved. External
     /// links are queued too; the entry keeps the fetch
     /// condition in effect now.
-    func registerSavedPagePending(url targetURL: URL) {
+    func registerSavedPagePending(
+        url targetURL: URL, force: Bool = false
+    ) {
         guard allowArchive,
               targetURL.scheme == "http" || targetURL.scheme == "https",
-              savedPageOwnerID(for: targetURL) == nil else { return }
+              force || savedPageOwnerID(for: targetURL) == nil
+        else { return }
         SavedPagePendingStore.add(
             siteID: itemID, siteTitle: itemTitle,
             url: targetURL, timing: timing)
-        showTransientMessage("このページは保存されていません")
+        showTransientMessage(
+            "このページは保存されていません", persistent: true)
         PageDiagnostic.record(
             "保存待ちへ登録 host=" + (targetURL.host ?? "-")
                 + " タイミング=" + timing.label)
@@ -17171,8 +17263,14 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
             if allowNextLocalArchiveNavigation,
                navigationAction.navigationType == .other,
                isMainFrame,
-               targetURL.host?.lowercased()
-                   == archivePageURL?.host?.lowercased() {
+               let archivePageURL,
+               NovelLinkDetector.samePath(
+                   targetURL, archivePageURL) {
+                // Only the saved page itself, never another
+                // page of the same host: a script or
+                // redirect inside the saved page must not
+                // slip an unsaved page in as if it were
+                // the saved one.
                 allowNextLocalArchiveNavigation = false
                 decisionHandler(.allow)
                 return
@@ -17187,18 +17285,31 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
                let ownerID = savedPageOwnerID(for: targetURL) {
                 decisionHandler(.cancel)
                 Task { @MainActor [weak self] in
-                    self?.loadSavedPage(
-                        url: targetURL, ownerID: ownerID)
+                    guard let self else { return }
+                    if !self.loadSavedPage(
+                        url: targetURL, ownerID: ownerID) {
+                        // Catalogued as saved but the body
+                        // could not be read: treat it as
+                        // not saved, queue it again, and
+                        // say so instead of silently
+                        // staying on the previous page.
+                        self.registerSavedPagePending(
+                            url: targetURL, force: true)
+                    }
                 }
                 return
             }
-            // An unsaved page the user tapped is queued
-            // for saving at the next fetch opportunity,
-            // external links included, and the saved page
-            // on screen stays.
-            if isMainFrame,
-               navigationAction.navigationType == .linkActivated
-                   || navigationAction.navigationType == .backForward {
+            // An unsaved page is never shown in place of
+            // a saved one, and another saved page is
+            // never shown in its place either: the page
+            // on screen stays, the target is queued for
+            // saving at the next fetch opportunity
+            // (external links included), and "このページは
+            // 保存されていません" stays up until another
+            // page actually shows. This covers links,
+            // back/forward, forms and script moves alike;
+            // subframe resources are simply not fetched.
+            if isMainFrame {
                 registerSavedPagePending(url: targetURL)
             }
             decisionHandler(.cancel)
@@ -17276,6 +17387,16 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
         endManualGate()
         isLoading = false
         loadFailed = false
+        if unsavedResumeMessagePending {
+            unsavedResumeMessagePending = false
+            showTransientMessage(
+                "このページは保存されていません",
+                persistent: true)
+        } else if savedPageMessageIsPersistent {
+            // Another page actually showed, so the
+            // not-saved notice has done its job.
+            clearSavedPageMessage()
+        }
         canGoBack = webView.canGoBack
         canGoForward = webView.canGoForward
         needsAccessPrompt = false
@@ -17433,11 +17554,12 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
 
     /// Shows the saved archive for a specific page of this site,
     /// staying in offline archive mode.
-    func loadSavedPage(url: URL, ownerID: UUID? = nil) {
+    @discardableResult
+    func loadSavedPage(url: URL, ownerID: UUID? = nil) -> Bool {
         guard let saved = PageArchiveStore.load(
             itemID: ownerID ?? itemID, registeredURL: self.url,
             expectedURL: url)
-        else { return }
+        else { return false }
         pageOrigin = .archive
         loadedFromArchive = true
         offlineArchiveMode = true
@@ -17448,7 +17570,6 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
         pendingNetworkCheck = false
         needsAccessPrompt = false
         loadFailed = false
-        savedPageFallbackMessage = nil
         isLoading = true
         PageDiagnostic.record("保存ページ移動 host=" + (saved.pageURL.host ?? "-"))
         captureCurrentStorage { [weak self] in
@@ -17456,6 +17577,7 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
             self.installStorageBridge(for: saved.pageURL)
             self.webView.load(saved.data, mimeType: "application/x-webarchive", characterEncodingName: "utf-8", baseURL: saved.pageURL)
         }
+        return true
     }
 
     /// A visible page whose network load failed for connectivity
@@ -17629,9 +17751,20 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
     ) -> WKWebView? {
         if offlineArchiveMode {
             // Saved-page display must not fetch from the
-            // network; an unsaved target is queued instead.
+            // network. A saved target opens from storage
+            // in this view; an unsaved target is queued
+            // and reported, never replaced by another
+            // saved page.
             if let url = navigationAction.request.url {
-                registerSavedPagePending(url: url)
+                if let ownerID = savedPageOwnerID(for: url) {
+                    if !loadSavedPage(
+                        url: url, ownerID: ownerID) {
+                        registerSavedPagePending(
+                            url: url, force: true)
+                    }
+                } else {
+                    registerSavedPagePending(url: url)
+                }
             }
             return nil
         }

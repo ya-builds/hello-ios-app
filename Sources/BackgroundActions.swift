@@ -2679,6 +2679,11 @@ enum CombinedBackupBuilder {
             novelSettings: novelStore.settings,
             novelProgress: novelStore.progressByItem,
             novelEpisodeLists: novelStore.episodeListsByItem,
+            novelEpisodeChains: novelStore.episodeChainsByItem,
+            novelEpisodeChainStarts:
+                novelStore.episodeChainStartsByItem,
+            novelEpisodeChainEnds:
+                novelStore.episodeChainEndsByItem,
             appearance: AppearanceBackup(
                 bearName: AppSettings.string(.bearName),
                 themeColor: AppSettings.string(.themeColor),
