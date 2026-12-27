@@ -20,7 +20,7 @@
       "version": "7.52",
       "buildVersion": "252",
       "versionDate": "2026-12-27T14:00:04Z",
-      "versionDescription": "毎日ちょっとずつ 7.52",
+      "versionDescription": "設定→データに保存内容の内訳を追加し、保存ページをサイト別・話ページ単位で確認できるようにしました。",
       "downloadURL": "https://github.com/ya-builds/hello-ios-app/releases/download/v7.52/HelloApp.ipa",
       "size": 12739830,
       "versions": [
@@ -28,7 +28,7 @@
           "version": "7.52",
           "buildVersion": "252",
           "date": "2026-12-27T14:00:04Z",
-          "localizedDescription": "毎日ちょっとずつ 7.52",
+          "localizedDescription": "設定→データに保存内容の内訳を追加し、保存ページをサイト別・話ページ単位で確認できるようにしました。",
           "downloadURL": "https://github.com/ya-builds/hello-ios-app/releases/download/v7.52/HelloApp.ipa",
           "size": 12739830,
           "sha256": "e8731fe444227afd5af30ac725683b3136ac2c4f72dda728e0089c3d27ba4657",
