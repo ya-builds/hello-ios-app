@@ -262,7 +262,7 @@ private struct StartupGateView: View {
                 Text("終わるまでこの画面でお待ちください。")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
-                if let migrationError {
+                if let migrationError = migrationError {
                     Text(migrationError)
                         .font(.footnote)
                         .foregroundStyle(.red)
