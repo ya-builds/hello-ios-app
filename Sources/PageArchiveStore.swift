@@ -2715,9 +2715,10 @@ enum PageSaver {
                      etag: String? = nil,
                      lastModified: String? = nil,
                      token: PageArchiveStore.SaveToken? = nil,
-                     acceptResult: () -> Bool = { true }) async {
-        guard shouldSave(finalURL: pageURL, html: nil) else { return }
-        if let statusCode, statusCode >= 400 { return }
+                     origin: PageArchiveStore.SaveOrigin = .manual,
+                     acceptResult: () -> Bool = { true }) async -> Bool {
+        guard shouldSave(finalURL: pageURL, html: nil) else { return false }
+        if let statusCode, statusCode >= 400 { return false }
         let token = token ?? PageArchiveStore.saveToken()
         let data: Data? = await withCheckedContinuation { continuation in
             webView.createWebArchiveData { result in
