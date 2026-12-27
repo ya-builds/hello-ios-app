@@ -1040,13 +1040,14 @@ enum PageArchiveStore {
                 let ok = CoreDatabase.upsertSavedPageCatalog(
                     SavedPageCatalogEntry(
                         siteID: sibling,
-                        normalizedURL: key,
                         urlString: pageURL.absoluteString,
+                        normalizedURL: key,
+                        fileName: archiveURL.lastPathComponent,
                         savedAt: now,
-                        firstSavedAt: metadata.firstSavedAt,
-                        byteCount: Int64(data.count),
+                        firstSavedAt: metadata.firstSavedAt ?? now,
                         etag: etag,
-                        lastModified: lastModified))
+                        lastModified: lastModified,
+                        byteCount: Int64(data.count)))
                 catalogSucceeded = catalogSucceeded && ok
             }
         }
