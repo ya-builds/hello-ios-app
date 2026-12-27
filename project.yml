@@ -30,17 +30,13 @@ targets:
         script: |
           SDK=$(xcrun --sdk iphoneos --show-sdk-path)
           cd "$SRCROOT"
-          check() {
-            name="$1"; shift
-            xcrun swiftc -typecheck -sdk "$SDK" -target arm64-apple-ios17.0 -swift-version 5 -D MAIN_APP "$@" Shared/*.swift > "/tmp/diag-$name.log" 2>&1
+          for f in Sources/*.swift; do
+            xcrun swiftc -typecheck -sdk "$SDK" -target arm64-apple-ios17.0 -swift-version 5 -D MAIN_APP -primary-file "$f" Sources/*.swift Shared/*.swift > /tmp/diag-one.log 2>&1
             code=$?
-            crash=$(grep -c "Assertion failed" "/tmp/diag-$name.log")
-            echo "::warning file=project.yml,line=1::DIAG group=$name exit=$code crash=$crash"
-          }
-          check core Sources/CoreDatabase.swift Sources/CoreDataSnapshot.swift Sources/LegacyCoreDataReader.swift
-          check content Sources/ContentView.swift
-          ls Sources/*.swift | grep -v -e ContentView -e CoreDatabase -e CoreDataSnapshot -e LegacyCoreDataReader > /tmp/rest.txt
-          check rest $(cat /tmp/rest.txt)
+            crash=$(grep -c "Assertion failed" /tmp/diag-one.log)
+            if [ "$crash" != "0" ]; then echo "::warning file=project.yml,line=1::DIAGCRASH file=$f exit=$code"; fi
+          done
+          echo "::warning file=project.yml,line=2::DIAG primary loop done"
       - name: Remove stale generated sources
         basedOnDependencyAnalysis: false
         script: |
