@@ -46,6 +46,14 @@ struct DayPeriodManagementView: View {
     @State private var hasSelection = true
     @State private var displayedMonth: Date
     @State private var showingDeleteConfirm = false
+    @State private var destinationStatus:
+        HolidayCalendarDestinationStatus = .unselected
+    @State private var showingCalendarPicker = false
+    @State private var showingCalendarPermission = false
+    @State private var calendarFailure: String?
+    @State private var eventTitleDraft =
+        HolidayCalendarSettings.eventTitle
+    @FocusState private var eventTitleFocused: Bool
 
     init(periods: Binding<[DayPeriodOverride]>,
          themeColor: Color = .teal,
@@ -152,6 +160,9 @@ struct DayPeriodManagementView: View {
         hasSelection = false
     }
 
+    /// The one deletion path (swipe and the edit-screen
+    /// button both come here), so the calendar side cannot
+    /// be removed by one entrance and left by the other.
     private func deletePeriod(_ period: DayPeriodOverride) {
         periods.removeAll { $0.id == period.id }
         if editingID == period.id {
@@ -160,11 +171,100 @@ struct DayPeriodManagementView: View {
             hasSelection = false
         }
         onChange()
+        syncCalendar(oldPeriod: period, newPeriod: nil)
+    }
+
+    /// The app-side registration is already saved; a calendar
+    /// failure is only reported, never rolled back.
+    private func syncCalendar(oldPeriod: DayPeriodOverride?,
+                              newPeriod: DayPeriodOverride?) {
+        Task {
+            if let failure = await HolidayCalendarService.shared
+                .sync(oldPeriod: oldPeriod, newPeriod: newPeriod) {
+                calendarFailure = failure
+            }
+            destinationStatus = HolidayCalendarService.shared
+                .destinationStatus()
+        }
+    }
+
+    private func commitEventTitle() {
+        let title = HolidayCalendarSettings
+            .normalizedTitle(eventTitleDraft)
+        eventTitleDraft = title
+        AppSettings.set(.string(title),
+                        for: .holidayCalendarEventTitle)
+    }
+
+    private func chooseDestination() {
+        commitEventTitle()
+        Task {
+            if await HolidayCalendarService.shared
+                .requestFullAccess() {
+                showingCalendarPicker = true
+            } else {
+                showingCalendarPermission = true
+            }
+            destinationStatus = HolidayCalendarService.shared
+                .destinationStatus()
+        }
+    }
+
+    @ViewBuilder
+    private var holidayCalendarSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Button {
+                chooseDestination()
+            } label: {
+                HStack(spacing: 8) {
+                    Text("登録先カレンダー")
+                        .foregroundStyle(.primary)
+                    Spacer(minLength: 8)
+                    Text(destinationStatus.displayText)
+                        .foregroundStyle(
+                            destinationStatus == .missing(
+                                name: HolidayCalendarSettings
+                                    .destinationName)
+                                ? Color.orange : Color.secondary)
+                        .lineLimit(1)
+                    Image(systemName: "chevron.right")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(
+                "登録先カレンダー、\(destinationStatus.displayText)。タップで選ぶ")
+
+            HStack(spacing: 8) {
+                Text("予定名")
+                Spacer(minLength: 8)
+                TextField("休暇", text: $eventTitleDraft)
+                    .multilineTextAlignment(.trailing)
+                    .focused($eventTitleFocused)
+                    .submitLabel(.done)
+                    .onSubmit { commitEventTitle() }
+                    .onChange(of: eventTitleFocused) { _, focused in
+                        if !focused { commitEventTitle() }
+                    }
+            }
+
+            Text("登録先を選ぶと、休みの日を追加・変更・削除したときに、そのカレンダーへ1日ごとの終日予定として反映します。すでに登録済みの休みはまとめて入れません。")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(12)
+        .background(Color.secondary.opacity(0.08),
+                    in: RoundedRectangle(cornerRadius: 10))
     }
 
     private func save() {
         guard hasSelection, !overlapsExisting else { return }
+        commitEventTitle()
         let saved = draft
+        let oldPeriod = periods.first { $0.id == saved.id }
         if let index = periods.firstIndex(where: { $0.id == saved.id }) {
             periods[index] = saved
         } else {
@@ -173,6 +273,7 @@ struct DayPeriodManagementView: View {
         periods.sort { $0.startDayKey < $1.startDayKey }
         onChange()
         resetToNew()
+        syncCalendar(oldPeriod: oldPeriod, newPeriod: saved)
     }
 
     var body: some View {
@@ -184,6 +285,8 @@ struct DayPeriodManagementView: View {
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                         .frame(maxWidth: .infinity, alignment: .leading)
+
+                    holidayCalendarSection
 
                     Picker("種類", selection: $kind) {
                         ForEach(DayKind.allCases) { kind in
@@ -344,18 +447,52 @@ struct DayPeriodManagementView: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("閉じる") { dismiss() }
+                    Button("閉じる") {
+                        commitEventTitle()
+                        dismiss()
+                    }
                 }
+            }
+            .onDisappear { commitEventTitle() }
+            .onAppear {
+                eventTitleDraft = HolidayCalendarSettings.eventTitle
+                destinationStatus = HolidayCalendarService.shared
+                    .destinationStatus()
+            }
+            .sheet(isPresented: $showingCalendarPicker) {
+                HolidayCalendarPickerView(
+                    selectedID: HolidayCalendarSettings.destinationID
+                ) { choice in
+                    if let choice {
+                        HolidayCalendarSettings.setDestination(
+                            id: choice.id, name: choice.title)
+                    } else {
+                        HolidayCalendarSettings.clearDestination()
+                    }
+                    destinationStatus = HolidayCalendarService.shared
+                        .destinationStatus()
+                }
+            }
+            .holidayCalendarPermissionAlert(
+                isPresented: $showingCalendarPermission)
+            .alert("カレンダーへ反映できませんでした",
+                   isPresented: Binding(
+                    get: { calendarFailure != nil },
+                    set: { if !$0 { calendarFailure = nil } })) {
+                Button("閉じる", role: .cancel) {}
+            } message: {
+                Text(calendarFailure ?? "")
             }
             .confirmationDialog("この期間を削除しますか？",
                                 isPresented: $showingDeleteConfirm,
                                 titleVisibility: .visible) {
                 Button("削除", role: .destructive) {
-                    if let editingID {
-                        periods.removeAll { $0.id == editingID }
-                        onChange()
+                    if let period = periods.first(
+                        where: { $0.id == editingID }) {
+                        deletePeriod(period)
+                    } else {
+                        resetToNew()
                     }
-                    resetToNew()
                 }
                 Button("キャンセル", role: .cancel) {}
             }

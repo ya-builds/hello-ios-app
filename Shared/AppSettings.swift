@@ -27,6 +27,8 @@ enum AppSettingID: String, CaseIterable {
     case badgeDaySelectionsByTag, badgeCountMode
     case siteSettingsSort, swipeSwapped, hideEmptyTags
     case dayBoundaryMinutes, dayPeriods
+    case holidayCalendarEventTitle, holidayCalendarID
+    case holidayCalendarName
     // Permissions / share sheet / Face ID lock
     case linkTaskAddAllowed, linkTaskAddConfirmation
     case shortcutTaskAddAllowed, shortcutTaskAddConfirmation
@@ -424,7 +426,20 @@ enum AppSettings {
         .init(id: .dayPeriods, label: "通常の日／休みの日期間",
               defaultsKey: nil, defaultValue: nil,
               backup: .included, reset: .owner,
-              note: "中心データ（SQLite）。DayPeriodStoreが正")
+              note: "中心データ（SQLite）。DayPeriodStoreが正"),
+        .init(id: .holidayCalendarEventTitle, label: "休暇の予定名",
+              defaultsKey: "pocketLink.holidayCalendar.eventTitle",
+              defaultValue: .string("休暇"), backup: .included,
+              note: "空は初期値に戻る。既存の予定名は変えない"),
+        .init(id: .holidayCalendarID, label: "休暇の登録先カレンダー",
+              defaultsKey: "pocketLink.holidayCalendar.calendarID",
+              defaultValue: .string(""), backup: .notIncluded,
+              note: "端末内だけ。空は未選択"),
+        .init(id: .holidayCalendarName,
+              label: "休暇の登録先カレンダー名",
+              defaultsKey: "pocketLink.holidayCalendar.calendarName",
+              defaultValue: .string(""), backup: .included,
+              note: "名前だけバックアップ。リストアで選び直す")
 
     ]
 

@@ -1510,13 +1510,22 @@ struct BehaviorBackup: Codable {
     /// is still read. Missing in both places keeps the
     /// current value on restore.
     var dayBoundaryMinutes: Int? = nil
+    /// 休みの日のカレンダー登録: the event title and the
+    /// destination calendar's name travel in the backup.
+    /// The calendar identifier never does; the destination
+    /// is chosen again on the restore screen. Optional so
+    /// older backups still decode; missing means the
+    /// initial title and no destination.
+    var holidayCalendarEventTitle: String? = nil
+    var holidayCalendarName: String? = nil
 
     enum CodingKeys: String, CodingKey {
         case siteSettingsSort, watchScope, watchIncludeOptional,
              moveDoneToBottom, hideDoneToday, doneDisplayMode,
              wifiPrefetch, futureRepeatPreviewEnabled,
              futureRepeatPreviewDays, pomodoro, health, weather,
-             timeouts, dayBoundaryMinutes
+             timeouts, dayBoundaryMinutes,
+             holidayCalendarEventTitle, holidayCalendarName
     }
 }
 
@@ -2057,6 +2066,12 @@ extension BehaviorBackup {
             forKey: .dayBoundaryMinutes,
             label: AppSettings.label(.dayBoundaryMinutes),
             range: 0...1439)
+        holidayCalendarEventTitle = container.tolerantOptional(
+            String.self, forKey: .holidayCalendarEventTitle,
+            label: AppSettings.label(.holidayCalendarEventTitle))
+        holidayCalendarName = container.tolerantOptional(
+            String.self, forKey: .holidayCalendarName,
+            label: AppSettings.label(.holidayCalendarName))
     }
 }
 
@@ -2569,6 +2584,12 @@ struct ImportOptions {
     var taskAddPermissions: Bool = false
     /// Face ID lock settings are imported only when checked here.
     var appLock: Bool = false
+    /// Destination calendar chosen on the restore screen for
+    /// 休みの日のカレンダー登録. Nil (not chosen) restores
+    /// with no destination; the backup carries only the
+    /// calendar name, never its identifier.
+    var holidayCalendarID: String? = nil
+    var holidayCalendarName: String? = nil
 }
 
 struct PendingBackup: Identifiable {
@@ -2787,10 +2808,15 @@ extension PendingBackup {
                 if behavior.timeouts == nil {
                     computed.append(AppSettings.label(.timeoutSettings))
                 }
+                if behavior.holidayCalendarEventTitle == nil {
+                    computed.append(AppSettings.label(
+                        .holidayCalendarEventTitle))
+                }
             } else {
                 computed.append(contentsOf: [
                     "動作設定", "ポモドーロ設定", "ヘルスケア設定",
-                    "天気タスク設定", "タイムアウト設定"
+                    "天気タスク設定", "タイムアウト設定",
+                    AppSettings.label(.holidayCalendarEventTitle)
                 ])
             }
             if settings.globalPageZoom == nil {
@@ -3094,7 +3120,9 @@ extension PendingBackup {
                 AppSettings.label(.pomodoroSettings),
                 AppSettings.label(.healthSteps),
                 AppSettings.label(.weatherTasks),
-                AppSettings.label(.timeoutSettings)
+                AppSettings.label(.timeoutSettings),
+                AppSettings.label(.holidayCalendarEventTitle),
+                AppSettings.label(.holidayCalendarName)
             ]
             if appearanceLabels.contains(label) {
                 return options.appearanceAndBehavior
@@ -8117,7 +8145,7 @@ struct ContentView: View {
             }
         }
     } message: {
-        Text("次の設定が初期値に戻ります。表示・動作（表示形式、最初に表示するタグ、取得条件、並び替え、起動時、アプリの文字サイズ、サイトの文字サイズ、標準のバッジ対象と対象の日、通常の日／休みの日期間、スワイプ左右を入れ替え、済み・やらないの表示、自動更新・保存、繰り返しの作成予定を表示、サイト設定の並び替えと絞り込み）、キャラクター・テーマ色・テーマ選択と特別背景・背景画像（写真も削除されます）・アプリアイコン、ウィジェット／Live Activity／Dynamic Island（ウィジェットの文字サイズ・色を含む新しいウィジェットの初期値、背景写真も削除されます）、Apple Watch、ポモドーロ、ヘルスケア、天気タスク、未完了通知ルール、日替わり処理で昨日分の通知を消す設定、リマインダー、署名通知とバックアップ通知、自動バックアップ（保存先・世代・曜日、保存ページを含める頻度・回数、Cookieを含めるかどうか、バックアップ後に自動お掃除）と同期コピー先、タイムアウト、タグ色・タグバー非表示・タグ表示順、日替わり時刻、小説モードの文字サイズと小説ドメイン設定を含む小説モード設定、タスク追加許可、共有シート追加の確認画面、Face IDロック。\n消えないもの: 登録サイト、タスク、済み記録・スタンプ、ポイント・解放、各サイトの記録（保存ページや小説の続き位置も消えません）、長押しで個別に変えたウィジェット設定（初期化とバックアップの対象外です）。")
+        Text("次の設定が初期値に戻ります。表示・動作（表示形式、最初に表示するタグ、取得条件、並び替え、起動時、アプリの文字サイズ、サイトの文字サイズ、標準のバッジ対象と対象の日、通常の日／休みの日期間、休暇の予定名と登録先カレンダー（カレンダー側に入れた予定は消えません）、スワイプ左右を入れ替え、済み・やらないの表示、自動更新・保存、繰り返しの作成予定を表示、サイト設定の並び替えと絞り込み）、キャラクター・テーマ色・テーマ選択と特別背景・背景画像（写真も削除されます）・アプリアイコン、ウィジェット／Live Activity／Dynamic Island（ウィジェットの文字サイズ・色を含む新しいウィジェットの初期値、背景写真も削除されます）、Apple Watch、ポモドーロ、ヘルスケア、天気タスク、未完了通知ルール、日替わり処理で昨日分の通知を消す設定、リマインダー、署名通知とバックアップ通知、自動バックアップ（保存先・世代・曜日、保存ページを含める頻度・回数、Cookieを含めるかどうか、バックアップ後に自動お掃除）と同期コピー先、タイムアウト、タグ色・タグバー非表示・タグ表示順、日替わり時刻、小説モードの文字サイズと小説ドメイン設定を含む小説モード設定、タスク追加許可、共有シート追加の確認画面、Face IDロック。\n消えないもの: 登録サイト、タスク、済み記録・スタンプ、ポイント・解放、各サイトの記録（保存ページや小説の続き位置も消えません）、長押しで個別に変えたウィジェット設定（初期化とバックアップの対象外です）。")
     }
     .onAppear {
         lastDiagnosticText = PageDiagnostic.text
@@ -10097,6 +10125,14 @@ struct ContentView: View {
         badgeDaySelectionsByTagRaw = AppSettings.resetString(.badgeDaySelectionsByTag)
         dayPeriods = []
         DayPeriodStore.save(dayPeriods)
+        // 休みの日のカレンダー登録 returns to the initial
+        // title and no destination. Events already in the
+        // calendar are left as they are.
+        AppSettings.set(
+            .string(AppSettings.resetString(
+                .holidayCalendarEventTitle)),
+            for: .holidayCalendarEventTitle)
+        HolidayCalendarSettings.clearDestination()
         badgeCountModeRaw = AppSettings.resetString(.badgeCountMode)
         siteSettingsSortRaw = AppSettings.resetString(.siteSettingsSort)
         siteTimingFilterRaw = "all"
@@ -11728,6 +11764,20 @@ struct ContentView: View {
                 weatherTasks.importState(behavior.weather)
                 // Missing in an older backup means initial values.
                 TimeoutSettingsStore.save(behavior.timeouts ?? TimeoutSettings())
+                AppSettings.set(
+                    .string(HolidayCalendarSettings.normalizedTitle(
+                        behavior.holidayCalendarEventTitle ?? "")),
+                    for: .holidayCalendarEventTitle)
+                // The backup carries only the calendar name:
+                // the destination is whatever was chosen on
+                // the restore screen, or unselected.
+                if let calendarID = options.holidayCalendarID,
+                   let calendarName = options.holidayCalendarName {
+                    HolidayCalendarSettings.setDestination(
+                        id: calendarID, name: calendarName)
+                } else {
+                    HolidayCalendarSettings.clearDestination()
+                }
             } else {
                 // No behaviour settings in the file: every
                 // behaviour item returns to its initial value.
@@ -11751,6 +11801,11 @@ struct ContentView: View {
                 healthSteps.importState(nil)
                 weatherTasks.importState(nil)
                 TimeoutSettingsStore.reset()
+                AppSettings.set(
+                    .string(AppSettings.resetString(
+                        .holidayCalendarEventTitle)),
+                    for: .holidayCalendarEventTitle)
+                HolidayCalendarSettings.clearDestination()
             }
             if initialCategory != "すべて", initialCategory != "なし",
                !deletedTagNames.contains(initialCategory) {
@@ -13161,6 +13216,15 @@ struct ImportBackupView: View {
     let preview: ImportPreview
     let onApply: (ImportOptions) -> Void
     @State private var options = ImportOptions()
+    @State private var showingHolidayCalendarPicker = false
+    @State private var showingHolidayCalendarPermission = false
+
+    /// Destination calendar name written in the backup, when
+    /// the file carries one. The identifier never travels,
+    /// so the destination is chosen again here.
+    private var backupHolidayCalendarName: String {
+        backup.settings?.behavior?.holidayCalendarName ?? ""
+    }
 
     private var hasLinksOrTags: Bool {
         // 保存待ち follows the links choice, so its
@@ -13270,6 +13334,39 @@ struct ImportBackupView: View {
                             Text(text).font(.caption).foregroundStyle(.secondary)
                         }
                         Toggle("適用する", isOn: $options.appearanceAndBehavior)
+                        if options.appearanceAndBehavior,
+                           !backupHolidayCalendarName.isEmpty {
+                            Button {
+                                Task {
+                                    if await HolidayCalendarService
+                                        .shared.requestFullAccess() {
+                                        showingHolidayCalendarPicker = true
+                                    } else {
+                                        showingHolidayCalendarPermission = true
+                                    }
+                                }
+                            } label: {
+                                HStack(spacing: 8) {
+                                    Text("休暇の登録先カレンダー")
+                                        .foregroundStyle(.primary)
+                                    Spacer(minLength: 8)
+                                    Text(options.holidayCalendarName
+                                         ?? "未選択")
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                    Image(systemName: "chevron.right")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            Text("バックアップでは登録先は「\(backupHolidayCalendarName)」でした。同じ名前のカレンダーを候補として出します。選ばなければ未選択になります。")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false,
+                                           vertical: true)
+                        }
                         issueTexts
                     }
                 }
@@ -13298,6 +13395,17 @@ struct ImportBackupView: View {
                     }
                 }
             }
+            .sheet(isPresented: $showingHolidayCalendarPicker) {
+                HolidayCalendarPickerView(
+                    hintName: backupHolidayCalendarName,
+                    selectedID: options.holidayCalendarID ?? ""
+                ) { choice in
+                    options.holidayCalendarID = choice?.id
+                    options.holidayCalendarName = choice?.title
+                }
+            }
+            .holidayCalendarPermissionAlert(
+                isPresented: $showingHolidayCalendarPermission)
         }
     }
 
@@ -13390,6 +13498,7 @@ extension URL: @retroactive Identifiable { public var id: String { absoluteStrin
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("7.55", ["休みの日を選んだカレンダーへ登録できるようにしました。"]),
         ("7.54", ["保存ページが目録だけ残る問題の診断と、保存成功の確認を見直しました。"]),
         ("7.53", ["ウィジェットの日替わり表示と操作を見直し、小物・マフラーと文字サイズ・色の設定を見本とそろえました。"]),
         ("7.52", ["設定→データに保存内容の内訳を追加し、保存ページをサイト別・話ページ単位で確認できるようにしました。"]),

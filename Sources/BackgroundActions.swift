@@ -2765,7 +2765,15 @@ enum CombinedBackupBuilder {
                 health: healthSteps.exportState(),
                 weather: weatherTasks.exportState(),
                 timeouts: TimeoutSettingsStore.load(),
-                dayBoundaryMinutes: taskStore.dayBoundaryMinutes
+                dayBoundaryMinutes: taskStore.dayBoundaryMinutes,
+                holidayCalendarEventTitle:
+                    HolidayCalendarSettings.eventTitle,
+                // Name only; the calendar identifier stays
+                // on this device.
+                holidayCalendarName:
+                    HolidayCalendarSettings.destinationID.isEmpty
+                    ? nil
+                    : HolidayCalendarSettings.destinationName
             ),
             tasks: taskBackup,
             notifications: NotificationBackup(
