@@ -20,7 +20,7 @@
       "version": "7.57",
       "buildVersion": "257",
       "versionDate": "2026-12-27T23:54:57Z",
-      "versionDescription": "毎日ちょっとずつ 7.57",
+      "versionDescription": "休みの日のカレンダー登録と、当日の区分変更時のタスク反映を直しました。",
       "downloadURL": "https://github.com/ya-builds/hello-ios-app/releases/download/v7.57/HelloApp.ipa",
       "size": 12965810,
       "versions": [
@@ -28,7 +28,7 @@
           "version": "7.57",
           "buildVersion": "257",
           "date": "2026-12-27T23:54:57Z",
-          "localizedDescription": "毎日ちょっとずつ 7.57",
+          "localizedDescription": "休みの日のカレンダー登録と、当日の区分変更時のタスク反映を直しました。",
           "downloadURL": "https://github.com/ya-builds/hello-ios-app/releases/download/v7.57/HelloApp.ipa",
           "size": 12965810,
           "sha256": "44218114b5a53fd230f43609eff6ce17fd0d78c4ee55271901e908f1fe4c4a69",
