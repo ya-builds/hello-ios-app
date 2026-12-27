@@ -319,6 +319,9 @@ enum SavedPageStorageBridge {
           } catch (e) {}
           var deletedKeys = [];
           var timer = null;
+          // True while a captured write has not been posted
+          // yet (the initial seeded-state capture included).
+          var dirty = false;
           function snapshot() {
             var entries = {};
             try {
@@ -338,14 +341,20 @@ enum SavedPageStorageBridge {
                 entries: snapshot(),
                 deletedKeys: deletedKeys
               });
+              dirty = false;
             } catch (e) {}
             deletedKeys = [];
           }
           function schedule() {
+            dirty = true;
             if (timer !== null) clearTimeout(timer);
             timer = setTimeout(post, 250);
           }
-          window.__savedPageStorageSnapshot = function() {
+          window.__savedPageStorageSnapshot = function(onlyIfChanged) {
+            // Backgrounding asks only for unposted changes;
+            // the visibilitychange/pagehide post above still
+            // sends the full state as the safety net.
+            if (onlyIfChanged && !dirty) return null;
             return JSON.stringify({
               origin: location.origin,
               seedVersion: seedVersion,

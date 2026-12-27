@@ -725,19 +725,42 @@ enum PhoneWidgetStore {
         return try? JSONDecoder().decode(PhoneWidgetSnapshot.self, from: data)
     }
 
-    static func saveSnapshot(_ snapshot: PhoneWidgetSnapshot) {
+    /// Saves the snapshot unless its content (apart from
+    /// `generatedAt`) is already the stored one. Returns
+    /// whether anything the widget shows changed, so the
+    /// caller only asks WidgetKit to reload then. The
+    /// time-based pruning of optimistic widget state still
+    /// runs either way, judged by the new `generatedAt`.
+    @discardableResult
+    static func saveSnapshot(_ snapshot: PhoneWidgetSnapshot) -> Bool {
         // Never let an older snapshot overwrite a newer one.
-        if let existing = loadSnapshot(),
+        let existing = loadSnapshot()
+        if let existing,
            existing.generatedAt > snapshot.generatedAt {
-            return
+            return false
         }
-        if let data = try? JSONEncoder().encode(snapshot) {
+        var comparable = snapshot
+        comparable.generatedAt = existing?.generatedAt
+            ?? snapshot.generatedAt
+        let contentChanged = existing == nil
+            || comparable != existing
+        if contentChanged,
+           let data = try? JSONEncoder().encode(snapshot) {
             defaults?.set(data, forKey: snapshotKey)
         }
+        let actedBefore = loadActedEntries()
+        let startedBefore = loadStartedEntries()
+        let restoredBefore = loadRestoredEntries()
         pruneActedEntries(for: snapshot)
         pruneStartedEntries(for: snapshot)
         pruneRestoredEntries(for: snapshot)
-        defaults?.synchronize()
+        let prunedChanged = actedBefore != loadActedEntries()
+            || startedBefore != loadStartedEntries()
+            || restoredBefore != loadRestoredEntries()
+        if contentChanged || prunedChanged {
+            defaults?.synchronize()
+        }
+        return contentChanged || prunedChanged
     }
 
     /// Today's finished count and target total for the
@@ -1102,6 +1125,12 @@ enum SurfacePhotoStore {
               let data = try? JSONEncoder().encode(settings.normalized) else {
             return false
         }
+        // Already shared as-is: no rewrite, no synchronize.
+        // (A missing or different value still writes, which
+        // is the retry when sharing was unavailable before.)
+        if loadSettings(kind) == settings.normalized {
+            return true
+        }
         defaults.set(data, forKey: kind.settingsKey)
         defaults.synchronize()
         return true
@@ -1119,6 +1148,7 @@ enum SurfacePhotoStore {
     @discardableResult
     static func saveImageData(_ data: Data?, for kind: SurfacePhotoKind) -> Bool {
         guard let url = fileURL(kind) else { return false }
+        if loadImageData(kind) == data { return true }
         do {
             if let data {
                 try data.write(to: url, options: .atomic)
@@ -1154,6 +1184,7 @@ enum DailyNoteWidgetPhotoStore {
     @discardableResult
     static func saveImageData(_ data: Data?) -> Bool {
         guard let url = fileURL else { return false }
+        if loadImageData() == data { return true }
         do {
             if let data {
                 try data.write(to: url, options: .atomic)

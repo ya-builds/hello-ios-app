@@ -421,10 +421,8 @@ extension DayRecord {
 /// in the background carries the same records as one made by hand.
 enum DayRecordRefresher {
     static func dayKey(forLogicalDay logicalDay: Date) -> String {
-        let formatter = DateFormatter()
-        formatter.dateFormat = "yyyy-MM-dd"
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        return formatter.string(from: Calendar.current.startOfDay(for: logicalDay))
+        DayTypeCalendar.dayKey(
+            for: Calendar.current.startOfDay(for: logicalDay))
     }
 
     static func refreshed(
@@ -507,13 +505,12 @@ extension NovelStore {
     /// Skipped while the novel unit is protected (the
     /// in-memory copy is then the only writable one, and the
     /// database copy must not be touched) and when the
-    /// database cannot be read as a whole, so an unreadable
+    /// novel tables cannot be read, so an unreadable
     /// database is never "synced" as empty. The reload
-    /// itself is `NovelStore.reloadFromDatabase()`.
+    /// itself is `NovelStore.reloadFromDatabase()`, which
+    /// reads only the novel tables.
     func resyncFromDatabaseIfReadable() {
-        guard !StartupGuard.isProtected("novel"),
-              CoreDatabase.currentSnapshot() != nil
-        else { return }
+        guard !StartupGuard.isProtected("novel") else { return }
         reloadFromDatabase()
     }
 }
@@ -2777,6 +2774,11 @@ struct ContentView: View {
     @State private var showingBearName = false
     @State private var showingSettings = false
     @State private var settingsTab = 0
+    /// Settings tabs built so far in this sheet presentation.
+    /// Unvisited tabs are placeholders, so opening settings
+    /// does not build all five forms; a visited tab stays
+    /// built, keeping its state while switching.
+    @State private var visitedSettingsTabs: Set<Int> = []
     /// When the signing shortcut was run from settings, so the settings
     /// sheet can be brought back after returning from the Shortcuts app
     /// (including when this app was relaunched meanwhile).
@@ -3384,8 +3386,11 @@ struct ContentView: View {
                     store.reloadFromDefaults()
                     _ = store.finalizeExpiredSiteDeletions()
                     reminderStore.reloadFromDefaults()
-                    taskStore.reloadFromDefaults()
-                    generateTaskOccurrences()
+                    // Reload already generates once; a second
+                    // generation here only repeated the scan.
+                    if taskStore.reloadFromDefaults() {
+                        PomodoroStore.perform(action: "end")
+                    }
                     listNow = Date()
                     lastLogicalDay = DayBoundary.logicalDay(for: Date())
                     updateBadge()
@@ -4639,10 +4644,40 @@ struct ContentView: View {
         let boundary = DayBoundary(minutes: taskStore.dayBoundaryMinutes)
         let logicalToday = boundary.logicalDate(for: Date())
         let calendar = Calendar.current
+        // Judged once for all eight days instead of per day:
+        // visible cards, today's counts, badge selections,
+        // existing scheduled occurrences and pending repeats.
+        let pendingCards = taskStore.visibleCards().filter(\.isPending)
+        let enrichEntries = taskStore.widgetEntryEnricher()
+        let formatCounts = todayFormatCounts
+        let badgeSelections = badgeDaySelectionsByTag
+        var existingByDefinitionDay: [String: TaskOccurrence] = [:]
+        for occurrence in taskStore.occurrences
+        where !occurrence.manuallyCreated {
+            let key = occurrence.definitionID.uuidString + "|"
+                + String(calendar.startOfDay(
+                    for: occurrence.scheduledDay)
+                    .timeIntervalSince1970)
+            if existingByDefinitionDay[key] == nil {
+                existingByDefinitionDay[key] = occurrence
+            }
+        }
+        let definitionsByID = Dictionary(
+            (taskStore.definitions + taskStore.deletedDefinitions)
+                .map { ($0.id, $0) },
+            uniquingKeysWith: { first, _ in first })
+        let pendingRepeatOriginIDs = Set(
+            taskStore.occurrences
+                .filter { $0.status == .pending }
+                .compactMap {
+                    definitionsByID[$0.definitionID]?.repeatOriginID
+                })
         var days: [PhoneWidgetDay] = []
         for offset in 0...7 {
             guard let logicalDay = calendar.date(byAdding: .day, value: offset, to: logicalToday) else { continue }
-            let badgeTags = badgeTags(on: logicalDay)
+            let badgeTags = Set(badgeSelections.filter {
+                $0.value.matches(logicalDay, overrides: dayPeriods)
+            }.keys)
             func inScope(_ item: LinkItem) -> Bool {
                 badgeTags.contains("すべて")
                     || (badgeTags.contains("なし") && item.tagNames.isEmpty)
@@ -4653,7 +4688,7 @@ struct ContentView: View {
 
             // Tasks first, matching the iPhone list.
             if offset == 0 {
-                for card in taskStore.visibleCards().filter(\.isPending) {
+                for card in pendingCards {
                     entries.append(PhoneWidgetEntry(
                         id: "task-\(card.id.uuidString)", kind: "task",
                         title: card.effective.text, memo: card.effective.memo,
@@ -4667,8 +4702,7 @@ struct ContentView: View {
             } else {
                 // Unfinished occurrences carry over to future days,
                 // except auto-expire tasks past their deadline.
-                for card in taskStore.visibleCards().filter({ card in
-                    guard card.isPending else { return false }
+                for card in pendingCards.filter({ card in
                     if card.effective.autoExpires,
                        let deadline = card.effective.deadlineDate(
                            effectiveDay: card.occurrence.effectiveDay,
@@ -4693,10 +4727,11 @@ struct ContentView: View {
                 // definition, so one left behind by a deleted
                 // definition (frozen at deletion) still appears
                 // on its future day instead of dropping out.
+                var entryIDs = Set(entries.map(\.id))
                 for occurrence in taskStore.occurrences
                 where occurrence.status == .pending
                     && occurrence.effectiveDay == logicalDay
-                    && !entries.contains(where: { $0.id == "task-\(occurrence.id.uuidString)" }) {
+                    && !entryIDs.contains("task-\(occurrence.id.uuidString)") {
                     guard let definition = taskStore
                         .displayDefinition(for: occurrence)
                     else { continue }
@@ -4711,6 +4746,7 @@ struct ContentView: View {
                         startedAt: occurrence.startedAt,
                         estimateMinutes: effective.estimateMinutes,
                         startTimeText: effective.hasStartTime ? effective.timeText : nil))
+                    entryIDs.insert("task-\(occurrence.id.uuidString)")
                 }
                 // Scheduled repeat occurrences only: a one-off
                 // task and a manually created occurrence are
@@ -4721,17 +4757,17 @@ struct ContentView: View {
                 // manual occurrence blocks the scheduled one).
                 for definition in taskStore.definitions where definition.generatesOccurrences
                     && definition.repeatKind != .once
-                    && TaskStore.isScheduled(definition, on: logicalDay) {
-                    let existing = taskStore.occurrences.first {
-                        $0.definitionID == definition.id
-                            && !$0.manuallyCreated
-                            && calendar.startOfDay(for: $0.scheduledDay) == logicalDay
-                    }
+                    && TaskStore.isScheduled(
+                        definition.repeatSchedule, on: logicalDay,
+                        overrides: dayPeriods) {
+                    let existing = existingByDefinitionDay[
+                        definition.id.uuidString + "|"
+                            + String(logicalDay.timeIntervalSince1970)]
                     if let existing {
                         guard existing.status == .pending,
-                              !entries.contains(where: {
-                                  $0.id == "task-\(existing.id.uuidString)"
-                              }) else { continue }
+                              !entryIDs.contains(
+                                  "task-\(existing.id.uuidString)")
+                        else { continue }
                         // The assumed-future pass below follows
                         // the current definition only; a real
                         // occurrence already here is shown with
@@ -4754,7 +4790,7 @@ struct ContentView: View {
                               }) {
                         continue
                     } else if definition.skipsNextIfPendingExists,
-                              taskStore.hasPendingOccurrence(forRepeatOriginID: definition.id) {
+                              pendingRepeatOriginIDs.contains(definition.id) {
                         // A pending occurrence remains, so this scheduled
                         // day will be skipped instead of created.
                         continue
@@ -4794,11 +4830,10 @@ struct ContentView: View {
             days.append(PhoneWidgetDay(
                 logicalDay: logicalDay,
                 validFrom: boundary.actualStart(ofLogicalDay: logicalDay),
-                entries: taskStore.enrichWidgetEntries(
-                    entries, logicalDay: logicalDay, boundary: boundary),
-                doneCount: offset == 0 ? todayFormatCounts.done : nil,
+                entries: enrichEntries(entries, logicalDay, boundary),
+                doneCount: offset == 0 ? formatCounts.done : nil,
                 targetCount: offset == 0
-                    ? todayFormatCounts.target : nil))
+                    ? formatCounts.target : nil))
         }
         return PhoneWidgetSnapshot(
             generatedAt: Date(),
@@ -5030,14 +5065,18 @@ struct ContentView: View {
     /// and once per day for finishing all of today's targets.
     private func reconcilePoints() {
         let activatedAt = rewardPoints.activatedAt
+        var awards: [(key: String, points: Int)] = []
         for item in store.items {
             guard let doneAt = item.doneAt, doneAt >= activatedAt else { continue }
-            rewardPoints.award(key: "\(Self.dayKey(for: doneAt))|site-\(item.id.uuidString)|done",
-                               points: 1)
+            awards.append((
+                key: "\(Self.dayKey(for: doneAt))|site-\(item.id.uuidString)|done",
+                points: 1))
         }
         for occurrence in taskStore.occurrences where occurrence.status == .completed {
             guard let completedAt = occurrence.completedAt, completedAt >= activatedAt else { continue }
-            rewardPoints.award(key: "task-\(occurrence.id.uuidString)|done", points: 1)
+            awards.append((
+                key: "task-\(occurrence.id.uuidString)|done",
+                points: 1))
         }
         if isAllBadgeTargetsDone {
             // Only when at least one of today's targets was finished
@@ -5049,9 +5088,12 @@ struct ContentView: View {
                 ($0.occurrence.completedAt ?? .distantPast) >= activatedAt
             }
             if finishedAfterActivation {
-                rewardPoints.award(key: "\(Self.dayKey(for: Date()))|allDone", points: 2)
+                awards.append((
+                    key: "\(Self.dayKey(for: Date()))|allDone",
+                    points: 2))
             }
         }
+        rewardPoints.awardAll(awards)
     }
 
     private func openWidgetURL(_ url: URL) {
@@ -6677,29 +6719,71 @@ struct ContentView: View {
     private var settingsTabs: some View {
         NavigationStack {
             TabView(selection: $settingsTab) {
-                displaySettingsForm
+                Group {
+                    if visitedSettingsTabs.contains(0)
+                        || settingsTab == 0 {
+                        displaySettingsForm
+                    } else {
+                        Color.clear
+                    }
+                }
                 .tabItem { Label("表示", systemImage: "rectangle.grid.1x2") }
                 .tag(0)
 
-                behaviorSettingsForm
+                Group {
+                    if visitedSettingsTabs.contains(1)
+                        || settingsTab == 1 {
+                        behaviorSettingsForm
+                    } else {
+                        Color.clear
+                    }
+                }
                 .tabItem { Label("動作", systemImage: "slider.horizontal.3") }
                 .tag(1)
 
-                tagSettingsForm
+                Group {
+                    if visitedSettingsTabs.contains(2)
+                        || settingsTab == 2 {
+                        tagSettingsForm
+                    } else {
+                        Color.clear
+                    }
+                }
                 .tabItem { Label("タグ", systemImage: "tag") }
                 .tag(2)
 
-                siteSettingsForm
+                Group {
+                    if visitedSettingsTabs.contains(3)
+                        || settingsTab == 3 {
+                        siteSettingsForm
+                    } else {
+                        Color.clear
+                    }
+                }
                 .tabItem { Label("サイト", systemImage: "globe") }
                 .tag(3)
 
-                dataSettingsForm
+                Group {
+                    if visitedSettingsTabs.contains(4)
+                        || settingsTab == 4 {
+                        dataSettingsForm
+                    } else {
+                        Color.clear
+                    }
+                }
                 .tabItem { Label("データ", systemImage: "externaldrive") }
                 .tag(4)
             }
             .navigationTitle(settingsTabTitle)
             .navigationBarTitleDisplayMode(.inline)
+            .onChange(of: settingsTab) { _, newTab in
+                visitedSettingsTabs.insert(newTab)
+            }
+            .onDisappear {
+                visitedSettingsTabs = []
+            }
             .onAppear {
+                visitedSettingsTabs.insert(settingsTab)
                 expandedBehaviorSection = pendingHealthSettingsExpansion
                     ? "health" : pendingBehaviorSettingsExpansion
                 pendingHealthSettingsExpansion = false
@@ -8997,6 +9081,9 @@ struct ContentView: View {
     }
 
     private func checkHealthSteps() {
+        // Off means no check and nothing new to share; the
+        // foreground refresh already publishes the surfaces.
+        guard healthSteps.state.enabled else { return }
         Task {
             let messages = await healthSteps.check(
                 points: rewardPoints,
@@ -10249,16 +10336,21 @@ struct ContentView: View {
         badgeTags(on: DayBoundary.logicalDate(for: Date()))
     }
 
-    private func isInTodayBadgeScope(_ item: LinkItem) -> Bool {
-        let tags = todayBadgeTags
-        return tags.contains("すべて")
+    /// `tags` is passed in so a whole-list judgement decodes
+    /// the badge settings once, not once per site.
+    private func isInTodayBadgeScope(
+        _ item: LinkItem, tags: Set<String>
+    ) -> Bool {
+        tags.contains("すべて")
             || (tags.contains("なし") && item.tagNames.isEmpty)
             || !tags.isDisjoint(with: Set(item.tagNames))
     }
 
     private var badgeTargetItems: [LinkItem] {
-        store.items.filter { item in
-            item.isArchived != true && !item.isOptionalSite && isInTodayBadgeScope(item)
+        let tags = todayBadgeTags
+        return store.items.filter { item in
+            item.isArchived != true && !item.isOptionalSite
+                && isInTodayBadgeScope(item, tags: tags)
         }
     }
 
@@ -10272,8 +10364,10 @@ struct ContentView: View {
     }
 
     private var optionalTargetItems: [LinkItem] {
-        store.items.filter { item in
-            item.isArchived != true && item.isOptionalSite && isInTodayBadgeScope(item)
+        let tags = todayBadgeTags
+        return store.items.filter { item in
+            item.isArchived != true && item.isOptionalSite
+                && isInTodayBadgeScope(item, tags: tags)
         }
     }
 
@@ -10307,10 +10401,7 @@ struct ContentView: View {
     /// Unlike `dayKey(for:)`, the day boundary is not applied
     /// again, so picking a day always edits that day's record.
     private static func dayKey(forLogicalDay logicalDay: Date) -> String {
-        let formatter = DateFormatter()
-        formatter.dateFormat = "yyyy-MM-dd"
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        return formatter.string(from: Calendar.current.startOfDay(for: logicalDay))
+        DayRecordRefresher.dayKey(forLogicalDay: logicalDay)
     }
 
     private func persistDayRecords() {
@@ -10489,23 +10580,21 @@ struct ContentView: View {
     }
 
     private func updateBadge() {
-        let siteCount = badgeCountModeRaw == "none" ? 0 : badgeTargetItems.filter { item in
-            guard !item.isDoneToday && !item.isSkippedToday else { return false }
-            if badgeCountModeRaw == "incomplete" { return true }
-            return !(item.lastOpenedAt.map { DayBoundary.isSameLogicalDay($0, Date()) } ?? false)
-        }.count
-        let taskCount = badgeCountModeRaw == "none" ? 0 : badgeTargetTaskCards.filter(\.isPending).count
-        let count = siteCount + taskCount
+        // Judge the targets once; the count and the entry
+        // list are the same judgement.
+        let countedSites = badgeCountModeRaw == "none" ? []
+            : badgeTargetItems.filter { item in
+                guard !item.isDoneToday && !item.isSkippedToday else { return false }
+                if badgeCountModeRaw == "incomplete" { return true }
+                return !(item.lastOpenedAt.map { DayBoundary.isSameLogicalDay($0, Date()) } ?? false)
+            }
+        let countedTasks = badgeCountModeRaw == "none" ? []
+            : badgeTargetTaskCards.filter(\.isPending)
+        let count = countedSites.count + countedTasks.count
         SurfaceActionReconciler.recordBadge(
             count: count,
-            entryIDs: badgeCountModeRaw == "none" ? []
-                : badgeTargetItems.filter { item in
-                    guard !item.isDoneToday && !item.isSkippedToday else { return false }
-                    if badgeCountModeRaw == "incomplete" { return true }
-                    return !(item.lastOpenedAt.map { DayBoundary.isSameLogicalDay($0, Date()) } ?? false)
-                }.map { "site-\($0.id.uuidString)" }
-                + badgeTargetTaskCards.filter(\.isPending)
-                    .map { "task-\($0.id.uuidString)" }
+            entryIDs: countedSites.map { "site-\($0.id.uuidString)" }
+                + countedTasks.map { "task-\($0.id.uuidString)" }
         )
         Task {
             // Permission is requested on a fresh install's first launch or
@@ -10997,6 +11086,7 @@ extension URL: @retroactive Identifiable { public var id: String { absoluteStrin
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("7.41", ["アプリの動作を軽くし、小説の先取り基準『保存済みのページ』が一番先の保存済み話の次から取るように直しました。先取り件数の初期値は1件です。"]),
         ("7.40", ["サイトやタスクなどの保存方法をSQLiteに変え、タグや繰り返し設定を消しても過去分が残るようにしました。対象がないタグを隠す設定も追加しました。"]),
         ("7.39", ["再生・シャッフルと、一覧下の並び替え・追加ボタンの外側の背景を消し、丸いボタンだけが見えるようにしました。"]),
         ("7.38", ["小説ドメイン設定から登録済みサイトを開いて、ログインや確認画面を進められるようにしました。更新確認でも同じCookieを使うようにし、タスク編集の前後切り替えと未来一覧からのタスク作成を直しました。"]),
@@ -14306,7 +14396,7 @@ final class BrowserSession: ObservableObject {
     /// write inside the capture debounce window still survives.
     func captureAllStorage() {
         for page in pages.values {
-            page.captureStorageNow()
+            page.captureStorageNow(onlyIfChanged: true)
         }
     }
 
@@ -14648,14 +14738,17 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
     /// before switching loads, so writes inside the capture
     /// debounce window are not lost. Runs the completion either
     /// way; a page without the bridge simply has nothing to pull.
-    func captureStorageNow() {
-        captureCurrentStorage {}
+    func captureStorageNow(onlyIfChanged: Bool = false) {
+        captureCurrentStorage(onlyIfChanged: onlyIfChanged) {}
     }
 
-    private func captureCurrentStorage(completion: @escaping () -> Void) {
+    private func captureCurrentStorage(
+        onlyIfChanged: Bool = false,
+        completion: @escaping () -> Void
+    ) {
         guard allowArchive else { completion(); return }
         webView.evaluateJavaScript(
-            "window.__savedPageStorageSnapshot ? window.__savedPageStorageSnapshot() : null"
+            "window.__savedPageStorageSnapshot ? window.__savedPageStorageSnapshot(\(onlyIfChanged)) : null"
         ) { result, _ in
             if let result {
                 SavedPageStorageBridge.handleCapture(result)

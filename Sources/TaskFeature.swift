@@ -2307,12 +2307,26 @@ final class TaskStore: ObservableObject {
     /// caller; this adopts all of them, which is the same
     /// state the helper started from plus its change.
     private func adopt(_ state: State) {
-        tagKinds = state.tagKinds
-        definitions = state.definitions
-        deletedDefinitions = state.deletedDefinitions
-        occurrences = state.occurrences
-        definitionVersions = state.versions
-        templates = state.templates
+        // Assign only what actually changed: re-assigning an
+        // equal @Published array still fires its observers,
+        // and a foreground reload with no external change
+        // would then re-run points / records / surfaces.
+        if tagKinds != state.tagKinds { tagKinds = state.tagKinds }
+        if definitions != state.definitions {
+            definitions = state.definitions
+        }
+        if deletedDefinitions != state.deletedDefinitions {
+            deletedDefinitions = state.deletedDefinitions
+        }
+        if occurrences != state.occurrences {
+            occurrences = state.occurrences
+        }
+        if definitionVersions != state.versions {
+            definitionVersions = state.versions
+        }
+        if templates != state.templates {
+            templates = state.templates
+        }
     }
 
     /// The definition an occurrence is shown with, for
@@ -2364,11 +2378,12 @@ final class TaskStore: ObservableObject {
     /// versions included, so an ordinary save can never drop
     /// them. Photo files are not pruned here.
     private func save() {
-        let repaired = Self.repairedState(currentState)
-        if repaired != currentState {
+        let current = currentState
+        let repaired = Self.repairedState(current)
+        if repaired != current {
             adopt(repaired)
         }
-        Self.saveState(repaired)
+        Self.saveRepairedState(repaired)
     }
 
     /// Photo files referenced by anything that must keep
@@ -2399,8 +2414,13 @@ final class TaskStore: ObservableObject {
     }
 
     private nonisolated static func saveState(_ state: State) {
-        CoreDatabase.saveTaskData(
-            repairedState(state).coreData)
+        saveRepairedState(repairedState(state))
+    }
+
+    private nonisolated static func saveRepairedState(
+        _ state: State
+    ) {
+        CoreDatabase.saveTaskData(state.coreData)
     }
 
     /// Makes a state safe to store and to show, without
@@ -2559,9 +2579,13 @@ final class TaskStore: ObservableObject {
     /// changed an occurrence while the app was in the
     /// background), then generates any occurrences that have
     /// become due. The name is kept for existing callers.
-    func reloadFromDefaults() {
+    /// Returns true when generation expired a started
+    /// occurrence, so the caller can stop the Pomodoro
+    /// without generating a second time.
+    @discardableResult
+    func reloadFromDefaults() -> Bool {
         loadFromDatabase()
-        generateOccurrences()
+        return generateOccurrences()
     }
 
     /// Restores a snapshot taken before an undoable action.
@@ -3331,13 +3355,42 @@ final class TaskStore: ObservableObject {
     /// the schedule asks for it. Schedules without a shift
     /// keep their base days unchanged.
     nonisolated static func isScheduled(_ schedule: RepeatSchedule, on day: Date) -> Bool {
+        isScheduled(
+            schedule, on: day,
+            overrides: needsDayPeriods(schedule)
+                ? DayPeriodStore.load() : [])
+    }
+
+    /// Whether judging this schedule needs the registered
+    /// 通常の日／休みの日 periods at all. Bulk callers load
+    /// them once and pass them in, instead of every judged
+    /// day reading them from the database again.
+    nonisolated static func needsDayPeriods(
+        _ schedule: RepeatSchedule
+    ) -> Bool {
+        if schedule.normalDayShift != .none { return true }
+        switch schedule.kind {
+        case .normalDays, .restDays,
+             .monthlyNormalDay, .monthlyLastNormalDay:
+            return true
+        default:
+            return false
+        }
+    }
+
+    nonisolated static func isScheduled(
+        _ schedule: RepeatSchedule, on day: Date,
+        overrides: [DayPeriodOverride]
+    ) -> Bool {
         let calendar = Calendar.current
         let day = calendar.startOfDay(for: day)
         switch schedule.normalDayShift {
         case .none:
-            return isBaseScheduled(schedule, on: day)
+            return isBaseScheduled(
+                schedule, on: day, overrides: overrides)
         case .forward, .backward:
-            return shiftedScheduledDay(schedule, equals: day)
+            return shiftedScheduledDay(
+                schedule, equals: day, overrides: overrides)
         }
     }
 
@@ -3354,15 +3407,18 @@ final class TaskStore: ObservableObject {
     /// stays). Backward is the mirror image. The search is
     /// capped at a year so a long all-rest period cannot loop.
     private nonisolated static func shiftedScheduledDay(
-        _ schedule: RepeatSchedule, equals day: Date
+        _ schedule: RepeatSchedule, equals day: Date,
+        overrides: [DayPeriodOverride]
     ) -> Bool {
         let calendar = Calendar.current
-        let overrides = DayPeriodStore.load()
         guard isNormalDay(day, overrides: overrides) else { return false }
         let step = schedule.normalDayShift == .forward ? -1 : 1
         var cursor = day
         for _ in 0...366 {
-            if isBaseScheduled(schedule, on: cursor) { return true }
+            if isBaseScheduled(
+                schedule, on: cursor, overrides: overrides) {
+                return true
+            }
             guard let next = calendar.date(byAdding: .day, value: step, to: cursor)
             else { return false }
             // Stop at the neighbouring normal day: a base day
@@ -3375,7 +3431,10 @@ final class TaskStore: ObservableObject {
 
     /// Whether `day` is a base scheduled day of `schedule`,
     /// before any normal-day shift.
-    private nonisolated static func isBaseScheduled(_ schedule: RepeatSchedule, on day: Date) -> Bool {
+    private nonisolated static func isBaseScheduled(
+        _ schedule: RepeatSchedule, on day: Date,
+        overrides: [DayPeriodOverride]
+    ) -> Bool {
         let calendar = Calendar.current
         let day = calendar.startOfDay(for: day)
         let start = calendar.startOfDay(for: schedule.startDay)
@@ -3406,9 +3465,9 @@ final class TaskStore: ObservableObject {
         case .daily:
             return true
         case .normalDays:
-            return DayTypeCalendar.kind(for: day, overrides: DayPeriodStore.load()) == .normal
+            return DayTypeCalendar.kind(for: day, overrides: overrides) == .normal
         case .restDays:
-            return DayTypeCalendar.kind(for: day, overrides: DayPeriodStore.load()) == .rest
+            return DayTypeCalendar.kind(for: day, overrides: overrides) == .rest
         case .weekdays:
             return (2...6).contains(weekday)
         case .weekends:
@@ -3429,7 +3488,6 @@ final class TaskStore: ObservableObject {
             }
             return (dayOfMonth - 1) / 7 + 1 == max(schedule.monthDay, 1)
         case .monthlyNormalDay, .monthlyLastNormalDay:
-            let overrides = DayPeriodStore.load()
             guard DayTypeCalendar.kind(for: day, overrides: overrides) == .normal
             else { return false }
             guard let month = calendar.dateInterval(of: .month, for: day)
@@ -3481,9 +3539,15 @@ final class TaskStore: ObservableObject {
     /// to the schedule's start and end days. Returned as start-of-day dates
     /// in ascending order. The notification side can use this to look ahead
     /// at future occurrences that have not been generated yet.
-    nonisolated static func occurrenceDates(for schedule: RepeatSchedule,
-                                            from: Date,
-                                            through: Date) -> [Date] {
+    nonisolated static func occurrenceDates(
+        for schedule: RepeatSchedule,
+        from: Date,
+        through: Date,
+        overrides: [DayPeriodOverride]? = nil
+    ) -> [Date] {
+        let overrides = overrides
+            ?? (needsDayPeriods(schedule)
+                ? DayPeriodStore.load() : [])
         let calendar = Calendar.current
         var day = calendar.startOfDay(for: from)
         var last = calendar.startOfDay(for: through)
@@ -3507,7 +3571,7 @@ final class TaskStore: ObservableObject {
         var result: [Date] = []
         while day <= last {
             if day >= windowStart, day <= windowEnd,
-               isScheduled(schedule, on: day) {
+               isScheduled(schedule, on: day, overrides: overrides) {
                 result.append(day)
             }
             guard let next = calendar.date(byAdding: .day, value: 1, to: day) else { break }
@@ -3524,11 +3588,15 @@ final class TaskStore: ObservableObject {
     }
 
     /// Task-definition form of the shared occurrence scan.
-    nonisolated static func occurrenceDates(for definition: TaskDefinition,
-                                            from: Date,
-                                            through: Date) -> [Date] {
+    nonisolated static func occurrenceDates(
+        for definition: TaskDefinition,
+        from: Date,
+        through: Date,
+        overrides: [DayPeriodOverride]? = nil
+    ) -> [Date] {
         occurrenceDates(for: definition.repeatSchedule,
-                        from: from, through: through)
+                        from: from, through: through,
+                        overrides: overrides)
     }
 
     /// The next moment a reminder with `schedule` at `hour`:
@@ -3582,8 +3650,10 @@ final class TaskStore: ObservableObject {
                 to: calendar.startOfDay(for: endDay)) ?? endDay
             limit = min(limit, endLimit)
         }
+        let overrides = needsDayPeriods(schedule)
+            ? DayPeriodStore.load() : []
         while day <= limit {
-            if isScheduled(schedule, on: day) {
+            if isScheduled(schedule, on: day, overrides: overrides) {
                 let fire = boundary.notificationStart(
                     scheduledDay: day, hour: hour, minute: minute)
                 if fire > after { return fire }
@@ -3752,6 +3822,11 @@ final class TaskStore: ObservableObject {
             }
         }
 
+        // One period read for the whole generation pass,
+        // shared by every definition and judged day.
+        let dayPeriods = state.definitions.contains {
+            needsDayPeriods($0.repeatSchedule)
+        } ? DayPeriodStore.load() : []
         for definition in state.definitions where definition.generatesOccurrences {
             // Remove future pending occurrences outside the edited schedule.
             // A remaining task from pausing is a one-off definition of its
@@ -3775,7 +3850,10 @@ final class TaskStore: ObservableObject {
                     && occurrence.frozenVersionID == nil
                     && occurrence.hasFinishedBefore != true
                     && calendar.startOfDay(for: occurrence.scheduledDay) > logicalToday
-                    && !isScheduled(definition, on: occurrence.scheduledDay)
+                    && !isScheduled(
+                        definition.repeatSchedule,
+                        on: occurrence.scheduledDay,
+                        overrides: dayPeriods)
             }
             changed = changed || state.occurrences.count != beforeRemoval
 
@@ -3847,9 +3925,11 @@ final class TaskStore: ObservableObject {
                     } ? [] : [logicalDay]
                 }
             } else {
-                dueDays = occurrenceDates(for: definition,
-                                          from: definition.startDay,
-                                          through: logicalToday)
+                dueDays = occurrenceDates(
+                    for: definition,
+                    from: definition.startDay,
+                    through: logicalToday,
+                    overrides: dayPeriods)
             }
             var missingDays = dueDays.filter {
                 !existingDays.contains($0) && !skippedDays.contains($0)
@@ -3943,6 +4023,14 @@ final class TaskStore: ObservableObject {
         logicalDay: Date,
         boundary: DayBoundary
     ) -> [PhoneWidgetEntry] {
+        widgetEntryEnricher()(entries, logicalDay, boundary)
+    }
+
+    /// The enriching closure with its lookup dictionaries
+    /// built once, for a snapshot spanning several days.
+    func widgetEntryEnricher()
+        -> ([PhoneWidgetEntry], Date, DayBoundary)
+            -> [PhoneWidgetEntry] {
         // Future entries are scheduled repeats, so only
         // active definitions resolve them; real occurrences
         // resolve through their frozen version when they
@@ -3955,7 +4043,8 @@ final class TaskStore: ObservableObject {
         let occurrencesByID = Dictionary(
             occurrences.map { ($0.id, $0) },
             uniquingKeysWith: { first, _ in first })
-        return entries.map { entry in
+        return { entries, logicalDay, boundary in
+            entries.map { entry in
             guard entry.kind == "task" else { return entry }
             var entry = entry
             let definition: TaskDefinition?
@@ -3987,6 +4076,7 @@ final class TaskStore: ObservableObject {
             entry.deadlineAt = effective.deadlineDate(
                 effectiveDay: effectiveDay, boundary: boundary)
             return entry
+            }
         }
     }
 
@@ -4053,12 +4143,16 @@ final class TaskStore: ObservableObject {
             .filter { $0.status == .pending }
             .map { "\($0.definitionID.uuidString)|\(calendar.startOfDay(for: $0.effectiveDay).timeIntervalSince1970)" })
         var entries: [TaskRepeatPreviewEntry] = []
+        let dayPeriods = definitions.contains {
+            needsDayPeriods($0.repeatSchedule)
+        } ? DayPeriodStore.load() : []
         for definition in definitions
         where definition.repeatKind != .once && definition.isEnabled {
             let skipped = Set((definition.skippedScheduledDays ?? [])
                 .map { calendar.startOfDay(for: $0) })
-            for day in occurrenceDates(for: definition,
-                                       from: from, through: through) {
+            for day in occurrenceDates(
+                for: definition, from: from, through: through,
+                overrides: dayPeriods) {
                 let key = "\(definition.id.uuidString)|\(calendar.startOfDay(for: day).timeIntervalSince1970)"
                 guard !existing.contains(key), !skipped.contains(day)
                 else { continue }

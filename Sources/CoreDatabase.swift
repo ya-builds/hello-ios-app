@@ -1655,6 +1655,11 @@ enum CoreDatabase {
         _ key: String, _ value: String,
         in db: SQLiteConnection
     ) throws {
+        // Domain saves set the same flags / display order on
+        // every save. With synchronous=FULL an unchanged
+        // upsert is still a durable write, so compare first
+        // inside the caller's transaction.
+        guard try metaValue(key, in: db) != value else { return }
         try db.execute(
             "INSERT INTO meta(key,value) VALUES(?,?) "
                 + "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
@@ -1862,7 +1867,18 @@ extension CoreDatabase {
                 ])
         }
         for tag in tags {
-            let id = existingByName[tag.name]?.id ?? tag.id
+            let old = existingByName[tag.name]
+            // The stored ID wins on a name conflict, so it is
+            // not part of the change comparison.
+            if let old,
+               old.kind == tag.kind,
+               old.color == tag.color,
+               old.displayOrder == tag.displayOrder,
+               old.hiddenFromTagBar == tag.hiddenFromTagBar,
+               old.deletedAt == tag.deletedAt {
+                continue
+            }
+            let id = old?.id ?? tag.id
             try db.execute(
                 """
                 INSERT INTO tags(
@@ -1978,6 +1994,24 @@ extension CoreDatabase {
         data.hiddenFromTagBarTags = Set(
             active.filter(\.hiddenFromTagBar).map(\.name))
         data.displayOrder = try readDisplayOrder(tags: tags, in: db)
+        // Site-tag relationships are authoritative for the
+        // tag list and its order. Read them in one query:
+        // foreground reloads do this for every site, and a
+        // query per site made the reload cost grow with the
+        // number of registered sites.
+        var tagNamesBySiteID: [String: [String]] = [:]
+        for row in try db.query(
+            """
+            SELECT site_tags.site_id,tags.name FROM site_tags
+            JOIN tags ON tags.id = site_tags.tag_id
+            WHERE tags.deleted_at IS NULL
+            ORDER BY site_tags.site_id,site_tags.sort_order
+            """) {
+            guard row.count == 2,
+                  let siteID = row[0].string,
+                  let name = row[1].string else { continue }
+            tagNamesBySiteID[siteID, default: []].append(name)
+        }
         let rows = try db.query(
             "SELECT payload_json,deletion_pending_at FROM sites "
                 + "ORDER BY sort_order")
@@ -1987,18 +2021,7 @@ extension CoreDatabase {
                       LinkItem.self, from: payload)
             else { continue }
             item.deletionPendingAt = row.count > 1 ? row[1].date : nil
-            // Site-tag relationships are authoritative for the
-            // tag list and its order.
-            let names = try db.query(
-                """
-                SELECT tags.name FROM site_tags
-                JOIN tags ON tags.id = site_tags.tag_id
-                WHERE site_tags.site_id = ?
-                  AND tags.deleted_at IS NULL
-                ORDER BY site_tags.sort_order
-                """,
-                values: [.text(item.id.uuidString)])
-                .compactMap { $0.first?.string }
+            let names = tagNamesBySiteID[item.id.uuidString] ?? []
             item.tags = names
             item.category = names.first
             if item.deletionPendingAt == nil {
@@ -2038,61 +2061,115 @@ extension CoreDatabase {
         }
         let all = order.compactMap { byID[$0] }
         let incomingIDs = Set(all.map { $0.id.uuidString })
-        let existing = try db.query(
-            "SELECT id,deletion_pending_at FROM sites")
-        for row in existing {
-            guard let id = row.first?.string,
-                  !incomingIDs.contains(id) else { continue }
-            let isPending = row.count > 1 && row[1] != .null
+        // Compare against the rows already stored, in this
+        // transaction, and write only what changed. Reading
+        // the current rows first is what keeps this from
+        // trusting a stale in-memory copy: an external change
+        // is seen here and only the caller's actual
+        // difference is written.
+        var existingByID: [String: [CoreDatabaseValue]] = [:]
+        for row in try db.query(
+            "SELECT id,title,url,sort_order,"
+                + "deletion_pending_at,payload_json FROM sites") {
+            guard let id = row.first?.string else { continue }
+            existingByID[id] = row
+            guard !incomingIDs.contains(id) else { continue }
+            let isPending = row.count > 4 && row[4] != .null
             if isPending { continue }
             try db.execute(
                 "DELETE FROM sites WHERE id = ?",
                 values: [.text(id)])
         }
+        var existingLinksBySiteID: [String: [String]] = [:]
+        for row in try db.query(
+            "SELECT site_id,tag_id,sort_order FROM site_tags "
+                + "ORDER BY site_id,sort_order") {
+            guard row.count == 3,
+                  let siteID = row[0].string,
+                  let tagID = row[1].string,
+                  let sortOrder = row[2].int else { continue }
+            existingLinksBySiteID[siteID, default: []]
+                .append("\(tagID)|\(sortOrder)")
+        }
+        var tagsByName = Dictionary(
+            uniqueKeysWithValues: try readTags(in: db).map {
+                ($0.name, $0)
+            })
         for (index, item) in all.enumerated() {
             var stored = item
             let pendingAt = stored.deletionPendingAt
             stored.deletionPendingAt = nil
-            try db.execute(
-                """
-                INSERT INTO sites(
-                    id,title,url,sort_order,
-                    deletion_pending_at,payload_json)
-                VALUES(?,?,?,?,?,?)
-                ON CONFLICT(id) DO UPDATE SET
-                    title=excluded.title,
-                    url=excluded.url,
-                    sort_order=excluded.sort_order,
-                    deletion_pending_at=excluded.deletion_pending_at,
-                    payload_json=excluded.payload_json
-                """,
-                values: [
-                    .text(item.id.uuidString), .text(item.title),
-                    .text(item.urlString), .int(Int64(index)),
-                    CoreJSON.date(pendingAt),
-                    CoreJSON.payload(stored)
-                ])
-            try db.execute(
-                "DELETE FROM site_tags WHERE site_id = ?",
-                values: [.text(item.id.uuidString)])
+            let payload = CoreJSON.payload(stored)
+            let existing = existingByID[item.id.uuidString]
+            let siteChanged = existing == nil
+                || existing?[1].string != item.title
+                || existing?[2].string != item.urlString
+                || existing?[3].int != Int64(index)
+                || existing?[4] != CoreJSON.date(pendingAt)
+                || existing?[5] != payload
+            if siteChanged {
+                try db.execute(
+                    """
+                    INSERT INTO sites(
+                        id,title,url,sort_order,
+                        deletion_pending_at,payload_json)
+                    VALUES(?,?,?,?,?,?)
+                    ON CONFLICT(id) DO UPDATE SET
+                        title=excluded.title,
+                        url=excluded.url,
+                        sort_order=excluded.sort_order,
+                        deletion_pending_at=excluded.deletion_pending_at,
+                        payload_json=excluded.payload_json
+                    """,
+                    values: [
+                        .text(item.id.uuidString), .text(item.title),
+                        .text(item.urlString), .int(Int64(index)),
+                        CoreJSON.date(pendingAt),
+                        payload
+                    ])
+            }
+            var desiredLinks: [(tagID: UUID, sortOrder: Int)] = []
             for (tagIndex, name) in item.tagNames.enumerated() {
-                guard let tagID = try tagID(named: name, in: db)
-                else { continue }
+                let trimmed = name.trimmingCharacters(
+                    in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty else { continue }
+                if tagsByName[trimmed] == nil {
+                    // Preserve the existing side effect: a
+                    // referenced name with no row becomes a
+                    // deleted tag row, never an active link.
+                    if let createdID = try tagID(
+                        named: trimmed, in: db) {
+                        tagsByName[trimmed] = CoreTagRecord(
+                            id: createdID, name: trimmed,
+                            kind: .task, color: nil,
+                            displayOrder: 0,
+                            hiddenFromTagBar: false,
+                            deletedAt: Date())
+                    }
+                }
                 // A site can only link to an active tag. If the
                 // tag was deleted, the link is removed while
                 // the site itself remains.
-                let active = try db.query(
-                    "SELECT deleted_at FROM tags WHERE id = ?",
-                    values: [.text(tagID.uuidString)])
-                    .first?.first
-                guard active == .null else { continue }
+                guard let tag = tagsByName[trimmed],
+                      tag.deletedAt == nil else { continue }
+                desiredLinks.append((tag.id, tagIndex))
+            }
+            let desiredLinkKeys = desiredLinks.map {
+                "\($0.tagID.uuidString)|\($0.sortOrder)"
+            }
+            guard existingLinksBySiteID[item.id.uuidString] ?? []
+                    != desiredLinkKeys else { continue }
+            try db.execute(
+                "DELETE FROM site_tags WHERE site_id = ?",
+                values: [.text(item.id.uuidString)])
+            for link in desiredLinks {
                 try db.execute(
                     "INSERT OR IGNORE INTO site_tags"
                         + "(site_id,tag_id,sort_order) VALUES(?,?,?)",
                     values: [
                         .text(item.id.uuidString),
-                        .text(tagID.uuidString),
-                        .int(Int64(tagIndex))
+                        .text(link.tagID.uuidString),
+                        .int(Int64(link.sortOrder))
                     ])
             }
         }
@@ -2255,31 +2332,215 @@ extension CoreDatabase {
                 displayOrder: normalized.displayOrder, in: db)
         }
 
+        // Write only rows that differ from what is already
+        // stored, comparing inside this transaction. The
+        // previous form deleted and reinserted every
+        // occurrence on every task save; with
+        // synchronous=FULL that made one small change pay
+        // for the whole history. Unchanged rows are left
+        // exactly as they are, and removed / changed
+        // occurrences are deleted before removed versions
+        // or definitions so foreign keys still hold.
+        var tagsByName = Dictionary(
+            uniqueKeysWithValues: try readTags(in: db).map {
+                ($0.name, $0)
+            })
+        func resolveTagID(
+            named rawName: String
+        ) throws -> UUID? {
+            let name = rawName.trimmingCharacters(
+                in: .whitespacesAndNewlines)
+            guard !name.isEmpty else { return nil }
+            if let tag = tagsByName[name] { return tag.id }
+            guard let createdID = try tagID(
+                named: name,
+                kind: normalizedKind(for: rawName),
+                in: db) else { return nil }
+            tagsByName[name] = CoreTagRecord(
+                id: createdID, name: name,
+                kind: normalizedKind(for: rawName),
+                color: nil, displayOrder: 0,
+                hiddenFromTagBar: false, deletedAt: Date())
+            return createdID
+        }
+        func existingRows(
+            _ sql: String
+        ) throws -> [String: [CoreDatabaseValue]] {
+            var rows: [String: [CoreDatabaseValue]] = [:]
+            for row in try db.query(sql) {
+                guard let id = row.first?.string else { continue }
+                rows[id] = row
+            }
+            return rows
+        }
+
         let definitions = normalized.definitions
             + normalized.deletedDefinitions
-        let normalizedDefinitionIDs = Set(
-            definitions.map { $0.id.uuidString })
-        let existingDefinitionIDs = try db.query(
-            "SELECT id FROM task_definitions")
-            .compactMap { $0.first?.string }
-        // Occurrences and versions are rewritten below. Delete
-        // them first so a definition removed by a replace
-        // restore does not violate the occurrence FK.
-        try db.execute("DELETE FROM task_occurrences")
-        for id in existingDefinitionIDs
-        where !normalizedDefinitionIDs.contains(id) {
-            try db.execute(
-                "DELETE FROM task_definitions WHERE id = ?",
-                values: [.text(id)])
-        }
+        var desiredDefinitions:
+            [(id: String, values: [CoreDatabaseValue])] = []
         for (index, definition) in definitions.enumerated() {
             var stored = definition
             let deletedAt = stored.deletedAt
             stored.deletedAt = nil
-            let tagID = try tagID(
-                named: definition.tag,
-                kind: normalizedKind(for: definition.tag),
-                in: db)
+            let resolvedTagID = try resolveTagID(
+                named: definition.tag)
+            desiredDefinitions.append((
+                definition.id.uuidString,
+                [
+                    .text(definition.id.uuidString),
+                    resolvedTagID.map {
+                        .text($0.uuidString)
+                    } ?? .null,
+                    .text(definition.tag), .text(definition.text),
+                    .text(definition.repeatKind.rawValue),
+                    .double(definition.startDay.timeIntervalSince1970),
+                    CoreJSON.date(definition.endDay),
+                    CoreJSON.bool(definition.isEnabled),
+                    CoreJSON.date(deletedAt),
+                    .int(Int64(index)),
+                    CoreJSON.payload(stored)
+                ]))
+        }
+        let existingDefinitions = try existingRows(
+            "SELECT id,tag_id,tag_name,text,repeat_kind,"
+                + "start_day,end_day,is_enabled,deleted_at,"
+                + "sort_order,payload_json FROM task_definitions")
+        let desiredDefinitionIDs = Set(
+            desiredDefinitions.map(\.id))
+        let changedDefinitions = desiredDefinitions.filter {
+            existingDefinitions[$0.id] != $0.values
+        }
+
+        var desiredVersions:
+            [(version: TaskDefinitionVersion,
+              values: [CoreDatabaseValue])] = []
+        for version in normalized.versions {
+            let resolvedTagID = try resolveTagID(
+                named: version.tagName)
+            desiredVersions.append((version, [
+                .text(version.id.uuidString),
+                .text(version.definitionID.uuidString),
+                resolvedTagID.map {
+                    .text($0.uuidString)
+                } ?? .null,
+                .text(version.tagName),
+                // Filled in only for a changed row below:
+                // the hash is a function of the payload, so
+                // an unchanged payload needs no rehash.
+                .null,
+                .double(version.createdAt.timeIntervalSince1970),
+                CoreJSON.payload(version)
+            ]))
+        }
+        let existingVersions = try existingRows(
+            "SELECT id,definition_id,tag_id,tag_name,"
+                + "content_hash,created_at,payload_json "
+                + "FROM task_definition_versions")
+        let desiredVersionIDs = Set(
+            desiredVersions.map { $0.version.id.uuidString })
+        var changedVersions:
+            [(id: String, values: [CoreDatabaseValue])] = []
+        for desired in desiredVersions {
+            let id = desired.version.id.uuidString
+            if let existing = existingVersions[id],
+               existing.count == desired.values.count,
+               existing[0] == desired.values[0],
+               existing[1] == desired.values[1],
+               existing[2] == desired.values[2],
+               existing[3] == desired.values[3],
+               existing[5] == desired.values[5],
+               existing[6] == desired.values[6] {
+                continue
+            }
+            var values = desired.values
+            values[4] = .text(try CoreDataSnapshotNormalizer
+                .contentHash(
+                    desired.version.definition,
+                    tagName: desired.version.tagName))
+            changedVersions.append((id, values))
+        }
+
+        var desiredOccurrences:
+            [(id: String, values: [CoreDatabaseValue])] = []
+        for (index, occurrence)
+            in normalized.occurrences.enumerated() {
+            desiredOccurrences.append((
+                occurrence.id.uuidString,
+                [
+                    .text(occurrence.id.uuidString),
+                    .text(occurrence.definitionID.uuidString),
+                    occurrence.frozenVersionID.map {
+                        .text($0.uuidString)
+                    } ?? .null,
+                    .text(occurrence.status.rawValue),
+                    .double(occurrence.scheduledDay
+                        .timeIntervalSince1970),
+                    .double(occurrence.effectiveDay
+                        .timeIntervalSince1970),
+                    CoreJSON.date(occurrence.finishedLogicalDay),
+                    .int(Int64(index)),
+                    CoreJSON.payload(occurrence)
+                ]))
+        }
+        let existingOccurrences = try existingRows(
+            "SELECT id,definition_id,version_id,status,"
+                + "scheduled_day,effective_day,"
+                + "finished_logical_day,sort_order,payload_json "
+                + "FROM task_occurrences")
+        let desiredOccurrenceIDs = Set(
+            desiredOccurrences.map(\.id))
+        let changedOccurrences = desiredOccurrences.filter {
+            existingOccurrences[$0.id] != $0.values
+        }
+        let changedOccurrenceIDs = Set(
+            changedOccurrences.map(\.id))
+
+        var desiredTemplates:
+            [(id: String, values: [CoreDatabaseValue])] = []
+        for (index, template)
+            in normalized.templates.enumerated() {
+            let resolvedTagID = try resolveTagID(
+                named: template.tag)
+            desiredTemplates.append((
+                template.id.uuidString,
+                [
+                    .text(template.id.uuidString),
+                    resolvedTagID.map {
+                        .text($0.uuidString)
+                    } ?? .null,
+                    .text(template.tag), .int(Int64(index)),
+                    CoreJSON.payload(template)
+                ]))
+        }
+        let existingTemplates = try existingRows(
+            "SELECT id,tag_id,tag_name,sort_order,payload_json "
+                + "FROM task_templates")
+        let desiredTemplateIDs = Set(desiredTemplates.map(\.id))
+        let changedTemplates = desiredTemplates.filter {
+            existingTemplates[$0.id] != $0.values
+        }
+
+        for id in existingOccurrences.keys
+        where !desiredOccurrenceIDs.contains(id)
+            || changedOccurrenceIDs.contains(id) {
+            try db.execute(
+                "DELETE FROM task_occurrences WHERE id = ?",
+                values: [.text(id)])
+        }
+        for id in existingVersions.keys
+        where !desiredVersionIDs.contains(id) {
+            try db.execute(
+                "DELETE FROM task_definition_versions "
+                    + "WHERE id = ?",
+                values: [.text(id)])
+        }
+        for id in existingDefinitions.keys
+        where !desiredDefinitionIDs.contains(id) {
+            try db.execute(
+                "DELETE FROM task_definitions WHERE id = ?",
+                values: [.text(id)])
+        }
+        for desired in changedDefinitions {
             try db.execute(
                 """
                 INSERT INTO task_definitions(
@@ -2299,39 +2560,9 @@ extension CoreDatabase {
                     sort_order=excluded.sort_order,
                     payload_json=excluded.payload_json
                 """,
-                values: [
-                    .text(definition.id.uuidString),
-                    tagID.map { .text($0.uuidString) } ?? .null,
-                    .text(definition.tag), .text(definition.text),
-                    .text(definition.repeatKind.rawValue),
-                    .double(definition.startDay.timeIntervalSince1970),
-                    CoreJSON.date(definition.endDay),
-                    CoreJSON.bool(definition.isEnabled),
-                    CoreJSON.date(deletedAt),
-                    .int(Int64(index)),
-                    CoreJSON.payload(stored)
-                ])
+                values: desired.values)
         }
-
-        let normalizedVersionIDs = Set(
-            normalized.versions.map { $0.id.uuidString })
-        let existingVersionIDs = try db.query(
-            "SELECT id FROM task_definition_versions")
-            .compactMap { $0.first?.string }
-        for id in existingVersionIDs
-        where !normalizedVersionIDs.contains(id) {
-            try db.execute(
-                "DELETE FROM task_definition_versions WHERE id = ?",
-                values: [.text(id)])
-        }
-        for version in normalized.versions {
-            let tagID = try tagID(
-                named: version.tagName,
-                kind: normalizedKind(for: version.tagName),
-                in: db)
-            let hash = try CoreDataSnapshotNormalizer
-                .contentHash(
-                    version.definition, tagName: version.tagName)
+        for desired in changedVersions {
             try db.execute(
                 """
                 INSERT INTO task_definition_versions(
@@ -2346,17 +2577,9 @@ extension CoreDatabase {
                     created_at=excluded.created_at,
                     payload_json=excluded.payload_json
                 """,
-                values: [
-                    .text(version.id.uuidString),
-                    .text(version.definitionID.uuidString),
-                    tagID.map { .text($0.uuidString) } ?? .null,
-                    .text(version.tagName), .text(hash),
-                    .double(version.createdAt.timeIntervalSince1970),
-                    CoreJSON.payload(version)
-                ])
+                values: desired.values)
         }
-
-        for (index, occurrence) in normalized.occurrences.enumerated() {
+        for desired in changedOccurrences {
             try db.execute(
                 """
                 INSERT INTO task_occurrences(
@@ -2365,39 +2588,15 @@ extension CoreDatabase {
                     finished_logical_day,sort_order,payload_json)
                 VALUES(?,?,?,?,?,?,?,?,?)
                 """,
-                values: [
-                    .text(occurrence.id.uuidString),
-                    .text(occurrence.definitionID.uuidString),
-                    occurrence.frozenVersionID.map {
-                        .text($0.uuidString)
-                    } ?? .null,
-                    .text(occurrence.status.rawValue),
-                    .double(occurrence.scheduledDay
-                        .timeIntervalSince1970),
-                    .double(occurrence.effectiveDay
-                        .timeIntervalSince1970),
-                    CoreJSON.date(occurrence.finishedLogicalDay),
-                    .int(Int64(index)),
-                    CoreJSON.payload(occurrence)
-                ])
+                values: desired.values)
         }
-
-        let incomingTemplateIDs = Set(
-            normalized.templates.map { $0.id.uuidString })
-        let existingTemplateIDs = try db.query(
-            "SELECT id FROM task_templates")
-            .compactMap { $0.first?.string }
-        for id in existingTemplateIDs
-        where !incomingTemplateIDs.contains(id) {
+        for id in existingTemplates.keys
+        where !desiredTemplateIDs.contains(id) {
             try db.execute(
                 "DELETE FROM task_templates WHERE id = ?",
                 values: [.text(id)])
         }
-        for (index, template) in normalized.templates.enumerated() {
-            let tagID = try tagID(
-                named: template.tag,
-                kind: normalizedKind(for: template.tag),
-                in: db)
+        for desired in changedTemplates {
             try db.execute(
                 """
                 INSERT INTO task_templates(
@@ -2409,12 +2608,7 @@ extension CoreDatabase {
                     sort_order=excluded.sort_order,
                     payload_json=excluded.payload_json
                 """,
-                values: [
-                    .text(template.id.uuidString),
-                    tagID.map { .text($0.uuidString) } ?? .null,
-                    .text(template.tag), .int(Int64(index)),
-                    CoreJSON.payload(template)
-                ])
+                values: desired.values)
         }
     }
 
@@ -2440,15 +2634,24 @@ extension CoreDatabase {
         _ records: [String: DayRecord],
         in db: SQLiteConnection
     ) throws {
-        let existing = try db.query(
-            "SELECT day_key FROM day_records")
-            .compactMap { $0.first?.string }
-        for key in existing where records[key] == nil {
+        var existingByKey: [String: [CoreDatabaseValue]] = [:]
+        for row in try db.query(
+            "SELECT day_key,photo_file_name,payload_json "
+                + "FROM day_records") {
+            guard let key = row.first?.string else { continue }
+            existingByKey[key] = row
+            guard records[key] == nil else { continue }
             try db.execute(
                 "DELETE FROM day_records WHERE day_key = ?",
                 values: [.text(key)])
         }
         for (key, record) in records {
+            let values: [CoreDatabaseValue] = [
+                .text(key),
+                CoreJSON.text(record.dailyPhotoFileName),
+                CoreJSON.payload(record)
+            ]
+            guard existingByKey[key] != values else { continue }
             try db.execute(
                 """
                 INSERT INTO day_records(day_key,photo_file_name,payload_json)
@@ -2457,11 +2660,7 @@ extension CoreDatabase {
                     photo_file_name=excluded.photo_file_name,
                     payload_json=excluded.payload_json
                 """,
-                values: [
-                    .text(key),
-                    CoreJSON.text(record.dailyPhotoFileName),
-                    CoreJSON.payload(record)
-                ])
+                values: values)
         }
     }
 
@@ -2486,8 +2685,44 @@ extension CoreDatabase {
         snapshot.doneHistory = input
         let entries = try CoreDataSnapshotNormalizer
             .normalized(snapshot).doneHistory
-        try db.execute("DELETE FROM done_history")
+        var existingByID: [String: [CoreDatabaseValue]] = [:]
+        for row in try db.query(
+            "SELECT id,kind,source_id,logical_day,completed_at,"
+                + "name,sort_order,payload_json FROM done_history") {
+            guard let id = row.first?.string else { continue }
+            existingByID[id] = row
+        }
+        var desired: [(id: String,
+                       values: [CoreDatabaseValue])] = []
         for (index, entry) in entries.enumerated() {
+            desired.append((entry.id.uuidString, [
+                .text(entry.id.uuidString),
+                .text(entry.kind.rawValue),
+                .text(entry.sourceID.uuidString),
+                .double(Calendar.current.startOfDay(
+                    for: entry.logicalDay)
+                    .timeIntervalSince1970),
+                .double(entry.completedAt.timeIntervalSince1970),
+                .text(entry.name), .int(Int64(index)),
+                CoreJSON.payload(entry)
+            ]))
+        }
+        let desiredIDs = Set(desired.map(\.id))
+        let changed = desired.filter {
+            existingByID[$0.id] != $0.values
+        }
+        let changedIDs = Set(changed.map(\.id))
+        // Delete removed and changed rows first: a changed
+        // row may take over another row's
+        // (kind, source, day) unique key.
+        for id in existingByID.keys
+        where !desiredIDs.contains(id)
+            || changedIDs.contains(id) {
+            try db.execute(
+                "DELETE FROM done_history WHERE id = ?",
+                values: [.text(id)])
+        }
+        for entry in changed {
             try db.execute(
                 """
                 INSERT INTO done_history(
@@ -2495,17 +2730,7 @@ extension CoreDatabase {
                     name,sort_order,payload_json)
                 VALUES(?,?,?,?,?,?,?,?)
                 """,
-                values: [
-                    .text(entry.id.uuidString),
-                    .text(entry.kind.rawValue),
-                    .text(entry.sourceID.uuidString),
-                    .double(Calendar.current.startOfDay(
-                        for: entry.logicalDay)
-                        .timeIntervalSince1970),
-                    .double(entry.completedAt.timeIntervalSince1970),
-                    .text(entry.name), .int(Int64(index)),
-                    CoreJSON.payload(entry)
-                ])
+                values: entry.values)
         }
     }
 
@@ -2539,18 +2764,52 @@ extension CoreDatabase {
         _ data: CoreNovelData,
         in db: SQLiteConnection
     ) throws {
-        try db.execute("DELETE FROM novel_progress")
-        try db.execute("DELETE FROM novel_episodes")
-        for (key, progress) in data.progressByItem {
+        var existingProgress: [String: [CoreDatabaseValue]] = [:]
+        for row in try db.query(
+            "SELECT site_id,url,payload_json FROM novel_progress") {
+            guard let key = row.first?.string else { continue }
+            existingProgress[key] = row
+            guard data.progressByItem[key] == nil else { continue }
             try db.execute(
-                "INSERT INTO novel_progress(site_id,url,payload_json) "
-                    + "VALUES(?,?,?)",
-                values: [
-                    .text(key), .text(progress.urlString),
-                    CoreJSON.payload(progress)
-                ])
+                "DELETE FROM novel_progress WHERE site_id = ?",
+                values: [.text(key)])
         }
-        for (key, urls) in data.episodeListsByItem {
+        for (key, progress) in data.progressByItem {
+            let values: [CoreDatabaseValue] = [
+                .text(key), .text(progress.urlString),
+                CoreJSON.payload(progress)
+            ]
+            guard existingProgress[key] != values else { continue }
+            try db.execute(
+                """
+                INSERT INTO novel_progress(site_id,url,payload_json)
+                VALUES(?,?,?)
+                ON CONFLICT(site_id) DO UPDATE SET
+                    url=excluded.url,
+                    payload_json=excluded.payload_json
+                """,
+                values: values)
+        }
+        var existingEpisodes: [String: [String]] = [:]
+        for row in try db.query(
+            "SELECT site_id,url FROM novel_episodes "
+                + "ORDER BY site_id,sort_order") {
+            guard row.count == 2,
+                  let key = row[0].string,
+                  let url = row[1].string else { continue }
+            existingEpisodes[key, default: []].append(url)
+        }
+        for key in existingEpisodes.keys
+        where data.episodeListsByItem[key] == nil {
+            try db.execute(
+                "DELETE FROM novel_episodes WHERE site_id = ?",
+                values: [.text(key)])
+        }
+        for (key, urls) in data.episodeListsByItem
+        where existingEpisodes[key] != urls {
+            try db.execute(
+                "DELETE FROM novel_episodes WHERE site_id = ?",
+                values: [.text(key)])
             for (index, url) in urls.enumerated() {
                 try db.execute(
                     "INSERT INTO novel_episodes"
@@ -2595,7 +2854,17 @@ extension CoreDatabase {
         _ entries: [SavedPageCatalogEntry],
         in db: SQLiteConnection
     ) throws {
-        try db.execute("DELETE FROM saved_pages")
+        let desiredIDs = Set(entries.map(\.id))
+        for existing in try readSavedPages(in: db)
+        where !desiredIDs.contains(existing.id) {
+            try db.execute(
+                "DELETE FROM saved_pages "
+                    + "WHERE site_id = ? AND normalized_url = ?",
+                values: [
+                    .text(existing.siteID.uuidString),
+                    .text(existing.normalizedURL)
+                ])
+        }
         for entry in entries {
             try upsertSavedPage(entry, in: db)
         }
@@ -2605,6 +2874,23 @@ extension CoreDatabase {
         _ entry: SavedPageCatalogEntry,
         in db: SQLiteConnection
     ) throws {
+        let values: [CoreDatabaseValue] = [
+            .text(entry.siteID.uuidString),
+            .text(entry.normalizedURL), .text(entry.urlString),
+            .text(entry.fileName),
+            .double(entry.savedAt.timeIntervalSince1970),
+            .double(entry.firstSavedAt.timeIntervalSince1970),
+            CoreJSON.text(entry.etag),
+            CoreJSON.text(entry.lastModified),
+            .int(entry.byteCount)
+        ]
+        let existing = try db.query(
+            "SELECT site_id,normalized_url,url,file_name,saved_at,"
+                + "first_saved_at,etag,last_modified,byte_count "
+                + "FROM saved_pages "
+                + "WHERE site_id = ? AND normalized_url = ?",
+            values: [values[0], values[1]]).first
+        guard existing != values else { return }
         try db.execute(
             """
             INSERT INTO saved_pages(
@@ -2620,16 +2906,7 @@ extension CoreDatabase {
                 last_modified=excluded.last_modified,
                 byte_count=excluded.byte_count
             """,
-            values: [
-                .text(entry.siteID.uuidString),
-                .text(entry.normalizedURL), .text(entry.urlString),
-                .text(entry.fileName),
-                .double(entry.savedAt.timeIntervalSince1970),
-                .double(entry.firstSavedAt.timeIntervalSince1970),
-                CoreJSON.text(entry.etag),
-                CoreJSON.text(entry.lastModified),
-                .int(entry.byteCount)
-            ])
+            values: values)
     }
 
     // MARK: Points, health, reminders, periods
@@ -2663,39 +2940,66 @@ extension CoreDatabase {
                 ? row[2].int.map(Int.init) : nil)
     }
 
+    /// Reconciles a one-column key table (point unlocks,
+    /// point awards, health awards) by inserting only new
+    /// keys and deleting only removed ones. Table and
+    /// column names are fixed internal constants, never
+    /// caller input.
+    private static func writeKeySet(
+        table: String, column: String,
+        desired: Set<String>,
+        in db: SQLiteConnection
+    ) throws {
+        let existing = Set(try db.query(
+            "SELECT \(column) FROM \(table)")
+            .compactMap { $0.first?.string })
+        for key in existing.subtracting(desired) {
+            try db.execute(
+                "DELETE FROM \(table) WHERE \(column) = ?",
+                values: [.text(key)])
+        }
+        for key in desired.subtracting(existing) {
+            try db.execute(
+                "INSERT INTO \(table)(\(column)) VALUES(?)",
+                values: [.text(key)])
+        }
+    }
+
     static func writePoints(
         _ state: PointsBackupState,
         in db: SQLiteConnection
     ) throws {
-        try db.execute(
-            """
-            INSERT INTO points_account(
-                id,balance,activated_at,unlock_price_version)
-            VALUES(1,?,?,?)
-            ON CONFLICT(id) DO UPDATE SET
-                balance=excluded.balance,
-                activated_at=excluded.activated_at,
-                unlock_price_version=excluded.unlock_price_version
-            """,
-            values: [
-                .int(Int64(max(0, state.balance))),
-                .double(state.activatedAt.timeIntervalSince1970),
-                state.unlockPriceVersion.map {
-                    .int(Int64($0))
-                } ?? .null
-            ])
-        try db.execute("DELETE FROM point_unlocks")
-        for id in Set(state.unlockedIDs) {
+        let accountValues: [CoreDatabaseValue] = [
+            .int(1),
+            .int(Int64(max(0, state.balance))),
+            .double(state.activatedAt.timeIntervalSince1970),
+            state.unlockPriceVersion.map {
+                .int(Int64($0))
+            } ?? .null
+        ]
+        let existingAccount = try db.query(
+            "SELECT id,balance,activated_at,"
+                + "unlock_price_version FROM points_account "
+                + "WHERE id = 1").first
+        if existingAccount != accountValues {
             try db.execute(
-                "INSERT INTO point_unlocks(unlock_id) VALUES(?)",
-                values: [.text(id)])
+                """
+                INSERT INTO points_account(
+                    id,balance,activated_at,unlock_price_version)
+                VALUES(1,?,?,?)
+                ON CONFLICT(id) DO UPDATE SET
+                    balance=excluded.balance,
+                    activated_at=excluded.activated_at,
+                    unlock_price_version=excluded.unlock_price_version
+                """,
+                values: Array(accountValues.dropFirst()))
         }
-        try db.execute("DELETE FROM point_awards")
-        for key in Set(state.awardedKeys) {
-            try db.execute(
-                "INSERT INTO point_awards(award_key) VALUES(?)",
-                values: [.text(key)])
-        }
+        try writeKeySet(
+            table: "point_unlocks", column: "unlock_id",
+            desired: Set(state.unlockedIDs), in: db)
+        try writeKeySet(
+            table: "point_awards", column: "award_key",
+            desired: Set(state.awardedKeys), in: db)
     }
 
     static func readHealthAwards(
@@ -2710,12 +3014,9 @@ extension CoreDatabase {
         _ keys: [String],
         in db: SQLiteConnection
     ) throws {
-        try db.execute("DELETE FROM health_awards")
-        for key in Set(keys) {
-            try db.execute(
-                "INSERT INTO health_awards(period_key) VALUES(?)",
-                values: [.text(key)])
-        }
+        try writeKeySet(
+            table: "health_awards", column: "period_key",
+            desired: Set(keys), in: db)
     }
 
     static func readReminders(
@@ -2735,14 +3036,29 @@ extension CoreDatabase {
         in db: SQLiteConnection
     ) throws {
         let incoming = Set(reminders.map { $0.id.uuidString })
-        let existing = try db.query("SELECT id FROM reminders")
-            .compactMap { $0.first?.string }
-        for id in existing where !incoming.contains(id) {
+        var existingByID: [String: [CoreDatabaseValue]] = [:]
+        for row in try db.query(
+            "SELECT id,sort_order,is_enabled,link_id,payload_json "
+                + "FROM reminders") {
+            guard let id = row.first?.string else { continue }
+            existingByID[id] = row
+            guard !incoming.contains(id) else { continue }
             try db.execute(
                 "DELETE FROM reminders WHERE id = ?",
                 values: [.text(id)])
         }
         for (index, reminder) in reminders.enumerated() {
+            let values: [CoreDatabaseValue] = [
+                .text(reminder.id.uuidString),
+                .int(Int64(index)),
+                CoreJSON.bool(reminder.isEnabled),
+                reminder.linkID.map {
+                    .text($0.uuidString)
+                } ?? .null,
+                CoreJSON.payload(reminder)
+            ]
+            guard existingByID[reminder.id.uuidString] != values
+            else { continue }
             try db.execute(
                 """
                 INSERT INTO reminders(
@@ -2754,15 +3070,7 @@ extension CoreDatabase {
                     link_id=excluded.link_id,
                     payload_json=excluded.payload_json
                 """,
-                values: [
-                    .text(reminder.id.uuidString),
-                    .int(Int64(index)),
-                    CoreJSON.bool(reminder.isEnabled),
-                    reminder.linkID.map {
-                        .text($0.uuidString)
-                    } ?? .null,
-                    CoreJSON.payload(reminder)
-                ])
+                values: values)
         }
     }
 
@@ -2786,6 +3094,10 @@ extension CoreDatabase {
     ) throws {
         let periods = CoreDataSnapshotNormalizer
             .normalizedDayPeriods(input)
+        // A changed set is still replaced as a whole: the
+        // no-overlap triggers would reject some in-place
+        // edits halfway. An unchanged set writes nothing.
+        guard try readDayPeriods(in: db) != periods else { return }
         try db.execute("DELETE FROM day_periods")
         for period in periods {
             try db.execute(
@@ -3000,11 +3312,20 @@ extension CoreDatabase {
     }
 
     static func loadNovelData() -> CoreNovelData {
+        loadNovelDataIfReadable() ?? CoreNovelData()
+    }
+
+    /// Novel data only when the database could actually be
+    /// read. Nil (no database yet, or an anomaly) is not
+    /// the same as an empty novel store, and callers that
+    /// resync memory from the database must not treat it
+    /// as empty. This reads only the novel tables; the
+    /// previous resync read a whole centre-data snapshot
+    /// just to check readability.
+    static func loadNovelDataIfReadable() -> CoreNovelData? {
         prepareForUse()
-        guard databaseExists,
-              let data = try? withDatabase({ try readNovel(in: $0) })
-        else { return CoreNovelData() }
-        return data
+        guard databaseExists else { return nil }
+        return try? withDatabase { try readNovel(in: $0) } ?? nil
     }
 
     static func saveNovelData(_ data: CoreNovelData) {

@@ -6,7 +6,7 @@ import WebKit
 struct NovelDomainSettings: Codable, Equatable {
     var maxConcurrent: Int = 1
     var waitSeconds: Int = 1
-    var prefetchCount: Int = 10
+    var prefetchCount: Int = 1
     var prefetchBasis: String = "current" // current / loaded
     /// Foreground auto-update interval in minutes; 0 = never
     /// auto-update (manual update still works).
@@ -18,8 +18,8 @@ struct NovelDomainSettings: Codable, Equatable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         maxConcurrent = min(3, max(1, try c.decodeIfPresent(Int.self, forKey: .maxConcurrent) ?? 1))
         waitSeconds = min(10, max(1, try c.decodeIfPresent(Int.self, forKey: .waitSeconds) ?? 1))
-        let count = try c.decodeIfPresent(Int.self, forKey: .prefetchCount) ?? 10
-        prefetchCount = [0, 1, 5, 10, 20].contains(count) ? count : 10
+        let count = try c.decodeIfPresent(Int.self, forKey: .prefetchCount) ?? 1
+        prefetchCount = [0, 1, 5, 10, 20].contains(count) ? count : 1
         prefetchBasis = (try c.decodeIfPresent(String.self, forKey: .prefetchBasis)) == "loaded" ? "loaded" : "current"
         let interval = try c.decodeIfPresent(Int.self, forKey: .autoUpdateIntervalMinutes) ?? 360
         autoUpdateIntervalMinutes = [0, 30, 60, 120, 360, 720].contains(interval) ? interval : 360
@@ -27,7 +27,7 @@ struct NovelDomainSettings: Codable, Equatable {
     mutating func normalized() {
         maxConcurrent = min(3, max(1, maxConcurrent))
         waitSeconds = min(10, max(1, waitSeconds))
-        if ![0, 1, 5, 10, 20].contains(prefetchCount) { prefetchCount = 10 }
+        if ![0, 1, 5, 10, 20].contains(prefetchCount) { prefetchCount = 1 }
         if prefetchBasis != "loaded" { prefetchBasis = "current" }
         if ![0, 30, 60, 120, 360, 720].contains(autoUpdateIntervalMinutes) {
             autoUpdateIntervalMinutes = 360
@@ -190,7 +190,8 @@ final class NovelStore: ObservableObject {
            decoded != settings {
             settings = decoded
         }
-        let novel = CoreDatabase.loadNovelData()
+        guard let novel = CoreDatabase.loadNovelDataIfReadable()
+        else { return }
         // Both halves together, without a save in between
         // that could write a half-updated pair back.
         suppressNovelSave = true
@@ -427,6 +428,29 @@ final class NovelStore: ObservableObject {
             guard let top = item.url else { return true }
             return !NovelLinkDetector.samePath(saved, top)
         }
+    }
+
+    /// The furthest saved episode page, by episode order
+    /// rather than save order: position in the remembered
+    /// episode list, or the trailing number of a numeric
+    /// episode URL (`derivedEpisode`). Save order and
+    /// episode order can differ (a later episode saved
+    /// first, an earlier one re-saved later), and the
+    /// prefetch basis "saved pages" means continuing after
+    /// the furthest saved episode. When no saved page's
+    /// episode order can be derived at all, this falls back
+    /// to the last page in first-saved order, as before.
+    func furthestSavedEpisodeURL(for item: LinkItem) -> URL? {
+        let saved = savedEpisodeURLs(for: item)
+        var furthest: (episode: Int, url: URL)?
+        for url in saved {
+            guard let episode = derivedEpisode(
+                itemID: item.id, url: url) else { continue }
+            if furthest == nil || episode >= furthest!.episode {
+                furthest = (episode, url)
+            }
+        }
+        return furthest?.url ?? saved.last
     }
 
     /// 1-based position of a page among the saved episode pages.
@@ -2048,7 +2072,7 @@ final class NovelPrefetchCoordinator: ObservableObject {
         }
         var currentURL: URL?
         if settings.prefetchBasis == "loaded" {
-            currentURL = store.savedEpisodeURLs(for: item).last
+            currentURL = store.furthestSavedEpisodeURL(for: item)
                 ?? store.progress(for: item).flatMap { URL(string: $0.urlString) }
                 ?? item.url
         } else {
@@ -2378,10 +2402,10 @@ struct NovelDomainSettingsView: View {
                     .tint(.primary)
                     Picker("先取りの基準", selection: binding(\.prefetchBasis)) {
                         Text("現在のページ").tag("current")
-                        Text("読込済のページ").tag("loaded")
+                        Text("保存済みのページ").tag("loaded")
                     }
                     .tint(.primary)
-                    Text("更新したときに、次のページを裏で取って保存します。現在のページが基準なら現在から先の分だけを保ち、読込済のページが基準なら更新のたびに増えていきます。")
+                    Text("更新したときに、次のページを裏で取って保存します。現在のページが基準なら現在から先の分だけを保ち、保存済みのページが基準なら更新のたびに増えていきます。")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }

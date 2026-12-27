@@ -346,6 +346,26 @@ final class RewardPointsStore: ObservableObject {
         return true
     }
 
+    /// Batch form of `award` for reconciliation over many
+    /// completions: the centre state is re-read once (not
+    /// once per candidate), already-awarded keys are
+    /// skipped, and the balance / ledger are persisted once
+    /// when something was actually awarded. Keys, amounts
+    /// and once-only meaning are the same as `award`.
+    func awardAll(_ awards: [(key: String, points: Int)]) {
+        guard !awards.isEmpty else { return }
+        refreshCentreState()
+        var changed = false
+        for award in awards
+        where award.points > 0
+            && !awardedKeys.contains(award.key) {
+            awardedKeys.insert(award.key)
+            balance += award.points
+            changed = true
+        }
+        if changed { persist() }
+    }
+
     func hasAwarded(key: String) -> Bool { awardedKeys.contains(key) }
 
     /// Takes back an award (widget undo of an applied done), so the

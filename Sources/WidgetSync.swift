@@ -10,8 +10,9 @@ import WidgetKit
 /// launch, foreground and state refresh, mirroring the Watch flow.
 enum PhoneWidgetSync {
     static func publish(_ snapshot: PhoneWidgetSnapshot) {
-        PhoneWidgetStore.saveSnapshot(snapshot)
-        WidgetCenter.shared.reloadAllTimelines()
+        if PhoneWidgetStore.saveSnapshot(snapshot) {
+            WidgetCenter.shared.reloadAllTimelines()
+        }
     }
 
     static func drainPendingActions() -> [PhoneWidgetAction] {
@@ -88,8 +89,17 @@ enum SurfacePhotoLocalStore {
         ]
         var ok = true
         for (kind, settings) in pairs {
+            let alreadyShared =
+                SurfacePhotoStore.loadSettings(kind)
+                    == settings.normalized
+                && FileManager.default.fileExists(
+                    atPath: fileURL(kind).path)
+                    == (SurfacePhotoStore.loadImageData(kind) != nil)
             ok = SurfacePhotoStore.saveSettings(settings, for: kind) && ok
-            ok = SurfacePhotoStore.saveImageData(loadData(kind), for: kind) && ok
+            if !alreadyShared {
+                ok = SurfacePhotoStore.saveImageData(
+                    loadData(kind), for: kind) && ok
+            }
         }
         return ok
     }

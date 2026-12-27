@@ -37,7 +37,7 @@ final class WatchSyncManager: NSObject, ObservableObject {
         }
     }
 
-    func publish(_ snapshot: WatchSnapshot) {
+    func publish(_ snapshot: WatchSnapshot, force: Bool = false) {
         // Always attach the current Pomodoro state, so republishing
         // the last snapshot (for example when the Watch asks while
         // the iPhone UI is not alive) cannot send a stale timer.
@@ -45,6 +45,18 @@ final class WatchSyncManager: NSObject, ObservableObject {
         snapshot.pomodoro = WatchPomodoroSnapshot(
             state: PomodoroStore.loadEffectiveState(),
             settings: PomodoroStore.loadSettings())
+        if !force,
+           let data = UserDefaults.standard.data(
+               forKey: lastSnapshotKey),
+           var last = try? JSONDecoder().decode(
+               WatchSnapshot.self, from: data) {
+            // Same content apart from the generation time:
+            // the Watch already has this. Explicit requests
+            // and session activation pass force, so a Watch
+            // that lost its copy still gets it then.
+            last.generatedAt = snapshot.generatedAt
+            if last == snapshot { return }
+        }
         if let data = try? JSONEncoder().encode(snapshot) {
             UserDefaults.standard.set(data, forKey: lastSnapshotKey)
         }
@@ -90,7 +102,7 @@ final class WatchSyncManager: NSObject, ObservableObject {
             NotificationCenter.default.post(name: Self.snapshotRequestedNotification, object: nil)
             return
         }
-        publish(snapshot)
+        publish(snapshot, force: true)
     }
 
     /// Actions received from the Watch that ContentView has not applied yet.
