@@ -55,6 +55,51 @@ enum PageArchiveStore {
     /// on the same thread.
     private static let lock = NSRecursiveLock()
 
+    /// Entrance that asked for a save, for the existing
+    /// page diagnostic. No URL or title is recorded.
+    enum SaveOrigin: String {
+        case manual = "手動"
+        case autoUpdate = "自動更新"
+        case prefetch = "先取り"
+        case pending = "保存待ち"
+        case leave = "離脱時"
+        case restore = "リストア"
+        case unknown = "不明"
+    }
+
+    struct RemovalResult: Equatable {
+        var fileRemovalSucceeded = true
+        var catalogRemovalAttempted = false
+        var catalogRemovalSucceeded = false
+        var removedFileCount = 0
+        var removedBytes: Int64 = 0
+    }
+
+    struct SavedPageState: Equatable {
+        var isComplete = false
+        var savedAt: Date?
+        var byteCount: Int64?
+        var fileName: String?
+    }
+
+    private struct DiagnosticState {
+        var archiveExists = false
+        var archiveBytes: Int64 = 0
+        var metadataExists = false
+        var metadataBytes: Int64 = 0
+        var completeCount = 0
+        var catalogCount = 0
+        var catalogBytes: Int64 = 0
+        var ownersExists = false
+
+        var text: String {
+            "本文=\(archiveExists ? String(archiveBytes) : "なし")"
+                + " 記録=\(metadataExists ? String(metadataBytes) : "なし")"
+                + " 完全=\(completeCount) 目録=\(catalogCount)/\(catalogBytes)"
+                + " owners=\(ownersExists)"
+        }
+    }
+
     /// Bumped by every all-pages clear (and single-site clear).
     /// A save that began before the clear carries the old
     /// generation in its token and is discarded when it tries
@@ -89,6 +134,173 @@ enum PageArchiveStore {
         !StartupGuard.isProtected("sites")
             && (CoreDatabase.databaseExists
                 || CoreDatabase.legacyDataExists)
+    }
+
+    private static func diagnostic(_ line: String) {
+        PageDiagnostic.record(line)
+    }
+
+    private static func shortHash(forKey key: String) -> String {
+        fileName(forKey: key)
+    }
+
+    private static func fileBytes(_ url: URL) -> Int64 {
+        Int64((try? url.resourceValues(
+            forKeys: [.fileSizeKey]))?.fileSize ?? 0)
+    }
+
+    private static func standardizedPath(_ url: URL) -> String {
+        url.standardizedFileURL.path
+    }
+
+    private static func isSameFile(
+        _ candidate: URL, protected: URL, base: String
+    ) -> Bool {
+        candidate.lastPathComponent == protected.lastPathComponent
+            || candidate.deletingPathExtension().lastPathComponent == base
+            || standardizedPath(candidate) == standardizedPath(protected)
+            || candidate.resolvingSymlinksInPath().path
+                == protected.resolvingSymlinksInPath().path
+    }
+
+    private static func diagnosticStateLocked(
+        context: Context, key: String, base: String
+    ) -> DiagnosticState {
+        var state = DiagnosticState()
+        var directories: [URL] = []
+        if let storageDir = context.storageDirectory {
+            directories.append(storageDir)
+            state.ownersExists = FileManager.default.fileExists(
+                atPath: ownersURL(in: storageDir).path)
+            let archive = storageDir.appendingPathComponent(
+                "\(base).webarchive")
+            let metadata = storageDir.appendingPathComponent(
+                "\(base).json")
+            state.archiveExists = FileManager.default.fileExists(
+                atPath: archive.path)
+            state.archiveBytes = fileBytes(archive)
+            state.metadataExists = FileManager.default.fileExists(
+                atPath: metadata.path)
+            state.metadataBytes = fileBytes(metadata)
+        }
+        if context.isShared {
+            directories += context.siblingIDs.compactMap {
+                siteDirectory(for: $0)
+            }
+        }
+        var completeKeys: Set<String> = []
+        for directory in directories {
+            for page in pagesInDirectoryLocked(directory)
+            where normalizedURLKey(page.pageURL) == key {
+                completeKeys.insert(
+                    standardizedPath(page.archiveURL))
+            }
+        }
+        state.completeCount = completeKeys.count
+        let entries = CoreDatabase.savedPageCatalog().filter {
+            context.siblingIDs.contains($0.siteID)
+                && ($0.normalizedURL == key
+                    || URL(string: $0.urlString).map(
+                        normalizedURLKey) == key)
+        }
+        state.catalogCount = entries.count
+        state.catalogBytes = entries.map(\.byteCount).max() ?? 0
+        return state
+    }
+
+    /// Installs a staged archive/metadata pair without first
+    /// deleting the destination. Existing destination files
+    /// are moved aside and put back if either half cannot be
+    /// installed or verified. Caller must hold the lock.
+    private static func installPairLocked(
+        stagedArchive: URL, stagedMetadata: URL,
+        destinationArchive: URL, destinationMetadata: URL,
+        expectedKey: String, expectedArchiveBytes: Int64
+    ) throws {
+        let fileManager = FileManager.default
+        let directory = destinationArchive.deletingLastPathComponent()
+        try fileManager.createDirectory(
+            at: directory, withIntermediateDirectories: true)
+        guard fileBytes(stagedArchive) == expectedArchiveBytes,
+              expectedArchiveBytes > 0,
+              let metadataData = try? Data(contentsOf: stagedMetadata),
+              let metadata = try? JSONDecoder().decode(
+                Metadata.self, from: metadataData),
+              let metadataURL = URL(string: metadata.url),
+              normalizedURLKey(metadataURL) == expectedKey
+        else {
+            throw CocoaError(.fileWriteUnknown)
+        }
+        let archiveBackup = directory.appendingPathComponent(
+            ".saved-page-backup-\(UUID().uuidString).webarchive")
+        let metadataBackup = directory.appendingPathComponent(
+            ".saved-page-backup-\(UUID().uuidString).json")
+        var backedUpArchive = false
+        var backedUpMetadata = false
+        var installedArchive = false
+        var installedMetadata = false
+        do {
+            if fileManager.fileExists(atPath: destinationArchive.path) {
+                try fileManager.moveItem(
+                    at: destinationArchive, to: archiveBackup)
+                backedUpArchive = true
+            }
+            if fileManager.fileExists(atPath: destinationMetadata.path) {
+                try fileManager.moveItem(
+                    at: destinationMetadata, to: metadataBackup)
+                backedUpMetadata = true
+            }
+            try fileManager.moveItem(
+                at: stagedArchive, to: destinationArchive)
+            installedArchive = true
+            try fileManager.moveItem(
+                at: stagedMetadata, to: destinationMetadata)
+            installedMetadata = true
+            guard fileBytes(destinationArchive) == expectedArchiveBytes,
+                  let installedData = try? Data(
+                    contentsOf: destinationMetadata),
+                  let installed = try? JSONDecoder().decode(
+                    Metadata.self, from: installedData),
+                  let installedURL = URL(string: installed.url),
+                  normalizedURLKey(installedURL) == expectedKey
+            else { throw CocoaError(.fileWriteUnknown) }
+            if backedUpArchive {
+                try? fileManager.removeItem(at: archiveBackup)
+            }
+            if backedUpMetadata {
+                try? fileManager.removeItem(at: metadataBackup)
+            }
+        } catch {
+            if installedArchive {
+                try? fileManager.removeItem(at: destinationArchive)
+            }
+            if installedMetadata {
+                try? fileManager.removeItem(at: destinationMetadata)
+            }
+            if backedUpArchive {
+                try? fileManager.moveItem(
+                    at: archiveBackup, to: destinationArchive)
+            }
+            if backedUpMetadata {
+                try? fileManager.moveItem(
+                    at: metadataBackup, to: destinationMetadata)
+            }
+            throw error
+        }
+    }
+
+    private static func removeFileLocked(
+        _ url: URL
+    ) -> (succeeded: Bool, bytes: Int64) {
+        let bytes = fileBytes(url)
+        guard FileManager.default.fileExists(atPath: url.path)
+        else { return (true, 0) }
+        do {
+            try FileManager.default.removeItem(at: url)
+            return (!FileManager.default.fileExists(atPath: url.path), bytes)
+        } catch {
+            return (false, bytes)
+        }
     }
 
     static var directory: URL? {
@@ -301,25 +513,67 @@ enum PageArchiveStore {
               let metadata = try? JSONDecoder().decode(Metadata.self, from: metadataData),
               let pageURL = URL(string: metadata.url),
               let itemDir = siteDirectory(for: itemID) else { return }
+        let key = normalizedURLKey(pageURL)
         let base = pageFileName(for: pageURL)
         let archiveURL = itemDir.appendingPathComponent("\(base).webarchive")
         let metadataURL = itemDir.appendingPathComponent("\(base).json")
+        let host = pageURL.host ?? "-"
+        var moved = 0
+        var deleted = 0
+        var failed = 0
         do {
             try FileManager.default.createDirectory(at: itemDir, withIntermediateDirectories: true)
-            if !FileManager.default.fileExists(atPath: archiveURL.path) {
-                try FileManager.default.moveItem(at: legacyArchive, to: archiveURL)
-                var migrated = metadata
-                if migrated.firstSavedAt == nil { migrated.firstSavedAt = metadata.savedAt }
-                if let encoded = try? JSONEncoder().encode(migrated) {
-                    try? encoded.write(to: metadataURL, options: .atomic)
+            let destinationComplete = pagesInDirectoryLocked(itemDir).contains {
+                normalizedURLKey($0.pageURL) == key
+                    && standardizedPath($0.archiveURL) == standardizedPath(archiveURL)
+            }
+            if destinationComplete {
+                let archiveRemoval = removeFileLocked(legacyArchive)
+                let metadataRemoval = removeFileLocked(legacyMetadata)
+                if archiveRemoval.succeeded && metadataRemoval.succeeded {
+                    deleted += 1
+                } else {
+                    failed += 1
                 }
             } else {
-                try? FileManager.default.removeItem(at: legacyArchive)
+                var migrated = metadata
+                if migrated.firstSavedAt == nil {
+                    migrated.firstSavedAt = metadata.savedAt
+                }
+                let stagedArchive = itemDir.appendingPathComponent(
+                    ".saved-page-staged-\(UUID().uuidString).webarchive")
+                let stagedMetadata = itemDir.appendingPathComponent(
+                    ".saved-page-staged-\(UUID().uuidString).json")
+                defer {
+                    try? FileManager.default.removeItem(at: stagedArchive)
+                    try? FileManager.default.removeItem(at: stagedMetadata)
+                }
+                try FileManager.default.copyItem(
+                    at: legacyArchive, to: stagedArchive)
+                try JSONEncoder().encode(migrated).write(
+                    to: stagedMetadata, options: .atomic)
+                try installPairLocked(
+                    stagedArchive: stagedArchive,
+                    stagedMetadata: stagedMetadata,
+                    destinationArchive: archiveURL,
+                    destinationMetadata: metadataURL,
+                    expectedKey: key,
+                    expectedArchiveBytes: fileBytes(legacyArchive))
+                let archiveRemoval = removeFileLocked(legacyArchive)
+                let metadataRemoval = removeFileLocked(legacyMetadata)
+                if archiveRemoval.succeeded && metadataRemoval.succeeded {
+                    moved += 1
+                } else {
+                    failed += 1
+                }
             }
-            try? FileManager.default.removeItem(at: legacyMetadata)
         } catch {
-            // Leave the legacy files in place; load() still finds them
-            // through this migration on the next attempt.
+            failed += 1
+        }
+        if moved > 0 || deleted > 0 || failed > 0 {
+            diagnostic(
+                "移行 host=\(host) hash=\(shortHash(forKey: key))"
+                    + " 種別=旧形式 移動=\(moved) 削除=\(deleted) 失敗=\(failed)")
         }
     }
 
@@ -421,9 +675,9 @@ enum PageArchiveStore {
         else { return }
         let fileManager = FileManager.default
         var changed = false
-        // The shared side, indexed once: a novel can hold
-        // many pages, and rescanning per moved page would
-        // make the first access quadratic.
+        var moved = 0
+        var deleted = 0
+        var failed = 0
         var sharedByKey: [String: SavedPage] = [:]
         for page in deduplicated(
             pagesInDirectoryLocked(sharedDir)) {
@@ -439,107 +693,78 @@ enum PageArchiveStore {
                 let sharedPage = sharedByKey[key]
                 if let sharedPage,
                    sharedPage.savedAt >= page.savedAt {
-                    // Duplicate, and the shared copy is the
-                    // newest: the per-site copy goes.
-                    try? fileManager.removeItem(
-                        at: page.archiveURL)
-                    try? fileManager.removeItem(
-                        at: page.metadataURL)
-                    changed = true
+                    let archiveRemoval = removeFileLocked(page.archiveURL)
+                    let metadataRemoval = removeFileLocked(page.metadataURL)
+                    if archiveRemoval.succeeded
+                        && metadataRemoval.succeeded {
+                        deleted += 1
+                        changed = true
+                    } else {
+                        failed += 1
+                    }
                     continue
                 }
                 do {
                     try fileManager.createDirectory(
                         at: sharedDir,
                         withIntermediateDirectories: true)
-                    if let sharedPage {
-                        // The per-site copy is newer and
-                        // replaces the shared one, keeping
-                        // the earliest first-saved date and
-                        // any validators only the old copy
-                        // had.
-                        try? fileManager.removeItem(
-                            at: sharedPage.archiveURL)
-                        try? fileManager.removeItem(
-                            at: sharedPage.metadataURL)
-                        let metadata = Metadata(
-                            url: page.pageURL.absoluteString,
-                            savedAt: page.savedAt,
-                            firstSavedAt: min(
-                                page.firstSavedAt,
-                                sharedPage.firstSavedAt),
-                            etag: page.etag ?? sharedPage.etag,
-                            lastModified: page.lastModified
-                                ?? sharedPage.lastModified)
-                        let base = pageFileName(for: page.pageURL)
-                        try fileManager.moveItem(
-                            at: page.archiveURL,
-                            to: sharedDir.appendingPathComponent(
-                                "\(base).webarchive"))
-                        try? fileManager.removeItem(
-                            at: page.metadataURL)
-                        if let encoded = try? JSONEncoder()
-                            .encode(metadata) {
-                            try? encoded.write(
-                                to: sharedDir
-                                    .appendingPathComponent(
-                                        "\(base).json"),
-                                options: .atomic)
-                        }
-                    } else {
-                        let base = pageFileName(for: page.pageURL)
-                        let archiveDestination = sharedDir
-                            .appendingPathComponent(
-                                "\(base).webarchive")
-                        let metadataDestination = sharedDir
-                            .appendingPathComponent("\(base).json")
-                        // An archive file with no metadata is
-                        // not a usable page; it does not block
-                        // the real page moving in.
-                        if fileManager.fileExists(
-                            atPath: archiveDestination.path) {
-                            try? fileManager.removeItem(
-                                at: archiveDestination)
-                        }
-                        if fileManager.fileExists(
-                            atPath: metadataDestination.path) {
-                            try? fileManager.removeItem(
-                                at: metadataDestination)
-                        }
-                        try fileManager.moveItem(
-                            at: page.archiveURL,
-                            to: archiveDestination)
-                        try? fileManager.moveItem(
-                            at: page.metadataURL,
-                            to: metadataDestination)
-                    }
-                    let base = pageFileName(for: page.pageURL)
-                    sharedByKey[key] = SavedPage(
-                        archiveURL: sharedDir
-                            .appendingPathComponent(
-                                "\(base).webarchive"),
-                        metadataURL: sharedDir
-                            .appendingPathComponent(
-                                "\(base).json"),
-                        pageURL: page.pageURL,
+                    let metadata = Metadata(
+                        url: page.pageURL.absoluteString,
+                        savedAt: page.savedAt,
                         firstSavedAt: min(
                             page.firstSavedAt,
                             sharedPage?.firstSavedAt
                                 ?? page.firstSavedAt),
-                        savedAt: page.savedAt,
                         etag: page.etag ?? sharedPage?.etag,
                         lastModified: page.lastModified
                             ?? sharedPage?.lastModified)
-                    changed = true
+                    let base = pageFileName(for: page.pageURL)
+                    let archiveDestination = sharedDir
+                        .appendingPathComponent("\(base).webarchive")
+                    let metadataDestination = sharedDir
+                        .appendingPathComponent("\(base).json")
+                    let stagedArchive = sharedDir.appendingPathComponent(
+                        ".saved-page-staged-\(UUID().uuidString).webarchive")
+                    let stagedMetadata = sharedDir.appendingPathComponent(
+                        ".saved-page-staged-\(UUID().uuidString).json")
+                    defer {
+                        try? fileManager.removeItem(at: stagedArchive)
+                        try? fileManager.removeItem(at: stagedMetadata)
+                    }
+                    try fileManager.copyItem(
+                        at: page.archiveURL, to: stagedArchive)
+                    try JSONEncoder().encode(metadata).write(
+                        to: stagedMetadata, options: .atomic)
+                    try installPairLocked(
+                        stagedArchive: stagedArchive,
+                        stagedMetadata: stagedMetadata,
+                        destinationArchive: archiveDestination,
+                        destinationMetadata: metadataDestination,
+                        expectedKey: key,
+                        expectedArchiveBytes: fileBytes(page.archiveURL))
+                    let archiveRemoval = removeFileLocked(page.archiveURL)
+                    let metadataRemoval = removeFileLocked(page.metadataURL)
+                    if archiveRemoval.succeeded
+                        && metadataRemoval.succeeded {
+                        moved += 1
+                        changed = true
+                    } else {
+                        failed += 1
+                    }
+                    sharedByKey[key] = SavedPage(
+                        archiveURL: archiveDestination,
+                        metadataURL: metadataDestination,
+                        pageURL: page.pageURL,
+                        firstSavedAt: metadata.firstSavedAt
+                            ?? page.firstSavedAt,
+                        savedAt: page.savedAt,
+                        etag: metadata.etag,
+                        lastModified: metadata.lastModified)
                 } catch {
-                    // Leave that page where it is; the merged
-                    // read below still finds it, and the next
-                    // access retries the move.
+                    failed += 1
                     continue
                 }
             }
-            // The per-site directory goes only when nothing
-            // is left in it.
             if let remaining = try? fileManager
                 .contentsOfDirectory(atPath: legacyDir.path),
                remaining.isEmpty {
@@ -550,6 +775,12 @@ enum PageArchiveStore {
             recordOwnersLocked(
                 in: sharedDir, registeredURL: registeredURL,
                 adding: context.siblingIDs)
+        }
+        if moved > 0 || deleted > 0 || failed > 0 {
+            diagnostic(
+                "移行 host=\(registeredURL.host ?? "-")"
+                    + " hash=\(context.normalizedRegisteredKey.map(shortHash(forKey:)) ?? "-")"
+                    + " 種別=共有 移動=\(moved) 削除=\(deleted) 失敗=\(failed)")
         }
         if changed, canSyncCatalog {
             syncCatalogLocked(
@@ -625,85 +856,203 @@ enum PageArchiveStore {
                      pageURL: URL, data: Data,
                      etag: String? = nil,
                      lastModified: String? = nil,
-                     token: SaveToken? = nil) -> Bool {
-        guard !data.isEmpty, data.count <= maxBytes else {
-            return false
-        }
+                     token: SaveToken? = nil,
+                     origin: SaveOrigin = .unknown) -> Bool {
         lock.lock()
         defer { lock.unlock() }
-        if let token, token.generation != clearGeneration {
+        let key = normalizedURLKey(pageURL)
+        let base = fileName(forKey: key)
+        let host = pageURL.host ?? "-"
+        let hash = shortHash(forKey: key)
+        let context = contextLocked(
+            itemID: itemID, registeredURL: registeredURL)
+        let before = diagnosticStateLocked(
+            context: context, key: key, base: base)
+        func fail(_ reason: String) -> Bool {
+            let after = diagnosticStateLocked(
+                context: context, key: key, base: base)
+            diagnostic(
+                "保存失敗 入口=\(origin.rawValue) host=\(host) hash=\(hash)"
+                    + " 理由=\(reason) 前[\(before.text)] 後[\(after.text)]")
             return false
         }
-        let context = makeContext(
-            itemID: itemID, registeredURL: registeredURL)
-        guard let storageDir = context.storageDirectory
-        else { return false }
+        guard let directory = context.storageDirectory else {
+            return fail("保存先なし")
+        }
+        if let token,
+           token.generation != context.generation {
+            return fail("世代不一致")
+        }
+        guard !data.isEmpty else { return fail("本文0") }
+        migrateLegacyLocked(itemID: itemID)
         migrateToSharedLocked(context)
+        let existing = pagesInDirectoryLocked(directory)
+            .first { normalizedURLKey($0.pageURL) == key }
+        let now = Date()
+        let metadata = Metadata(
+            url: pageURL.absoluteString,
+            savedAt: now,
+            firstSavedAt: existing?.firstSavedAt
+                ?? existing?.savedAt ?? now,
+            etag: etag, lastModified: lastModified)
+        let archiveURL = directory.appendingPathComponent(
+            "\(base).webarchive")
+        let metadataURL = directory.appendingPathComponent(
+            "\(base).json")
+        let stagedArchive = directory.appendingPathComponent(
+            ".saved-page-staged-\(UUID().uuidString).webarchive")
+        let stagedMetadata = directory.appendingPathComponent(
+            ".saved-page-staged-\(UUID().uuidString).json")
+        defer {
+            try? FileManager.default.removeItem(at: stagedArchive)
+            try? FileManager.default.removeItem(at: stagedMetadata)
+        }
         do {
             try FileManager.default.createDirectory(
-                at: storageDir, withIntermediateDirectories: true)
-            let key = normalizedURLKey(pageURL)
-            let existing = deduplicated(
-                pagesInDirectoryLocked(storageDir))
-                .first { normalizedURLKey($0.pageURL) == key }
-            let firstSavedAt = existing?.firstSavedAt ?? Date()
-            let keptETag = etag ?? existing?.etag
-            let keptLastModified = lastModified
-                ?? existing?.lastModified
-            let base = pageFileName(for: pageURL)
-            let archiveURL = storageDir.appendingPathComponent(
-                "\(base).webarchive")
-            let metadataURL = storageDir.appendingPathComponent(
-                "\(base).json")
-            try data.write(to: archiveURL, options: .atomic)
-            let savedAt = Date()
-            let metadata = Metadata(
-                url: pageURL.absoluteString, savedAt: savedAt,
-                firstSavedAt: firstSavedAt,
-                etag: keptETag, lastModified: keptLastModified)
-            if let encoded = try? JSONEncoder().encode(metadata) {
-                try? encoded.write(
-                    to: metadataURL, options: .atomic)
-            }
-            // An older duplicate of this page under another
-            // file name (written before the normalisation
-            // rules settled) goes now that the new copy is
-            // in place.
-            for page in pagesInDirectoryLocked(storageDir)
-            where normalizedURLKey(page.pageURL) == key
-                && page.archiveURL != archiveURL {
-                try? FileManager.default.removeItem(
-                    at: page.archiveURL)
-                try? FileManager.default.removeItem(
-                    at: page.metadataURL)
-            }
-            if context.isShared,
-               let registered = context.registeredURL {
-                recordOwnersLocked(
-                    in: storageDir, registeredURL: registered,
-                    adding: context.siblingIDs)
-            }
-            if canSyncCatalog {
-                for siteID in context.siblingIDs {
-                    CoreDatabase.upsertSavedPageCatalog(
-                        SavedPageCatalogEntry(
-                            siteID: siteID,
-                            urlString: pageURL.absoluteString,
-                            normalizedURL: key,
-                            fileName: archiveURL
-                                .lastPathComponent,
-                            savedAt: savedAt,
-                            firstSavedAt: firstSavedAt,
-                            etag: keptETag,
-                            lastModified: keptLastModified,
-                            byteCount: Int64(data.count)))
-                }
-            }
-            return true
+                at: directory, withIntermediateDirectories: true)
+            try data.write(to: stagedArchive, options: .atomic)
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.sortedKeys]
+            try encoder.encode(metadata).write(
+                to: stagedMetadata, options: .atomic)
+            try installPairLocked(
+                stagedArchive: stagedArchive,
+                stagedMetadata: stagedMetadata,
+                destinationArchive: archiveURL,
+                destinationMetadata: metadataURL,
+                expectedKey: key,
+                expectedArchiveBytes: Int64(data.count))
         } catch {
-            // Keep the previous archive if the write failed midway.
-            return false
+            return fail("書込み")
         }
+
+        // Remove older duplicates of the same page (for
+        // example a file written under an older naming
+        // scheme). The pair just installed is protected by
+        // file name, base name and standardised path, so a
+        // duplicate judgement can never delete the new save.
+        var candidateDirectories: [(URL, Bool)] = [(directory, false)]
+        if context.isShared {
+            candidateDirectories += context.siblingIDs.compactMap {
+                siteDirectory(for: $0).map { ($0, true) }
+            }
+        }
+        var candidates: [(page: SavedPage, perSite: Bool)] = []
+        for (candidateDirectory, perSite) in candidateDirectories {
+            for page in pagesInDirectoryLocked(candidateDirectory)
+            where normalizedURLKey(page.pageURL) == key {
+                candidates.append((page, perSite))
+            }
+        }
+        var duplicateDeleted = 0
+        var duplicateBytes: Int64 = 0
+        var duplicateFailed = 0
+        for candidate in candidates {
+            let page = candidate.page
+            let sameArchiveName = page.archiveURL.lastPathComponent
+                == archiveURL.lastPathComponent
+            let sameMetadataName = page.metadataURL.lastPathComponent
+                == metadataURL.lastPathComponent
+            let sameBase = page.archiveURL
+                .deletingPathExtension().lastPathComponent == base
+            let urlEqual = page.archiveURL == archiveURL
+                || page.metadataURL == metadataURL
+            let pathEqual = standardizedPath(page.archiveURL)
+                    == standardizedPath(archiveURL)
+                || standardizedPath(page.metadataURL)
+                    == standardizedPath(metadataURL)
+            let protected = isSameFile(
+                    page.archiveURL, protected: archiveURL, base: base)
+                || isSameFile(
+                    page.metadataURL, protected: metadataURL, base: base)
+            if protected {
+                // The installed pair itself is an expected
+                // candidate; record it separately only when
+                // one of the identity comparisons disagrees,
+                // which is the case that needs explaining.
+                if !(sameArchiveName && sameMetadataName
+                    && sameBase && urlEqual && pathEqual) {
+                diagnostic(
+                    "重複除外 入口=\(origin.rawValue) host=\(host) hash=\(hash)"
+                        + " 候補=\(candidates.count) 同名=\(sameArchiveName || sameMetadataName)"
+                        + " 同base=\(sameBase) URL等価=\(urlEqual)"
+                        + " 標準パス等価=\(pathEqual) 削除=なし")
+                }
+                continue
+            }
+            let archiveRemoval = removeFileLocked(page.archiveURL)
+            let metadataRemoval = removeFileLocked(page.metadataURL)
+            let removedBytes = (archiveRemoval.succeeded
+                    ? archiveRemoval.bytes : 0)
+                + (metadataRemoval.succeeded
+                    ? metadataRemoval.bytes : 0)
+            if archiveRemoval.succeeded
+                && metadataRemoval.succeeded {
+                duplicateDeleted += 1
+                duplicateBytes += removedBytes
+            } else {
+                duplicateFailed += 1
+            }
+            diagnostic(
+                "重複削除 入口=\(origin.rawValue) host=\(host) hash=\(hash)"
+                    + " 候補=\(candidates.count) 同名=\(sameArchiveName || sameMetadataName)"
+                    + " 同base=\(sameBase) URL等価=\(urlEqual)"
+                    + " 標準パス等価=\(pathEqual)"
+                    + " 本文削除=\(archiveRemoval.succeeded)/\(archiveRemoval.bytes)"
+                    + " 記録削除=\(metadataRemoval.succeeded)/\(metadataRemoval.bytes)"
+                    + " perSite=\(candidate.perSite)")
+        }
+
+        // Success means the complete pair is still there
+        // after every deletion above. The catalogue is only
+        // written after that check, never as a substitute.
+        let installed = pagesInDirectoryLocked(directory)
+            .first { normalizedURLKey($0.pageURL) == key }
+        guard let installed,
+              standardizedPath(installed.archiveURL)
+                == standardizedPath(archiveURL),
+              fileBytes(archiveURL) == Int64(data.count),
+              fileManagerFileExists(metadataURL)
+        else {
+            return fail("保存後確認")
+        }
+        var ownersSucceeded = true
+        if context.isShared {
+            ownersSucceeded = recordOwnerLocked(
+                directory: directory, context: context)
+        }
+        var catalogAttempted = false
+        var catalogSucceeded = false
+        if context.canSyncCatalog {
+            catalogAttempted = true
+            catalogSucceeded = true
+            for sibling in context.siblingIDs {
+                let ok = CoreDatabase.upsertSavedPageCatalog(
+                    SavedPageCatalogEntry(
+                        siteID: sibling,
+                        normalizedURL: key,
+                        urlString: pageURL.absoluteString,
+                        savedAt: now,
+                        firstSavedAt: metadata.firstSavedAt,
+                        byteCount: Int64(data.count),
+                        etag: etag,
+                        lastModified: lastModified))
+                catalogSucceeded = catalogSucceeded && ok
+            }
+        }
+        let after = diagnosticStateLocked(
+            context: context, key: key, base: base)
+        diagnostic(
+            "保存成功 入口=\(origin.rawValue) host=\(host) hash=\(hash)"
+                + " 前[\(before.text)] 後[\(after.text)]"
+                + " 重複候補=\(candidates.count) 重複削除=\(duplicateDeleted)/\(duplicateBytes)"
+                + " 重複失敗=\(duplicateFailed) owners=\(ownersSucceeded)"
+                + " 目録更新=\(catalogAttempted)/\(catalogSucceeded)")
+        return true
+    }
+
+    private static func fileManagerFileExists(_ url: URL) -> Bool {
+        FileManager.default.fileExists(atPath: url.path)
     }
 
     static func save(itemID: UUID, pageURL: URL, data: Data,
@@ -1107,37 +1456,38 @@ enum PageArchiveStore {
             let base = pageFileName(for: page.pageURL)
             let archiveDestination = storageDir
                 .appendingPathComponent("\(base).webarchive")
-            // Write beside the destination first, then move
-            // into place, so an interrupted copy never
-            // leaves a half-written archive under the real
-            // name. An orphan archive file without metadata
-            // (not a usable page) is replaced.
-            let temporary = storageDir.appendingPathComponent(
-                ".restore-\(UUID().uuidString).tmp")
-            do {
-                try fileManager.copyItem(
-                    at: page.stagedArchiveURL, to: temporary)
-                if fileManager.fileExists(
-                    atPath: archiveDestination.path) {
-                    try fileManager.removeItem(
-                        at: archiveDestination)
-                }
-                try fileManager.moveItem(
-                    at: temporary, to: archiveDestination)
-            } catch {
-                try? fileManager.removeItem(at: temporary)
-                throw error
-            }
+            let metadataDestination = storageDir
+                .appendingPathComponent("\(base).json")
+            let stagedArchive = storageDir.appendingPathComponent(
+                ".saved-page-staged-\(UUID().uuidString).webarchive")
+            let stagedMetadata = storageDir.appendingPathComponent(
+                ".saved-page-staged-\(UUID().uuidString).json")
             let metadata = Metadata(
                 url: page.pageURL.absoluteString,
                 savedAt: page.savedAt,
                 firstSavedAt: page.firstSavedAt,
                 etag: page.etag,
                 lastModified: page.lastModified)
-            try JSONEncoder().encode(metadata).write(
-                to: storageDir.appendingPathComponent(
-                    "\(base).json"),
-                options: .atomic)
+            do {
+                try fileManager.copyItem(
+                    at: page.stagedArchiveURL, to: stagedArchive)
+                try JSONEncoder().encode(metadata).write(
+                    to: stagedMetadata, options: .atomic)
+                try installPairLocked(
+                    stagedArchive: stagedArchive,
+                    stagedMetadata: stagedMetadata,
+                    destinationArchive: archiveDestination,
+                    destinationMetadata: metadataDestination,
+                    expectedKey: key,
+                    expectedArchiveBytes: page.byteCount)
+            } catch {
+                try? fileManager.removeItem(at: stagedArchive)
+                try? fileManager.removeItem(at: stagedMetadata)
+                diagnostic(
+                    "移行 host=\(page.pageURL.host ?? "-") hash=\(shortHash(forKey: key))"
+                        + " 種別=追加リストア 移動=0 削除=0 失敗=1")
+                throw error
+            }
             if context.isShared,
                let registered = context.registeredURL {
                 recordOwnersLocked(
@@ -1162,6 +1512,10 @@ enum PageArchiveStore {
                             byteCount: page.byteCount))
                 }
             }
+        }
+        if added > 0 {
+            diagnostic(
+                "移行 種別=追加リストア 移動=\(added) 削除=0 失敗=0")
         }
         return added
     }
@@ -1210,6 +1564,27 @@ enum PageArchiveStore {
         }
     }
 
+    /// Complete-file state for one page. A catalogue row
+    /// without the archive/metadata pair is not complete
+    /// and must be fetched again on the next update.
+    static func savedPageState(
+        itemID: UUID, registeredURL: URL?, pageURL: URL
+    ) -> SavedPageState {
+        lock.lock()
+        defer { lock.unlock() }
+        let context = makeContext(
+            itemID: itemID, registeredURL: registeredURL)
+        let key = normalizedURLKey(pageURL)
+        guard let page = savedPagesLocked(context).first(where: {
+            normalizedURLKey($0.pageURL) == key
+        }) else { return SavedPageState() }
+        return SavedPageState(
+            isComplete: true,
+            savedAt: page.savedAt,
+            byteCount: fileBytes(page.archiveURL),
+            fileName: page.archiveURL.lastPathComponent)
+    }
+
     static func hasSavedPage(itemID: UUID, pageURL: URL) -> Bool {
         hasSavedPage(
             itemID: itemID, registeredURL: nil, pageURL: pageURL)
@@ -1229,8 +1604,13 @@ enum PageArchiveStore {
         let page = savedPagesLocked(context).first {
             normalizedURLKey($0.pageURL) == key
         }
-        var etag = page?.etag
-        var lastModified = page?.lastModified
+        // Catalogue-only rows carry no validators: without
+        // a complete saved pair the next update must fetch
+        // the page again instead of trusting an unchanged
+        // answer for a body that is not there.
+        guard let page else { return (nil, nil) }
+        var etag = page.etag
+        var lastModified = page.lastModified
         if CoreDatabase.databaseExists
             || CoreDatabase.legacyDataExists {
             // The catalogue is the centre-data record. Rows
@@ -1372,54 +1752,63 @@ enum PageArchiveStore {
             })
         var moved: [SavedPage] = []
         var copied: [SavedPage] = []
+        var failed = 0
         for page in pages
         where !destinationKeys.contains(
             normalizedURLKey(page.pageURL)) {
+            let key = normalizedURLKey(page.pageURL)
             do {
                 try FileManager.default.createDirectory(
                     at: destinationDir,
                     withIntermediateDirectories: true)
+                let base = pageFileName(for: page.pageURL)
                 let archiveDestination = destinationDir
-                    .appendingPathComponent(
-                        page.archiveURL.lastPathComponent)
+                    .appendingPathComponent("\(base).webarchive")
                 let metadataDestination = destinationDir
+                    .appendingPathComponent("\(base).json")
+                let stagedArchive = destinationDir
                     .appendingPathComponent(
-                        page.metadataURL.lastPathComponent)
-                guard !FileManager.default.fileExists(
-                    atPath: archiveDestination.path) else {
-                    continue
+                        ".saved-page-staged-\(UUID().uuidString).webarchive")
+                let stagedMetadata = destinationDir
+                    .appendingPathComponent(
+                        ".saved-page-staged-\(UUID().uuidString).json")
+                defer {
+                    try? FileManager.default.removeItem(at: stagedArchive)
+                    try? FileManager.default.removeItem(at: stagedMetadata)
                 }
+                try FileManager.default.copyItem(
+                    at: page.archiveURL, to: stagedArchive)
+                try FileManager.default.copyItem(
+                    at: page.metadataURL, to: stagedMetadata)
+                try installPairLocked(
+                    stagedArchive: stagedArchive,
+                    stagedMetadata: stagedMetadata,
+                    destinationArchive: archiveDestination,
+                    destinationMetadata: metadataDestination,
+                    expectedKey: key,
+                    expectedArchiveBytes: fileBytes(page.archiveURL))
                 if source.isShared {
-                    // Shared pages stay for the registrations
-                    // that still share them; the destination
-                    // gets its own copy.
-                    try FileManager.default.copyItem(
-                        at: page.archiveURL,
-                        to: archiveDestination)
-                    if FileManager.default.fileExists(
-                        atPath: page.metadataURL.path) {
-                        try? FileManager.default.copyItem(
-                            at: page.metadataURL,
-                            to: metadataDestination)
-                    }
                     copied.append(page)
                 } else {
-                    try FileManager.default.moveItem(
-                        at: page.archiveURL,
-                        to: archiveDestination)
-                    if FileManager.default.fileExists(
-                        atPath: page.metadataURL.path) {
-                        try? FileManager.default.moveItem(
-                            at: page.metadataURL,
-                            to: metadataDestination)
+                    let archiveRemoval = removeFileLocked(page.archiveURL)
+                    let metadataRemoval = removeFileLocked(page.metadataURL)
+                    if archiveRemoval.succeeded
+                        && metadataRemoval.succeeded {
+                        moved.append(page)
+                    } else {
+                        failed += 1
+                        copied.append(page)
                     }
-                    moved.append(page)
                 }
             } catch {
-                // Leave that page where it is; the restore
-                // itself must not fail over a saved page.
+                failed += 1
                 continue
             }
+        }
+        if !moved.isEmpty || !copied.isEmpty || failed > 0 {
+            diagnostic(
+                "移行 種別=引き継ぎ 移動=\(moved.count)"
+                    + " コピー=\(copied.count) 削除=\(moved.count) 失敗=\(failed)")
         }
         if destination.isShared,
            let registered = destination.registeredURL,
@@ -1492,7 +1881,7 @@ enum PageArchiveStore {
         guard !targets.isEmpty else { return 0 }
         removePages(
             itemID: itemID, registeredURL: registeredURL,
-            pageURLs: targets)
+            pageURLs: targets, caller: "既読削除")
         return targets.count
     }
 
@@ -1500,65 +1889,163 @@ enum PageArchiveStore {
     /// pages of a novel, for example), catalogue included.
     /// Shared pages go for every registration of the URL:
     /// they are the same pages.
+    @discardableResult
     static func removePages(
-        itemID: UUID, registeredURL: URL?, pageURLs: [URL]
-    ) {
+        itemID: UUID, registeredURL: URL?, pageURLs: [URL],
+        caller: String = "不明",
+        expectedState: SavedPageState? = nil
+    ) -> RemovalResult {
         lock.lock()
         defer { lock.unlock() }
         let context = makeContext(
             itemID: itemID, registeredURL: registeredURL)
         let keys = Set(pageURLs.map(normalizedURLKey))
-        var directories: [URL] = []
-        if let storageDir = context.storageDirectory {
-            directories.append(storageDir)
-        }
-        if context.isShared {
-            directories += context.siblingIDs.compactMap {
-                siteDirectory(for: $0)
+        var result = RemovalResult()
+        var allCatalogSucceeded = true
+        for pageURL in pageURLs {
+            let key = normalizedURLKey(pageURL)
+            let base = fileName(forKey: key)
+            let before = diagnosticStateLocked(
+                context: context, key: key, base: base)
+            if let expectedState {
+                let current = savedPagesLocked(context).first {
+                    normalizedURLKey($0.pageURL) == key
+                }
+                let unchanged = current.map {
+                    $0.savedAt == expectedState.savedAt
+                        && fileBytes($0.archiveURL)
+                            == expectedState.byteCount
+                        && $0.archiveURL.lastPathComponent
+                            == expectedState.fileName
+                } ?? false
+                if !unchanged {
+                    result.fileRemovalSucceeded = false
+                    diagnostic(
+                        "削除見送り 呼び出し元=\(caller)"
+                            + " host=\(pageURL.host ?? "-") hash=\(shortHash(forKey: key))"
+                            + " 理由=保存版が変わった 前[\(before.text)]"
+                            + " sibling=\(context.siblingIDs.count)")
+                    continue
+                }
             }
-        }
-        for directory in directories {
-            for page in pagesInDirectoryLocked(directory)
-            where keys.contains(normalizedURLKey(page.pageURL)) {
-                try? FileManager.default.removeItem(
-                    at: page.archiveURL)
-                try? FileManager.default.removeItem(
-                    at: page.metadataURL)
+            var directories: [URL] = []
+            if let storageDir = context.storageDirectory {
+                directories.append(storageDir)
             }
-        }
-        if canSyncCatalog {
-            for siteID in context.siblingIDs {
-                CoreDatabase.removeSavedPageCatalog(
-                    siteID: siteID,
-                    normalizedURLs: Array(keys))
+            if context.isShared {
+                directories += context.siblingIDs.compactMap {
+                    siteDirectory(for: $0)
+                }
             }
+            var seen: Set<String> = []
+            for directory in directories {
+                for page in pagesInDirectoryLocked(directory)
+                where normalizedURLKey(page.pageURL) == key {
+                    let identity = standardizedPath(page.archiveURL)
+                    guard seen.insert(identity).inserted else { continue }
+                    let archiveRemoval = removeFileLocked(page.archiveURL)
+                    let metadataRemoval = removeFileLocked(page.metadataURL)
+                    result.fileRemovalSucceeded =
+                        result.fileRemovalSucceeded
+                        && archiveRemoval.succeeded
+                        && metadataRemoval.succeeded
+                    if archiveRemoval.succeeded {
+                        result.removedFileCount += 1
+                        result.removedBytes += archiveRemoval.bytes
+                    }
+                    if metadataRemoval.succeeded {
+                        result.removedFileCount += 1
+                        result.removedBytes += metadataRemoval.bytes
+                    }
+                }
+            }
+            var catalogAttempted = false
+            var catalogSucceeded = false
+            if canSyncCatalog {
+                catalogAttempted = true
+                catalogSucceeded = true
+                for siteID in context.siblingIDs {
+                    catalogSucceeded = CoreDatabase
+                        .removeSavedPageCatalog(
+                            siteID: siteID,
+                            normalizedURLs: [key])
+                        && catalogSucceeded
+                }
+            }
+            result.catalogRemovalAttempted =
+                result.catalogRemovalAttempted || catalogAttempted
+            if catalogAttempted {
+                allCatalogSucceeded = allCatalogSucceeded
+                    && catalogSucceeded
+            }
+            result.catalogRemovalSucceeded =
+                result.catalogRemovalAttempted
+                && allCatalogSucceeded
+            let after = diagnosticStateLocked(
+                context: context, key: key, base: base)
+            diagnostic(
+                "削除 呼び出し元=\(caller) host=\(pageURL.host ?? "-")"
+                    + " hash=\(shortHash(forKey: key)) 前[\(before.text)] 後[\(after.text)]"
+                    + " ファイル削除=\(result.fileRemovalSucceeded)"
+                    + " 目録削除=\(catalogAttempted)/\(catalogSucceeded)"
+                    + " sibling=\(context.siblingIDs.count)")
         }
+        _ = keys
+        return result
     }
 
-    static func removePages(itemID: UUID, pageURLs: [URL]) {
+    @discardableResult
+    static func removePages(
+        itemID: UUID, pageURLs: [URL], caller: String = "不明"
+    ) -> RemovalResult {
         removePages(
             itemID: itemID, registeredURL: nil,
-            pageURLs: pageURLs)
+            pageURLs: pageURLs, caller: caller)
     }
 
     /// Removes a site's saved pages and their catalogue
     /// rows. When another registration of the same URL
     /// remains, the shared pages stay for it and only this
     /// registration's rows and per-site files go.
-    static func remove(itemID: UUID, registeredURL: URL?) {
+    @discardableResult
+    static func remove(
+        itemID: UUID, registeredURL: URL?,
+        caller: String = "不明"
+    ) -> RemovalResult {
         lock.lock()
         defer { lock.unlock() }
         bumpClearGenerationLocked()
         let context = makeContext(
             itemID: itemID, registeredURL: registeredURL)
-        removeFilesOnlyLocked(context: context)
+        let beforePages = savedPagesLocked(context).count
+        let beforeCatalog = CoreDatabase
+            .savedPageCatalog(siteID: itemID).count
+        var result = removeFilesOnlyLocked(context: context)
         if canSyncCatalog {
-            CoreDatabase.removeSavedPageCatalog(siteID: itemID)
+            result.catalogRemovalAttempted = true
+            result.catalogRemovalSucceeded = CoreDatabase
+                .removeSavedPageCatalog(siteID: itemID)
         }
+        let afterPages = savedPagesLocked(context).count
+        let afterCatalog = CoreDatabase
+            .savedPageCatalog(siteID: itemID).count
+        diagnostic(
+            "削除 呼び出し元=\(caller)"
+                + " host=\(registeredURL?.host ?? "-")"
+                + " hash=\(context.normalizedRegisteredKey.map(shortHash(forKey:)) ?? "-")"
+                + " 前[完全=\(beforePages) 目録=\(beforeCatalog)]"
+                + " 後[完全=\(afterPages) 目録=\(afterCatalog)]"
+                + " ファイル削除=\(result.fileRemovalSucceeded)/\(result.removedFileCount)/\(result.removedBytes)"
+                + " 目録削除=\(result.catalogRemovalAttempted)/\(result.catalogRemovalSucceeded)"
+                + " sibling=\(context.siblingIDs.count)")
+        return result
     }
 
-    static func remove(itemID: UUID) {
-        remove(itemID: itemID, registeredURL: nil)
+    @discardableResult
+    static func remove(
+        itemID: UUID, caller: String = "不明"
+    ) -> RemovalResult {
+        remove(itemID: itemID, registeredURL: nil, caller: caller)
     }
 
     /// Removes only the files. Used when the database layer has
@@ -1596,21 +2083,48 @@ enum PageArchiveStore {
     }
 
     /// Caller must hold the lock.
-    private static func removeFilesOnlyLocked(context: Context) {
-        if let itemDir = siteDirectory(for: context.itemID) {
-            try? FileManager.default.removeItem(at: itemDir)
+    @discardableResult
+    private static func removeFilesOnlyLocked(
+        context: Context
+    ) -> RemovalResult {
+        var result = RemovalResult()
+        func removeTree(_ url: URL?) {
+            guard let url,
+                  FileManager.default.fileExists(atPath: url.path)
+            else { return }
+            var bytes: Int64 = 0
+            var count = 0
+            if let enumerator = FileManager.default.enumerator(
+                at: url,
+                includingPropertiesForKeys: [
+                    .isRegularFileKey, .fileSizeKey]) {
+                for case let file as URL in enumerator {
+                    let values = try? file.resourceValues(
+                        forKeys: [.isRegularFileKey, .fileSizeKey])
+                    if values?.isRegularFile == true {
+                        count += 1
+                        bytes += Int64(values?.fileSize ?? 0)
+                    }
+                }
+            }
+            if count == 0 {
+                count = 1
+                bytes = fileBytes(url)
+            }
+            do {
+                try FileManager.default.removeItem(at: url)
+                result.removedFileCount += count
+                result.removedBytes += bytes
+            } catch {
+                result.fileRemovalSucceeded = false
+            }
         }
-        if let legacyArchive = legacyArchiveURL(
-            for: context.itemID) {
-            try? FileManager.default.removeItem(at: legacyArchive)
-        }
-        if let legacyMetadata = legacyMetadataURL(
-            for: context.itemID) {
-            try? FileManager.default.removeItem(at: legacyMetadata)
-        }
+        removeTree(siteDirectory(for: context.itemID))
+        removeTree(legacyArchiveURL(for: context.itemID))
+        removeTree(legacyMetadataURL(for: context.itemID))
         guard context.isShared,
               let sharedDir = context.storageDirectory
-        else { return }
+        else { return result }
         // Other registrations of the same URL keep the
         // shared pages. Owners recorded in the directory
         // count too when the database could not be read:
@@ -1627,8 +2141,9 @@ enum PageArchiveStore {
                     || context.registeredURLsBySite[$0] != nil)
         }
         if otherSiblings.isEmpty, otherRecorded.isEmpty {
-            try? FileManager.default.removeItem(at: sharedDir)
+            removeTree(sharedDir)
         }
+        return result
     }
 
     /// One saved page in the read-only inventory below.
@@ -1657,6 +2172,7 @@ enum PageArchiveStore {
         /// up to `totalBytes()`.
         var bytes: Int64
         var fileCount: Int
+        var ownersOnly = false
     }
 
     /// Read-only inventory of every saved page, for the
@@ -1772,6 +2288,8 @@ enum PageArchiveStore {
         }
         for (sharedDir, owners) in sharedDirectoriesLocked() {
             let (bytes, count) = groupBytes(sharedDir)
+            let names = (try? FileManager.default
+                .contentsOfDirectory(atPath: sharedDir.path)) ?? []
             groups.append(InventoryGroup(
                 registeredURL: owners.flatMap {
                     URL(string: $0.registeredURL)
@@ -1779,7 +2297,8 @@ enum PageArchiveStore {
                 siteIDs: (owners?.siteIDs ?? [])
                     .compactMap { UUID(uuidString: $0) },
                 pages: inventoryPages(sharedDir),
-                bytes: bytes, fileCount: count))
+                bytes: bytes, fileCount: count,
+                ownersOnly: names == ["shared-owners.json"]))
         }
         return groups
     }
@@ -1798,8 +2317,11 @@ enum PageArchiveStore {
         return total
     }
 
-    static func removeAll() {
-        removeAll(except: [])
+    @discardableResult
+    static func removeAll(
+        caller: String = "不明"
+    ) -> RemovalResult {
+        removeAll(except: [], caller: caller)
     }
 
     /// Removes every saved page except the named sites' pages
@@ -1812,18 +2334,43 @@ enum PageArchiveStore {
     /// site's pages. Saves that began before the clear are
     /// discarded by generation, kept sites included: the
     /// page is saved again on its next open.
-    static func removeAll(except keptItemIDs: Set<UUID>) {
+    @discardableResult
+    static func removeAll(
+        except keptItemIDs: Set<UUID>,
+        caller: String = "不明"
+    ) -> RemovalResult {
         lock.lock()
         defer { lock.unlock() }
         bumpClearGenerationLocked()
-        guard let directory = Self.directory else { return }
+        var result = RemovalResult()
+        let beforeBytes = totalBytes()
+        let beforeCatalog = CoreDatabase.savedPageCatalog().count
+        guard let directory = Self.directory else {
+            result.fileRemovalSucceeded = false
+            return result
+        }
         let fileManager = FileManager.default
         if keptItemIDs.isEmpty {
-            try? fileManager.removeItem(at: directory)
-            if canSyncCatalog {
-                CoreDatabase.removeSavedPageCatalog(except: [])
+            do {
+                if fileManager.fileExists(atPath: directory.path) {
+                    try fileManager.removeItem(at: directory)
+                }
+                result.removedBytes = beforeBytes
+            } catch {
+                result.fileRemovalSucceeded = false
             }
-            return
+            if canSyncCatalog {
+                result.catalogRemovalAttempted = true
+                result.catalogRemovalSucceeded = CoreDatabase
+                    .removeSavedPageCatalog(except: [])
+            }
+            diagnostic(
+                "削除 呼び出し元=\(caller) 対象=全部"
+                    + " 前[容量=\(beforeBytes) 目録=\(beforeCatalog)]"
+                    + " 後[容量=\(totalBytes()) 目録=\(CoreDatabase.savedPageCatalog().count)]"
+                    + " ファイル削除=\(result.fileRemovalSucceeded)"
+                    + " 目録削除=\(result.catalogRemovalAttempted)/\(result.catalogRemovalSucceeded)")
+            return result
         }
         let bySite = CoreDatabase.databaseExists
             ? CoreDatabase.siteRegisteredURLs() : [:]
@@ -1877,10 +2424,21 @@ enum PageArchiveStore {
         // Only sync the catalogue when the files were actually
         // dealt with; a listing failure must not drop catalogue
         // rows for files that are still there.
+        result.fileRemovalSucceeded = removedFiles
+        result.removedBytes = max(0, beforeBytes - totalBytes())
         if removedFiles, canSyncCatalog {
-            CoreDatabase.removeSavedPageCatalog(
-                except: keptCatalogIDs)
+            result.catalogRemovalAttempted = true
+            result.catalogRemovalSucceeded = CoreDatabase
+                .removeSavedPageCatalog(except: keptCatalogIDs)
         }
+        diagnostic(
+            "削除 呼び出し元=\(caller) 対象=全部"
+                + " 前[容量=\(beforeBytes) 目録=\(beforeCatalog)]"
+                + " 後[容量=\(totalBytes()) 目録=\(CoreDatabase.savedPageCatalog().count)]"
+                + " ファイル削除=\(result.fileRemovalSucceeded)"
+                + " 目録削除=\(result.catalogRemovalAttempted)/\(result.catalogRemovalSucceeded)"
+                + " 残す=\(keptItemIDs.count)")
+        return result
     }
 
     /// Drops saved pages whose site no longer exists (deleted or
@@ -1935,9 +2493,12 @@ enum PageArchiveStore {
                     at: sharedDir)
             }
         }
+        var catalogAttempted = false
+        var catalogSucceeded = false
         if canSyncCatalog {
-            CoreDatabase.removeSavedPageCatalog(
-                except: validItemIDs)
+            catalogAttempted = true
+            catalogSucceeded = CoreDatabase
+                .removeSavedPageCatalog(except: validItemIDs)
             // A legacy archive just moved into the page-unit
             // layout joins the catalogue as well.
             for entry in catalogEntriesFromFiles(
@@ -1945,6 +2506,10 @@ enum PageArchiveStore {
                 CoreDatabase.upsertSavedPageCatalog(entry)
             }
         }
+        diagnostic(
+            "削除 呼び出し元=整理 対象=参照先なし"
+                + " 目録削除=\(catalogAttempted)/\(catalogSucceeded)"
+                + " 有効=\(validItemIDs.count)")
     }
 }
 
@@ -2148,24 +2713,34 @@ enum PageSaver {
                 continuation.resume(returning: try? result.get())
             }
         }
-        guard let data, webView.url == pageURL, acceptResult() else { return }
-        PageArchiveStore.save(
+        guard let data, webView.url == pageURL, acceptResult() else {
+            PageDiagnostic.record(
+                "保存失敗 入口=\(origin.rawValue)"
+                    + " host=\(pageURL.host ?? "-") 理由=アーカイブ作成")
+            return false
+        }
+        return PageArchiveStore.save(
             itemID: itemID, registeredURL: registeredURL,
             pageURL: pageURL, data: data,
             etag: etag, lastModified: lastModified,
-            token: token)
+            token: token, origin: origin)
     }
 
+    @discardableResult
     static func save(webView: WKWebView, itemID: UUID,
                      pageURL: URL, statusCode: Int?,
-                     acceptResult: () -> Bool = { true }) async {
+                     origin: PageArchiveStore.SaveOrigin = .manual,
+                     acceptResult: () -> Bool = { true }) async -> Bool {
         await save(
             webView: webView, itemID: itemID,
             registeredURL: nil, pageURL: pageURL,
-            statusCode: statusCode, acceptResult: acceptResult)
+            statusCode: statusCode, origin: origin,
+            acceptResult: acceptResult)
     }
 
     struct LoadedPage {
+        var saveSucceeded = true
+        var savedState: PageArchiveStore.SavedPageState?
         var html: String
         var finalURL: URL
         var statusCode: Int?
@@ -2181,21 +2756,24 @@ enum PageSaver {
     static func load(itemID: UUID, registeredURL: URL?,
                      url: URL, timeout: TimeInterval,
                      save: Bool,
+                     origin: PageArchiveStore.SaveOrigin = .autoUpdate,
                      acceptResult: @escaping () -> Bool = { true })
         async -> LoadedPage? {
         let loader = PageLoader(
-            itemID: itemID, registeredURL: registeredURL)
+            itemID: itemID, registeredURL: registeredURL,
+            origin: origin)
         return await loader.load(url: url, timeout: timeout,
                                  save: save, acceptResult: acceptResult)
     }
 
     static func load(itemID: UUID, url: URL, timeout: TimeInterval,
                      save: Bool,
+                     origin: PageArchiveStore.SaveOrigin = .autoUpdate,
                      acceptResult: @escaping () -> Bool = { true })
         async -> LoadedPage? {
         await load(
             itemID: itemID, registeredURL: nil, url: url,
-            timeout: timeout, save: save,
+            timeout: timeout, save: save, origin: origin,
             acceptResult: acceptResult)
     }
 }
@@ -2206,6 +2784,7 @@ enum PageSaver {
 private final class PageLoader: NSObject, WKNavigationDelegate {
     private let itemID: UUID
     private let registeredURL: URL?
+    private let origin: PageArchiveStore.SaveOrigin
     private var webView: WKWebView?
     private var continuation: CheckedContinuation<PageSaver.LoadedPage?, Never>?
     private var statusCode: Int?
@@ -2220,9 +2799,11 @@ private final class PageLoader: NSObject, WKNavigationDelegate {
     private var save = true
     private var acceptResult: () -> Bool = { true }
 
-    init(itemID: UUID, registeredURL: URL?) {
+    init(itemID: UUID, registeredURL: URL?,
+         origin: PageArchiveStore.SaveOrigin) {
         self.itemID = itemID
         self.registeredURL = registeredURL
+        self.origin = origin
     }
 
     func load(url: URL, timeout: TimeInterval, save: Bool,
@@ -2302,20 +2883,31 @@ private final class PageLoader: NSObject, WKNavigationDelegate {
                     self.finish(nil)
                     return
                 }
+                var saveSucceeded = true
+                var savedState: PageArchiveStore.SavedPageState?
                 if self.save {
-                    await PageSaver.save(
+                    saveSucceeded = await PageSaver.save(
                         webView: webView, itemID: self.itemID,
                         registeredURL: self.registeredURL,
                         pageURL: finalURL, statusCode: status,
                         etag: self.etag,
                         lastModified: self.lastModified,
-                        token: self.saveToken,
+                        token: self.saveToken, origin: self.origin,
                         acceptResult: { [weak self] in
                             guard let self, !self.finished else { return false }
                             return self.acceptResult()
                         })
                 }
+                if self.save, saveSucceeded {
+                    savedState = PageArchiveStore.savedPageState(
+                        itemID: self.itemID,
+                        registeredURL: self.registeredURL,
+                        pageURL: finalURL)
+                    saveSucceeded = savedState?.isComplete == true
+                }
                 self.finish(PageSaver.LoadedPage(
+                    saveSucceeded: saveSucceeded,
+                    savedState: savedState,
                     html: html, finalURL: finalURL, statusCode: status))
             }
         }

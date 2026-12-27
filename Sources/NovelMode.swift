@@ -1372,7 +1372,7 @@ final class NovelStore: ObservableObject {
             PageArchiveStore.removePages(
                 itemID: registration.id,
                 registeredURL: registration.url,
-                pageURLs: targets)
+                pageURLs: targets, caller: "既読削除")
         }
         updateNovelData {
             for registration in group {
@@ -3213,6 +3213,9 @@ final class NovelPrefetchCoordinator: ObservableObject {
             TimeInterval(parameters.overallSeconds))
         let novels = items.filter { NovelStore.shared.isNovel($0) }
         guard !novels.isEmpty else { return [] }
+        PageDiagnostic.record(
+            "一括開始 種別=先取り 機会=\(mode == .batch ? "裏処理" : "画面")"
+                + " 対象=\(novels.count)")
         bodyFailureIDs.subtract(novels.map(\.id))
         var hosts: [String] = []
         var byHost: [String: [LinkItem]] = [:]
@@ -3245,7 +3248,11 @@ final class NovelPrefetchCoordinator: ObservableObject {
                 }
             }
         }
-        return bodyFailureIDs.intersection(novels.map(\.id))
+        let failures = bodyFailureIDs.intersection(novels.map(\.id))
+        PageDiagnostic.record(
+            "一括終了 種別=先取り 機会=\(mode == .batch ? "裏処理" : "画面")"
+                + " 対象=\(novels.count) 失敗=\(failures.count)")
+        return failures
     }
 
     private func prefetchOne(_ item: LinkItem, mode: UpdateMode,
@@ -3502,7 +3509,7 @@ final class NovelPrefetchCoordinator: ObservableObject {
         if save {
             let outcome = await AutoPageFetcher.fetchAndSave(
                 itemID: item.id, registeredURL: item.url,
-                url: url, timeout: timeout,
+                url: url, timeout: timeout, origin: .prefetch,
                 acceptResult: {
                     NovelDomainGate.isLeaseValid(
                         host: host, token: token)
@@ -3520,12 +3527,16 @@ final class NovelPrefetchCoordinator: ObservableObject {
         guard let loaded = await PageSaver.load(
             itemID: item.id, registeredURL: item.url,
             url: url, timeout: timeout,
-            save: false,
+            save: false, origin: .prefetch,
             acceptResult: {
                 NovelDomainGate.isLeaseValid(host: host, token: token)
             }) else { return nil }
-        if LoginPageDetector.isLikelyLoginPage(
-            url: loaded.finalURL, html: loaded.html) {
+        let assessment = LoginPageDetector.assess(
+            url: loaded.finalURL, html: loaded.html)
+        LoginPageDetector.recordDiagnostic(
+            url: loaded.finalURL, assessment: assessment,
+            entrance: PageArchiveStore.SaveOrigin.prefetch.rawValue)
+        if assessment.isLikelyLoginPage {
             bodyFailureIDs.insert(item.id)
             return nil
         }

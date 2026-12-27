@@ -195,7 +195,11 @@ enum BackgroundSiteChecker {
 
         let deadline = now.addingTimeInterval(
             TimeInterval(parameters.overallSeconds))
+        PageDiagnostic.record(
+            "一括開始 種別=裏全更新 機会=裏処理 対象=\(targets.count)")
         guard !targets.isEmpty else {
+            PageDiagnostic.record(
+                "一括終了 種別=裏全更新 機会=裏処理 対象=0")
             // No site to check, but queued saved pages due
             // at this update opportunity are still fetched.
             await SavedPagePendingProcessor.process(
@@ -244,6 +248,9 @@ enum BackgroundSiteChecker {
                 opportunity: .background(isWiFi: isWiFi),
                 mode: .batch, deadline: deadline, tag: tag)
         }
+        PageDiagnostic.record(
+            "一括終了 種別=裏全更新 機会=裏処理 対象=\(targets.count)"
+                + " 先取り対象=\(prefetchItems.count)")
         NotificationCenter.default.post(
             name: Notification.Name("pocketLink.notificationsChanged"),
             object: nil

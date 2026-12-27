@@ -3975,10 +3975,11 @@ extension CoreDatabase {
         return entries.filter { $0.siteID == siteID }
     }
 
+    @discardableResult
     static func upsertSavedPageCatalog(
         _ entry: SavedPageCatalogEntry
-    ) {
-        guard !protected("sites") else { return }
+    ) -> Bool {
+        guard !protected("sites") else { return false }
         // One normalisation, in one place: the stored key
         // is always recomputed from the page URL, so a row
         // written before the normalisation rules settled
@@ -3990,7 +3991,8 @@ extension CoreDatabase {
             entry.normalizedURL = PageArchiveStore
                 .normalizedPageKey(pageURL)
         }
-        try? transaction {
+        do {
+            try transaction {
             try withDatabase { db in
                 // A page can be saved for a site that is still
                 // deletion-pending; the row exists either way.
@@ -4026,6 +4028,10 @@ extension CoreDatabase {
                 }
                 try upsertSavedPage(entry, in: db)
             }
+            }
+            return true
+        } catch {
+            return false
         }
     }
 
@@ -4050,23 +4056,31 @@ extension CoreDatabase {
         }
     }
 
-    static func removeSavedPageCatalog(siteID: UUID) {
-        guard !protected("sites") else { return }
-        try? transaction {
+    @discardableResult
+    static func removeSavedPageCatalog(siteID: UUID) -> Bool {
+        guard !protected("sites") else { return false }
+        do {
+            try transaction {
             try withDatabase { db in
                 try db.execute(
                     "DELETE FROM saved_pages WHERE site_id = ?",
                     values: [.text(siteID.uuidString)])
             }
+            }
+            return true
+        } catch {
+            return false
         }
     }
 
+    @discardableResult
     static func removeSavedPageCatalog(
         siteID: UUID, normalizedURLs: [String]
-    ) {
-        guard !protected("sites") else { return }
+    ) -> Bool {
+        guard !protected("sites") else { return false }
         let keys = Set(normalizedURLs)
-        try? transaction {
+        do {
+            try transaction {
             try withDatabase { db in
                 // Match on the stored key, and also on the
                 // page URL re-normalised with the current
@@ -4098,14 +4112,20 @@ extension CoreDatabase {
                         ])
                 }
             }
+            }
+            return true
+        } catch {
+            return false
         }
     }
 
+    @discardableResult
     static func removeSavedPageCatalog(
         except keptSiteIDs: Set<UUID>
-    ) {
-        guard !protected("sites") else { return }
-        try? transaction {
+    ) -> Bool {
+        guard !protected("sites") else { return false }
+        do {
+            try transaction {
             try withDatabase { db in
                 let entries = try readSavedPages(in: db)
                 for entry in entries
@@ -4119,6 +4139,10 @@ extension CoreDatabase {
                         ])
                 }
             }
+            }
+            return true
+        } catch {
+            return false
         }
     }
 

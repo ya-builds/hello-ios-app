@@ -206,7 +206,12 @@ enum OrphanCleanup {
                let siteID = item.siteID,
                CoreDatabase.databaseExists
                 || CoreDatabase.legacyDataExists {
-                CoreDatabase.removeSavedPageCatalog(siteID: siteID)
+                let catalogSucceeded = CoreDatabase
+                    .removeSavedPageCatalog(siteID: siteID)
+                PageDiagnostic.record(
+                    "削除 呼び出し元=お掃除確認 対象=参照先なし"
+                        + " ファイル削除=\(removedAll)"
+                        + " 目録削除=true/\(catalogSucceeded)")
             }
             if removedAll {
                 deletedCount += 1

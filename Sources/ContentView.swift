@@ -1193,7 +1193,7 @@ final class LinkStore: ObservableObject {
                             && SameURLSiteGroup.key(for: $0) == oldKey
                     }
                     if !oldURLRemains {
-                        PageArchiveStore.remove(itemID: item.id)
+                        PageArchiveStore.remove(itemID: item.id, caller: "登録URL変更")
                     }
                 }
                 items[index] = item
@@ -10218,7 +10218,7 @@ struct ContentView: View {
         // shared same-URL pages included. A site's
         // 「消さない」 setting governs only the usual
         // per-site deletion menu, never this clear.
-        PageArchiveStore.removeAll()
+        PageArchiveStore.removeAll(caller: "保存ページ全削除")
         // The remembered maximum / total episode count
         // goes with the pages; reading positions stay.
         novelStore.clearAllRememberedMaxEpisodes()
@@ -10284,7 +10284,7 @@ struct ContentView: View {
             // copy is left under another one.
             for registration in SameURLSiteGroup.registrations(
                 of: item, in: store.allRegistrations) {
-                PageArchiveStore.remove(itemID: registration.id)
+                PageArchiveStore.remove(itemID: registration.id, caller: "保存ページ削除")
             }
             // Once no saved page remains, the remembered
             // maximum / total goes too (the reading
@@ -10416,6 +10416,9 @@ struct ContentView: View {
         checkBatchFreshIDs = []
         checkBatchCacheIDs = []
         successfulCheckIDs.subtract(checkAllIDs)
+        PageDiagnostic.record(
+            "一括開始 種別=サイト更新 機会=\(manual ? "手動" : "自動")"
+                + " 対象=\(targets.count) 見送り=\(skippedCount)")
         if targets.isEmpty {
             finishCheckBatch()
             return
@@ -10473,6 +10476,11 @@ struct ContentView: View {
         let failed = max(0, checkAllIDs.count - fresh - cache)
         prefetchBodyFailureIDs.subtract(checkAllIDs)
         if checkBatchTargetCount > 0 {
+            PageDiagnostic.record(
+                "一括終了 種別=サイト更新 機会=\(checkBatchManual ? "手動" : "自動")"
+                    + " 対象=\(checkBatchTargetCount) 新規=\(fresh)"
+                    + " キャッシュ=\(cache) 失敗=\(failed)"
+                    + " 見送り=\(checkBatchSkippedCount)")
             showCheckResult("更新 対象\(checkBatchTargetCount)・新規取得\(fresh)・キャッシュ\(cache)・失敗\(failed)・見送り\(checkBatchSkippedCount)")
         }
         successfulCheckIDs.subtract(checkAllIDs)
@@ -13382,6 +13390,7 @@ extension URL: @retroactive Identifiable { public var id: String { absoluteStrin
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("7.54", ["保存ページが目録だけ残る問題の診断と、保存成功の確認を見直しました。"]),
         ("7.53", ["ウィジェットの日替わり表示と操作を見直し、小物・マフラーと文字サイズ・色の設定を見本とそろえました。"]),
         ("7.52", ["設定→データに保存内容の内訳を追加し、保存ページをサイト別・話ページ単位で確認できるようにしました。"]),
         ("7.51", ["小説の先取りを作品トップから始めるとき、目次の1話目から取得するようにし、取得できないまま止まる問題を直しました。登録URLを変更するときは、保存ページと続き位置が削除されることを確認するようにしました。"]),
@@ -15393,7 +15402,8 @@ struct LinkEditView: View {
                                     ? [target.id]
                                     : groupRegistrationIDs {
                                     PageArchiveStore.remove(
-                                        itemID: id)
+                                        itemID: id,
+                                        caller: "保存ページクリア")
                                 }
                                 // No saved page left: the
                                 // remembered maximum / total
@@ -15561,7 +15571,8 @@ struct LinkEditView: View {
             // and chain, which belong to the old work.
             PageArchiveStore.remove(
                 itemID: original.id,
-                registeredURL: original.url)
+                registeredURL: original.url,
+                caller: "登録URL変更")
             NovelStore.shared.clearProgress(
                 for: original.id)
             NovelStore.shared.noteSavedPagesChanged()
@@ -16702,11 +16713,14 @@ struct DataDiagnosticResetSectionsView: View {
 /// Last page-load diagnostic, kept on-device only so a blank saved
 /// page can be explained from Settings -> Data. Newest last.
 enum PageDiagnostic {
+    private static let lock = NSLock()
     private static let key = "pocketLink.lastPageDiagnostic"
     static var text: String {
         UserDefaults.standard.string(forKey: key) ?? "まだありません。"
     }
     static func record(_ line: String) {
+        lock.lock()
+        defer { lock.unlock() }
         let formatter = DateFormatter()
         formatter.dateFormat = "HH:mm:ss"
         var lines = (UserDefaults.standard.string(forKey: key) ?? "")
@@ -17443,7 +17457,7 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
             else { continue }
             if PageArchiveStore.save(
                 itemID: itemID, registeredURL: url,
-                pageURL: pageURL, data: data) {
+                pageURL: pageURL, data: data, origin: .leave) {
                 SavedPagePendingStore.remove(
                     siteID: itemID, url: pageURL)
                 return
@@ -17680,20 +17694,25 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
         if let statusCode, statusCode >= 400 { return false }
         if origin == .autoCheck {
             let html = await currentHTML()
-            if LoginPageDetector.isLikelyLoginPage(
-                url: pageURL, html: html) {
-                PageDiagnostic.record(
-                    "自動更新でログイン画面のため保存せず host="
-                        + (pageURL.host ?? "-"))
+            let assessment = LoginPageDetector.assess(
+                url: pageURL, html: html)
+            LoginPageDetector.recordDiagnostic(
+                url: pageURL, assessment: assessment,
+                entrance: PageArchiveStore.SaveOrigin.autoUpdate.rawValue)
+            if assessment.isLikelyLoginPage {
                 return false
             }
         }
         let before = SavedPageSaveVerifier.snapshot(
+            itemID: itemID, registeredURL: url,
             pageURL: pageURL)
-        await PageSaver.save(
+        let saveOrigin: PageArchiveStore.SaveOrigin =
+            origin == .autoCheck ? .autoUpdate : .manual
+        let saverSucceeded = await PageSaver.save(
             webView: webView, itemID: itemID,
             registeredURL: url, pageURL: pageURL,
-            statusCode: statusCode)
+            statusCode: statusCode, origin: saveOrigin)
+        guard saverSucceeded else { return false }
         let saved = SavedPageSaveVerifier.didSave(
             itemID: itemID, registeredURL: url,
             pageURL: pageURL, before: before)

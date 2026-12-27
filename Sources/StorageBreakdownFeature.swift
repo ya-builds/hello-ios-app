@@ -66,6 +66,8 @@ struct StorageSiteGroup: Identifiable, Equatable {
     var registrationTitles: [String]
     var isOrphan: Bool
     var bytes: Int64
+    var fileCount = 0
+    var ownersOnly = false
     var pages: [StorageSavedPageRow]
 
     var pageCount: Int { pages.count }
@@ -98,6 +100,13 @@ struct StorageSnapshot: Equatable {
     var photoGroups: [StoragePhotoGroup] = []
     var tableCounts: [StorageTableCount] = []
     var sharedAvailable = true
+    var savedPageCategoryBytes: Int64 = 0
+    var savedPageGroupBytes: Int64 = 0
+    var savedPageFileCount = 0
+
+    var savedPageBytesDifference: Int64 {
+        savedPageCategoryBytes - savedPageGroupBytes
+    }
 
     var totalBytes: Int64 {
         categories.reduce(Int64(0)) { $0 + $1.bytes }
@@ -167,6 +176,9 @@ enum StorageBreakdownScanner {
             var registeredURLString: String?
             var siteIDs: Set<UUID> = []
             var bytes: Int64 = 0
+            var fileCount = 0
+            var ownersOnly = true
+            var hasInventoryGroup = false
             var pagesByKey: [String: StorageSavedPageRow] = [:]
         }
         var accumulators: [String: Accumulator] = [:]
@@ -200,6 +212,10 @@ enum StorageBreakdownScanner {
             }
             accumulator.siteIDs.formUnion(group.siteIDs)
             accumulator.bytes += group.bytes
+            accumulator.fileCount += group.fileCount
+            accumulator.hasInventoryGroup = true
+            accumulator.ownersOnly =
+                accumulator.ownersOnly && group.ownersOnly
             for page in group.pages {
                 let pageKey = PageArchiveStore
                     .normalizedPageKey(page.pageURL)
@@ -272,6 +288,10 @@ enum StorageBreakdownScanner {
                 registrationTitles: titles,
                 isOrphan: isOrphan,
                 bytes: accumulator.bytes,
+                fileCount: accumulator.fileCount,
+                ownersOnly: accumulator.hasInventoryGroup
+                    && accumulator.ownersOnly
+                    && accumulator.fileCount > 0,
                 pages: pages))
         }
         siteGroups.sort {
@@ -281,6 +301,12 @@ enum StorageBreakdownScanner {
         let savedPageBytes = PageArchiveStore.totalBytes()
         let savedPageCount = siteGroups.reduce(0) {
             $0 + $1.pageCount
+        }
+        let savedPageGroupBytes = siteGroups.reduce(Int64(0)) {
+            $0 + $1.bytes
+        }
+        let savedPageFileCount = siteGroups.reduce(0) {
+            $0 + $1.fileCount
         }
 
         // MARK: Photos
@@ -486,7 +512,8 @@ enum StorageBreakdownScanner {
                 kind: .savedPages, title: "保存ページ",
                 systemImage: "doc.richtext",
                 bytes: savedPageBytes, count: savedPageCount,
-                countUnit: "ページ"),
+                countUnit: "ページ",
+                note: "実ファイル\(savedPageFileCount)件・サイト別合計との差 約\(byteText(abs(savedPageBytes - savedPageGroupBytes)))"),
             StorageCategory(
                 kind: .photos, title: "写真",
                 systemImage: "photo",
@@ -530,7 +557,10 @@ enum StorageBreakdownScanner {
             siteGroups: siteGroups,
             photoGroups: photoGroups,
             tableCounts: tableCounts,
-            sharedAvailable: sharedContainer != nil)
+            sharedAvailable: sharedContainer != nil,
+            savedPageCategoryBytes: savedPageBytes,
+            savedPageGroupBytes: savedPageGroupBytes,
+            savedPageFileCount: savedPageFileCount)
     }
 }
 
@@ -783,7 +813,12 @@ struct StorageSiteListView: View {
     }
 
     private func detailText(_ group: StorageSiteGroup) -> String {
-        var parts: [String] = []
+        var parts: [String] = [
+            "実ファイル\(group.fileCount)件"
+        ]
+        if group.ownersOnly {
+            parts.append("ownersのみ")
+        }
         if group.isShared {
             parts.append(
                 "共有: " + group.registrationTitles

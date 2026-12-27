@@ -115,32 +115,60 @@ enum SameURLSiteGroup {
 /// merely carries a login form in its header is not
 /// treated as a login screen.
 enum LoginPageDetector {
-    static func isLikelyLoginPage(url: URL, html: String?) -> Bool {
+    struct Assessment {
+        var hasPasswordField = false
+        var hasLoginWording = false
+        var urlLooksLogin = false
+        var textLengthCategory = "本文なし"
+        var isLikelyLoginPage = false
+    }
+
+    static func assess(url: URL, html: String?) -> Assessment {
         let urlText = (url.absoluteString.removingPercentEncoding
             ?? url.absoluteString).lowercased()
         let urlLooksLogin = [
             "/login", "/signin", "/sign-in", "/auth",
             "login?", "signin?", "ログイン", "サインイン"
         ].contains { urlText.contains($0) }
-        guard let html, !html.isEmpty else { return false }
+        var result = Assessment(urlLooksLogin: urlLooksLogin)
+        guard let html, !html.isEmpty else { return result }
         let lower = html.lowercased()
-        let hasPasswordField = lower.contains("type=\"password\"")
+        result.hasPasswordField = lower.contains("type=\"password\"")
             || lower.contains("type='password'")
             || lower.contains("type=password")
-        let loginWording = [
+        result.hasLoginWording = [
             "ログイン", "サインイン", "sign in", "log in", "login"
         ].contains { lower.contains($0) }
-        guard hasPasswordField || (urlLooksLogin && loginWording)
-        else { return false }
-        // Visible-text length: a login screen is short. A
-        // page with a substantial body that also has a
-        // password field (header login form, settings) is
-        // the body, not a login screen.
         let textLength = visibleTextLength(of: html)
-        if hasPasswordField, urlLooksLogin || loginWording {
-            return textLength < 4000
+        result.textLengthCategory = textLength < 1500
+            ? "短い" : (textLength < 4000 ? "中くらい" : "長い")
+        guard result.hasPasswordField
+            || (urlLooksLogin && result.hasLoginWording)
+        else { return result }
+        if result.hasPasswordField,
+           urlLooksLogin || result.hasLoginWording {
+            result.isLikelyLoginPage = textLength < 4000
+        } else {
+            result.isLikelyLoginPage = urlLooksLogin
+                && result.hasLoginWording && textLength < 1500
         }
-        return urlLooksLogin && loginWording && textLength < 1500
+        return result
+    }
+
+    static func isLikelyLoginPage(url: URL, html: String?) -> Bool {
+        assess(url: url, html: html).isLikelyLoginPage
+    }
+
+    static func recordDiagnostic(
+        url: URL, assessment: Assessment, entrance: String
+    ) {
+        PageDiagnostic.record(
+            "ログイン判定 入口=\(entrance) host=\(url.host ?? "-")"
+                + " password=\(assessment.hasPasswordField)"
+                + " 文言=\(assessment.hasLoginWording)"
+                + " URL形=\(assessment.urlLooksLogin)"
+                + " 本文量=\(assessment.textLengthCategory)"
+                + " 判定=\(assessment.isLikelyLoginPage)")
     }
 
     private static func visibleTextLength(of html: String) -> Int {
@@ -176,46 +204,50 @@ enum SavedPageSaveVerifier {
     struct Snapshot: Equatable {
         var savedAt: Date?
         var byteCount: Int64?
+        var fileSavedAt: Date?
+        var fileByteCount: Int64?
+        var fileName: String?
+        var isComplete = false
     }
 
-    static func snapshot(pageURL: URL) -> Snapshot {
+    static func snapshot(
+        itemID: UUID, registeredURL: URL? = nil, pageURL: URL
+    ) -> Snapshot {
         let key = PageArchiveStore.normalizedPageKey(pageURL)
         let entry = CoreDatabase.savedPageCatalog()
             .filter { $0.normalizedURL == key }
             .max { $0.savedAt < $1.savedAt }
+        let state = PageArchiveStore.savedPageState(
+            itemID: itemID, registeredURL: registeredURL,
+            pageURL: pageURL)
         return Snapshot(
-            savedAt: entry?.savedAt, byteCount: entry?.byteCount)
+            savedAt: entry?.savedAt, byteCount: entry?.byteCount,
+            fileSavedAt: state.savedAt,
+            fileByteCount: state.byteCount,
+            fileName: state.fileName,
+            isComplete: state.isComplete)
     }
 
-    /// True when the catalogue shows a newer save than
-    /// `before`, or a first save where there was none.
-    /// When the catalogue cannot be read at all (no
-    /// database yet / protected), the archive file itself
-    /// is the only evidence: a page that was not saved
-    /// before and is saved now counts, and an already
-    /// saved page is assumed re-saved rather than
-    /// reporting a failure that cannot be confirmed.
+    /// True only when a complete archive/metadata pair is
+    /// present after the save and is newer than before, or
+    /// is a first complete save. A catalogue row alone
+    /// never counts as a saved page.
     static func didSave(
         itemID: UUID, registeredURL: URL? = nil,
         pageURL: URL, before: Snapshot
     ) -> Bool {
-        let after = snapshot(pageURL: pageURL)
-        if let afterSavedAt = after.savedAt {
-            guard let beforeSavedAt = before.savedAt else {
-                return true
-            }
-            if afterSavedAt > beforeSavedAt { return true }
-            if after.byteCount != before.byteCount,
-               afterSavedAt >= beforeSavedAt {
-                return true
-            }
-            return false
-        }
-        guard PageArchiveStore.hasSavedPage(
+        let after = snapshot(
             itemID: itemID, registeredURL: registeredURL,
-            pageURL: pageURL) else { return false }
-        return before.savedAt == nil
-            || !CoreDatabase.databaseExists
+            pageURL: pageURL)
+        guard after.isComplete,
+              let afterSavedAt = after.fileSavedAt
+        else { return false }
+        guard let beforeSavedAt = before.fileSavedAt,
+              before.isComplete else { return true }
+        if afterSavedAt > beforeSavedAt { return true }
+        return afterSavedAt >= beforeSavedAt
+            && (after.fileByteCount != before.fileByteCount
+                || after.fileName != before.fileName)
     }
 }
 
@@ -251,6 +283,7 @@ enum AutoPageFetcher {
     static func fetchAndSave(
         itemID: UUID, registeredURL: URL?, url: URL,
         timeout: TimeInterval,
+        origin: PageArchiveStore.SaveOrigin = .autoUpdate,
         acceptResult: @escaping () -> Bool = { true }
     ) async -> Outcome {
         let previous = PageArchiveStore.load(
@@ -260,40 +293,68 @@ enum AutoPageFetcher {
             PageArchiveStore.normalizedPageKey($0.pageURL)
                 == PageArchiveStore.normalizedPageKey(url)
         } ?? false
-        let before = SavedPageSaveVerifier.snapshot(pageURL: url)
+        let before = SavedPageSaveVerifier.snapshot(
+            itemID: itemID, registeredURL: registeredURL,
+            pageURL: url)
         guard let loaded = await PageSaver.load(
             itemID: itemID, registeredURL: registeredURL,
             url: url, timeout: timeout,
-            save: true, acceptResult: acceptResult)
+            save: true, origin: origin,
+            acceptResult: acceptResult)
         else { return .fetchFailed }
         if let status = loaded.statusCode, status >= 400 {
             return .fetchFailed
         }
-        if LoginPageDetector.isLikelyLoginPage(
-            url: loaded.finalURL, html: loaded.html) {
-            // Put the previous body back. The restore is a
-            // plain re-save of the held archive; validators
-            // and first-saved date are kept by the store.
-            if let previous, previousIsThisPage {
-                PageArchiveStore.save(
-                    itemID: itemID, registeredURL: registeredURL,
-                    pageURL: previous.pageURL,
-                    data: previous.data)
+        let assessment = LoginPageDetector.assess(
+            url: loaded.finalURL, html: loaded.html)
+        LoginPageDetector.recordDiagnostic(
+            url: loaded.finalURL, assessment: assessment,
+            entrance: origin.rawValue)
+        if assessment.isLikelyLoginPage {
+            // Only the version this fetch just saved may be
+            // removed or replaced. If a manual save landed
+            // after it, the current complete pair is newer
+            // and is left exactly as it is.
+            let current = PageArchiveStore.savedPageState(
+                itemID: itemID, registeredURL: registeredURL,
+                pageURL: loaded.finalURL)
+            let stillJustSaved = loaded.savedState.map {
+                current.isComplete
+                    && current.savedAt == $0.savedAt
+                    && current.byteCount == $0.byteCount
+                    && current.fileName == $0.fileName
+            } ?? false
+            if stillJustSaved {
+                if let previous, previousIsThisPage,
+                   PageArchiveStore.normalizedPageKey(previous.pageURL)
+                    == PageArchiveStore.normalizedPageKey(loaded.finalURL) {
+                    PageArchiveStore.save(
+                        itemID: itemID, registeredURL: registeredURL,
+                        pageURL: previous.pageURL,
+                        data: previous.data, origin: origin)
+                } else if let savedState = loaded.savedState {
+                    PageArchiveStore.removePages(
+                        itemID: itemID, registeredURL: registeredURL,
+                        pageURLs: [loaded.finalURL],
+                        caller: "ログイン判定",
+                        expectedState: savedState)
+                }
             } else {
-                PageArchiveStore.removePages(
-                    itemID: itemID, registeredURL: registeredURL,
-                    pageURLs: [loaded.finalURL])
+                PageDiagnostic.record(
+                    "ログイン判定削除見送り 入口=\(origin.rawValue)"
+                        + " host=\(loaded.finalURL.host ?? "-")"
+                        + " 理由=保存版が変わった")
             }
             return .loginPage
         }
+        guard loaded.saveSucceeded else { return .saveFailed }
         // The archive is saved under the final URL, which
         // a redirect may have changed.
         let finalBefore = PageArchiveStore.normalizedPageKey(
             loaded.finalURL)
             == PageArchiveStore.normalizedPageKey(url)
             ? before
-            : SavedPageSaveVerifier.Snapshot(
-                savedAt: nil, byteCount: nil)
+            : SavedPageSaveVerifier.Snapshot()
         guard SavedPageSaveVerifier.didSave(
             itemID: itemID, registeredURL: registeredURL,
             pageURL: loaded.finalURL, before: finalBefore)
@@ -780,6 +841,27 @@ enum SavedPagePendingProcessor {
         let entries = SavedPagePendingStore.all()
             .sorted { $0.createdAt < $1.createdAt }
         guard !entries.isEmpty else { return }
+        let opportunityLabel: String
+        switch opportunity {
+        case .connectivity: opportunityLabel = "接続復帰"
+        case .background: opportunityLabel = "裏処理"
+        case .manualUpdate: opportunityLabel = "手動更新"
+        case .siteOpened: opportunityLabel = "サイトオープン"
+        }
+        var attempted = 0
+        var succeededCount = 0
+        var failedCount = 0
+        var skippedCount = 0
+        PageDiagnostic.record(
+            "一括開始 種別=保存待ち 機会=\(opportunityLabel)"
+                + " 対象=\(entries.count)")
+        defer {
+            PageDiagnostic.record(
+                "一括終了 種別=保存待ち 機会=\(opportunityLabel)"
+                    + " 対象=\(entries.count) 実行=\(attempted)"
+                    + " 成功=\(succeededCount) 失敗=\(failedCount)"
+                    + " 見送り=\(skippedCount)")
+        }
         let data = CoreDatabase.loadLinkData()
         guard data.hasData else { return }
         let allRegistrations = data.items
@@ -798,16 +880,20 @@ enum SavedPagePendingProcessor {
                   let url = entry.url,
                   let site = data.items.first(
                     where: { $0.id == entry.siteID })
-            else { continue }
+            else { skippedCount += 1; continue }
             // Archived pauses; deletion-pending sites are
             // not in `items`, so they pause here too.
-            guard site.isArchived != true else { continue }
+            guard site.isArchived != true else {
+                skippedCount += 1; continue
+            }
             if let tag, !tag.isEmpty, tag != "すべて" {
                 if tag == "なし" {
-                    guard site.tagNames.isEmpty else { continue }
+                    guard site.tagNames.isEmpty else {
+                        skippedCount += 1; continue
+                    }
                 } else {
                     guard site.tagNames.contains(tag)
-                    else { continue }
+                    else { skippedCount += 1; continue }
                 }
             }
             let required = SameURLSiteGroup.stricter(
@@ -818,7 +904,7 @@ enum SavedPagePendingProcessor {
             guard isEligible(
                 required: required, siteID: site.id,
                 opportunity: opportunity)
-            else { continue }
+            else { skippedCount += 1; continue }
             // Already saved by another path (opened online,
             // prefetch, a same-URL registration): the
             // purpose is met, drop silently.
@@ -826,16 +912,20 @@ enum SavedPagePendingProcessor {
                 itemID: site.id, registeredURL: site.url,
                 pageURL: url) {
                 SavedPagePendingStore.remove(id: entry.id)
+                skippedCount += 1
                 continue
             }
+            attempted += 1
             inFlightIDs.insert(entry.id)
             let succeeded = await fetch(
                 entry: entry, site: site, url: url,
                 timeout: timeout, mode: mode)
             inFlightIDs.remove(entry.id)
             if succeeded {
+                succeededCount += 1
                 SavedPagePendingStore.remove(id: entry.id)
             } else {
+                failedCount += 1
                 SavedPagePendingStore.recordFailure(id: entry.id)
             }
         }
@@ -897,7 +987,7 @@ enum SavedPagePendingProcessor {
         }
         let outcome = await AutoPageFetcher.fetchAndSave(
             itemID: site.id, registeredURL: site.url,
-            url: url, timeout: timeout,
+            url: url, timeout: timeout, origin: .pending,
             acceptResult: {
                 guard let gateHost else { return true }
                 return NovelDomainGate.isLeaseValid(
