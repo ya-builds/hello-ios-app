@@ -575,6 +575,9 @@ struct CleanupView: View {
     @State private var selectedIDs: Set<String> = []
     @State private var expandedIDs: Set<String> = []
     @State private var pendingDelete: DeleteScope?
+    @State private var pointRecordCount = 0
+    @State private var prunablePointCount = 0
+    @State private var showingPointDeleteConfirm = false
     @State private var preview: Preview?
 
     private enum DeleteScope: Identifiable {
@@ -615,6 +618,16 @@ struct CleanupView: View {
                     systemImage: "exclamationmark.triangle")
                     .font(.footnote)
                     .foregroundStyle(.orange)
+            }
+
+            Section("ポイント記録") {
+                Text("精算済みの付与記録 \(pointRecordCount)件のうち、残す日数を過ぎた分は\(prunablePointCount)件です。未精算のウィジェット／Watch操作はここには入らず、消えません。")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                Button("古いポイント記録をまとめて消す") {
+                    showingPointDeleteConfirm = true
+                }
+                .disabled(prunablePointCount == 0)
             }
 
             if items.isEmpty {
@@ -672,6 +685,19 @@ struct CleanupView: View {
             }
         } message: {
             Text("別のバックアップをリストアすれば参照が戻る可能性があります。削除した保存ページや写真、使われていない固定版は戻せません。")
+        }
+        .confirmationDialog(
+            "古いポイント記録\(prunablePointCount)件を消しますか？",
+            isPresented: $showingPointDeleteConfirm,
+            titleVisibility: .visible
+        ) {
+            Button("消す", role: .destructive) {
+                _ = RewardPointsStore().pruneSettledAwards()
+                reload()
+            }
+            Button("キャンセル", role: .cancel) {}
+        } message: {
+            Text("ポイント残高と解放済みのものは変わりません。")
         }
         .sheet(item: $preview) { preview in
             previewView(for: preview)
@@ -869,6 +895,9 @@ struct CleanupView: View {
     }
 
     private func reload() {
+        let points = RewardPointsStore()
+        pointRecordCount = points.settledAwardCount
+        prunablePointCount = points.prunableAwardKeys.count
         items = OrphanCleanup.scan()
         let currentIDs = Set(items.map(\.id))
         selectedIDs.formIntersection(currentIDs)

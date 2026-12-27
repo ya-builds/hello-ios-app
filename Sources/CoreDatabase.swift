@@ -13,7 +13,13 @@ struct CoreTagRecord: Codable, Equatable, Identifiable {
     var color: String?
     var displayOrder: Int
     var hiddenFromTagBar: Bool
+    /// Whether entries carrying this tag appear under
+    /// 「すべて」. Optional so backups written before this
+    /// setting existed decode as included (the initial value).
+    var includeInAll: Bool? = nil
     var deletedAt: Date?
+
+    var isIncludedInAll: Bool { includeInAll ?? true }
 }
 
 /// One immutable definition snapshot. A finished occurrence, and
@@ -45,6 +51,8 @@ struct CoreLinkData: Equatable {
     var categories: [String] = []
     var tagColors: [String: String] = [:]
     var hiddenFromTagBarTags: Set<String> = []
+    /// Tags switched off for 「すべて」. Missing means included.
+    var excludedFromAllTags: Set<String> = []
     var displayOrder: [String] = []
     /// False only before the first database has been created.
     /// An intentionally empty category list is still data.
@@ -376,6 +384,7 @@ enum CoreDatabaseSchema {
                 color TEXT,
                 display_order INTEGER NOT NULL,
                 hidden_from_tag_bar INTEGER NOT NULL DEFAULT 0,
+                include_in_all INTEGER NOT NULL DEFAULT 1,
                 deleted_at REAL
             )
             """,
@@ -510,7 +519,7 @@ enum CoreDatabaseSchema {
             """
             CREATE TABLE IF NOT EXISTS points_account (
                 id INTEGER PRIMARY KEY CHECK (id = 1),
-                balance INTEGER NOT NULL CHECK (balance >= 0),
+                balance INTEGER NOT NULL,
                 activated_at REAL NOT NULL,
                 unlock_price_version INTEGER
             )
@@ -580,10 +589,57 @@ enum CoreDatabaseSchema {
         for statement in statements {
             try db.execute(statement)
         }
+        try migrateInPlace(in: db)
         try db.execute(
             "INSERT INTO meta(key,value) VALUES('schema_version',?) "
                 + "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
             values: [.text(String(version))])
+    }
+
+    /// In-place additions for databases created by earlier
+    /// builds of schema version 1: the tag 「すべて」 switch
+    /// column (existing tags stay included) and dropping the
+    /// non-negative balance check (revoking points after they
+    /// were spent may take the balance below zero). Runs on
+    /// every open; each step is a no-op once applied.
+    static func migrateInPlace(in db: SQLiteConnection) throws {
+        let tagColumns = try db.query("PRAGMA table_info(tags)")
+            .compactMap { $0.count > 1 ? $0[1].string : nil }
+        if !tagColumns.isEmpty,
+           !tagColumns.contains("include_in_all") {
+            try db.execute(
+                "ALTER TABLE tags ADD COLUMN include_in_all "
+                    + "INTEGER NOT NULL DEFAULT 1")
+        }
+        let accountSQL = try db.query(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' "
+                + "AND name = 'points_account'")
+            .first?.first?.string ?? ""
+        if accountSQL.contains("CHECK (balance >= 0)") {
+            try db.execute("BEGIN IMMEDIATE")
+            do {
+                try db.execute("""
+                    CREATE TABLE points_account_new (
+                        id INTEGER PRIMARY KEY CHECK (id = 1),
+                        balance INTEGER NOT NULL,
+                        activated_at REAL NOT NULL,
+                        unlock_price_version INTEGER
+                    )
+                    """)
+                try db.execute(
+                    "INSERT INTO points_account_new "
+                        + "SELECT id,balance,activated_at,"
+                        + "unlock_price_version FROM points_account")
+                try db.execute("DROP TABLE points_account")
+                try db.execute(
+                    "ALTER TABLE points_account_new "
+                        + "RENAME TO points_account")
+                try db.execute("COMMIT")
+            } catch {
+                try? db.execute("ROLLBACK")
+                throw error
+            }
+        }
     }
 }
 
@@ -1497,6 +1553,12 @@ enum CoreDatabase {
         // empty database.
         let opened = try SQLiteConnection(
             url: databaseURL, createIfMissing: false)
+        do {
+            try CoreDatabaseSchema.migrateInPlace(in: opened)
+        } catch {
+            opened.close()
+            throw error
+        }
         connection = opened
         connectionDatabaseIdentity = databaseIdentity
         return opened
@@ -1803,7 +1865,7 @@ extension CoreDatabase {
     private static func tagRecord(
         from row: [CoreDatabaseValue]
     ) -> CoreTagRecord? {
-        guard row.count == 7,
+        guard row.count == 8,
               let idText = row[0].string,
               let id = UUID(uuidString: idText),
               let name = row[1].string,
@@ -1815,7 +1877,8 @@ extension CoreDatabase {
             color: row[3].string,
             displayOrder: Int(row[4].int ?? 0),
             hiddenFromTagBar: row[5].int == 1,
-            deletedAt: row[6].date)
+            includeInAll: row[6].int.map { $0 == 1 },
+            deletedAt: row[7].date)
     }
 
     static func readTags(
@@ -1823,7 +1886,7 @@ extension CoreDatabase {
     ) throws -> [CoreTagRecord] {
         try db.query(
             "SELECT id,name,kind,color,display_order,"
-                + "hidden_from_tag_bar,deleted_at FROM tags "
+                + "hidden_from_tag_bar,include_in_all,deleted_at FROM tags "
                 + "ORDER BY display_order,name"
         ).compactMap { tagRecord(from: $0) }
     }
@@ -1833,7 +1896,7 @@ extension CoreDatabase {
     ) throws -> [CoreTagRecord] {
         try db.query(
             "SELECT id,name,kind,color,display_order,"
-                + "hidden_from_tag_bar,deleted_at FROM tags "
+                + "hidden_from_tag_bar,include_in_all,deleted_at FROM tags "
                 + "WHERE deleted_at IS NOT NULL "
                 + "ORDER BY display_order,name"
         ).compactMap { tagRecord(from: $0) }
@@ -1875,6 +1938,7 @@ extension CoreDatabase {
                old.color == tag.color,
                old.displayOrder == tag.displayOrder,
                old.hiddenFromTagBar == tag.hiddenFromTagBar,
+               old.isIncludedInAll == tag.isIncludedInAll,
                old.deletedAt == tag.deletedAt {
                 continue
             }
@@ -1883,13 +1947,14 @@ extension CoreDatabase {
                 """
                 INSERT INTO tags(
                     id,name,kind,color,display_order,
-                    hidden_from_tag_bar,deleted_at)
-                VALUES(?,?,?,?,?,?,?)
+                    hidden_from_tag_bar,include_in_all,deleted_at)
+                VALUES(?,?,?,?,?,?,?,?)
                 ON CONFLICT(name) DO UPDATE SET
                     kind=excluded.kind,
                     color=excluded.color,
                     display_order=excluded.display_order,
                     hidden_from_tag_bar=excluded.hidden_from_tag_bar,
+                    include_in_all=excluded.include_in_all,
                     deleted_at=excluded.deleted_at
                 """,
                 values: [
@@ -1902,6 +1967,7 @@ extension CoreDatabase {
                     // active tags on every save.
                     .int(Int64(tag.displayOrder)),
                     CoreJSON.bool(tag.hiddenFromTagBar),
+                    CoreJSON.bool(tag.isIncludedInAll),
                     CoreJSON.date(tag.deletedAt)
                 ])
         }
@@ -1966,8 +2032,8 @@ extension CoreDatabase {
             .first?.first?.int ?? 0)
         try db.execute(
             "INSERT INTO tags(id,name,kind,color,display_order,"
-                + "hidden_from_tag_bar,deleted_at) "
-                + "VALUES(?,?,?, NULL, ?, 0, ?)",
+                + "hidden_from_tag_bar,include_in_all,deleted_at) "
+                + "VALUES(?,?,?, NULL, ?, 0, 1, ?)",
             values: [
                 .text(id.uuidString), .text(trimmed),
                 .text(kind.rawValue),
@@ -1993,6 +2059,8 @@ extension CoreDatabase {
             })
         data.hiddenFromTagBarTags = Set(
             active.filter(\.hiddenFromTagBar).map(\.name))
+        data.excludedFromAllTags = Set(
+            active.filter { !$0.isIncludedInAll }.map(\.name))
         data.displayOrder = try readDisplayOrder(tags: tags, in: db)
         // Site-tag relationships are authoritative for the
         // tag list and its order. Read them in one query:
@@ -2323,6 +2391,7 @@ extension CoreDatabase {
                     merged[index].color = old.color
                     merged[index].hiddenFromTagBar =
                         old.hiddenFromTagBar
+                    merged[index].includeInAll = old.includeInAll
                     merged[index].deletedAt = old.deletedAt
                     merged[index].displayOrder = old.displayOrder
                 }
@@ -2923,9 +2992,21 @@ extension CoreDatabase {
         let unlocked = try db.query(
             "SELECT unlock_id FROM point_unlocks ORDER BY unlock_id")
             .compactMap { $0.first?.string }
-        let awarded = try db.query(
-            "SELECT award_key FROM point_awards ORDER BY award_key")
-            .compactMap { $0.first?.string }
+        let awardRows = try db.query(
+            "SELECT award_key,points,awarded_at FROM point_awards "
+                + "ORDER BY award_key")
+        let awarded = awardRows.compactMap { $0.first?.string }
+        var awardedAtByKey: [String: Date] = [:]
+        var awardedPointsByKey: [String: Int] = [:]
+        for row in awardRows where row.count == 3 {
+            guard let key = row[0].string else { continue }
+            if let points = row[1].int {
+                awardedPointsByKey[key] = Int(points)
+            }
+            if let date = row[2].date {
+                awardedAtByKey[key] = date
+            }
+        }
         let theme = RewardPointsStore.loadThemeSettings()
         return PointsBackupState(
             balance: Int(balance),
@@ -2937,7 +3018,9 @@ extension CoreDatabase {
             initialFreeThemeID: theme.initialFreeThemeID,
             specialBackgroundID: theme.specialBackgroundID,
             unlockPriceVersion: row.count > 2
-                ? row[2].int.map(Int.init) : nil)
+                ? row[2].int.map(Int.init) : nil,
+            awardedAtByKey: awardedAtByKey,
+            awardedPointsByKey: awardedPointsByKey)
     }
 
     /// Reconciles a one-column key table (point unlocks,
@@ -2971,7 +3054,7 @@ extension CoreDatabase {
     ) throws {
         let accountValues: [CoreDatabaseValue] = [
             .int(1),
-            .int(Int64(max(0, state.balance))),
+            .int(Int64(state.balance)),
             .double(state.activatedAt.timeIntervalSince1970),
             state.unlockPriceVersion.map {
                 .int(Int64($0))
@@ -2997,9 +3080,45 @@ extension CoreDatabase {
         try writeKeySet(
             table: "point_unlocks", column: "unlock_id",
             desired: Set(state.unlockedIDs), in: db)
-        try writeKeySet(
-            table: "point_awards", column: "award_key",
-            desired: Set(state.awardedKeys), in: db)
+        // Award ledger with its settled date / points, so
+        // pruning and revoking use exactly what was given.
+        let existingAwards = try db.query(
+            "SELECT award_key,points,awarded_at FROM point_awards")
+        var existingByKey: [String: [CoreDatabaseValue]] = [:]
+        for row in existingAwards where row.count == 3 {
+            if let key = row[0].string {
+                existingByKey[key] = row
+            }
+        }
+        let desiredAwards = Set(state.awardedKeys)
+        for key in existingByKey.keys
+        where !desiredAwards.contains(key) {
+            try db.execute(
+                "DELETE FROM point_awards WHERE award_key = ?",
+                values: [.text(key)])
+        }
+        for key in desiredAwards {
+            let values: [CoreDatabaseValue] = [
+                .text(key),
+                state.awardedPointsByKey?[key].map {
+                    .int(Int64($0))
+                } ?? .null,
+                state.awardedAtByKey?[key].map {
+                    .double($0.timeIntervalSince1970)
+                } ?? .null
+            ]
+            guard existingByKey[key] != values else { continue }
+            try db.execute(
+                """
+                INSERT INTO point_awards(
+                    award_key,points,awarded_at)
+                VALUES(?,?,?)
+                ON CONFLICT(award_key) DO UPDATE SET
+                    points=excluded.points,
+                    awarded_at=excluded.awarded_at
+                """,
+                values: values)
+        }
     }
 
     static func readHealthAwards(
@@ -3214,6 +3333,10 @@ extension CoreDatabase {
                             data.hiddenFromTagBarTags.contains(name)
                             || (isRevival
                                 && (old?.hiddenFromTagBar ?? false)),
+                        includeInAll:
+                            !data.excludedFromAllTags.contains(name)
+                            && !(isRevival
+                                 && !(old?.isIncludedInAll ?? true)),
                         deletedAt: nil))
                 }
                 // Referenced deleted tags remain rows. Their

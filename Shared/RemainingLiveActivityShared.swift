@@ -183,6 +183,9 @@ struct RemainingLiveActivitySelection {
                 entryID: entry.id, logicalDay: day.logicalDay)
                 && !isPaused
             if acted { return nil }
+            // Entries carrying a tag switched off for
+            // 「すべて」 stay out of the Live Activity too.
+            if entry.isIncludedInAll == false { return nil }
             let startedAt = effectiveStartedAt(entry)
             // Denominator: every incomplete task, waiting sites
             // with a start time, and started sites. Started

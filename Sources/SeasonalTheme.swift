@@ -38,6 +38,15 @@ struct PointsBackupState: Codable, Equatable {
     /// into unlockedIDs. Missing in old backups, which is how the
     /// migration knows to run for them.
     var unlockPriceVersion: Int?
+    /// When each award was settled, for pruning settled
+    /// records after the retention setting. Optional so older
+    /// backups still decode; missing dates are treated as
+    /// settled long ago only when the completion itself is
+    /// outside the retention window (see reconcile).
+    var awardedAtByKey: [String: Date]? = nil
+    /// Points per award key, so revoking returns exactly
+    /// what was given. Optional for older backups.
+    var awardedPointsByKey: [String: Int]? = nil
 }
 
 // In an extension so the memberwise initializer stays available;
@@ -56,6 +65,7 @@ extension PointsBackupState {
             case balance, unlockedIDs, awardedKeys, activatedAt
             case themeMode, selectedThemeID, initialFreeThemeID
             case specialBackgroundID, unlockPriceVersion
+            case awardedAtByKey, awardedPointsByKey
         }
         let container = try decoder.container(keyedBy: CodingKeys.self)
         balance = container.tolerant(
@@ -87,6 +97,12 @@ extension PointsBackupState {
         unlockPriceVersion = container.tolerantOptional(
             Int.self, forKey: .unlockPriceVersion,
             label: "解放価格の版")
+        awardedAtByKey = container.tolerantOptionalDictionary(
+            Date.self, forKey: .awardedAtByKey,
+            label: "ポイント付与日時")
+        awardedPointsByKey = container.tolerantOptionalDictionary(
+            Int.self, forKey: .awardedPointsByKey,
+            label: "ポイント付与数")
     }
 }
 
@@ -117,6 +133,8 @@ final class RewardPointsStore: ObservableObject {
     @Published private(set) var specialBackgroundID: String = "standard"
 
     private var awardedKeys: Set<String> = []
+    private var awardedAtByKey: [String: Date] = [:]
+    private var awardedPointsByKey: [String: Int] = [:]
     private(set) var unlockPriceVersion: Int = 0
     /// Completions before this moment never earn points, so existing
     /// done items are not paid out retroactively on first launch.
@@ -242,9 +260,11 @@ final class RewardPointsStore: ObservableObject {
     }
 
     private func apply(_ state: PointsBackupState) {
-        balance = max(0, state.balance)
+        balance = state.balance
         unlockedIDs = Set(state.unlockedIDs)
         awardedKeys = Set(state.awardedKeys)
+        awardedAtByKey = state.awardedAtByKey ?? [:]
+        awardedPointsByKey = state.awardedPointsByKey ?? [:]
         activatedAt = state.activatedAt
         themeMode = state.themeMode == "manual" ? "manual" : "auto"
         selectedThemeID = SeasonalThemeCatalog.definition(id: state.selectedThemeID).id
@@ -268,7 +288,9 @@ final class RewardPointsStore: ObservableObject {
             selectedThemeID: selectedThemeID,
             initialFreeThemeID: initialFreeThemeID,
             specialBackgroundID: specialBackgroundID,
-            unlockPriceVersion: unlockPriceVersion
+            unlockPriceVersion: unlockPriceVersion,
+            awardedAtByKey: awardedAtByKey,
+            awardedPointsByKey: awardedPointsByKey
         )
     }
 
@@ -299,10 +321,18 @@ final class RewardPointsStore: ObservableObject {
     /// persists directly without refreshing first.)
     private func refreshCentreState() {
         guard let stored = CoreDatabase.loadPoints() else { return }
-        balance = max(0, stored.balance)
+        balance = stored.balance
         activatedAt = stored.activatedAt
         unlockedIDs.formUnion(stored.unlockedIDs)
         awardedKeys.formUnion(stored.awardedKeys)
+        for (key, date) in stored.awardedAtByKey ?? [:]
+        where awardedAtByKey[key] == nil {
+            awardedAtByKey[key] = date
+        }
+        for (key, points) in stored.awardedPointsByKey ?? [:]
+        where awardedPointsByKey[key] == nil {
+            awardedPointsByKey[key] = points
+        }
         unlockPriceVersion = max(
             unlockPriceVersion, stored.unlockPriceVersion ?? 0)
     }
@@ -342,6 +372,8 @@ final class RewardPointsStore: ObservableObject {
         refreshCentreState()
         guard points > 0, !awardedKeys.contains(key) else { return false }
         awardedKeys.insert(key)
+        awardedAtByKey[key] = Date()
+        awardedPointsByKey[key] = points
         balance += points
         persist()
         return true
@@ -361,6 +393,8 @@ final class RewardPointsStore: ObservableObject {
         where award.points > 0
             && !awardedKeys.contains(award.key) {
             awardedKeys.insert(award.key)
+            awardedAtByKey[award.key] = Date()
+            awardedPointsByKey[award.key] = award.points
             balance += award.points
             changed = true
         }
@@ -377,10 +411,65 @@ final class RewardPointsStore: ObservableObject {
         refreshCentreState()
         guard awardedKeys.contains(key) else { return false }
         awardedKeys.remove(key)
-        balance = max(0, balance - points)
+        let given = awardedPointsByKey.removeValue(forKey: key)
+            ?? points
+        awardedAtByKey.removeValue(forKey: key)
+        // May go below zero when the points were already
+        // spent: stopping at zero would pay again on redo.
+        balance -= given
         persist()
         return true
     }
+
+    /// Settled award records older than the retention
+    /// setting, ready to drop. Unsettled widget / Watch
+    /// actions are not in this ledger yet, so they can never
+    /// be pruned before they are applied and settled.
+    var prunableAwardKeys: [String] {
+        let days = AppSettings.int(.pointsRecordRetentionDays)
+        guard days > 0 else { return [] }
+        let cutoff = Calendar.current.date(
+            byAdding: .day, value: -days,
+            to: DayBoundary.logicalDate(for: Date()))
+            ?? Date()
+        return awardedKeys.filter { key in
+            guard let date = awardedAtByKey[key] else {
+                // No settled date (older backup): judge by a
+                // date encoded in the key when there is one;
+                // otherwise keep it, so a still-recent
+                // completion is never paid twice.
+                return Self.keyDay(key).map { $0 < cutoff }
+                    ?? false
+            }
+            return DayBoundary.logicalDate(for: date) < cutoff
+        }.sorted()
+    }
+
+    private static func keyDay(_ key: String) -> Date? {
+        let head = String(key.prefix(10))
+        let formatter = DateFormatter()
+        formatter.dateFormat = "yyyy-MM-dd"
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        return formatter.date(from: head)
+    }
+
+    /// Drops settled records past the retention setting.
+    /// Balance and unlocks never change here.
+    @discardableResult
+    func pruneSettledAwards() -> Int {
+        refreshCentreState()
+        let keys = prunableAwardKeys
+        guard !keys.isEmpty else { return 0 }
+        for key in keys {
+            awardedKeys.remove(key)
+            awardedAtByKey.removeValue(forKey: key)
+            awardedPointsByKey.removeValue(forKey: key)
+        }
+        persist()
+        return keys.count
+    }
+
+    var settledAwardCount: Int { awardedKeys.count }
 
     // MARK: Unlocking
 

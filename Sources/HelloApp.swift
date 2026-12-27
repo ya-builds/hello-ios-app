@@ -44,6 +44,19 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
         await PomodoroLiveActivityManager.syncCurrentAndWait()
         await StartedEntryLiveActivityActionHandler.syncCurrentStoredAndWait()
         let userInfo = response.notification.request.content.userInfo
+        // A plain tap that opens a screen in the app: remember
+        // which delivered notification it was. ContentView
+        // removes exactly that one after the screen actually
+        // opens (after Face ID unlock, when locked); if the
+        // destination is gone it keeps the notification.
+        // Action buttons and shortcut launches do not count.
+        if response.actionIdentifier
+            == UNNotificationDefaultActionIdentifier,
+           userInfo["shortcutName"] == nil {
+            UserDefaults.standard.set(
+                response.notification.request.identifier,
+                forKey: "pocketLink.pendingTappedNotificationID")
+        }
         if userInfo["kind"] as? String == "pomodoro" {
             UserDefaults.standard.set(true, forKey: "pocketLink.pendingOpenPomodoro")
             NotificationCenter.default.post(name: Notification.Name("pocketLink.openPomodoro"), object: nil)

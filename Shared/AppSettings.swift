@@ -70,6 +70,7 @@ enum AppSettingID: String, CaseIterable {
     case autoBackupCleanupAfterBackup
     case autoBackupSavedPagesFrequency
     case autoBackupSavedPagesEveryCount
+    case pointsRecordRetentionDays
     // Structured groups (fields owned by their types)
     case pomodoroSettings, novelSettings, healthSteps
     case weatherTasks, timeoutSettings, themeSettings
@@ -827,7 +828,16 @@ enum AppSettings {
               defaultsKey:
                 "pocketLink.autoBackup.savedPagesEveryCount",
               defaultValue: .int(7), backup: .included,
-              note: "回数ごとのとき、何回に1回含めるか。2〜99回")
+              note: "回数ごとのとき、何回に1回含めるか。2〜99回"),
+        .init(id: .pointsRecordRetentionDays,
+              label: "ポイント記録を残す日数",
+              defaultsKey: "pocketLink.pointsRecordRetentionDays",
+              defaultValue: .int(7),
+              choices: [choice("7", "7日"), choice("14", "14日"),
+                        choice("30", "30日"),
+                        choice("0", "消さない")],
+              backup: .included,
+              note: "0は消さない。精算済みの付与記録だけが対象")
 
     ]
 

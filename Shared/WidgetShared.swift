@@ -249,6 +249,10 @@ struct PhoneWidgetEntry: Codable, Equatable, Identifiable {
     /// saved by older versions still decode.
     var scheduledStartAt: Date? = nil
     var deadlineAt: Date? = nil
+    /// Whether this entry appears under 「すべて」 (no tag
+    /// switched off for it). Optional so snapshots saved by
+    /// older versions still decode; nil means included.
+    var isIncludedInAll: Bool? = nil
 }
 
 extension PhoneWidgetEntry {

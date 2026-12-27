@@ -545,7 +545,7 @@ private func resolveConfig(entry: HelloWidgetEntry, family: WidgetFamily) -> Res
 private func matchesConfig(_ item: PhoneWidgetEntry, config: ResolvedWidgetConfig) -> Bool {
     let tagMatches: Bool
     switch config.tag {
-    case "すべて": tagMatches = true
+    case "すべて": tagMatches = item.isIncludedInAll ?? true
     case "なし": tagMatches = item.tags.isEmpty
     default: tagMatches = item.tags.contains(config.tag)
     }

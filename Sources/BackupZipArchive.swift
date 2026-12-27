@@ -22,6 +22,11 @@ struct SavedPageBackupManifest: Codable {
     var format: String
     var version: Int
     var createdAt: Date
+    /// App version/build that wrote the backup, for reference
+    /// only. Optional so older manifests still decode; restore
+    /// never judges or displays by these.
+    var appVersion: String?
+    var appBuild: String?
     var includesSavedPages: Bool
     var pages: [Page]
 

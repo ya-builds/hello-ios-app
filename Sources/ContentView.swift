@@ -42,6 +42,11 @@ struct LinkItem: Identifiable, Codable, Equatable {
     /// novel position / episode list and its saved pages are
     /// removed together. Older backups have no such field.
     var deletionPendingAt: Date? = nil
+    /// Logical day the site was finished on, fixed at that
+    /// moment so changing the day boundary never reclassifies
+    /// the completion (or pays its point again under a new
+    /// day key). Optional for older data.
+    var doneLogicalDay: Date? = nil
 
     enum CodingKeys: String, CodingKey {
         case id, title, urlString, isPinned, lastOpenedAt, category,
@@ -49,10 +54,10 @@ struct LinkItem: Identifiable, Codable, Equatable {
              isLinkBroken, createdAt, isArchived, doneAt, skippedAt,
              isOptional, isUpdateExcluded, startHour, startMinute,
              estimateMinutes, startedAt, lastActualSeconds,
-             savedPageDeleteMode, deletionPendingAt
+             savedPageDeleteMode, deletionPendingAt, doneLogicalDay
     }
 
-    init(id: UUID = UUID(), title: String, urlString: String, isPinned: Bool = false, lastOpenedAt: Date? = nil, category: String? = "勉強", tags: [String]? = nil, checkTiming: String? = nil, lastCheckedAt: Date? = nil, pageZoom: Double? = nil, memo: String? = nil, isLinkBroken: Bool? = nil, createdAt: Date? = nil, isArchived: Bool? = nil, doneAt: Date? = nil, skippedAt: Date? = nil, isOptional: Bool? = nil, isUpdateExcluded: Bool? = nil, startHour: Int? = nil, startMinute: Int? = nil, estimateMinutes: Int? = nil, startedAt: Date? = nil, lastActualSeconds: Int? = nil, savedPageDeleteMode: String? = nil, deletionPendingAt: Date? = nil) {
+    init(id: UUID = UUID(), title: String, urlString: String, isPinned: Bool = false, lastOpenedAt: Date? = nil, category: String? = "勉強", tags: [String]? = nil, checkTiming: String? = nil, lastCheckedAt: Date? = nil, pageZoom: Double? = nil, memo: String? = nil, isLinkBroken: Bool? = nil, createdAt: Date? = nil, isArchived: Bool? = nil, doneAt: Date? = nil, skippedAt: Date? = nil, isOptional: Bool? = nil, isUpdateExcluded: Bool? = nil, startHour: Int? = nil, startMinute: Int? = nil, estimateMinutes: Int? = nil, startedAt: Date? = nil, lastActualSeconds: Int? = nil, savedPageDeleteMode: String? = nil, deletionPendingAt: Date? = nil, doneLogicalDay: Date? = nil) {
         self.id = id
         self.title = title
         self.urlString = urlString
@@ -78,6 +83,7 @@ struct LinkItem: Identifiable, Codable, Equatable {
         self.lastActualSeconds = lastActualSeconds
         self.savedPageDeleteMode = savedPageDeleteMode
         self.deletionPendingAt = deletionPendingAt
+        self.doneLogicalDay = doneLogicalDay
     }
 
     var tagNames: [String] {
@@ -203,6 +209,9 @@ extension LinkItem {
         deletionPendingAt = container.tolerantOptional(
             Date.self, forKey: .deletionPendingAt,
             label: "サイトの削除待ち日時", recordMissing: false)
+        doneLogicalDay = container.tolerantOptional(
+            Date.self, forKey: .doneLogicalDay,
+            label: "サイトの済んだ日", recordMissing: false)
     }
 }
 
@@ -378,6 +387,19 @@ struct DayRecord: Codable, Equatable {
     /// completed and 「今日はやらない」. Optional so older records
     /// and backups still decode.
     var expiredCount: Int? = nil
+    /// 「今日はやらない」 count, so all-finished (stamp /
+    /// bonus) can be judged from the record alone. Optional
+    /// for older records.
+    var skippedCount: Int? = nil
+
+    /// Every target finished (done, skipped or expired),
+    /// with at least one target: the stamp / all-done bonus
+    /// state, judged by state alone.
+    var isAllFinished: Bool {
+        targetCount > 0
+            && doneCount + (skippedCount ?? 0)
+                + (expiredCount ?? 0) >= targetCount
+    }
 
     var hasDailyNote: Bool {
         !(memo ?? "").isEmpty || dailyPhotoFileName != nil
@@ -385,7 +407,7 @@ struct DayRecord: Codable, Equatable {
 
     enum CodingKeys: String, CodingKey {
         case doneCount, targetCount, hasSkipped, memo, bonusCount,
-             dailyPhotoFileName, expiredCount
+             dailyPhotoFileName, expiredCount, skippedCount
     }
 }
 
@@ -413,6 +435,9 @@ extension DayRecord {
             label: "今日の一言の写真")
         expiredCount = container.tolerantOptionalInt(
             forKey: .expiredCount, label: "期限切れの数",
+            range: 0...Int.max)
+        skippedCount = container.tolerantOptionalInt(
+            forKey: .skippedCount, label: "今日はやらないの数",
             range: 0...Int.max)
     }
 }
@@ -452,7 +477,10 @@ enum DayRecordRefresher {
         var records = existing
         records[key] = DayRecord(
             doneCount: targets.filter(\.isDoneToday).count
-                + taskTargets.filter(\.isCompleted).count,
+                + taskTargets.filter {
+                    $0.isCompleted
+                        && $0.occurrence.pausedCompletion != true
+                }.count,
             targetCount: targets.count + taskTargets.count,
             hasSkipped: targets.contains(where: \.isSkippedToday)
                 || taskTargets.contains(where: \.isSkipped),
@@ -461,7 +489,9 @@ enum DayRecordRefresher {
             dailyPhotoFileName: existing[key]?.dailyPhotoFileName,
             expiredCount: occurrences.filter {
                 $0.status == .expired && $0.effectiveDay == logicalToday
-            }.count
+            }.count,
+            skippedCount: targets.filter(\.isSkippedToday).count
+                + taskTargets.filter(\.isSkipped).count
         )
         // Expiry is often only noticed on a later launch, so the
         // expired count of past days is recomputed from the
@@ -548,6 +578,14 @@ final class LinkStore: ObservableObject {
     @Published var hiddenFromTagBarTags: Set<String> = [] {
         didSet { save() }
     }
+    /// Tags switched off for 「すべて」: entries carrying one
+    /// are left out of the 「すべて」 list (and search, widget
+    /// 「すべて」, Watch and Live Activity) but still show
+    /// under the tag itself. Missing means included, so
+    /// existing tags and older backups are included.
+    @Published var excludedFromAllTags: Set<String> = [] {
+        didSet { save() }
+    }
     /// Tag display order including the pseudo tags すべて / なし,
     /// as stored in the database. Readers reconcile it against
     /// `categories` (missing tags take their default position).
@@ -559,7 +597,8 @@ final class LinkStore: ObservableObject {
     /// tag with the same name revives its colour and tag-bar
     /// visibility together with the tag row itself.
     private var deletedTagPresentation:
-        [String: (color: String?, hidden: Bool)] = [:]
+        [String: (color: String?, hidden: Bool,
+                  excludedFromAll: Bool)] = [:]
     private var saveSuppressionCount = 0
 
     init() {
@@ -570,13 +609,15 @@ final class LinkStore: ObservableObject {
             categories = data.categories
             tagColors = data.tagColors
             hiddenFromTagBarTags = data.hiddenFromTagBarTags
+            excludedFromAllTags = data.excludedFromAllTags
             displayOrder = data.displayOrder
             if let deletedTags =
                 CoreDatabase.deletedTagsFromSnapshot() {
                 for tag in deletedTags {
                     deletedTagPresentation[tag.name] = (
                         color: tag.color,
-                        hidden: tag.hiddenFromTagBar)
+                        hidden: tag.hiddenFromTagBar,
+                        excludedFromAll: !tag.isIncludedInAll)
                 }
             }
         }
@@ -635,6 +676,7 @@ final class LinkStore: ObservableObject {
             categories: categories,
             tagColors: tagColors,
             hiddenFromTagBarTags: hiddenFromTagBarTags,
+            excludedFromAllTags: excludedFromAllTags,
             displayOrder: displayOrder,
             hasData: true)
     }
@@ -668,6 +710,7 @@ final class LinkStore: ObservableObject {
             categories = data.categories
             tagColors = data.tagColors
             hiddenFromTagBarTags = data.hiddenFromTagBarTags
+            excludedFromAllTags = data.excludedFromAllTags
             displayOrder = data.displayOrder
         }
     }
@@ -684,7 +727,9 @@ final class LinkStore: ObservableObject {
             deletedTagPresentation = Dictionary(
                 uniqueKeysWithValues: deletedTags.map {
                     ($0.name, (color: $0.color,
-                               hidden: $0.hiddenFromTagBar))
+                               hidden: $0.hiddenFromTagBar,
+                               excludedFromAll:
+                                   !$0.isIncludedInAll))
                 })
         }
         saveSuppressionCount += 1
@@ -693,6 +738,7 @@ final class LinkStore: ObservableObject {
         categories = data.categories
         tagColors = data.tagColors
         hiddenFromTagBarTags = data.hiddenFromTagBarTags
+            excludedFromAllTags = data.excludedFromAllTags
         displayOrder = data.displayOrder
         saveSuppressionCount -= 1
     }
@@ -738,6 +784,9 @@ final class LinkStore: ObservableObject {
                 if presentation.hidden {
                     hiddenFromTagBarTags.insert(value)
                 }
+                if presentation.excludedFromAll {
+                    excludedFromAllTags.insert(value)
+                }
                 deletedTagPresentation[value] = nil
             }
             if !displayOrder.contains(value) {
@@ -758,7 +807,9 @@ final class LinkStore: ObservableObject {
         performBatch {
             deletedTagPresentation[name] = (
                 color: tagColors[name],
-                hidden: hiddenFromTagBarTags.contains(name))
+                hidden: hiddenFromTagBarTags.contains(name),
+                excludedFromAll:
+                    excludedFromAllTags.contains(name))
             if CoreDatabase.databaseExists,
                !StartupGuard.isProtected("sites") {
                 CoreDatabase.deleteTag(named: name)
@@ -766,6 +817,7 @@ final class LinkStore: ObservableObject {
             categories.removeAll { $0 == name }
             tagColors.removeValue(forKey: name)
             hiddenFromTagBarTags.remove(name)
+            excludedFromAllTags.remove(name)
             displayOrder.removeAll { $0 == name }
             stripTag(name, from: &items)
             stripTag(name, from: &deletionPendingItems)
@@ -801,7 +853,9 @@ final class LinkStore: ObservableObject {
                 categories.removeAll { $0 == old }
                 deletedTagPresentation[old] = (
                     color: tagColors[old],
-                    hidden: hiddenFromTagBarTags.contains(old))
+                    hidden: hiddenFromTagBarTags.contains(old),
+                    excludedFromAll:
+                        excludedFromAllTags.contains(old))
             } else if let index = categories.firstIndex(of: old) {
                 categories[index] = new
             } else {
@@ -816,6 +870,12 @@ final class LinkStore: ObservableObject {
                 hiddenFromTagBarTags.insert(new)
             }
             hiddenFromTagBarTags.remove(old)
+            // Same for 「すべて」 inclusion: a plain rename
+            // keeps it, a merge keeps the surviving tag's.
+            if !isMerge, excludedFromAllTags.contains(old) {
+                excludedFromAllTags.insert(new)
+            }
+            excludedFromAllTags.remove(old)
             if displayOrder.contains(new) {
                 displayOrder.removeAll { $0 == old }
             } else if let index = displayOrder.firstIndex(of: old) {
@@ -963,12 +1023,15 @@ final class LinkStore: ObservableObject {
                 items[index].lastActualSeconds = Int(date.timeIntervalSince(startedAt))
             }
             items[index].doneAt = date
+            items[index].doneLogicalDay =
+                DayBoundary.operationLogicalDay(at: date)
             items[index].skippedAt = nil
             items[index].startedAt = nil
             DoneHistoryStore.record(kind: .site, sourceID: item.id,
                                     name: items[index].title, at: date)
         } else {
             items[index].doneAt = nil
+            items[index].doneLogicalDay = nil
             DoneHistoryStore.remove(kind: .site, sourceID: item.id,
                                     logicalDay: DayBoundary.operationLogicalDay(at: date))
         }
@@ -996,6 +1059,7 @@ final class LinkStore: ObservableObject {
         if skipped {
             items[index].skippedAt = date
             items[index].doneAt = nil
+            items[index].doneLogicalDay = nil
             items[index].startedAt = nil
             DoneHistoryStore.remove(kind: .site, sourceID: item.id,
                                     logicalDay: DayBoundary.operationLogicalDay(at: date))
@@ -1025,6 +1089,7 @@ final class LinkStore: ObservableObject {
             }
             data.items[index].startedAt = date
             data.items[index].doneAt = nil
+            data.items[index].doneLogicalDay = nil
             data.items[index].skippedAt = nil
             DoneHistoryStore.remove(kind: .site, sourceID: itemID,
                                     logicalDay: DayBoundary.operationLogicalDay(at: date))
@@ -1036,6 +1101,8 @@ final class LinkStore: ObservableObject {
                 data.items[index].lastActualSeconds = Int(date.timeIntervalSince(startedAt))
             }
             data.items[index].doneAt = date
+            data.items[index].doneLogicalDay =
+                DayBoundary.operationLogicalDay(at: date)
             data.items[index].skippedAt = nil
             data.items[index].startedAt = nil
             DoneHistoryStore.record(kind: .site, sourceID: itemID,
@@ -1045,6 +1112,7 @@ final class LinkStore: ObservableObject {
                DayBoundary.isSameLogicalDay(doneAt, date) { return false }
             data.items[index].skippedAt = date
             data.items[index].doneAt = nil
+            data.items[index].doneLogicalDay = nil
             data.items[index].startedAt = nil
             DoneHistoryStore.remove(kind: .site, sourceID: itemID,
                                     logicalDay: DayBoundary.operationLogicalDay(at: date))
@@ -1132,6 +1200,7 @@ final class LinkStore: ObservableObject {
             categories = ["勉強", "ゲーム", "ナレッジ"]
             tagColors = [:]
             hiddenFromTagBarTags = []
+            excludedFromAllTags = []
             deletionPendingItems = []
             items = Self.defaults.map { item in
                 var copy = item
@@ -1156,6 +1225,22 @@ final class LinkStore: ObservableObject {
         guard tag != "すべて", tag != "なし" else { return }
         if shown { hiddenFromTagBarTags.remove(tag) }
         else { hiddenFromTagBarTags.insert(tag) }
+    }
+
+    func isIncludedInAll(_ tag: String) -> Bool {
+        !excludedFromAllTags.contains(tag)
+    }
+
+    func setIncludedInAll(_ tag: String, included: Bool) {
+        guard tag != "すべて", tag != "なし" else { return }
+        if included { excludedFromAllTags.remove(tag) }
+        else { excludedFromAllTags.insert(tag) }
+    }
+
+    /// Whether an entry with these tags appears under
+    /// 「すべて」: one switched-off tag leaves it out.
+    func isShownInAll(tags: [String]) -> Bool {
+        tags.allSatisfy { !excludedFromAllTags.contains($0) }
     }
 
     func togglePin(_ item: LinkItem) {
@@ -1503,6 +1588,10 @@ struct SettingsBackup: Codable {
     /// Tags hidden from the list tag selection row. Optional so older
     /// backup files still decode; missing means every tag shows.
     var hiddenFromTagBarTags: [String]?
+    /// Tags switched off for 「すべて」. Optional so older
+    /// backup files still decode; missing means every tag
+    /// is included.
+    var excludedFromAllTags: [String]? = nil
     /// Hide zero-count tags from the list tag selection row.
     /// Optional so older backup files still decode; missing
     /// leaves the current value alone in both modes.
@@ -1543,6 +1632,9 @@ struct SettingsBackup: Codable {
     /// Optional so older backup files still decode; missing
     /// keeps the current value.
     var backupCleanupAfterBackup: Bool? = nil
+    /// How long settled point records are kept. Optional so
+    /// older backups still decode; missing keeps current.
+    var pointsRecordRetentionDays: Int? = nil
     /// How often backups include every saved page, and the
     /// every-N count. Optional so older backup files still
     /// decode; missing keeps the current values.
@@ -1561,13 +1653,14 @@ struct SettingsBackup: Codable {
              badgeTarget, badgeTargetsByWeekday, swipeSwapped,
              badgeWeekdaysByTag, badgeDaySelectionsByTag,
              dayPeriodOverrides, badgeCountMode, tagDisplayOrder,
-             tagColors, hiddenFromTagBarTags, hideEmptyTags,
+             tagColors, hiddenFromTagBarTags, excludedFromAllTags,
+             hideEmptyTags,
              novelSettings,
              novelProgress, novelEpisodeLists, appearance, behavior,
              tasks, notifications, taskAddPermissions, appLock,
              shareSiteConfirmation, backupMain, backupSync,
              backupIncludeCookies,
-             backupCleanupAfterBackup,
+             backupCleanupAfterBackup, pointsRecordRetentionDays,
              backupSavedPagesFrequency,
              backupSavedPagesEveryCount, deletedTags
     }
@@ -2063,6 +2156,7 @@ extension SettingsBackup {
             tagDisplayOrder: nil,
             tagColors: nil,
             hiddenFromTagBarTags: nil,
+            excludedFromAllTags: nil,
             hideEmptyTags: nil,
             novelSettings: nil,
             novelProgress: nil,
@@ -2078,6 +2172,7 @@ extension SettingsBackup {
             backupSync: nil,
             backupIncludeCookies: nil,
             backupCleanupAfterBackup: nil,
+            pointsRecordRetentionDays: nil,
             backupSavedPagesFrequency: nil,
             backupSavedPagesEveryCount: nil,
             deletedTags: nil)
@@ -2171,6 +2266,9 @@ extension SettingsBackup {
         hiddenFromTagBarTags = container.tolerantOptionalArray(
             String.self, forKey: .hiddenFromTagBarTags,
             label: "タグバーに出さないタグ")
+        excludedFromAllTags = container.tolerantOptionalArray(
+            String.self, forKey: .excludedFromAllTags,
+            label: "「すべて」に出さないタグ")
         hideEmptyTags = container.tolerantOptional(
             Bool.self, forKey: .hideEmptyTags,
             label: AppSettings.label(.hideEmptyTags))
@@ -2213,6 +2311,10 @@ extension SettingsBackup {
         backupCleanupAfterBackup = container.tolerantOptional(
             Bool.self, forKey: .backupCleanupAfterBackup,
             label: AppSettings.label(.autoBackupCleanupAfterBackup))
+        pointsRecordRetentionDays = container.tolerantOptionalInt(
+            forKey: .pointsRecordRetentionDays,
+            label: AppSettings.label(.pointsRecordRetentionDays),
+            range: 0...365)
         backupSavedPagesFrequency = container.tolerantOptional(
             String.self, forKey: .backupSavedPagesFrequency,
             label: AppSettings.label(
@@ -3082,7 +3184,21 @@ struct ContentView: View {
     @AppStorage(AppSettings.key(.moveDoneToBottom)) private var moveDoneToBottom = AppSettings.defaultBool(.moveDoneToBottom)
     @AppStorage(AppSettings.key(.hideDoneToday)) private var hideDoneToday = AppSettings.defaultBool(.hideDoneToday)
     @AppStorage(AppSettings.key(.doneDisplayMode)) private var doneDisplayModeRaw = AppSettings.defaultString(.doneDisplayMode)
-    @State private var showHiddenToday = false
+    /// How today's finished entries are shown while the
+    /// 「今日済みを隠す」 setting is on. The button cycles
+    /// mixed (in place) -> finished at the bottom -> hidden
+    /// -> mixed ...; it starts hidden each launch.
+    private enum FinishedTodayDisplay {
+        case hidden, mixed, bottom
+        var next: FinishedTodayDisplay {
+            switch self {
+            case .hidden: return .mixed
+            case .mixed: return .bottom
+            case .bottom: return .hidden
+            }
+        }
+    }
+    @State private var finishedTodayDisplay: FinishedTodayDisplay = .hidden
     @AppStorage(AppSettings.key(.wifiPrefetch)) private var wifiPrefetch = AppSettings.defaultBool(.wifiPrefetch)
     /// Future-task list: show scheduled repeat occurrences as
     /// a preview, and for how many days.
@@ -3153,14 +3269,24 @@ struct ContentView: View {
     @State private var editingCategoryNameText = ""
     @State private var editingCategoryError: String?
     @State private var pendingTagDeletion: String?
+    @State private var pendingTagRenameOld: String?
+    @State private var pendingTagRenameNew: String?
+    @State private var pendingRepeatTagSave: TaskDefinition?
+    @State private var pendingRepeatTagOld = ""
+    @State private var collisionImportBackup: PendingBackup?
+    @State private var collisionImportOptions: ImportOptions?
+    @State private var tagCollisions: [(name: String, isTask: Bool)] = []
+    @State private var tagCollisionNewName = ""
     @State private var showingArchive = false
     @State private var showingRecords = false
+    @State private var showingPastTasks = false
     @State private var showingFutureTasks = false
     @State private var showingRepeatingTasks = false
     /// Editing was opened from the future-task list, so
     /// closing the editor returns there instead of the
     /// normal list.
     @State private var returnToFutureTasks = false
+    @State private var returnToPastTasks = false
     /// The occurrence editor is handing over to the definition
     /// editor, so its dismissal must not reopen the future
     /// list in between.
@@ -3201,6 +3327,7 @@ struct ContentView: View {
         var categories: [String]
         var tagColors: [String: String]
         var hiddenFromTagBarTags: Set<String>
+        var excludedFromAllTags: Set<String>
         var displayOrder: [String]
         var tagKinds: [String: TagKind]
         var definitions: [TaskDefinition]
@@ -3243,6 +3370,9 @@ struct ContentView: View {
     /// resetting settings turns it back on.
     @AppStorage(AppSettings.key(.hideEmptyTags))
     private var hideEmptyTags = AppSettings.defaultBool(.hideEmptyTags)
+    @AppStorage(AppSettings.key(.pointsRecordRetentionDays))
+    private var pointsRecordRetentionDays =
+        AppSettings.defaultInt(.pointsRecordRetentionDays)
     @AppStorage("pocketLink.defaultTaskTagEnsured") private var defaultTaskTagEnsured = false
     @State private var pendingCheckAllIDs: Set<UUID>?
     @State private var showingCharacter = false
@@ -3336,6 +3466,11 @@ struct ContentView: View {
         let filtered = store.sortedItems.filter { item in
             item.isArchived != true &&
             (showUntaggedOnly ? item.tagNames.isEmpty : selectedTags.isSubset(of: Set(item.tagNames))) &&
+            // 「すべて」 (no tag selected) leaves out entries
+            // carrying a tag switched off for it, search
+            // included; selecting that tag shows them again.
+            (!selectedTags.isEmpty || showUntaggedOnly
+             || store.isShownInAll(tags: item.tagNames)) &&
             (query.isEmpty ||
              item.title.localizedCaseInsensitiveContains(query) || (item.memo?.localizedCaseInsensitiveContains(query) ?? false) ||
              item.urlString.localizedCaseInsensitiveContains(query) ||
@@ -3370,8 +3505,16 @@ struct ContentView: View {
             let targetIDs = Set(badgeTargetItems.map(\.id))
             return sorted.filter { targetIDs.contains($0.id) && !$0.isDoneToday && !$0.isSkippedToday }
         }
-        if hideDoneToday && !showHiddenToday {
-            return sorted.filter { !$0.isDoneToday && !$0.isSkippedToday }
+        if hideDoneToday {
+            switch finishedTodayDisplay {
+            case .hidden:
+                return sorted.filter { !$0.isDoneToday && !$0.isSkippedToday }
+            case .mixed:
+                return sorted
+            case .bottom:
+                return sorted.filter { !$0.isDoneToday && !$0.isSkippedToday }
+                    + sorted.filter { $0.isDoneToday || $0.isSkippedToday }
+            }
         }
         guard moveDoneToBottom else { return sorted }
         return sorted.filter { !$0.isDoneToday && !$0.isSkippedToday } + sorted.filter { $0.isDoneToday || $0.isSkippedToday }
@@ -3385,6 +3528,8 @@ struct ContentView: View {
             (!showingTodayRemainingOnly || card.isPending) &&
             !showUntaggedOnly &&
             selectedTags.isSubset(of: [card.effective.tag]) &&
+            (!selectedTags.isEmpty
+             || store.isShownInAll(tags: [card.effective.tag])) &&
             (query.isEmpty ||
              card.effective.text.localizedCaseInsensitiveContains(query) ||
              card.effective.memo.localizedCaseInsensitiveContains(query) ||
@@ -3489,9 +3634,15 @@ struct ContentView: View {
                 scheduledStartAt: scheduledStartAt,
                 deadlineAt: deadlineAt)
         }
-        if hideDoneToday && !showHiddenToday {
+        if hideDoneToday && finishedTodayDisplay == .hidden {
             entries = entries.filter { !$0.isDone && !$0.isSkipped }
-        } else if moveDoneToBottom {
+        } else if hideDoneToday && finishedTodayDisplay == .mixed {
+            // Finished entries stay mixed in place, as now.
+        } else if moveDoneToBottom
+            || (hideDoneToday && finishedTodayDisplay == .bottom) {
+            // Finished entries below the unfinished ones,
+            // keeping the current order within each part;
+            // no extra heading is added.
             entries = entries.filter { !$0.isDone && !$0.isSkipped } + entries.filter { $0.isDone || $0.isSkipped }
         }
         return entries
@@ -3540,18 +3691,18 @@ struct ContentView: View {
             .accessibilityLabel(memo.isEmpty ? "今日の一言と写真を追加" : "今日の一言：\(memo)。タップで変更")
             if hideDoneToday && hiddenTodayCount > 0 {
                 Button {
-                    showHiddenToday.toggle()
+                    finishedTodayDisplay = finishedTodayDisplay.next
                 } label: {
                     HStack(spacing: 4) {
-                        Image(systemName: showHiddenToday ? "eye.slash" : "eye")
-                        Text(showHiddenToday ? "隠す \(hiddenTodayCount)件" : "再表示 \(hiddenTodayCount)件")
+                        Image(systemName: finishedTodayButtonIcon)
+                        Text(finishedTodayButtonText)
                     }
                     .font(.caption.weight(.semibold))
                     .fixedSize()
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
-                .accessibilityLabel(showHiddenToday ? "今日消した\(hiddenTodayCount)件を隠す" : "今日消した\(hiddenTodayCount)件を再表示")
+                .accessibilityLabel(finishedTodayButtonAccessibility)
             }
         }
         .padding(.horizontal, 12)
@@ -3605,6 +3756,33 @@ struct ContentView: View {
         }
     }
 
+    private var finishedTodayButtonIcon: String {
+        switch finishedTodayDisplay {
+        case .hidden: return "eye"
+        case .mixed: return "arrow.down.to.line"
+        case .bottom: return "eye.slash"
+        }
+    }
+
+    private var finishedTodayButtonText: String {
+        switch finishedTodayDisplay {
+        case .hidden: return "再表示 \(hiddenTodayCount)件"
+        case .mixed: return "下に表示 \(hiddenTodayCount)件"
+        case .bottom: return "隠す \(hiddenTodayCount)件"
+        }
+    }
+
+    private var finishedTodayButtonAccessibility: String {
+        switch finishedTodayDisplay {
+        case .hidden:
+            return "今日終わった\(hiddenTodayCount)件は非表示です。押すと混ざった表示で再表示します"
+        case .mixed:
+            return "今日終わった\(hiddenTodayCount)件を混ざった表示で表示中です。押すと終わった分を下に表示します"
+        case .bottom:
+            return "今日終わった\(hiddenTodayCount)件を下に表示中です。押すと非表示にします"
+        }
+    }
+
     private var hiddenTodayItems: [LinkItem] {
         store.items.filter { $0.isArchived != true && ($0.isDoneToday || $0.isSkippedToday) }
     }
@@ -3616,7 +3794,7 @@ struct ContentView: View {
     private func applyDoneDisplayMode(_ value: String) {
         hideDoneToday = value == "hide"
         moveDoneToBottom = value == "bottom"
-        if value != "hide" { showHiddenToday = false }
+        if value != "hide" { finishedTodayDisplay = .hidden }
     }
 
     var body: some View {
@@ -4276,6 +4454,9 @@ struct ContentView: View {
         .sheet(item: $editingTaskOccurrence, onDismiss: {
             if movingToDefinitionEdit {
                 movingToDefinitionEdit = false
+            } else if returnToPastTasks {
+                returnToPastTasks = false
+                showingPastTasks = true
             } else if returnToFutureTasks {
                 returnToFutureTasks = false
                 showingFutureTasks = true
@@ -4330,19 +4511,46 @@ struct ContentView: View {
                     autoExpire: autoExpire, memo: memo,
                     shortcutName: shortcutName,
                     effectiveDay: effectiveDay)
-                let trimmedTag = tag.trimmingCharacters(
-                    in: .whitespacesAndNewlines)
-                if !trimmedTag.isEmpty,
-                   !store.categories.contains(trimmedTag) {
-                    store.addCategory(trimmedTag)
-                    taskStore.setKind(.task, for: trimmedTag)
-                }
+                // The editor only offers existing task tags,
+                // タグなし, or this occurrence's own (possibly
+                // deleted) tag, so saving must never register
+                // or revive a tag, nor turn a normal tag into
+                // a task tag.
                 refreshNotifications()
                 return savedCard
             }, onResetOverrides: { card in
                 taskStore.clearOccurrenceOverrides(cardID: card.id)
                 refreshNotifications()
-            })
+            }, onReopen: returnToPastTasks ? { card in
+                // No undo bar from the past list: the
+                // confirmation in the editor is the guard.
+                taskStore.reopen(card)
+                refreshNotifications()
+                reconcilePoints()
+            } : nil,
+            onDeleteOccurrence: returnToPastTasks ? { card in
+                taskStore.deleteOccurrence(card)
+                refreshNotifications()
+                reconcilePoints()
+            } : nil)
+            .preferredColorScheme(appearanceColorScheme)
+        }
+        .sheet(isPresented: $showingPastTasks) {
+            TaskDefinitionListView(
+                kind: .past,
+                pastCards: taskStore.pastOccurrenceCards(),
+                taskTags: taskCategories,
+                subtitle: { _ in "" },
+                onSaveDefinition: { saveTaskDefinition($0) },
+                onDeleteDefinition: { deleteTaskDefinitionWithUndo($0) },
+                onEditOccurrence: { card, navigationItems in
+                    returnToPastTasks = true
+                    showingPastTasks = false
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
+                        openTaskOccurrence(
+                            card, navigationItems: navigationItems)
+                    }
+                })
             .preferredColorScheme(appearanceColorScheme)
         }
         .sheet(isPresented: $showingFutureTasks) {
@@ -4418,6 +4626,59 @@ struct ContentView: View {
 
     private func alertPresentations<V: View>(_ content: V) -> some View {
         content
+        .confirmationDialog(
+            "過去分は元のタグのままにしますか？",
+            isPresented: Binding(
+                get: { pendingRepeatTagSave != nil },
+                set: { if !$0 { pendingRepeatTagSave = nil } }),
+            titleVisibility: .visible) {
+            Button("過去分も新しいタグへ直す") {
+                if let definition = pendingRepeatTagSave {
+                    performSaveTaskDefinition(
+                        definition, rewritePast: true,
+                        oldTag: pendingRepeatTagOld)
+                }
+                pendingRepeatTagSave = nil
+            }
+            Button("過去分は元のタグのまま") {
+                if let definition = pendingRepeatTagSave {
+                    performSaveTaskDefinition(
+                        definition, rewritePast: false,
+                        oldTag: pendingRepeatTagOld)
+                }
+                pendingRepeatTagSave = nil
+            }
+            Button("キャンセル", role: .cancel) {
+                // Cancelling still saves, past unchanged.
+                if let definition = pendingRepeatTagSave {
+                    performSaveTaskDefinition(
+                        definition, rewritePast: false,
+                        oldTag: pendingRepeatTagOld)
+                }
+                pendingRepeatTagSave = nil
+            }
+        } message: {
+            Text("繰り返しのタグを変更しました。終わった回のタグをどうするか選んでください。キャンセルしても保存され、過去分は元のタグのままになります。")
+        }
+        .alert("タグ名がぶつかっています", isPresented: Binding(
+            get: { !tagCollisions.isEmpty },
+            set: { _ in })) {
+            TextField("読み込む側の新しいタグ名",
+                      text: $tagCollisionNewName)
+            Button("キャンセル", role: .cancel) {
+                resolveTagCollision(newName: nil)
+            }
+            Button("この名前で読み込む") {
+                resolveTagCollision(
+                    newName: tagCollisionNewName)
+            }
+        } message: {
+            if let collision = tagCollisions.first {
+                Text(collision.isTask
+                     ? "読み込むタスクタグ「\(collision.name)」と同じ名前の通常タグが今あります。読み込む側の新しい名前を入力してください。キャンセルすると、そのタグのタスクはタグなしで読み込みます。"
+                     : "読み込む通常タグ「\(collision.name)」と同じ名前のタスクタグが今あります。読み込む側の新しい名前を入力してください。キャンセルすると、そのタグのサイトはタグなしで読み込みます。")
+            }
+        }
         .alert("タグを追加", isPresented: presentedBinding($showingAddCategory, fromSettings: false)) {
             TextField("タグ名", text: $newCategory)
             Picker("種類", selection: $newCategoryKind) {
@@ -4830,7 +5091,10 @@ struct ContentView: View {
                 item.isArchived != true && (watchIncludeOptional || !item.isOptionalSite)
             }
         }
-        let remainingSites = sitePool.filter { !$0.isDoneToday && !$0.isSkippedToday }
+        let remainingSites = sitePool.filter {
+            !$0.isDoneToday && !$0.isSkippedToday
+                && store.isShownInAll(tags: $0.tagNames)
+        }
         let sortedSites: [LinkItem]
         switch sortModeRaw {
         case "recent":
@@ -4857,7 +5121,10 @@ struct ContentView: View {
             let order = Dictionary(uniqueKeysWithValues: store.sortedItems.enumerated().map { ($1.id, $0) })
             sortedSites = remainingSites.sorted { (order[$0.id] ?? 0) < (order[$1.id] ?? 0) }
         }
-        let taskPool = todayOnly ? badgeTargetTaskCards : taskStore.visibleCards()
+        let taskPool = (todayOnly ? badgeTargetTaskCards
+            : taskStore.visibleCards()).filter {
+                store.isShownInAll(tags: [$0.effective.tag])
+            }
         let boundary = DayBoundary(
             minutes: taskStore.dayBoundaryMinutes)
         let logicalToday = boundary.logicalDate(for: Date())
@@ -5257,6 +5524,14 @@ struct ContentView: View {
                 targetCount: offset == 0
                     ? formatCounts.target : nil))
         }
+        for index in days.indices {
+            days[index].entries = days[index].entries.map { entry in
+                var entry = entry
+                entry.isIncludedInAll =
+                    store.isShownInAll(tags: entry.tags)
+                return entry
+            }
+        }
         return PhoneWidgetSnapshot(
             generatedAt: Date(),
             dayBoundaryMinutes: taskStore.dayBoundaryMinutes,
@@ -5362,7 +5637,8 @@ struct ContentView: View {
         guard let day = snapshot.days.first else { return [] }
         return day.entries.filter { entry in
             let tagMatches = widgetTag == "すべて"
-                || (widgetTag == "なし" ? entry.tags.isEmpty : entry.tags.contains(widgetTag))
+                ? (entry.isIncludedInAll ?? true)
+                : (widgetTag == "なし" ? entry.tags.isEmpty : entry.tags.contains(widgetTag))
             guard tagMatches else { return false }
             if widgetScopeRaw == "today" {
                 return entry.isTodayTarget || (widgetIncludeOptional && entry.isOptionalTodayScope)
@@ -5382,9 +5658,7 @@ struct ContentView: View {
         taskStore.generateOccurrences()
         let hooks = PendingActionApplier.PointHooks(
             isAwardable: { action, actionDay, logicalToday in
-                (action.action == "done"
-                 || (action.action == "pause"
-                     && action.entryID.hasPrefix("task-")))
+                action.action == "done"
                     && action.createdAt >= rewardPoints.activatedAt
                     && actionDay <= logicalToday
             },
@@ -5431,35 +5705,139 @@ struct ContentView: View {
     /// and once per day for finishing all of today's targets.
     private func reconcilePoints() {
         let activatedAt = rewardPoints.activatedAt
+        let boundary = DayBoundary(
+            minutes: taskStore.dayBoundaryMinutes)
+        let logicalToday = boundary.logicalDate(for: Date())
+        let calendar = Calendar.current
+        // Settled records are pruned after the retention
+        // setting, so reconciliation only (re)judges
+        // completions inside that window; a late widget /
+        // Watch action is settled by its apply hooks at
+        // whatever age, then pruned from its settled date.
+        let retention = AppSettings.int(
+            .pointsRecordRetentionDays)
+        let windowStart = retention > 0
+            ? calendar.date(byAdding: .day, value: -retention,
+                            to: logicalToday) ?? logicalToday
+            : Date.distantPast
         var awards: [(key: String, points: Int)] = []
         for item in store.items {
-            guard let doneAt = item.doneAt, doneAt >= activatedAt else { continue }
+            guard let doneAt = item.doneAt,
+                  doneAt >= activatedAt else { continue }
+            let day = item.doneLogicalDay
+                ?? boundary.logicalDate(for: doneAt)
+            guard day > windowStart, day <= logicalToday
+            else { continue }
             awards.append((
-                key: "\(Self.dayKey(for: doneAt))|site-\(item.id.uuidString)|done",
+                key: "\(Self.dayKey(forLogicalDay: day))|site-\(item.id.uuidString)|done",
                 points: 1))
         }
-        for occurrence in taskStore.occurrences where occurrence.status == .completed {
-            guard let completedAt = occurrence.completedAt, completedAt >= activatedAt else { continue }
+        for occurrence in taskStore.occurrences
+        where occurrence.status == .completed
+            && occurrence.pausedCompletion != true {
+            guard let completedAt = occurrence.completedAt,
+                  completedAt >= activatedAt else { continue }
+            let day = occurrence.finishedLogicalDay
+                ?? boundary.logicalDate(for: completedAt)
+            guard day > windowStart, day <= logicalToday
+            else { continue }
             awards.append((
                 key: "task-\(occurrence.id.uuidString)|done",
                 points: 1))
         }
-        if isAllBadgeTargetsDone {
-            // Only when at least one of today's targets was finished
-            // after points started, so an already-finished day is not
-            // paid out retroactively on first launch.
-            let finishedAfterActivation = badgeTargetItems.contains {
-                ($0.doneAt ?? .distantPast) >= activatedAt
-            } || badgeTargetTaskCards.contains {
-                ($0.occurrence.completedAt ?? .distantPast) >= activatedAt
+        // All-done bonus by state, today and yesterday: a
+        // day finished entirely from the widget / Watch is
+        // settled on the next open, once, from its state.
+        for offset in [0, -1] {
+            guard let day = calendar.date(
+                byAdding: .day, value: offset,
+                to: logicalToday) else { continue }
+            let finishedAfterActivation: Bool
+            let allFinished: Bool
+            if offset == 0 {
+                allFinished = isAllBadgeTargetsDone
+                finishedAfterActivation =
+                    badgeTargetItems.contains {
+                        ($0.doneAt ?? $0.skippedAt
+                         ?? .distantPast) >= activatedAt
+                    } || badgeTargetTaskCards.contains {
+                        ($0.occurrence.operatedAt
+                         ?? .distantPast) >= activatedAt
+                    }
+            } else {
+                let scope = badgeDaySelectionsByTag.targetScope(
+                    on: day, overrides: dayPeriods)
+                let siteTargets = store.items.filter {
+                    $0.isArchived != true && !$0.isOptionalSite
+                        && scope.includes(tags: $0.tagNames)
+                }
+                let displayDefinitions =
+                    taskStore.displayDefinitionsByOccurrenceID()
+                let taskTargets = taskStore.occurrences.filter {
+                    occurrence in
+                    guard occurrence.effectiveDay == day,
+                          occurrence.status != .deleted,
+                          let definition =
+                            displayDefinitions[occurrence.id]
+                    else { return false }
+                    return scope.includes(tag: EffectiveTaskValues(
+                        definition: definition,
+                        occurrence: occurrence).tag)
+                }
+                func siteFinished(_ item: LinkItem) -> Bool {
+                    [item.doneAt, item.skippedAt]
+                        .compactMap { $0 }
+                        .contains {
+                            boundary.logicalDate(for: $0) == day
+                        }
+                }
+                allFinished = (!siteTargets.isEmpty
+                               || !taskTargets.isEmpty)
+                    && siteTargets.allSatisfy(siteFinished)
+                    && taskTargets.allSatisfy {
+                        ($0.status == .completed
+                         && $0.pausedCompletion != true)
+                            || $0.status == .skipped
+                            || $0.status == .expired
+                    }
+                finishedAfterActivation =
+                    siteTargets.contains {
+                        ($0.doneAt ?? $0.skippedAt
+                         ?? .distantPast) >= activatedAt
+                    } || taskTargets.contains {
+                        ($0.operatedAt ?? .distantPast)
+                            >= activatedAt
+                    }
             }
-            if finishedAfterActivation {
+            if allFinished, finishedAfterActivation {
                 awards.append((
-                    key: "\(Self.dayKey(for: Date()))|allDone",
+                    key: "\(Self.dayKey(forLogicalDay: day))|allDone",
                     points: 2))
+            } else if offset == 0 {
+                // State no longer all-finished (reopened,
+                // un-done): the bonus goes back, and redoing
+                // it pays again.
+                rewardPoints.revoke(
+                    key: "\(Self.dayKey(forLogicalDay: day))|allDone",
+                    points: 2)
             }
         }
         rewardPoints.awardAll(awards)
+        // Reopened / un-done completions give their point
+        // back through the same ledger, whenever it happens
+        // (not only inside the undo window).
+        for occurrence in taskStore.occurrences
+        where occurrence.status != .completed
+            && occurrence.status != .deleted {
+            rewardPoints.revoke(
+                key: "task-\(occurrence.id.uuidString)|done",
+                points: 1)
+        }
+        for item in store.items where !item.isDoneToday {
+            rewardPoints.revoke(
+                key: "\(Self.dayKey(forLogicalDay: logicalToday))|site-\(item.id.uuidString)|done",
+                points: 1)
+        }
     }
 
     private func openWidgetURL(_ url: URL) {
@@ -5723,7 +6101,125 @@ struct ContentView: View {
     /// limit. Existing reminders/signing notifications are estimated first,
     /// remaining notifications use the rest, and the existing scheduler is
     /// then capped to whatever capacity remains.
+    /// Removes the one delivered notification whose tap just
+    /// opened its screen. Future reservations and repeats
+    /// are pending requests, never touched here.
+    private func removeTappedDeliveredNotification() {
+        guard let identifier = UserDefaults.standard.string(
+            forKey: "pocketLink.pendingTappedNotificationID")
+        else { return }
+        UserDefaults.standard.removeObject(
+            forKey: "pocketLink.pendingTappedNotificationID")
+        UNUserNotificationCenter.current()
+            .removeDeliveredNotifications(
+                withIdentifiers: [identifier])
+    }
+
+    /// The tapped destination no longer exists: keep the
+    /// delivered notification, forget the tap.
+    private func forgetTappedNotification() {
+        UserDefaults.standard.removeObject(
+            forKey: "pocketLink.pendingTappedNotificationID")
+    }
+
+    /// Delivered individual notifications for tasks that
+    /// have finished, and aggregate notifications whose
+    /// targets have all finished, are removed. Remaining
+    /// (未完了) notifications without finished targets,
+    /// future reservations, reminders, signing-expiry and
+    /// backup notifications are never removed here.
+    /// Called from refreshNotifications, which runs when a
+    /// task is finished and when the screen opens.
+    private func cleanDeliveredFinishedNotifications() {
+        let finishedTaskIDs = Set(taskStore.occurrences.filter {
+            $0.status == .completed || $0.status == .skipped
+                || $0.status == .expired || $0.status == .deleted
+        }.map(\.id))
+        let finishedByDefinitionDay: Set<String> = Set(
+            taskStore.occurrences.filter {
+                finishedTaskIDs.contains($0.id)
+            }.map {
+                "\($0.definitionID.uuidString)|\(Int(Calendar.current.startOfDay(for: $0.scheduledDay).timeIntervalSince1970))"
+            })
+        let doneSiteIDs = Set(store.items.filter {
+            $0.isDoneToday || $0.isSkippedToday
+        }.map(\.id))
+        let allTargetsDone = isAllBadgeTargetsDone
+        let targetItems = badgeTargetItems
+        let targetCards = badgeTargetTaskCards
+        Task {
+            let center = UNUserNotificationCenter.current()
+            let delivered = await center.deliveredNotifications()
+            var remove: [String] = []
+            for notification in delivered {
+                let info = notification.request.content.userInfo
+                let kind = info["kind"] as? String
+                if kind == "task" {
+                    if let text = info["occurrenceID"] as? String,
+                       let id = UUID(uuidString: text),
+                       finishedTaskIDs.contains(id) {
+                        remove.append(notification.request.identifier)
+                    } else if let definitionID = info["definitionID"] as? String,
+                              let dayText = info["scheduledDay"] as? String,
+                              let day = Double(dayText),
+                              finishedByDefinitionDay.contains(
+                                "\(definitionID)|\(Int(Calendar.current.startOfDay(for: Date(timeIntervalSince1970: day)).timeIntervalSince1970))") {
+                        remove.append(notification.request.identifier)
+                    }
+                } else if kind == "aggregate",
+                          let text = info["entryIDs"] as? String,
+                          !text.isEmpty {
+                    let entryIDs = text.split(separator: ",").map(String.init)
+                    let allFinished = entryIDs.allSatisfy { entryID in
+                        if entryID.hasPrefix("task-"),
+                           let id = UUID(uuidString: String(entryID.dropFirst(5))) {
+                            return finishedTaskIDs.contains(id)
+                        }
+                        if entryID.hasPrefix("site-"),
+                           let id = UUID(uuidString: String(entryID.dropFirst(5))) {
+                            return doneSiteIDs.contains(id)
+                                || !store.items.contains { $0.id == id }
+                        }
+                        return false
+                    }
+                    if allFinished {
+                        remove.append(notification.request.identifier)
+                    }
+                } else if kind == "remaining" {
+                    // まとめ通知: only when every target of
+                    // its tag has finished.
+                    let tag = info["tag"] as? String ?? "すべて"
+                    let items = tag == "すべて"
+                        ? targetItems
+                        : targetItems.filter { $0.tagNames.contains(tag) }
+                    let cards = tag == "すべて"
+                        ? targetCards
+                        : targetCards.filter { $0.effective.tag == tag }
+                    let tagAllDone = tag == "すべて"
+                        ? allTargetsDone
+                        : (!items.isEmpty || !cards.isEmpty)
+                            && items.allSatisfy {
+                                $0.isDoneToday || $0.isSkippedToday
+                            }
+                            && cards.allSatisfy {
+                                ($0.isCompleted
+                                 && $0.occurrence.pausedCompletion != true)
+                                    || $0.isSkipped || $0.isExpired
+                            }
+                    if tagAllDone {
+                        remove.append(notification.request.identifier)
+                    }
+                }
+            }
+            if !remove.isEmpty {
+                center.removeDeliveredNotifications(
+                    withIdentifiers: remove)
+            }
+        }
+    }
+
     private func refreshNotifications(requestPermission: Bool = false, firstLaunch: Bool = false, completion: (() -> Void)? = nil) {
+        cleanDeliveredFinishedNotifications()
         PomodoroStore.schedulePhaseEndNotification(for: PomodoroStore.loadEffectiveState())
         publishWatchSnapshot()
         publishWidgetSnapshot()
@@ -5929,9 +6425,49 @@ struct ContentView: View {
             message = "削除済みのタスクのため保存できませんでした。"
             return
         }
-        store.addCategory(definition.tag)
-        taskStore.setKind(.task, for: definition.tag)
+        // Changing a repeat's tag always asks what happens
+        // to its finished occurrences, whether any exist
+        // or not. Cancelling the question still saves,
+        // keeping the past as it was.
+        if let old = taskStore.definitions.first(where: {
+            $0.id == definition.id
+        }), old.repeatKind != .once || definition.repeatKind != .once,
+           old.tag != definition.tag.trimmingCharacters(
+               in: .whitespacesAndNewlines) {
+            pendingRepeatTagOld = old.tag
+            pendingRepeatTagSave = definition
+            return
+        }
+        performSaveTaskDefinition(definition, rewritePast: false,
+                                  oldTag: nil)
+    }
+
+    private func performSaveTaskDefinition(
+        _ definition: TaskDefinition,
+        rewritePast: Bool, oldTag: String?
+    ) {
+        // A tag that already exists as a normal tag is never
+        // silently turned into a task tag here; the editor
+        // only offers task tags or a brand-new name, and a
+        // brand-new name colliding with a normal tag keeps
+        // the task tagless rather than converting it.
+        var definition = definition
+        let tag = definition.tag.trimmingCharacters(
+            in: .whitespacesAndNewlines)
+        if !tag.isEmpty, store.categories.contains(tag),
+           !taskStore.isTaskTag(tag) {
+            definition.tag = ""
+            message = "「\(tag)」は通常タグのため、タスクタグにはできませんでした。タグなしで保存しました。"
+        } else if !tag.isEmpty {
+            store.addCategory(tag)
+            taskStore.setKind(.task, for: tag)
+        }
         taskStore.upsertDefinition(definition)
+        if rewritePast, let oldTag {
+            taskStore.rewriteFinishedTag(
+                definitionID: definition.id,
+                from: oldTag, to: definition.tag)
+        }
         updateBadge()
         saveTodayRecord()
         refreshNotifications(requestPermission: true)
@@ -5972,6 +6508,12 @@ struct ContentView: View {
         showingReminders = false
         searchText = ""
         selectTagForEntrance(tag)
+        if tag == "すべて" || tag == "なし"
+            || store.categories.contains(tag) {
+            removeTappedDeliveredNotification()
+        } else {
+            forgetTappedNotification()
+        }
     }
 
     private func openPomodoroIfNeeded() {
@@ -5981,12 +6523,16 @@ struct ContentView: View {
         showingSettings = false
         showingReminders = false
         showingPomodoro = true
+        removeTappedDeliveredNotification()
     }
 
     private func openSettingsFromNotification() {
+        let wasPending = UserDefaults.standard.bool(
+            forKey: "pocketLink.pendingOpenSettings")
         UserDefaults.standard.removeObject(forKey: "pocketLink.pendingOpenSettings")
         settingsTab = 4
         showingSettings = true
+        if wasPending { removeTappedDeliveredNotification() }
     }
 
     /// Brings the settings sheet back after returning from the signing
@@ -6057,11 +6603,15 @@ struct ContentView: View {
 
     private func importBackupSheetView(_ backup: PendingBackup) -> some View {
         ImportBackupView(backup: backup, preview: importPreview(for: backup)) { options in
-            finishImport(backup, options: options)
+            beginImport(backup, options: options)
         }
         .preferredColorScheme(appearanceColorScheme)
         .onDisappear {
-            if let url = backup.savedPagesArchiveURL {
+            // While tag-collision questions are pending the
+            // restore has not run yet, so the staged ZIP must
+            // survive until finishImport removes it.
+            if collisionImportBackup == nil,
+               let url = backup.savedPagesArchiveURL {
                 try? FileManager.default.removeItem(at: url)
             }
         }
@@ -6700,7 +7250,13 @@ struct ContentView: View {
 
     private func tagCount(_ category: String) -> Int {
         if category == "すべて" {
-            return store.items.filter { $0.isArchived != true }.count + taskStore.visibleCards().count
+            // Only what 「すべて」 actually shows.
+            return store.items.filter {
+                $0.isArchived != true
+                    && store.isShownInAll(tags: $0.tagNames)
+            }.count + taskStore.visibleCards().filter {
+                store.isShownInAll(tags: [$0.effective.tag])
+            }.count
         }
         if category == "なし" {
             return untaggedCount
@@ -6879,6 +7435,17 @@ struct ContentView: View {
                                     toggleTagBarVisibility(category)
                                 }
                             }))
+                        Toggle("「すべて」に含める", isOn: Binding(
+                            get: { store.isIncludedInAll(category) },
+                            set: { included in
+                                store.setIncludedInAll(
+                                    category, included: included)
+                                publishWidgetSnapshot()
+                                publishWatchSnapshot()
+                            }))
+                        Text("オフにすると、このタグが付いたサイト・タスクは「すべて」の一覧に出なくなります。このタグ自体を選んだときは出ます。バッジ・通知・記録は変わりません。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
                     }
                 }
                 Section {
@@ -7005,6 +7572,28 @@ struct ContentView: View {
                     Text("「\(category)」を削除します。サイトからはこのタグだけ外れます。タスクと過去分は残ります。")
                 }
             }
+            .confirmationDialog(
+                "過去のタスクも新しいタグ名に直しますか？",
+                isPresented: Binding(
+                    get: { pendingTagRenameOld != nil },
+                    set: { if !$0 {
+                        pendingTagRenameOld = nil
+                        pendingTagRenameNew = nil
+                    } }),
+                titleVisibility: .visible) {
+                Button("過去分も直す") {
+                    performRenameEditingCategory(includeFinished: true)
+                }
+                Button("未完了分だけ直す") {
+                    performRenameEditingCategory(includeFinished: false)
+                }
+                Button("キャンセル", role: .cancel) {
+                    pendingTagRenameOld = nil
+                    pendingTagRenameNew = nil
+                }
+            } message: {
+                Text("今日終わった分も、終わった分として元のタグ名のままにできます。")
+            }
         }
         .preferredColorScheme(appearanceColorScheme)
     }
@@ -7024,9 +7613,21 @@ struct ContentView: View {
             editingCategoryError = "通常タグとタスクタグは統合できません。"
             return
         }
+        pendingTagRenameOld = old
+        pendingTagRenameNew = new
+    }
+
+    private func performRenameEditingCategory(
+        includeFinished: Bool
+    ) {
+        guard let old = pendingTagRenameOld,
+              let new = pendingTagRenameNew else { return }
+        pendingTagRenameOld = nil
+        pendingTagRenameNew = nil
         let isMerge = store.categories.contains(new)
         store.renameCategory(old, to: new)
-        taskStore.renameTag(old, to: new)
+        taskStore.renameTag(old, to: new,
+                            includeFinished: includeFinished)
         // Deleted definitions follow the rename like active
         // ones; frozen versions keep the old name snapshot.
         if taskStore.deletedDefinitions.contains(where: { $0.tag == old }) {
@@ -7067,12 +7668,20 @@ struct ContentView: View {
     /// keep it); only the site links come off.
     private func deleteTag(_ category: String) {
         store.deleteCategory(category)
+        // Tag-specific notification rules go with the tag;
+        // tasks, past occurrences, repeats and templates
+        // stay. Templates keep existing, tagless, with no
+        // trace of the deleted name.
         notificationStore.deleteTag(category)
+        taskStore.clearTemplateTag(category)
         selectedTags.remove(category)
         if initialCategory == category { initialCategory = "すべて" }
         if badgeTarget == category { badgeTarget = "すべて" }
         removeBadgeWeekdayTag(category)
         if editingCategory == category { editingCategory = nil }
+        updateBadge()
+        refreshNotifications()
+        publishWidgetSnapshot()
     }
 
     private var siteSettingsItems: [LinkItem] {
@@ -7757,7 +8366,7 @@ struct ContentView: View {
     }
 
     private var headerRoomProgress: Int {
-        let stamps = dayRecords.values.filter { $0.targetCount > 0 && $0.doneCount >= $0.targetCount && !$0.hasSkipped }.count
+        let stamps = dayRecords.values.filter { $0.isAllFinished }.count
         let bonus = dayRecords.values.reduce(0) { $0 + ($1.bonusCount ?? 0) }
         return stamps + bonus
     }
@@ -8197,6 +8806,13 @@ struct ContentView: View {
                 .buttonStyle(.plain)
                 .fixedSize()
             } else {
+            Button { showingPastTasks = true } label: {
+                Image(systemName: "clock.arrow.circlepath")
+                    .frame(width: 34, height: 34)
+                    .background(Color.secondary.opacity(0.20), in: Circle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("過去のタスク一覧")
             Button { showingFutureTasks = true } label: {
                 Image(systemName: "calendar.badge.clock")
                     .frame(width: 34, height: 34)
@@ -8958,6 +9574,7 @@ struct ContentView: View {
             categories: store.categories,
             tagColors: store.tagColors,
             hiddenFromTagBarTags: store.hiddenFromTagBarTags,
+            excludedFromAllTags: store.excludedFromAllTags,
             displayOrder: store.displayOrder,
             tagKinds: taskStore.tagKinds,
             definitions: taskStore.definitions,
@@ -9045,6 +9662,7 @@ struct ContentView: View {
             categories: snapshot.categories,
             tagColors: snapshot.tagColors,
             hiddenFromTagBarTags: snapshot.hiddenFromTagBarTags,
+            excludedFromAllTags: snapshot.excludedFromAllTags,
             displayOrder: snapshot.displayOrder,
             hasData: true))
         taskStore.restoreSnapshot(
@@ -9295,6 +9913,8 @@ struct ContentView: View {
         customBackgroundVersion += 1
         store.resetDisplayOrder()
         hideEmptyTags = AppSettings.resetBool(.hideEmptyTags)
+        pointsRecordRetentionDays =
+            AppSettings.resetInt(.pointsRecordRetentionDays)
         watchScopeRaw = AppSettings.resetString(.watchScope)
         watchIncludeOptional = AppSettings.resetBool(.watchIncludeOptional)
         widgetTag = AppSettings.resetString(.widgetTag)
@@ -9330,6 +9950,7 @@ struct ContentView: View {
         store.performBatch {
             store.tagColors = [:]
             store.hiddenFromTagBarTags = []
+            store.excludedFromAllTags = []
         }
         novelStore.updateSettings { $0 = NovelSettings() }
         taskStore.setDayBoundaryMinutes(
@@ -9660,11 +10281,16 @@ struct ContentView: View {
     }
 
     private func openPendingLinkIfNeeded() {
-        guard let string = UserDefaults.standard.string(forKey: "pocketLink.pendingOpenLinkID"),
-              let id = UUID(uuidString: string),
-              let item = store.items.first(where: { $0.id == id }) else { return }
+        guard let string = UserDefaults.standard.string(forKey: "pocketLink.pendingOpenLinkID") else { return }
+        guard let id = UUID(uuidString: string),
+              let item = store.items.first(where: { $0.id == id }) else {
+            // Destination gone: keep the notification.
+            forgetTappedNotification()
+            return
+        }
         UserDefaults.standard.removeObject(forKey: "pocketLink.pendingOpenLinkID")
         open(item)
+        removeTappedDeliveredNotification()
     }
 
     private func exactReminderDuplicate(_ imported: ReminderItem, backupLinks: [LinkItem]?) -> Bool {
@@ -9866,6 +10492,297 @@ struct ContentView: View {
         SurfacePhotoLocalStore.remove(.liveActivity)
     }
 
+    /// Add-mode restore: a backup tag whose name already
+    /// exists here as the other kind (通常 / タスク) is
+    /// never silently converted. Each collision asks for
+    /// the imported side's new name, one at a time;
+    /// cancelling imports that side tagless.
+    private func beginImport(_ backup: PendingBackup,
+                             options: ImportOptions) {
+        guard options.links == .add || options.tasks == .add,
+              let settings = backup.settings else {
+            finishImport(backup, options: options)
+            return
+        }
+        let currentTaskTags = Set(store.categories.filter {
+            taskStore.isTaskTag($0)
+        })
+        let currentNormalTags = Set(store.categories).subtracting(
+            currentTaskTags)
+        var backupTaskTags = Set(
+            (settings.tasks?.tagKinds ?? [:])
+                .filter { $0.value == .task }.keys)
+        backupTaskTags.formUnion(
+            (settings.tasks?.definitions ?? []).map(\.tag))
+        backupTaskTags.formUnion(
+            (settings.tasks?.templates ?? []).map(\.tag))
+        backupTaskTags.formUnion(
+            (settings.deletedTags ?? [])
+                .filter { $0.kind == .task }.map(\.name))
+        var backupNormalTags = Set(settings.categories ?? [])
+            .subtracting(backupTaskTags)
+        backupNormalTags.formUnion(
+            (backup.links ?? []).flatMap(\.tagNames))
+        backupNormalTags.formUnion(
+            (backup.deletionPendingLinks ?? []).flatMap(\.tagNames))
+        backupNormalTags.formUnion(
+            (settings.deletedTags ?? [])
+                .filter { $0.kind == .normal }.map(\.name))
+        var collisions: [(name: String, isTask: Bool)] = []
+        if options.tasks == .add {
+            for name in backupTaskTags.sorted()
+            where currentNormalTags.contains(name) {
+                collisions.append((name, true))
+            }
+        }
+        if options.links == .add {
+            for name in backupNormalTags.sorted()
+            where currentTaskTags.contains(name) {
+                collisions.append((name, false))
+            }
+        }
+        var backup = backup
+        applyDeletedTagPendingRule(&backup, options: options)
+        guard !collisions.isEmpty else {
+            finishImport(backup, options: options)
+            return
+        }
+        collisionImportBackup = backup
+        collisionImportOptions = options
+        tagCollisions = collisions
+        tagCollisionNewName = ""
+    }
+
+    /// Add mode, backup carries a tag as deleted while the
+    /// same name is active here: the current tag stays,
+    /// past occurrences keep the name they had, and
+    /// unfinished occurrences from today on import
+    /// tagless instead of joining the current tag.
+    private func applyDeletedTagPendingRule(
+        _ backup: inout PendingBackup, options: ImportOptions
+    ) {
+        guard options.tasks == .add,
+              var settings = backup.settings,
+              var tasks = settings.tasks else { return }
+        let names = Set((settings.deletedTags ?? []).map(\.name))
+            .intersection(Set(store.categories))
+        guard !names.isEmpty else { return }
+        let logicalToday = DayBoundary.current.logicalDate(for: Date())
+        let frozenTagByVersion = Dictionary(
+            uniqueKeysWithValues:
+                (tasks.definitionArchive?.versions ?? [])
+                    .map { ($0.id, $0.tagName) })
+        tasks.definitions = tasks.definitions.map {
+            var definition = $0
+            if names.contains(definition.tag) {
+                definition.tag = ""
+            }
+            return definition
+        }
+        tasks.templates = tasks.templates?.map {
+            var template = $0
+            if names.contains(template.tag) { template.tag = "" }
+            return template
+        }
+        tasks.occurrences = tasks.occurrences.map {
+            var occurrence = $0
+            guard occurrence.status == .pending,
+                  occurrence.effectiveDay >= logicalToday
+            else { return occurrence }
+            if let override = occurrence.overrideTag,
+               names.contains(override) {
+                occurrence.overrideTag = ""
+            } else if occurrence.overrideTag == nil,
+                      let versionID = occurrence.frozenVersionID,
+                      let frozenTag = frozenTagByVersion[versionID],
+                      names.contains(frozenTag) {
+                occurrence.overrideTag = ""
+            }
+            return occurrence
+        }
+        settings.tasks = tasks
+        backup.settings = settings
+    }
+
+    private func resolveTagCollision(newName: String?) {
+        guard var backup = collisionImportBackup,
+              let options = collisionImportOptions,
+              let collision = tagCollisions.first else { return }
+        let trimmed = newName?.trimmingCharacters(
+            in: .whitespacesAndNewlines) ?? ""
+        if newName != nil {
+            guard !trimmed.isEmpty, trimmed != "すべて",
+                  trimmed != "なし",
+                  !store.categories.contains(trimmed),
+                  !tagCollisions.dropFirst().contains(
+                      where: { $0.name == trimmed }) else {
+                message = "「\(trimmed)」は使えません。別の名前を入力してください。"
+                tagCollisionNewName = ""
+                // Re-present the same question.
+                let queue = tagCollisions
+                tagCollisions = []
+                DispatchQueue.main.asyncAfter(
+                    deadline: .now() + 0.35) {
+                    tagCollisions = queue
+                }
+                return
+            }
+        }
+        applyImportedTagRename(
+            &backup, old: collision.name,
+            new: newName == nil ? "" : trimmed,
+            isTask: collision.isTask)
+        collisionImportBackup = backup
+        tagCollisions.removeFirst()
+        tagCollisionNewName = ""
+        if tagCollisions.isEmpty {
+            collisionImportBackup = nil
+            collisionImportOptions = nil
+            DispatchQueue.main.asyncAfter(
+                deadline: .now() + 0.35) {
+                finishImport(backup, options: options)
+            }
+        }
+    }
+
+    /// Renames one imported tag everywhere it appears in
+    /// the backup copy, on its own side only. An empty new
+    /// name makes that side tagless. The current tag of
+    /// the other kind is never touched.
+    private func applyImportedTagRename(
+        _ backup: inout PendingBackup,
+        old: String, new: String, isTask: Bool
+    ) {
+        func renamed(_ value: String) -> String {
+            value == old ? new : value
+        }
+        func renameKeys<V>(_ dict: [String: V]?) -> [String: V]? {
+            guard let dict else { return nil }
+            var result: [String: V] = [:]
+            for (key, value) in dict {
+                let key = renamed(key)
+                if !key.isEmpty { result[key] = value }
+            }
+            return result
+        }
+        if !isTask {
+            func renameLinks(_ links: [LinkItem]?) -> [LinkItem]? {
+                links?.map { item in
+                    var item = item
+                    var tags: [String] = []
+                    for tag in item.tagNames {
+                        let value = renamed(tag)
+                        if !value.isEmpty, !tags.contains(value) {
+                            tags.append(value)
+                        }
+                    }
+                    item.tags = tags
+                    item.category = tags.first
+                    return item
+                }
+            }
+            backup.links = renameLinks(backup.links)
+            backup.deletionPendingLinks = renameLinks(
+                backup.deletionPendingLinks)
+        }
+        guard var settings = backup.settings else { return }
+        settings.categories = settings.categories.flatMap {
+            categories -> [String]? in
+            var result: [String] = []
+            for category in categories {
+                let value = renamed(category)
+                if !value.isEmpty, !result.contains(value) {
+                    result.append(value)
+                }
+            }
+            return result
+        }
+        settings.tagColors = renameKeys(settings.tagColors)
+        settings.hiddenFromTagBarTags =
+            settings.hiddenFromTagBarTags.map {
+                Array(Set($0.map(renamed).filter { !$0.isEmpty }))
+            }
+        settings.excludedFromAllTags =
+            settings.excludedFromAllTags.map {
+                Array(Set($0.map(renamed).filter { !$0.isEmpty }))
+            }
+        settings.tagDisplayOrder = settings.tagDisplayOrder.map {
+            $0.map(renamed).filter { !$0.isEmpty }
+        }
+        settings.badgeWeekdaysByTag =
+            renameKeys(settings.badgeWeekdaysByTag)
+        settings.badgeDaySelectionsByTag =
+            renameKeys(settings.badgeDaySelectionsByTag)
+        if settings.initialCategory == old {
+            settings.initialCategory = new.isEmpty ? "すべて" : new
+        }
+        if settings.badgeTarget == old {
+            settings.badgeTarget = new.isEmpty ? "すべて" : new
+        }
+        settings.badgeTargetsByWeekday =
+            settings.badgeTargetsByWeekday.map {
+                $0.mapValues(renamed)
+            }
+        if var notifications = settings.notifications {
+            notifications.rules = notifications.rules?.map { rule in
+                var rule = rule
+                if rule.tag == old {
+                    rule.tag = new.isEmpty ? nil : new
+                }
+                return rule
+            }
+            settings.notifications = notifications
+        }
+        settings.deletedTags = settings.deletedTags?.compactMap {
+            tag in
+            guard tag.name == old,
+                  (tag.kind == .task) == isTask else { return tag }
+            if new.isEmpty { return nil }
+            var tag = tag
+            tag.name = new
+            return tag
+        }
+        if isTask, var tasks = settings.tasks {
+            tasks.tagKinds = renameKeys(tasks.tagKinds) ?? [:]
+            tasks.definitions = tasks.definitions.map {
+                var definition = $0
+                definition.tag = renamed(definition.tag)
+                return definition
+            }
+            tasks.occurrences = tasks.occurrences.map {
+                var occurrence = $0
+                if occurrence.overrideTag == old {
+                    occurrence.overrideTag =
+                        new.isEmpty ? "" : new
+                }
+                return occurrence
+            }
+            tasks.templates = tasks.templates?.map {
+                var template = $0
+                template.tag = renamed(template.tag)
+                return template
+            }
+            if var archive = tasks.definitionArchive {
+                archive.deletedDefinitions =
+                    archive.deletedDefinitions.map {
+                        var definition = $0
+                        definition.tag = renamed(definition.tag)
+                        return definition
+                    }
+                archive.versions = archive.versions.map {
+                    var version = $0
+                    version.tagName = renamed(version.tagName)
+                    version.definition.tag =
+                        renamed(version.definition.tag)
+                    return version
+                }
+                tasks.definitionArchive = archive
+            }
+            settings.tasks = tasks
+        }
+        backup.settings = settings
+    }
+
     private func finishImport(_ backup: PendingBackup, options: ImportOptions) {
         // Saved pages follow the links choice: 置換 swaps
         // the held pages for the backup's, 追加 adds only
@@ -10012,6 +10929,11 @@ struct ContentView: View {
                     store.tagColors = settings.tagColors ?? [:]
                     store.hiddenFromTagBarTags = Set((settings.hiddenFromTagBarTags ?? [])
                         .filter { store.categories.contains($0) })
+                    store.excludedFromAllTags = Set(
+                        (settings.excludedFromAllTags ?? [])
+                            .filter {
+                                store.categories.contains($0)
+                            })
                     // A single setting: missing keeps the
                     // current value, a written value applies.
                     if let hideEmpty = settings.hideEmptyTags {
@@ -10052,6 +10974,18 @@ struct ContentView: View {
                     if let hidden = settings.hiddenFromTagBarTags {
                         store.hiddenFromTagBarTags.formUnion(
                             hidden.filter { store.categories.contains($0) })
+                    }
+                    // 「すべて」 inclusion: adding never
+                    // overwrites a tag that is already here;
+                    // only tags newly added by this restore
+                    // take the backup's value.
+                    if let excluded = settings.excludedFromAllTags {
+                        store.excludedFromAllTags.formUnion(
+                            excluded.filter {
+                                store.categories.contains($0)
+                                    && !existingTagNames
+                                        .contains($0)
+                            })
                     }
                     // 対象がないタグを隠す is a single
                     // setting: adding never changes it.
@@ -10178,6 +11112,9 @@ struct ContentView: View {
                     }
                     if tag.hiddenFromTagBar {
                         store.hiddenFromTagBarTags.insert(name)
+                    }
+                    if !tag.isIncludedInAll {
+                        store.excludedFromAllTags.insert(name)
                     }
                     taskStore.setKind(tag.kind, for: name)
                     store.deleteCategory(name)
@@ -10434,6 +11371,10 @@ struct ContentView: View {
                 settings.backupIncludeCookies)
             BackupSettingsStore.shared.importCleanupAfterBackup(
                 settings.backupCleanupAfterBackup)
+            if let days = settings.pointsRecordRetentionDays,
+               [0, 7, 14, 30].contains(days) {
+                pointsRecordRetentionDays = days
+            }
             BackupSettingsStore.shared.importSavedPagesFrequency(
                 frequency: settings.backupSavedPagesFrequency,
                 everyCount: settings.backupSavedPagesEveryCount)
@@ -11147,12 +12088,24 @@ struct ContentView: View {
         }
     }
 
+    /// All of today's targets finished, judged by state
+    /// alone: done, 今日はやらない and 期限切れ all count
+    /// as finished, archived and optional entries are not
+    /// targets, and a paused completion does not finish its
+    /// target (the remaining task does). At least one
+    /// target must exist.
     private var isAllBadgeTargetsDone: Bool {
         let targets = badgeTargetItems
         let taskTargets = badgeTargetTaskCards
         return (!targets.isEmpty || !taskTargets.isEmpty)
-            && targets.allSatisfy(\.isDoneToday)
-            && taskTargets.allSatisfy(\.isCompleted)
+            && targets.allSatisfy {
+                $0.isDoneToday || $0.isSkippedToday
+            }
+            && taskTargets.allSatisfy {
+                ($0.isCompleted
+                 && $0.occurrence.pausedCompletion != true)
+                    || $0.isSkipped || $0.isExpired
+            }
     }
 
     private func checkCompletionToast() {
@@ -11681,7 +12634,8 @@ struct ContentView: View {
                 "badgeWeekdaysByTag", "badgeDaySelectionsByTag",
                 "dayPeriodOverrides", "badgeCountMode",
                 "tagDisplayOrder", "tagColors",
-                "hiddenFromTagBarTags", "hideEmptyTags",
+                "hiddenFromTagBarTags", "excludedFromAllTags",
+                "hideEmptyTags",
                 "novelSettings", "novelProgress",
                 "novelEpisodeLists", "appearance", "behavior",
                 "tasks", "notifications", "taskAddPermissions",
@@ -11689,6 +12643,7 @@ struct ContentView: View {
                 "backupMain", "backupSync",
                 "backupIncludeCookies",
                 "backupCleanupAfterBackup",
+                "pointsRecordRetentionDays",
                 "backupSavedPagesFrequency",
                 "backupSavedPagesEveryCount", "deletedTags"
             ]
@@ -12006,6 +12961,7 @@ extension URL: @retroactive Identifiable { public var id: String { absoluteStrin
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("7.43", ["過去のタスク一覧と、タグを『すべて』に含めるかどうかを設定できるようにしました。ポイントの二重付与を防ぎ、通知を開けたあとに消えるようにし、終わったデータの再表示を3段階にしました。"]),
         ("7.42", ["設定とバックアップの仕組みを整理し、保存ページも含めたZIPバックアップを作れるようにしました。タグ編集画面を追加し、対象にする／しないと対象の日を分けて設定できるようにしました。"]),
         ("7.41", ["アプリの動作を軽くし、小説の先取り基準『保存済みのページ』が一番先の保存済み話の次から取るように直しました。先取り件数の初期値は1件です。"]),
         ("7.40", ["サイトやタスクなどの保存方法をSQLiteに変え、タグや繰り返し設定を消しても過去分が残るようにしました。対象がないタグを隠す設定も追加しました。"]),
@@ -13098,7 +14054,7 @@ struct RecordCalendarView: View {
     }
 
     private var stampCount: Int {
-        records.values.filter { $0.targetCount > 0 && $0.doneCount >= $0.targetCount && !$0.hasSkipped }.count
+        records.values.filter { $0.isAllFinished }.count
     }
 
     private var bonusCount: Int {
@@ -13177,7 +14133,7 @@ struct RecordCalendarView: View {
 
     private var weeklyStampCount: Int {
         displayedWeekRecords.compactMap { $0 }.filter {
-            $0.targetCount > 0 && $0.doneCount >= $0.targetCount && !$0.hasSkipped
+            $0.isAllFinished
         }.count
     }
 
@@ -13309,7 +14265,7 @@ struct RecordCalendarView: View {
                                         if let fileName = dayRecord?.dailyPhotoFileName,
                                            DailyNotePhotoStore.loadImage(fileName: fileName) != nil {
                                             DailyNotePhotoView(fileName: fileName, width: 34, height: 34, cornerRadius: 7)
-                                        } else if let record = dayRecord, record.targetCount > 0, record.doneCount >= record.targetCount, !record.hasSkipped {
+                                        } else if let record = dayRecord, record.isAllFinished {
                                             ZStack {
                                                 Circle().stroke(Color.red.opacity(0.7), lineWidth: 1.5)
                                                 Image(systemName: characterDisplayModeRaw == "hidden" ? "checkmark" : characterSymbol)

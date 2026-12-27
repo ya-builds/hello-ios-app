@@ -20,7 +20,7 @@ enum StartedEntryLiveActivityActionHandler {
                 action: action,
                 at: date
             )
-            if applied, action == "complete" || action == "pause" {
+            if applied, action == "complete" {
                 award(key: "task-\(occurrenceID.uuidString)|done", at: date)
             }
         } else if entryID.hasPrefix("site-"),
@@ -133,7 +133,10 @@ enum StartedEntryLiveActivityActionHandler {
           formatDoneCount: Int, formatTargetCount: Int) {
         let boundary = DayBoundary(minutes: taskStore.dayBoundaryMinutes)
         let logicalToday = boundary.logicalDate(for: now)
-        let cards = taskStore.visibleCards().filter(\.isPending)
+        let cards = taskStore.visibleCards().filter {
+            $0.isPending
+                && linkStore.isShownInAll(tags: [$0.effective.tag])
+        }
         var pool = cards
             .filter { $0.occurrence.startedAt == nil }
             .map { card in
@@ -157,6 +160,7 @@ enum StartedEntryLiveActivityActionHandler {
                 && !item.isDoneToday && !item.isSkippedToday
                 && !item.isStartedToday
                 && item.hasStartTime
+                && linkStore.isShownInAll(tags: item.tagNames)
         }
         pool += waitingSites.map { item in
             RemainingLiveActivityTask(
@@ -173,6 +177,7 @@ enum StartedEntryLiveActivityActionHandler {
         let startedSites = linkStore.items.filter { item in
             item.isArchived != true && item.isStartedToday
                 && !item.isDoneToday && !item.isSkippedToday
+                && linkStore.isShownInAll(tags: item.tagNames)
         }
         // Every incomplete task (started ones included) plus
         // start-timed waiting sites plus started sites.
@@ -218,7 +223,11 @@ enum StartedEntryLiveActivityActionHandler {
         let boundary = DayBoundary(minutes: taskStore.dayBoundaryMinutes)
         let logicalToday = boundary.logicalDate(for: Date())
         let taskItems = taskStore.visibleCards()
-            .filter { $0.isPending && $0.occurrence.startedAt != nil }
+            .filter {
+                $0.isPending && $0.occurrence.startedAt != nil
+                    && linkStore.isShownInAll(
+                        tags: [$0.effective.tag])
+            }
             .map { card in
                 StartedEntryLiveActivityItem(
                     entryID: "task-\(card.id.uuidString)",
@@ -242,6 +251,7 @@ enum StartedEntryLiveActivityActionHandler {
                     && $0.isStartedToday
                     && !$0.isDoneToday
                     && !$0.isSkippedToday
+                    && linkStore.isShownInAll(tags: $0.tagNames)
             }
             .map { item in
                 StartedEntryLiveActivityItem(

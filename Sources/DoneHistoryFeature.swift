@@ -159,6 +159,25 @@ enum DoneHistoryStore {
         if entries.count != before { saveLocked(entries) }
     }
 
+    /// Renames the entries for one source, when a finished
+    /// task's name is corrected from the past list. Dates
+    /// and counts never change here.
+    static func rename(kind: DoneHistoryEntry.Kind,
+                       sourceID: UUID, name: String) {
+        lock.lock()
+        defer { lock.unlock() }
+        var entries = loadLocked()
+        var changed = false
+        for index in entries.indices
+        where entries[index].kind == kind
+            && entries[index].sourceID == sourceID
+            && entries[index].name != name {
+            entries[index].name = name
+            changed = true
+        }
+        if changed { saveLocked(entries) }
+    }
+
     /// Removes every entry for a source (a deleted task
     /// occurrence).
     static func removeAll(kind: DoneHistoryEntry.Kind, sourceID: UUID) {

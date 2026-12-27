@@ -1093,6 +1093,11 @@ struct TaskOccurrence: Identifiable, Codable, Equatable {
     /// to the definition date: the user brought this exact
     /// occurrence back.
     var hasFinishedBefore: Bool?
+    /// True when this occurrence was completed by pausing:
+    /// the remaining task carries the work, so this
+    /// completion earns no point and no stamp. Optional so
+    /// older data decodes as a normal completion.
+    var pausedCompletion: Bool? = nil
 
     init(id: UUID = UUID(),
          definitionID: UUID,
@@ -1125,7 +1130,8 @@ struct TaskOccurrence: Identifiable, Codable, Equatable {
          frozenVersionID: UUID? = nil,
          overridePhotoSet: Bool? = nil,
          overridePhotoFileName: String? = nil,
-         hasFinishedBefore: Bool? = nil) {
+         hasFinishedBefore: Bool? = nil,
+         pausedCompletion: Bool? = nil) {
         self.id = id
         self.definitionID = definitionID
         self.scheduledDay = Calendar.current.startOfDay(for: scheduledDay)
@@ -1167,6 +1173,7 @@ struct TaskOccurrence: Identifiable, Codable, Equatable {
         self.overridePhotoSet = overridePhotoSet
         self.overridePhotoFileName = overridePhotoFileName
         self.hasFinishedBefore = hasFinishedBefore
+        self.pausedCompletion = pausedCompletion
     }
 
     /// Whether any per-occurrence override is stored.
@@ -1213,7 +1220,7 @@ struct TaskOccurrence: Identifiable, Codable, Equatable {
         case actualCalendarDay, finishedLogicalDay, overrideMemo
         case overrideShortcutName, frozenVersionID
         case overridePhotoSet, overridePhotoFileName
-        case hasFinishedBefore
+        case hasFinishedBefore, pausedCompletion
     }
 
     /// Tolerant decoding, like the definition: a missing or
@@ -1319,10 +1326,27 @@ struct TaskOccurrence: Identifiable, Codable, Equatable {
         hasFinishedBefore = container.tolerantOptional(
             Bool.self, forKey: .hasFinishedBefore,
             label: "タスク回の復活済み", recordMissing: false)
+        pausedCompletion = container.tolerantOptional(
+            Bool.self, forKey: .pausedCompletion,
+            label: "タスク回の一時停止完了", recordMissing: false)
     }
 
     /// When it was completed, skipped or expired, if it was.
     var operatedAt: Date? { completedAt ?? skippedAt ?? expiredAt }
+
+    /// Logical day this occurrence finished on, for the past
+    /// list. Expired tasks belong to their scheduled day
+    /// (the same reading as the normal list), even when the
+    /// expiry moment itself falls at the next day's start.
+    var finishedDay: Date? {
+        guard status == .completed || status == .skipped
+                || status == .expired else { return nil }
+        if status == .expired { return effectiveDay }
+        return finishedLogicalDay
+            ?? operatedAt.map {
+                DayBoundary.operationLogicalDay(at: $0)
+            }
+    }
 
     /// Whether the user created this occurrence by hand from
     /// its repeat, rather than the schedule generating it.
@@ -3044,15 +3068,19 @@ final class TaskStore: ObservableObject {
         save()
     }
 
-    /// Renames a tag for everything still following it: active
-    /// and deleted definitions, templates and pending
-    /// occurrences whose tag override names it. The past is
-    /// not rewritten: frozen versions (with the tag name
-    /// frozen into them) and finished occurrences keep the
-    /// name they had, so a left-behind occurrence still
-    /// shows the tag name from when its definition was
-    /// deleted.
-    func renameTag(_ old: String, to new: String) {
+    /// Renames a tag. Definitions, deleted definitions and
+    /// templates follow the new name. A pending occurrence
+    /// whose tag was changed for this occurrence only keeps
+    /// that tag as it is. Finished occurrences keep the old
+    /// name unless `includeFinished` (the user chose
+    /// 「過去分も直す」); rewriting them uses this
+    /// occurrence's override only, so a frozen version
+    /// shared with other occurrences is never mutated.
+    /// Pending occurrences left behind by a deleted
+    /// definition are unfinished, so they follow the rename
+    /// through their override the same way.
+    func renameTag(_ old: String, to new: String,
+                   includeFinished: Bool = false) {
         let newName = new.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !newName.isEmpty, old != newName else { return }
         if isTaskTag(old) || isTaskTag(newName) {
@@ -3070,13 +3098,58 @@ final class TaskStore: ObservableObject {
             templates[index].tag = newName
         }
         let state = currentState
-        for index in occurrences.indices
-        where occurrences[index].overrideTag == old
-            && occurrences[index].status == .pending
-            && !state.usesFrozenDefinition(occurrences[index]) {
-            occurrences[index].overrideTag = newName
+        for index in occurrences.indices {
+            let occurrence = occurrences[index]
+            guard let shown = state.displayDefinition(for: occurrence)
+            else { continue }
+            let effectiveTag = occurrence.overrideTag ?? shown.tag
+            guard effectiveTag == old else { continue }
+            let isFinished = occurrence.status == .completed
+                || occurrence.status == .skipped
+                || occurrence.status == .expired
+            if isFinished {
+                guard includeFinished else { continue }
+            } else if occurrence.status == .pending {
+                // Following the latest definition: the
+                // definition rename above already moves it,
+                // unless this occurrence alone was changed
+                // to the old tag, which stays as it is.
+                guard state.usesFrozenDefinition(occurrence)
+                else { continue }
+            } else {
+                continue
+            }
+            occurrences[index].overrideTag =
+                newName == shown.tag ? nil : newName
         }
         save()
+    }
+
+    /// 「過去分も新しいタグへ直す」 for one repeat whose tag
+    /// changed: finished occurrences of this definition
+    /// that showed the old tag now show the new one, via
+    /// their own override only. Occurrences changed to a
+    /// different tag for that occurrence only are untouched.
+    func rewriteFinishedTag(definitionID: UUID,
+                            from old: String, to new: String) {
+        let newName = new.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard old != newName else { return }
+        let state = currentState
+        var changed = false
+        for index in occurrences.indices
+        where occurrences[index].definitionID == definitionID {
+            let occurrence = occurrences[index]
+            guard occurrence.status == .completed
+                    || occurrence.status == .skipped
+                    || occurrence.status == .expired,
+                  let shown = state.displayDefinition(for: occurrence),
+                  (occurrence.overrideTag ?? shown.tag) == old
+            else { continue }
+            occurrences[index].overrideTag =
+                newName == shown.tag ? nil : newName
+            changed = true
+        }
+        if changed { save() }
     }
 
     /// A tag being deleted never deletes its tasks: active
@@ -3242,6 +3315,17 @@ final class TaskStore: ObservableObject {
             tagKinds[template.tag] = .task
         }
         save()
+    }
+
+    /// A deleted tag leaves templates in place, tagless.
+    func clearTemplateTag(_ tag: String) {
+        var changed = false
+        for index in templates.indices
+        where templates[index].tag == tag {
+            templates[index].tag = ""
+            changed = true
+        }
+        if changed { save() }
     }
 
     func deleteTemplate(id: UUID) {
@@ -4065,6 +4149,30 @@ final class TaskStore: ObservableObject {
         }
     }
 
+    /// The past-task list: occurrences actually finished
+    /// before the logical today (completed, 今日はやらない
+    /// or expired), newest finished day first and, within a
+    /// day, earliest finished time first. Range, tag and
+    /// name filtering live in the list screen.
+    func pastOccurrenceCards(now: Date = Date()) -> [TaskCardData] {
+        let logicalToday = dayBoundary.logicalDate(for: now)
+        let state = currentState
+        return occurrences.compactMap { occurrence in
+            guard let finishedDay = occurrence.finishedDay,
+                  finishedDay < logicalToday
+            else { return nil }
+            return state.card(for: occurrence)
+        }.sorted {
+            let lhsDay = $0.occurrence.finishedDay ?? .distantPast
+            let rhsDay = $1.occurrence.finishedDay ?? .distantPast
+            if lhsDay != rhsDay { return lhsDay > rhsDay }
+            let lhsAt = $0.occurrence.operatedAt ?? lhsDay
+            let rhsAt = $1.occurrence.operatedAt ?? rhsDay
+            if lhsAt != rhsAt { return lhsAt < rhsAt }
+            return $0.effective.text < $1.effective.text
+        }
+    }
+
     /// Scheduled future occurrences of enabled repeats within
     /// the next `days` logical days, for preview only: nothing
     /// is created. A day that already has a real pending
@@ -4359,6 +4467,7 @@ final class TaskStore: ObservableObject {
         state.occurrences[occurrenceIndex].actualSeconds = actual
         freezeOccurrence(at: occurrenceIndex, in: &state)
         state.occurrences[occurrenceIndex].status = .completed
+        state.occurrences[occurrenceIndex].pausedCompletion = true
         state.occurrences[occurrenceIndex].completedAt = date
         state.occurrences[occurrenceIndex].finishedLogicalDay =
             DayBoundary.operationLogicalDay(at: date)
@@ -4797,6 +4906,10 @@ final class TaskStore: ObservableObject {
 
         occurrences[index] = occurrence
         save()
+        if occurrence.status == .completed {
+            DoneHistoryStore.rename(
+                kind: .task, sourceID: cardID, name: newText)
+        }
         return currentState.card(for: occurrence)
     }
 
@@ -6150,6 +6263,11 @@ struct TaskOccurrenceEditView: View {
                       String, Date) -> Void)? = nil
     /// 「繰り返し設定に戻す」: clears this occurrence's overrides.
     var onResetOverrides: (() -> Void)? = nil
+    /// Past list only: reopen / delete this finished
+    /// occurrence, from this screen only (no swipe or
+    /// long-press route), each behind its confirmation.
+    var onReopen: (() -> Void)? = nil
+    var onDeleteOccurrence: (() -> Void)? = nil
     /// Previous/next sequence from the normal or future list.
     /// Nil for creation and other entrances.
     var navigationContext: TaskEditNavigationContext? = nil
@@ -6169,6 +6287,8 @@ struct TaskOccurrenceEditView: View {
     @State private var occurrenceDay: Date
     @State private var initialSnapshot: EditSnapshot
     @State private var pendingMoveDirection: Int?
+    @State private var showingReopenConfirm = false
+    @State private var showingDeleteConfirm = false
 
     /// Every editable value, used only to decide whether
     /// moving to the previous/next task needs confirmation.
@@ -6200,6 +6320,8 @@ struct TaskOccurrenceEditView: View {
                        TaskDeadlineKind, Int?, Int?, Bool, String,
                        String, Date) -> Void)? = nil,
          onResetOverrides: (() -> Void)? = nil,
+         onReopen: (() -> Void)? = nil,
+         onDeleteOccurrence: (() -> Void)? = nil,
          mode: Mode = .editOccurrence,
          initialDay: Date? = nil,
          navigationContext: TaskEditNavigationContext? = nil) {
@@ -6213,6 +6335,8 @@ struct TaskOccurrenceEditView: View {
         self.taskTags = taskTags
         self.onSaveEdit = onSaveEdit
         self.onResetOverrides = onResetOverrides
+        self.onReopen = onReopen
+        self.onDeleteOccurrence = onDeleteOccurrence
         self.navigationContext = navigationContext
         // Every field starts from this occurrence's effective
         // values, so an already-overridden occurrence reopens
@@ -6278,6 +6402,19 @@ struct TaskOccurrenceEditView: View {
             if !name.isEmpty, !options.contains(name) { options.append(name) }
         }
         return options
+    }
+
+    private var deleteConfirmTitle: String {
+        switch card.occurrence.status {
+        case .completed:
+            return "完了しているタスクです。削除してよいですか？"
+        case .skipped:
+            return "今日はやらないにしたタスクです。削除してよいですか？"
+        case .expired:
+            return "期限切れのタスクです。削除してよいですか？"
+        default:
+            return "削除してよいですか？"
+        }
     }
 
     private var validationMessage: String? {
@@ -6536,6 +6673,27 @@ struct TaskOccurrenceEditView: View {
                         }
                     }
                 }
+                if mode == .editOccurrence, !card.isPending,
+                   onReopen != nil || onDeleteOccurrence != nil {
+                    Section {
+                        if onReopen != nil {
+                            Button {
+                                showingReopenConfirm = true
+                            } label: {
+                                Label("未完了に戻す",
+                                      systemImage: "arrow.uturn.backward.circle")
+                            }
+                        }
+                        if onDeleteOccurrence != nil {
+                            Button(role: .destructive) {
+                                showingDeleteConfirm = true
+                            } label: {
+                                Label("この回を削除",
+                                      systemImage: "trash")
+                            }
+                        }
+                    }
+                }
                 // Repeat settings can only be edited from a
                 // pending occurrence following the latest
                 // definition. A finished occurrence, or one
@@ -6598,6 +6756,30 @@ struct TaskOccurrenceEditView: View {
                 }
             }
             .confirmationDialog(
+                "このタスクを未完了に戻しますか？",
+                isPresented: $showingReopenConfirm,
+                titleVisibility: .visible) {
+                Button("戻す") {
+                    onReopen?()
+                    dismiss()
+                }
+                Button("キャンセル", role: .cancel) {}
+            } message: {
+                Text("この回だけ未完了に戻ります。消えたタグは復活せず、「すべて」の一覧で見えます。保存していない変更は保存されません。")
+            }
+            .confirmationDialog(
+                deleteConfirmTitle,
+                isPresented: $showingDeleteConfirm,
+                titleVisibility: .visible) {
+                Button("削除する", role: .destructive) {
+                    onDeleteOccurrence?()
+                    dismiss()
+                }
+                Button("キャンセル", role: .cancel) {}
+            } message: {
+                Text("この回だけ削除します。繰り返しや他の回は消えません。保存していない変更は保存されません。")
+            }
+            .confirmationDialog(
                 "変更を保存しますか？",
                 isPresented: Binding(
                     get: { pendingMoveDirection != nil },
@@ -6643,6 +6825,8 @@ struct TaskOccurrenceNavigationView: View {
                       Int?, TaskDeadlineKind, Int?, Int?, Bool,
                       String, String, Date) -> TaskCardData?)? = nil
     var onResetOverrides: ((TaskCardData) -> Void)? = nil
+    var onReopen: ((TaskCardData) -> Void)? = nil
+    var onDeleteOccurrence: ((TaskCardData) -> Void)? = nil
 
     @State private var index: Int
 
@@ -6657,7 +6841,9 @@ struct TaskOccurrenceNavigationView: View {
          onSaveEdit: ((TaskCardData, String, String, Bool, Int, Int,
                        Int?, TaskDeadlineKind, Int?, Int?, Bool,
                        String, String, Date) -> TaskCardData?)? = nil,
-         onResetOverrides: ((TaskCardData) -> Void)? = nil) {
+         onResetOverrides: ((TaskCardData) -> Void)? = nil,
+         onReopen: ((TaskCardData) -> Void)? = nil,
+         onDeleteOccurrence: ((TaskCardData) -> Void)? = nil) {
         _items = State(initialValue: items)
         self.navigationEnabled = navigationEnabled
         self.taskTags = taskTags
@@ -6667,6 +6853,8 @@ struct TaskOccurrenceNavigationView: View {
         self.onEditDefinition = onEditDefinition
         self.onSaveEdit = onSaveEdit
         self.onResetOverrides = onResetOverrides
+        self.onReopen = onReopen
+        self.onDeleteOccurrence = onDeleteOccurrence
         _index = State(initialValue: min(
             max(initialIndex, 0), max(items.count - 1, 0)))
     }
@@ -6723,6 +6911,12 @@ struct TaskOccurrenceNavigationView: View {
                 },
                 onResetOverrides: onResetOverrides.map { reset in
                     { reset(card) }
+                },
+                onReopen: onReopen.map { reopen in
+                    { reopen(card) }
+                },
+                onDeleteOccurrence: onDeleteOccurrence.map {
+                    delete in { delete(card) }
                 },
                 navigationContext: navigationContext)
         case .preview(let entry):
@@ -6828,11 +7022,13 @@ struct TaskRepeatPreviewEntry: Identifiable {
 
 struct TaskDefinitionListView: View {
     enum Kind {
+        case past
         case future
         case repeating
 
         var title: String {
             switch self {
+            case .past: return "過去のタスク"
             case .future: return "未来のタスク"
             case .repeating: return "繰り返しタスク"
             }
@@ -6840,6 +7036,7 @@ struct TaskDefinitionListView: View {
 
         var emptyText: String {
             switch self {
+            case .past: return "過去のタスクはありません"
             case .future: return "未来のタスクはありません"
             case .repeating: return "繰り返しタスクはありません"
             }
@@ -6853,6 +7050,9 @@ struct TaskDefinitionListView: View {
     var definitions: [TaskDefinition] = []
     /// Independent future occurrences (future list only).
     var futureCards: [TaskCardData] = []
+    /// Finished occurrences before the logical today
+    /// (past list only), newest finished day first.
+    var pastCards: [TaskCardData] = []
     var taskTags: [String] = []
     /// Subtitle under each definition name.
     let subtitle: (TaskDefinition) -> String
@@ -6886,6 +7086,25 @@ struct TaskDefinitionListView: View {
     @State private var templateSaveDefinition: TaskDefinition?
     @State private var templateSaveName = ""
     @State private var message: String?
+    /// Repeating list only; always starts off each time the
+    /// list is opened, so period-ended repeats stay hidden
+    /// until asked for.
+    @State private var showEndedOnly = false
+    /// Past list only. The range is not remembered: every
+    /// opening starts from the seven days ending yesterday
+    /// (logical days), newest first in the labels.
+    @State private var pastRangeStart: Date = {
+        let today = DayBoundary.current.logicalDate(for: Date())
+        return Calendar.current.date(
+            byAdding: .day, value: -1, to: today) ?? today
+    }()
+    @State private var pastRangeEnd: Date = {
+        let today = DayBoundary.current.logicalDate(for: Date())
+        return Calendar.current.date(
+            byAdding: .day, value: -7, to: today) ?? today
+    }()
+    @State private var pastTagFilter: String? = nil
+    @State private var pastNameQuery = ""
 
     var body: some View {
         NavigationStack {
@@ -6895,7 +7114,27 @@ struct TaskDefinitionListView: View {
                         kind.emptyText, systemImage: "repeat")
                 } else {
                     List {
-                        if kind == .future {
+                        if kind == .past {
+                            pastFilterSection
+                            if pastGroups.isEmpty {
+                                Section {
+                                    Text(kind.emptyText)
+                                        .foregroundStyle(.secondary)
+                                }
+                            } else {
+                                ForEach(pastGroups) { group in
+                                    Section {
+                                        ForEach(group.cards) { card in
+                                            pastRow(card)
+                                        }
+                                    } header: {
+                                        listSectionHeader(
+                                            title: futureGroupTitle(group.day),
+                                            count: group.cards.count)
+                                    }
+                                }
+                            }
+                        } else if kind == .future {
                             Section {
                                 Toggle("繰り返しの作成予定を表示",
                                        isOn: showPreview)
@@ -6930,6 +7169,18 @@ struct TaskDefinitionListView: View {
                                 }
                             }
                         } else {
+                            Section {
+                                Toggle("期間終了だけ表示",
+                                       isOn: $showEndedOnly)
+                            }
+                            if repeatGroups.isEmpty {
+                                Section {
+                                    Text(showEndedOnly
+                                         ? "期間が終了した繰り返しはありません"
+                                         : kind.emptyText)
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
                             ForEach(repeatGroups) { group in
                                 Section {
                                     ForEach(group.definitions) { definition in
@@ -7000,6 +7251,167 @@ struct TaskDefinitionListView: View {
             } message: {
                 Text(message ?? "")
             }
+        }
+    }
+
+    // MARK: Past list
+
+    private var pastRange: ClosedRange<Date> {
+        let a = Calendar.current.startOfDay(for: pastRangeStart)
+        let b = Calendar.current.startOfDay(for: pastRangeEnd)
+        return min(a, b)...max(a, b)
+    }
+
+    private var pastCardsInRange: [TaskCardData] {
+        pastCards.filter { card in
+            guard let day = card.occurrence.finishedDay
+            else { return false }
+            return pastRange.contains(
+                Calendar.current.startOfDay(for: day))
+        }
+    }
+
+    /// Tags present in the chosen range, deleted tags and
+    /// 「タグなし」 included, in first-appearance order.
+    private var pastTagOptions: [String] {
+        var options: [String] = []
+        for card in pastCardsInRange {
+            let tag = card.effective.tag
+            if !options.contains(tag) { options.append(tag) }
+        }
+        return options
+    }
+
+    private var filteredPastCards: [TaskCardData] {
+        let query = pastNameQuery.trimmingCharacters(
+            in: .whitespacesAndNewlines)
+        return pastCardsInRange.filter { card in
+            (pastTagFilter == nil
+             || card.effective.tag == pastTagFilter)
+            && (query.isEmpty
+                || card.effective.text
+                    .localizedCaseInsensitiveContains(query))
+        }
+    }
+
+    private struct PastGroup: Identifiable {
+        let day: Date
+        let cards: [TaskCardData]
+        var id: Date { day }
+    }
+
+    private var pastGroups: [PastGroup] {
+        var groups: [PastGroup] = []
+        for card in filteredPastCards {
+            guard let day = card.occurrence.finishedDay
+            else { continue }
+            let start = Calendar.current.startOfDay(for: day)
+            if let last = groups.last, last.day == start {
+                groups[groups.count - 1] = PastGroup(
+                    day: start, cards: last.cards + [card])
+            } else {
+                groups.append(PastGroup(day: start, cards: [card]))
+            }
+        }
+        return groups
+    }
+
+    private var pastFilterSection: some View {
+        Section {
+            HStack(spacing: 8) {
+                DatePicker("", selection: $pastRangeStart,
+                           displayedComponents: .date)
+                    .labelsHidden()
+                Text("〜").foregroundStyle(.secondary)
+                DatePicker("", selection: $pastRangeEnd,
+                           displayedComponents: .date)
+                    .labelsHidden()
+                Spacer(minLength: 0)
+            }
+            Picker("タグ", selection: $pastTagFilter) {
+                Text("すべて").tag(String?.none)
+                ForEach(pastTagOptions, id: \.self) { tag in
+                    Text(tag.isEmpty ? "タグなし" : tag)
+                        .tag(String?.some(tag))
+                }
+            }
+            HStack(spacing: 6) {
+                Image(systemName: "magnifyingglass")
+                    .foregroundStyle(.secondary)
+                TextField("名前で検索", text: $pastNameQuery)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                if !pastNameQuery.isEmpty {
+                    Button { pastNameQuery = "" } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("検索を消す")
+                }
+            }
+        }
+    }
+
+    private func pastSubtitle(_ card: TaskCardData) -> String {
+        let status: String
+        switch card.occurrence.status {
+        case .completed: status = "完了"
+        case .skipped: status = "今日はやらない"
+        case .expired: status = "期限切れ"
+        default: status = ""
+        }
+        var parts = [status]
+        if let at = card.occurrence.operatedAt {
+            parts.append(at.formatted(
+                .dateTime.hour(.twoDigits(amPM: .omitted))
+                    .minute(.twoDigits)))
+        }
+        if !card.effective.tag.isEmpty {
+            parts.append(card.effective.tag)
+        }
+        if let finished = card.occurrence.finishedDay {
+            let scheduled = Calendar.current.startOfDay(
+                for: card.occurrence.effectiveDay)
+            if scheduled != Calendar.current.startOfDay(for: finished) {
+                let c = Calendar.current.dateComponents(
+                    [.month, .day], from: scheduled)
+                parts.append("\(c.month ?? 1)/\(c.day ?? 1)分")
+            }
+        }
+        return parts.filter { !$0.isEmpty }
+            .joined(separator: "・")
+    }
+
+    @ViewBuilder
+    private func pastRow(_ card: TaskCardData) -> some View {
+        Button {
+            onEditOccurrence?(
+                card,
+                filteredPastCards.map { .card($0) })
+        } label: {
+            rowContent(text: card.effective.text,
+                       subtitle: pastSubtitle(card),
+                       isPreview: false)
+        }
+        .buttonStyle(.plain)
+        .listRowInsets(EdgeInsets(top: 4, leading: 16,
+                                  bottom: 4, trailing: 16))
+    }
+
+    /// Repeats whose period has ended (end day before the
+    /// logical today). A future start day is not ended.
+    private func isPeriodEnded(_ definition: TaskDefinition) -> Bool {
+        guard let endDay = definition.endDay else { return false }
+        let today = DayBoundary.current.logicalDate(for: Date())
+        return Calendar.current.startOfDay(for: endDay) < today
+    }
+
+    private var visibleDefinitions: [TaskDefinition] {
+        definitions.filter {
+            showEndedOnly
+                ? isPeriodEnded($0)
+                : !isPeriodEnded($0)
         }
     }
 
@@ -7241,7 +7653,7 @@ struct TaskDefinitionListView: View {
             }
         }
         var grouped: [String: RepeatGroup] = [:]
-        for definition in definitions {
+        for definition in visibleDefinitions {
             guard let key = groupKey(definition) else { continue }
             if let existing = grouped[key.title] {
                 grouped[key.title] = RepeatGroup(

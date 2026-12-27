@@ -565,13 +565,50 @@ enum PendingActionApplier {
         applied = applyWidgetActions(
             PhoneWidgetSync.drainPendingActions(),
             linkStore: linkStore, taskStore: taskStore,
-            mode: .background) || applied
+            mode: .background,
+            hooks: backgroundPointHooks(taskStore: taskStore))
+            || applied
         return applied
     }
 
     /// Returns true when there were actions to apply (the
     /// screen then refreshes badge, record, toast and
     /// notifications, even if every action turned out stale).
+    /// Background settlement: a late widget action is paid
+    /// when it is applied, at whatever age, so pruning
+    /// settled records can never lose it. Pause never pays.
+    private static func backgroundPointHooks(
+        taskStore: TaskStore
+    ) -> PointHooks {
+        PointHooks(
+            isAwardable: { action, actionDay, logicalToday in
+                action.action == "done"
+                    && action.createdAt
+                        >= RewardPointsStore().activatedAt
+                    && actionDay <= logicalToday
+            },
+            awardSiteDone: { siteID, actionDay in
+                RewardPointsStore().award(
+                    key: "\(DayRecordRefresher.dayKey(forLogicalDay: actionDay))|site-\(siteID.uuidString)|done",
+                    points: 1)
+            },
+            revokeSiteDone: { siteID, actionDay in
+                RewardPointsStore().revoke(
+                    key: "\(DayRecordRefresher.dayKey(forLogicalDay: actionDay))|site-\(siteID.uuidString)|done",
+                    points: 1)
+            },
+            awardTaskDone: { occurrenceID in
+                RewardPointsStore().award(
+                    key: "task-\(occurrenceID.uuidString)|done",
+                    points: 1)
+            },
+            revokeTaskDone: { occurrenceID in
+                RewardPointsStore().revoke(
+                    key: "task-\(occurrenceID.uuidString)|done",
+                    points: 1)
+            })
+    }
+
     @discardableResult
     static func applyWatchActions(
         _ actions: [WatchAction],
@@ -598,6 +635,18 @@ enum PendingActionApplier {
                     linkStore.startToday(item, at: action.createdAt)
                 } else if action.action == "done" {
                     linkStore.setDoneToday(item, true, at: action.createdAt)
+                    // Settled at apply time, whatever day the
+                    // tap belonged to; the ledger key carries
+                    // that logical day.
+                    let points = RewardPointsStore()
+                    if action.createdAt >= points.activatedAt {
+                        let day = DayBoundary(
+                            minutes: taskStore.dayBoundaryMinutes)
+                            .logicalDate(for: action.createdAt)
+                        points.award(
+                            key: "\(DayRecordRefresher.dayKey(forLogicalDay: day))|site-\(id.uuidString)|done",
+                            points: 1)
+                    }
                 } else if action.action == "skip" {
                     linkStore.setSkippedToday(item, true, at: action.createdAt)
                 }
@@ -792,7 +841,10 @@ enum BackgroundDayRecordSaver {
         let existing = records[key]
         let record = DayRecord(
             doneCount: targets.filter { wasOn($0.doneAt) }.count
-                + taskOccurrences.filter { $0.status == .completed }.count,
+                + taskOccurrences.filter {
+                    $0.status == .completed
+                        && $0.pausedCompletion != true
+                }.count,
             targetCount: targets.count + taskOccurrences.count,
             hasSkipped: targets.contains { wasOn($0.skippedAt) }
                 || taskOccurrences.contains { $0.status == .skipped },
@@ -801,7 +853,11 @@ enum BackgroundDayRecordSaver {
             dailyPhotoFileName: existing?.dailyPhotoFileName,
             expiredCount: taskOccurrences.filter {
                 $0.status == .expired
-            }.count)
+            }.count,
+            skippedCount: targets.filter { wasOn($0.skippedAt) }.count
+                + taskOccurrences.filter {
+                    $0.status == .skipped
+                }.count)
         // Do not invent an empty record for a day with no targets
         // and no existing record.
         guard existing != nil || record.targetCount > 0 else { return }
@@ -839,6 +895,7 @@ enum BackgroundWatchPublisher {
         }
         let remainingSites = sitePool.filter {
             !$0.isDoneToday && !$0.isSkippedToday
+                && linkStore.isShownInAll(tags: $0.tagNames)
         }
         let sortMode = AppSettings.string(.sortMode, defaults: defaults)
         let sortedSites: [LinkItem]
@@ -871,7 +928,10 @@ enum BackgroundWatchPublisher {
             }
         }
         let taskPool = taskStore.visibleCards().filter { card in
-            !todayOnly || badgeTags.includes(tag: card.effective.tag)
+            (!todayOnly
+             || badgeTags.includes(tag: card.effective.tag))
+                && linkStore.isShownInAll(
+                    tags: [card.effective.tag])
         }
         let boundary = DayBoundary(minutes: taskStore.dayBoundaryMinutes)
         let logicalToday = boundary.logicalDate(for: Date())
@@ -1440,6 +1500,14 @@ todayTags.includes(tags: item.tagNames)
         let todayKey = formatter.string(from: calendar.startOfDay(for: logicalToday))
         let todayRecord = dayRecords[todayKey]
 
+        for index in days.indices {
+            days[index].entries = days[index].entries.map { entry in
+                var entry = entry
+                entry.isIncludedInAll =
+                    linkStore.isShownInAll(tags: entry.tags)
+                return entry
+            }
+        }
         let snapshot = PhoneWidgetSnapshot(
             generatedAt: Date(),
             dayBoundaryMinutes: taskStore.dayBoundaryMinutes,
@@ -2354,6 +2422,11 @@ enum CombinedBackupBuilder {
             format: SavedPageBackupManifest.formatName,
             version: SavedPageBackupManifest.currentVersion,
             createdAt: date,
+            appVersion: Bundle.main.object(
+                forInfoDictionaryKey: "CFBundleShortVersionString")
+                as? String,
+            appBuild: Bundle.main.object(
+                forInfoDictionaryKey: "CFBundleVersion") as? String,
             includesSavedPages: includeSavedPages,
             pages: pageFiles.map(\.page))
         let destination = FileManager.default.temporaryDirectory
@@ -2475,6 +2548,7 @@ enum CombinedBackupBuilder {
                 categories: linkStore.categories),
             tagColors: linkStore.tagColors,
             hiddenFromTagBarTags: Array(linkStore.hiddenFromTagBarTags).sorted(),
+            excludedFromAllTags: Array(linkStore.excludedFromAllTags).sorted(),
             hideEmptyTags: AppSettings.bool(.hideEmptyTags),
             novelSettings: novelStore.settings,
             novelProgress: novelStore.progressByItem,
@@ -2581,6 +2655,7 @@ enum CombinedBackupBuilder {
                 wifiOnly: AppSettings.bool(.autoBackupSyncWifiOnly)),
             backupIncludeCookies: AppSettings.bool(.autoBackupIncludeCookies),
             backupCleanupAfterBackup: AppSettings.bool(.autoBackupCleanupAfterBackup),
+            pointsRecordRetentionDays: AppSettings.int(.pointsRecordRetentionDays),
             backupSavedPagesFrequency: BackupSettingsStore.shared.savedPagesFrequency,
             backupSavedPagesEveryCount: BackupSettingsStore.shared.savedPagesEveryCount,
             deletedTags: deletedTags
@@ -2729,6 +2804,9 @@ struct BackupSettingsSection: View {
     /// when the row appears (and after a backup finishes), not
     /// on every render, since it scans the stored files.
     @State private var cleanupSummary: OrphanCleanup.Summary?
+    @AppStorage(AppSettings.key(.pointsRecordRetentionDays))
+    private var pointsRecordRetentionDays =
+        AppSettings.defaultInt(.pointsRecordRetentionDays)
 
     private var cleanupSummaryText: String {
         guard let cleanupSummary else { return "確認中" }
@@ -2910,6 +2988,22 @@ struct BackupSettingsSection: View {
             }
             Toggle("バックアップ後に自動お掃除",
                    isOn: $store.cleanupAfterBackup)
+            Picker(
+                AppSettings.label(.pointsRecordRetentionDays),
+                selection: $pointsRecordRetentionDays
+            ) {
+                ForEach(
+                    AppSettings.choices(
+                        .pointsRecordRetentionDays),
+                    id: \.value
+                ) { choice in
+                    Text(choice.label)
+                        .tag(Int(choice.value) ?? 7)
+                }
+            }
+            Text("精算済みのポイント付与記録を、操作した日からこの日数を過ぎたら日替わり処理で消します。未精算のウィジェット／Watch操作は消しません。お掃除確認からまとめて消すこともできます。")
+                .font(.footnote)
+                .foregroundStyle(.secondary)
         }
         .fileImporter(
             isPresented: $showingFolderPicker,
@@ -3009,6 +3103,8 @@ enum BackgroundDayRollover {
         //    created.
         BackgroundDayRecordSaver.saveYesterday(linkStore: linkStore,
                                                taskStore: taskStore)
+        // Settled point records past the retention setting.
+        RewardPointsStore().pruneSettledAwards()
         // 4. Create today's recurring tasks.
         taskStore.generateOccurrencesEndingPomodoroIfNeeded()
         // 5. Weather task check (once per day). A failed location

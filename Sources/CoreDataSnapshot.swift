@@ -39,6 +39,8 @@ enum CoreDataSnapshotNormalizer {
                 copy.color = copy.color ?? existing.color
                 copy.hiddenFromTagBar = existing.hiddenFromTagBar
                     || copy.hiddenFromTagBar
+                copy.includeInAll = existing.isIncludedInAll
+                    && copy.isIncludedInAll
                 if existing.kind == .task { copy.kind = .task }
             }
             tagsByName[name] = copy
