@@ -896,6 +896,27 @@ enum PhoneWidgetStore {
             defaults: defaults) ?? []
     }
 
+    /// The latest pending action per entry, read once. Every
+    /// surface that derives a started/paused state from the
+    /// queue uses this one judgement, so the order of queued
+    /// actions means the same thing everywhere: 「一時停止→開始」
+    /// is a resume (started), 「開始→一時停止」 is paused. A
+    /// site pause is invalid (sites cannot be paused) and is
+    /// ignored, so an older valid action for the same site
+    /// still stands.
+    static func latestPendingActionByEntryID()
+        -> [String: PhoneWidgetAction] {
+        var latest: [String: PhoneWidgetAction] = [:]
+        for action in loadPendingActions() {
+            if action.action == "pause",
+               action.entryID.hasPrefix("site-") {
+                continue
+            }
+            latest[action.entryID] = action
+        }
+        return latest
+    }
+
     static func enqueueAction(_ action: PhoneWidgetAction) {
         var pending = loadPendingActions()
         guard !pending.contains(where: { $0.id == action.id }) else { return }

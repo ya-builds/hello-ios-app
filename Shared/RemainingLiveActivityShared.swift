@@ -43,13 +43,36 @@ struct RemainingLiveActivityTask: Codable, Hashable, Identifiable {
     }
 }
 
+/// The one pool/denominator counting rule, shared by the app
+/// side (`remainingSummary`), the extension-side snapshot
+/// selection (`fromSnapshot`) and the started-entry denominator
+/// (`snapshotDenominator`): every incomplete task counts in the
+/// denominator, a site counts only when it is started or has a
+/// start time, and the waiting pool the rows are chosen from is
+/// the not-yet-started part of that (tasks always, sites only
+/// with a start time). Callers still apply their own eligibility
+/// filters first (done/skipped/archived, tag inclusion, pending
+/// actions); this rule only classifies an eligible entry.
+enum RemainingPoolRule {
+    static func countsInDenominator(
+        isTask: Bool, isStarted: Bool, hasScheduledStart: Bool
+    ) -> Bool {
+        isTask || isStarted || hasScheduledStart
+    }
+
+    static func joinsPool(
+        isTask: Bool, isStarted: Bool, hasScheduledStart: Bool
+    ) -> Bool {
+        !isStarted && (isTask || hasScheduledStart)
+    }
+}
+
 /// The result of choosing which incomplete sites/tasks the
 /// remaining Live Activity shows. `totalCount` is the shared
-/// denominator: every incomplete task, started tasks, waiting
-/// sites with a start time and started sites. `poolCount` is
-/// the waiting pool the rows are chosen from (whether the
-/// activity shows at all follows the pool, not the denominator).
-/// `nearCount` is only set in near mode.
+/// denominator (see `RemainingPoolRule`). `poolCount` is the
+/// waiting pool the rows are chosen from. `nearCount` is only
+/// set in near mode. `showsLiveActivity` is the single
+/// show/hide judgement every sync caller uses.
 struct RemainingLiveActivitySelection {
     var displayTasks: [RemainingLiveActivityTask]
     var totalCount: Int
@@ -65,6 +88,13 @@ struct RemainingLiveActivitySelection {
     /// range, or a start/deadline passing). Used as the
     /// activity stale date; nothing polls for it.
     var nextChangeAt: Date?
+    /// Whether the activity should be shown at all: the master
+    /// and per-kind switches, plus whether the list has
+    /// anything to show. 「直近がないとき：出さない」 only
+    /// empties the list; whether the activity itself then ends
+    /// is 「0件でも表示し続ける」: off ends it (even when the
+    /// pool is non-empty), on keeps 「未完 0」.
+    var showsLiveActivity: Bool
 
     var nextTitle: String { displayTasks.first?.title ?? "" }
     var nextTitles: [String] { displayTasks.map(\.title) }
@@ -107,7 +137,12 @@ struct RemainingLiveActivitySelection {
                 nearCount: nil,
                 nextTask: pool.dropFirst().first,
                 mode: .first,
-                nextChangeAt: nextChangeAt)
+                nextChangeAt: nextChangeAt,
+                showsLiveActivity:
+                    settings.effectiveRemainingLiveActivityEnabled
+                    && (!pool.isEmpty
+                        || settings
+                            .remainingLiveActivityKeepWhenZeroEnabled))
         }
         // The shared 直近 rule; every pool entry is a candidate
         // here (started entries were filtered out above, and
@@ -138,6 +173,10 @@ struct RemainingLiveActivitySelection {
             displayTasks = []
             nextTask = nil
         }
+        // 「出さない」 emptied the list above; the activity
+        // itself stays only when 「0件でも表示し続ける」 is on.
+        let shows = !displayTasks.isEmpty
+            || settings.remainingLiveActivityKeepWhenZeroEnabled
         return RemainingLiveActivitySelection(
             displayTasks: displayTasks,
             totalCount: totalCount ?? pool.count,
@@ -145,60 +184,63 @@ struct RemainingLiveActivitySelection {
             nearCount: orderedNear.count,
             nextTask: nextTask,
             mode: .near,
-            nextChangeAt: nextChangeAt)
+            nextChangeAt: nextChangeAt,
+            showsLiveActivity:
+                settings.effectiveRemainingLiveActivityEnabled
+                && shows)
     }
 
-    /// Selection from the widget snapshot, for the extension-side
-    /// fallbacks (widget buttons and the Live Activity intent).
-    /// Acted-on tasks drop out, except a pending pause, which
-    /// becomes an incomplete task again once the app applies it;
-    /// started tasks drop out because they have their own
-    /// activity. Returns nil when there is no snapshot day.
-    static func fromSnapshot(
-        now: Date = Date()
-    ) -> (selection: RemainingLiveActivitySelection, staleDate: Date?)? {
-        guard let snapshot = PhoneWidgetStore.loadSnapshot(),
-              let day = snapshot.day(for: now) else { return nil }
-        let pausedTaskIDs = Set(PhoneWidgetStore.loadPendingActions()
-            .filter { $0.action == "pause" && $0.entryID.hasPrefix("task-") }
-            .map(\.entryID))
-        let pendingActions = PhoneWidgetStore.loadPendingActions()
-        let pendingStartIDs = Set(pendingActions
-            .filter { $0.action == "start" }
-            .map(\.entryID))
+    /// The one snapshot evaluation shared by the extension-side
+    /// remaining selection (`fromSnapshot`) and the started-entry
+    /// denominator (`snapshotDenominator`): pending actions are
+    /// read once and judged by their latest action per entry
+    /// (site pauses invalid), entries carrying a tag switched
+    /// off for 「すべて」 stay out of both the pool and the
+    /// denominator, and acted-on entries drop out except a
+    /// pending pause, which becomes incomplete again.
+    static func evaluateSnapshot(
+        day: PhoneWidgetDay, now: Date = Date()
+    ) -> (denominator: Int, pool: [RemainingLiveActivityTask]) {
+        let latestPending =
+            PhoneWidgetStore.latestPendingActionByEntryID()
         func effectiveStartedAt(_ entry: PhoneWidgetEntry) -> Date? {
-            if pausedTaskIDs.contains(entry.id) { return nil }
-            if pendingStartIDs.contains(entry.id) {
+            switch latestPending[entry.id]?.action {
+            case "pause":
+                return nil
+            case "start":
                 return entry.startedAt ?? now
+            default:
+                return entry.startedAt
+                    ?? PhoneWidgetStore.startedAt(
+                        entryID: entry.id,
+                        logicalDay: day.logicalDay)
             }
-            return entry.startedAt
-                ?? PhoneWidgetStore.startedAt(
-                    entryID: entry.id, logicalDay: day.logicalDay)
         }
         var denominator = 0
         let pool = day.entries.compactMap { entry
             -> RemainingLiveActivityTask? in
-            let isPaused = pausedTaskIDs.contains(entry.id)
+            let isPaused =
+                latestPending[entry.id]?.action == "pause"
             let acted = PhoneWidgetStore.isActed(
                 entryID: entry.id, logicalDay: day.logicalDay)
                 && !isPaused
             if acted { return nil }
             // Entries carrying a tag switched off for
-            // 「すべて」 stay out of the Live Activity too.
+            // 「すべて」 stay out of the Live Activity too,
+            // denominator included.
             if entry.isIncludedInAll == false { return nil }
             let startedAt = effectiveStartedAt(entry)
-            // Denominator: every incomplete task, waiting sites
-            // with a start time, and started sites. Started
-            // tasks are incomplete tasks, so they count once.
-            if entry.kind == "task" || startedAt != nil
-                || entry.scheduledStartAt != nil {
+            if RemainingPoolRule.countsInDenominator(
+                isTask: entry.kind == "task",
+                isStarted: startedAt != nil,
+                hasScheduledStart: entry.scheduledStartAt != nil) {
                 denominator += 1
             }
-            guard startedAt == nil else { return nil }
-            // Waiting sites join the pool only with a start time.
-            if entry.kind == "site", entry.scheduledStartAt == nil {
-                return nil
-            }
+            guard RemainingPoolRule.joinsPool(
+                isTask: entry.kind == "task",
+                isStarted: startedAt != nil,
+                hasScheduledStart: entry.scheduledStartAt != nil)
+            else { return nil }
             return RemainingLiveActivityTask(
                 id: entry.id,
                 title: entry.title,
@@ -209,11 +251,23 @@ struct RemainingLiveActivitySelection {
                 scheduledStartAt: entry.scheduledStartAt,
                 deadlineAt: entry.deadlineAt)
         }
+        return (denominator, pool)
+    }
+
+    /// Selection from the widget snapshot, for the extension-side
+    /// fallbacks (widget buttons and the Live Activity intent).
+    /// Returns nil when there is no snapshot day.
+    static func fromSnapshot(
+        now: Date = Date()
+    ) -> (selection: RemainingLiveActivitySelection, staleDate: Date?)? {
+        guard let snapshot = PhoneWidgetStore.loadSnapshot(),
+              let day = snapshot.day(for: now) else { return nil }
+        let evaluated = evaluateSnapshot(day: day, now: now)
         let selection = select(
-            pool: pool,
+            pool: evaluated.pool,
             settings: PomodoroStore.loadSettings(),
             now: now,
-            totalCount: denominator)
+            totalCount: evaluated.denominator)
         let dayStale = snapshot.days.first { $0.validFrom > now }?.validFrom
         let staleDate = [dayStale, selection.nextChangeAt]
             .compactMap { $0 }.min()
@@ -314,6 +368,68 @@ struct RemainingLiveActivityAttributes: ActivityAttributes {
         var nextTaskStartAt: Date? = nil
         var formatDoneCount: Int? = nil
         var formatTargetCount: Int? = nil
+        /// 0件のとき Dynamic Island settings, as one value.
+        /// Optional so activities started by an older version
+        /// decode; absent means the normal settings apply at
+        /// zero as well.
+        var zeroDynamicIslandSettings:
+            RemainingZeroDynamicIslandSettings? = nil
+
+        /// The list has nothing to show (including near mode
+        /// with nothing near and 「出さない」). This, not the
+        /// remaining total, is the 0件 state for the Dynamic
+        /// Island settings below.
+        var hasNoDisplayContent: Bool { displayTasks.isEmpty }
+
+        /// The custom zero settings are in effect for the
+        /// compact/minimal Dynamic Island. The Lock Screen and
+        /// expanded island never use them.
+        var usesZeroDynamicIslandSettings: Bool {
+            hasNoDisplayContent
+                && zeroDynamicIslandSettings?.mode == .custom
+        }
+
+        var effectiveLeadingItems: RemainingDynamicIslandLeadingItems {
+            usesZeroDynamicIslandSettings
+                ? (zeroDynamicIslandSettings?.leadingItems ?? leadingItems)
+                : leadingItems
+        }
+
+        var effectiveRightDisplay: LiveActivityRightDisplay {
+            usesZeroDynamicIslandSettings
+                ? (zeroDynamicIslandSettings?.rightDisplay ?? rightDisplay)
+                : rightDisplay
+        }
+
+        var effectiveCountPattern: RemainingCountDisplay {
+            guard usesZeroDynamicIslandSettings,
+                  let pattern = zeroDynamicIslandSettings?.countDisplay,
+                  pattern != .none, pattern != .time
+            else { return countPattern }
+            return pattern
+        }
+
+        var effectiveNameCharacterLimit: Int {
+            usesZeroDynamicIslandSettings
+                ? min(max(zeroDynamicIslandSettings?
+                    .nameCharacterLimit ?? nameCharacterLimit, 1), 10)
+                : nameCharacterLimit
+        }
+
+        var effectiveFixedTextForIsland: String {
+            guard usesZeroDynamicIslandSettings else {
+                return effectiveFixedText
+            }
+            let text = zeroDynamicIslandSettings?.fixedText ?? ""
+            return text.trimmingCharacters(
+                in: .whitespacesAndNewlines).isEmpty ? "未完" : text
+        }
+
+        var effectiveRightFixedText: String? {
+            usesZeroDynamicIslandSettings
+                ? zeroDynamicIslandSettings?.rightFixedText
+                : rightFixedText
+        }
 
         var rightDisplay: LiveActivityRightDisplay {
             if let rightDisplay = LiveActivityRightDisplay(
@@ -644,7 +760,9 @@ actor RemainingLiveActivityManager {
             formatDoneCount: formatDoneCount
                 ?? PhoneWidgetStore.todayFormatCounts()?.done,
             formatTargetCount: formatTargetCount
-                ?? PhoneWidgetStore.todayFormatCounts()?.target
+                ?? PhoneWidgetStore.todayFormatCounts()?.target,
+            zeroDynamicIslandSettings:
+                settings.remainingZeroDynamicIsland
         )
         let relevanceScore = LiveActivityDynamicIslandPriority
             .remainingScore(mode: settings.dynamicIslandPriorityMode)
@@ -761,9 +879,7 @@ struct RemainingTaskLiveActivityIntent: LiveActivityIntent {
                 nearCount: selection.nearCount,
                 selectionMode: selection.mode,
                 nextTask: selection.nextTask,
-                enabled: PomodoroStore.loadSettings()
-                    .showsRemainingLiveActivity(
-                        remainingCount: selection.poolCount),
+                enabled: selection.showsLiveActivity,
                 staleDate: staleDate
             )
         }

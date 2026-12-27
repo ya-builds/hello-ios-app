@@ -935,95 +935,22 @@ enum BackgroundWatchPublisher {
                   includeOptional || !item.isOptionalSite else { return false }
             return !todayOnly || inScope(item)
         }
-        let remainingSites = sitePool.filter {
-            !$0.isDoneToday && !$0.isSkippedToday
-                && linkStore.isShownInAll(tags: $0.tagNames)
-        }
-        let sortMode = AppSettings.string(.sortMode, defaults: defaults)
-        let sortedSites: [LinkItem]
-        switch sortMode {
-        case "recent":
-            sortedSites = remainingSites.sorted {
-                if $0.isPinned != $1.isPinned { return $0.isPinned && !$1.isPinned }
-                return ($0.lastOpenedAt ?? .distantPast) > ($1.lastOpenedAt ?? .distantPast)
-            }
-        case "oldestChecked":
-            sortedSites = remainingSites.sorted {
-                if $0.isPinned != $1.isPinned { return $0.isPinned && !$1.isPinned }
-                return ($0.lastCheckedAt ?? .distantPast) < ($1.lastCheckedAt ?? .distantPast)
-            }
-        case "name":
-            sortedSites = remainingSites.sorted {
-                if $0.isPinned != $1.isPinned { return $0.isPinned && !$1.isPinned }
-                return $0.title.localizedStandardCompare($1.title) == .orderedAscending
-            }
-        case "added":
-            sortedSites = remainingSites.sorted {
-                if $0.isPinned != $1.isPinned { return $0.isPinned && !$1.isPinned }
-                return ($0.createdAt ?? .distantPast) > ($1.createdAt ?? .distantPast)
-            }
-        default:
-            let order = Dictionary(uniqueKeysWithValues:
-                linkStore.sortedItems.enumerated().map { ($1.id, $0) })
-            sortedSites = remainingSites.sorted {
-                (order[$0.id] ?? 0) < (order[$1.id] ?? 0)
-            }
-        }
         let taskPool = taskStore.visibleCards().filter { card in
             (!todayOnly
              || badgeTags.includes(tag: card.effective.tag))
                 && linkStore.isShownInAll(
                     tags: [card.effective.tag])
         }
-        let boundary = DayBoundary(minutes: taskStore.dayBoundaryMinutes)
-        let logicalToday = boundary.logicalDate(for: Date())
-        let taskCandidates = taskPool.filter(\.isPending).map { card in
-            WatchEntryOrderingCandidate(
-                entry: WatchEntry(
-                    id: "task-\(card.id.uuidString)",
-                    kind: "task",
-                    title: card.effective.text,
-                    memo: card.effective.memo,
-                    tag: card.effective.tag,
-                    startedAt: card.occurrence.startedAt,
-                    estimateMinutes: card.effective.estimateMinutes,
-                    startTimeText: card.effective.hasStartTime
-                        ? card.effective.timeText : nil),
-                scheduledStartAt: card.effective.scheduledStartDate(
-                    effectiveDay: card.occurrence.effectiveDay,
-                    boundary: boundary),
-                deadlineAt: card.effective.deadlineDate(
-                    effectiveDay: card.occurrence.effectiveDay,
-                    boundary: boundary),
-                isCandidate: card.occurrence.startedAt == nil)
-        }
-        let siteCandidates = sortedSites.map { item in
-            WatchEntryOrderingCandidate(
-                entry: WatchEntry(
-                    id: "site-\(item.id.uuidString)",
-                    kind: "site",
-                    title: item.title,
-                    memo: item.memo ?? "",
-                    tag: item.tagNames.first ?? "",
-                    startedAt: item.isStartedToday ? item.startedAt : nil,
-                    estimateMinutes: item.estimateMinutes,
-                    startTimeText: item.startTimeText),
-                scheduledStartAt: item.scheduledStart(
-                    on: logicalToday, boundary: boundary),
-                deadlineAt: nil,
-                isCandidate: !item.isStartedToday && item.hasStartTime)
-        }
-        let candidates = taskCandidates + siteCandidates
-        let entries: [WatchEntry]
-        if sortMode == "near" {
-            let settings = PomodoroStore.loadSettings()
-            entries = WatchEntryOrdering.nearOrdered(
-                candidates,
-                rangeMinutes: settings.remainingNearMinutes,
-                priority: settings.remainingNearPriority)
-        } else {
-            entries = candidates.map(\.entry)
-        }
+        let sortMode = AppSettings.string(.sortMode, defaults: defaults)
+        let entries = WatchEntryBuilder.entries(
+            sitePool: sitePool,
+            taskPool: taskPool,
+            sortMode: sortMode,
+            linkStore: linkStore,
+            dayBoundaryMinutes: taskStore.dayBoundaryMinutes)
+        let logicalToday = DayBoundary(
+            minutes: taskStore.dayBoundaryMinutes)
+            .logicalDate(for: Date())
         let dayRecords = CoreDatabase.loadDayRecords()
         let record = dayRecords[
             DayRecordRefresher.dayKey(forLogicalDay: logicalToday)]

@@ -148,6 +148,105 @@ final class WatchSyncManager: NSObject, ObservableObject {
     }
 }
 
+
+/// The one Watch candidate assembly, shared by the foreground
+/// snapshot (ContentView) and the background publisher
+/// (BackgroundActions): remaining sites in the current sort
+/// mode, then tasks, then sites; 直近順 mixes tasks and sites
+/// through the shared near rule. Callers still choose the
+/// pools (today's targets versus everything, optional sites),
+/// because the foreground and background reach those pools
+/// differently; everything from the pools onward is this one
+/// path, so the Watch order cannot drift between them.
+@MainActor
+enum WatchEntryBuilder {
+    static func entries(
+        sitePool: [LinkItem],
+        taskPool: [TaskCardData],
+        sortMode: String,
+        linkStore: LinkStore,
+        dayBoundaryMinutes: Int
+    ) -> [WatchEntry] {
+        let remainingSites = sitePool.filter {
+            !$0.isDoneToday && !$0.isSkippedToday
+                && linkStore.isShownInAll(tags: $0.tagNames)
+        }
+        let sortedSites: [LinkItem]
+        switch sortMode {
+        case "recent":
+            sortedSites = remainingSites.sorted {
+                if $0.isPinned != $1.isPinned { return $0.isPinned && !$1.isPinned }
+                return ($0.lastOpenedAt ?? .distantPast) > ($1.lastOpenedAt ?? .distantPast)
+            }
+        case "oldestChecked":
+            sortedSites = remainingSites.sorted {
+                if $0.isPinned != $1.isPinned { return $0.isPinned && !$1.isPinned }
+                return ($0.lastCheckedAt ?? .distantPast) < ($1.lastCheckedAt ?? .distantPast)
+            }
+        case "name":
+            sortedSites = remainingSites.sorted {
+                if $0.isPinned != $1.isPinned { return $0.isPinned && !$1.isPinned }
+                return $0.title.localizedStandardCompare($1.title) == .orderedAscending
+            }
+        case "added":
+            sortedSites = remainingSites.sorted {
+                if $0.isPinned != $1.isPinned { return $0.isPinned && !$1.isPinned }
+                return ($0.createdAt ?? .distantPast) > ($1.createdAt ?? .distantPast)
+            }
+        default:
+            let order = Dictionary(uniqueKeysWithValues: linkStore.sortedItems.enumerated().map { ($1.id, $0) })
+            sortedSites = remainingSites.sorted { (order[$0.id] ?? 0) < (order[$1.id] ?? 0) }
+        }
+        let boundary = DayBoundary(minutes: dayBoundaryMinutes)
+        let logicalToday = boundary.logicalDate(for: Date())
+        let taskCandidates = taskPool.filter(\.isPending).map { card in
+            WatchEntryOrderingCandidate(
+                entry: WatchEntry(
+                    id: "task-\(card.id.uuidString)",
+                    kind: "task",
+                    title: card.effective.text,
+                    memo: card.effective.memo,
+                    tag: card.effective.tag,
+                    startedAt: card.occurrence.startedAt,
+                    estimateMinutes: card.effective.estimateMinutes,
+                    startTimeText: card.effective.hasStartTime
+                        ? card.effective.timeText : nil),
+                scheduledStartAt: card.effective.scheduledStartDate(
+                    effectiveDay: card.occurrence.effectiveDay,
+                    boundary: boundary),
+                deadlineAt: card.effective.deadlineDate(
+                    effectiveDay: card.occurrence.effectiveDay,
+                    boundary: boundary),
+                isCandidate: card.occurrence.startedAt == nil)
+        }
+        let siteCandidates = sortedSites.map { item in
+            WatchEntryOrderingCandidate(
+                entry: WatchEntry(
+                    id: "site-\(item.id.uuidString)",
+                    kind: "site",
+                    title: item.title,
+                    memo: item.memo ?? "",
+                    tag: item.tagNames.first ?? "",
+                    startedAt: item.isStartedToday ? item.startedAt : nil,
+                    estimateMinutes: item.estimateMinutes,
+                    startTimeText: item.startTimeText),
+                scheduledStartAt: item.scheduledStart(
+                    on: logicalToday, boundary: boundary),
+                deadlineAt: nil,
+                isCandidate: !item.isStartedToday && item.hasStartTime)
+        }
+        let candidates = taskCandidates + siteCandidates
+        if sortMode == "near" {
+            let settings = PomodoroStore.loadSettings()
+            return WatchEntryOrdering.nearOrdered(
+                candidates,
+                rangeMinutes: settings.remainingNearMinutes,
+                priority: settings.remainingNearPriority)
+        }
+        return candidates.map(\.entry)
+    }
+}
+
 extension WatchSyncManager: WCSessionDelegate {
     nonisolated func session(_ session: WCSession,
                              activationDidCompleteWith activationState: WCSessionActivationState,

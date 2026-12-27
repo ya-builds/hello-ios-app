@@ -490,34 +490,16 @@ actor StartedEntryLiveActivityManager {
     }
 
     /// Shared denominator from the widget snapshot, for the
-    /// extension-side fallbacks that have no store access.
+    /// extension-side fallbacks that have no store access. Uses
+    /// the same snapshot evaluation as the remaining selection,
+    /// so pending actions and the 「すべてに含める」 tag
+    /// exclusion cannot drift between the two denominators.
     private static func snapshotDenominator() -> Int? {
         let now = Date()
         guard let snapshot = PhoneWidgetStore.loadSnapshot(),
               let day = snapshot.day(for: now) else { return nil }
-        let pending = PhoneWidgetStore.loadPendingActions()
-        let pendingStartIDs = Set(pending
-            .filter { $0.action == "start" }.map(\.entryID))
-        let pausedIDs = Set(pending
-            .filter { $0.action == "pause" }.map(\.entryID))
-        var count = 0
-        for entry in day.entries {
-            let acted = PhoneWidgetStore.isActed(
-                entryID: entry.id, logicalDay: day.logicalDay)
-                && !pausedIDs.contains(entry.id)
-            if acted { continue }
-            let started = !pausedIDs.contains(entry.id)
-                && (pendingStartIDs.contains(entry.id)
-                    || entry.startedAt != nil
-                    || PhoneWidgetStore.startedAt(
-                        entryID: entry.id,
-                        logicalDay: day.logicalDay) != nil)
-            if entry.kind == "task" || started
-                || entry.scheduledStartAt != nil {
-                count += 1
-            }
-        }
-        return count
+        return RemainingLiveActivitySelection
+            .evaluateSnapshot(day: day, now: now).denominator
     }
 
     /// Returns whether an activity was created, updated or ended.

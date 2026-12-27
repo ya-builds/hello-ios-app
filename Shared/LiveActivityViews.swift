@@ -1429,7 +1429,7 @@ extension RemainingLiveActivityAttributes.ContentState {
     }
 
     var compactCountText: String {
-        switch countPattern {
+        switch effectiveCountPattern {
         case .nearAndTotal:
             return isNearMode
                 ? "\(nearCount ?? 0)/\(remainingCount)件"
@@ -1455,7 +1455,7 @@ extension RemainingLiveActivityAttributes.ContentState {
         let showsContent = appLockDisplay == .show
         return LiveActivityFixedTextValues(
             taskName: first == nil ? "" : dynamicIslandName(
-                compactLeadingTitle, limit: nameCharacterLimit),
+                compactLeadingTitle, limit: effectiveNameCharacterLimit),
             count: compactCountText,
             time: showsContent
                 ? LiveActivityFixedTextFormat.clockText(
@@ -1476,7 +1476,7 @@ extension RemainingLiveActivityAttributes.ContentState {
                     appLockDisplay == .countOnly
                         ? "タスク"
                         : ((showsTaskNames ?? true) ? title : "タスク2"),
-                    limit: nameCharacterLimit)
+                    limit: effectiveNameCharacterLimit)
             } ?? "",
             nextStartTime: showsContent
                 ? LiveActivityFixedTextFormat.clockText(nextTaskStartAt)
@@ -2115,7 +2115,7 @@ struct RemainingDynamicIslandPieces {
     /// hidden falls back to the paw, unless the icon already
     /// shows it.
     private var compactCharacter: AnyView? {
-        guard state.leadingItems.contains(.character)
+        guard state.effectiveLeadingItems.contains(.character)
         else { return nil }
         if state.showsCharacter {
             return AnyView(WidgetCharacterFace(
@@ -2124,7 +2124,7 @@ struct RemainingDynamicIslandPieces {
                 size: 24,
                 accent: Color(hex: state.accentHex)))
         }
-        guard !state.leadingItems.contains(.icon) else { return nil }
+        guard !state.effectiveLeadingItems.contains(.icon) else { return nil }
         return AnyView(Image(systemName: "pawprint.fill")
             .font(.subheadline.weight(.bold))
             .foregroundStyle(itemColor))
@@ -2134,34 +2134,34 @@ struct RemainingDynamicIslandPieces {
     /// must not wrap that empty side in a link, or the island
     /// keeps a blank region for it.
     var compactLeadingIsEmpty: Bool {
-        state.leadingItems.isEmpty
+        state.effectiveLeadingItems.isEmpty
     }
 
     @ViewBuilder
     var compactLeading: some View {
         // Combinable left-side items, shown in icon, character,
         // task-name order. All off is the なし state.
-        if state.leadingItems.isEmpty {
+        if state.effectiveLeadingItems.isEmpty {
             EmptyView()
         } else {
             DynamicIslandCompactLeading(
-                iconSystemName: state.leadingItems.contains(.icon)
+                iconSystemName: state.effectiveLeadingItems.contains(.icon)
                     ? (state.appLockDisplay == .hide
                        ? "lock.fill" : "pawprint.fill")
                     : nil,
                 iconColor: state.appLockDisplay == .hide
                     ? Color(hex: state.accentHex) : itemColor,
                 character: compactCharacter,
-                name: state.leadingItems.contains(.name)
+                name: state.effectiveLeadingItems.contains(.name)
                     ? dynamicIslandName(
                         state.compactLeadingTitle,
-                        limit: state.nameCharacterLimit)
+                        limit: state.effectiveNameCharacterLimit)
                     : nil,
                 nameColor: overdueColor ?? .white,
-                fixedTextView: state.leadingItems.contains(.fixedText)
+                fixedTextView: state.effectiveLeadingItems.contains(.fixedText)
                     && state.appLockDisplay != .hide
                     ? AnyView(fixedTextView(
-                        template: state.effectiveFixedText))
+                        template: state.effectiveFixedTextForIsland))
                     : nil)
             .accessibilityLabel(state.remainingCount == 0
                                 ? "タスクはおしまい"
@@ -2182,7 +2182,7 @@ struct RemainingDynamicIslandPieces {
 
     @ViewBuilder
     var compactTrailing: some View {
-        switch state.rightDisplay {
+        switch state.effectiveRightDisplay {
         case .none:
             EmptyView()
         case .time:
@@ -2211,7 +2211,7 @@ struct RemainingDynamicIslandPieces {
             if state.appLockDisplay == .hide {
                 Image(systemName: "lock.fill")
                     .font(.subheadline.weight(.bold))
-            } else if let template = state.rightFixedText,
+            } else if let template = state.effectiveRightFixedText,
                       !template.isEmpty {
                 fixedTextView(template: template)
             } else {
@@ -2226,7 +2226,40 @@ struct RemainingDynamicIslandPieces {
             Image(systemName: "lock.fill")
                 .font(.subheadline.weight(.bold))
                 .foregroundStyle(Color(hex: state.accentHex))
-        } else if state.leadingItems.contains(.icon) {
+        } else if state.usesZeroDynamicIslandSettings {
+            // 0件のとき個別設定: the minimal shape follows the
+            // same items, so キャラクターだけ shows the
+            // character and 空白 (left all off, right なし)
+            // shows nothing instead of the old "0".
+            if let character = compactCharacter {
+                character
+            } else if state.effectiveLeadingItems.contains(.icon) {
+                Image(systemName: "pawprint.fill")
+                    .font(.subheadline.weight(.bold))
+                    .foregroundStyle(itemColor)
+            } else if state.effectiveRightDisplay == .count {
+                Text(state.compactCountText)
+                    .font(.subheadline.monospacedDigit().weight(.bold))
+                    .foregroundStyle(itemColor)
+                    .lineLimit(1)
+            } else if state.effectiveRightDisplay == .fixedText,
+                      let template = state.effectiveRightFixedText,
+                      !template.isEmpty {
+                fixedTextView(template: template)
+            } else if state.effectiveLeadingItems.contains(.name) {
+                Text(dynamicIslandName(
+                    state.compactLeadingTitle,
+                    limit: state.effectiveNameCharacterLimit))
+                    .font(.subheadline.weight(.bold))
+                    .foregroundStyle(overdueColor ?? .white)
+                    .lineLimit(1)
+            } else if state.effectiveLeadingItems.contains(.fixedText) {
+                fixedTextView(
+                    template: state.effectiveFixedTextForIsland)
+            } else {
+                EmptyView()
+            }
+        } else if state.effectiveLeadingItems.contains(.icon) {
             Image(systemName: "pawprint.fill")
                 .font(.subheadline.weight(.bold))
                 .foregroundStyle(itemColor)

@@ -158,6 +158,39 @@ enum LiveActivityRightDisplay: String, Codable, Equatable, CaseIterable {
     case none
 }
 
+/// Whether the compact Dynamic Island uses the normal
+/// remaining-task display settings when the list has nothing
+/// to show, or its own set of the same items. This only
+/// changes the small Dynamic Island look at zero; whether the
+/// activity itself stays is
+/// `remainingLiveActivityKeepWhenZeroEnabled`, and the Lock
+/// Screen and widget are unaffected.
+enum RemainingZeroDynamicIslandMode: String, Codable, Equatable, CaseIterable {
+    case followNormal
+    case custom
+}
+
+/// The 0件のとき Dynamic Island settings: the same items as
+/// the normal remaining-task Dynamic Island settings, kept
+/// as one value so settings, backup, reset and Live Activity
+/// content cannot drop individual fields. Defaults match the
+/// normal defaults; switching to 個別に設定する in settings
+/// first copies the current normal values (see
+/// `hasBeenCustomized`).
+struct RemainingZeroDynamicIslandSettings: Codable, Equatable, Hashable {
+    var mode: RemainingZeroDynamicIslandMode = .followNormal
+    var leadingItems: RemainingDynamicIslandLeadingItems = .default
+    var nameCharacterLimit: Int = 6
+    var rightDisplay: LiveActivityRightDisplay = .count
+    var countDisplay: RemainingCountDisplay = .nearAndTotal
+    var fixedText: String = "未完"
+    var rightFixedText: String = ""
+    /// True once the user has opened the custom values, so
+    /// switching back and forth does not overwrite them with
+    /// the normal values again.
+    var hasBeenCustomized: Bool = false
+}
+
 /// Values available to the fixed-text format on both sides of
 /// the compact Dynamic Island, for remaining and started
 /// entries alike. Missing values are empty strings.
@@ -496,7 +529,11 @@ struct PomodoroSettings: Codable, Equatable {
     var startedEntryLiveActivityEnabled: Bool = true
     /// Show all incomplete tasks on the Lock Screen.
     var remainingLiveActivityEnabled: Bool = true
-    /// Keep the incomplete-task activity visible even at zero.
+    /// Keep the incomplete-task activity visible even when
+    /// there is nothing to show in its list. This is the
+    /// Dynamic Island / Live Activity visibility switch; what
+    /// the list contains in near mode is the separate
+    /// `remainingNearFallbackToFirst` below.
     var remainingLiveActivityKeepWhenZeroEnabled: Bool = false
     /// Legacy combined compact Dynamic Island choice, kept only
     /// so older settings/backups migrate to the split left/right
@@ -532,8 +569,12 @@ struct PomodoroSettings: Codable, Equatable {
     /// always count).
     var remainingNearMinutes: Int = 120
     var remainingNearPriority: RemainingNearPriority = .startTime
-    /// In near mode with nothing near, show the top task anyway.
-    /// Defaults to showing no task (counts only).
+    /// In near mode with nothing near, show the top task anyway
+    /// (「直近がないとき：上から1件を出す」). Defaults to
+    /// showing no task in the list (「出さない」). This only
+    /// decides the list contents, not whether the activity
+    /// itself stays: that is
+    /// `remainingLiveActivityKeepWhenZeroEnabled`.
     var remainingNearFallbackToFirst: Bool = false
     /// Count pattern for the compact Dynamic Island (なし /
     /// 2/3件 / 残2件 / 残2 / 2). Defaults to the near/total form.
@@ -573,6 +614,12 @@ struct PomodoroSettings: Codable, Equatable {
     /// Right-side fixed text for remaining tasks. Empty by
     /// default; empty shows nothing on the right.
     var remainingRightFixedText: String = ""
+    /// 0件のとき Dynamic Island display. Defaults to following
+    /// the normal settings above; absent in older
+    /// settings/backups, where it also follows the normal
+    /// settings. No conversion from existing settings.
+    var remainingZeroDynamicIsland:
+        RemainingZeroDynamicIslandSettings = .init()
     /// Started-entry counterparts of the remaining-task display
     /// settings above, so both kinds share one settings screen
     /// with separate values. Defaults reproduce the started-entry
@@ -646,6 +693,8 @@ struct PomodoroSettings: Codable, Equatable {
         remainingWidgetShowsTime: Bool = false,
         remainingFixedText: String = "未完",
         remainingRightFixedText: String = "",
+        remainingZeroDynamicIsland:
+            RemainingZeroDynamicIslandSettings = .init(),
         startedLeadingItems: RemainingDynamicIslandLeadingItems =
             [.character],
         startedRightDisplay: LiveActivityRightDisplay = .time,
@@ -702,6 +751,7 @@ struct PomodoroSettings: Codable, Equatable {
         self.remainingWidgetShowsTime = remainingWidgetShowsTime
         self.remainingFixedText = remainingFixedText
         self.remainingRightFixedText = remainingRightFixedText
+        self.remainingZeroDynamicIsland = remainingZeroDynamicIsland
         self.startedLeadingItems = startedLeadingItems
         self.startedRightDisplay = startedRightDisplay
         self.startedOverdueColor = startedOverdueColor
@@ -761,6 +811,7 @@ struct PomodoroSettings: Codable, Equatable {
         case remainingWidgetShowsTime
         case remainingFixedText
         case remainingRightFixedText
+        case remainingZeroDynamicIsland
         case startedLeadingItems
         case startedRightDisplay
         case startedOverdueColor
@@ -959,6 +1010,15 @@ struct PomodoroSettings: Codable, Equatable {
         remainingRightFixedText = try container.decodeIfPresent(
             String.self, forKey: .remainingRightFixedText
         ) ?? ""
+        // Absent in older settings/backups: follow the normal
+        // Dynamic Island settings at zero. Decoded tolerantly
+        // so an unknown future mode falls back to following
+        // the normal settings instead of failing the decode.
+        remainingZeroDynamicIsland =
+            ((try? container.decodeIfPresent(
+                RemainingZeroDynamicIslandSettings.self,
+                forKey: .remainingZeroDynamicIsland
+            )) ?? nil) ?? .init()
         // Started-entry display settings. Absent in older
         // settings/backups: derive the left/right sides from the
         // old combined choice so the look does not change, and
@@ -1166,6 +1226,10 @@ struct PomodoroSettings: Codable, Equatable {
             forKey: .remainingRightFixedText
         )
         try container.encode(
+            remainingZeroDynamicIsland,
+            forKey: .remainingZeroDynamicIsland
+        )
+        try container.encode(
             startedLeadingItems.rawNames,
             forKey: .startedLeadingItems
         )
@@ -1230,13 +1294,14 @@ struct PomodoroSettings: Codable, Equatable {
         allLiveActivitiesEnabled && remainingLiveActivityEnabled
     }
 
-    /// Whether the incomplete-task activity should be shown for this
-    /// count, honouring the master and keep-at-zero switches.
-    func showsRemainingLiveActivity(remainingCount: Int) -> Bool {
-        effectiveRemainingLiveActivityEnabled
-            && (remainingCount > 0
-                || remainingLiveActivityKeepWhenZeroEnabled)
-    }
+    // Whether the incomplete-task activity shows is decided in
+    // one place: `RemainingLiveActivitySelection.showsLiveActivity`,
+    // which combines the master/per-kind switches above with
+    // whether the list has anything to show and
+    // `remainingLiveActivityKeepWhenZeroEnabled`. Callers must
+    // not re-derive it from the pool count: in near mode with
+    // nothing near and 「出さない」, the pool can be non-empty
+    // while the list is empty.
 
     /// Approximate legacy combined choice for older versions
     /// reading a newer backup.
@@ -1356,6 +1421,42 @@ struct PomodoroSettings: Codable, Equatable {
         }
     }
 
+    /// The 0件のとき Dynamic Island items as the same common
+    /// value the shared settings rows edit, so the normal and
+    /// zero rows are one component with separate values. Only
+    /// the Dynamic Island items are read/written; the Lock
+    /// Screen and widget items ride along from the normal
+    /// remaining settings and are ignored on write.
+    var remainingZeroDisplaySettings: LiveActivityKindDisplaySettings {
+        get {
+            var value = remainingDisplaySettings
+            value.leadingItems = remainingZeroDynamicIsland.leadingItems
+            value.rightDisplay = remainingZeroDynamicIsland.rightDisplay
+            value.countDisplay = remainingZeroDynamicIsland.countDisplay
+            value.nameCharacterLimit =
+                remainingZeroDynamicIsland.nameCharacterLimit
+            value.fixedText = remainingZeroDynamicIsland.fixedText
+            value.rightFixedText =
+                remainingZeroDynamicIsland.rightFixedText
+            return value
+        }
+        set {
+            remainingZeroDynamicIsland.leadingItems = newValue.leadingItems
+            remainingZeroDynamicIsland.rightDisplay = newValue.rightDisplay
+            if newValue.countDisplay != .none
+                && newValue.countDisplay != .time {
+                remainingZeroDynamicIsland.countDisplay =
+                    newValue.countDisplay
+            }
+            remainingZeroDynamicIsland.nameCharacterLimit =
+                newValue.nameCharacterLimit
+            remainingZeroDynamicIsland.fixedText = newValue.fixedText
+            remainingZeroDynamicIsland.rightFixedText =
+                newValue.rightFixedText
+            remainingZeroDynamicIsland.hasBeenCustomized = true
+        }
+    }
+
     var normalized: PomodoroSettings {
         // Both sides of the compact Dynamic Island may be empty
         // (Lock Screen only); keep restored values as they are.
@@ -1380,6 +1481,16 @@ struct PomodoroSettings: Codable, Equatable {
         remainingContent.insert(.name)
         var startedContent = startedDisplayContent
         startedContent.insert(.name)
+        var zeroIsland = remainingZeroDynamicIsland
+        zeroIsland.nameCharacterLimit =
+            min(max(zeroIsland.nameCharacterLimit, 1), 10)
+        zeroIsland.countDisplay = sanitizedPattern(
+            zeroIsland.countDisplay)
+        if zeroIsland.fixedText
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .isEmpty {
+            zeroIsland.fixedText = "未完"
+        }
         return PomodoroSettings(
             focusMinutes: min(max(focusMinutes, 1), 240),
             breakMinutes: min(max(breakMinutes, 1), 120),
@@ -1425,6 +1536,7 @@ struct PomodoroSettings: Codable, Equatable {
                 .trimmingCharacters(in: .whitespacesAndNewlines)
                 .isEmpty ? "未完" : remainingFixedText,
             remainingRightFixedText: remainingRightFixedText,
+            remainingZeroDynamicIsland: zeroIsland,
             startedLeadingItems: startedLeadingItems,
             startedRightDisplay: startedRightDisplay,
             startedOverdueColor: startedOverdueColor,

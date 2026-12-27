@@ -5238,90 +5238,16 @@ struct ContentView: View {
                 item.isArchived != true && (watchIncludeOptional || !item.isOptionalSite)
             }
         }
-        let remainingSites = sitePool.filter {
-            !$0.isDoneToday && !$0.isSkippedToday
-                && store.isShownInAll(tags: $0.tagNames)
-        }
-        let sortedSites: [LinkItem]
-        switch sortModeRaw {
-        case "recent":
-            sortedSites = remainingSites.sorted {
-                if $0.isPinned != $1.isPinned { return $0.isPinned && !$1.isPinned }
-                return ($0.lastOpenedAt ?? .distantPast) > ($1.lastOpenedAt ?? .distantPast)
-            }
-        case "oldestChecked":
-            sortedSites = remainingSites.sorted {
-                if $0.isPinned != $1.isPinned { return $0.isPinned && !$1.isPinned }
-                return ($0.lastCheckedAt ?? .distantPast) < ($1.lastCheckedAt ?? .distantPast)
-            }
-        case "name":
-            sortedSites = remainingSites.sorted {
-                if $0.isPinned != $1.isPinned { return $0.isPinned && !$1.isPinned }
-                return $0.title.localizedStandardCompare($1.title) == .orderedAscending
-            }
-        case "added":
-            sortedSites = remainingSites.sorted {
-                if $0.isPinned != $1.isPinned { return $0.isPinned && !$1.isPinned }
-                return ($0.createdAt ?? .distantPast) > ($1.createdAt ?? .distantPast)
-            }
-        default:
-            let order = Dictionary(uniqueKeysWithValues: store.sortedItems.enumerated().map { ($1.id, $0) })
-            sortedSites = remainingSites.sorted { (order[$0.id] ?? 0) < (order[$1.id] ?? 0) }
-        }
         let taskPool = (todayOnly ? badgeTargetTaskCards
             : taskStore.visibleCards()).filter {
                 store.isShownInAll(tags: [$0.effective.tag])
             }
-        let boundary = DayBoundary(
-            minutes: taskStore.dayBoundaryMinutes)
-        let logicalToday = boundary.logicalDate(for: Date())
-        let taskCandidates = taskPool.filter(\.isPending).map { card in
-            WatchEntryOrderingCandidate(
-                entry: WatchEntry(
-                    id: "task-\(card.id.uuidString)",
-                    kind: "task",
-                    title: card.effective.text,
-                    memo: card.effective.memo,
-                    tag: card.effective.tag,
-                    startedAt: card.occurrence.startedAt,
-                    estimateMinutes: card.effective.estimateMinutes,
-                    startTimeText: card.effective.hasStartTime
-                        ? card.effective.timeText : nil),
-                scheduledStartAt: card.effective.scheduledStartDate(
-                    effectiveDay: card.occurrence.effectiveDay,
-                    boundary: boundary),
-                deadlineAt: card.effective.deadlineDate(
-                    effectiveDay: card.occurrence.effectiveDay,
-                    boundary: boundary),
-                isCandidate: card.occurrence.startedAt == nil)
-        }
-        let siteCandidates = sortedSites.map { item in
-            WatchEntryOrderingCandidate(
-                entry: WatchEntry(
-                    id: "site-\(item.id.uuidString)",
-                    kind: "site",
-                    title: item.title,
-                    memo: item.memo ?? "",
-                    tag: item.tagNames.first ?? "",
-                    startedAt: item.isStartedToday ? item.startedAt : nil,
-                    estimateMinutes: item.estimateMinutes,
-                    startTimeText: item.startTimeText),
-                scheduledStartAt: item.scheduledStart(
-                    on: logicalToday, boundary: boundary),
-                deadlineAt: nil,
-                isCandidate: !item.isStartedToday && item.hasStartTime)
-        }
-        let candidates = taskCandidates + siteCandidates
-        let entries: [WatchEntry]
-        if sortModeRaw == "near" {
-            let settings = PomodoroStore.loadSettings()
-            entries = WatchEntryOrdering.nearOrdered(
-                candidates,
-                rangeMinutes: settings.remainingNearMinutes,
-                priority: settings.remainingNearPriority)
-        } else {
-            entries = candidates.map(\.entry)
-        }
+        let entries = WatchEntryBuilder.entries(
+            sitePool: sitePool,
+            taskPool: taskPool,
+            sortMode: sortModeRaw,
+            linkStore: store,
+            dayBoundaryMinutes: taskStore.dayBoundaryMinutes)
         return WatchSnapshot(generatedAt: Date(),
                              scope: todayOnly ? "today" : "all",
                              includeOptional: watchIncludeOptional,
@@ -6462,7 +6388,7 @@ struct ContentView: View {
             nextTask: remaining.nextTask,
             formatDoneCount: remaining.formatDoneCount,
             formatTargetCount: remaining.formatTargetCount,
-            enabled: PomodoroStore.loadSettings().showsRemainingLiveActivity(remainingCount: remaining.poolCount),
+            enabled: remaining.showsLiveActivity,
             // Stale at the next logical day, or sooner when a
             // task enters the near range / passes its start or
             // deadline; the next existing sync recomputes.
@@ -13498,6 +13424,7 @@ extension URL: @retroactive Identifiable { public var id: String { absoluteStrin
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("7.56", ["直近がないときのDynamic Island表示を直し、0件のときの表示を設定できるようにしました。"]),
         ("7.55", ["休みの日を選んだカレンダーへ登録できるようにしました。"]),
         ("7.54", ["保存ページが目録だけ残る問題の診断と、保存成功の確認を見直しました。"]),
         ("7.53", ["ウィジェットの日替わり表示と操作を見直し、小物・マフラーと文字サイズ・色の設定を見本とそろえました。"]),

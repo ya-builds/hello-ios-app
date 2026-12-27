@@ -351,9 +351,7 @@ private func syncRemainingLiveActivity(now: Date) async {
             nearCount: selection.nearCount,
             selectionMode: selection.mode,
             nextTask: selection.nextTask,
-            enabled: PomodoroStore.loadSettings()
-                .showsRemainingLiveActivity(
-                    remainingCount: selection.poolCount),
+            enabled: selection.showsLiveActivity,
             staleDate: staleDate
         )
     }

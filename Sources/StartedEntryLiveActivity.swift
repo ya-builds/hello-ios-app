@@ -109,7 +109,7 @@ enum StartedEntryLiveActivityActionHandler {
             nextTask: remaining.nextTask,
             formatDoneCount: remaining.formatDoneCount,
             formatTargetCount: remaining.formatTargetCount,
-            enabled: settings.showsRemainingLiveActivity(remainingCount: remaining.poolCount),
+            enabled: remaining.showsLiveActivity,
             // Stale at the next logical day, or sooner when a
             // task enters the near range / passes its start or
             // deadline. Nothing polls; the next existing sync
@@ -127,12 +127,14 @@ enum StartedEntryLiveActivityActionHandler {
     /// time, in list order (tasks, then sites). The denominator
     /// (`count`) also includes started entries, so starting one
     /// does not change it and completing one reduces it.
-    /// `poolCount` decides whether the remaining activity shows.
+    /// Whether the remaining activity shows is the selection's
+    /// single judgement (`showsLiveActivity`), not the pool size.
     static func remainingSummary(
         linkStore: LinkStore,
         taskStore: TaskStore,
         now: Date = Date()
-    ) -> (count: Int, poolCount: Int, nextTitle: String,
+    ) -> (count: Int, poolCount: Int, showsLiveActivity: Bool,
+          nextTitle: String,
           nextTitles: [String],
           nextTasks: [RemainingLiveActivityTask], nextTag: String,
           nearCount: Int?, mode: RemainingTaskSelectionMode,
@@ -187,10 +189,29 @@ enum StartedEntryLiveActivityActionHandler {
                 && !item.isDoneToday && !item.isSkippedToday
                 && linkStore.isShownInAll(tags: item.tagNames)
         }
-        // Every incomplete task (started ones included) plus
-        // start-timed waiting sites plus started sites.
-        let denominator = cards.count + waitingSites.count
-            + startedSites.count
+        // Shared denominator rule (see `RemainingPoolRule`):
+        // every incomplete task (started ones included) plus
+        // start-timed waiting sites plus started sites. The
+        // waiting/started site lists above are already filtered
+        // to the entries the rule counts; classify each group
+        // through the rule so the three callers cannot drift.
+        let denominator =
+            cards.filter {
+                RemainingPoolRule.countsInDenominator(
+                    isTask: true,
+                    isStarted: $0.occurrence.startedAt != nil,
+                    hasScheduledStart: true)
+            }.count
+            + waitingSites.filter {
+                RemainingPoolRule.countsInDenominator(
+                    isTask: false, isStarted: false,
+                    hasScheduledStart: $0.hasStartTime)
+            }.count
+            + startedSites.filter {
+                RemainingPoolRule.countsInDenominator(
+                    isTask: false, isStarted: true,
+                    hasScheduledStart: $0.hasStartTime)
+            }.count
         let selection = RemainingLiveActivitySelection.select(
             pool: pool,
             settings: PomodoroStore.loadSettings(),
@@ -211,6 +232,7 @@ enum StartedEntryLiveActivityActionHandler {
         return (
             selection.totalCount,
             selection.poolCount,
+            selection.showsLiveActivity,
             selection.nextTitle,
             selection.nextTitles,
             selection.displayTasks,

@@ -248,6 +248,9 @@ struct LiveActivityPreviewRow: View {
     let photo: SurfacePhotoSettings
     let previewEntries: [PhoneWidgetEntry]
     var overduePreview: Bool = false
+    /// Remaining Dynamic Island preview with nothing to show,
+    /// so the 0件のとき settings can be seen.
+    var zeroPreview: Bool = false
 
     var body: some View {
         LiveActivityPreviewView(
@@ -255,6 +258,7 @@ struct LiveActivityPreviewRow: View {
             surface: surface,
             settings: settings,
             overduePreview: overduePreview,
+            zeroPreview: zeroPreview,
             theme: theme,
             characterID: characterID,
             showsCharacter: showsCharacter,
@@ -533,6 +537,23 @@ struct RemainingStartedLiveActivitySettingsScreen: View {
         }
     }
 
+    private func fixedTextBinding(
+        _ side: LiveActivityFixedTextSide
+    ) -> Binding<String> {
+        switch side {
+        case .left: return kindDisplayBinding.fixedText
+        case .right: return kindDisplayBinding.rightFixedText
+        case .zeroLeft:
+            return liveActivitySettingsBinding(
+                $pomodoroSettings,
+                \.remainingZeroDisplaySettings).fixedText
+        case .zeroRight:
+            return liveActivitySettingsBinding(
+                $pomodoroSettings,
+                \.remainingZeroDisplaySettings).rightFixedText
+        }
+    }
+
     var body: some View {
         List {
             RemainingStartedKindSettingsSection(
@@ -552,17 +573,19 @@ struct RemainingStartedLiveActivitySettingsScreen: View {
         }
         .sheet(item: $editingFixedTextSide) { side in
             LiveActivityFixedTextAssistView(
-                title: side == .left
+                title: side == .left || side == .zeroLeft
                     ? "左側の固定テキスト" : "右側の固定テキスト",
-                text: side == .left
-                    ? kindDisplayBinding.fixedText
-                    : kindDisplayBinding.rightFixedText,
-                defaultText: side == .left
+                text: fixedTextBinding(side),
+                defaultText: side == .left || side == .zeroLeft
                     ? kind.defaultFixedText : nil,
                 values: LiveActivityDynamicIslandSettingsRows
                     .sampleValues(
                         kind: kind,
-                        settings: kindDisplayBinding.wrappedValue,
+                        settings: side == .zeroLeft
+                            || side == .zeroRight
+                            ? pomodoroSettings
+                                .remainingZeroDisplaySettings
+                            : kindDisplayBinding.wrappedValue,
                         previewEntries: previewEntries))
         }
     }
@@ -572,6 +595,9 @@ struct RemainingStartedLiveActivitySettingsScreen: View {
 enum LiveActivityFixedTextSide: String, Identifiable {
     case left
     case right
+    /// 0件のとき Dynamic Island fixed texts (remaining only).
+    case zeroLeft
+    case zeroRight
     var id: String { rawValue }
 }
 
@@ -589,6 +615,7 @@ struct RemainingStartedKindSettingsSection: View {
     // splits the whole screen.
     @State private var lockOverduePreview = false
     @State private var islandOverduePreview = false
+    @State private var islandZeroPreview = false
     @State private var widgetOverduePreview = false
 
     private var isEnabled: Bool {
@@ -713,7 +740,22 @@ struct RemainingStartedKindSettingsSection: View {
         LiveActivitySubheading(
             title: "Dynamic Island（小さい表示）")
         if isEnabled {
-            previewStatePicker($islandOverduePreview)
+            if kind == .remaining {
+                HStack(spacing: 8) {
+                    Text("表示例")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Picker("表示例", selection: islandPreviewMode) {
+                        Text("通常").tag(0)
+                        Text("超過").tag(1)
+                        Text("0件").tag(2)
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                }
+            } else {
+                previewStatePicker($islandOverduePreview)
+            }
             LiveActivityPreviewRow(
                 kind: kind.previewKind,
                 surface: .dynamicIsland,
@@ -723,7 +765,10 @@ struct RemainingStartedKindSettingsSection: View {
                 showsCharacter: showsCharacter,
                 photo: liveActivityPhoto,
                 previewEntries: previewEntries,
-                overduePreview: islandOverduePreview)
+                overduePreview: islandOverduePreview
+                    && !islandZeroPreview,
+                zeroPreview: kind == .remaining
+                    && islandZeroPreview)
         }
         LiveActivityDynamicIslandSettingsRows(
             settings: kindDisplayBinding,
@@ -731,6 +776,90 @@ struct RemainingStartedKindSettingsSection: View {
             previewEntries: previewEntries,
             editingSide: $editingFixedTextSide)
             .disabled(!isEnabled)
+        if kind == .remaining {
+            zeroDynamicIslandRows
+        }
+    }
+
+    private var islandPreviewMode: Binding<Int> {
+        Binding(
+            get: {
+                islandZeroPreview ? 2
+                    : (islandOverduePreview ? 1 : 0)
+            },
+            set: { mode in
+                islandZeroPreview = mode == 2
+                islandOverduePreview = mode == 1
+            })
+    }
+
+    /// 0件のとき Dynamic Island rows (remaining only): follow
+    /// the normal items, or the same items set separately.
+    /// Greyed out while 「0件でも表示し続ける」 is off, because
+    /// the activity itself ends at zero then.
+    @ViewBuilder
+    private var zeroDynamicIslandRows: some View {
+        let keepWhenZero = pomodoroSettings
+            .remainingLiveActivityKeepWhenZeroEnabled
+        Picker("0件のとき", selection: zeroModeBinding) {
+            Text("通常の設定に従う")
+                .tag(RemainingZeroDynamicIslandMode.followNormal)
+            Text("個別に設定する")
+                .tag(RemainingZeroDynamicIslandMode.custom)
+        }
+        .tint(.primary)
+        .disabled(!isEnabled || !keepWhenZero)
+        if pomodoroSettings.remainingZeroDynamicIsland.mode
+            == .custom {
+            LiveActivityDynamicIslandSettingsRows(
+                settings: liveActivitySettingsBinding(
+                    $pomodoroSettings,
+                    \.remainingZeroDisplaySettings),
+                kind: kind,
+                previewEntries: previewEntries,
+                editingSide: zeroEditingSideBinding)
+                .disabled(!isEnabled || !keepWhenZero)
+        }
+        Text("一覧に出す内容が0件のときのDynamic Islandだけの設定です。ロック画面とウィジェットは変わりません。「0件でも表示し続ける」がオフのときは表示自体が消えるため、設定できません。")
+            .font(.caption)
+            .foregroundStyle(.secondary)
+    }
+
+    private var zeroModeBinding:
+        Binding<RemainingZeroDynamicIslandMode> {
+        Binding(
+            get: {
+                pomodoroSettings.remainingZeroDynamicIsland.mode
+            },
+            set: { mode in
+                updateLiveActivitySettings($pomodoroSettings) {
+                    if mode == .custom,
+                       !$0.remainingZeroDynamicIsland
+                        .hasBeenCustomized {
+                        // Start from the current normal items;
+                        // this is the user's own switch, not a
+                        // conversion of existing settings.
+                        $0.remainingZeroDisplaySettings =
+                            $0.remainingDisplaySettings
+                    }
+                    $0.remainingZeroDynamicIsland.mode = mode
+                }
+            })
+    }
+
+    /// The shared rows report .left / .right; map them onto
+    /// the zero fixed texts.
+    private var zeroEditingSideBinding:
+        Binding<LiveActivityFixedTextSide?> {
+        Binding(
+            get: { editingFixedTextSide },
+            set: { side in
+                switch side {
+                case .left: editingFixedTextSide = .zeroLeft
+                case .right: editingFixedTextSide = .zeroRight
+                default: editingFixedTextSide = side
+                }
+            })
     }
 
     @ViewBuilder
@@ -1975,6 +2104,7 @@ struct LiveActivityPreviewView: View {
     var surface: LiveActivitySettingsSurface = .lockScreen
     let settings: PomodoroSettings
     var overduePreview: Bool = false
+    var zeroPreview: Bool = false
     let theme: SeasonalThemeDefinition
     let characterID: String
     let showsCharacter: Bool
@@ -2040,8 +2170,8 @@ struct LiveActivityPreviewView: View {
                         previewShowsPomodoroButton: true)))
             }
             if surface == .dynamicIsland,
-               settings.remainingDynamicIslandLeadingItems.isEmpty
-                && settings.remainingRightDisplay == .none {
+               remainingState.effectiveLeadingItems.isEmpty
+                && remainingState.effectiveRightDisplay == .none {
                 Text("小さい表示は空っぽです（Dynamic Islandには出ません）")
                     .font(.caption)
                     .foregroundStyle(.secondary)
@@ -2175,12 +2305,14 @@ struct LiveActivityPreviewView: View {
         }
         let selection = RemainingLiveActivitySelection.select(
             pool: pool, settings: settings, now: now)
+        // 0件 sample: nothing in the list, so the zero
+        // Dynamic Island settings show in the preview.
         return .init(
-            remainingCount: selection.totalCount,
-            nextTitle: selection.nextTitle,
-            nextTitles: selection.nextTitles,
-            nextTasks: selection.displayTasks,
-            nextTag: selection.nextTag,
+            remainingCount: zeroPreview ? 0 : selection.totalCount,
+            nextTitle: zeroPreview ? "" : selection.nextTitle,
+            nextTitles: zeroPreview ? [] : selection.nextTitles,
+            nextTasks: zeroPreview ? [] : selection.displayTasks,
+            nextTag: zeroPreview ? "" : selection.nextTag,
             characterID: characterID,
             showsCharacter: showsCharacter,
             themeSymbol: theme.symbol,
@@ -2192,7 +2324,7 @@ struct LiveActivityPreviewView: View {
             showsTaskNames: settings.liveActivityShowsTaskNames,
             dynamicIslandNameCharacterLimit:
                 settings.remainingNameCharacterLimit,
-            nearCount: selection.nearCount,
+            nearCount: zeroPreview ? 0 : selection.nearCount,
             selectionModeRaw: selection.mode.rawValue,
             countDisplayRaw: settings.remainingIslandCountDisplay.rawValue,
             leadingDisplayRaw: settings
@@ -2210,10 +2342,14 @@ struct LiveActivityPreviewView: View {
             fixedText: settings.remainingFixedText,
             rightDisplayRaw: settings.remainingRightDisplay.rawValue,
             rightFixedText: settings.remainingRightFixedText,
-            nextTaskTitle: selection.nextTask?.title,
-            nextTaskStartAt: selection.nextTask?.scheduledStartAt,
+            nextTaskTitle: zeroPreview
+                ? nil : selection.nextTask?.title,
+            nextTaskStartAt: zeroPreview
+                ? nil : selection.nextTask?.scheduledStartAt,
             formatDoneCount: 3,
-            formatTargetCount: 8)
+            formatTargetCount: 8,
+            zeroDynamicIslandSettings:
+                settings.remainingZeroDynamicIsland)
     }
 
     // MARK: Layout
