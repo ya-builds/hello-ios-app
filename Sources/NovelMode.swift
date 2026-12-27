@@ -517,7 +517,7 @@ final class NovelStore: ObservableObject {
         }
     }
 
-    static func normalizedDomain(_ raw: String) -> String? {
+    nonisolated static func normalizedDomain(_ raw: String) -> String? {
         var text = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !text.isEmpty else { return nil }
         if !text.contains("://") { text = "https://" + text }
