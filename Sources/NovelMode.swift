@@ -269,7 +269,7 @@ final class NovelStore: ObservableObject {
         didSet { saveEpisodeLists() }
     }
 
-    private var settingsKey: String {
+    private nonisolated static var settingsKey: String {
         AppSettings.key(.novelSettings)
     }
     /// While true, didSet saves are held back so a change that
@@ -281,7 +281,7 @@ final class NovelStore: ObservableObject {
         // Settings stay in UserDefaults; reading position and
         // episode lists are centre data in the database.
         if let decoded = StoredJSON.load(
-            NovelSettings.self, key: settingsKey,
+            NovelSettings.self, key: Self.settingsKey,
             defaults: .standard) {
             settings = decoded
         } else {
@@ -294,7 +294,7 @@ final class NovelStore: ObservableObject {
 
     private func saveSettings() {
         StoredJSON.save(
-            settings, key: settingsKey, defaults: .standard)
+            settings, key: Self.settingsKey, defaults: .standard)
     }
 
     /// Re-reads settings, reading position and episode lists
@@ -316,7 +316,7 @@ final class NovelStore: ObservableObject {
               CoreDatabase.databaseExists
                 || CoreDatabase.legacyDataExists else { return }
         if let decoded = StoredJSON.load(
-               NovelSettings.self, key: settingsKey,
+               NovelSettings.self, key: Self.settingsKey,
                defaults: .standard),
            decoded != settings {
             settings = decoded
