@@ -494,6 +494,7 @@ extension CoreDatabase {
     }
 }
 
+@MainActor
 extension NovelStore {
     /// Re-reads reading positions and episode lists from the
     /// database when the in-memory copy may predate it: the
@@ -589,32 +590,32 @@ final class LinkStore: ObservableObject {
         // left for お掃除確認 instead of being pruned at launch.
     }
 
-    static let defaults: [LinkItem] = [
+    nonisolated static let defaults: [LinkItem] = [
         LinkItem(title: "IPA過去問 PM・DB", urlString: "https://ya-builds.github.io/study-sites/ipa/"),
         LinkItem(title: "共通テスト朝トレ 10教科", urlString: "https://ya-builds.github.io/study-sites/kyotsu/"),
         LinkItem(title: "暗記カード", urlString: "https://ya-builds.github.io/study-sites/anki/"),
         LinkItem(title: "英作文練習", urlString: "https://ya-builds.github.io/study-sites/eisakubun/")
     ] + extraDefaults + gameDefaults + knowledgeDefaults + untaggedDefaults
 
-    static let extraDefaults: [LinkItem] = [
+    nonisolated static let extraDefaults: [LinkItem] = [
         LinkItem(title: "時事クイズ", urlString: "https://ya-builds.github.io/study-sites/jiji/", category: "勉強", tags: ["勉強"]),
         LinkItem(title: "毎日雑学", urlString: "https://ya-builds.github.io/study-sites/zatsugaku/", category: "勉強", tags: ["勉強"], isOptional: true),
         LinkItem(title: "ことわざ・四字熟語", urlString: "https://ya-builds.github.io/study-sites/kotowaza/", category: "勉強", tags: ["勉強"], isOptional: true)
     ]
 
-    static let gameDefaults: [LinkItem] = [
+    nonisolated static let gameDefaults: [LinkItem] = [
         LinkItem(title: "お絵かきロジック宝探しハウス2", urlString: "https://ya-builds.github.io/study-sites/reward-house/", category: "ゲーム", tags: ["ゲーム"], isOptional: true),
         LinkItem(title: "カラーお絵かきロジック", urlString: "https://ya-builds.github.io/study-sites/picross/", category: "ゲーム", tags: ["ゲーム"], isOptional: true)
     ]
 
-    static let knowledgeDefaults: [LinkItem] = [
+    nonisolated static let knowledgeDefaults: [LinkItem] = [
         LinkItem(title: "活用術ナレッジ", urlString: "https://ya-builds.github.io/study-sites/knowledge/", category: "ナレッジ", tags: ["ナレッジ"], isOptional: true)
     ]
 
     /// Optional sites with no tag. Tag-less items are stored the
     /// same way the editor saves them: category nil, tags empty,
     /// which the list shows under 「なし」.
-    static let untaggedDefaults: [LinkItem] = [
+    nonisolated static let untaggedDefaults: [LinkItem] = [
         LinkItem(title: "シンプル家計簿", urlString: "https://ya-builds.github.io/study-sites/kakeibo/", category: nil, tags: [], isOptional: true),
         LinkItem(title: "座りっぱなし3分ストレッチ", urlString: "https://ya-builds.github.io/study-sites/stretch/", category: nil, tags: [], isOptional: true)
     ]
@@ -653,7 +654,7 @@ final class LinkStore: ObservableObject {
     }
 
     /// Runs several mutations as one save.
-    func performBatch(_ body: () -> Void) {
+    func performBatch(_ body: @MainActor () -> Void) {
         saveSuppressionCount += 1
         body()
         saveSuppressionCount -= 1

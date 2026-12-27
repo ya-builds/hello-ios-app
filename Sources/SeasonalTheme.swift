@@ -122,19 +122,19 @@ final class RewardPointsStore: ObservableObject {
     /// done items are not paid out retroactively on first launch.
     private(set) var activatedAt: Date = Date()
 
-    private static let themeSettingsKey = "pocketLink.themeSettings.v1"
+    private nonisolated static let themeSettingsKey = "pocketLink.themeSettings.v1"
     /// Points start moment, kept as a setting so it survives
     /// until the database exists. Balance, unlocks and the
     /// award ledger stay in the database (the ledger is what
     /// prevents double payment); only this one date is held
     /// here, and once a points row exists the database value
     /// is the authority and this is its mirror.
-    private static let activatedAtKey =
+    private nonisolated static let activatedAtKey =
         "pocketLink.pointsActivatedAt.v1"
     /// Pre-SQLite combined points value. Read only as a fallback
     /// for the theme choice until migration has split it out;
     /// never written any more.
-    private static let legacyStateKey = "pocketLink.points.v1"
+    private nonisolated static let legacyStateKey = "pocketLink.points.v1"
 
     /// The start moment held outside the database: the
     /// setting above, or the pre-migration combined value

@@ -622,9 +622,9 @@ enum CoreDatabase {
     ]
 
     private static let lock = NSRecursiveLock()
-    private static var connection: SQLiteConnection?
-    private static var transactionDepth = 0
-    private static var restoreTransactionActive = false
+    private nonisolated(unsafe) static var connection: SQLiteConnection?
+    private nonisolated(unsafe) static var transactionDepth = 0
+    private nonisolated(unsafe) static var restoreTransactionActive = false
 
     static var directory: URL? {
         FileManager.default.urls(
@@ -716,9 +716,9 @@ enum CoreDatabase {
         var migrationCompleted: Bool?
     }
 
-    private static var preparationCache: PreparationCache?
+    private nonisolated(unsafe) static var preparationCache: PreparationCache?
     /// Identity of the file the open connection points at.
-    private static var connectionDatabaseIdentity: FileIdentity?
+    private nonisolated(unsafe) static var connectionDatabaseIdentity: FileIdentity?
     /// Database identity whose legacy values have already
     /// been checked (and reconciled away when migration had
     /// completed) in this process, so `prepareForUse` does
@@ -730,7 +730,7 @@ enum CoreDatabase {
     /// protected are the known case) are therefore left for
     /// their owner to save into the database, never cleared
     /// by reconciliation behind its back.
-    private static var legacyReconciledDatabase: FileIdentity?
+    private nonisolated(unsafe) static var legacyReconciledDatabase: FileIdentity?
 
     /// Drops the cached decision and, outside a transaction,
     /// the connection that pointed at the old file. Inside a
@@ -1535,7 +1535,7 @@ enum CoreDatabase {
     /// First failure inside the current outermost transaction,
     /// including nested domain saves that swallow their own
     /// error. A restore checks this before committing.
-    private static var transactionFailure: Error?
+    private nonisolated(unsafe) static var transactionFailure: Error?
 
     static func transaction<T>(
         _ body: () throws -> T
@@ -3459,19 +3459,22 @@ extension CoreDatabase {
         task: Set<String>, daily: Set<String>
     ) {
         let tasks = loadTaskData()
+        var rawTaskNames: [String] = []
+        rawTaskNames += tasks.definitions.compactMap(\.photoFileName)
+        rawTaskNames += tasks.deletedDefinitions
+            .compactMap(\.photoFileName)
+        rawTaskNames += tasks.templates.compactMap(\.photoFileName)
+        rawTaskNames += tasks.versions.compactMap {
+            $0.definition.photoFileName
+        }
+        // A per-occurrence photo override is a
+        // reference only while it is set; a leftover
+        // file name with the override unset is not.
+        rawTaskNames += tasks.occurrences
+            .filter { $0.overridePhotoSet == true }
+            .compactMap(\.overridePhotoFileName)
         let taskNames = Set(
-            (tasks.definitions.compactMap(\.photoFileName)
-                + tasks.deletedDefinitions.compactMap(\.photoFileName)
-                + tasks.templates.compactMap(\.photoFileName)
-                + tasks.versions.compactMap {
-                    $0.definition.photoFileName
-                }
-                // A per-occurrence photo override is a
-                // reference only while it is set; a leftover
-                // file name with the override unset is not.
-                + tasks.occurrences
-                    .filter { $0.overridePhotoSet == true }
-                    .compactMap(\.overridePhotoFileName))
+            rawTaskNames
                 .map {
                     $0.trimmingCharacters(
                         in: .whitespacesAndNewlines)

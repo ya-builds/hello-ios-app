@@ -218,8 +218,8 @@ extension DaySelection {
 /// migration has run, so an old install is not shown as empty.
 enum DayPeriodStore {
     static let defaultsKey = "pocketLink.dayPeriodOverrides"
-    static var loadHandler: (() -> [DayPeriodOverride])?
-    static var saveHandler: (([DayPeriodOverride]) -> Void)?
+    nonisolated(unsafe) static var loadHandler: (() -> [DayPeriodOverride])?
+    nonisolated(unsafe) static var saveHandler: (([DayPeriodOverride]) -> Void)?
 
     /// Empty day keys match no day; such inert periods are
     /// dropped at this boundary instead of being stored.

@@ -2299,7 +2299,7 @@ struct BackupSettingsSection: View {
     /// on fresh stores and may run automatic cleanup), so
     /// the caller can reload its live stores before they
     /// save anything back over those changes.
-    var onCleanupFinished: () -> Void = {}
+    var onCleanupFinished: @MainActor () -> Void = {}
     @ObservedObject private var store = BackupSettingsStore.shared
     @State private var showingFolderPicker = false
     @State private var showingSyncFolderPicker = false
