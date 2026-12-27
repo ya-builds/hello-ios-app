@@ -179,10 +179,14 @@ enum BackupZipArchive {
                 inputCount += UInt64(chunk.count)
                 inputCRC.update(chunk)
                 try chunk.withUnsafeBytes { raw in
-                    stream.src_ptr = raw.baseAddress?
-                        .assumingMemoryBound(to: UInt8.self)
-                        ?? UnsafePointer<UInt8>(
+                    if let baseAddress = raw.baseAddress {
+                        stream.src_ptr = UnsafePointer(
+                            baseAddress.assumingMemoryBound(
+                                to: UInt8.self))
+                    } else {
+                        stream.src_ptr = UnsafePointer<UInt8>(
                             bitPattern: 1)!
+                    }
                     stream.src_size = chunk.count
                     while true {
                         var status = COMPRESSION_STATUS_ERROR
