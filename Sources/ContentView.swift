@@ -1098,8 +1098,10 @@ final class LinkStore: ObservableObject {
     }
 
     /// Applies a start/complete/skip notification action directly to
-    /// the stored sites. `action` is "start", "complete", "skip"
-    /// or "pause". A deletion-pending site is not touched.
+    /// the stored sites. `action` is "start", "complete" or
+    /// "skip"; sites cannot be paused, so "pause" is not
+    /// applied and the started entry stays as it is. A
+    /// deletion-pending site is not touched.
     nonisolated static func applyTimingNotificationAction(itemID: UUID, action: String, at date: Date = Date()) -> Bool {
         var data = CoreDatabase.loadLinkData()
         guard data.hasData,
@@ -1146,13 +1148,10 @@ final class LinkStore: ObservableObject {
             DoneHistoryStore.remove(kind: .site, sourceID: itemID,
                                     logicalDay: DayBoundary.operationLogicalDay(at: date))
         case "pause":
-            guard let startedAt = data.items[index].startedAt,
-                  DayBoundary.isSameLogicalDay(startedAt, date),
-                  date >= startedAt else {
-                return false
-            }
-            data.items[index].lastActualSeconds = Int(date.timeIntervalSince(startedAt))
-            data.items[index].startedAt = nil
+            // Sites cannot be paused (task pause is separate
+            // and unchanged): leave the started site showing
+            // as started.
+            return false
         default:
             return false
         }
@@ -3077,6 +3076,8 @@ extension PendingBackup {
                 "背景画像", "アプリアイコン",
                 AppSettings.label(.themeSettings),
                 "ウィジェットの既定値",
+                AppSettings.label(.widgetFontSize),
+                AppSettings.label(.widgetTextColor),
                 AppSettings.label(.widgetPhotoSettings),
                 "ウィジェットの背景写真（画像）",
                 AppSettings.label(.liveActivityPhotoSettings),
@@ -3262,6 +3263,8 @@ struct ContentView: View {
     @AppStorage(AppSettings.key(.widgetShowRowBackground)) private var widgetShowRowBackground = AppSettings.defaultBool(.widgetShowRowBackground)
     @AppStorage(AppSettings.key(.widgetHomeActionMode)) private var widgetHomeActionModeRaw = AppSettings.defaultString(.widgetHomeActionMode)
     @AppStorage(AppSettings.key(.widgetLockActionMode)) private var widgetLockActionModeRaw = AppSettings.defaultString(.widgetLockActionMode)
+    @AppStorage(AppSettings.key(.widgetFontSize)) private var widgetFontSizeRaw = AppSettings.defaultString(.widgetFontSize)
+    @AppStorage(AppSettings.key(.widgetTextColor)) private var widgetTextColorRaw = AppSettings.defaultString(.widgetTextColor)
     @AppStorage(AppSettings.key(.widgetPhotoSettings)) private var widgetPhotoSettingsRaw = AppSettings.defaultString(.widgetPhotoSettings)
     @AppStorage(AppSettings.key(.liveActivityPhotoSettings)) private var liveActivityPhotoSettingsRaw = AppSettings.defaultString(.liveActivityPhotoSettings)
     @AppStorage(AppSettings.key(.moveDoneToBottom)) private var moveDoneToBottom = AppSettings.defaultBool(.moveDoneToBottom)
@@ -4895,7 +4898,7 @@ struct ContentView: View {
         } message: {
             Text("タグ・繰り返し・開始時刻・目安時間・メモ・写真を保存します。")
         }
-        .alert("共有エリアが使えません", isPresented: $showingAppGroupWarning) {
+        .alert("共有不可", isPresented: $showingAppGroupWarning) {
             Button("OK", role: .cancel) {}
             Button("設定で確認") {
                 settingsTab = 1
@@ -4903,7 +4906,7 @@ struct ContentView: View {
                 showingSettings = true
             }
         } message: {
-            Text("ウィジェットやポモドーロ、共有シートからの追加が連動しません。署名プロファイルにApp Groupが含まれていない可能性があります。")
+            Text("署名プロファイルにApp Groupが含まれていない可能性があります。ウィジェットやポモドーロ、共有シートからの追加が連動しません。")
         }
         .alert("毎日ちょっとずつ", isPresented: Binding(
             get: { message != nil && !showingSettings },
@@ -5389,15 +5392,19 @@ struct ContentView: View {
     }
 
     private var widgetDefaults: PhoneWidgetDefaults {
-        PhoneWidgetDefaults(tag: widgetTag, scope: widgetScopeRaw,
-                            includeOptional: widgetIncludeOptional,
-                            background: widgetBackgroundRaw,
-                            showCharacter: widgetShowCharacter,
-                            showRowBackground: widgetShowRowBackground,
-                            homeActionMode: widgetHomeActionModeRaw,
-                            lockActionMode: widgetLockActionModeRaw,
-                            widgetPhoto: widgetPhotoSettings,
-                            liveActivityPhoto: liveActivityPhotoSettings)
+        var defaults = PhoneWidgetDefaults(
+            tag: widgetTag, scope: widgetScopeRaw,
+            includeOptional: widgetIncludeOptional,
+            background: widgetBackgroundRaw,
+            showCharacter: widgetShowCharacter,
+            showRowBackground: widgetShowRowBackground,
+            homeActionMode: widgetHomeActionModeRaw,
+            lockActionMode: widgetLockActionModeRaw,
+            widgetPhoto: widgetPhotoSettings,
+            liveActivityPhoto: liveActivityPhotoSettings)
+        defaults.fontSize = widgetFontSizeRaw
+        defaults.textColor = widgetTextColorRaw
+        return defaults
     }
 
     private func widgetSortedSites(_ pool: [LinkItem]) -> [LinkItem] {
@@ -5648,7 +5655,7 @@ struct ContentView: View {
                 return entry
             }
         }
-        return PhoneWidgetSnapshot(
+        var snapshot = PhoneWidgetSnapshot(
             generatedAt: Date(),
             dayBoundaryMinutes: taskStore.dayBoundaryMinutes,
             tags: store.categories.map {
@@ -5673,6 +5680,8 @@ struct ContentView: View {
             appLockDisplayRaw: AppLockStore.currentConfig()
                 .effectiveWidgetDisplay.rawValue
         )
+        snapshot.scarfColor = bearScarfColorRaw
+        return snapshot
     }
 
     /// Today's note for the daily-note widget. The logical day is
@@ -6988,7 +6997,7 @@ struct ContentView: View {
             }
             .tint(.primary)
             .pickerStyle(.menu)
-            Picker("一覧の文字サイズ", selection: listFontSizeBinding) {
+            Picker(AppSettings.label(.listFontSize), selection: listFontSizeBinding) {
                 ForEach(AppSettings.choices(.listFontSize),
                         id: \.value) { choice in
                     Text(choice.label).tag(choice.value)
@@ -7136,12 +7145,16 @@ struct ContentView: View {
                 showRowBackground: $widgetShowRowBackground,
                 homeActionMode: $widgetHomeActionModeRaw,
                 lockActionMode: $widgetLockActionModeRaw,
+                fontSize: $widgetFontSizeRaw,
+                textColor: $widgetTextColorRaw,
                 theme: rewardPoints.resolvedTheme,
                 specialBackgroundID: rewardPoints.specialBackgroundID,
                 characterID: characterRaw,
                 characterHidden: characterDisplayModeRaw == "hidden",
                 tagColorRaw: store.tagColors[widgetTag] ?? "",
                 themeColorRaw: themeColorRaw,
+                accessoryID: bearAccessory,
+                scarfColor: bearScarfColor,
                 previewEntries: widgetPreviewEntries,
                 widgetPhoto: widgetPhotoBinding,
                 liveActivityPhoto: liveActivityPhotoBinding
@@ -8104,7 +8117,7 @@ struct ContentView: View {
             }
         }
     } message: {
-        Text("次の設定が初期値に戻ります。表示・動作（表示形式、最初に表示するタグ、取得条件、並び替え、起動時、サイトの文字サイズ、標準のバッジ対象と対象の日、通常の日／休みの日期間、スワイプ左右を入れ替え、済み・やらないの表示、自動更新・保存、繰り返しの作成予定を表示、サイト設定の並び替えと絞り込み）、キャラクター・テーマ色・テーマ選択と特別背景・背景画像（写真も削除されます）・アプリアイコン、ウィジェット／Live Activity／Dynamic Island（背景写真も削除されます）、Apple Watch、ポモドーロ、ヘルスケア、天気タスク、未完了通知ルール、日替わり処理で昨日分の通知を消す設定、リマインダー、署名通知とバックアップ通知、自動バックアップ（保存先・世代・曜日、保存ページを含める頻度・回数、Cookieを含めるかどうか、バックアップ後に自動お掃除）と同期コピー先、タイムアウト、タグ色・タグバー非表示・タグ表示順、日替わり時刻、小説ドメイン設定を含む小説モード設定、タスク追加許可、共有シート追加の確認画面、Face IDロック。\n消えないもの: 登録サイト、タスク、済み記録・スタンプ、ポイント・解放、各サイトの記録（保存ページや小説の続き位置も消えません）。")
+        Text("次の設定が初期値に戻ります。表示・動作（表示形式、最初に表示するタグ、取得条件、並び替え、起動時、アプリの文字サイズ、サイトの文字サイズ、標準のバッジ対象と対象の日、通常の日／休みの日期間、スワイプ左右を入れ替え、済み・やらないの表示、自動更新・保存、繰り返しの作成予定を表示、サイト設定の並び替えと絞り込み）、キャラクター・テーマ色・テーマ選択と特別背景・背景画像（写真も削除されます）・アプリアイコン、ウィジェット／Live Activity／Dynamic Island（ウィジェットの文字サイズ・色を含む新しいウィジェットの初期値、背景写真も削除されます）、Apple Watch、ポモドーロ、ヘルスケア、天気タスク、未完了通知ルール、日替わり処理で昨日分の通知を消す設定、リマインダー、署名通知とバックアップ通知、自動バックアップ（保存先・世代・曜日、保存ページを含める頻度・回数、Cookieを含めるかどうか、バックアップ後に自動お掃除）と同期コピー先、タイムアウト、タグ色・タグバー非表示・タグ表示順、日替わり時刻、小説モードの文字サイズと小説ドメイン設定を含む小説モード設定、タスク追加許可、共有シート追加の確認画面、Face IDロック。\n消えないもの: 登録サイト、タスク、済み記録・スタンプ、ポイント・解放、各サイトの記録（保存ページや小説の続き位置も消えません）、長押しで個別に変えたウィジェット設定（初期化とバックアップの対象外です）。")
     }
     .onAppear {
         lastDiagnosticText = PageDiagnostic.text
@@ -10146,6 +10159,8 @@ struct ContentView: View {
         widgetShowRowBackground = AppSettings.resetBool(.widgetShowRowBackground)
         widgetHomeActionModeRaw = AppSettings.resetString(.widgetHomeActionMode)
         widgetLockActionModeRaw = AppSettings.resetString(.widgetLockActionMode)
+        widgetFontSizeRaw = AppSettings.resetString(.widgetFontSize)
+        widgetTextColorRaw = AppSettings.resetString(.widgetTextColor)
         // Widget / Live Activity photos go too, placement and
         // image alike (the App Group copy is cleared by the
         // snapshot publish below).
@@ -10737,6 +10752,8 @@ struct ContentView: View {
             ?? AppSettings.defaultBool(.widgetShowRowBackground)
         widgetHomeActionModeRaw = defaults.homeActionMode
         widgetLockActionModeRaw = defaults.lockActionMode
+        widgetFontSizeRaw = defaults.fontSize
+        widgetTextColorRaw = defaults.textColor
     }
 
     private func resetWidgetPhotoForImport() {
@@ -11812,6 +11829,8 @@ struct ContentView: View {
                             .widgetShowRowBackground)
                     widgetHomeActionModeRaw = defaults.homeActionMode
                     widgetLockActionModeRaw = defaults.lockActionMode
+                    widgetFontSizeRaw = defaults.fontSize
+                    widgetTextColorRaw = defaults.textColor
                 } else {
                     resetWidgetDefaultsForImport()
                 }
@@ -13363,6 +13382,7 @@ extension URL: @retroactive Identifiable { public var id: String { absoluteStrin
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("7.53", ["ウィジェットの日替わり表示と操作を見直し、小物・マフラーと文字サイズ・色の設定を見本とそろえました。"]),
         ("7.52", ["設定→データに保存内容の内訳を追加し、保存ページをサイト別・話ページ単位で確認できるようにしました。"]),
         ("7.51", ["小説の先取りを作品トップから始めるとき、目次の1話目から取得するようにし、取得できないまま止まる問題を直しました。登録URLを変更するときは、保存ページと続き位置が削除されることを確認するようにしました。"]),
         ("7.50", ["シンプル一覧で、やらないにしたタスクの行だけ高くなる問題を直しました。"]),
@@ -13625,7 +13645,7 @@ struct WeekdayToggleRowView: View {
 }
 
 /// The one place defining a site's individual settings (取得条件,
-/// 文字サイズ, 任意サイト, もう更新対象にしない, 上に固定): option
+/// サイトの文字サイズ, 任意サイト, もう更新対象にしない, 上に固定): option
 /// lists and labels shared by the edit screen, 設定→サイト, the list
 /// long-press menu and the site screen's … menu, so the entrances
 /// cannot drift apart. Entrances and visible behaviour stay as-is.
@@ -13751,7 +13771,7 @@ struct SiteSettingsRowView: View {
                 .buttonStyle(.bordered)
                 .tint(.primary)
                 .controlSize(.small)
-                .accessibilityLabel("文字サイズ：\(zoomLabel)")
+                .accessibilityLabel("サイトの文字サイズ：\(zoomLabel)")
                 Spacer(minLength: 0)
                 Button { onUpdateExcluded(!item.isUpdateExcludedSite) } label: {
                     ZStack(alignment: item.isUpdateExcludedSite ? .leading : .trailing) {
@@ -18237,7 +18257,7 @@ struct BrowserView: View {
                     if let url = currentItem.url {
                         Menu {
                             Menu {
-                                Picker("文字サイズ", selection: Binding(
+                                Picker("サイトの文字サイズ", selection: Binding(
                                     get: { currentItem.pageZoom ?? 0 },
                                     set: { zoom in
                                         page.webView.pageZoom = zoom == 0 ? globalPageZoom : zoom
@@ -18251,7 +18271,7 @@ struct BrowserView: View {
                                 }
                                 .tint(.primary)
                             } label: {
-                                Label("文字サイズ", systemImage: "textformat.size")
+                                Label("サイトの文字サイズ", systemImage: "textformat.size")
                             }
                             ShareLink(item: url) {
                                 Label("共有", systemImage: "square.and.arrow.up")

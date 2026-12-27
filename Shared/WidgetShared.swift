@@ -367,7 +367,7 @@ struct PhoneWidgetDefaults: Codable, Equatable {
     /// Optional so snapshots/backups saved by older versions decode;
     /// nil means the row background is shown.
     var showRowBackground: Bool? = nil
-    /// "immediate", "twoStep" or "displayOnly".
+    /// "immediate" or "displayOnly".
     var homeActionMode: String = AppSettings.defaultString(
         .widgetHomeActionMode)
     var lockActionMode: String = AppSettings.defaultString(
@@ -375,6 +375,12 @@ struct PhoneWidgetDefaults: Codable, Equatable {
     /// Optional so snapshots/backups saved by older versions decode.
     var widgetPhoto: SurfacePhotoSettings? = nil
     var liveActivityPhoto: SurfacePhotoSettings? = nil
+    /// "small", "standard", "large" or "extraLarge": the app-side
+    /// default a widget follows when its own long-press
+    /// configuration is set to follow the app.
+    var fontSize: String = AppSettings.defaultString(.widgetFontSize)
+    /// "automatic", "white" or "black", same role as `fontSize`.
+    var textColor: String = AppSettings.defaultString(.widgetTextColor)
 }
 
 // In an extension so the memberwise initializer stays available;
@@ -391,6 +397,7 @@ extension PhoneWidgetDefaults {
             case showCharacter, showRowBackground
             case homeActionMode, lockActionMode
             case widgetPhoto, liveActivityPhoto
+            case fontSize, textColor
         }
         let container = try decoder.container(keyedBy: CodingKeys.self)
         tag = container.tolerant(
@@ -430,6 +437,14 @@ extension PhoneWidgetDefaults {
         liveActivityPhoto = container.tolerantOptional(
             SurfacePhotoSettings.self, forKey: .liveActivityPhoto,
             label: AppSettings.label(.liveActivityPhotoSettings))
+        fontSize = container.tolerant(
+            String.self, forKey: .fontSize,
+            default: AppSettings.defaultString(.widgetFontSize),
+            label: AppSettings.label(.widgetFontSize))
+        textColor = container.tolerant(
+            String.self, forKey: .textColor,
+            default: AppSettings.defaultString(.widgetTextColor),
+            label: AppSettings.label(.widgetTextColor))
     }
 }
 
@@ -613,6 +628,10 @@ struct PhoneWidgetSnapshot: Codable, Equatable {
     /// snapshots saved by older versions still decode; absent
     /// means everything shows.
     var appLockDisplayRaw: String? = nil
+    /// Scarf colour id ("theme", "red", ...). Non-optional with
+    /// a default; snapshots saved by older versions decode
+    /// through the tolerant initializer below.
+    var scarfColor: String = "theme"
 
     var appLockDisplay: AppLockWidgetDisplay {
         AppLockWidgetDisplay(rawValue: appLockDisplayRaw ?? "") ?? .show
@@ -620,6 +639,61 @@ struct PhoneWidgetSnapshot: Codable, Equatable {
 
     func day(for date: Date) -> PhoneWidgetDay? {
         days.last { $0.validFrom <= date } ?? days.first
+    }
+}
+
+// In an extension so the memberwise initializer stays available;
+// `encode(to:)` remains synthesized.
+extension PhoneWidgetSnapshot {
+    /// Tolerant decoding for `scarfColor` only: snapshots saved
+    /// before it existed fall back to "theme". Every other field
+    /// decodes exactly as the synthesized initializer did.
+    init(from decoder: Decoder) throws {
+        enum CodingKeys: String, CodingKey {
+            case generatedAt, dayBoundaryMinutes, tags, days
+            case defaults, themeID, themeMode, selectedThemeID
+            case initialFreeThemeID, unlockedThemeIDs
+            case specialBackgroundID, characterID, accessoryID
+            case themeColorRaw, pointsBalance
+            case characterDisplayModeRaw, healthSteps, dailyNote
+            case appLockDisplayRaw, scarfColor
+        }
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        generatedAt = try container.decode(Date.self, forKey: .generatedAt)
+        dayBoundaryMinutes = try container.decode(
+            Int.self, forKey: .dayBoundaryMinutes)
+        tags = try container.decode([PhoneWidgetTag].self, forKey: .tags)
+        days = try container.decode([PhoneWidgetDay].self, forKey: .days)
+        defaults = try container.decode(
+            PhoneWidgetDefaults.self, forKey: .defaults)
+        themeID = try container.decode(String.self, forKey: .themeID)
+        themeMode = try container.decode(String.self, forKey: .themeMode)
+        selectedThemeID = try container.decode(
+            String.self, forKey: .selectedThemeID)
+        initialFreeThemeID = try container.decode(
+            String.self, forKey: .initialFreeThemeID)
+        unlockedThemeIDs = try container.decode(
+            [String].self, forKey: .unlockedThemeIDs)
+        specialBackgroundID = try container.decode(
+            String.self, forKey: .specialBackgroundID)
+        characterID = try container.decode(String.self, forKey: .characterID)
+        accessoryID = try container.decode(String.self, forKey: .accessoryID)
+        themeColorRaw = try container.decode(
+            String.self, forKey: .themeColorRaw)
+        pointsBalance = try container.decode(Int.self, forKey: .pointsBalance)
+        characterDisplayModeRaw = try container.decodeIfPresent(
+            String.self, forKey: .characterDisplayModeRaw)
+        healthSteps = try container.decodeIfPresent(
+            HealthStepsDisplaySnapshot.self, forKey: .healthSteps)
+        dailyNote = try container.decodeIfPresent(
+            DailyNoteDisplaySnapshot.self, forKey: .dailyNote)
+        appLockDisplayRaw = try container.decodeIfPresent(
+            String.self, forKey: .appLockDisplayRaw)
+        // Absent in older snapshots: legitimately missing, so
+        // no missing-field record, just the "theme" default.
+        scarfColor = container.tolerantOptional(
+            String.self, forKey: .scarfColor,
+            label: AppSettings.label(.bearScarfColor)) ?? "theme"
     }
 }
 
@@ -657,13 +731,6 @@ struct PhoneWidgetFeedback: Codable, Equatable, Identifiable {
     var expiresAt: Date
 }
 
-struct PhoneWidgetConfirmation: Codable, Equatable {
-    var entryID: String
-    var action: String
-    var logicalDay: Date
-    var createdAt: Date
-}
-
 /// The one App Group shared by the iPhone app and its widget
 /// extension. Availability is checked through the group container:
 /// `UserDefaults(suiteName:)` alone can return an object even when
@@ -696,7 +763,7 @@ enum PhoneWidgetAppGroup {
     static var diagnosticText: String {
         isAvailable
             ? "ウィジェット共有: 使用できます（\(id)）"
-            : "ウィジェット共有: 使用できません（\(id)）。署名プロファイルにApp Groupが含まれていない可能性があります。"
+            : "共有不可（\(id)）。署名プロファイルにApp Groupが含まれていない可能性があります。"
     }
 }
 
@@ -709,7 +776,6 @@ enum PhoneWidgetStore {
     private static let pendingActionsKey = "phoneWidget.pendingActions.v1"
     private static let actedKey = "phoneWidget.actedEntries.v1"
     private static let startedKey = "phoneWidget.startedEntries.v1"
-    private static let confirmationKey = "phoneWidget.confirmation.v1"
     private static let feedbackKey = "phoneWidget.feedback.v1"
     private static let restoredKey = "phoneWidget.restoredEntries.v1"
     private static let processedActionIDsKey = "phoneWidget.processedActionIDs.v1"
@@ -806,6 +872,20 @@ enum PhoneWidgetStore {
         }
         return (done: min(max(done, 0), max(target, 0)),
                 target: max(target, 0))
+    }
+
+    /// Whether an entry is a site, by the snapshot's own kind
+    /// when the entry is in it, falling back to the id prefix
+    /// when it is not. Sites cannot be paused from the widget /
+    /// Live Activities, so their intents check this defensively
+    /// even though no pause button is shown for a site.
+    static func isSiteEntry(entryID: String) -> Bool {
+        if let entry = loadSnapshot()?.days
+            .flatMap(\.entries)
+            .first(where: { $0.id == entryID }) {
+            return entry.kind == "site"
+        }
+        return entryID.hasPrefix("site-")
     }
 
     // Pending actions (widget -> app)
@@ -921,9 +1001,23 @@ enum PhoneWidgetStore {
         loadStartedEntries()[actedKey(entryID: entryID, logicalDay: logicalDay)]
     }
 
+    /// Entry ids with a queued action of one of `actions` that
+    /// the app has not applied yet. While such an action is
+    /// pending, the optimistic mark behind it must stay: pruning
+    /// it on age alone would revive the row in its pre-action
+    /// state before the app has confirmed anything.
+    private static func pendingEntryIDs(
+        actions: Set<String>
+    ) -> Set<String> {
+        Set(loadPendingActions()
+            .filter { actions.contains($0.action) }
+            .map(\.entryID))
+    }
+
     private static func pruneStartedEntries(for snapshot: PhoneWidgetSnapshot) {
         var started = loadStartedEntries()
         guard !started.isEmpty else { return }
+        let pendingStarts = pendingEntryIDs(actions: ["start"])
         var present: [String: PhoneWidgetEntry] = [:]
         for day in snapshot.days {
             for entry in day.entries {
@@ -931,6 +1025,14 @@ enum PhoneWidgetStore {
             }
         }
         started = started.filter { key, startedAt in
+            let entryID = key.split(separator: "|", maxSplits: 1)
+                .last.map(String.init) ?? key
+            // The app has not applied the start yet, or this
+            // snapshot predates it: the mark is still unconfirmed.
+            if pendingStarts.contains(entryID)
+                || snapshot.generatedAt <= startedAt {
+                return true
+            }
             guard let entry = present[key] else { return false }
             if entry.startedAt != nil { return true }
             // A fresh snapshot that still shows the entry as not started
@@ -944,10 +1046,27 @@ enum PhoneWidgetStore {
     private static func pruneActedEntries(for snapshot: PhoneWidgetSnapshot) {
         var acted = loadActedEntries()
         guard !acted.isEmpty else { return }
+        // Unconfirmed actions: still queued for the app, or
+        // still inside their feedback (message + undo) window.
+        // Their rows stay hidden however old the mark is; only
+        // once neither remains and a snapshot generated after
+        // the action no longer contains the entry is the action
+        // confirmed and the mark pruned.
+        let pending = pendingEntryIDs(actions: ["done", "skip", "pause"])
+        let feedbackEntryIDs = Set(loadFeedbacks()
+            .filter { $0.expiresAt > snapshot.generatedAt }
+            .map(\.entry.id))
         let present = Set(snapshot.days.flatMap { day in
             day.entries.map { actedKey(entryID: $0.id, logicalDay: day.logicalDay) }
         })
         acted = acted.filter { key, actedAt in
+            let entryID = key.split(separator: "|", maxSplits: 1)
+                .last.map(String.init) ?? key
+            if pending.contains(entryID)
+                || feedbackEntryIDs.contains(entryID)
+                || snapshot.generatedAt <= actedAt {
+                return true
+            }
             guard present.contains(key) else { return false }
             // A snapshot generated well after the action that still
             // contains the entry means the app state wins (for example
@@ -1053,6 +1172,8 @@ enum PhoneWidgetStore {
     private static func pruneRestoredEntries(for snapshot: PhoneWidgetSnapshot) {
         var restored = loadRestoredEntries()
         guard !restored.isEmpty else { return }
+        let pendingUndos = pendingEntryIDs(
+            actions: ["undoDone", "undoSkip"])
         let present = Set(snapshot.days.flatMap { day in
             day.entries.map { actedKey(entryID: $0.id, logicalDay: day.logicalDay) }
         })
@@ -1060,35 +1181,19 @@ enum PhoneWidgetStore {
             if present.contains(actedKey(entryID: item.entry.id, logicalDay: item.logicalDay)) {
                 return false
             }
+            // The undo is still queued, or this snapshot predates
+            // it: keep showing the restored row until the app
+            // confirms, however long that takes.
+            if pendingUndos.contains(item.entry.id)
+                || snapshot.generatedAt <= item.createdAt {
+                return true
+            }
             // A snapshot generated well after the undo that still
             // lacks the entry means the app state wins (for example
             // the entry was deleted or expired in the app).
             return snapshot.generatedAt.timeIntervalSince(item.createdAt) <= 120
         }
         saveRestoredEntries(restored)
-    }
-
-    // Two-step confirmation state
-
-    static func loadConfirmation() -> PhoneWidgetConfirmation? {
-        guard let decoded = StoredJSON.load(
-            PhoneWidgetConfirmation.self, key: confirmationKey,
-            defaults: defaults) else {
-            return nil
-        }
-        // A stale confirmation (older than two minutes) no longer counts.
-        guard Date().timeIntervalSince(decoded.createdAt) <= 120 else { return nil }
-        return decoded
-    }
-
-    static func saveConfirmation(_ confirmation: PhoneWidgetConfirmation?) {
-        if let confirmation,
-           StoredJSON.save(
-            confirmation, key: confirmationKey,
-            defaults: defaults) {
-        } else {
-            defaults?.removeObject(forKey: confirmationKey)
-        }
     }
 }
 

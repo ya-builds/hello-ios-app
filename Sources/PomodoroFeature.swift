@@ -129,7 +129,7 @@ struct PomodoroView: View {
             Form {
                 if !PomodoroStore.isAppGroupAvailable {
                     Section {
-                        Label("ウィジェット共有が使えないため、ポモドーロはウィジェットと連動しません。",
+                        Label("共有不可のため、ポモドーロはウィジェットと連動しません。",
                               systemImage: "exclamationmark.triangle.fill")
                             .font(.caption)
                             .foregroundStyle(.orange)

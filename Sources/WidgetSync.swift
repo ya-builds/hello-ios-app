@@ -1401,6 +1401,8 @@ struct PhoneWidgetSettingsSection: View {
     @Binding var showRowBackground: Bool
     @Binding var homeActionMode: String
     @Binding var lockActionMode: String
+    @Binding var fontSize: String
+    @Binding var textColor: String
     let theme: SeasonalThemeDefinition
     let specialBackgroundID: String
     let characterID: String
@@ -1409,6 +1411,10 @@ struct PhoneWidgetSettingsSection: View {
     var characterHidden: Bool = false
     let tagColorRaw: String
     let themeColorRaw: String
+    /// The accessory and scarf colour chosen in the app, so
+    /// the preview character matches the real widget.
+    let accessoryID: String
+    let scarfColor: Color
     let previewEntries: [PhoneWidgetEntry]
     @Binding var widgetPhoto: SurfacePhotoSettings
     @Binding var liveActivityPhoto: SurfacePhotoSettings
@@ -1425,7 +1431,7 @@ struct PhoneWidgetSettingsSection: View {
         Group {
         DisclosureGroup("ウィジェット", isExpanded: $isExpanded) {
             if !PhoneWidgetAppGroup.isAvailable {
-                Label("ウィジェット共有が使えません。署名プロファイルにApp Groupが含まれていないため、一覧とポモドーロはアプリと連動しません。",
+                Label("共有不可。署名プロファイルにApp Groupが含まれていないため、一覧とポモドーロはアプリと連動しません。",
                       systemImage: "exclamationmark.triangle.fill")
                     .font(.caption)
                     .foregroundStyle(.orange)
@@ -1465,6 +1471,22 @@ struct PhoneWidgetSettingsSection: View {
             .tint(.primary)
             Toggle("キャラクターを表示", isOn: $showCharacter)
             Toggle("行背景を表示", isOn: $showRowBackground)
+            Picker(AppSettings.label(.widgetFontSize),
+                   selection: $fontSize) {
+                ForEach(AppSettings.choices(.widgetFontSize),
+                        id: \.value) { choice in
+                    Text(choice.label).tag(choice.value)
+                }
+            }
+            .tint(.primary)
+            Picker(AppSettings.label(.widgetTextColor),
+                   selection: $textColor) {
+                ForEach(AppSettings.choices(.widgetTextColor),
+                        id: \.value) { choice in
+                    Text(choice.label).tag(choice.value)
+                }
+            }
+            .tint(.primary)
             DisclosureGroup("ウィジェットの背景写真") {
                 SurfacePhotoSettingsView(
                     kind: .widget,
@@ -1493,7 +1515,7 @@ struct PhoneWidgetSettingsSection: View {
                 }
             }
             .tint(.primary)
-            Text("ここは新しいウィジェットの初期値です。置いたウィジェットは長押しの「ウィジェットを編集」で、タグ・背景・操作などを個別に変えられます。肉球が済み、足跡が今日はやらないです。")
+            Text("ウィジェットの文字サイズ・色はアプリ本体の文字サイズとは別設定です。ここでは新しいウィジェットの初期値を決めます。置いたウィジェットは長押しで個別に変えられます。長押しで個別に変えた設定は、設定の初期化とバックアップの対象外です。肉球が済み、足跡が今日はやらないです。")
                 .font(.caption)
                 .foregroundStyle(.secondary)
         }
@@ -1516,6 +1538,8 @@ struct PhoneWidgetSettingsSection: View {
         .onChange(of: showRowBackground) { _, _ in onChange() }
         .onChange(of: homeActionMode) { _, _ in onChange() }
         .onChange(of: lockActionMode) { _, _ in onChange() }
+        .onChange(of: fontSize) { _, _ in onChange() }
+        .onChange(of: textColor) { _, _ in onChange() }
     }
 
     private var preview: some View {
@@ -1547,7 +1571,8 @@ struct PhoneWidgetSettingsSection: View {
                     HStack(spacing: 8) {
                         if showCharacter, !characterHidden {
                             CharacterPortrait(themeColor: Color(hex: theme.accentHex), happy: false,
-                                              accessory: "season", sleeping: true,
+                                              accessory: accessoryID, scarfColor: scarfColor,
+                                              sleeping: true,
                                               character: characterID, size: 52)
                         }
                         Text("今日はおしまい")
@@ -1573,25 +1598,41 @@ struct PhoneWidgetSettingsSection: View {
                                 }
                                 if !entry.memo.isEmpty {
                                     Text(entry.memo).font(.caption)
-                                        .foregroundStyle(showRowBackground ? theme.palette(darkAppearance: false).secondary : previewRowTextColor.opacity(0.85))
+                                        .foregroundStyle(previewSecondaryTextColor(showRowBackground ? theme.palette(darkAppearance: false).secondary : previewRowTextColor.opacity(0.85)))
                                         .lineLimit(1)
                                 }
                             }
                             Spacer(minLength: 4)
-                            if homeActionMode != "displayOnly" {
-                            if entry.startedAt != nil || entry.kind == "task" {
-                                // Match the widget: tasks get a start
-                                // button, started entries a pause
-                                // button, and sites neither.
-                                Image(systemName: entry.startedAt != nil ? "pause.fill" : "play.fill")
+                            if entry.startedAt != nil {
+                                if entry.kind == "task",
+                                   homeActionMode != "displayOnly" {
+                                    // Match the widget: only a
+                                    // started task can be paused.
+                                    Image(systemName: "pause.fill")
+                                        .font(.system(size: 16, weight: .bold))
+                                        .foregroundStyle(.white)
+                                        .frame(width: 34, height: 34)
+                                        .background(Color(hex: theme.accentHex), in: Circle())
+                                        .accessibilityLabel("\(entry.title)を一時停止する")
+                                } else {
+                                    // A started site cannot be
+                                    // paused; it keeps showing
+                                    // 開始中, like a display-only
+                                    // started task.
+                                    Text("開始中")
+                                        .font(.caption.weight(.bold))
+                                        .foregroundStyle(resolvedPreviewTextColor(.teal))
+                                }
+                            } else if entry.kind == "task",
+                                      homeActionMode != "displayOnly" {
+                                Image(systemName: "play.fill")
                                     .font(.system(size: 16, weight: .bold))
                                     .foregroundStyle(.white)
                                     .frame(width: 34, height: 34)
                                     .background(Color(hex: theme.accentHex), in: Circle())
-                                    .accessibilityLabel(entry.startedAt != nil
-                                                        ? "\(entry.title)を一時停止する"
-                                                        : "\(entry.title)を開始する")
+                                    .accessibilityLabel("\(entry.title)を開始する")
                             }
+                            if homeActionMode != "displayOnly" {
                             Image(systemName: "pawprint.fill")
                                 .font(.system(size: 18, weight: .bold))
                                 .foregroundStyle(.white)
@@ -1616,12 +1657,14 @@ struct PhoneWidgetSettingsSection: View {
                 }
             }
             .padding(6)
+            .environment(\.dynamicTypeSize, previewDynamicTypeSize)
 
             if showCharacter, !characterHidden, !previewEntries.isEmpty {
                 // Match the medium widget: large in the bottom-right,
                 // faded behind the rows like a background.
                 CharacterPortrait(themeColor: Color(hex: theme.accentHex), happy: true,
-                                  accessory: "season", sleeping: false,
+                                  accessory: accessoryID, scarfColor: scarfColor,
+                                  sleeping: false,
                                   character: characterID, size: 118)
                     .opacity(0.22)
                     .allowsHitTesting(false)
@@ -1630,7 +1673,7 @@ struct PhoneWidgetSettingsSection: View {
         }
         .frame(height: 168)
         .clipShape(RoundedRectangle(cornerRadius: 22))
-        .id("\(tag)|\(scope)|\(includeOptional)|\(background)|\(showCharacter)|\(showRowBackground)|\(homeActionMode)|\(lockActionMode)|\(widgetPhoto.version)|\(widgetPhoto.enabled)|\(widgetPhoto.mode)|\(widgetPhoto.scale)|\(widgetPhoto.offsetX)|\(widgetPhoto.offsetY)|\(previewEntries.map(\.id).joined(separator: ","))|\(pomodoroSettings.remainingWidgetShowsTime)|\(pomodoroSettings.startedWidgetShowsTime)|\(pomodoroSettings.remainingOverdueColor.rawValue)|\(pomodoroSettings.startedOverdueColor.rawValue)")
+        .id("\(tag)|\(scope)|\(includeOptional)|\(background)|\(showCharacter)|\(showRowBackground)|\(homeActionMode)|\(lockActionMode)|\(fontSize)|\(textColor)|\(accessoryID)|\(widgetPhoto.version)|\(widgetPhoto.enabled)|\(widgetPhoto.mode)|\(widgetPhoto.scale)|\(widgetPhoto.offsetX)|\(widgetPhoto.offsetY)|\(previewEntries.map(\.id).joined(separator: ","))|\(pomodoroSettings.remainingWidgetShowsTime)|\(pomodoroSettings.startedWidgetShowsTime)|\(pomodoroSettings.remainingOverdueColor.rawValue)|\(pomodoroSettings.startedOverdueColor.rawValue)")
         .accessibilityElement(children: .contain)
         .accessibilityLabel("ウィジェットの見本")
     }
@@ -1669,21 +1712,60 @@ struct PhoneWidgetSettingsSection: View {
         return Color(hex: hex)
     }
 
+    /// The preview follows the widget's 文字サイズ choices
+    /// (小 / 標準 / 大 / 特大) through Dynamic Type, so the
+    /// semantic fonts above grow and shrink like the widget.
+    private var previewDynamicTypeSize: DynamicTypeSize {
+        switch fontSize {
+        case "small": return .medium
+        case "large": return .xLarge
+        case "extraLarge": return .xxLarge
+        default: return .large
+        }
+    }
+
+    /// ウィジェットの文字の色: white / black win over the
+    /// automatic background-matched colour, as in the widget.
+    private func resolvedPreviewTextColor(
+        _ automatic: Color
+    ) -> Color {
+        switch textColor {
+        case "white": return .white
+        case "black": return .black
+        default: return automatic
+        }
+    }
+
+    private func previewSecondaryTextColor(
+        _ automatic: Color
+    ) -> Color {
+        switch textColor {
+        case "white": return Color.white.opacity(0.78)
+        case "black": return Color.black.opacity(0.68)
+        default: return automatic
+        }
+    }
+
     private var previewRowTextColor: Color {
         if showRowBackground {
-            return theme.palette(darkAppearance: false).text
+            return resolvedPreviewTextColor(
+                theme.palette(darkAppearance: false).text)
         }
         if background == "simple" {
-            return .primary
+            return resolvedPreviewTextColor(.primary)
         }
         return previewInkColor
     }
 
     private var previewInkColor: Color {
         switch background {
-        case "tag", "app": return .white
-        case "simple": return .primary
-        default: return theme.onBackgroundColor
+        case "tag", "app":
+            return resolvedPreviewTextColor(.white)
+        case "simple":
+            return resolvedPreviewTextColor(.primary)
+        default:
+            return resolvedPreviewTextColor(
+                theme.onBackgroundColor)
         }
     }
 
@@ -1746,7 +1828,7 @@ struct SurfacePhotoSettingsView: View {
                 .onChange(of: settings.enabled) { _, _ in onChange() }
 
             if !PhoneWidgetAppGroup.isAvailable {
-                Label("ウィジェット共有が使えないため、写真はこのアプリ内にだけ保存され、ウィジェットとLive Activityには表示されません。",
+                Label("共有不可のため、写真はこのアプリ内にだけ保存され、ウィジェットとLive Activityには表示されません。",
                       systemImage: "exclamationmark.triangle.fill")
                     .font(.caption)
                     .foregroundStyle(.orange)

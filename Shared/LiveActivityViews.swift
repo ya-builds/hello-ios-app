@@ -146,16 +146,147 @@ extension RemainingLockCharacterSize {
 }
 
 /// Small drawn character face for widgets and Live Activities.
+/// The accessory / scarf overlay mirrors the app portrait's
+/// dress-up choices (`BearFigure` in the app target) in the
+/// same 100x110 design box, so the real widget character wears
+/// what the settings preview shows. Callers that do not pass an
+/// accessory (the Live Activities, whose content states carry
+/// no accessory, and their small compact sizes) keep the plain
+/// character as before.
 struct WidgetCharacterFace: View {
     var characterID: String = "bear"
     var sleeping: Bool = false
     var size: CGFloat = 56
     var accent: Color = .pink
+    /// Accessory id ("season", "flower", "hat", "ribbon",
+    /// "scarf", "starPin", "glasses", "bag", "flowerCrown",
+    /// "none"), as chosen in the app.
+    var accessoryID: String = "none"
+    /// Scarf colour id ("theme", "red", ...), as chosen in
+    /// the app.
+    var scarfColorID: String = "theme"
+    /// Theme colour id, resolving the scarf's "theme" colour
+    /// and the hat colour the same way the app does.
+    var themeColorRaw: String = "teal"
+
+    private var u: CGFloat { size / 100 }
+
+    private var themeColor: Color {
+        switch themeColorRaw {
+        case "pink": return .pink
+        case "orange": return .orange
+        case "purple": return .purple
+        case "blue": return .blue
+        case "green": return .green
+        case "pastelPink": return Color(red: 0.96, green: 0.62, blue: 0.75)
+        case "mint": return Color(red: 0.45, green: 0.85, blue: 0.70)
+        case "lavender": return Color(red: 0.70, green: 0.62, blue: 0.95)
+        case "pastelYellow": return Color(red: 0.95, green: 0.80, blue: 0.35)
+        case "strawberry": return Color(red: 0.94, green: 0.38, blue: 0.52)
+        case "skySoda": return Color(red: 0.30, green: 0.72, blue: 0.92)
+        case "cocoa": return Color(red: 0.55, green: 0.36, blue: 0.24)
+        case "grapeSoda": return Color(red: 0.58, green: 0.42, blue: 0.88)
+        default: return .teal
+        }
+    }
+
+    private var scarfColor: Color {
+        switch scarfColorID {
+        case "red": return .red
+        case "pink": return .pink
+        case "blue": return .blue
+        case "yellow": return .yellow
+        case "lavender": return Color(red: 0.72, green: 0.62, blue: 0.95)
+        case "mint": return Color(red: 0.45, green: 0.85, blue: 0.70)
+        case "strawberry": return Color(red: 0.98, green: 0.62, blue: 0.72)
+        default: return themeColor
+        }
+    }
 
     var body: some View {
-        CharacterFigureView(character: characterID, size: size, sleeping: sleeping)
-            .frame(width: size * 1.12, height: size * 1.1)
-            .accessibilityHidden(true)
+        ZStack {
+            CharacterFigureView(character: characterID, size: size, sleeping: sleeping)
+            accessoryOverlay
+        }
+        .frame(width: size * 1.12, height: size * 1.1)
+        .accessibilityHidden(true)
+    }
+
+    @ViewBuilder
+    private var accessoryOverlay: some View {
+        switch accessoryID {
+        case "hat":
+            Image(systemName: "graduationcap.fill")
+                .font(.system(size: 34 * u))
+                .foregroundStyle(themeColor)
+                .offset(y: -40 * u)
+        case "flower":
+            Image(systemName: "camera.macro")
+                .font(.system(size: 27 * u))
+                .foregroundStyle(.pink)
+                .offset(x: 34 * u, y: -34 * u)
+        case "scarf":
+            Capsule().fill(scarfColor)
+                .frame(width: 46 * u, height: 13 * u)
+                .offset(y: 32 * u)
+        case "ribbon":
+            Image(systemName: "bowtie")
+                .font(.system(size: 36 * u, weight: .bold))
+                .foregroundStyle(.pink)
+                .offset(x: 26 * u, y: -38 * u)
+        case "starPin":
+            Image(systemName: "star.fill")
+                .font(.system(size: 27 * u, weight: .bold))
+                .foregroundStyle(.yellow)
+                .offset(x: 34 * u, y: -28 * u)
+        case "glasses":
+            HStack(spacing: 8 * u) {
+                Circle().stroke(Color.brown, lineWidth: 4 * u)
+                    .frame(width: 27 * u, height: 27 * u)
+                Circle().stroke(Color.brown, lineWidth: 4 * u)
+                    .frame(width: 27 * u, height: 27 * u)
+            }
+            .offset(y: -8 * u)
+        case "bag":
+            Image(systemName: "handbag.fill")
+                .font(.system(size: 34 * u))
+                .foregroundStyle(.purple)
+                .offset(x: 42 * u, y: 42 * u)
+        case "flowerCrown":
+            HStack(spacing: 0) {
+                ForEach(0..<5, id: \.self) { _ in
+                    Image(systemName: "camera.macro")
+                        .font(.system(size: 20 * u))
+                        .foregroundStyle(.pink)
+                }
+            }
+            .offset(y: -42 * u)
+        case "none":
+            EmptyView()
+        default:
+            // "season": follow the month, as in the app.
+            switch Calendar.current.component(.month, from: Date()) {
+            case 12, 1, 2:
+                Capsule().fill(scarfColor)
+                    .frame(width: 46 * u, height: 13 * u)
+                    .offset(y: 32 * u)
+            case 3, 4, 5:
+                Image(systemName: "camera.macro")
+                    .font(.system(size: 25 * u))
+                    .foregroundStyle(.pink)
+                    .offset(x: 34 * u, y: -34 * u)
+            case 6, 7, 8:
+                Image(systemName: "leaf.fill")
+                    .font(.system(size: 25 * u))
+                    .foregroundStyle(.green)
+                    .offset(x: 34 * u, y: -34 * u)
+            default:
+                Image(systemName: "leaf.fill")
+                    .font(.system(size: 25 * u))
+                    .foregroundStyle(.orange)
+                    .offset(x: 34 * u, y: -34 * u)
+            }
+        }
     }
 }
 
@@ -735,10 +866,32 @@ struct StartedEntryLiveActivityButtons: View {
         if state.appLockDisplay == .show {
             HStack(spacing: 8) {
                 button(action: "complete", title: "完了", icon: "checkmark.circle.fill")
-                button(action: "pause", title: "一時停止", icon: "pause.fill")
+                if effectiveKind == "task" {
+                    button(action: "pause", title: "一時停止", icon: "pause.fill")
+                } else {
+                    // Sites cannot be paused; the middle slot
+                    // says 開始中 instead of offering the button.
+                    startedLabel
+                }
                 button(action: "skip", title: "今日はやらない", icon: "moon.fill")
             }
         }
+    }
+
+    /// Static 開始中 capsule in the pause button's place for a
+    /// started site, same size and colours as the buttons.
+    private var startedLabel: some View {
+        Text("開始中")
+            .font(buttonFontSize.map { Font.system(size: $0).weight(.bold) }
+                  ?? .headline.weight(.bold))
+            .lineLimit(1)
+            .minimumScaleFactor(0.7)
+            .frame(maxWidth: .infinity)
+            .frame(height: buttonHeight)
+            .foregroundStyle(Color.white)
+            .background(Color(hex: state.inkHex), in: Capsule())
+            .overlay(Capsule().stroke(Color.white.opacity(0.45), lineWidth: 1))
+            .accessibilityLabel("\(state.displayTitle(kind: effectiveKind))は開始中です")
     }
 
     private func button(action: String, title: String, icon: String) -> some View {
@@ -1528,8 +1681,23 @@ struct RemainingLiveActivityTaskRows: View {
                         if (task.id.hasPrefix("task-")
                             && !task.id.hasPrefix("task-future-"))
                             || task.id.hasPrefix("site-") {
-                            actionButton(task: task, index: index,
-                                         action: task.startedAt == nil ? "start" : "pause")
+                            if task.startedAt != nil,
+                               task.id.hasPrefix("site-") {
+                                // Sites cannot be paused; say
+                                // 開始中 where the pause button
+                                // would sit.
+                                Text("開始中")
+                                    .font(.system(size: captionFontSize)
+                                        .weight(.bold))
+                                    .foregroundStyle(
+                                        overdueTextColor(task: task)
+                                            ?? skipForeground)
+                                    .lineLimit(1)
+                                    .fixedSize()
+                            } else {
+                                actionButton(task: task, index: index,
+                                             action: task.startedAt == nil ? "start" : "pause")
+                            }
                             actionButton(task: task, index: index, action: "done")
                             actionButton(task: task, index: index, action: "skip")
                         }

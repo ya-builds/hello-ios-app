@@ -241,6 +241,12 @@ struct StartedEntryLiveActivityIntent: LiveActivityIntent {
         guard AppLockStore.surfaceConfig().allowsWidgetActions else {
             return .result()
         }
+        // Sites cannot be paused (no button is shown for them;
+        // this guards a stale activity still offering one).
+        guard !(action == "pause"
+                && PhoneWidgetStore.isSiteEntry(entryID: entryID)) else {
+            return .result()
+        }
         #if MAIN_APP
         await StartedEntryLiveActivityActionHandler.handle(
             entryID: entryID,

@@ -3154,16 +3154,20 @@ enum RemainingNotificationActionHandler {
                 settings.stoppedChains["\(ruleID)|\(entryID)|completion"] = chainStartValue
             }
             settings.save()
-            removePendingTimingNotifications(userInfo: userInfo)
-            postNotificationsChanged()
+            finishStop {
+                await removePendingTimingNotificationsAndWait(
+                    userInfo: userInfo)
+            }
             return
         }
         if let entryID = userInfo["entryID"] as? String, !entryID.isEmpty,
            let phase = userInfo["phase"] as? String {
             settings.stoppedChains["\(ruleID)|\(entryID)|\(phase)"] = chainStartValue
             settings.save()
-            removePendingTimingNotifications(userInfo: userInfo)
-            postNotificationsChanged()
+            finishStop {
+                await removePendingTimingNotificationsAndWait(
+                    userInfo: userInfo)
+            }
             return
         }
 
@@ -3176,8 +3180,10 @@ enum RemainingNotificationActionHandler {
             let chainStart = Double(userInfo["chainStart"] as? String ?? "") ?? Date().timeIntervalSince1970
             settings.stoppedChains["\(ruleID)|task|\(occurrenceID)"] = chainStart
             settings.save()
-            removePendingTaskNotifications(userInfo: userInfo)
-            postNotificationsChanged()
+            finishStop {
+                await removePendingTaskNotificationsAndWait(
+                    userInfo: userInfo)
+            }
             return
         }
 
@@ -3194,15 +3200,34 @@ enum RemainingNotificationActionHandler {
         }
         settings.save()
 
-        let center = UNUserNotificationCenter.current()
-        Task {
+        finishStop {
+            let center = UNUserNotificationCenter.current()
             let pending = await center.pendingNotificationRequests()
             center.removePendingNotificationRequests(withIdentifiers: pending.map(\.identifier).filter {
                 $0.hasPrefix("remaining.\(ruleID).") || $0.hasPrefix("remaining.snooze.\(ruleID)")
             })
+        }
+    }
+
+    /// After a stop, rebuilds the notifications straight away
+    /// through the same route a 完了 action uses: the change
+    /// is posted for the open screen, and the background
+    /// updater rebuilds when the app is not active. The
+    /// stopped chain's reservations are removed first, so
+    /// the rebuild refills the freed places within the
+    /// existing 64-request budget and priority order.
+    private static func finishStop(
+        removing remove: @escaping () async -> Void
+    ) {
+        Task {
+            await remove()
             await MainActor.run {
-                NotificationCenter.default.post(name: Notification.Name("pocketLink.notificationsChanged"), object: nil)
+                NotificationCenter.default.post(
+                    name: Notification.Name(
+                        "pocketLink.notificationsChanged"),
+                    object: nil)
             }
+            await BackgroundHomeUpdater.runIfAppNotActive()
         }
     }
 
@@ -3210,35 +3235,51 @@ enum RemainingNotificationActionHandler {
     /// task occurrence named in `userInfo`, leaving other occurrences of
     /// the same rule untouched.
     static func removePendingTaskNotifications(userInfo: [AnyHashable: Any]) {
+        Task {
+            await removePendingTaskNotificationsAndWait(
+                userInfo: userInfo)
+        }
+    }
+
+    static func removePendingTaskNotificationsAndWait(
+        userInfo: [AnyHashable: Any]
+    ) async {
         guard let ruleID = userInfo["ruleID"] as? String,
               let occurrenceID = userInfo["occurrenceID"] as? String else { return }
         let definitionID = userInfo["definitionID"] as? String
         let scheduledDay = userInfo["scheduledDay"] as? String
         let center = UNUserNotificationCenter.current()
-        Task {
-            let pending = await center.pendingNotificationRequests()
-            center.removePendingNotificationRequests(withIdentifiers: pending.filter { request in
-                if request.identifier.hasPrefix("remaining.\(ruleID).task.\(occurrenceID).")
-                    || request.identifier == "remaining.snooze.\(ruleID).task.\(occurrenceID)" {
-                    return true
-                }
-                // Reservations made before the occurrence existed carry a
-                // placeholder ID and later ones its real ID; matching by
-                // definition and scheduled day catches both.
-                let info = request.content.userInfo
-                return info["kind"] as? String == "task"
-                    && info["ruleID"] as? String == ruleID
-                    && definitionID != nil
-                    && info["definitionID"] as? String == definitionID
-                    && scheduledDay != nil
-                    && info["scheduledDay"] as? String == scheduledDay
-            }.map(\.identifier))
-        }
+        let pending = await center.pendingNotificationRequests()
+        center.removePendingNotificationRequests(withIdentifiers: pending.filter { request in
+            if request.identifier.hasPrefix("remaining.\(ruleID).task.\(occurrenceID).")
+                || request.identifier == "remaining.snooze.\(ruleID).task.\(occurrenceID)" {
+                return true
+            }
+            // Reservations made before the occurrence existed carry a
+            // placeholder ID and later ones its real ID; matching by
+            // definition and scheduled day catches both.
+            let info = request.content.userInfo
+            return info["kind"] as? String == "task"
+                && info["ruleID"] as? String == ruleID
+                && definitionID != nil
+                && info["definitionID"] as? String == definitionID
+                && scheduledDay != nil
+                && info["scheduledDay"] as? String == scheduledDay
+        }.map(\.identifier))
     }
 
     /// Removes pending reservations for the timing entry/entries named
     /// in `userInfo` (one phase when a phase is present).
     static func removePendingTimingNotifications(userInfo: [AnyHashable: Any]) {
+        Task {
+            await removePendingTimingNotificationsAndWait(
+                userInfo: userInfo)
+        }
+    }
+
+    static func removePendingTimingNotificationsAndWait(
+        userInfo: [AnyHashable: Any]
+    ) async {
         let entryIDs: [String]
         if let text = userInfo["entryIDs"] as? String, !text.isEmpty {
             entryIDs = text.split(separator: ",").map(String.init)
@@ -3249,20 +3290,18 @@ enum RemainingNotificationActionHandler {
         }
         let phase = userInfo["phase"] as? String
         let center = UNUserNotificationCenter.current()
-        Task {
-            let pending = await center.pendingNotificationRequests()
-            center.removePendingNotificationRequests(withIdentifiers: pending.filter { request in
-                let info = request.content.userInfo
-                if let infoEntryIDs = info["entryIDs"] as? String {
-                    let ids = infoEntryIDs.split(separator: ",").map(String.init)
-                    if !Set(ids).isDisjoint(with: Set(entryIDs)) { return true }
-                }
-                guard let infoEntryID = info["entryID"] as? String,
-                      entryIDs.contains(infoEntryID) else { return false }
-                if let phase, info["phase"] as? String != phase { return false }
-                return true
-            }.map(\.identifier))
-        }
+        let pending = await center.pendingNotificationRequests()
+        center.removePendingNotificationRequests(withIdentifiers: pending.filter { request in
+            let info = request.content.userInfo
+            if let infoEntryIDs = info["entryIDs"] as? String {
+                let ids = infoEntryIDs.split(separator: ",").map(String.init)
+                if !Set(ids).isDisjoint(with: Set(entryIDs)) { return true }
+            }
+            guard let infoEntryID = info["entryID"] as? String,
+                  entryIDs.contains(infoEntryID) else { return false }
+            if let phase, info["phase"] as? String != phase { return false }
+            return true
+        }.map(\.identifier))
     }
 
     static func postNotificationsChanged() {

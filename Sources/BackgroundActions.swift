@@ -720,7 +720,11 @@ enum PendingActionApplier {
                     } else if action.action == "skip" {
                         linkStore.setSkippedToday(item, true, at: action.createdAt)
                     } else if action.action == "pause" {
-                        _ = linkStore.pauseToday(item, at: action.createdAt)
+                        // Sites cannot be paused: a queued
+                        // pause (for example from an older
+                        // widget) leaves the started site
+                        // showing as started. Task pause is
+                        // unchanged below.
                     } else if action.action == "undoDone" {
                         linkStore.setDoneToday(item, false, at: action.createdAt)
                         hooks.revokeSiteDone(id, actionDay)
@@ -1539,7 +1543,20 @@ todayTags.includes(tags: item.tagNames)
                 return entry
             }
         }
-        let snapshot = PhoneWidgetSnapshot(
+        var widgetDefaults = PhoneWidgetDefaults(
+            tag: AppSettings.string(.widgetTag),
+            scope: AppSettings.string(.widgetScope),
+            includeOptional: AppSettings.bool(.widgetIncludeOptional),
+            background: AppSettings.string(.widgetBackground),
+            showCharacter: AppSettings.bool(.widgetShowCharacter),
+            showRowBackground: AppSettings.bool(.widgetShowRowBackground),
+            homeActionMode: AppSettings.string(.widgetHomeActionMode),
+            lockActionMode: AppSettings.string(.widgetLockActionMode),
+            widgetPhoto: widgetPhoto,
+            liveActivityPhoto: liveActivityPhoto)
+        widgetDefaults.fontSize = AppSettings.string(.widgetFontSize)
+        widgetDefaults.textColor = AppSettings.string(.widgetTextColor)
+        var snapshot = PhoneWidgetSnapshot(
             generatedAt: Date(),
             dayBoundaryMinutes: taskStore.dayBoundaryMinutes,
             tags: linkStore.categories.map {
@@ -1547,17 +1564,7 @@ todayTags.includes(tags: item.tagNames)
                                kind: taskStore.isTaskTag($0) ? "task" : "normal")
             },
             days: days,
-            defaults: PhoneWidgetDefaults(
-                tag: AppSettings.string(.widgetTag),
-                scope: AppSettings.string(.widgetScope),
-                includeOptional: AppSettings.bool(.widgetIncludeOptional),
-                background: AppSettings.string(.widgetBackground),
-                showCharacter: AppSettings.bool(.widgetShowCharacter),
-                showRowBackground: AppSettings.bool(.widgetShowRowBackground),
-                homeActionMode: AppSettings.string(.widgetHomeActionMode),
-                lockActionMode: AppSettings.string(.widgetLockActionMode),
-                widgetPhoto: widgetPhoto,
-                liveActivityPhoto: liveActivityPhoto),
+            defaults: widgetDefaults,
             themeID: rewardPoints.resolvedThemeID(),
             themeMode: rewardPoints.themeMode,
             selectedThemeID: rewardPoints.selectedThemeID,
@@ -1578,6 +1585,7 @@ todayTags.includes(tags: item.tagNames)
             appLockDisplayRaw: AppLockStore.currentConfig()
                 .effectiveWidgetDisplay.rawValue
         )
+        snapshot.scarfColor = AppSettings.string(.bearScarfColor)
         PhoneWidgetSync.publish(snapshot)
     }
 }
@@ -2636,6 +2644,21 @@ enum CombinedBackupBuilder {
         }
         let backupFontStyle = AppSettings.string(.fontStyle) == "large"
             ? "standard" : AppSettings.string(.fontStyle)
+        var backupWidgetDefaults = PhoneWidgetDefaults(
+            tag: AppSettings.string(.widgetTag),
+            scope: AppSettings.string(.widgetScope),
+            includeOptional: AppSettings.bool(.widgetIncludeOptional),
+            background: AppSettings.string(.widgetBackground),
+            showCharacter: AppSettings.bool(.widgetShowCharacter),
+            showRowBackground: AppSettings.bool(.widgetShowRowBackground),
+            homeActionMode: AppSettings.string(.widgetHomeActionMode),
+            lockActionMode: AppSettings.string(.widgetLockActionMode),
+            widgetPhoto: StoredJSON.loadStringEncoded(SurfacePhotoSettings.self, raw: AppSettings.string(.widgetPhotoSettings))?.normalized ?? SurfacePhotoSettings(),
+            liveActivityPhoto: StoredJSON.loadStringEncoded(SurfacePhotoSettings.self, raw: AppSettings.string(.liveActivityPhotoSettings))?.normalized ?? SurfacePhotoSettings())
+        backupWidgetDefaults.fontSize =
+            AppSettings.string(.widgetFontSize)
+        backupWidgetDefaults.textColor =
+            AppSettings.string(.widgetTextColor)
         let settings = SettingsBackup(
             displayMode: AppSettings.string(.displayMode),
             initialCategory: AppSettings.string(.initialCategory),
@@ -2713,17 +2736,7 @@ enum CombinedBackupBuilder {
                 customBackgroundData: CustomBackgroundStore.loadData(),
                 alternateIconName: UIApplication.shared.alternateIconName ?? "",
                 points: rewardPoints.exportState(),
-                widgetDefaults: PhoneWidgetDefaults(
-                    tag: AppSettings.string(.widgetTag),
-                    scope: AppSettings.string(.widgetScope),
-                    includeOptional: AppSettings.bool(.widgetIncludeOptional),
-                    background: AppSettings.string(.widgetBackground),
-                    showCharacter: AppSettings.bool(.widgetShowCharacter),
-                    showRowBackground: AppSettings.bool(.widgetShowRowBackground),
-                    homeActionMode: AppSettings.string(.widgetHomeActionMode),
-                    lockActionMode: AppSettings.string(.widgetLockActionMode),
-                    widgetPhoto: StoredJSON.loadStringEncoded(SurfacePhotoSettings.self, raw: AppSettings.string(.widgetPhotoSettings))?.normalized ?? SurfacePhotoSettings(),
-                    liveActivityPhoto: StoredJSON.loadStringEncoded(SurfacePhotoSettings.self, raw: AppSettings.string(.liveActivityPhotoSettings))?.normalized ?? SurfacePhotoSettings()),
+                widgetDefaults: backupWidgetDefaults,
                 widgetPhoto: StoredJSON.loadStringEncoded(SurfacePhotoSettings.self, raw: AppSettings.string(.widgetPhotoSettings))?.normalized ?? SurfacePhotoSettings(),
                 widgetPhotoData: SurfacePhotoLocalStore.loadData(.widget),
                 liveActivityPhoto: StoredJSON.loadStringEncoded(SurfacePhotoSettings.self, raw: AppSettings.string(.liveActivityPhotoSettings))?.normalized ?? SurfacePhotoSettings(),
@@ -3127,7 +3140,7 @@ struct BackupSettingsSection: View {
                     systemImage: "archivebox")
             }
             .disabled(store.isRunning || !store.isConfigured)
-            Text("バックアップはZIPファイルです。保存ページは頻度設定に従って含め、「保存ページも含めてバックアップ」では頻度に関係なく、その時点の保存ページを全部含めます。含めたファイルの名前の末尾は「-full」になります。")
+            Text("バックアップはZIPファイルです。保存ページは頻度設定に従って含め、「保存ページも含めてバックアップ」では頻度に関係なく、その時点の保存ページを全部含めます。含めたファイルの名前の末尾は「-full」になります。新しいウィジェットの初期値は含みますが、長押しで個別に変えたウィジェット設定は、設定の初期化とバックアップの対象外です。")
                 .font(.footnote)
                 .foregroundStyle(.secondary)
             Button { onRestore() } label: {

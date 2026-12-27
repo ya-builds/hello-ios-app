@@ -12,6 +12,14 @@ import WidgetKit
 @MainActor
 enum StartedEntryLiveActivityActionHandler {
     static func handle(entryID: String, action: String, at date: Date = Date()) async {
+        // Sites cannot be paused: a pause arriving for a site
+        // (for example from an older activity) leaves the
+        // started entry as it is, so the 開始中 display stays.
+        // Task pause is unchanged below.
+        if entryID.hasPrefix("site-"), action == "pause" {
+            await syncCurrentStoredAndWait()
+            return
+        }
         var applied = false
         if entryID.hasPrefix("task-"),
            let occurrenceID = UUID(uuidString: String(entryID.dropFirst(5))) {

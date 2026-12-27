@@ -37,7 +37,7 @@ struct StorageCategory: Identifiable, Equatable {
     var count: Int?
     var countUnit: String = "件"
     /// Short note shown under the row, e.g. 概算 or
-    /// 共有エリアが使えません.
+    /// 共有不可.
     var note: String?
 
     var id: String { kind.rawValue }
@@ -516,7 +516,7 @@ enum StorageBreakdownScanner {
                 bytes: shared.bytes, count: shared.count,
                 countUnit: "ファイル",
                 note: sharedContainer == nil
-                    ? "共有エリアが使えません" : nil),
+                    ? "共有不可" : nil),
             StorageCategory(
                 kind: .other, title: "その他",
                 systemImage: "folder",

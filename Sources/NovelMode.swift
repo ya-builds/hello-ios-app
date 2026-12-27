@@ -3652,7 +3652,7 @@ struct NovelSettingsSection: View {
                     Text("時間送り").tag("time")
                 }
                 .tint(.primary)
-                Picker("文字サイズ", selection: binding(\.fontScale)) {
+                Picker("小説モードの文字サイズ", selection: binding(\.fontScale)) {
                     Text("変更しない").tag(0.0)
                     Text("小").tag(0.85)
                     Text("標準").tag(1.0)
@@ -3670,7 +3670,7 @@ struct NovelSettingsSection: View {
                 }
                 .tint(.primary)
             }
-            Text("登録ドメインのサイトを開くと、前へ・TOP・次へのバーと続き位置が使えます。自動送りはバーのボタンを押したときだけ始まり、秒数はバーで変えます。次ページの判定はサイトによって当たらないことがあります。文字サイズと背景色を変えると、ページの配置が崩れることがあります。")
+            Text("登録ドメインのサイトを開くと、前へ・TOP・次へのバーと続き位置が使えます。自動送りはバーのボタンを押したときだけ始まり、秒数はバーで変えます。次ページの判定はサイトによって当たらないことがあります。小説モードの文字サイズと背景色を変えると、ページの配置が崩れることがあります。")
                 .font(.caption)
                 .foregroundStyle(.secondary)
 

@@ -92,20 +92,20 @@ enum WidgetRowBackgroundOption: String, AppEnum {
 }
 
 enum WidgetActionOption: String, AppEnum {
-    case automatic, immediate, twoStep, displayOnly
+    case automatic, immediate, displayOnly
     static var typeDisplayRepresentation = TypeDisplayRepresentation(name: "操作")
     static var caseDisplayRepresentations: [WidgetActionOption: DisplayRepresentation] = [
         .automatic: "アプリの設定に従う",
         .immediate: "即時",
-        .twoStep: "二段階",
         .displayOnly: "変更なし（表示だけ）"
     ]
 }
 
 enum WidgetFontSizeOption: String, AppEnum {
-    case small, standard, large, extraLarge
-    static var typeDisplayRepresentation = TypeDisplayRepresentation(name: "文字サイズ")
+    case app, small, standard, large, extraLarge
+    static var typeDisplayRepresentation = TypeDisplayRepresentation(name: "ウィジェットの文字サイズ")
     static var caseDisplayRepresentations: [WidgetFontSizeOption: DisplayRepresentation] = [
+        .app: "アプリの設定に従う",
         .small: "小",
         .standard: "標準",
         .large: "大",
@@ -114,27 +114,46 @@ enum WidgetFontSizeOption: String, AppEnum {
 
     var scale: CGFloat {
         switch self {
+        case .app, .standard: return 1
         case .small: return 0.85
-        case .standard: return 1
         case .large: return 1.15
         case .extraLarge: return 1.3
         }
     }
+
+    /// The concrete size: an explicit choice on this widget
+    /// wins; "アプリの設定に従う" follows the app-side default
+    /// carried in the snapshot.
+    func resolved(appDefaultRaw: String) -> WidgetFontSizeOption {
+        guard self == .app else { return self }
+        let appDefault = WidgetFontSizeOption(rawValue: appDefaultRaw)
+        return appDefault == .app ? .standard : (appDefault ?? .standard)
+    }
 }
 
 enum WidgetTextColorOption: String, AppEnum {
-    case automatic, white, black
+    case app, automatic, white, black
     static var typeDisplayRepresentation = TypeDisplayRepresentation(name: "文字の色")
     static var caseDisplayRepresentations: [WidgetTextColorOption: DisplayRepresentation] = [
-        .automatic: "自動",
+        .app: "アプリの設定に従う",
+        .automatic: "自動（背景に合わせる）",
         .white: "白",
         .black: "黒"
     ]
 
+    /// The concrete colour choice: an explicit choice on this
+    /// widget wins; "アプリの設定に従う" follows the app-side
+    /// default carried in the snapshot.
+    func resolved(appDefaultRaw: String) -> WidgetTextColorOption {
+        guard self == .app else { return self }
+        let appDefault = WidgetTextColorOption(rawValue: appDefaultRaw)
+        return appDefault == .app ? .automatic : (appDefault ?? .automatic)
+    }
+
     /// The chosen colour, or the automatic (theme) colour.
     func resolve(_ automatic: Color) -> Color {
         switch self {
-        case .automatic: return automatic
+        case .app, .automatic: return automatic
         case .white: return .white
         case .black: return .black
         }
@@ -143,7 +162,7 @@ enum WidgetTextColorOption: String, AppEnum {
     /// Secondary text: same choice, slightly faded.
     func resolveSecondary(_ automatic: Color) -> Color {
         switch self {
-        case .automatic: return automatic
+        case .app, .automatic: return automatic
         case .white: return Color.white.opacity(0.78)
         case .black: return Color.black.opacity(0.68)
         }
@@ -202,10 +221,10 @@ struct HelloWidgetConfigurationIntent: WidgetConfigurationIntent {
     @Parameter(title: "操作", default: .automatic)
     var actionMode: WidgetActionOption
 
-    @Parameter(title: "文字サイズ", default: .standard)
+    @Parameter(title: "ウィジェットの文字サイズ", default: .app)
     var fontSize: WidgetFontSizeOption
 
-    @Parameter(title: "文字の色", default: .automatic)
+    @Parameter(title: "文字の色", default: .app)
     var textColor: WidgetTextColorOption
 
     init() {}
@@ -240,21 +259,16 @@ struct HelloWidgetActionIntent: AppIntent {
     @Parameter(title: "論理日")
     var logicalDayEpoch: Double
 
-    @Parameter(title: "操作方式")
-    var mode: String
-
     init() {
         entryID = ""
         action = "done"
         logicalDayEpoch = 0
-        mode = "immediate"
     }
 
-    init(entryID: String, action: String, logicalDay: Date, mode: String) {
+    init(entryID: String, action: String, logicalDay: Date) {
         self.entryID = entryID
         self.action = action
         self.logicalDayEpoch = logicalDay.timeIntervalSince1970
-        self.mode = mode
     }
 
     func perform() async throws -> some IntentResult {
@@ -262,22 +276,13 @@ struct HelloWidgetActionIntent: AppIntent {
         guard AppLockStore.loadSharedConfig().allowsWidgetActions else {
             return .result()
         }
-        let logicalDay = Date(timeIntervalSince1970: logicalDayEpoch)
-        if mode == "twoStep", action != "start" {
-            let confirmation = PhoneWidgetStore.loadConfirmation()
-            let matches = confirmation?.entryID == entryID
-                && confirmation?.action == action
-                && confirmation?.logicalDay == logicalDay
-            if !matches {
-                PhoneWidgetStore.saveConfirmation(
-                    PhoneWidgetConfirmation(entryID: entryID, action: action,
-                                            logicalDay: logicalDay, createdAt: Date())
-                )
-                WidgetCenter.shared.reloadAllTimelines()
-                return .result()
-            }
+        // Sites cannot be paused (no button is shown for them;
+        // this guards a stale widget still offering one).
+        guard !(action == "pause"
+                && PhoneWidgetStore.isSiteEntry(entryID: entryID)) else {
+            return .result()
         }
-        PhoneWidgetStore.saveConfirmation(nil)
+        let logicalDay = Date(timeIntervalSince1970: logicalDayEpoch)
         let now = Date()
         let actionID = UUID()
         PhoneWidgetStore.enqueueAction(
@@ -428,6 +433,46 @@ private func midnights(after now: Date, upTo limit: Date) -> [Date] {
     return result
 }
 
+/// Picks at most `limit` timeline dates from prioritised
+/// groups: earlier groups are kept whole, later groups fill
+/// the remaining slots. A group that does not fit whole is
+/// thinned evenly across its span (first and last kept)
+/// instead of prefix-cut, so the tail of the day is not the
+/// part that silently disappears. Duplicates keep the
+/// highest-priority occurrence. The result is sorted.
+private func prioritizedTimelineDates(
+    groups: [[Date]], limit: Int
+) -> [Date] {
+    var chosen: [Date] = []
+    var seen: Set<Date> = []
+    for group in groups {
+        let candidates = Array(Set(group).subtracting(seen)).sorted()
+        let slots = limit - chosen.count
+        guard slots > 0 else { break }
+        let picked: [Date]
+        if candidates.count <= slots {
+            picked = candidates
+        } else if slots == 1 {
+            picked = Array(candidates.prefix(1))
+        } else {
+            // Evenly spaced indices, first and last included.
+            var indices: [Int] = []
+            for step in 0..<slots {
+                let index = Int((Double(step)
+                    * Double(candidates.count - 1)
+                    / Double(slots - 1)).rounded())
+                if indices.last != index {
+                    indices.append(index)
+                }
+            }
+            picked = indices.map { candidates[$0] }
+        }
+        chosen += picked
+        seen.formUnion(picked)
+    }
+    return chosen.sorted()
+}
+
 // MARK: - Timeline
 
 struct HelloWidgetEntry: TimelineEntry {
@@ -450,28 +495,42 @@ struct HelloWidgetProvider: AppIntentTimelineProvider {
     func timeline(for configuration: HelloWidgetConfigurationIntent, in context: Context) async -> Timeline<HelloWidgetEntry> {
         let now = Date()
         let snapshot = PhoneWidgetStore.loadSnapshot()
-        var dates = [now]
+        // Highest priority, always kept: now, each logical-day
+        // rollover the snapshot covers (so the widget switches
+        // at the rollover time without the app being opened),
+        // and each midnight (so the inline date rolls over even
+        // when the logical day starts later).
+        var boundaryDates = [now]
         if let snapshot {
-            // Switch at each logical-day rollover the snapshot covers,
-            // even if the app is not opened in between.
-            dates += snapshot.days.map(\.validFrom).filter { $0 > now }
+            boundaryDates += snapshot.days.map(\.validFrom)
+                .filter { $0 > now }
         }
         let refresh = snapshot?.days.last.map {
             Calendar.current.date(byAdding: .day, value: 1, to: $0.validFrom) ?? now.addingTimeInterval(3600)
         } ?? now.addingTimeInterval(3600)
-        dates += midnights(after: now, upTo: refresh)
-        // Feedback rows disappear (and the next row slides up)
-        // when their ten seconds run out.
-        dates += PhoneWidgetStore.loadFeedbacks().map(\.expiresAt).filter { $0 > now }
-        // Rows take the 超過の色 once their start time or
+        boundaryDates += midnights(after: now, upTo: refresh)
+        // Time-of-day changes: feedback rows disappear (and the
+        // next row slides up) when their ten seconds run out;
+        // rows take the 超過の色 once their start time or
         // deadline passes, started rows once their estimate
         // passes, and 直近 order changes when an entry enters
-        // the near range, even if the app is not opened.
-        if let day = snapshot?.day(for: now) {
+        // the near range, even if the app is not opened. Those
+        // falling inside the current logical day come next;
+        // moments after the next rollover only fill what is
+        // left of the 64-entry budget.
+        var todayMoments = PhoneWidgetStore.loadFeedbacks()
+            .map(\.expiresAt).filter { $0 > now }
+        var laterMoments: [Date] = []
+        if let snapshot, let day = snapshot.day(for: now) {
+            let dayEnd = snapshot.days
+                .first { $0.validFrom > day.validFrom }?.validFrom
+                ?? Calendar.current.date(
+                    byAdding: .day, value: 1, to: day.validFrom)
+                ?? refresh
             let settings = PomodoroStore.loadSettings()
             let range = TimeInterval(
                 min(max(settings.remainingNearMinutes, 1), 1440) * 60)
-            dates += day.entries.flatMap { entry -> [Date] in
+            let moments = day.entries.flatMap { entry -> [Date] in
                 var moments = [entry.scheduledStartAt, entry.deadlineAt]
                     .compactMap { $0 }
                 if settings.remainingTaskSelectionMode == .near {
@@ -486,10 +545,13 @@ struct HelloWidgetProvider: AppIntentTimelineProvider {
                 }
                 return moments
             }.filter { $0 > now }
+            todayMoments += moments.filter { $0 < dayEnd }
+            laterMoments += moments.filter { $0 >= dayEnd }
         }
-        // Cap the timeline: near-entry and estimate moments
-        // added above can otherwise multiply the entry count.
-        let entries = Array(Set(dates)).sorted().prefix(64).map {
+        let dates = prioritizedTimelineDates(
+            groups: [boundaryDates, todayMoments, laterMoments],
+            limit: 64)
+        let entries = dates.map {
             HelloWidgetEntry(date: $0, snapshot: snapshot, configuration: configuration)
         }
         return Timeline(entries: entries, policy: .after(max(refresh, now.addingTimeInterval(900))))
@@ -507,6 +569,8 @@ private struct ResolvedWidgetConfig {
     var showCharacter: Bool
     var showRowBackground: Bool
     var actionMode: String
+    var fontSize: WidgetFontSizeOption
+    var textColor: WidgetTextColorOption
 }
 
 private func resolveConfig(entry: HelloWidgetEntry, family: WidgetFamily) -> ResolvedWidgetConfig {
@@ -534,11 +598,22 @@ private func resolveConfig(entry: HelloWidgetEntry, family: WidgetFamily) -> Res
             ? (defaults.showRowBackground ?? true)
             : config.rowBackground == .on,
         // Face ID lock: no actions while titles are hidden.
-        actionMode: (entry.snapshot?.appLockDisplay ?? .show) != .show
-            ? "displayOnly"
-            : (config.actionMode == .automatic
+        // An action mode this version does not know (left in
+        // the app defaults by another version) shows only,
+        // rather than acting on an unknown meaning.
+        actionMode: {
+            guard (entry.snapshot?.appLockDisplay ?? .show) == .show
+            else { return "displayOnly" }
+            let mode = config.actionMode == .automatic
                 ? (isLock ? defaults.lockActionMode : defaults.homeActionMode)
-                : config.actionMode.rawValue)
+                : config.actionMode.rawValue
+            return ["immediate", "displayOnly"].contains(mode)
+                ? mode : "displayOnly"
+        }(),
+        fontSize: config.fontSize.resolved(
+            appDefaultRaw: defaults.fontSize),
+        textColor: config.textColor.resolved(
+            appDefaultRaw: defaults.textColor)
     )
 }
 
@@ -670,16 +745,18 @@ struct HelloWidgetView: View {
     }
     /// Home-screen text colour choice; lock screen stays automatic.
     private func textColor(_ automatic: Color) -> Color {
-        isAccessoryFamily ? automatic : entry.configuration.textColor.resolve(automatic)
+        isAccessoryFamily ? automatic : config.textColor.resolve(automatic)
     }
     private func secondaryTextColor(_ automatic: Color) -> Color {
-        isAccessoryFamily ? automatic : entry.configuration.textColor.resolveSecondary(automatic)
+        isAccessoryFamily ? automatic : config.textColor.resolveSecondary(automatic)
     }
 
     var body: some View {
         let result = visibleEntries(entry: entry, config: config)
         Group {
-            if (entry.snapshot?.appLockDisplay ?? .show) == .hide {
+            if isAccessoryFamily && !PhoneWidgetStore.isAppGroupAvailable {
+                sharedUnavailableView
+            } else if (entry.snapshot?.appLockDisplay ?? .show) == .hide {
                 lockedView
             } else if (entry.snapshot?.appLockDisplay ?? .show) == .countOnly {
                 countOnlyView(count: result.entries.count)
@@ -697,7 +774,7 @@ struct HelloWidgetView: View {
             }
         }
         .widgetFontScale(family == .systemMedium || family == .systemLarge
-                         ? entry.configuration.fontSize.scale : 1)
+                         ? config.fontSize.scale : 1)
         .containerBackground(for: .widget) { backgroundView }
         .widgetURL(tagURL)
     }
@@ -705,6 +782,38 @@ struct HelloWidgetView: View {
     private var tagURL: URL? {
         let encoded = config.tag.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? ""
         return URL(string: "mainichi-chotto://tag/\(encoded)")
+    }
+
+    /// App Group sharing unavailable on the lock screen: say
+    /// so instead of showing a remaining count of zero.
+    private var sharedUnavailableView: some View {
+        Group {
+            switch family {
+            case .accessoryInline:
+                Label("共有不可", systemImage: "pawprint.fill")
+            case .accessoryCircular:
+                VStack(spacing: 1) {
+                    Image(systemName: "pawprint.fill")
+                        .font(.system(size: 17, weight: .bold))
+                    Text("共有不可")
+                        .font(.caption.weight(.bold))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.7)
+                }
+            default:
+                HStack(spacing: 4) {
+                    Image(systemName: "pawprint.fill")
+                        .font(.subheadline.weight(.bold))
+                    Text("共有不可")
+                        .font(.headline.weight(.semibold))
+                        .lineLimit(1)
+                    Spacer(minLength: 4)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity,
+                       alignment: .topLeading)
+            }
+        }
+        .accessibilityLabel("共有不可")
     }
 
     /// Face ID lock, 内容を隠す: character and a lock note only.
@@ -756,7 +865,10 @@ struct HelloWidgetView: View {
                             characterID: entry.snapshot?.characterID ?? "bear",
                             sleeping: count == 0,
                             size: family == .systemLarge ? 76 : 58,
-                            accent: Color(hex: theme.accentHex))
+                            accent: Color(hex: theme.accentHex),
+                            accessoryID: entry.snapshot?.accessoryID ?? "none",
+                            scarfColorID: entry.snapshot?.scarfColor ?? "theme",
+                            themeColorRaw: entry.snapshot?.themeColorRaw ?? "teal")
                     }
                     VStack(alignment: .leading, spacing: 2) {
                         Text(count == 0 ? "今日はおしまい" : "残り\(count)件")
@@ -851,7 +963,7 @@ struct HelloWidgetView: View {
                 } else if entry.snapshot == nil {
                     Text(PhoneWidgetStore.isAppGroupAvailable
                          ? "アプリを開いてください"
-                         : "共有設定が使えません")
+                         : "共有不可")
                         .font(.headline.weight(.semibold))
                         .foregroundStyle(textColor(theme.onBackgroundColor))
                     Spacer()
@@ -860,7 +972,10 @@ struct HelloWidgetView: View {
                         if config.showCharacter {
                             WidgetCharacterFace(characterID: entry.snapshot?.characterID ?? "bear",
                                                 sleeping: true, size: family == .systemLarge ? 76 : 58,
-                                                accent: Color(hex: theme.accentHex))
+                                                accent: Color(hex: theme.accentHex),
+                                                accessoryID: entry.snapshot?.accessoryID ?? "none",
+                                                scarfColorID: entry.snapshot?.scarfColor ?? "theme",
+                                                themeColorRaw: entry.snapshot?.themeColorRaw ?? "teal")
                         }
                         Text("今日はおしまい")
                             .font(.title3.weight(.bold))
@@ -899,7 +1014,10 @@ struct HelloWidgetView: View {
                 WidgetCharacterFace(characterID: entry.snapshot?.characterID ?? "bear",
                                     sleeping: false,
                                     size: family == .systemLarge ? 168 : 118,
-                                    accent: Color(hex: theme.accentHex))
+                                    accent: Color(hex: theme.accentHex),
+                                    accessoryID: entry.snapshot?.accessoryID ?? "none",
+                                    scarfColorID: entry.snapshot?.scarfColor ?? "theme",
+                                    themeColorRaw: entry.snapshot?.themeColorRaw ?? "teal")
                     .opacity(0.22)
                     .allowsHitTesting(false)
                     .offset(x: 18, y: 18)
@@ -981,9 +1099,12 @@ struct HelloWidgetView: View {
             }
             Spacer(minLength: 4)
             if isStarted(item: item, day: day) {
-                if config.actionMode != "displayOnly", let day {
+                if item.kind == "task",
+                   config.actionMode != "displayOnly", let day {
                     actionButton(item: item, day: day, action: "pause")
                 } else {
+                    // Sites cannot be paused, and display-only
+                    // mode offers no button either: 開始中.
                     Text("開始中")
                         .font(.caption.weight(.bold))
                         .foregroundStyle(textColor(.teal))
@@ -1068,42 +1189,24 @@ struct HelloWidgetView: View {
     }
 
     private func actionButton(item: PhoneWidgetEntry, day: PhoneWidgetDay, action: String) -> some View {
-        let confirmation = PhoneWidgetStore.loadConfirmation()
-        let confirming = config.actionMode == "twoStep"
-            && confirmation?.entryID == item.id
-            && confirmation?.action == action
-            && confirmation?.logicalDay == day.logicalDay
         let isDone = action == "done"
         let isStart = action == "start"
         let isPause = action == "pause"
         return Button(intent: HelloWidgetActionIntent(entryID: item.id, action: action,
-                                                      logicalDay: day.logicalDay,
-                                                      mode: config.actionMode)) {
+                                                      logicalDay: day.logicalDay)) {
             ZStack {
                 Circle()
-                    .fill(confirming
-                          ? Color.orange
-                          : (isDone || isStart || isPause ? Color(hex: theme.accentHex) : Color.white.opacity(0.9)))
-                Image(systemName: confirming ? "checkmark" : (isStart ? "play.fill" : (isPause ? "pause.fill" : (isDone ? "pawprint.fill" : "shoeprints.fill"))))
+                    .fill(isDone || isStart || isPause ? Color(hex: theme.accentHex) : Color.white.opacity(0.9))
+                Image(systemName: isStart ? "play.fill" : (isPause ? "pause.fill" : (isDone ? "pawprint.fill" : "shoeprints.fill")))
                     .font(.system(size: isDone ? 18 : 16, weight: .bold))
-                    .foregroundStyle(isDone || isStart || isPause || confirming
+                    .foregroundStyle(isDone || isStart || isPause
                                      ? Color.white
                                      : Color(hex: theme.inkHex).opacity(0.65))
             }
             .frame(width: family == .systemLarge ? 40 : 34, height: family == .systemLarge ? 40 : 34)
-            .overlay {
-                if confirming {
-                    Circle().stroke(Color.orange, lineWidth: 2.5)
-                }
-            }
         }
         .buttonStyle(.plain)
-        .accessibilityLabel(confirming
-                            ? "\(item.title)を\(isPause ? "一時停止" : (isDone ? "済み" : "今日はやらない"))で確定する"
-                            : "\(item.title)を\(isStart ? "開始する" : (isPause ? "一時停止する" : (isDone ? "済みにする" : "今日はやらない")))")
-        .accessibilityHint(config.actionMode == "twoStep" && !confirming && !isStart && !isPause
-                           ? "もう一度押すと確定します"
-                           : "")
+        .accessibilityLabel("\(item.title)を\(isStart ? "開始する" : (isPause ? "一時停止する" : (isDone ? "済みにする" : "今日はやらない")))")
     }
 
     // Lock screen
@@ -1179,7 +1282,23 @@ struct HelloWidgetView: View {
                 if config.actionMode != "displayOnly", let day, let first = entries.first {
                     HStack(spacing: 6) {
                         if isStarted(item: first, day: day) {
-                            lockActionButton(item: first, day: day, action: "pause")
+                            if first.kind == "task" {
+                                lockActionButton(item: first, day: day, action: "pause")
+                            } else {
+                                // Sites cannot be paused: 開始中
+                                // in the pause button's place.
+                                Text("開始中")
+                                    .font(.subheadline.weight(.bold))
+                                    .frame(maxWidth: .infinity)
+                                    .frame(height: 36)
+                                    .background(Color.white.opacity(0.18),
+                                                in: Capsule())
+                                    .overlay {
+                                        Capsule()
+                                            .stroke(Color.white.opacity(0.35),
+                                                    lineWidth: 1)
+                                    }
+                            }
                         } else if first.kind == "task" {
                             // Sites open from the row tap, so only
                             // tasks need a start button here.
@@ -1198,37 +1317,26 @@ struct HelloWidgetView: View {
     }
 
     private func lockActionButton(item: PhoneWidgetEntry, day: PhoneWidgetDay, action: String) -> some View {
-        let confirmation = PhoneWidgetStore.loadConfirmation()
-        let confirming = config.actionMode == "twoStep"
-            && confirmation?.entryID == item.id
-            && confirmation?.action == action
-            && confirmation?.logicalDay == day.logicalDay
         let isDone = action == "done"
         let isStart = action == "start"
         let isPause = action == "pause"
         return Button(intent: HelloWidgetActionIntent(entryID: item.id, action: action,
-                                                      logicalDay: day.logicalDay,
-                                                      mode: config.actionMode)) {
-            Image(systemName: confirming ? "checkmark" : (isStart ? "play.fill" : (isPause ? "pause.fill" : (isDone ? "pawprint.fill" : "shoeprints.fill"))))
+                                                      logicalDay: day.logicalDay)) {
+            Image(systemName: isStart ? "play.fill" : (isPause ? "pause.fill" : (isDone ? "pawprint.fill" : "shoeprints.fill")))
                 .font(.system(size: 20, weight: .bold))
                 .frame(maxWidth: .infinity)
                 .frame(height: 36)
-                .background(confirming ? Color.orange.opacity(0.85) : Color.white.opacity(0.18),
+                .background(Color.white.opacity(0.18),
                             in: Capsule())
                 .overlay {
                     Capsule()
-                        .stroke(confirming ? Color.orange : Color.white.opacity(0.35),
-                                lineWidth: confirming ? 2 : 1)
+                        .stroke(Color.white.opacity(0.35),
+                                lineWidth: 1)
                 }
                 .contentShape(Capsule())
         }
         .buttonStyle(.plain)
-        .accessibilityLabel(confirming
-                            ? "\(item.title)を\(isPause ? "一時停止" : (isDone ? "済み" : "今日はやらない"))で確定する"
-                            : "\(item.title)を\(isStart ? "開始する" : (isPause ? "一時停止する" : (isDone ? "済みにする" : "今日はやらない")))")
-        .accessibilityHint(config.actionMode == "twoStep" && !confirming && !isStart && !isPause
-                           ? "もう一度押すと確定します"
-                           : "")
+        .accessibilityLabel("\(item.title)を\(isStart ? "開始する" : (isPause ? "一時停止する" : (isDone ? "済みにする" : "今日はやらない")))")
     }
 
     private func inlineView(count: Int) -> some View {
@@ -1366,12 +1474,12 @@ struct PomodoroWidgetIntent: AppIntent {
 
 struct PomodoroWidgetConfigurationIntent: WidgetConfigurationIntent {
     static var title: LocalizedStringResource = "ポモドーロ"
-    static var description = IntentDescription("文字サイズと文字の色を選べます。")
+    static var description = IntentDescription("ウィジェットの文字サイズと文字の色を選べます。")
 
-    @Parameter(title: "文字サイズ", default: .standard)
+    @Parameter(title: "ウィジェットの文字サイズ", default: .app)
     var fontSize: WidgetFontSizeOption
 
-    @Parameter(title: "文字の色", default: .automatic)
+    @Parameter(title: "文字の色", default: .app)
     var textColor: WidgetTextColorOption
 
     init() {}
@@ -1435,6 +1543,24 @@ struct PomodoroWidgetProvider: AppIntentTimelineProvider {
     }
 }
 
+/// Font size / text colour resolution shared by the widgets
+/// whose long-press configuration carries only those two
+/// parameters: an explicit choice wins, "アプリの設定に従う"
+/// follows the app-side defaults in the snapshot.
+private func resolvedFontSize(
+    _ option: WidgetFontSizeOption, snapshot: PhoneWidgetSnapshot?
+) -> WidgetFontSizeOption {
+    option.resolved(
+        appDefaultRaw: (snapshot?.defaults ?? PhoneWidgetDefaults()).fontSize)
+}
+
+private func resolvedTextColor(
+    _ option: WidgetTextColorOption, snapshot: PhoneWidgetSnapshot?
+) -> WidgetTextColorOption {
+    option.resolved(
+        appDefaultRaw: (snapshot?.defaults ?? PhoneWidgetDefaults()).textColor)
+}
+
 struct PomodoroWidgetView: View {
     @Environment(\.widgetFamily) private var family
     @Environment(\.colorScheme) private var colorScheme
@@ -1475,11 +1601,15 @@ struct PomodoroWidgetView: View {
         }
     }
 
+    private var textColorOption: WidgetTextColorOption {
+        resolvedTextColor(entry.configuration.textColor,
+                          snapshot: entry.snapshot)
+    }
     private var inkColor: Color {
-        entry.configuration.textColor.resolve(theme.cardTextColor(darkAppearance: colorScheme == .dark))
+        textColorOption.resolve(theme.cardTextColor(darkAppearance: colorScheme == .dark))
     }
     private var secondaryInkColor: Color {
-        entry.configuration.textColor.resolveSecondary(theme.cardSecondaryColor(darkAppearance: colorScheme == .dark))
+        textColorOption.resolveSecondary(theme.cardSecondaryColor(darkAppearance: colorScheme == .dark))
     }
     private var isAccessory: Bool {
         family == .accessoryCircular || family == .accessoryRectangular || family == .accessoryInline
@@ -1510,9 +1640,7 @@ struct PomodoroWidgetView: View {
                     }
                 }
             } else if !entry.isAppGroupAvailable {
-                Text(family == .accessoryInline || family == .accessoryCircular
-                     ? "共有不可"
-                     : "共有設定が使えません")
+                Text("共有不可")
                     .font(.subheadline.weight(.bold))
                     .multilineTextAlignment(.center)
                     .padding(8)
@@ -1562,7 +1690,10 @@ struct PomodoroWidgetView: View {
                             characterID: entry.snapshot?.characterID ?? "bear",
                             sleeping: state.phase.isBreak,
                             size: family == .systemSmall ? 96 : 118,
-                            accent: appColor
+                            accent: appColor,
+                            accessoryID: entry.snapshot?.accessoryID ?? "none",
+                            scarfColorID: entry.snapshot?.scarfColor ?? "theme",
+                            themeColorRaw: entry.snapshot?.themeColorRaw ?? "teal"
                         )
                         .opacity(0.22)
                         .allowsHitTesting(false)
@@ -1597,8 +1728,8 @@ struct PomodoroWidgetView: View {
             }
             }
         }
-        .foregroundStyle(isAccessory ? Color.primary : (lockDisplay == .hide || !entry.isAppGroupAvailable ? entry.configuration.textColor.resolve(theme.onBackgroundColor) : inkColor))
-        .widgetFontScale(isAccessory ? 1 : entry.configuration.fontSize.scale)
+        .foregroundStyle(isAccessory ? Color.primary : (lockDisplay == .hide || !entry.isAppGroupAvailable ? textColorOption.resolve(theme.onBackgroundColor) : inkColor))
+        .widgetFontScale(isAccessory ? 1 : resolvedFontSize(entry.configuration.fontSize, snapshot: entry.snapshot).scale)
         .widgetURL(URL(string: "mainichi-chotto://pomodoro"))
         .containerBackground(for: .widget) {
             if isAccessory {
@@ -1729,12 +1860,12 @@ struct PomodoroWidget: Widget {
 
 struct HealthStepsWidgetConfigurationIntent: WidgetConfigurationIntent {
     static var title: LocalizedStringResource = "歩数"
-    static var description = IntentDescription("文字サイズと文字の色を選べます。")
+    static var description = IntentDescription("ウィジェットの文字サイズと文字の色を選べます。")
 
-    @Parameter(title: "文字サイズ", default: .standard)
+    @Parameter(title: "ウィジェットの文字サイズ", default: .app)
     var fontSize: WidgetFontSizeOption
 
-    @Parameter(title: "文字の色", default: .automatic)
+    @Parameter(title: "文字の色", default: .app)
     var textColor: WidgetTextColorOption
 
     init() {}
@@ -1817,11 +1948,15 @@ struct HealthStepsWidgetView: View {
         return SeasonalThemeCatalog.definition(id: available ? season : snapshot.initialFreeThemeID)
     }
 
+    private var textColorOption: WidgetTextColorOption {
+        resolvedTextColor(entry.configuration.textColor,
+                          snapshot: entry.snapshot)
+    }
     private var inkColor: Color {
-        entry.configuration.textColor.resolve(theme.cardTextColor(darkAppearance: colorScheme == .dark))
+        textColorOption.resolve(theme.cardTextColor(darkAppearance: colorScheme == .dark))
     }
     private var secondaryInkColor: Color {
-        entry.configuration.textColor.resolveSecondary(theme.cardSecondaryColor(darkAppearance: colorScheme == .dark))
+        textColorOption.resolveSecondary(theme.cardSecondaryColor(darkAppearance: colorScheme == .dark))
     }
 
     private var title: String { health?.periodTitle ?? "今日の歩数" }
@@ -1835,7 +1970,9 @@ struct HealthStepsWidgetView: View {
     }
 
     private var detailText: String {
-        guard entry.isAppGroupAvailable else { return "共有設定が使えません" }
+        guard entry.isAppGroupAvailable else {
+            return "共有不可のため表示できません"
+        }
         guard let health, health.enabled else {
             return "ヘルスケア連携はオフです"
         }
@@ -1925,7 +2062,7 @@ struct HealthStepsWidgetView: View {
                     .stroke(Color(hex: theme.accentHex).opacity(0.45), lineWidth: 1.5))
             }
         }
-        .widgetFontScale(isAccessory ? 1 : entry.configuration.fontSize.scale)
+        .widgetFontScale(isAccessory ? 1 : resolvedFontSize(entry.configuration.fontSize, snapshot: entry.snapshot).scale)
         .widgetURL(URL(string: "mainichi-chotto://steps"))
         .containerBackground(for: .widget) {
             if isAccessory {
@@ -1973,12 +2110,12 @@ struct HealthStepsWidget: Widget {
 
 struct DailyNoteWidgetConfigurationIntent: WidgetConfigurationIntent {
     static var title: LocalizedStringResource = "今日の一言"
-    static var description = IntentDescription("文字サイズと文字の色を選べます。")
+    static var description = IntentDescription("ウィジェットの文字サイズと文字の色を選べます。")
 
-    @Parameter(title: "文字サイズ", default: .standard)
+    @Parameter(title: "ウィジェットの文字サイズ", default: .app)
     var fontSize: WidgetFontSizeOption
 
-    @Parameter(title: "文字の色", default: .automatic)
+    @Parameter(title: "文字の色", default: .app)
     var textColor: WidgetTextColorOption
 
     init() {}
@@ -2062,7 +2199,7 @@ struct DailyNoteWidgetView: View {
         if lockDisplay == .countOnly {
             return (note?.isEmpty ?? true) ? "まだありません" : "今日の一言があります"
         }
-        guard entry.isAppGroupAvailable else { return "共有設定が使えません" }
+        guard entry.isAppGroupAvailable else { return "共有不可" }
         guard let note, !note.isEmpty else {
             return "タップして一言・写真を残す"
         }
@@ -2084,7 +2221,9 @@ struct DailyNoteWidgetView: View {
     }
 
     private var inkColor: Color {
-        entry.configuration.textColor.resolve(theme.cardTextColor(darkAppearance: colorScheme == .dark))
+        resolvedTextColor(entry.configuration.textColor,
+                          snapshot: entry.snapshot)
+            .resolve(theme.cardTextColor(darkAppearance: colorScheme == .dark))
     }
 
     var body: some View {
@@ -2185,7 +2324,7 @@ struct DailyNoteWidgetView: View {
                     .stroke(Color(hex: theme.accentHex).opacity(0.45), lineWidth: 1.5))
             }
         }
-        .widgetFontScale(isAccessory ? 1 : entry.configuration.fontSize.scale)
+        .widgetFontScale(isAccessory ? 1 : resolvedFontSize(entry.configuration.fontSize, snapshot: entry.snapshot).scale)
         .widgetURL(URL(string: "mainichi-chotto://daily-note"))
         .containerBackground(for: .widget) {
             if isAccessory {
@@ -2275,22 +2414,25 @@ struct StandByProvider: AppIntentTimelineProvider {
                   in context: Context) async -> Timeline<StandByEntry> {
         let now = Date()
         let first = makeEntry(at: now, configuration: configuration)
-        var dates = [now]
+        var boundaryDates = [now]
+        var moments: [Date] = []
         // Switch to the awaiting-choice display when the phase ends.
         if let endsAt = first.state.endsAt,
            first.state.pausedRemainingSeconds == nil, endsAt > now {
-            dates.append(endsAt)
+            moments.append(endsAt)
         }
         // Remaining count and today's note roll over with the
         // logical day, even if the app is not opened in between.
         if let snapshot = first.snapshot {
-            dates += snapshot.days.map(\.validFrom).filter { $0 > now }
+            boundaryDates += snapshot.days.map(\.validFrom)
+                .filter { $0 > now }
         }
         let midnight = Calendar.current.date(
             byAdding: .day, value: 1,
             to: Calendar.current.startOfDay(for: now)) ?? now.addingTimeInterval(3600)
-        dates.append(midnight)
-        let entries = Array(Set(dates)).sorted().map {
+        boundaryDates.append(midnight)
+        let entries = prioritizedTimelineDates(
+            groups: [boundaryDates, moments], limit: 64).map {
             makeEntry(at: $0, configuration: configuration)
         }
         return Timeline(entries: entries,
@@ -2355,7 +2497,7 @@ struct StandByWidgetView: View {
     var body: some View {
         Group {
             if !entry.isAppGroupAvailable {
-                Text("共有設定が使えません")
+                Text("共有不可")
                     .font(.subheadline.weight(.bold))
                     .multilineTextAlignment(.center)
                     .padding(8)
@@ -2510,7 +2652,10 @@ struct StandByWidgetView: View {
                     characterID: entry.snapshot?.characterID ?? "bear",
                     sleeping: remainingCount == 0,
                     size: 64,
-                    accent: accent)
+                    accent: accent,
+                    accessoryID: entry.snapshot?.accessoryID ?? "none",
+                    scarfColorID: entry.snapshot?.scarfColor ?? "theme",
+                    themeColorRaw: entry.snapshot?.themeColorRaw ?? "teal")
             } else {
                 Image(systemName: "pawprint.fill")
                     .font(.system(size: 34, weight: .bold))

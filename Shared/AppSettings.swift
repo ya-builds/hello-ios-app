@@ -39,7 +39,8 @@ enum AppSettingID: String, CaseIterable {
     case widgetTag, widgetScope, widgetIncludeOptional
     case widgetBackground, widgetShowCharacter
     case widgetShowRowBackground, widgetHomeActionMode
-    case widgetLockActionMode, widgetPhotoSettings
+    case widgetLockActionMode, widgetFontSize, widgetTextColor
+    case widgetPhotoSettings
     case liveActivityPhotoSettings, surfacePhotoMode
     // Done display / prefetch / future preview
     case moveDoneToBottom, hideDoneToday, doneDisplayMode
@@ -317,7 +318,6 @@ enum AppSettings {
     ]
     private static let widgetActionChoices: [AppSettingChoice] = [
         AppSettingChoice(value: "immediate", label: "即時"),
-        AppSettingChoice(value: "twoStep", label: "二段階"),
         AppSettingChoice(value: "displayOnly", label: "表示のみ")
     ]
 
@@ -541,6 +541,21 @@ enum AppSettings {
               defaultsKey: "pocketLink.widgetLockActionMode",
               defaultValue: .string("displayOnly"),
               choices: widgetActionChoices, backup: .included),
+        .init(id: .widgetFontSize, label: "ウィジェットの文字サイズ",
+              defaultsKey: "pocketLink.widgetFontSize",
+              defaultValue: .string("standard"),
+              choices: [choice("small", "小"),
+                        choice("standard", "標準"),
+                        choice("large", "大"),
+                        choice("extraLarge", "特大")],
+              backup: .included),
+        .init(id: .widgetTextColor, label: "ウィジェットの文字の色",
+              defaultsKey: "pocketLink.widgetTextColor",
+              defaultValue: .string("automatic"),
+              choices: [choice("automatic", "自動（背景に合わせる）"),
+                        choice("white", "白"),
+                        choice("black", "黒")],
+              backup: .included),
         .init(id: .widgetPhotoSettings,
               label: "ウィジェットの背景写真",
               defaultsKey: "pocketLink.widgetPhotoSettings",
@@ -624,15 +639,15 @@ enum AppSettings {
         .init(id: .fontStyle, label: "フォント",
               defaultsKey: "pocketLink.fontStyle",
               defaultValue: .string("standard"), backup: .included,
-              note: "選択肢は解放カタログが正。旧largeは一覧の文字サイズへ移行"),
-        .init(id: .fontSizeMode, label: "文字サイズ",
+              note: "選択肢は解放カタログが正。旧largeはアプリの文字サイズへ移行"),
+        .init(id: .fontSizeMode, label: "旧アプリの文字サイズ",
               defaultsKey: "pocketLink.fontSizeMode",
               defaultValue: .string("app"),
               choices: [choice("app", "アプリの設定"),
                         choice("system", "iPhoneの設定に合わせる")],
               backup: .included,
-              note: "旧設定。一覧の文字サイズが優先される"),
-        .init(id: .listFontSize, label: "一覧の文字サイズ",
+              note: "旧設定。アプリの文字サイズが優先される"),
+        .init(id: .listFontSize, label: "アプリの文字サイズ",
               defaultsKey: "pocketLink.listFontSize",
               defaultValue: .string(""),
               choices: [choice("standard", "標準"),

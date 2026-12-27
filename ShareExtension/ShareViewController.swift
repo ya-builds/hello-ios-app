@@ -40,7 +40,7 @@ final class ShareViewController: UIViewController {
             return
         }
         guard ShareSiteStore.isAvailable else {
-            showMessageAndClose("共有先に保存できませんでした。アプリの署名を確認してください。")
+            showMessageAndClose("共有不可。共有先に保存できませんでした。アプリの署名を確認してください。")
             return
         }
 
@@ -139,7 +139,7 @@ final class ShareViewController: UIViewController {
             createdAt: Date()
         )
         guard ShareSiteStore.appendToInbox(entry) else {
-            showMessageAndClose("共有先に保存できませんでした。アプリの署名を確認してください。")
+            showMessageAndClose("共有不可。共有先に保存できませんでした。アプリの署名を確認してください。")
             return
         }
         showMessageAndClose("追加しました。", autoClose: true)
