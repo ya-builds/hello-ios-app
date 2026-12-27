@@ -19,19 +19,19 @@
       "tintColor": "14B8A6",
       "version": "7.55",
       "buildVersion": "255",
-      "versionDate": "2026-12-27T22:17:19Z",
-      "versionDescription": "休みの日を選んだカレンダーへ登録できるようにしました。",
+      "versionDate": "2026-12-27T22:21:30Z",
+      "versionDescription": "毎日ちょっとずつ 7.55",
       "downloadURL": "https://github.com/ya-builds/hello-ios-app/releases/download/v7.55/HelloApp.ipa",
       "size": 12904783,
       "versions": [
         {
           "version": "7.55",
           "buildVersion": "255",
-          "date": "2026-12-27T22:17:19Z",
-          "localizedDescription": "休みの日を選んだカレンダーへ登録できるようにしました。",
+          "date": "2026-12-27T22:21:30Z",
+          "localizedDescription": "毎日ちょっとずつ 7.55",
           "downloadURL": "https://github.com/ya-builds/hello-ios-app/releases/download/v7.55/HelloApp.ipa",
           "size": 12904783,
-          "sha256": "de3db667abfa4387ee4d8815fa474efa0266c97fd0d3115b935f168459b69b9b",
+          "sha256": "572282e3ca167f6847b70b50801732ead7076173c631abf81c97d0b2d562f500",
           "minOSVersion": "17.0"
         }
       ],
