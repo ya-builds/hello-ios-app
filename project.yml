@@ -32,8 +32,7 @@ targets:
           cd "$SRCROOT"
           xcrun swiftc -typecheck -sdk "$SDK" -target arm64-apple-ios17.0 -swift-version 5 -D MAIN_APP Sources/*.swift Shared/*.swift > /tmp/diag-main.log 2>&1
           echo "::warning file=project.yml,line=1::DIAG main typecheck exit=$?"
-          grep -m 25 -iE "error:|crash|assert|fatal|stack dump|please submit" /tmp/diag-main.log | while IFS= read -r line; do echo "::warning file=project.yml,line=2::DIAGERR $line"; done
-          head -30 /tmp/diag-main.log | while IFS= read -r line; do echo "::warning file=project.yml,line=3::DIAGTAIL $line"; done
+          head -12 /tmp/diag-main.log | while IFS= read -r line; do echo "::warning file=project.yml,line=3::DIAGTAIL $line"; done
       - name: Remove stale generated sources
         basedOnDependencyAnalysis: false
         script: |
