@@ -28,11 +28,11 @@ targets:
       - name: Diagnose build environment
         basedOnDependencyAnalysis: false
         script: |
-          echo "project.yml:1:1: warning: DIAG xcode=$(xcodebuild -version | head -1) sdk=$(xcrun --sdk iphoneos --show-sdk-path)"
+          echo "::warning file=project.yml,line=1::DIAG xcode=$(xcodebuild -version | head -1) sdk=$(xcrun --sdk iphoneos --show-sdk-path)"
           SDK=$(xcrun --sdk iphoneos --show-sdk-path)
-          ls "$SDK/usr/lib/libsqlite3"* >/dev/null 2>&1 && echo "project.yml:2:1: warning: DIAG libsqlite3 in SDK: $(ls $SDK/usr/lib/libsqlite3*)" || echo "project.yml:2:1: warning: DIAG libsqlite3 NOT in SDK usr/lib"
-          grep -o "libsqlite3[^ ]*" "$SRCROOT/HelloApp.xcodeproj/project.pbxproj" | sort -u | while read -r line; do echo "project.yml:3:1: warning: DIAG pbxproj: $line"; done
-          grep -c "CoreDatabase.swift" "$SRCROOT/HelloApp.xcodeproj/project.pbxproj" | while read -r n; do echo "project.yml:4:1: warning: DIAG CoreDatabase refs in pbxproj: $n"; done
+          ls "$SDK/usr/lib/libsqlite3"* >/dev/null 2>&1 && echo "::warning file=project.yml,line=2::DIAG libsqlite3 in SDK: $(ls $SDK/usr/lib/libsqlite3*)" || echo "::warning file=project.yml,line=2::DIAG libsqlite3 NOT in SDK usr/lib"
+          grep -o "libsqlite3[^ ]*" "$SRCROOT/HelloApp.xcodeproj/project.pbxproj" | sort -u | while read -r line; do echo "::warning file=project.yml,line=3::DIAG pbxproj: $line"; done
+          grep -c "CoreDatabase.swift" "$SRCROOT/HelloApp.xcodeproj/project.pbxproj" | while read -r n; do echo "::warning file=project.yml,line=4::DIAG CoreDatabase refs in pbxproj: $n"; done
       - name: Remove stale generated sources
         basedOnDependencyAnalysis: false
         script: |
