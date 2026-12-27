@@ -320,7 +320,15 @@ enum AppSettings {
         AppSettingChoice(value: "displayOnly", label: "表示のみ")
     ]
 
-    static let definitions: [AppSettingDefinition] = [
+    /// Split by category and joined: one 96-entry literal
+    /// is more than the type checker will solve at once.
+    static let definitions: [AppSettingDefinition] =
+        displayDefinitions + permissionDefinitions
+        + watchWidgetDefinitions + doneDisplayDefinitions
+        + appearanceDefinitions + notificationDefinitions
+        + backupDefinitions + structuredGroupDefinitions
+
+    private static let displayDefinitions: [AppSettingDefinition] = [
         // Display / behaviour
         .init(id: .displayMode, label: "表示形式",
               defaultsKey: "pocketLink.displayMode",
@@ -415,8 +423,11 @@ enum AppSettings {
         .init(id: .dayPeriods, label: "通常の日／休みの日期間",
               defaultsKey: nil, defaultValue: nil,
               backup: .included, reset: .owner,
-              note: "中心データ（SQLite）。DayPeriodStoreが正"),
+              note: "中心データ（SQLite）。DayPeriodStoreが正")
 
+    ]
+
+    private static let permissionDefinitions: [AppSettingDefinition] = [
         // Permissions / share sheet / Face ID lock.
         // The confirmation defaults and picker orders differ
         // on purpose: link / Shortcut additions start with a
@@ -478,8 +489,11 @@ enum AppSettings {
               label: "ロック中はタイトルを隠す",
               defaultsKey: "pocketLink.appLock.watchHideTitles",
               defaultValue: .bool(false),
-              backup: .includedWhenChecked),
+              backup: .includedWhenChecked)
 
+    ]
+
+    private static let watchWidgetDefinitions: [AppSettingDefinition] = [
         // Watch / widget defaults
         .init(id: .watchScope, label: "Apple Watchの表示範囲",
               defaultsKey: "pocketLink.watchScope",
@@ -548,8 +562,11 @@ enum AppSettings {
                         choice("fill", "いっぱい"),
                         choice("adjust", "位置と拡大率")],
               backup: .included, reset: .owner,
-              note: "SurfacePhotoSettings.mode。写真設定の一部として保存・復元"),
+              note: "SurfacePhotoSettings.mode。写真設定の一部として保存・復元")
 
+    ]
+
+    private static let doneDisplayDefinitions: [AppSettingDefinition] = [
         // Done display / prefetch / future preview
         .init(id: .moveDoneToBottom, label: "済みを下へ移動",
               defaultsKey: "pocketLink.moveDoneToBottom",
@@ -582,8 +599,11 @@ enum AppSettings {
                         choice("30", "30日"), choice("60", "60日"),
                         choice("90", "90日")],
               backup: .included,
-              note: "選択肢外はFutureRepeatPreviewSettingsが初期値へ寄せる"),
+              note: "選択肢外はFutureRepeatPreviewSettingsが初期値へ寄せる")
 
+    ]
+
+    private static let appearanceDefinitions: [AppSettingDefinition] = [
         // Appearance / character
         .init(id: .bearName, label: "キャラクターの名前",
               defaultsKey: "pocketLink.bearName",
@@ -701,8 +721,11 @@ enum AppSettings {
         .init(id: .customBackgroundVersion, label: "背景画像の版",
               defaultsKey: "pocketLink.customBackgroundVersion",
               defaultValue: .int(0), backup: .notIncluded,
-              reset: .keep, note: "再描画用の版数。初期化で進める"),
+              reset: .keep, note: "再描画用の版数。初期化で進める")
 
+    ]
+
+    private static let notificationDefinitions: [AppSettingDefinition] = [
         // Notifications. The master switch is the one value
         // every notification kind reads
         // (NotificationMasterStore); its initial value depends
@@ -754,8 +777,11 @@ enum AppSettings {
         .init(id: .backupReminderMinute,
               label: "バックアップ通知の時刻（分）",
               defaultsKey: "pocketLink.backupReminder.minute",
-              defaultValue: .int(0), backup: .included),
+              defaultValue: .int(0), backup: .included)
 
+    ]
+
+    private static let backupDefinitions: [AppSettingDefinition] = [
         // Automatic backup. The destination folders travel
         // in the backup too; on restore each is only checked
         // for whether it can actually be opened on this
@@ -801,8 +827,11 @@ enum AppSettings {
               defaultsKey:
                 "pocketLink.autoBackup.savedPagesEveryCount",
               defaultValue: .int(7), backup: .included,
-              note: "回数ごとのとき、何回に1回含めるか。2〜99回"),
+              note: "回数ごとのとき、何回に1回含めるか。2〜99回")
 
+    ]
+
+    private static let structuredGroupDefinitions: [AppSettingDefinition] = [
         // Structured groups
         .init(id: .pomodoroSettings, label: "ポモドーロ設定",
               defaultsKey: "pomodoro.settings.v1",
@@ -831,4 +860,5 @@ enum AppSettings {
               reset: .owner,
               note: "テーマ選択だけ初期化。ポイント・解放は消えない")
     ]
+
 }
