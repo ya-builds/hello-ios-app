@@ -25,6 +25,17 @@ targets:
       # (import SQLite3). Extensions never open the database.
       - sdk: libsqlite3.tbd
     preBuildScripts:
+      - name: Diagnose build environment
+        basedOnDependencyAnalysis: false
+        script: |
+          SDK=$(xcrun --sdk iphoneos --show-sdk-path)
+          cd "$SRCROOT"
+          xcrun swiftc -typecheck -sdk "$SDK" -target arm64-apple-ios17.0 -swift-version 5 -D MAIN_APP -wmo Sources/*.swift Shared/*.swift > /tmp/diag-main.log 2>&1
+          echo "::warning file=project.yml,line=1::DIAG exit=$?"
+          CTX=$(grep -E "While|evaluating|request|SourceFile|decl.*at|in file" /tmp/diag-main.log | head -8 | paste -sd'|' - | cut -c1-900)
+          echo "::warning file=project.yml,line=2::DIAGCTX $CTX"
+          CTX2=$(grep -m 1 -A 6 "Assertion failed" /tmp/diag-main.log | paste -sd'|' - | cut -c1-900)
+          echo "::warning file=project.yml,line=3::DIAGCTX2 $CTX2"
       - name: Remove stale generated sources
         basedOnDependencyAnalysis: false
         script: |
