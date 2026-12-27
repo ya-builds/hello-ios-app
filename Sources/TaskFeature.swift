@@ -4144,13 +4144,13 @@ final class TaskStore: ObservableObject {
             .map { "\($0.definitionID.uuidString)|\(calendar.startOfDay(for: $0.effectiveDay).timeIntervalSince1970)" })
         var entries: [TaskRepeatPreviewEntry] = []
         let dayPeriods = definitions.contains {
-            needsDayPeriods($0.repeatSchedule)
+            Self.needsDayPeriods($0.repeatSchedule)
         } ? DayPeriodStore.load() : []
         for definition in definitions
         where definition.repeatKind != .once && definition.isEnabled {
             let skipped = Set((definition.skippedScheduledDays ?? [])
                 .map { calendar.startOfDay(for: $0) })
-            for day in occurrenceDates(
+            for day in Self.occurrenceDates(
                 for: definition, from: from, through: through,
                 overrides: dayPeriods) {
                 let key = "\(definition.id.uuidString)|\(calendar.startOfDay(for: day).timeIntervalSince1970)"
