@@ -32,7 +32,7 @@ targets:
           cd "$SRCROOT"
           xcrun swiftc -typecheck -sdk "$SDK" -target arm64-apple-ios17.0 -swift-version 5 -D MAIN_APP Sources/*.swift Shared/*.swift > /tmp/diag-main.log 2>&1
           echo "::warning file=project.yml,line=1::DIAG main typecheck exit=$?"
-          head -12 /tmp/diag-main.log | while IFS= read -r line; do echo "::warning file=project.yml,line=3::DIAGTAIL $line"; done
+          grep -m 1 -B 10 "Assertion failed" /tmp/diag-main.log | while IFS= read -r line; do echo "::warning file=project.yml,line=3::DIAGTAIL $line"; done
       - name: Remove stale generated sources
         basedOnDependencyAnalysis: false
         script: |
