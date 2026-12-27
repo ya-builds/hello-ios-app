@@ -25,25 +25,6 @@ targets:
       # (import SQLite3). Extensions never open the database.
       - sdk: libsqlite3.tbd
     preBuildScripts:
-      - name: Diagnose build environment
-        basedOnDependencyAnalysis: false
-        script: |
-          SDK=$(xcrun --sdk iphoneos --show-sdk-path)
-          WSDK=$(xcrun --sdk watchos --show-sdk-path)
-          cd "$SRCROOT"
-          check() {
-            name="$1"; shift
-            xcrun swiftc -typecheck "$@" > "/tmp/diag-$name.log" 2>&1
-            code=$?
-            crash=$(grep -c "Assertion failed" "/tmp/diag-$name.log")
-            errs=$(grep -c "error:" "/tmp/diag-$name.log")
-            echo "::warning file=project.yml,line=1::DIAG group=$name exit=$code crash=$crash errors=$errs"
-          }
-          check mainwmo -sdk "$SDK" -target arm64-apple-ios17.0 -swift-version 5 -D MAIN_APP -wmo Sources/*.swift Shared/*.swift
-          check widget -sdk "$SDK" -target arm64-apple-ios17.0 -swift-version 5 WidgetApp/*.swift Shared/*.swift
-          check share -sdk "$SDK" -target arm64-apple-ios17.0 -swift-version 5 ShareExtension/*.swift Shared/ShareSiteShared.swift Shared/AppLockShared.swift
-          check watch -sdk "$WSDK" -target arm64_32-apple-watchos10.0 -swift-version 5 WatchApp/*.swift Shared/*.swift
-          check watchwidget -sdk "$WSDK" -target arm64_32-apple-watchos10.0 -swift-version 5 WatchWidget/*.swift Shared/*.swift
       - name: Remove stale generated sources
         basedOnDependencyAnalysis: false
         script: |
@@ -217,6 +198,7 @@ targets:
         TARGETED_DEVICE_FAMILY: "1,2"
         SWIFT_VERSION: "5.0"
         SWIFT_ACTIVE_COMPILATION_CONDITIONS: "MAIN_APP $(inherited)"
+        SWIFT_COMPILATION_MODE: incremental
         OTHER_LDFLAGS: "-lsqlite3"
         MARKETING_VERSION: "7.40"
         CURRENT_PROJECT_VERSION: "240"
