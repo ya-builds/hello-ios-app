@@ -106,7 +106,10 @@ struct WatchAction: Codable, Identifiable, Equatable {
 /// App Group, so the complication count matches the Watch list even
 /// before an action has synced back to the iPhone.
 enum WatchSharedStore {
-    static let appGroupID = "group.com.ya-builds.mainichi-chotto.watch"
+    static var appGroupID: String {
+        AppGroupResolver.id(
+            fallbackID: AppGroupResolver.watchFallbackID)
+    }
 
     private static let snapshotKey = "watch.snapshot.v1"
     private static let actedKey = "watch.actedEntries.v1"
@@ -114,18 +117,18 @@ enum WatchSharedStore {
     private static let pausedKey = "watch.pausedEntries.v1"
 
     private static var defaults: UserDefaults {
+        // Kept as before: no availability gate on the Watch
+        // side, only the shared ID resolution.
         UserDefaults(suiteName: appGroupID) ?? .standard
     }
 
     static func loadSnapshot() -> WatchSnapshot? {
-        guard let data = defaults.data(forKey: snapshotKey) else { return nil }
-        return try? JSONDecoder().decode(WatchSnapshot.self, from: data)
+        StoredJSON.load(
+            WatchSnapshot.self, key: snapshotKey, defaults: defaults)
     }
 
     static func saveSnapshot(_ snapshot: WatchSnapshot) {
-        if let data = try? JSONEncoder().encode(snapshot) {
-            defaults.set(data, forKey: snapshotKey)
-        }
+        StoredJSON.save(snapshot, key: snapshotKey, defaults: defaults)
         pruneActedEntries(for: snapshot)
         pruneStartedEntries(for: snapshot)
         prunePausedEntries(for: snapshot)
@@ -135,17 +138,13 @@ enum WatchSharedStore {
     /// of the action. They stay hidden until the iPhone snapshot no
     /// longer contains them.
     static func loadActedEntries() -> [String: Date] {
-        guard let data = defaults.data(forKey: actedKey),
-              let decoded = try? JSONDecoder().decode([String: Date].self, from: data) else {
-            return [:]
-        }
-        return decoded
+        StoredJSON.load(
+            [String: Date].self, key: actedKey,
+            defaults: defaults) ?? [:]
     }
 
     static func saveActedEntries(_ acted: [String: Date]) {
-        if let data = try? JSONEncoder().encode(acted) {
-            defaults.set(data, forKey: actedKey)
-        }
+        StoredJSON.save(acted, key: actedKey, defaults: defaults)
     }
 
     static func markActed(entryID: String, at date: Date = Date()) {
@@ -155,17 +154,13 @@ enum WatchSharedStore {
     }
 
     static func loadStartedEntries() -> [String: Date] {
-        guard let data = defaults.data(forKey: startedKey),
-              let decoded = try? JSONDecoder().decode([String: Date].self, from: data) else {
-            return [:]
-        }
-        return decoded
+        StoredJSON.load(
+            [String: Date].self, key: startedKey,
+            defaults: defaults) ?? [:]
     }
 
     private static func saveStartedEntries(_ started: [String: Date]) {
-        if let data = try? JSONEncoder().encode(started) {
-            defaults.set(data, forKey: startedKey)
-        }
+        StoredJSON.save(started, key: startedKey, defaults: defaults)
     }
 
     static func markStarted(entryID: String, at date: Date = Date()) {
@@ -184,17 +179,13 @@ enum WatchSharedStore {
     /// next snapshot arrives this only stops the stale copy in the
     /// current snapshot from still looking started.
     static func loadPausedEntries() -> [String: Date] {
-        guard let data = defaults.data(forKey: pausedKey),
-              let decoded = try? JSONDecoder().decode([String: Date].self, from: data) else {
-            return [:]
-        }
-        return decoded
+        StoredJSON.load(
+            [String: Date].self, key: pausedKey,
+            defaults: defaults) ?? [:]
     }
 
     private static func savePausedEntries(_ paused: [String: Date]) {
-        if let data = try? JSONEncoder().encode(paused) {
-            defaults.set(data, forKey: pausedKey)
-        }
+        StoredJSON.save(paused, key: pausedKey, defaults: defaults)
     }
 
     static func markPaused(entryID: String, at date: Date = Date()) {
@@ -281,22 +272,22 @@ enum WatchPayload {
     static let requestSnapshotKey = "requestSnapshot"
 
     static func encodeSnapshot(_ snapshot: WatchSnapshot) -> [String: Any]? {
-        guard let data = try? JSONEncoder().encode(snapshot) else { return nil }
+        guard let data = StoredJSON.encode(snapshot) else { return nil }
         return [snapshotKey: data]
     }
 
     static func decodeSnapshot(_ payload: [String: Any]) -> WatchSnapshot? {
-        guard let data = payload[snapshotKey] as? Data else { return nil }
-        return try? JSONDecoder().decode(WatchSnapshot.self, from: data)
+        StoredJSON.decode(
+            WatchSnapshot.self, from: payload[snapshotKey] as? Data)
     }
 
     static func encodeAction(_ action: WatchAction) -> [String: Any]? {
-        guard let data = try? JSONEncoder().encode(action) else { return nil }
+        guard let data = StoredJSON.encode(action) else { return nil }
         return [actionKey: data]
     }
 
     static func decodeAction(_ payload: [String: Any]) -> WatchAction? {
-        guard let data = payload[actionKey] as? Data else { return nil }
-        return try? JSONDecoder().decode(WatchAction.self, from: data)
+        StoredJSON.decode(
+            WatchAction.self, from: payload[actionKey] as? Data)
     }
 }

@@ -232,6 +232,87 @@ extension KeyedDecodingContainer {
         }
     }
 
+    /// Decodes one integer field that must lie in `range`.
+    /// A value outside the range is not moved to a nearby
+    /// value: that field alone falls back to `defaultValue`
+    /// (its initial value) and `label` is recorded as
+    /// unreadable, like a mistyped field, while every other
+    /// field still restores.
+    func tolerantInt(
+        forKey key: Key,
+        default defaultValue: Int,
+        label: String,
+        range: ClosedRange<Int>
+    ) -> Int {
+        let value = tolerant(
+            Int.self, forKey: key, default: defaultValue,
+            label: label)
+        guard range.contains(value) else {
+            decodeIssueCollector(forKey: key)?
+                .recordUnreadable(label)
+            return defaultValue
+        }
+        return value
+    }
+
+    /// Optional variant of `tolerantInt`: an out-of-range
+    /// value drops that field alone (nil) and records
+    /// `label` as unreadable instead of being clamped.
+    func tolerantOptionalInt(
+        forKey key: Key,
+        label: String,
+        range: ClosedRange<Int>
+    ) -> Int? {
+        guard let value = tolerantOptional(
+            Int.self, forKey: key, label: label) else {
+            return nil
+        }
+        guard range.contains(value) else {
+            decodeIssueCollector(forKey: key)?
+                .recordUnreadable(label)
+            return nil
+        }
+        return value
+    }
+
+    /// Decodes an integer array field, dropping only the
+    /// elements outside `range` (for example weekday 8) and
+    /// recording `label` as unreadable when any were dropped.
+    /// The remaining elements restore as written.
+    func tolerantIntArray(
+        forKey key: Key,
+        label: String,
+        range: ClosedRange<Int>
+    ) -> [Int] {
+        let values = tolerantArray(
+            Int.self, forKey: key, label: label)
+        let kept = values.filter { range.contains($0) }
+        if kept.count != values.count {
+            decodeIssueCollector(forKey: key)?
+                .recordUnreadable(label)
+        }
+        return kept
+    }
+
+    /// Optional variant of `tolerantIntArray`: a missing key
+    /// stays nil (distinct from a written empty array).
+    func tolerantOptionalIntArray(
+        forKey key: Key,
+        label: String,
+        range: ClosedRange<Int>
+    ) -> [Int]? {
+        guard let values = tolerantOptionalArray(
+            Int.self, forKey: key, label: label) else {
+            return nil
+        }
+        let kept = values.filter { range.contains($0) }
+        if kept.count != values.count {
+            decodeIssueCollector(forKey: key)?
+                .recordUnreadable(label)
+        }
+        return kept
+    }
+
     /// Decodes an array field element by element: unreadable
     /// elements are dropped (recording `label` as unreadable
     /// once) and later elements still decode. An element that

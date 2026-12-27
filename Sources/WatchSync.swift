@@ -46,10 +46,9 @@ final class WatchSyncManager: NSObject, ObservableObject {
             state: PomodoroStore.loadEffectiveState(),
             settings: PomodoroStore.loadSettings())
         if !force,
-           let data = UserDefaults.standard.data(
-               forKey: lastSnapshotKey),
-           var last = try? JSONDecoder().decode(
-               WatchSnapshot.self, from: data) {
+           var last = StoredJSON.load(
+               WatchSnapshot.self, key: lastSnapshotKey,
+               defaults: .standard) {
             // Same content apart from the generation time:
             // the Watch already has this. Explicit requests
             // and session activation pass force, so a Watch
@@ -57,9 +56,8 @@ final class WatchSyncManager: NSObject, ObservableObject {
             last.generatedAt = snapshot.generatedAt
             if last == snapshot { return }
         }
-        if let data = try? JSONEncoder().encode(snapshot) {
-            UserDefaults.standard.set(data, forKey: lastSnapshotKey)
-        }
+        StoredJSON.save(
+            snapshot, key: lastSnapshotKey, defaults: .standard)
         // Spend the limited complication-priority transfer only on the
         // transition into zero remaining items. Remembering the previous
         // count prevents repeated zero snapshots (for example on every
@@ -97,8 +95,9 @@ final class WatchSyncManager: NSObject, ObservableObject {
     }
 
     private func republishLastSnapshot() {
-        guard let data = UserDefaults.standard.data(forKey: lastSnapshotKey),
-              let snapshot = try? JSONDecoder().decode(WatchSnapshot.self, from: data) else {
+        guard let snapshot = StoredJSON.load(
+                WatchSnapshot.self, key: lastSnapshotKey,
+                defaults: .standard) else {
             NotificationCenter.default.post(name: Self.snapshotRequestedNotification, object: nil)
             return
         }
@@ -115,11 +114,9 @@ final class WatchSyncManager: NSObject, ObservableObject {
     }
 
     private func loadPendingActions() -> [WatchAction] {
-        guard let data = UserDefaults.standard.data(forKey: pendingActionsKey),
-              let decoded = try? JSONDecoder().decode([WatchAction].self, from: data) else {
-            return []
-        }
-        return decoded
+        StoredJSON.load(
+            [WatchAction].self, key: pendingActionsKey,
+            defaults: .standard) ?? []
     }
 
     private func receive(payload: [String: Any]) {
@@ -139,9 +136,8 @@ final class WatchSyncManager: NSObject, ObservableObject {
 
         var pending = loadPendingActions()
         pending.append(action)
-        if let data = try? JSONEncoder().encode(pending) {
-            UserDefaults.standard.set(data, forKey: pendingActionsKey)
-        }
+        StoredJSON.save(
+            pending, key: pendingActionsKey, defaults: .standard)
         NotificationCenter.default.post(name: Self.actionReceivedNotification, object: nil)
         // Apply right away in the background and rebuild badge and
         // notifications, instead of waiting for the next launch.

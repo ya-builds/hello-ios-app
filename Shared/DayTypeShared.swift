@@ -95,7 +95,8 @@ extension DayPeriodOverride {
 /// The unified way of choosing which days something applies to, shared
 /// by badge/target tags and task repeats: every day, ordinary days,
 /// days off, weekdays (Mon-Fri, holidays included), weekends
-/// (Sat/Sun), or specific weekdays.
+/// (Sat/Sun), specific weekdays, or linked to the すべて tag's
+/// selection (tags only; すべて itself cannot link to itself).
 enum DaySelectionKind: String, Codable, CaseIterable, Identifiable, Equatable {
     case daily
     case normalDays
@@ -103,6 +104,7 @@ enum DaySelectionKind: String, Codable, CaseIterable, Identifiable, Equatable {
     case weekdays
     case weekends
     case weekly
+    case linkedToAll
 
     var id: String { rawValue }
 
@@ -114,6 +116,7 @@ enum DaySelectionKind: String, Codable, CaseIterable, Identifiable, Equatable {
         case .weekdays: return "平日"
         case .weekends: return "土日"
         case .weekly: return "曜日指定"
+        case .linkedToAll: return "すべてと連動"
         }
     }
 }
@@ -124,10 +127,16 @@ struct DaySelection: Codable, Equatable {
     /// used by `.weekly`. Kept for the other kinds so switching back
     /// to 曜日指定 restores the previous choice.
     var weekdays: [Int]
+    /// Whether this tag counts as a target at all. This is
+    /// separate from `kind`: turning it off keeps the chosen
+    /// target days, and turning it back on reuses them.
+    var isTargetEnabled: Bool
 
-    init(kind: DaySelectionKind, weekdays: [Int] = []) {
+    init(kind: DaySelectionKind, weekdays: [Int] = [],
+         isTargetEnabled: Bool = true) {
         self.kind = kind
         self.weekdays = Array(Set(weekdays.filter { (1...7).contains($0) })).sorted()
+        self.isTargetEnabled = isTargetEnabled
     }
 
     /// The selection equivalent to an existing weekday set, so settings
@@ -144,18 +153,23 @@ struct DaySelection: Codable, Equatable {
         case Set([1, 7]):
             self.init(kind: .weekends, weekdays: Array(days))
         default:
-            self.init(kind: .weekly, weekdays: Array(days))
+            // The old weekday-only form had no separate
+            // on/off switch: no weekdays meant 対象なし.
+            self.init(kind: .weekly, weekdays: Array(days),
+                      isTargetEnabled: !days.isEmpty)
         }
     }
 
     var label: String {
         guard kind == .weekly else { return kind.label }
         let names = weekdays.sorted().map { ["日", "月", "火", "水", "木", "金", "土"][$0 - 1] }
-        return names.isEmpty ? "曜日指定" : names.joined(separator: "・")
+        return names.isEmpty ? "曜日指定（曜日なし）" : names.joined(separator: "・")
     }
 
-    /// Weekdays this selection covers on a plain week, used to keep the
-    /// legacy weekday settings in step for older backups/readers.
+    /// Weekdays the chosen target days cover on a plain week,
+    /// regardless of the on/off switch. Used to keep the
+    /// legacy weekday settings in step for older backups/readers
+    /// and to preserve the covered weekdays while switched off.
     /// 通常の日 / 休みの日 have no fixed weekdays; Mon-Fri / Sat-Sun is
     /// the closest legacy approximation.
     var legacyWeekdays: Set<Int> {
@@ -164,10 +178,15 @@ struct DaySelection: Codable, Equatable {
         case .normalDays, .weekdays: return Set(2...6)
         case .restDays, .weekends: return Set([1, 7])
         case .weekly: return Set(weekdays)
+        // Resolved against the すべて selection by the
+        // dictionary helpers below; alone it covers no
+        // fixed weekdays.
+        case .linkedToAll: return []
         }
     }
 
     func matches(_ day: Date, overrides: [DayPeriodOverride]) -> Bool {
+        guard isTargetEnabled else { return false }
         let calendar = Calendar.current
         let weekday = calendar.component(.weekday, from: day)
         switch kind {
@@ -183,7 +202,124 @@ struct DaySelection: Codable, Equatable {
             return weekday == 1 || weekday == 7
         case .weekly:
             return weekdays.contains(weekday)
+        case .linkedToAll:
+            // Only meaningful inside a tag-selection
+            // dictionary, which resolves it to the すべて
+            // selection; alone it matches no day rather
+            // than every day.
+            return false
         }
+    }
+}
+
+/// The tags counting as targets on one day. `includedTags`
+/// may contain すべて, meaning every tag counts unless that
+/// tag's own switch is off (`excludedTags`); a plain set of
+/// included tags could not express that exception, so badge,
+/// progress, all-done, notifications and the widget / Watch
+/// snapshots all judge through this one scope.
+struct BadgeTargetScope: Equatable {
+    var includedTags: Set<String> = []
+    var excludedTags: Set<String> = []
+
+    var isEmpty: Bool { includedTags.isEmpty }
+
+    func includes(tag: String) -> Bool {
+        if excludedTags.contains(tag) { return false }
+        return includedTags.contains("すべて")
+            || includedTags.contains(tag)
+    }
+
+    /// A site counts when any of its tags counts; an untagged
+    /// site counts through the なし entry (or すべて, unless
+    /// なし itself is switched off).
+    func includes(tags: [String]) -> Bool {
+        if tags.isEmpty { return includes(tag: "なし") }
+        return tags.contains { includes(tag: $0) }
+    }
+}
+
+extension Dictionary where Key == String, Value == DaySelection {
+    /// The selection a tag actually follows: a すべてと連動
+    /// tag follows the すべて selection as it stands now,
+    /// so changing すべて changes every linked tag with it.
+    /// すべて itself never links (a stored link there, from
+    /// a broken backup, counts as no selection), and a
+    /// linked tag with no すべて selection follows nothing.
+    func effectiveSelection(for tag: String) -> DaySelection? {
+        guard let selection = self[tag] else { return nil }
+        guard selection.kind == .linkedToAll else {
+            return selection
+        }
+        guard tag != "すべて",
+              let all = self["すべて"],
+              all.kind != .linkedToAll else { return nil }
+        return all
+    }
+
+    /// Whether the tag's own switch is on and, for a linked
+    /// tag, the すべて switch it follows is on too.
+    func isTargetEnabled(for tag: String) -> Bool {
+        guard let selection = self[tag],
+              selection.isTargetEnabled else { return false }
+        if selection.kind == .linkedToAll {
+            return self["すべて"]?.isTargetEnabled == true
+        }
+        return true
+    }
+
+    /// The one target judgement for `day`, linked tags and
+    /// switched-off exceptions included.
+    func targetScope(
+        on day: Date, overrides: [DayPeriodOverride]
+    ) -> BadgeTargetScope {
+        BadgeTargetScope(
+            includedTags: Set(keys.filter { tag in
+                self[tag]?.isTargetEnabled == true
+                    && effectiveSelection(for: tag)?
+                        .matches(day, overrides: overrides) == true
+            }),
+            excludedTags: Set(keys.filter {
+                self[$0]?.isTargetEnabled == false
+            }))
+    }
+
+    /// The legacy weekday-only view of these selections, for
+    /// older backups/readers. A switched-off tag covers no
+    /// weekdays. When すべて is on but some tag is switched
+    /// off, すべて is expanded over the known tags instead,
+    /// so the old union judgement cannot pull a switched-off
+    /// tag back in through すべて.
+    func legacyWeekdaysByTag(
+        knownTags: Set<String> = []
+    ) -> [String: Set<Int>] {
+        func coveredWeekdays(for tag: String) -> Set<Int> {
+            guard self[tag]?.isTargetEnabled == true,
+                  let effective = effectiveSelection(for: tag),
+                  effective.isTargetEnabled else { return [] }
+            return effective.legacyWeekdays
+        }
+        let excluded = Set(keys.filter {
+            self[$0]?.isTargetEnabled == false
+        })
+        guard let all = self["すべて"], all.isTargetEnabled,
+              !excluded.isEmpty else {
+            return Dictionary(uniqueKeysWithValues: keys.map {
+                ($0, coveredWeekdays(for: $0))
+            })
+        }
+        var result: [String: Set<Int>] = [:]
+        for tag in knownTags.union(keys) {
+            if tag == "すべて" || excluded.contains(tag) {
+                result[tag] = []
+            } else if self[tag] != nil {
+                result[tag] = coveredWeekdays(for: tag)
+                    .union(all.legacyWeekdays)
+            } else {
+                result[tag] = all.legacyWeekdays
+            }
+        }
+        return result
     }
 }
 
@@ -196,18 +332,26 @@ extension DaySelection {
     /// uses for a tag with no registered selection — so a broken
     /// selection matches no day instead of every day. Weekdays
     /// are normalised the same way as the explicit initializer.
+    /// Backups from before the separate on/off switch have no
+    /// `isTargetEnabled`; there, 曜日指定 with no weekdays was
+    /// how 対象なし was stored, so it reads back as off and
+    /// every other selection as on.
     init(from decoder: Decoder) throws {
         _ = decoder.decodeIssues
         enum CodingKeys: String, CodingKey {
-            case kind, weekdays
+            case kind, weekdays, isTargetEnabled
         }
         let container = try decoder.container(keyedBy: CodingKeys.self)
         kind = container.tolerant(
             DaySelectionKind.self, forKey: .kind,
             default: .weekly, label: "対象日の種類")
-        weekdays = Array(Set(container.tolerantArray(
-            Int.self, forKey: .weekdays, label: "対象日の曜日")
-            .filter { (1...7).contains($0) })).sorted()
+        weekdays = Array(Set(container.tolerantIntArray(
+            forKey: .weekdays, label: "対象日の曜日",
+            range: 1...7))).sorted()
+        isTargetEnabled = container.tolerantOptional(
+            Bool.self, forKey: .isTargetEnabled,
+            label: "対象にするかどうか")
+            ?? !(kind == .weekly && weekdays.isEmpty)
     }
 }
 
@@ -237,8 +381,9 @@ enum DayPeriodStore {
             return usable(loadHandler())
                 .sorted { $0.startDayKey < $1.startDayKey }
         }
-        guard let data = defaults.data(forKey: defaultsKey),
-              let decoded = try? JSONDecoder().decode([DayPeriodOverride].self, from: data) else {
+        guard let decoded = StoredJSON.load(
+            [DayPeriodOverride].self, key: defaultsKey,
+            defaults: defaults) else {
             return []
         }
         return usable(decoded).sorted { $0.startDayKey < $1.startDayKey }
@@ -251,9 +396,7 @@ enum DayPeriodStore {
             saveHandler(sorted)
             return
         }
-        if let data = try? JSONEncoder().encode(sorted) {
-            defaults.set(data, forKey: defaultsKey)
-        }
+        StoredJSON.save(sorted, key: defaultsKey, defaults: defaults)
     }
 }
 

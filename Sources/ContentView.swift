@@ -160,7 +160,7 @@ extension LinkItem {
             String.self, forKey: .tags, label: "サイトのタグ")
         checkTiming = container.tolerantOptional(
             String.self, forKey: .checkTiming,
-            label: "サイトごとの更新確認のタイミング")
+            label: "サイトごとの" + AppSettings.label(.checkTiming))
         lastCheckedAt = container.tolerantOptional(
             Date.self, forKey: .lastCheckedAt, label: "最後に確認した日時")
         pageZoom = container.tolerantOptional(
@@ -183,14 +183,15 @@ extension LinkItem {
             Bool.self, forKey: .isOptional, label: "任意サイト")
         isUpdateExcluded = container.tolerantOptional(
             Bool.self, forKey: .isUpdateExcluded, label: "更新対象外")
-        startHour = container.tolerantOptional(
-            Int.self, forKey: .startHour,
-            label: "サイトの開始時刻（時）")
-        startMinute = container.tolerantOptional(
-            Int.self, forKey: .startMinute,
-            label: "サイトの開始時刻（分）")
-        estimateMinutes = container.tolerantOptional(
-            Int.self, forKey: .estimateMinutes, label: "サイトの目安時間")
+        startHour = container.tolerantOptionalInt(
+            forKey: .startHour,
+            label: "サイトの開始時刻（時）", range: 0...23)
+        startMinute = container.tolerantOptionalInt(
+            forKey: .startMinute,
+            label: "サイトの開始時刻（分）", range: 0...59)
+        estimateMinutes = container.tolerantOptionalInt(
+            forKey: .estimateMinutes, label: "サイトの目安時間",
+            range: 1...1440)
         startedAt = container.tolerantOptional(
             Date.self, forKey: .startedAt, label: "サイトの開始日時")
         lastActualSeconds = container.tolerantOptional(
@@ -212,16 +213,15 @@ func actualDurationText(_ seconds: Int) -> String {
     return "\(value / 60)分\(value % 60)秒"
 }
 
+/// 取得条件, for the whole app and per site alike. The
+/// choices and their order are defined once in AppSettings;
+/// the cases here keep the same order.
 enum CheckTiming: String, Codable, CaseIterable, Identifiable {
     case always, wifiOnly, cache, manual
     var id: String { rawValue }
     var label: String {
-        switch self {
-        case .always: return "常時"
-        case .wifiOnly: return "Wi-Fi時のみ"
-        case .cache: return "キャッシュ利用"
-        case .manual: return "手動"
-        }
+        AppSettings.choiceLabel(.checkTiming, value: rawValue)
+            ?? rawValue
     }
 }
 
@@ -260,15 +260,13 @@ enum CheckValidatorStore {
     }
 
     private static func loadLocked() -> [String: Record] {
-        guard let data = UserDefaults.standard.data(forKey: key),
-              let decoded = try? JSONDecoder().decode([String: Record].self, from: data) else { return [:] }
-        return decoded
+        StoredJSON.load(
+            [String: Record].self, key: key,
+            defaults: .standard) ?? [:]
     }
 
     private static func saveLocked(_ records: [String: Record]) {
-        if let data = try? JSONEncoder().encode(records) {
-            UserDefaults.standard.set(data, forKey: key)
-        }
+        StoredJSON.save(records, key: key, defaults: .standard)
     }
 
     static func check(itemID: UUID, url: URL, mode: UpdateMode = .screen) async -> CheckFetchKind {
@@ -396,22 +394,26 @@ extension DayRecord {
     init(from decoder: Decoder) throws {
         _ = decoder.decodeIssues
         let container = try decoder.container(keyedBy: CodingKeys.self)
-        doneCount = container.tolerant(Int.self, forKey: .doneCount,
-                                       default: 0, label: "済んだ数")
-        targetCount = container.tolerant(Int.self, forKey: .targetCount,
-                                         default: 0, label: "対象の数")
+        doneCount = container.tolerantInt(
+            forKey: .doneCount, default: 0, label: "済んだ数",
+            range: 0...Int.max)
+        targetCount = container.tolerantInt(
+            forKey: .targetCount, default: 0, label: "対象の数",
+            range: 0...Int.max)
         hasSkipped = container.tolerant(
             Bool.self, forKey: .hasSkipped, default: false,
             label: "今日はやらないにしたかどうか")
         memo = container.tolerantOptional(
             String.self, forKey: .memo, label: "今日の一言")
-        bonusCount = container.tolerantOptional(
-            Int.self, forKey: .bonusCount, label: "任意サイトの済んだ数")
+        bonusCount = container.tolerantOptionalInt(
+            forKey: .bonusCount, label: "任意サイトの済んだ数",
+            range: 0...Int.max)
         dailyPhotoFileName = container.tolerantOptional(
             String.self, forKey: .dailyPhotoFileName,
             label: "今日の一言の写真")
-        expiredCount = container.tolerantOptional(
-            Int.self, forKey: .expiredCount, label: "期限切れの数")
+        expiredCount = container.tolerantOptionalInt(
+            forKey: .expiredCount, label: "期限切れの数",
+            range: 0...Int.max)
     }
 }
 
@@ -430,13 +432,11 @@ enum DayRecordRefresher {
         items: [LinkItem],
         taskCards: [TaskCardData],
         occurrences: [TaskOccurrence],
-        badgeTags: Set<String>,
+        badgeTags: BadgeTargetScope,
         now: Date = Date()
     ) -> [String: DayRecord] {
         func inScope(_ item: LinkItem) -> Bool {
-            badgeTags.contains("すべて")
-                || (badgeTags.contains("なし") && item.tagNames.isEmpty)
-                || !badgeTags.isDisjoint(with: Set(item.tagNames))
+            badgeTags.includes(tags: item.tagNames)
         }
         let targets = items.filter {
             $0.isArchived != true && !$0.isOptionalSite && inScope($0)
@@ -445,7 +445,7 @@ enum DayRecordRefresher {
             $0.isArchived != true && $0.isOptionalSite && inScope($0)
         }
         let taskTargets = taskCards.filter {
-            badgeTags.contains("すべて") || badgeTags.contains($0.effective.tag)
+            badgeTags.includes(tag: $0.effective.tag)
         }
         let logicalToday = DayBoundary.logicalDate(for: now)
         let key = dayKey(forLogicalDay: logicalToday)
@@ -952,7 +952,7 @@ final class LinkStore: ObservableObject {
         items[index].doneAt = nil
         items[index].skippedAt = nil
         DoneHistoryStore.remove(kind: .site, sourceID: item.id,
-                                logicalDay: DayBoundary.logicalDate(for: date))
+                                logicalDay: DayBoundary.operationLogicalDay(at: date))
     }
 
     func setDoneToday(_ item: LinkItem, _ done: Bool, at date: Date = Date()) {
@@ -970,7 +970,7 @@ final class LinkStore: ObservableObject {
         } else {
             items[index].doneAt = nil
             DoneHistoryStore.remove(kind: .site, sourceID: item.id,
-                                    logicalDay: DayBoundary.logicalDate(for: date))
+                                    logicalDay: DayBoundary.operationLogicalDay(at: date))
         }
     }
 
@@ -998,7 +998,7 @@ final class LinkStore: ObservableObject {
             items[index].doneAt = nil
             items[index].startedAt = nil
             DoneHistoryStore.remove(kind: .site, sourceID: item.id,
-                                    logicalDay: DayBoundary.logicalDate(for: date))
+                                    logicalDay: DayBoundary.operationLogicalDay(at: date))
         } else {
             items[index].skippedAt = nil
         }
@@ -1027,7 +1027,7 @@ final class LinkStore: ObservableObject {
             data.items[index].doneAt = nil
             data.items[index].skippedAt = nil
             DoneHistoryStore.remove(kind: .site, sourceID: itemID,
-                                    logicalDay: DayBoundary.logicalDate(for: date))
+                                    logicalDay: DayBoundary.operationLogicalDay(at: date))
         case "complete":
             if let skippedAt = data.items[index].skippedAt,
                DayBoundary.isSameLogicalDay(skippedAt, date) { return false }
@@ -1047,7 +1047,7 @@ final class LinkStore: ObservableObject {
             data.items[index].doneAt = nil
             data.items[index].startedAt = nil
             DoneHistoryStore.remove(kind: .site, sourceID: itemID,
-                                    logicalDay: DayBoundary.logicalDate(for: date))
+                                    logicalDay: DayBoundary.operationLogicalDay(at: date))
         case "pause":
             guard let startedAt = data.items[index].startedAt,
                   DayBoundary.isSameLogicalDay(startedAt, date),
@@ -1263,11 +1263,9 @@ enum DisplayMode: String, CaseIterable {
     case simple
 
     var label: String {
-        switch self {
-        case .list: return "一覧"
-        case .card: return "カード"
-        case .simple: return "シンプル一覧"
-        }
+        // Choice names and order live in AppSettings (表示形式).
+        AppSettings.choiceLabel(.displayMode, value: rawValue)
+            ?? rawValue
     }
     var icon: String {
         switch self {
@@ -1377,13 +1375,19 @@ struct BehaviorBackup: Codable {
     /// Timeout table (screen / batch). Optional so older backups
     /// still decode; missing means the initial values.
     var timeouts: TimeoutSettings? = nil
+    /// 日替わり時刻 (minutes after midnight). A behaviour
+    /// setting, so it travels here; older backups carry it
+    /// on the task side instead (see TaskBackup) and that
+    /// is still read. Missing in both places keeps the
+    /// current value on restore.
+    var dayBoundaryMinutes: Int? = nil
 
     enum CodingKeys: String, CodingKey {
         case siteSettingsSort, watchScope, watchIncludeOptional,
              moveDoneToBottom, hideDoneToday, doneDisplayMode,
              wifiPrefetch, futureRepeatPreviewEnabled,
              futureRepeatPreviewDays, pomodoro, health, weather,
-             timeouts
+             timeouts, dayBoundaryMinutes
     }
 }
 
@@ -1391,7 +1395,10 @@ struct TaskBackup: Codable {
     var tagKinds: [String: TagKind]
     var definitions: [TaskDefinition]
     var occurrences: [TaskOccurrence]
-    var dayBoundaryMinutes: Int
+    /// Legacy location of 日替わり時刻. New backups write it
+    /// with the behaviour settings and leave this out; an
+    /// older backup's value here is still read on restore.
+    var dayBoundaryMinutes: Int? = nil
     /// Compressed task photo data keyed by definition ID. Optional
     /// so older backup files still decode; missing means no photos.
     var photoDataByDefinitionID: [String: Data]? = nil
@@ -1415,18 +1422,30 @@ struct TaskBackup: Codable {
 }
 
 struct NotificationBackup: Codable {
-    var masterEnabled: Bool
-    var snoozeMinutes: Int
-    var rules: [RemainingNotificationRule]
-    var signingManualExpiry: Date?
+    /// Single settings are optional so a backup that does
+    /// not carry one keeps this device's current value on
+    /// restore instead of resetting it. A written value
+    /// (including off / empty) is restored as written.
+    var masterEnabled: Bool? = nil
+    var snoozeMinutes: Int? = nil
+    /// Nil means the file carries no rules at all (older
+    /// backup); an empty array means there were none.
+    var rules: [RemainingNotificationRule]? = nil
+    var signingManualExpiry: Date? = nil
+    /// Whether the signingManualExpiry key was written at
+    /// all: a written null means "no manual expiry" and
+    /// clears it, an absent key (older backup) keeps the
+    /// current one. Not itself encoded.
+    var signingManualExpiryPresent: Bool = true
     /// Backup-export reminder. Optional so older backup files
-    /// still decode; missing means the reminder is off.
+    /// still decode; missing keeps the current value.
     var backupEnabled: Bool? = nil
     var backupDays: Int? = nil
     var backupHour: Int? = nil
     var backupMinute: Int? = nil
     /// Day-rollover delivered-notification cleanup. Optional so
-    /// older backup files still decode; missing means off.
+    /// older backup files still decode; missing keeps the
+    /// current value.
     var clearYesterdayDeliveredNotifications: Bool? = nil
 
     enum CodingKeys: String, CodingKey {
@@ -1457,12 +1476,15 @@ struct SettingsBackup: Codable {
     var globalCheckTiming: String
     var sortMode: String
     var startupMode: String
-    var reminders: [ReminderItem]
-    var signingEnabled: Bool
-    var signingHour: Int
-    var signingMinute: Int
-    var shortcutName: String
-    var categories: [String]
+    /// Nil means the file carries none of these at all
+    /// (older backup) and restore keeps the current ones;
+    /// a written empty array / value restores as written.
+    var reminders: [ReminderItem]? = nil
+    var signingEnabled: Bool? = nil
+    var signingHour: Int? = nil
+    var signingMinute: Int? = nil
+    var shortcutName: String? = nil
+    var categories: [String]? = nil
     var globalPageZoom: Double?
     var badgeTarget: String?
     var badgeTargetsByWeekday: [String: String]?
@@ -1483,8 +1505,7 @@ struct SettingsBackup: Codable {
     var hiddenFromTagBarTags: [String]?
     /// Hide zero-count tags from the list tag selection row.
     /// Optional so older backup files still decode; missing
-    /// means off when replacing, and leaves the current value
-    /// alone when adding.
+    /// leaves the current value alone in both modes.
     var hideEmptyTags: Bool? = nil
     var novelSettings: NovelSettings?
     var novelProgress: [String: NovelProgress]?
@@ -1505,19 +1526,28 @@ struct SettingsBackup: Codable {
     /// so older backup files still decode; missing means the
     /// initial value (no confirmation screen).
     var shareSiteConfirmation: Bool? = nil
+    /// Main backup destination, generations and weekdays.
+    /// Optional so older backup files still decode; missing
+    /// keeps this device's current values.
+    var backupMain: BackupMainSettings? = nil
     /// Backup iCloud sync-copy settings. Optional so older
-    /// backup files still decode; missing means the initial
-    /// values (no destination, generations same as main,
-    /// Wi-Fi only on).
+    /// backup files still decode; missing keeps this
+    /// device's current values.
     var backupSync: BackupSyncSettings? = nil
     /// Whether backups include the in-app browser's cookies
     /// (login state). Optional so older backup files still
-    /// decode; missing means off.
+    /// decode; missing keeps the current value (off unless
+    /// the user turned it on here).
     var backupIncludeCookies: Bool? = nil
     /// Whether orphan cleanup runs after a successful backup.
     /// Optional so older backup files still decode; missing
-    /// means off.
+    /// keeps the current value.
     var backupCleanupAfterBackup: Bool? = nil
+    /// How often backups include every saved page, and the
+    /// every-N count. Optional so older backup files still
+    /// decode; missing keeps the current values.
+    var backupSavedPagesFrequency: String? = nil
+    var backupSavedPagesEveryCount: Int? = nil
     /// Tags deleted on the exporting device, kept as deleted
     /// rows so past tasks keep their tag and recreating the
     /// name revives the same tag. Optional so older backup
@@ -1535,8 +1565,11 @@ struct SettingsBackup: Codable {
              novelSettings,
              novelProgress, novelEpisodeLists, appearance, behavior,
              tasks, notifications, taskAddPermissions, appLock,
-             shareSiteConfirmation, backupSync, backupIncludeCookies,
-             backupCleanupAfterBackup, deletedTags
+             shareSiteConfirmation, backupMain, backupSync,
+             backupIncludeCookies,
+             backupCleanupAfterBackup,
+             backupSavedPagesFrequency,
+             backupSavedPagesEveryCount, deletedTags
     }
 }
 
@@ -1558,14 +1591,37 @@ struct BackupCookie: Codable {
     }
 }
 
+/// Main backup settings: destination folder (name and
+/// security-scoped bookmark), generations and the weekdays
+/// the automatic backup runs on. Each field is optional so
+/// a backup that does not carry it keeps this device's
+/// current value; `folderPresent` tells a written
+/// "no folder" (explicit nulls) apart from an older backup
+/// that never recorded the folder. It is not itself
+/// encoded.
+struct BackupMainSettings: Codable {
+    var folderName: String? = nil
+    var folderBookmark: Data? = nil
+    var folderPresent: Bool = true
+    var generations: Int? = nil
+    var weekdays: [Int]? = nil
+
+    enum CodingKeys: String, CodingKey {
+        case folderName, folderBookmark, generations, weekdays
+    }
+}
+
 /// Backup sync-copy settings: destination folder (name and
 /// security-scoped bookmark), generations (0 = same as the main
-/// backup) and whether sync copy runs only on Wi-Fi.
+/// backup) and whether sync copy runs only on Wi-Fi. Fields
+/// are optional like BackupMainSettings, with the same
+/// written-null folder distinction.
 struct BackupSyncSettings: Codable {
     var folderName: String? = nil
     var folderBookmark: Data? = nil
-    var generations: Int = 0
-    var wifiOnly: Bool = true
+    var folderPresent: Bool = true
+    var generations: Int? = nil
+    var wifiOnly: Bool? = nil
 
     enum CodingKeys: String, CodingKey {
         case folderName, folderBookmark, generations, wifiOnly
@@ -1705,74 +1761,74 @@ extension AppearanceBackup {
         _ = decoder.decodeIssues
         let container = try decoder.container(keyedBy: CodingKeys.self)
         bearName = container.tolerant(String.self, forKey: .bearName,
-                                      default: "くま",
-                                      label: "キャラクターの名前")
+                                      default: AppSettings.defaultString(.bearName),
+                                      label: AppSettings.label(.bearName))
         themeColor = container.tolerant(String.self, forKey: .themeColor,
-                                        default: "teal", label: "テーマ色")
+                                        default: AppSettings.defaultString(.themeColor), label: AppSettings.label(.themeColor))
         bearAccessory = container.tolerant(
-            String.self, forKey: .bearAccessory, default: "season",
-            label: "キャラクターの飾り")
+            String.self, forKey: .bearAccessory, default: AppSettings.defaultString(.bearAccessory),
+            label: AppSettings.label(.bearAccessory))
         bearScarfColor = container.tolerant(
-            String.self, forKey: .bearScarfColor, default: "theme",
-            label: "マフラーの色")
+            String.self, forKey: .bearScarfColor, default: AppSettings.defaultString(.bearScarfColor),
+            label: AppSettings.label(.bearScarfColor))
         fontStyle = container.tolerant(String.self, forKey: .fontStyle,
-                                       default: "standard", label: "フォント")
+                                       default: AppSettings.defaultString(.fontStyle), label: AppSettings.label(.fontStyle))
         fontSizeMode = container.tolerantOptional(
-            String.self, forKey: .fontSizeMode, label: "文字サイズ")
+            String.self, forKey: .fontSizeMode, label: AppSettings.label(.fontSizeMode))
         listFontSize = container.tolerantOptional(
-            String.self, forKey: .listFontSize, label: "一覧の文字サイズ")
+            String.self, forKey: .listFontSize, label: AppSettings.label(.listFontSize))
         character = container.tolerant(String.self, forKey: .character,
-                                       default: "bear",
-                                       label: "キャラクター")
+                                       default: AppSettings.defaultString(.character),
+                                       label: AppSettings.label(.character))
         characterNames = container.tolerant(
-            String.self, forKey: .characterNames, default: "{}",
-            label: "キャラクターの名前（種類ごと）")
+            String.self, forKey: .characterNames, default: AppSettings.defaultString(.characterNames),
+            label: AppSettings.label(.characterNames))
         characterDisplayMode = container.tolerant(
-            String.self, forKey: .characterDisplayMode, default: "large",
-            label: "キャラクターの表示")
+            String.self, forKey: .characterDisplayMode, default: AppSettings.defaultString(.characterDisplayMode),
+            label: AppSettings.label(.characterDisplayMode))
         roomBackgroundMode = container.tolerant(
-            String.self, forKey: .roomBackgroundMode, default: "strong",
-            label: "部屋の背景")
+            String.self, forKey: .roomBackgroundMode, default: AppSettings.defaultString(.roomBackgroundMode),
+            label: AppSettings.label(.roomBackgroundMode))
         appearanceMode = container.tolerant(
-            String.self, forKey: .appearanceMode, default: "system",
-            label: "外観モード")
+            String.self, forKey: .appearanceMode, default: AppSettings.defaultString(.appearanceMode),
+            label: AppSettings.label(.appearanceMode))
         showPhrase = container.tolerant(Bool.self, forKey: .showPhrase,
-                                        default: true, label: "一言の表示")
+                                        default: AppSettings.defaultBool(.showPhrase), label: AppSettings.label(.showPhrase))
         showDoneProgress = container.tolerant(
-            Bool.self, forKey: .showDoneProgress, default: true,
-            label: "済みの進捗表示")
+            Bool.self, forKey: .showDoneProgress, default: AppSettings.defaultBool(.showDoneProgress),
+            label: AppSettings.label(.showDoneProgress))
         showProgressBar = container.tolerant(
-            Bool.self, forKey: .showProgressBar, default: true,
-            label: "進捗バーの表示")
+            Bool.self, forKey: .showProgressBar, default: AppSettings.defaultBool(.showProgressBar),
+            label: AppSettings.label(.showProgressBar))
         showTodayDecorations = container.tolerantOptional(
             Bool.self, forKey: .showTodayDecorations,
-            label: "今日の飾りを表示")
+            label: AppSettings.label(.showTodayDecorations))
         showDonePraise = container.tolerantOptional(
-            Bool.self, forKey: .showDonePraise, label: "済みにしたらほめる")
+            Bool.self, forKey: .showDonePraise, label: AppSettings.label(.showDonePraise))
         listOverdueColor = container.tolerantOptional(
             String.self, forKey: .listOverdueColor,
-            label: "一覧の超過の色")
+            label: AppSettings.label(.listOverdueColor))
         seenUnlockIDs = container.tolerant(
-            String.self, forKey: .seenUnlockIDs, default: "",
-            label: "解放のお知らせ（確認済み）")
+            String.self, forKey: .seenUnlockIDs, default: AppSettings.defaultString(.seenUnlockIDs),
+            label: AppSettings.label(.seenUnlockIDs))
         unseenUnlockIDs = container.tolerant(
-            String.self, forKey: .unseenUnlockIDs, default: "",
-            label: "解放のお知らせ（未確認）")
+            String.self, forKey: .unseenUnlockIDs, default: AppSettings.defaultString(.unseenUnlockIDs),
+            label: AppSettings.label(.unseenUnlockIDs))
         customBackgroundEnabled = container.tolerant(
-            Bool.self, forKey: .customBackgroundEnabled, default: false,
-            label: "背景画像の表示")
+            Bool.self, forKey: .customBackgroundEnabled, default: AppSettings.defaultBool(.customBackgroundEnabled),
+            label: AppSettings.label(.customBackgroundEnabled))
         customBackgroundMode = container.tolerant(
-            String.self, forKey: .customBackgroundMode, default: "fill",
-            label: "背景画像の表示方法")
+            String.self, forKey: .customBackgroundMode, default: AppSettings.defaultString(.customBackgroundMode),
+            label: AppSettings.label(.customBackgroundMode))
         customBackgroundScale = container.tolerant(
-            Double.self, forKey: .customBackgroundScale, default: 1,
-            label: "背景画像の拡大率")
+            Double.self, forKey: .customBackgroundScale, default: AppSettings.defaultDouble(.customBackgroundScale),
+            label: AppSettings.label(.customBackgroundScale))
         customBackgroundOffsetX = container.tolerant(
-            Double.self, forKey: .customBackgroundOffsetX, default: 0,
-            label: "背景画像の位置（横）")
+            Double.self, forKey: .customBackgroundOffsetX, default: AppSettings.defaultDouble(.customBackgroundOffsetX),
+            label: AppSettings.label(.customBackgroundOffsetX))
         customBackgroundOffsetY = container.tolerant(
-            Double.self, forKey: .customBackgroundOffsetY, default: 0,
-            label: "背景画像の位置（縦）")
+            Double.self, forKey: .customBackgroundOffsetY, default: AppSettings.defaultDouble(.customBackgroundOffsetY),
+            label: AppSettings.label(.customBackgroundOffsetY))
         customBackgroundData = container.tolerantOptional(
             Data.self, forKey: .customBackgroundData, label: "背景画像")
         alternateIconName = container.tolerant(
@@ -1780,19 +1836,19 @@ extension AppearanceBackup {
             label: "アプリアイコン")
         points = container.tolerantOptional(
             PointsBackupState.self, forKey: .points,
-            label: "ポイント・テーマ")
+            label: AppSettings.label(.themeSettings))
         widgetDefaults = container.tolerantOptional(
             PhoneWidgetDefaults.self, forKey: .widgetDefaults,
             label: "ウィジェットの既定値")
         widgetPhoto = container.tolerantOptional(
             SurfacePhotoSettings.self, forKey: .widgetPhoto,
-            label: "ウィジェットの背景写真")
+            label: AppSettings.label(.widgetPhotoSettings))
         widgetPhotoData = container.tolerantOptional(
             Data.self, forKey: .widgetPhotoData,
             label: "ウィジェットの背景写真（画像）")
         liveActivityPhoto = container.tolerantOptional(
             SurfacePhotoSettings.self, forKey: .liveActivityPhoto,
-            label: "Live Activityの背景写真")
+            label: AppSettings.label(.liveActivityPhotoSettings))
         liveActivityPhotoData = container.tolerantOptional(
             Data.self, forKey: .liveActivityPhotoData,
             label: "Live Activityの背景写真（画像）")
@@ -1804,44 +1860,57 @@ extension BehaviorBackup {
         _ = decoder.decodeIssues
         let container = try decoder.container(keyedBy: CodingKeys.self)
         siteSettingsSort = container.tolerant(
-            String.self, forKey: .siteSettingsSort, default: "name",
-            label: "サイト設定の並び替え")
+            String.self, forKey: .siteSettingsSort, default: AppSettings.defaultString(.siteSettingsSort),
+            label: AppSettings.label(.siteSettingsSort))
         watchScope = container.tolerant(
-            String.self, forKey: .watchScope, default: "all",
-            label: "Apple Watchの表示範囲")
+            String.self, forKey: .watchScope, default: AppSettings.defaultString(.watchScope),
+            label: AppSettings.label(.watchScope))
         watchIncludeOptional = container.tolerant(
-            Bool.self, forKey: .watchIncludeOptional, default: true,
-            label: "Apple Watchに任意サイトを含める")
+            Bool.self, forKey: .watchIncludeOptional, default: AppSettings.defaultBool(.watchIncludeOptional),
+            label: AppSettings.label(.watchIncludeOptional))
         moveDoneToBottom = container.tolerant(
-            Bool.self, forKey: .moveDoneToBottom, default: true,
-            label: "済みを下へ移動")
+            Bool.self, forKey: .moveDoneToBottom, default: AppSettings.defaultBool(.moveDoneToBottom),
+            label: AppSettings.label(.moveDoneToBottom))
         hideDoneToday = container.tolerant(
-            Bool.self, forKey: .hideDoneToday, default: false,
-            label: "今日済みを隠す")
+            Bool.self, forKey: .hideDoneToday, default: AppSettings.defaultBool(.hideDoneToday),
+            label: AppSettings.label(.hideDoneToday))
         doneDisplayMode = container.tolerant(
-            String.self, forKey: .doneDisplayMode, default: "",
-            label: "済みの表示方法")
+            String.self, forKey: .doneDisplayMode, default: AppSettings.defaultString(.doneDisplayMode),
+            label: AppSettings.label(.doneDisplayMode))
         wifiPrefetch = container.tolerant(
-            Bool.self, forKey: .wifiPrefetch, default: true,
-            label: "Wi-Fi時の先取り")
+            Bool.self, forKey: .wifiPrefetch, default: AppSettings.defaultBool(.wifiPrefetch),
+            label: AppSettings.label(.wifiPrefetch))
         futureRepeatPreviewEnabled = container.tolerantOptional(
             Bool.self, forKey: .futureRepeatPreviewEnabled,
-            label: "繰り返しの作成予定の表示")
+            label: AppSettings.label(.futureRepeatPreviewEnabled))
         futureRepeatPreviewDays = container.tolerantOptional(
             Int.self, forKey: .futureRepeatPreviewDays,
-            label: "繰り返しの作成予定の日数")
+            label: AppSettings.label(.futureRepeatPreviewDays))
+        if let days = futureRepeatPreviewDays,
+           !FutureRepeatPreviewSettings.choices.contains(days) {
+            // Not a choice the setting offers: drop this
+            // item alone instead of moving it to a nearby
+            // choice, and say so in the restore preview.
+            decoder.decodeIssues?.recordUnreadable(
+                AppSettings.label(.futureRepeatPreviewDays))
+            futureRepeatPreviewDays = nil
+        }
         pomodoro = container.tolerantOptional(
             PomodoroSettings.self, forKey: .pomodoro,
-            label: "ポモドーロ設定")
+            label: AppSettings.label(.pomodoroSettings))
         health = container.tolerantOptional(
             HealthStepsState.self, forKey: .health,
-            label: "ヘルスケア設定")
+            label: AppSettings.label(.healthSteps))
         weather = container.tolerantOptional(
             WeatherTaskState.self, forKey: .weather,
-            label: "天気タスク設定")
+            label: AppSettings.label(.weatherTasks))
         timeouts = container.tolerantOptional(
             TimeoutSettings.self, forKey: .timeouts,
-            label: "タイムアウト設定")
+            label: AppSettings.label(.timeoutSettings))
+        dayBoundaryMinutes = container.tolerantOptionalInt(
+            forKey: .dayBoundaryMinutes,
+            label: AppSettings.label(.dayBoundaryMinutes),
+            range: 0...1439)
     }
 }
 
@@ -1855,9 +1924,10 @@ extension TaskBackup {
             TaskDefinition.self, forKey: .definitions, label: "タスク")
         occurrences = container.tolerantArray(
             TaskOccurrence.self, forKey: .occurrences, label: "タスクの回")
-        dayBoundaryMinutes = container.tolerant(
-            Int.self, forKey: .dayBoundaryMinutes, default: 0,
-            label: "日の区切り")
+        dayBoundaryMinutes = container.tolerantOptionalInt(
+            forKey: .dayBoundaryMinutes,
+            label: AppSettings.label(.dayBoundaryMinutes),
+            range: 0...1439)
         photoDataByDefinitionID = container.tolerantOptionalDictionary(
             Data.self, forKey: .photoDataByDefinitionID,
             label: "タスクの写真")
@@ -1876,39 +1946,73 @@ extension TaskBackup {
 }
 
 extension NotificationBackup {
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encodeIfPresent(
+            masterEnabled, forKey: .masterEnabled)
+        try container.encodeIfPresent(
+            snoozeMinutes, forKey: .snoozeMinutes)
+        try container.encodeIfPresent(rules, forKey: .rules)
+        // Written even when nil, so "no manual expiry" stays
+        // distinct from an older backup without the key.
+        try container.encode(
+            signingManualExpiry, forKey: .signingManualExpiry)
+        try container.encodeIfPresent(
+            backupEnabled, forKey: .backupEnabled)
+        try container.encodeIfPresent(
+            backupDays, forKey: .backupDays)
+        try container.encodeIfPresent(
+            backupHour, forKey: .backupHour)
+        try container.encodeIfPresent(
+            backupMinute, forKey: .backupMinute)
+        try container.encodeIfPresent(
+            clearYesterdayDeliveredNotifications,
+            forKey: .clearYesterdayDeliveredNotifications)
+    }
+
     init(from decoder: Decoder) throws {
         _ = decoder.decodeIssues
         let container = try decoder.container(keyedBy: CodingKeys.self)
-        // The initial master state is on for a fresh install
-        // (RemainingNotificationSettings.initial).
-        masterEnabled = container.tolerant(
-            Bool.self, forKey: .masterEnabled, default: true,
-            label: "通知の全体スイッチ")
-        snoozeMinutes = container.tolerant(
-            Int.self, forKey: .snoozeMinutes, default: 30,
-            label: "スヌーズ間隔")
-        rules = container.tolerantArray(
+        masterEnabled = container.tolerantOptional(
+            Bool.self, forKey: .masterEnabled,
+            label: AppSettings.label(.notificationMaster))
+        snoozeMinutes = container.tolerantOptional(
+            Int.self, forKey: .snoozeMinutes,
+            label: AppSettings.label(.notificationSnoozeMinutes))
+        if let snooze = snoozeMinutes,
+           !AppSettings.choices(.notificationSnoozeMinutes)
+            .contains(where: { Int($0.value) == snooze }) {
+            decoder.decodeIssues?.recordUnreadable(
+                AppSettings.label(.notificationSnoozeMinutes))
+            snoozeMinutes = nil
+        }
+        rules = container.tolerantOptionalArray(
             RemainingNotificationRule.self, forKey: .rules,
             label: "未完了通知ルール")
+        signingManualExpiryPresent =
+            container.contains(.signingManualExpiry)
         signingManualExpiry = container.tolerantOptional(
             Date.self, forKey: .signingManualExpiry,
             label: "署名期限（手動）")
         backupEnabled = container.tolerantOptional(
-            Bool.self, forKey: .backupEnabled, label: "バックアップ通知")
-        backupDays = container.tolerantOptional(
-            Int.self, forKey: .backupDays,
-            label: "バックアップ通知の間隔")
-        backupHour = container.tolerantOptional(
-            Int.self, forKey: .backupHour,
-            label: "バックアップ通知の時刻（時）")
-        backupMinute = container.tolerantOptional(
-            Int.self, forKey: .backupMinute,
-            label: "バックアップ通知の時刻（分）")
+            Bool.self, forKey: .backupEnabled, label: AppSettings.label(.backupReminderEnabled))
+        backupDays = container.tolerantOptionalInt(
+            forKey: .backupDays,
+            label: AppSettings.label(.backupReminderDays),
+            range: 1...365)
+        backupHour = container.tolerantOptionalInt(
+            forKey: .backupHour,
+            label: AppSettings.label(.backupReminderHour),
+            range: 0...23)
+        backupMinute = container.tolerantOptionalInt(
+            forKey: .backupMinute,
+            label: AppSettings.label(.backupReminderMinute),
+            range: 0...59)
         clearYesterdayDeliveredNotifications =
             container.tolerantOptional(
                 Bool.self,
                 forKey: .clearYesterdayDeliveredNotifications,
-                label: "日替わり処理で昨日分の通知を消す")
+                label: AppSettings.label(.clearYesterdayDeliveredNotifications))
     }
 }
 
@@ -1917,17 +2021,17 @@ extension TaskAddPermissionBackup {
         _ = decoder.decodeIssues
         let container = try decoder.container(keyedBy: CodingKeys.self)
         linkAllowed = container.tolerant(
-            Bool.self, forKey: .linkAllowed, default: false,
-            label: "リンクからのタスク追加許可")
+            Bool.self, forKey: .linkAllowed, default: AppSettings.defaultBool(.linkTaskAddAllowed),
+            label: AppSettings.label(.linkTaskAddAllowed))
         linkConfirmation = container.tolerant(
-            Bool.self, forKey: .linkConfirmation, default: true,
-            label: "リンクからのタスク追加の確認画面")
+            Bool.self, forKey: .linkConfirmation, default: AppSettings.defaultBool(.linkTaskAddConfirmation),
+            label: AppSettings.label(.linkTaskAddConfirmation))
         shortcutAllowed = container.tolerant(
-            Bool.self, forKey: .shortcutAllowed, default: false,
-            label: "ショートカットからのタスク追加許可")
+            Bool.self, forKey: .shortcutAllowed, default: AppSettings.defaultBool(.shortcutTaskAddAllowed),
+            label: AppSettings.label(.shortcutTaskAddAllowed))
         shortcutConfirmation = container.tolerant(
-            Bool.self, forKey: .shortcutConfirmation, default: true,
-            label: "ショートカットからのタスク追加の確認画面")
+            Bool.self, forKey: .shortcutConfirmation, default: AppSettings.defaultBool(.shortcutTaskAddConfirmation),
+            label: AppSettings.label(.shortcutTaskAddConfirmation))
     }
 }
 
@@ -1936,17 +2040,18 @@ extension SettingsBackup {
     /// that carries no settings at all.
     init() {
         self.init(
-            displayMode: DisplayMode.list.rawValue,
-            initialCategory: "すべて",
-            globalCheckTiming: CheckTiming.always.rawValue,
-            sortMode: "near",
-            startupMode: "restore",
-            reminders: [],
-            signingEnabled: false,
-            signingHour: 20,
-            signingMinute: 0,
-            shortcutName: "SideStore更新",
-            categories: ["勉強", "ゲーム", "ナレッジ"],
+            displayMode: AppSettings.defaultString(.displayMode),
+            initialCategory: AppSettings.defaultString(
+                .initialCategory),
+            globalCheckTiming: AppSettings.defaultString(.checkTiming),
+            sortMode: AppSettings.defaultString(.sortMode),
+            startupMode: AppSettings.defaultString(.startupMode),
+            reminders: nil,
+            signingEnabled: nil,
+            signingHour: nil,
+            signingMinute: nil,
+            shortcutName: nil,
+            categories: nil,
             globalPageZoom: nil,
             badgeTarget: nil,
             badgeTargetsByWeekday: nil,
@@ -1969,9 +2074,12 @@ extension SettingsBackup {
             taskAddPermissions: nil,
             appLock: nil,
             shareSiteConfirmation: nil,
+            backupMain: nil,
             backupSync: nil,
             backupIncludeCookies: nil,
             backupCleanupAfterBackup: nil,
+            backupSavedPagesFrequency: nil,
+            backupSavedPagesEveryCount: nil,
             deletedTags: nil)
     }
 
@@ -1980,62 +2088,82 @@ extension SettingsBackup {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         displayMode = container.tolerant(
             String.self, forKey: .displayMode,
-            default: DisplayMode.list.rawValue, label: "表示モード")
+            default: AppSettings.defaultString(.displayMode), label: AppSettings.label(.displayMode))
         initialCategory = container.tolerant(
-            String.self, forKey: .initialCategory, default: "すべて",
-            label: "最初に表示するタグ")
+            String.self, forKey: .initialCategory, default: AppSettings.defaultString(.initialCategory),
+            label: AppSettings.label(.initialCategory))
         globalCheckTiming = container.tolerant(
             String.self, forKey: .globalCheckTiming,
-            default: CheckTiming.always.rawValue,
-            label: "更新確認のタイミング")
+            default: AppSettings.defaultString(.checkTiming),
+            label: AppSettings.label(.checkTiming))
         sortMode = container.tolerant(
-            String.self, forKey: .sortMode, default: "near",
-            label: "並び替え")
+            String.self, forKey: .sortMode, default: AppSettings.defaultString(.sortMode),
+            label: AppSettings.label(.sortMode))
         startupMode = container.tolerant(
-            String.self, forKey: .startupMode, default: "restore",
-            label: "起動時の表示")
-        reminders = container.tolerantArray(
-            ReminderItem.self, forKey: .reminders, label: "リマインダー")
-        signingEnabled = container.tolerant(
-            Bool.self, forKey: .signingEnabled, default: false,
-            label: "署名通知")
-        signingHour = container.tolerant(
-            Int.self, forKey: .signingHour, default: 20,
-            label: "署名通知の時刻（時）")
-        signingMinute = container.tolerant(
-            Int.self, forKey: .signingMinute, default: 0,
-            label: "署名通知の時刻（分）")
-        shortcutName = container.tolerant(
-            String.self, forKey: .shortcutName, default: "SideStore更新",
-            label: "署名更新ショートカット名")
-        let decodedCategories = container.tolerantArray(
+            String.self, forKey: .startupMode, default: AppSettings.defaultString(.startupMode),
+            label: AppSettings.label(.startupMode))
+        reminders = container.tolerantOptionalArray(
+            ReminderItem.self, forKey: .reminders,
+            label: "リマインダー")
+        signingEnabled = container.tolerantOptional(
+            Bool.self, forKey: .signingEnabled,
+            label: AppSettings.label(.signingEnabled))
+        signingHour = container.tolerantOptionalInt(
+            forKey: .signingHour,
+            label: AppSettings.label(.signingHour),
+            range: 0...23)
+        signingMinute = container.tolerantOptionalInt(
+            forKey: .signingMinute,
+            label: AppSettings.label(.signingMinute),
+            range: 0...59)
+        shortcutName = container.tolerantOptional(
+            String.self, forKey: .shortcutName,
+            label: AppSettings.label(.signingShortcutName))
+        categories = container.tolerantOptionalArray(
             String.self, forKey: .categories, label: "タグ")
-        if decodedCategories.isEmpty {
-            decoder.decodeIssues?.recordMissing("タグ")
-        }
-        categories = decodedCategories.isEmpty
-            ? ["勉強", "ゲーム", "ナレッジ"] : decodedCategories
         globalPageZoom = container.tolerantOptional(
-            Double.self, forKey: .globalPageZoom, label: "ページ拡大率")
+            Double.self, forKey: .globalPageZoom, label: AppSettings.label(.globalPageZoom))
         badgeTarget = container.tolerantOptional(
-            String.self, forKey: .badgeTarget, label: "バッジ対象")
+            String.self, forKey: .badgeTarget, label: AppSettings.label(.badgeTarget))
         badgeTargetsByWeekday = container.tolerantOptionalDictionary(
             String.self, forKey: .badgeTargetsByWeekday,
-            label: "曜日ごとのバッジ対象")
+            label: AppSettings.label(.badgeTargetsByWeekday))
         swipeSwapped = container.tolerantOptional(
             Bool.self, forKey: .swipeSwapped,
-            label: "スワイプ操作の入れ替え")
+            label: AppSettings.label(.swipeSwapped))
         badgeWeekdaysByTag = container.tolerantOptionalDictionary(
             [Int].self, forKey: .badgeWeekdaysByTag,
-            label: "タグごとのバッジ対象曜日")
+            label: AppSettings.label(.badgeWeekdaysByTag))
+        if let weekdaysByTag = badgeWeekdaysByTag {
+            var cleaned: [String: [Int]] = [:]
+            var dropped = false
+            for (tag, days) in weekdaysByTag {
+                let kept = days.filter { (1...7).contains($0) }
+                if kept.count != days.count { dropped = true }
+                cleaned[tag] = kept
+            }
+            if dropped {
+                decoder.decodeIssues?.recordUnreadable(
+                    AppSettings.label(.badgeWeekdaysByTag))
+            }
+            badgeWeekdaysByTag = cleaned
+        }
         badgeDaySelectionsByTag = container.tolerantOptionalDictionary(
             DaySelection.self, forKey: .badgeDaySelectionsByTag,
-            label: "タグごとの対象の日")
+            label: AppSettings.label(.badgeDaySelectionsByTag))
+        if badgeDaySelectionsByTag?["すべて"]?.kind
+            == .linkedToAll {
+            // すべて cannot link to itself; that one entry
+            // is dropped and reported, the rest restore.
+            badgeDaySelectionsByTag?.removeValue(forKey: "すべて")
+            decoder.decodeIssues?.recordUnreadable(
+                AppSettings.label(.badgeDaySelectionsByTag))
+        }
         dayPeriodOverrides = container.tolerantOptionalArray(
             DayPeriodOverride.self, forKey: .dayPeriodOverrides,
-            label: "通常の日／休みの日期間")
+            label: AppSettings.label(.dayPeriods))
         badgeCountMode = container.tolerantOptional(
-            String.self, forKey: .badgeCountMode, label: "バッジの数え方")
+            String.self, forKey: .badgeCountMode, label: AppSettings.label(.badgeCountMode))
         tagDisplayOrder = container.tolerantOptionalArray(
             String.self, forKey: .tagDisplayOrder, label: "タグの表示順")
         tagColors = container.tolerantOptionalDictionary(
@@ -2045,10 +2173,10 @@ extension SettingsBackup {
             label: "タグバーに出さないタグ")
         hideEmptyTags = container.tolerantOptional(
             Bool.self, forKey: .hideEmptyTags,
-            label: "対象がないタグを隠す")
+            label: AppSettings.label(.hideEmptyTags))
         novelSettings = container.tolerantOptional(
             NovelSettings.self, forKey: .novelSettings,
-            label: "小説モード設定")
+            label: AppSettings.label(.novelSettings))
         novelProgress = container.tolerantOptionalDictionary(
             NovelProgress.self, forKey: .novelProgress,
             label: "小説の続き位置")
@@ -2072,16 +2200,37 @@ extension SettingsBackup {
             label: "Face IDロック設定")
         shareSiteConfirmation = container.tolerantOptional(
             Bool.self, forKey: .shareSiteConfirmation,
-            label: "共有シートの確認画面")
+            label: AppSettings.label(.shareSiteConfirmation))
+        backupMain = container.tolerantOptional(
+            BackupMainSettings.self, forKey: .backupMain,
+            label: "本体バックアップ設定")
         backupSync = container.tolerantOptional(
             BackupSyncSettings.self, forKey: .backupSync,
             label: "同期コピー設定")
         backupIncludeCookies = container.tolerantOptional(
             Bool.self, forKey: .backupIncludeCookies,
-            label: "バックアップにCookieを含める")
+            label: AppSettings.label(.autoBackupIncludeCookies))
         backupCleanupAfterBackup = container.tolerantOptional(
             Bool.self, forKey: .backupCleanupAfterBackup,
-            label: "バックアップ後に自動お掃除")
+            label: AppSettings.label(.autoBackupCleanupAfterBackup))
+        backupSavedPagesFrequency = container.tolerantOptional(
+            String.self, forKey: .backupSavedPagesFrequency,
+            label: AppSettings.label(
+                .autoBackupSavedPagesFrequency))
+        if let frequency = backupSavedPagesFrequency,
+           !AppSettings.choices(.autoBackupSavedPagesFrequency)
+            .contains(where: { $0.value == frequency }) {
+            decoder.decodeIssues?.recordUnreadable(
+                AppSettings.label(
+                    .autoBackupSavedPagesFrequency))
+            backupSavedPagesFrequency = nil
+        }
+        backupSavedPagesEveryCount =
+            container.tolerantOptionalInt(
+                forKey: .backupSavedPagesEveryCount,
+                label: AppSettings.label(
+                    .autoBackupSavedPagesEveryCount),
+                range: 2...99)
         deletedTags = container.tolerantOptionalArray(
             CoreTagRecord.self, forKey: .deletedTags,
             label: "削除済みタグ")
@@ -2111,21 +2260,71 @@ extension BackupCookie {
     }
 }
 
-extension BackupSyncSettings {
+extension BackupMainSettings {
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        // Written even when nil, so "no folder" stays
+        // distinct from an older backup without the keys.
+        try container.encode(folderName, forKey: .folderName)
+        try container.encode(
+            folderBookmark, forKey: .folderBookmark)
+        try container.encodeIfPresent(
+            generations, forKey: .generations)
+        try container.encodeIfPresent(
+            weekdays, forKey: .weekdays)
+    }
+
     init(from decoder: Decoder) throws {
         _ = decoder.decodeIssues
         let container = try decoder.container(keyedBy: CodingKeys.self)
+        folderPresent = container.contains(.folderName)
+            || container.contains(.folderBookmark)
+        folderName = container.tolerantOptional(
+            String.self, forKey: .folderName,
+            label: "バックアップ保存先フォルダ")
+        folderBookmark = container.tolerantOptional(
+            Data.self, forKey: .folderBookmark,
+            label: "バックアップ保存先フォルダ（ブックマーク）")
+        generations = container.tolerantOptionalInt(
+            forKey: .generations,
+            label: AppSettings.label(.autoBackupGenerations),
+            range: 1...100)
+        weekdays = container.tolerantOptionalIntArray(
+            forKey: .weekdays,
+            label: AppSettings.label(.autoBackupWeekdays),
+            range: 1...7)
+    }
+}
+
+extension BackupSyncSettings {
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(folderName, forKey: .folderName)
+        try container.encode(
+            folderBookmark, forKey: .folderBookmark)
+        try container.encodeIfPresent(
+            generations, forKey: .generations)
+        try container.encodeIfPresent(
+            wifiOnly, forKey: .wifiOnly)
+    }
+
+    init(from decoder: Decoder) throws {
+        _ = decoder.decodeIssues
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        folderPresent = container.contains(.folderName)
+            || container.contains(.folderBookmark)
         folderName = container.tolerantOptional(
             String.self, forKey: .folderName, label: "同期コピー先フォルダ")
         folderBookmark = container.tolerantOptional(
             Data.self, forKey: .folderBookmark,
             label: "同期コピー先フォルダ（ブックマーク）")
-        generations = container.tolerant(
-            Int.self, forKey: .generations, default: 0,
-            label: "同期コピーの世代数")
-        wifiOnly = container.tolerant(
-            Bool.self, forKey: .wifiOnly, default: true,
-            label: "同期コピーはWi-Fi時のみ")
+        generations = container.tolerantOptionalInt(
+            forKey: .generations,
+            label: AppSettings.label(.autoBackupSyncGenerations),
+            range: 0...100)
+        wifiOnly = container.tolerantOptional(
+            Bool.self, forKey: .wifiOnly,
+            label: AppSettings.label(.autoBackupSyncWifiOnly))
     }
 }
 
@@ -2211,12 +2410,145 @@ struct PendingBackup: Identifiable {
     var siteStorage: [String: [String: String]]? = nil
     var cookies: [BackupCookie]? = nil
     var deletionPendingLinks: [LinkItem]? = nil
+    /// Saved-page catalogue from a ZIP backup that includes
+    /// saved pages. Nil for a JSON backup and for a ZIP
+    /// without saved pages: those restore no saved pages
+    /// and leave the current ones alone, even on a replace.
+    var savedPagesManifest: SavedPageBackupManifest? = nil
+    /// Temporary copy of the chosen ZIP, kept until the
+    /// restore is applied or the sheet is dismissed (the
+    /// picked file itself is only reachable while picking).
+    var savedPagesArchiveURL: URL? = nil
     /// Labels of fields that were not written in the file, and
     /// of fields that were written but could not be read. Both
     /// fell back to their initial values while decoding; the
     /// restore preview shows the ones the chosen options apply.
     var missingLabels: [String] = []
     var unreadableLabels: [String] = []
+    /// Labels of items dropped because a later item carried
+    /// the same ID as an earlier one (the first is kept).
+    var duplicateLabels: [String] = []
+
+    /// Drops later same-ID duplicates and normalises the
+    /// novel domains, recording what was dropped so the
+    /// restore preview can say so. Runs once when the file
+    /// is read, before any counts are shown, so preview and
+    /// restore agree.
+    mutating func prepareForRestore() {
+        var duplicates: [String] = []
+        func deduped<T>(
+            _ items: [T]?, label: String,
+            id: (T) -> UUID, seen: inout Set<UUID>
+        ) -> [T]? {
+            guard let items else { return nil }
+            var kept: [T] = []
+            for item in items {
+                if seen.insert(id(item)).inserted {
+                    kept.append(item)
+                } else if !duplicates.contains(label) {
+                    duplicates.append(label)
+                }
+            }
+            return kept
+        }
+        var siteIDs: Set<UUID> = []
+        links = deduped(links, label: "サイト",
+                        id: \.id, seen: &siteIDs)
+        deletionPendingLinks = deduped(
+            deletionPendingLinks, label: "削除待ちサイト",
+            id: \.id, seen: &siteIDs)
+        var historyIDs: Set<UUID> = []
+        doneHistory = deduped(doneHistory, label: "済み履歴",
+                              id: \.id, seen: &historyIDs)
+        if var settings {
+            var reminderIDs: Set<UUID> = []
+            settings.reminders = deduped(
+                settings.reminders, label: "リマインダー",
+                id: \.id, seen: &reminderIDs)
+            if var notifications = settings.notifications {
+                var ruleIDs: Set<UUID> = []
+                notifications.rules = deduped(
+                    notifications.rules,
+                    label: "未完了通知ルール",
+                    id: \.id, seen: &ruleIDs)
+                settings.notifications = notifications
+            }
+            if var tasks = settings.tasks {
+                var definitionIDs: Set<UUID> = []
+                tasks.definitions = deduped(
+                    tasks.definitions, label: "タスク",
+                    id: \.id, seen: &definitionIDs) ?? []
+                var occurrenceIDs: Set<UUID> = []
+                tasks.occurrences = deduped(
+                    tasks.occurrences, label: "タスクの回",
+                    id: \.id, seen: &occurrenceIDs) ?? []
+                var templateIDs: Set<UUID> = []
+                tasks.templates = deduped(
+                    tasks.templates,
+                    label: "タスクテンプレート",
+                    id: \.id, seen: &templateIDs)
+                if var archive = tasks.definitionArchive {
+                    archive.deletedDefinitions = deduped(
+                        archive.deletedDefinitions,
+                        label: "削除したタスク定義",
+                        id: \.id, seen: &definitionIDs) ?? []
+                    var versionIDs: Set<UUID> = []
+                    archive.versions = deduped(
+                        archive.versions,
+                        label: "タスク定義の固定した版",
+                        id: \.id, seen: &versionIDs) ?? []
+                    tasks.definitionArchive = archive
+                }
+                settings.tasks = tasks
+            }
+            var deletedTagIDs: Set<UUID> = []
+            settings.deletedTags = deduped(
+                settings.deletedTags, label: "削除済みタグ",
+                id: \.id, seen: &deletedTagIDs)
+            if let deletedTags = settings.deletedTags {
+                var names: Set<String> = []
+                settings.deletedTags = deletedTags.filter {
+                    if names.insert($0.name).inserted {
+                        return true
+                    }
+                    if !duplicates.contains("削除済みタグ") {
+                        duplicates.append("削除済みタグ")
+                    }
+                    return false
+                }
+            }
+            var periodIDs: Set<UUID> = []
+            settings.dayPeriodOverrides = deduped(
+                settings.dayPeriodOverrides,
+                label: AppSettings.label(.dayPeriods),
+                id: \.id, seen: &periodIDs)
+            if let categories = settings.categories {
+                var seen: Set<String> = []
+                settings.categories = categories.filter {
+                    if seen.insert($0).inserted { return true }
+                    if !duplicates.contains("タグ") {
+                        duplicates.append("タグ")
+                    }
+                    return false
+                }
+            }
+            if let novel = settings.novelSettings {
+                let normalized = novel.normalizedForImport()
+                settings.novelSettings = normalized.settings
+                if !normalized.dropped.isEmpty,
+                   !unreadableLabels.contains(
+                       "小説ドメイン別設定") {
+                    unreadableLabels.append("小説ドメイン別設定")
+                }
+                if !normalized.colliding.isEmpty,
+                   !duplicates.contains("小説ドメイン別設定") {
+                    duplicates.append("小説ドメイン別設定")
+                }
+            }
+            self.settings = settings
+        }
+        duplicateLabels = duplicates
+    }
 }
 
 extension PendingBackup {
@@ -2238,18 +2570,18 @@ extension PendingBackup {
         if options.appearanceAndBehavior, let settings {
             if let appearance = settings.appearance {
                 if appearance.points == nil {
-                    computed.append("ポイント・テーマ")
+                    computed.append(AppSettings.label(.themeSettings))
                 }
                 if appearance.widgetDefaults == nil {
                     computed.append("ウィジェットの既定値")
                 }
                 if appearance.widgetPhoto == nil
                     && appearance.widgetPhotoData == nil {
-                    computed.append("ウィジェットの背景写真")
+                    computed.append(AppSettings.label(.widgetPhotoSettings))
                 }
                 if appearance.liveActivityPhoto == nil
                     && appearance.liveActivityPhotoData == nil {
-                    computed.append("Live Activityの背景写真")
+                    computed.append(AppSettings.label(.liveActivityPhotoSettings))
                 }
             } else {
                 computed.append(contentsOf: [
@@ -2260,16 +2592,16 @@ extension PendingBackup {
             }
             if let behavior = settings.behavior {
                 if behavior.pomodoro == nil {
-                    computed.append("ポモドーロ設定")
+                    computed.append(AppSettings.label(.pomodoroSettings))
                 }
                 if behavior.health == nil {
-                    computed.append("ヘルスケア設定")
+                    computed.append(AppSettings.label(.healthSteps))
                 }
                 if behavior.weather == nil {
-                    computed.append("天気タスク設定")
+                    computed.append(AppSettings.label(.weatherTasks))
                 }
                 if behavior.timeouts == nil {
-                    computed.append("タイムアウト設定")
+                    computed.append(AppSettings.label(.timeoutSettings))
                 }
             } else {
                 computed.append(contentsOf: [
@@ -2278,35 +2610,28 @@ extension PendingBackup {
                 ])
             }
             if settings.globalPageZoom == nil {
-                computed.append("ページ拡大率")
+                computed.append(AppSettings.label(.globalPageZoom))
             }
             if settings.badgeTarget == nil {
-                computed.append("バッジ対象")
+                computed.append(AppSettings.label(.badgeTarget))
             }
             if settings.badgeTargetsByWeekday == nil {
-                computed.append("曜日ごとのバッジ対象")
+                computed.append(AppSettings.label(.badgeTargetsByWeekday))
             }
             if settings.badgeCountMode == nil {
-                computed.append("バッジの数え方")
+                computed.append(AppSettings.label(.badgeCountMode))
             }
             if settings.swipeSwapped == nil {
-                computed.append("スワイプ操作の入れ替え")
-            }
-            if settings.backupSync == nil {
-                computed.append("同期コピー設定")
+                computed.append(AppSettings.label(.swipeSwapped))
             }
             if settings.shareSiteConfirmation == nil {
-                computed.append("共有シートの確認画面")
+                computed.append(AppSettings.label(.shareSiteConfirmation))
             }
-            if settings.backupIncludeCookies == nil {
-                computed.append("バックアップにCookieを含める")
-            }
-            if settings.backupCleanupAfterBackup == nil {
-                computed.append("バックアップ後に自動お掃除")
-            }
-            if settings.tasks == nil {
-                computed.append("日の区切り")
-            }
+            // Backup destination / generations / weekdays,
+            // sync copy, cookie inclusion, cleanup and
+            // 日替わり時刻 keep the current values when the
+            // file does not carry them, so they never appear
+            // here as becoming initial values.
         }
         if options.links == .replace, let settings {
             if settings.tagColors == nil {
@@ -2316,23 +2641,13 @@ extension PendingBackup {
                 computed.append("タグの表示順")
             }
             if settings.badgeWeekdaysByTag == nil {
-                computed.append("タグごとのバッジ対象曜日")
-            }
-            if settings.categories.isEmpty {
-                computed.append("タグ")
+                computed.append(AppSettings.label(.badgeWeekdaysByTag))
             }
         }
-        if options.notifications == .replace,
-           settings != nil, settings?.notifications == nil {
-            computed.append("未完了通知設定")
-            if missingLabels.contains("設定") {
-                computed.append(contentsOf: ["リマインダー", "署名通知"])
-            }
-        }
-        if options.novel == .replace,
-           settings != nil, settings?.novelSettings == nil {
-            computed.append("小説モード設定")
-        }
+        // Notification / novel single settings and the
+        // addable rules, reminders and domains keep the
+        // current values when the file does not carry them,
+        // in replace mode too, so nothing is computed here.
 
         // Which option applies a recorded label. A label whose
         // option is off keeps this device's current value, so
@@ -2350,10 +2665,27 @@ extension PendingBackup {
                     break
                 }
             }
+            // Field labels from the task / notification /
+            // novel decoders carry their owner's prefix.
+            if label.hasPrefix("タスク定義の")
+                || label.hasPrefix("タスク回の")
+                || label.hasPrefix("テンプレートの") {
+                return options.tasks != .skip
+            }
+            if label.hasPrefix("未完了通知ルールの") {
+                return options.notifications != .skip
+            }
+            if label.hasPrefix("小説ドメイン別設定（") {
+                return options.novel != .skip
+            }
+            if label.hasPrefix("天気タスクの開始")
+                || label.hasPrefix("ヘルスケア歩数") {
+                return options.appearanceAndBehavior
+            }
             let linkLabels = [
                 "サイト", "サイトの識別子", "サイトの名前", "サイトのURL",
                 "ピン留め", "最後に開いた日時", "サイトのタグ",
-                "サイトごとの更新確認のタイミング", "最後に確認した日時",
+                "サイトごとの取得条件", "最後に確認した日時",
                 "サイトごとのページ拡大率", "サイトのメモ", "リンク切れの印",
                 "サイトの登録日時", "アーカイブ", "済みにした日時",
                 "今日はやらないにした日時", "任意サイト", "更新対象外",
@@ -2361,26 +2693,52 @@ extension PendingBackup {
                 "サイトの目安時間", "サイトの開始日時",
                 "サイトの前回の実際時間", "保存ページの消し方",
                 "タグ", "タグの色", "タグの表示順",
-                "タグごとのバッジ対象曜日", "タグごとの対象の日",
-                "通常の日／休みの日期間", "タグバーに出さないタグ",
-                "対象がないタグを隠す", "削除済みタグ", "削除待ちサイト"
+                AppSettings.label(.badgeWeekdaysByTag), AppSettings.label(.badgeDaySelectionsByTag),
+                AppSettings.label(.dayPeriods), "タグバーに出さないタグ",
+                "削除済みタグ", "削除待ちサイト"
             ]
             if linkLabels.contains(label) {
                 return options.links != .skip
+            }
+            if label == AppSettings.label(.hideEmptyTags) {
+                // A single setting: only a replace changes it.
+                return options.links == .replace
             }
             let taskLabels = [
                 "タスク", "タスクの回", "タグの種類", "タスクの写真",
                 "タスクテンプレート", "タスクテンプレートの写真",
                 "削除済みタスク・固定版", "削除したタスク定義",
                 "タスク定義の固定した版",
-                "削除したタスク・固定した版の写真"
+                "削除したタスク・固定した版の写真",
+                "タスクの識別子", "タスクの名前", "タスクの開始時刻（時）",
+                "タスクの開始時刻（分）", "タスクの曜日",
+                "タスクの繰り返しの種類", "タスクの繰り返し間隔",
+                "タスクの毎月の日", "タスクの毎年の月",
+                "タスクの目安時間", "タスクの期限時刻（時）",
+                "タスクの期限時刻（分）",
+                "タスクの今回分の開始時刻（時）",
+                "タスクの今回分の開始時刻（分）",
+                "タスクの今回分の目安時間",
+                "タスクの今回分の期限時刻（時）",
+                "タスクの今回分の期限時刻（分）",
+                "タスクテンプレートの開始時刻（時）",
+                "タスクテンプレートの開始時刻（分）",
+                "タスクテンプレートの曜日",
+                "タスクテンプレートの繰り返しの種類",
+                "タスクテンプレートの繰り返し間隔",
+                "タスクテンプレートの毎月の日",
+                "タスクテンプレートの毎年の月",
+                "タスクテンプレートの目安時間",
+                "タスクテンプレートの期限時刻（時）",
+                "タスクテンプレートの期限時刻（分）"
             ]
             if taskLabels.contains(label) {
                 return options.tasks != .skip
             }
-            if label == "日の区切り" {
+            if label == AppSettings.label(.dayBoundaryMinutes) {
+                // 日替わり時刻 is a behavior setting; a task
+                // replace alone never changes it.
                 return options.appearanceAndBehavior
-                    || options.tasks != .skip
             }
             let notificationLabels = [
                 "リマインダー", "リマインダーの識別子",
@@ -2392,28 +2750,61 @@ extension PendingBackup {
                 "繰り返しの間隔", "繰り返しの月",
                 "繰り返しの通常の日へのずらし", "繰り返しの開始日",
                 "繰り返しの終了日",
-                "署名通知", "署名通知の時刻（時）",
-                "署名通知の時刻（分）", "署名更新ショートカット名",
-                "通知の全体スイッチ", "スヌーズ間隔", "未完了通知ルール",
-                "日替わり処理で昨日分の通知を消す",
-                "未完了通知設定", "署名期限（手動）", "バックアップ通知",
-                "バックアップ通知の間隔", "バックアップ通知の時刻（時）",
-                "バックアップ通知の時刻（分）"
+                "未完了通知ルール",
+                "未完了通知ルールの開始時刻（時）",
+                "未完了通知ルールの開始時刻（分）",
+                "未完了通知ルールの繰り返し間隔",
+                "未完了通知ルールの最大回数",
+                "未完了通知ルールの終了時刻"
             ]
             if notificationLabels.contains(label) {
                 return options.notifications != .skip
             }
+            // Single notification settings change only on a
+            // replace; an add keeps the current values.
+            let notificationSingleLabels = [
+                AppSettings.label(.signingEnabled),
+                AppSettings.label(.signingHour),
+                AppSettings.label(.signingMinute),
+                AppSettings.label(.signingShortcutName),
+                AppSettings.label(.notificationMaster),
+                AppSettings.label(.notificationSnoozeMinutes),
+                AppSettings.label(.clearYesterdayDeliveredNotifications),
+                "未完了通知設定", "署名期限（手動）",
+                AppSettings.label(.backupReminderEnabled),
+                AppSettings.label(.backupReminderDays),
+                AppSettings.label(.backupReminderHour),
+                AppSettings.label(.backupReminderMinute)
+            ]
+            if notificationSingleLabels.contains(label) {
+                return options.notifications == .replace
+            }
             let novelLabels = [
-                "小説モード設定", "小説の続き位置", "小説の話一覧"
+                AppSettings.label(.novelSettings), "小説の続き位置",
+                "小説の話一覧", "小説ドメイン", "小説ドメイン別設定",
+                "小説ドメインの同時アクセス数",
+                "小説ドメインの待ち時間",
+                "小説ドメインの先取り件数",
+                "小説ドメインの先取り基準",
+                "小説ドメインの自動更新間隔"
             ]
             if novelLabels.contains(label) {
                 return options.novel != .skip
+            }
+            let novelSingleLabels = [
+                "小説モード", "小説モードのバーの位置",
+                "小説モードの自動送り", "小説モードの自動送りの秒数",
+                "小説モードの文字サイズ", "小説モードの背景色"
+            ]
+            if novelSingleLabels.contains(label) {
+                return options.novel == .replace
             }
             let recordLabels = [
                 "記録・スタンプ", "済んだ数", "対象の数",
                 "今日はやらないにしたかどうか", "今日の一言",
                 "任意サイトの済んだ数", "今日の一言の写真", "期限切れの数",
-                "済み履歴", "サイトの記録", "Cookie", "Cookieの名前",
+                "済み履歴", "済み履歴の識別子", "済み履歴の日時",
+                "サイトの記録", "Cookie", "Cookieの名前",
                 "Cookieの値", "Cookieのドメイン", "Cookieのパス",
                 "Cookieの有効期限", "CookieのSecure属性",
                 "CookieのHttpOnly属性"
@@ -2422,44 +2813,102 @@ extension PendingBackup {
                 return options.records != .skip
             }
             let permissionLabels = [
-                "タスク追加の許可設定", "リンクからのタスク追加許可",
-                "リンクからのタスク追加の確認画面",
-                "ショートカットからのタスク追加許可",
-                "ショートカットからのタスク追加の確認画面"
+                "タスク追加の許可設定",
+                AppSettings.label(.linkTaskAddAllowed),
+                AppSettings.label(.linkTaskAddConfirmation),
+                AppSettings.label(.shortcutTaskAddAllowed),
+                AppSettings.label(.shortcutTaskAddConfirmation)
             ]
             if permissionLabels.contains(label) {
                 return options.taskAddPermissions
             }
-            if label == "Face IDロック設定" {
+            let appLockLabels = [
+                "Face IDロック設定",
+                AppSettings.label(.appLockEnabled),
+                AppSettings.label(.appLockDelayMinutes),
+                AppSettings.label(.appLockWidgetDisplay),
+                AppSettings.label(.appLockNotificationDisplay),
+                AppSettings.label(.appLockWatchHideTitles)
+            ]
+            if appLockLabels.contains(label) {
                 return options.appLock
             }
             let appearanceLabels = [
-                "設定", "表示モード", "最初に表示するタグ",
-                "更新確認のタイミング", "並び替え", "起動時の表示",
-                "ページ拡大率", "バッジ対象", "曜日ごとのバッジ対象",
-                "スワイプ操作の入れ替え", "バッジの数え方", "見た目設定",
-                "動作設定", "共有シートの確認画面", "同期コピー設定",
-                "同期コピー先フォルダ", "同期コピー先フォルダ（ブックマーク）",
-                "同期コピーの世代数", "同期コピーはWi-Fi時のみ",
-                "バックアップにCookieを含める", "バックアップ後に自動お掃除",
-                "キャラクターの名前", "テーマ色", "キャラクターの飾り",
-                "マフラーの色", "フォント", "文字サイズ", "一覧の文字サイズ",
-                "キャラクター", "キャラクターの名前（種類ごと）",
-                "キャラクターの表示", "部屋の背景", "外観モード",
-                "一言の表示", "済みの進捗表示", "進捗バーの表示",
-                "今日の飾りを表示", "済みにしたらほめる", "一覧の超過の色",
-                "解放のお知らせ（確認済み）", "解放のお知らせ（未確認）",
-                "背景画像の表示", "背景画像の表示方法", "背景画像の拡大率",
-                "背景画像の位置（横）", "背景画像の位置（縦）", "背景画像",
-                "アプリアイコン", "ポイント・テーマ", "ウィジェットの既定値",
-                "ウィジェットの背景写真", "ウィジェットの背景写真（画像）",
-                "Live Activityの背景写真",
+                "設定",
+                AppSettings.label(.displayMode),
+                AppSettings.label(.initialCategory),
+                AppSettings.label(.checkTiming),
+                AppSettings.label(.sortMode),
+                AppSettings.label(.startupMode),
+                AppSettings.label(.globalPageZoom),
+                AppSettings.label(.badgeTarget),
+                AppSettings.label(.badgeTargetsByWeekday),
+                AppSettings.label(.swipeSwapped),
+                AppSettings.label(.badgeCountMode),
+                "見た目設定", "動作設定",
+                AppSettings.label(.shareSiteConfirmation),
+                "同期コピー設定", "同期コピー先フォルダ",
+                "同期コピー先フォルダ（ブックマーク）",
+                AppSettings.label(.autoBackupSyncGenerations),
+                AppSettings.label(.autoBackupSyncWifiOnly),
+                "本体バックアップ設定", "本体バックアップ先フォルダ",
+                "本体バックアップ先フォルダ（ブックマーク）",
+                AppSettings.label(.autoBackupGenerations),
+                AppSettings.label(.autoBackupWeekdays),
+                AppSettings.label(.dayBoundaryMinutes),
+                "天気タスクの開始時刻（時）",
+                "天気タスクの開始時刻（分）",
+                "ヘルスケア歩数の目標",
+                "ヘルスケア歩数の区間目標",
+                AppSettings.label(.autoBackupIncludeCookies),
+                AppSettings.label(.autoBackupCleanupAfterBackup),
+                AppSettings.label(.autoBackupSavedPagesFrequency),
+                AppSettings.label(.autoBackupSavedPagesEveryCount),
+                AppSettings.label(.bearName),
+                AppSettings.label(.themeColor),
+                AppSettings.label(.bearAccessory),
+                AppSettings.label(.bearScarfColor),
+                AppSettings.label(.fontStyle),
+                AppSettings.label(.fontSizeMode),
+                AppSettings.label(.listFontSize),
+                AppSettings.label(.character),
+                AppSettings.label(.characterNames),
+                AppSettings.label(.characterDisplayMode),
+                AppSettings.label(.roomBackgroundMode),
+                AppSettings.label(.appearanceMode),
+                AppSettings.label(.showPhrase),
+                AppSettings.label(.showDoneProgress),
+                AppSettings.label(.showProgressBar),
+                AppSettings.label(.showTodayDecorations),
+                AppSettings.label(.showDonePraise),
+                AppSettings.label(.listOverdueColor),
+                AppSettings.label(.seenUnlockIDs),
+                AppSettings.label(.unseenUnlockIDs),
+                AppSettings.label(.customBackgroundEnabled),
+                AppSettings.label(.customBackgroundMode),
+                AppSettings.label(.customBackgroundScale),
+                AppSettings.label(.customBackgroundOffsetX),
+                AppSettings.label(.customBackgroundOffsetY),
+                "背景画像", "アプリアイコン",
+                AppSettings.label(.themeSettings),
+                "ウィジェットの既定値",
+                AppSettings.label(.widgetPhotoSettings),
+                "ウィジェットの背景写真（画像）",
+                AppSettings.label(.liveActivityPhotoSettings),
                 "Live Activityの背景写真（画像）",
-                "サイト設定の並び替え", "Apple Watchの表示範囲",
-                "Apple Watchに任意サイトを含める", "済みを下へ移動",
-                "今日済みを隠す", "済みの表示方法", "Wi-Fi時の先取り",
-                "ポモドーロ設定", "ヘルスケア設定", "天気タスク設定",
-                "タイムアウト設定"
+                AppSettings.label(.siteSettingsSort),
+                AppSettings.label(.watchScope),
+                AppSettings.label(.watchIncludeOptional),
+                AppSettings.label(.moveDoneToBottom),
+                AppSettings.label(.hideDoneToday),
+                AppSettings.label(.doneDisplayMode),
+                AppSettings.label(.wifiPrefetch),
+                AppSettings.label(.futureRepeatPreviewEnabled),
+                AppSettings.label(.futureRepeatPreviewDays),
+                AppSettings.label(.pomodoroSettings),
+                AppSettings.label(.healthSteps),
+                AppSettings.label(.weatherTasks),
+                AppSettings.label(.timeoutSettings)
             ]
             if appearanceLabels.contains(label) {
                 return options.appearanceAndBehavior
@@ -2561,7 +3010,7 @@ struct ContentView: View {
     @State private var novelEditingDomain: String?
     @State private var pendingHealthSettingsExpansion = false
     @State private var pendingBehaviorSettingsExpansion: String?
-    @AppStorage("pocketLink.displayMode") private var displayModeRaw = DisplayMode.list.rawValue
+    @AppStorage(AppSettings.key(.displayMode)) private var displayModeRaw = AppSettings.defaultString(.displayMode)
     @State private var searchText = ""
     @FocusState private var searchFocused: Bool
     @State private var editingItem: LinkItem?
@@ -2587,98 +3036,98 @@ struct ContentView: View {
     @State private var browsingItem: LinkItem?
     @State private var showingImporter = false
     @State private var message: String?
-    @AppStorage("pocketLink.initialCategory") private var initialCategory = "すべて"
-    @AppStorage("pocketLink.checkTiming") private var globalCheckTimingRaw = CheckTiming.always.rawValue
-    @AppStorage("pocketLink.sortMode") private var sortModeRaw = "near"
-    @AppStorage("pocketLink.startupMode") private var startupModeRaw = "restore"
-    @AppStorage("pocketLink.globalPageZoom") private var globalPageZoom = 1.0
-    @AppStorage("pocketLink.badgeTarget") private var badgeTarget = "すべて"
-    @AppStorage("pocketLink.badgeTargetsByWeekday") private var badgeTargetsByWeekdayRaw = "{}"
+    @AppStorage(AppSettings.key(.initialCategory)) private var initialCategory = AppSettings.defaultString(.initialCategory)
+    @AppStorage(AppSettings.key(.checkTiming)) private var globalCheckTimingRaw = AppSettings.defaultString(.checkTiming)
+    @AppStorage(AppSettings.key(.sortMode)) private var sortModeRaw = AppSettings.defaultString(.sortMode)
+    @AppStorage(AppSettings.key(.startupMode)) private var startupModeRaw = AppSettings.defaultString(.startupMode)
+    @AppStorage(AppSettings.key(.globalPageZoom)) private var globalPageZoom = AppSettings.defaultDouble(.globalPageZoom)
+    @AppStorage(AppSettings.key(.badgeTarget)) private var badgeTarget = AppSettings.defaultString(.badgeTarget)
+    @AppStorage(AppSettings.key(.badgeTargetsByWeekday)) private var badgeTargetsByWeekdayRaw = AppSettings.defaultString(.badgeTargetsByWeekday)
     // Empty means "not migrated yet": the tag/weekday view is derived from the
     // legacy standard + weekday-override settings until first edited.
-    @AppStorage("pocketLink.badgeWeekdaysByTag") private var badgeWeekdaysByTagRaw = ""
+    @AppStorage(AppSettings.key(.badgeWeekdaysByTag)) private var badgeWeekdaysByTagRaw = AppSettings.defaultString(.badgeWeekdaysByTag)
     // Empty means no unified day selections yet: they are derived from
     // the weekday settings above until first edited.
-    @AppStorage("pocketLink.badgeDaySelectionsByTag") private var badgeDaySelectionsByTagRaw = ""
+    @AppStorage(AppSettings.key(.badgeDaySelectionsByTag)) private var badgeDaySelectionsByTagRaw = AppSettings.defaultString(.badgeDaySelectionsByTag)
     /// Registered 通常の日／休みの日 periods (DayPeriodStore defaults).
     @State private var dayPeriods: [DayPeriodOverride] = DayPeriodStore.load()
-    @AppStorage("pocketLink.badgeCountMode") private var badgeCountModeRaw = "unopened"
-    @AppStorage("pocketLink.siteSettingsSort") private var siteSettingsSortRaw = "name"
-    @AppStorage("pocketLink.swipeSwapped") private var swipeSwapped = false
-    @AppStorage("pocketLink.taskAdd.linkAllowed") private var linkTaskAddAllowed = false
-    @AppStorage("pocketLink.taskAdd.linkConfirmation") private var linkTaskAddConfirmation = true
-    @AppStorage("pocketLink.taskAdd.shortcutAllowed") private var shortcutTaskAddAllowed = false
-    @AppStorage("pocketLink.taskAdd.shortcutConfirmation") private var shortcutTaskAddConfirmation = true
-    @AppStorage("pocketLink.shareSite.confirmation") private var shareSiteConfirmation = false
-    @AppStorage("pocketLink.appLock.enabled") private var appLockEnabled = false
-    @AppStorage("pocketLink.appLock.delayMinutes") private var appLockDelayMinutes = 0
-    @AppStorage("pocketLink.appLock.widgetDisplay") private var appLockWidgetDisplayRaw = AppLockWidgetDisplay.show.rawValue
-    @AppStorage("pocketLink.appLock.notificationDisplay") private var appLockNotificationDisplayRaw = AppLockNotificationDisplay.show.rawValue
-    @AppStorage("pocketLink.appLock.watchHideTitles") private var appLockWatchHideTitles = false
+    @AppStorage(AppSettings.key(.badgeCountMode)) private var badgeCountModeRaw = AppSettings.defaultString(.badgeCountMode)
+    @AppStorage(AppSettings.key(.siteSettingsSort)) private var siteSettingsSortRaw = AppSettings.defaultString(.siteSettingsSort)
+    @AppStorage(AppSettings.key(.swipeSwapped)) private var swipeSwapped = AppSettings.defaultBool(.swipeSwapped)
+    @AppStorage(AppSettings.key(.linkTaskAddAllowed)) private var linkTaskAddAllowed = AppSettings.defaultBool(.linkTaskAddAllowed)
+    @AppStorage(AppSettings.key(.linkTaskAddConfirmation)) private var linkTaskAddConfirmation = AppSettings.defaultBool(.linkTaskAddConfirmation)
+    @AppStorage(AppSettings.key(.shortcutTaskAddAllowed)) private var shortcutTaskAddAllowed = AppSettings.defaultBool(.shortcutTaskAddAllowed)
+    @AppStorage(AppSettings.key(.shortcutTaskAddConfirmation)) private var shortcutTaskAddConfirmation = AppSettings.defaultBool(.shortcutTaskAddConfirmation)
+    @AppStorage(AppSettings.key(.shareSiteConfirmation)) private var shareSiteConfirmation = AppSettings.defaultBool(.shareSiteConfirmation)
+    @AppStorage(AppSettings.key(.appLockEnabled)) private var appLockEnabled = AppSettings.defaultBool(.appLockEnabled)
+    @AppStorage(AppSettings.key(.appLockDelayMinutes)) private var appLockDelayMinutes = AppSettings.defaultInt(.appLockDelayMinutes)
+    @AppStorage(AppSettings.key(.appLockWidgetDisplay)) private var appLockWidgetDisplayRaw = AppSettings.defaultString(.appLockWidgetDisplay)
+    @AppStorage(AppSettings.key(.appLockNotificationDisplay)) private var appLockNotificationDisplayRaw = AppSettings.defaultString(.appLockNotificationDisplay)
+    @AppStorage(AppSettings.key(.appLockWatchHideTitles)) private var appLockWatchHideTitles = AppSettings.defaultBool(.appLockWatchHideTitles)
     /// Task waiting on the confirmation screen (from a link or a
     /// Shortcut), shown in the ordinary task editor.
     @State private var pendingTaskConfirmation: TaskDefinition?
-    @AppStorage("pocketLink.watchScope") private var watchScopeRaw = "all"
-    @AppStorage("pocketLink.watchIncludeOptional") private var watchIncludeOptional = true
-    @AppStorage("pocketLink.widgetTag") private var widgetTag = "すべて"
-    @AppStorage("pocketLink.widgetScope") private var widgetScopeRaw = "all"
-    @AppStorage("pocketLink.widgetIncludeOptional") private var widgetIncludeOptional = true
-    @AppStorage("pocketLink.widgetBackground") private var widgetBackgroundRaw = "seasonal"
-    @AppStorage("pocketLink.widgetShowCharacter") private var widgetShowCharacter = true
-    @AppStorage("pocketLink.widgetShowRowBackground") private var widgetShowRowBackground = true
-    @AppStorage("pocketLink.widgetHomeActionMode") private var widgetHomeActionModeRaw = "immediate"
-    @AppStorage("pocketLink.widgetLockActionMode") private var widgetLockActionModeRaw = "displayOnly"
-    @AppStorage("pocketLink.widgetPhotoSettings") private var widgetPhotoSettingsRaw = ""
-    @AppStorage("pocketLink.liveActivityPhotoSettings") private var liveActivityPhotoSettingsRaw = ""
-    @AppStorage("pocketLink.moveDoneToBottom") private var moveDoneToBottom = true
-    @AppStorage("pocketLink.hideDoneToday") private var hideDoneToday = false
-    @AppStorage("pocketLink.doneDisplayMode") private var doneDisplayModeRaw = ""
+    @AppStorage(AppSettings.key(.watchScope)) private var watchScopeRaw = AppSettings.defaultString(.watchScope)
+    @AppStorage(AppSettings.key(.watchIncludeOptional)) private var watchIncludeOptional = AppSettings.defaultBool(.watchIncludeOptional)
+    @AppStorage(AppSettings.key(.widgetTag)) private var widgetTag = AppSettings.defaultString(.widgetTag)
+    @AppStorage(AppSettings.key(.widgetScope)) private var widgetScopeRaw = AppSettings.defaultString(.widgetScope)
+    @AppStorage(AppSettings.key(.widgetIncludeOptional)) private var widgetIncludeOptional = AppSettings.defaultBool(.widgetIncludeOptional)
+    @AppStorage(AppSettings.key(.widgetBackground)) private var widgetBackgroundRaw = AppSettings.defaultString(.widgetBackground)
+    @AppStorage(AppSettings.key(.widgetShowCharacter)) private var widgetShowCharacter = AppSettings.defaultBool(.widgetShowCharacter)
+    @AppStorage(AppSettings.key(.widgetShowRowBackground)) private var widgetShowRowBackground = AppSettings.defaultBool(.widgetShowRowBackground)
+    @AppStorage(AppSettings.key(.widgetHomeActionMode)) private var widgetHomeActionModeRaw = AppSettings.defaultString(.widgetHomeActionMode)
+    @AppStorage(AppSettings.key(.widgetLockActionMode)) private var widgetLockActionModeRaw = AppSettings.defaultString(.widgetLockActionMode)
+    @AppStorage(AppSettings.key(.widgetPhotoSettings)) private var widgetPhotoSettingsRaw = AppSettings.defaultString(.widgetPhotoSettings)
+    @AppStorage(AppSettings.key(.liveActivityPhotoSettings)) private var liveActivityPhotoSettingsRaw = AppSettings.defaultString(.liveActivityPhotoSettings)
+    @AppStorage(AppSettings.key(.moveDoneToBottom)) private var moveDoneToBottom = AppSettings.defaultBool(.moveDoneToBottom)
+    @AppStorage(AppSettings.key(.hideDoneToday)) private var hideDoneToday = AppSettings.defaultBool(.hideDoneToday)
+    @AppStorage(AppSettings.key(.doneDisplayMode)) private var doneDisplayModeRaw = AppSettings.defaultString(.doneDisplayMode)
     @State private var showHiddenToday = false
-    @AppStorage("pocketLink.wifiPrefetch") private var wifiPrefetch = true
+    @AppStorage(AppSettings.key(.wifiPrefetch)) private var wifiPrefetch = AppSettings.defaultBool(.wifiPrefetch)
     /// Future-task list: show scheduled repeat occurrences as
     /// a preview, and for how many days.
-    @AppStorage("pocketLink.futureRepeatPreviewEnabled")
-    private var futureRepeatPreviewEnabled = false
-    @AppStorage("pocketLink.futureRepeatPreviewDays")
+    @AppStorage(AppSettings.key(.futureRepeatPreviewEnabled))
+    private var futureRepeatPreviewEnabled = AppSettings.defaultBool(.futureRepeatPreviewEnabled)
+    @AppStorage(AppSettings.key(.futureRepeatPreviewDays))
     private var futureRepeatPreviewDays =
-        FutureRepeatPreviewSettings.defaultDays
-    @AppStorage("pocketLink.bearName") private var bearName = "くま"
-    @AppStorage("pocketLink.themeColor") private var themeColorRaw = "teal"
-    @AppStorage("pocketLink.bearAccessory") private var bearAccessory = "season"
-    @AppStorage("pocketLink.bearScarfColor") private var bearScarfColorRaw = "theme"
-    @AppStorage("pocketLink.fontStyle") private var fontStyleRaw = "standard"
+        AppSettings.defaultInt(.futureRepeatPreviewDays)
+    @AppStorage(AppSettings.key(.bearName)) private var bearName = AppSettings.defaultString(.bearName)
+    @AppStorage(AppSettings.key(.themeColor)) private var themeColorRaw = AppSettings.defaultString(.themeColor)
+    @AppStorage(AppSettings.key(.bearAccessory)) private var bearAccessory = AppSettings.defaultString(.bearAccessory)
+    @AppStorage(AppSettings.key(.bearScarfColor)) private var bearScarfColorRaw = AppSettings.defaultString(.bearScarfColor)
+    @AppStorage(AppSettings.key(.fontStyle)) private var fontStyleRaw = AppSettings.defaultString(.fontStyle)
     /// "app" keeps the in-app font size; "system" follows the
     /// iPhone Dynamic Type setting, capped to avoid breaking rows.
-    @AppStorage("pocketLink.fontSizeMode") private var fontSizeModeRaw = "app"
+    @AppStorage(AppSettings.key(.fontSizeMode)) private var fontSizeModeRaw = AppSettings.defaultString(.fontSizeMode)
     /// Unified list font size. Empty until migrated from the legacy
     /// fontStyle ("large") / fontSizeMode ("system") pair.
-    @AppStorage("pocketLink.listFontSize") private var listFontSizeRaw = ""
-    @AppStorage("pocketLink.character") private var characterRaw = "bear"
-    @AppStorage("pocketLink.characterNames") private var characterNamesRaw = "{}"
-    @AppStorage("pocketLink.characterDisplayMode") private var characterDisplayModeRaw = "large"
-    @AppStorage("pocketLink.roomBackgroundMode") private var roomBackgroundModeRaw = "strong"
-    @AppStorage("pocketLink.appearanceMode") private var appearanceModeRaw = "system"
-    @AppStorage("pocketLink.showPhrase") private var showPhrase = true
-    @AppStorage("pocketLink.showDoneProgress") private var showDoneProgress = true
-    @AppStorage("pocketLink.showProgressBar") private var showProgressBar = true
-    @AppStorage("pocketLink.showTodayDecorations") private var showTodayDecorations = true
-    @AppStorage("pocketLink.showDonePraise") private var showDonePraise = true
+    @AppStorage(AppSettings.key(.listFontSize)) private var listFontSizeRaw = AppSettings.defaultString(.listFontSize)
+    @AppStorage(AppSettings.key(.character)) private var characterRaw = AppSettings.defaultString(.character)
+    @AppStorage(AppSettings.key(.characterNames)) private var characterNamesRaw = AppSettings.defaultString(.characterNames)
+    @AppStorage(AppSettings.key(.characterDisplayMode)) private var characterDisplayModeRaw = AppSettings.defaultString(.characterDisplayMode)
+    @AppStorage(AppSettings.key(.roomBackgroundMode)) private var roomBackgroundModeRaw = AppSettings.defaultString(.roomBackgroundMode)
+    @AppStorage(AppSettings.key(.appearanceMode)) private var appearanceModeRaw = AppSettings.defaultString(.appearanceMode)
+    @AppStorage(AppSettings.key(.showPhrase)) private var showPhrase = AppSettings.defaultBool(.showPhrase)
+    @AppStorage(AppSettings.key(.showDoneProgress)) private var showDoneProgress = AppSettings.defaultBool(.showDoneProgress)
+    @AppStorage(AppSettings.key(.showProgressBar)) private var showProgressBar = AppSettings.defaultBool(.showProgressBar)
+    @AppStorage(AppSettings.key(.showTodayDecorations)) private var showTodayDecorations = AppSettings.defaultBool(.showTodayDecorations)
+    @AppStorage(AppSettings.key(.showDonePraise)) private var showDonePraise = AppSettings.defaultBool(.showDonePraise)
     /// List-only 超過の色 for the play/pause icons, kept separate
     /// from the Dynamic Island one. Defaults to light red.
-    @AppStorage("pocketLink.listOverdueColor")
-    private var listOverdueColorRaw = RemainingOverdueColor.lightRed.rawValue
+    @AppStorage(AppSettings.key(.listOverdueColor))
+    private var listOverdueColorRaw = AppSettings.defaultString(.listOverdueColor)
     /// Refreshed by the existing once-a-minute timer so an open
     /// list recolours its play/pause icons when a start time or
     /// deadline passes, without any new polling.
     @State private var listNow = Date()
-    @AppStorage("pocketLink.seenUnlockIDs") private var seenUnlockIDsRaw = ""
-    @AppStorage("pocketLink.unseenUnlockIDs") private var unseenUnlockIDsRaw = ""
-    @AppStorage("pocketLink.customBackgroundEnabled") private var customBackgroundEnabled = false
-    @AppStorage("pocketLink.customBackgroundMode") private var customBackgroundModeRaw = "fill"
-    @AppStorage("pocketLink.customBackgroundScale") private var customBackgroundScale = 1.0
-    @AppStorage("pocketLink.customBackgroundOffsetX") private var customBackgroundOffsetX = 0.0
-    @AppStorage("pocketLink.customBackgroundOffsetY") private var customBackgroundOffsetY = 0.0
-    @AppStorage("pocketLink.customBackgroundVersion") private var customBackgroundVersion = 0
+    @AppStorage(AppSettings.key(.seenUnlockIDs)) private var seenUnlockIDsRaw = AppSettings.defaultString(.seenUnlockIDs)
+    @AppStorage(AppSettings.key(.unseenUnlockIDs)) private var unseenUnlockIDsRaw = AppSettings.defaultString(.unseenUnlockIDs)
+    @AppStorage(AppSettings.key(.customBackgroundEnabled)) private var customBackgroundEnabled = AppSettings.defaultBool(.customBackgroundEnabled)
+    @AppStorage(AppSettings.key(.customBackgroundMode)) private var customBackgroundModeRaw = AppSettings.defaultString(.customBackgroundMode)
+    @AppStorage(AppSettings.key(.customBackgroundScale)) private var customBackgroundScale = AppSettings.defaultDouble(.customBackgroundScale)
+    @AppStorage(AppSettings.key(.customBackgroundOffsetX)) private var customBackgroundOffsetX = AppSettings.defaultDouble(.customBackgroundOffsetX)
+    @AppStorage(AppSettings.key(.customBackgroundOffsetY)) private var customBackgroundOffsetY = AppSettings.defaultDouble(.customBackgroundOffsetY)
+    @AppStorage(AppSettings.key(.customBackgroundVersion)) private var customBackgroundVersion = AppSettings.defaultInt(.customBackgroundVersion)
     @Environment(\.colorScheme) private var systemColorScheme
     @Environment(\.dynamicTypeSize) private var systemDynamicTypeSize
     @Environment(\.scenePhase) private var scenePhase
@@ -2698,9 +3147,12 @@ struct ContentView: View {
     @State private var showingAppUpdate = false
     @State private var appUpdateMessage: String?
     @State private var newCategory = ""
-    @State private var renamingCategory: String?
     @State private var pendingTagKindChange: String?
-    @State private var renameCategoryText = ""
+    /// Tag whose edit sheet is open (すべて / なし included).
+    @State private var editingCategory: String?
+    @State private var editingCategoryNameText = ""
+    @State private var editingCategoryError: String?
+    @State private var pendingTagDeletion: String?
     @State private var showingArchive = false
     @State private var showingRecords = false
     @State private var showingFutureTasks = false
@@ -2789,8 +3241,8 @@ struct ContentView: View {
     /// Missing on an existing install means off. A genuine first
     /// launch seeds this on before ContentView is created, and
     /// resetting settings turns it back on.
-    @AppStorage("pocketLink.hideEmptyTags")
-    private var hideEmptyTags = false
+    @AppStorage(AppSettings.key(.hideEmptyTags))
+    private var hideEmptyTags = AppSettings.defaultBool(.hideEmptyTags)
     @AppStorage("pocketLink.defaultTaskTagEnsured") private var defaultTaskTagEnsured = false
     @State private var pendingCheckAllIDs: Set<UUID>?
     @State private var showingCharacter = false
@@ -3630,16 +4082,20 @@ struct ContentView: View {
                             .disabled(!browserSession.checkingIDs.isEmpty)
                         Menu {
                             Picker("表示形式", selection: $displayModeRaw) {
-                                Text("一覧").tag("list")
-                                Text("カード").tag("card")
-                                Text("シンプル一覧").tag("simple")
+                                ForEach(AppSettings.choices(.displayMode),
+                                        id: \.value) { choice in
+                                    Text(choice.label).tag(choice.value)
+                                }
                             }
                         } label: {
                             Label("表示形式", systemImage: "list.bullet.rectangle")
                         }
                         Menu {
                             Picker("取得条件", selection: $globalCheckTimingRaw) {
-                                ForEach(CheckTiming.allCases) { timing in Text(timing.label).tag(timing.rawValue) }
+                                ForEach(AppSettings.choices(.checkTiming),
+                                        id: \.value) { choice in
+                                    Text(choice.label).tag(choice.value)
+                                }
                             }
                         } label: {
                             Label("取得条件", systemImage: "arrow.down.circle")
@@ -4001,7 +4457,7 @@ struct ContentView: View {
         } message: {
             Text(appUpdateMessage ?? "")
         }
-        .fileImporter(isPresented: presentedBinding($showingImporter, fromSettings: false), allowedContentTypes: [.json]) { result in
+        .fileImporter(isPresented: presentedBinding($showingImporter, fromSettings: false), allowedContentTypes: [.json, .zip]) { result in
             importFile(result)
         }
         .alert("キャラクターの名前", isPresented: $showingBearName) {
@@ -4088,18 +4544,17 @@ struct ContentView: View {
         CharacterCatalog.name(for: characterRaw)
     }
     private var characterName: String {
-        if let data = characterNamesRaw.data(using: .utf8),
-           let dict = try? JSONDecoder().decode([String: String].self, from: data),
+        if let dict = StoredJSON.decodeStringEncoded(
+               [String: String].self, from: characterNamesRaw),
            let name = dict[characterRaw], !name.isEmpty { return name }
         return characterRaw == "bear" ? bearName : defaultCharacterName
     }
     private func setCharacterName(_ name: String) {
-        var dict: [String: String] = [:]
-        if let data = characterNamesRaw.data(using: .utf8),
-           let decoded = try? JSONDecoder().decode([String: String].self, from: data) { dict = decoded }
+        var dict = StoredJSON.decodeStringEncoded(
+            [String: String].self, from: characterNamesRaw) ?? [:]
         dict[characterRaw] = name
         if characterRaw == "bear" { bearName = name }
-        if let data = try? JSONEncoder().encode(dict), let text = String(data: data, encoding: .utf8) {
+        if let text = StoredJSON.stringEncoded(dict) {
             characterNamesRaw = text
         }
     }
@@ -4496,43 +4951,13 @@ struct ContentView: View {
     /// arrived while the app was in the background were queued by
     /// WatchSyncManager and are drained here.
     private func applyPendingWatchActions() {
-        let actions = WatchSyncManager.shared.drainPendingActions()
-        guard !actions.isEmpty else { return }
-        for action in actions.sorted(by: { $0.createdAt < $1.createdAt }) {
-            if action.entryID == "pomodoro" {
-                // The iPhone state is the source of truth. A queued
-                // Watch tap based on an older state must not override
-                // a change made on the iPhone after the tap.
-                let current = PomodoroStore.loadEffectiveState()
-                if let base = action.basePomodoroUpdatedAt,
-                   current.updatedAt > base {
-                    continue
-                }
-                _ = PomodoroStore.perform(action: action.action,
-                                          at: action.createdAt)
-            } else if action.entryID.hasPrefix("site-"),
-               let id = UUID(uuidString: String(action.entryID.dropFirst(5))),
-               let item = store.items.first(where: { $0.id == id }) {
-                if action.action == "start" {
-                    store.startToday(item, at: action.createdAt)
-                } else if action.action == "done" {
-                    store.setDoneToday(item, true, at: action.createdAt)
-                } else if action.action == "skip" {
-                    store.setSkippedToday(item, true, at: action.createdAt)
-                }
-            } else if action.entryID.hasPrefix("task-"),
-                      let id = UUID(uuidString: String(action.entryID.dropFirst(5))) {
-                if action.action == "start" {
-                    taskStore.start(occurrenceID: id, at: action.createdAt)
-                } else if action.action == "pause" {
-                    taskStore.pause(occurrenceID: id, at: action.createdAt)
-                } else if action.action == "done" {
-                    taskStore.complete(occurrenceID: id, at: action.createdAt)
-                } else if action.action == "skip" {
-                    taskStore.skip(occurrenceID: id, at: action.createdAt)
-                }
-            }
-        }
+        // Applying itself is the shared PendingActionApplier;
+        // the screen adds badge, today's record, the
+        // completion toast and the notification rebuild.
+        guard PendingActionApplier.applyWatchActions(
+            WatchSyncManager.shared.drainPendingActions(),
+            linkStore: store, taskStore: taskStore,
+            mode: .foreground) else { return }
         updateBadge()
         saveTodayRecord()
         checkCompletionToast()
@@ -4544,30 +4969,30 @@ struct ContentView: View {
 
     private var widgetPhotoSettings: SurfacePhotoSettings {
         get {
-            guard let data = widgetPhotoSettingsRaw.data(using: .utf8),
-                  let decoded = try? JSONDecoder().decode(SurfacePhotoSettings.self, from: data) else {
-                return SurfacePhotoSettings()
-            }
-            return decoded.normalized
+            StoredJSON.decodeStringEncoded(
+                SurfacePhotoSettings.self,
+                from: widgetPhotoSettingsRaw)?.normalized
+                ?? SurfacePhotoSettings()
         }
         nonmutating set {
-            if let data = try? JSONEncoder().encode(newValue.normalized) {
-                widgetPhotoSettingsRaw = String(data: data, encoding: .utf8) ?? ""
+            if let text = StoredJSON.stringEncoded(
+                newValue.normalized) {
+                widgetPhotoSettingsRaw = text
             }
         }
     }
 
     private var liveActivityPhotoSettings: SurfacePhotoSettings {
         get {
-            guard let data = liveActivityPhotoSettingsRaw.data(using: .utf8),
-                  let decoded = try? JSONDecoder().decode(SurfacePhotoSettings.self, from: data) else {
-                return SurfacePhotoSettings()
-            }
-            return decoded.normalized
+            StoredJSON.decodeStringEncoded(
+                SurfacePhotoSettings.self,
+                from: liveActivityPhotoSettingsRaw)?.normalized
+                ?? SurfacePhotoSettings()
         }
         nonmutating set {
-            if let data = try? JSONEncoder().encode(newValue.normalized) {
-                liveActivityPhotoSettingsRaw = String(data: data, encoding: .utf8) ?? ""
+            if let text = StoredJSON.stringEncoded(
+                newValue.normalized) {
+                liveActivityPhotoSettingsRaw = text
             }
         }
     }
@@ -4675,13 +5100,10 @@ struct ContentView: View {
         var days: [PhoneWidgetDay] = []
         for offset in 0...7 {
             guard let logicalDay = calendar.date(byAdding: .day, value: offset, to: logicalToday) else { continue }
-            let badgeTags = Set(badgeSelections.filter {
-                $0.value.matches(logicalDay, overrides: dayPeriods)
-            }.keys)
+            let badgeTags = badgeSelections.targetScope(
+                on: logicalDay, overrides: dayPeriods)
             func inScope(_ item: LinkItem) -> Bool {
-                badgeTags.contains("すべて")
-                    || (badgeTags.contains("なし") && item.tagNames.isEmpty)
-                    || !badgeTags.isDisjoint(with: Set(item.tagNames))
+                badgeTags.includes(tags: item.tagNames)
             }
 
             var entries: [PhoneWidgetEntry] = []
@@ -4693,7 +5115,7 @@ struct ContentView: View {
                         id: "task-\(card.id.uuidString)", kind: "task",
                         title: card.effective.text, memo: card.effective.memo,
                         tags: [card.effective.tag], isOptional: false,
-                        isTodayTarget: badgeTags.contains("すべて") || badgeTags.contains(card.effective.tag),
+                        isTodayTarget: badgeTags.includes(tag: card.effective.tag),
                         isOptionalTodayScope: false, sortIndex: entries.count,
                         startedAt: card.occurrence.startedAt,
                         estimateMinutes: card.effective.estimateMinutes,
@@ -4716,7 +5138,7 @@ struct ContentView: View {
                         id: "task-\(card.id.uuidString)", kind: "task",
                         title: card.effective.text, memo: card.effective.memo,
                         tags: [card.effective.tag], isOptional: false,
-                        isTodayTarget: badgeTags.contains("すべて") || badgeTags.contains(card.effective.tag),
+                        isTodayTarget: badgeTags.includes(tag: card.effective.tag),
                         isOptionalTodayScope: false, sortIndex: entries.count,
                         startedAt: card.occurrence.startedAt,
                         estimateMinutes: card.effective.estimateMinutes,
@@ -4741,7 +5163,7 @@ struct ContentView: View {
                         id: "task-\(occurrence.id.uuidString)", kind: "task",
                         title: effective.text, memo: effective.memo,
                         tags: [effective.tag], isOptional: false,
-                        isTodayTarget: badgeTags.contains("すべて") || badgeTags.contains(effective.tag),
+                        isTodayTarget: badgeTags.includes(tag: effective.tag),
                         isOptionalTodayScope: false, sortIndex: entries.count,
                         startedAt: occurrence.startedAt,
                         estimateMinutes: effective.estimateMinutes,
@@ -4780,7 +5202,7 @@ struct ContentView: View {
                             id: "task-\(existing.id.uuidString)", kind: "task",
                             title: effective.text, memo: effective.memo,
                             tags: [effective.tag], isOptional: false,
-                            isTodayTarget: badgeTags.contains("すべて") || badgeTags.contains(effective.tag),
+                            isTodayTarget: badgeTags.includes(tag: effective.tag),
                             isOptionalTodayScope: false, sortIndex: entries.count,
                             startedAt: existing.startedAt,
                             estimateMinutes: effective.estimateMinutes,
@@ -4800,7 +5222,7 @@ struct ContentView: View {
                             kind: "task",
                             title: definition.text, memo: definition.memo,
                             tags: [definition.tag], isOptional: false,
-                            isTodayTarget: badgeTags.contains("すべて") || badgeTags.contains(definition.tag),
+                            isTodayTarget: badgeTags.includes(tag: definition.tag),
                             isOptionalTodayScope: false, sortIndex: entries.count,
                             estimateMinutes: definition.estimateMinutes,
                             startTimeText: definition.hasStartTimeValue ? definition.timeText : nil))
@@ -4952,80 +5374,46 @@ struct ContentView: View {
     /// Applies done/skip actions taken in the widget. A site action
     /// from a previous logical day earns its point but does not mark
     /// today done; a task action always applies to its occurrence.
+    /// Applying itself is the shared PendingActionApplier; the
+    /// screen supplies the point hooks and the after-effects.
     private func applyPendingWidgetActions() {
         let actions = PhoneWidgetSync.drainPendingActions()
         guard !actions.isEmpty else { return }
         taskStore.generateOccurrences()
-        let boundary = DayBoundary(minutes: taskStore.dayBoundaryMinutes)
-        let logicalToday = boundary.logicalDate(for: Date())
-        for action in actions.sorted(by: { $0.createdAt < $1.createdAt }) {
-            // Logical day is derived here, once, from the
-            // operation time and the current day-boundary setting.
-            let actionDay = boundary.logicalDate(for: action.createdAt)
-            let awardable = (action.action == "done"
-                             || (action.action == "pause" && action.entryID.hasPrefix("task-")))
-                && action.createdAt >= rewardPoints.activatedAt
-                && actionDay <= logicalToday
-            if action.entryID.hasPrefix("site-"),
-               let id = UUID(uuidString: String(action.entryID.dropFirst(5))),
-               let item = store.items.first(where: { $0.id == id }) {
-                if action.action == "start" {
-                    if actionDay == logicalToday {
-                        store.startToday(item, at: action.createdAt)
-                    }
-                } else if actionDay == logicalToday {
-                    if action.action == "done" { store.setDoneToday(item, true, at: action.createdAt) }
-                    else if action.action == "skip" { store.setSkippedToday(item, true, at: action.createdAt) }
-                    else if action.action == "pause" { _ = store.pauseToday(item, at: action.createdAt) }
-                    else if action.action == "undoDone" || action.action == "undoSkip" {
-                        // Widget undo of an already-applied action:
-                        // state, history (inside the setters) and
-                        // points all return to before.
-                        if action.action == "undoDone" {
-                            store.setDoneToday(item, false, at: action.createdAt)
-                            rewardPoints.revoke(
-                                key: "\(Self.dayKey(forLogicalDay: actionDay))|site-\(id.uuidString)|done",
-                                points: 1)
-                        } else {
-                            store.setSkippedToday(item, false)
-                        }
-                        if let startedAt = action.restoreStartedAt {
-                            store.startToday(item, at: startedAt)
-                        }
-                    }
-                }
-                if awardable {
-                    rewardPoints.award(key: "\(Self.dayKey(forLogicalDay: actionDay))|site-\(id.uuidString)|done",
-                                       points: 1)
-                }
-            } else if action.entryID.hasPrefix("task-future-") {
-                // "task-future-<definitionUUID>-<epoch>"
-                let rest = String(action.entryID.dropFirst("task-future-".count))
-                let parts = rest.split(separator: "-")
-                // UUID itself contains dashes; the epoch is the last part.
-                if let epochText = parts.last, let epoch = Double(epochText) {
-                    let definitionText = rest.dropLast(epochText.count + 1)
-                    if let definitionID = UUID(uuidString: String(definitionText)) {
-                        let scheduledDay = Calendar.current.startOfDay(
-                            for: Date(timeIntervalSince1970: epoch))
-                        if let occurrence = taskStore.occurrences.first(where: {
-                            $0.definitionID == definitionID
-                                && !$0.manuallyCreated
-                                && Calendar.current.startOfDay(for: $0.scheduledDay) == scheduledDay
-                                && (action.action.hasPrefix("undo")
-                                    ? $0.status != .deleted
-                                    : $0.status == .pending)
-                        }) {
-                            applyWidgetTaskAction(occurrenceID: occurrence.id, action: action, awardable: awardable)
-                        }
-                    }
-                }
-            } else if action.entryID.hasPrefix("task-"),
-                      let id = UUID(uuidString: String(action.entryID.dropFirst(5))),
-                      taskStore.occurrences.contains(where: { $0.id == id && $0.status != .deleted }) {
-                applyWidgetTaskAction(occurrenceID: id, action: action, awardable: awardable)
-            }
-        }
+        let hooks = PendingActionApplier.PointHooks(
+            isAwardable: { action, actionDay, logicalToday in
+                (action.action == "done"
+                 || (action.action == "pause"
+                     && action.entryID.hasPrefix("task-")))
+                    && action.createdAt >= rewardPoints.activatedAt
+                    && actionDay <= logicalToday
+            },
+            awardSiteDone: { siteID, actionDay in
+                rewardPoints.award(
+                    key: "\(Self.dayKey(forLogicalDay: actionDay))|site-\(siteID.uuidString)|done",
+                    points: 1)
+            },
+            revokeSiteDone: { siteID, actionDay in
+                rewardPoints.revoke(
+                    key: "\(Self.dayKey(forLogicalDay: actionDay))|site-\(siteID.uuidString)|done",
+                    points: 1)
+            },
+            awardTaskDone: { occurrenceID in
+                // Occurrence-scoped key: the same occurrence can
+                // only be completed once, whenever the app
+                // applies the action.
+                rewardPoints.award(
+                    key: "task-\(occurrenceID.uuidString)|done",
+                    points: 1)
+            },
+            revokeTaskDone: { occurrenceID in
+                rewardPoints.revoke(
+                    key: "task-\(occurrenceID.uuidString)|done",
+                    points: 1)
+            })
+        PendingActionApplier.applyWidgetActions(
+            actions, linkStore: store, taskStore: taskStore,
+            mode: .foreground, hooks: hooks)
         // Undoing a done can also take back today's all-done bonus.
         if actions.contains(where: { $0.action == "undoDone" }),
            !isAllBadgeTargetsDone {
@@ -5035,28 +5423,6 @@ struct ContentView: View {
         saveTodayRecord()
         checkCompletionToast()
         refreshNotifications()
-    }
-
-    private func applyWidgetTaskAction(occurrenceID: UUID, action: PhoneWidgetAction, awardable: Bool) {
-        var applied = true
-        if action.action == "start" { taskStore.start(occurrenceID: occurrenceID, at: action.createdAt) }
-        else if action.action == "pause" { applied = taskStore.pause(occurrenceID: occurrenceID, at: action.createdAt) }
-        else if action.action == "done" { taskStore.complete(occurrenceID: occurrenceID, at: action.createdAt) }
-        else if action.action == "skip" { taskStore.skip(occurrenceID: occurrenceID, at: action.createdAt) }
-        else if action.action == "undoDone" || action.action == "undoSkip" {
-            taskStore.reopen(occurrenceID: occurrenceID)
-            if let startedAt = action.restoreStartedAt {
-                taskStore.start(occurrenceID: occurrenceID, at: startedAt)
-            }
-            if action.action == "undoDone" {
-                rewardPoints.revoke(key: "task-\(occurrenceID.uuidString)|done", points: 1)
-            }
-        }
-        if awardable, applied {
-            // Occurrence-scoped key: the same occurrence can only be
-            // completed once, whenever the app applies the action.
-            rewardPoints.award(key: "task-\(occurrenceID.uuidString)|done", points: 1)
-        }
     }
 
     /// Awards points for completions observed in the app (and any the
@@ -5358,7 +5724,6 @@ struct ContentView: View {
     /// remaining notifications use the rest, and the existing scheduler is
     /// then capped to whatever capacity remains.
     private func refreshNotifications(requestPermission: Bool = false, firstLaunch: Bool = false, completion: (() -> Void)? = nil) {
-        PomodoroStore.saveNotificationEnabled(notificationStore.masterEnabled)
         PomodoroStore.schedulePhaseEndNotification(for: PomodoroStore.loadEffectiveState())
         publishWatchSnapshot()
         publishWidgetSnapshot()
@@ -5409,12 +5774,10 @@ struct ContentView: View {
             // Stale at the next logical day, or sooner when a
             // task enters the near range / passes its start or
             // deadline; the next existing sync recomputes.
-            staleDate: [DayBoundary(minutes: taskStore.dayBoundaryMinutes).actualStart(
-                ofLogicalDay: Calendar.current.date(
-                    byAdding: .day, value: 1,
-                    to: DayBoundary(minutes: taskStore.dayBoundaryMinutes).logicalDate(for: Date())
-                ) ?? Date()
-            ), remaining.nextChangeAt].compactMap { $0 }.min(),
+            staleDate: [DayBoundary(
+                minutes: taskStore.dayBoundaryMinutes
+            ).nextBoundary(after: Date()),
+            remaining.nextChangeAt].compactMap { $0 }.min(),
             displayContext: liveActivityContext
         )
         notificationRefreshTask?.cancel()
@@ -5439,28 +5802,13 @@ struct ContentView: View {
                 await notificationStore.requestAuthorizationIfNeeded(firstLaunch: true)
             }
             guard !Task.isCancelled else { return }
-            reminderStore.notificationsEnabled = notificationStore.masterEnabled
-            reminderStore.updateConditionResults(
+            let completed = await NotificationRebuilder.rebuild(
+                notificationStore: notificationStore,
+                reminderStore: reminderStore,
                 context: context,
-                notificationStore: notificationStore)
-            let pendingNow = await UNUserNotificationCenter.current()
-                .pendingNotificationRequests()
-            let pomodoroCount = pendingNow.filter {
-                $0.identifier == "pomodoro.phaseEnd"
-            }.count
-            let existingCount = reminderStore.estimatedPendingCount
-                + pomodoroCount
-            let remainingBudget = max(0, 64 - existingCount)
-            let scheduledRemaining = await notificationStore.schedule(
-                context: context,
-                budget: remainingBudget,
-                requestPermission: requestPermission
-            )
-            guard !Task.isCancelled else { return }
-            reminderStore.pendingLimit = max(
-                0, 64 - scheduledRemaining - pomodoroCount)
-            reminderStore.notificationsEnabled = notificationStore.masterEnabled
-            await reminderStore.scheduleAll(requestPermission: requestPermission && notificationStore.masterEnabled)
+                requestPermission: requestPermission,
+                shouldContinue: { !Task.isCancelled })
+            guard completed else { return }
             await notificationStore.refreshAuthorization()
             await MainActor.run { completion?() }
         }
@@ -5515,9 +5863,7 @@ struct ContentView: View {
     /// first); a started task that expired stops the Pomodoro
     /// timer, and Live Activities reconcile via refreshNotifications.
     private func generateTaskOccurrences() {
-        if taskStore.generateOccurrences() {
-            PomodoroStore.perform(action: "end")
-        }
+        taskStore.generateOccurrencesEndingPomodoroIfNeeded()
     }
 
     /// Tasks in the order currently shown in the normal list,
@@ -5714,6 +6060,11 @@ struct ContentView: View {
             finishImport(backup, options: options)
         }
         .preferredColorScheme(appearanceColorScheme)
+        .onDisappear {
+            if let url = backup.savedPagesArchiveURL {
+                try? FileManager.default.removeItem(at: url)
+            }
+        }
     }
 
     private func taskImportSheetView(
@@ -5845,38 +6196,39 @@ struct ContentView: View {
     private var displayBasicSection: some View {
         Section("表示") {
             Picker("明るさ", selection: $appearanceModeRaw) {
-                Text("明るい").tag("light")
-                Text("暗め").tag("dark")
-                Text("システムに合わせる").tag("system")
+                ForEach(AppSettings.choices(.appearanceMode),
+                        id: \.value) { choice in
+                    Text(choice.label).tag(choice.value)
+                }
             }
             .tint(.primary)
             Picker("表示形式", selection: $displayModeRaw) {
-                Text("一覧").tag("list")
-                Text("カード").tag("card")
-                Text("シンプル一覧").tag("simple")
+                ForEach(AppSettings.choices(.displayMode),
+                        id: \.value) { choice in
+                    Text(choice.label).tag(choice.value)
+                }
             }
             .tint(.primary)
             Picker("並び替え", selection: $sortModeRaw) {
-                Text("手動順").tag("manual")
-                Text("最近開いた順").tag("recent")
-                Text("更新が古い順").tag("oldestChecked")
-                Text("名前順").tag("name")
-                Text("追加日順").tag("added")
-                Text("直近順").tag("near")
+                ForEach(AppSettings.choices(.sortMode),
+                        id: \.value) { choice in
+                    Text(choice.label).tag(choice.value)
+                }
             }
             .tint(.primary)
             Picker("サイトの文字サイズ", selection: $globalPageZoom) {
-                Text("小").tag(0.85)
-                Text("標準").tag(1.0)
-                Text("大").tag(1.15)
-                Text("特大").tag(1.3)
+                ForEach(AppSettings.choices(.globalPageZoom),
+                        id: \.value) { choice in
+                    Text(choice.label).tag(Double(choice.value) ?? 0)
+                }
             }
             .tint(.primary)
             .pickerStyle(.menu)
             Picker("一覧の文字サイズ", selection: listFontSizeBinding) {
-                Text("標準").tag("standard")
-                Text("大きい").tag("large")
-                Text("iPhoneの設定に合わせる").tag("system")
+                ForEach(AppSettings.choices(.listFontSize),
+                        id: \.value) { choice in
+                    Text(choice.label).tag(choice.value)
+                }
             }
             .tint(.primary)
             .pickerStyle(.menu)
@@ -6032,8 +6384,10 @@ struct ContentView: View {
             ) { publishWidgetSnapshot() } onPhotoChange: { refreshNotifications() }
             DisclosureGroup("Apple Watch", isExpanded: behaviorExpansion("watch")) {
                 Picker("表示範囲", selection: $watchScopeRaw) {
-                    Text("残り全部").tag("all")
-                    Text("今日の対象だけ").tag("today")
+                    ForEach(AppSettings.choices(.watchScope),
+                            id: \.value) { choice in
+                        Text(choice.label).tag(choice.value)
+                    }
                 }
                 .tint(.primary)
                 Toggle("任意サイトを含める", isOn: $watchIncludeOptional)
@@ -6123,20 +6477,25 @@ struct ContentView: View {
     private var basicBehaviorGroup: some View {
             DisclosureGroup("基本動作", isExpanded: behaviorExpansion("basic")) {
                 Picker("起動時", selection: $startupModeRaw) {
-                    Text("一覧").tag("list")
-                    Text("最後のサイト").tag("last")
-                    Text("一覧＋前回復元").tag("restore")
+                    ForEach(AppSettings.choices(.startupMode),
+                            id: \.value) { choice in
+                        Text(choice.label).tag(choice.value)
+                    }
                 }
                 .tint(.primary)
                 Toggle("スワイプ左右を入れ替え", isOn: $swipeSwapped)
                 Picker("済み・やらないの表示", selection: $doneDisplayModeRaw) {
-                    Text("そのまま").tag("stay")
-                    Text("下へ移動").tag("bottom")
-                    Text("今日は消す").tag("hide")
+                    ForEach(AppSettings.choices(.doneDisplayMode),
+                            id: \.value) { choice in
+                        Text(choice.label).tag(choice.value)
+                    }
                 }
                 .tint(.primary)
                 Picker("取得条件", selection: $globalCheckTimingRaw) {
-                    ForEach(CheckTiming.allCases) { timing in Text(timing.label).tag(timing.rawValue) }
+                    ForEach(AppSettings.choices(.checkTiming),
+                            id: \.value) { choice in
+                        Text(choice.label).tag(choice.value)
+                    }
                 }
                 .tint(.primary)
                 Toggle("自動更新・保存", isOn: $wifiPrefetch)
@@ -6163,8 +6522,10 @@ struct ContentView: View {
                 Toggle("リンクからタスクを追加", isOn: $linkTaskAddAllowed)
                 if linkTaskAddAllowed {
                     Picker("リンク追加の確認画面", selection: $linkTaskAddConfirmation) {
-                        Text("確認画面あり").tag(true)
-                        Text("確認画面なし").tag(false)
+                        ForEach(AppSettings.choices(.linkTaskAddConfirmation),
+                                id: \.value) { choice in
+                            Text(choice.label).tag(choice.value == "true")
+                        }
                     }
                     .tint(.primary)
                     Text(linkTaskAddConfirmation
@@ -6176,8 +6537,10 @@ struct ContentView: View {
                 Toggle("ショートカットからタスクを追加", isOn: $shortcutTaskAddAllowed)
                 if shortcutTaskAddAllowed {
                     Picker("ショートカット追加の確認画面", selection: $shortcutTaskAddConfirmation) {
-                        Text("確認画面あり").tag(true)
-                        Text("確認画面なし").tag(false)
+                        ForEach(AppSettings.choices(.shortcutTaskAddConfirmation),
+                                id: \.value) { choice in
+                            Text(choice.label).tag(choice.value == "true")
+                        }
                     }
                     .tint(.primary)
                     Text(shortcutTaskAddConfirmation
@@ -6186,19 +6549,22 @@ struct ContentView: View {
                         .font(.caption)
                         .foregroundStyle(shortcutTaskAddConfirmation ? Color.secondary : Color.orange)
                 }
-                Text("どちらも最初はオフです。許可したときだけ、リンクやショートカットからタスクを追加できます。リンクからの追加は1分間に3件までです。確認画面を開いている間は次のリンクを受け付けません。ショートカットからの追加も同じく1分間に3件までです。")
+                Text("どちらも最初はオフです。許可したときだけ、リンクやショートカットからタスクを追加できます。確認画面は最初は「あり」です（共有シートからのサイト追加は最初は「なし」で、意図して違います）。リンクからの追加は1分間に3件までです。確認画面を開いている間は次のリンクを受け付けません。ショートカットからの追加も同じく1分間に3件までです。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
             DisclosureGroup("共有シート", isExpanded: behaviorExpansion("shareSite")) {
                 Picker("共有シート追加の確認画面", selection: $shareSiteConfirmation) {
-                    Text("確認画面なし").tag(false)
-                    Text("確認画面あり").tag(true)
+                    ForEach(AppSettings.choices(.shareSiteConfirmation),
+                            id: \.value) { choice in
+                        Text(choice.label).tag(choice.value == "true")
+                    }
                 }
                 .tint(.primary)
-                Text(shareSiteConfirmation
+                Text((shareSiteConfirmation
                      ? "Safariなどで共有してこのアプリを選ぶと、タイトルとタグを確認してからサイトを追加できます。"
                      : "Safariなどで共有してこのアプリを選ぶと、そのままサイトとして追加されます。")
+                     + "確認画面は最初は「なし」です（リンク・ショートカットからのタスク追加は最初は「あり」で、意図して違います）。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -6211,9 +6577,10 @@ struct ContentView: View {
                 .tint(.primary)
                 .pickerStyle(.menu)
                 Picker("バッジの数", selection: $badgeCountModeRaw) {
-                    Text("今日開いていない数").tag("unopened")
-                    Text("未完了の数").tag("incomplete")
-                    Text("なし").tag("none")
+                    ForEach(AppSettings.choices(.badgeCountMode),
+                            id: \.value) { choice in
+                        Text(choice.label).tag(choice.value)
+                    }
                 }
                 .tint(.primary)
                 .pickerStyle(.menu)
@@ -6251,18 +6618,20 @@ struct ContentView: View {
                     .foregroundStyle(.secondary)
                 if appLockEnabled {
                     Picker("ロックするタイミング", selection: $appLockDelayMinutes) {
-                        Text("すぐ").tag(0)
-                        Text("1分").tag(1)
-                        Text("5分").tag(5)
+                        ForEach(AppSettings.choices(.appLockDelayMinutes),
+                                id: \.value) { choice in
+                            Text(choice.label).tag(Int(choice.value) ?? 0)
+                        }
                     }
                     .tint(.primary)
                     .onChange(of: appLockDelayMinutes) { _, _ in
                         refreshAppLockSurfaces()
                     }
                     Picker("ロック中のウィジェット", selection: $appLockWidgetDisplayRaw) {
-                        Text("そのまま表示").tag(AppLockWidgetDisplay.show.rawValue)
-                        Text("件数だけ表示").tag(AppLockWidgetDisplay.countOnly.rawValue)
-                        Text("内容を隠す").tag(AppLockWidgetDisplay.hide.rawValue)
+                        ForEach(AppSettings.choices(.appLockWidgetDisplay),
+                                id: \.value) { choice in
+                            Text(choice.label).tag(choice.value)
+                        }
                     }
                     .tint(.primary)
                     .onChange(of: appLockWidgetDisplayRaw) { _, _ in
@@ -6272,8 +6641,10 @@ struct ContentView: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
                     Picker("ロック中の通知", selection: $appLockNotificationDisplayRaw) {
-                        Text("そのまま表示").tag(AppLockNotificationDisplay.show.rawValue)
-                        Text("内容を隠す").tag(AppLockNotificationDisplay.hide.rawValue)
+                        ForEach(AppSettings.choices(.appLockNotificationDisplay),
+                                id: \.value) { choice in
+                            Text(choice.label).tag(choice.value)
+                        }
                     }
                     .tint(.primary)
                     .onChange(of: appLockNotificationDisplayRaw) { _, _ in
@@ -6321,7 +6692,7 @@ struct ContentView: View {
         } header: {
             Text("タグとバッジ対象")
         } footer: {
-            Text("ドラッグで並び替えられます。順番はタグバーに反映されます。目のボタンで、一覧のタグ選択に出す／出さないを切り替えられます（出さないタグもここや編集画面では選べます）。各タグの下に、バッジと「今日は済み」の対象の日が出ます。変更は右の…の「対象の日」からできます（毎日・通常の日・休みの日・平日・土日・曜日指定）。通常の日／休みの日は土日・祝日と設定→動作→基本動作で登録した期間で決まり、平日・土日は曜日のみです。ここで設定すると、標準のバッジ対象よりこの設定が優先されます。任意サイトは入りません。右の…から対象の日（すべてに合わせるを含む）、名前変更・統合、通常／タスクの種類変更、色、削除、最初に表示ができます。")
+            Text("行を押すとタグ編集が開きます。ドラッグで並び替えられます。順番はタグバーに反映されます。各タグの下に、今日は済みの対象が出ます。「すべてと連動」のタグは「すべて」の対象の日をそのまま使います。通常の日／休みの日は土日・祝日と設定→動作→基本動作で登録した期間で決まり、平日・土日は曜日のみです。ここで設定すると、標準のバッジ対象よりこの設定が優先されます。任意サイトは入りません。")
         }
     }
     .environment(\.editMode, .constant(.active))
@@ -6352,142 +6723,356 @@ struct ContentView: View {
         }
     }
 
+    /// One tag in the list: name, kind, count and the
+    /// 今日は済み target summary, with a chevron into the
+    /// edit sheet. Editing itself lives only in that sheet.
     @ViewBuilder
     private func tagSettingsRow(_ category: String) -> some View {
         let isPseudo = category == "すべて" || category == "なし"
-        VStack(spacing: 6) {
-            HStack(spacing: 8) {
-                Circle().fill(tagTint(category, selected: true)).frame(width: 12, height: 12)
-                Text(category)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-                    .layoutPriority(1)
-                if !isPseudo {
-                    Text(taskStore.isTaskTag(category) ? "タスク" : "通常")
-                        .font(.caption2.weight(.semibold))
-                        .foregroundStyle(.secondary)
-                        .padding(.horizontal, 5)
-                        .padding(.vertical, 1)
-                        .background(Color.secondary.opacity(0.15), in: Capsule())
+        Button {
+            editingCategory = category
+            editingCategoryNameText = category
+            editingCategoryError = nil
+        } label: {
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 8) {
+                    Circle().fill(tagTint(category, selected: true)).frame(width: 12, height: 12)
+                    Text(category)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                        .layoutPriority(1)
+                    if !isPseudo {
+                        Text(taskStore.isTaskTag(category) ? "タスク" : "通常")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1)
+                            .background(Color.secondary.opacity(0.15), in: Capsule())
+                            .fixedSize()
+                    }
+                    if initialCategory == category {
+                        Image(systemName: "star.fill").foregroundStyle(.yellow).font(.caption)
+                    }
+                    if !isPseudo, !store.isShownInTagBar(category) {
+                        Image(systemName: "eye.slash")
+                            .foregroundStyle(Color.orange)
+                            .font(.caption)
+                    }
+                    Spacer(minLength: 4)
+                    Text("\(tagCount(category))件")
+                        .font(.caption).foregroundStyle(.secondary)
                         .fixedSize()
+                    Image(systemName: "chevron.right")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
                 }
-                if initialCategory == category {
-                    Image(systemName: "star.fill").foregroundStyle(.yellow).font(.caption)
+                HStack(spacing: 4) {
+                    Image(systemName: "calendar")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                    Text(badgeSelectionDisplayText(for: category))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                    Spacer(minLength: 0)
                 }
-                Spacer(minLength: 4)
+            }
+            .padding(.vertical, 2)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("\(category)を編集、\(badgeSelectionDisplayText(for: category))")
+    }
+
+    /// "今日は済みの対象：毎日". While switched off the kept
+    /// target days stay visible: "今日は済みの対象：対象なし（毎日）".
+    private func badgeSelectionDisplayText(for category: String) -> String {
+        let selection = badgeSelection(for: category)
+        if isBadgeTargetEnabled(for: category) {
+            return "今日は済みの対象：\(selection.label)"
+        }
+        return "今日は済みの対象：対象なし（\(selection.label)）"
+    }
+
+    /// The tag edit sheet: every per-tag setting in one place.
+    /// すべて / なし cannot be renamed, recoloured or deleted,
+    /// so they show only 最初に表示する and the target settings.
+    @ViewBuilder
+    private func tagEditSheetView(_ category: String) -> some View {
+        let isPseudo = category == "すべて" || category == "なし"
+        let selection = badgeSelection(for: category)
+        NavigationStack {
+            Form {
                 if !isPseudo {
-                    Button {
-                        toggleTagBarVisibility(category)
-                    } label: {
-                        Image(systemName: store.isShownInTagBar(category) ? "eye" : "eye.slash")
-                            .foregroundStyle(store.isShownInTagBar(category) ? Color.secondary : Color.orange)
+                    Section {
+                        HStack(spacing: 8) {
+                            TextField("タグ名", text: $editingCategoryNameText)
+                                .lineLimit(1)
+                            Button("変更") { renameEditingCategory() }
+                                .disabled(editingCategoryNameText
+                                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                                    .isEmpty
+                                    || editingCategoryNameText
+                                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                                        == category
+                                    || ["すべて", "なし"].contains(
+                                        editingCategoryNameText
+                                            .trimmingCharacters(in: .whitespacesAndNewlines)))
+                        }
+                        if let editingCategoryError {
+                            Text(editingCategoryError)
+                                .font(.caption)
+                                .foregroundStyle(.red)
+                        }
+                    } header: {
+                        Text("タグ名")
+                    } footer: {
+                        Text("既にあるタグ名にすると統合されます。")
                     }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel(store.isShownInTagBar(category)
-                        ? "\(category)を一覧のタグ選択に出さない"
-                        : "\(category)を一覧のタグ選択に出す")
+                    Section {
+                        Picker("種類", selection: Binding(
+                            get: { taskStore.isTaskTag(category)
+                                ? TagKind.task : TagKind.normal },
+                            set: { newKind in
+                                let current: TagKind = taskStore.isTaskTag(category)
+                                    ? .task : .normal
+                                guard newKind != current else { return }
+                                let hasCards = store.items.contains {
+                                    $0.tagNames.contains(category)
+                                } || taskStore.definitions.contains {
+                                    $0.tag == category
+                                }
+                                if hasCards {
+                                    pendingTagKindChange = category
+                                } else {
+                                    taskStore.setKind(newKind, for: category)
+                                    stripTaskTagsFromSites()
+                                    refreshNotifications()
+                                }
+                            })) {
+                            Text("通常").tag(TagKind.normal)
+                            Text("タスク").tag(TagKind.task)
+                        }
+                        .tint(.primary)
+                        Picker("色", selection: Binding(
+                            get: { store.tagColors[category] ?? "" },
+                            set: { raw in
+                                store.setTagColor(
+                                    category,
+                                    color: TagColor(rawValue: raw))
+                            })) {
+                            Text("標準").tag("")
+                            ForEach(TagColor.allCases, id: \.rawValue) { color in
+                                Label(color.label, systemImage: "circle.fill")
+                                    .tint(color.color)
+                                    .tag(color.rawValue)
+                            }
+                        }
+                        .tint(.primary)
+                        Toggle("一覧のタグ選択に出す", isOn: Binding(
+                            get: { store.isShownInTagBar(category) },
+                            set: { shown in
+                                if shown {
+                                    store.setShownInTagBar(category, shown: true)
+                                } else if store.isShownInTagBar(category) {
+                                    toggleTagBarVisibility(category)
+                                }
+                            }))
+                    }
                 }
-                Text("\(tagCount(category))件")
-                    .font(.caption).foregroundStyle(.secondary)
-                    .fixedSize()
-                Menu {
-                    Menu {
-                        ForEach(DaySelectionKind.allCases) { kind in
-                            Button {
-                                setBadgeSelectionKind(tag: category, kind: kind)
-                            } label: {
-                                Label(kind.label,
-                                      systemImage: storedBadgeSelection(for: category)?.kind == kind
-                                          ? "checkmark.circle.fill" : "circle")
+                Section {
+                    Toggle("最初に表示する", isOn: Binding(
+                        get: { initialCategory == category },
+                        set: { on in
+                            if on {
+                                store.setShownInTagBar(category, shown: true)
+                                initialCategory = category
+                                selectTagForEntrance(category)
+                            } else if initialCategory == category {
+                                initialCategory = "すべて"
+                                selectTagForEntrance("すべて")
                             }
-                        }
-                        Divider()
-                        Button { matchBadgeWeekdaysToAll(tag: category) } label: { Label("すべてに合わせる", systemImage: "calendar.badge.checkmark") }
-                        Button { setBadgeWeekdays(tag: category, all: false) } label: { Label("バッジ・今日は済みの対象にしない", systemImage: "calendar.badge.minus") }
-                    } label: { Label("対象の日", systemImage: "calendar") }
-                    Divider()
-                    Button {
-                        store.setShownInTagBar(category, shown: true)
-                        initialCategory = category
-                        selectTagForEntrance(category)
-                    } label: { Label("最初に表示する", systemImage: "star") }
-                    if !isPseudo {
-                        Button {
-                            renamingCategory = category
-                            renameCategoryText = category
-                        } label: { Label("タグ名を変更・統合", systemImage: "pencil") }
-                        Button {
-                            let hasCards = store.items.contains { $0.tagNames.contains(category) }
-                                || taskStore.definitions.contains { $0.tag == category }
-                            if hasCards {
-                                pendingTagKindChange = category
-                            } else {
-                                taskStore.setKind(taskStore.isTaskTag(category) ? .normal : .task, for: category)
-                                stripTaskTagsFromSites()
-                                refreshNotifications()
-                            }
-                        } label: {
-                            Label(taskStore.isTaskTag(category) ? "通常タグにする" : "タスクタグにする", systemImage: "arrow.left.arrow.right")
+                        }))
+                    if category == "すべて",
+                       initialCategory == "すべて" {
+                        Text("最初に表示するタグは1つ必要です。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                Section {
+                    Toggle("対象にする", isOn: Binding(
+                        get: { selection.isTargetEnabled },
+                        set: { setBadgeTargetEnabled(tag: category, on: $0) }))
+                    Picker("対象の日", selection: Binding(
+                        get: { selection.kind },
+                        set: { setBadgeSelectionKind(tag: category, kind: $0) })) {
+                        ForEach(DaySelectionKind.allCases.filter {
+                            category != "すべて" || $0 != .linkedToAll
+                        }) { kind in
+                            Text(kind.label).tag(kind)
                         }
                     }
-                    Menu {
-                        ForEach(TagColor.allCases, id: \.rawValue) { color in
-                            Button { store.setTagColor(category, color: color) } label: {
-                                Label(color.label, systemImage: store.tagColors[category] == color.rawValue ? "checkmark.circle.fill" : "circle.fill")
-                            }
-                            .tint(color.color)
-                        }
-                        Button { store.setTagColor(category, color: nil) } label: { Label("標準に戻す", systemImage: "circle") }
-                    } label: { Label("色", systemImage: "paintpalette") }
-                    if !isPseudo {
-                        Button {
-                            toggleTagBarVisibility(category)
-                        } label: {
-                            Label(store.isShownInTagBar(category) ? "一覧のタグ選択に出さない" : "一覧のタグ選択に出す",
-                                  systemImage: store.isShownInTagBar(category) ? "eye.slash" : "eye")
-                        }
+                    .tint(.primary)
+                    if selection.kind == .weekly {
+                        WeekdayToggleRowView(
+                            tag: category,
+                            weekdays: Set(selection.weekdays),
+                            tint: tagTint(category, selected: true),
+                            onToggle: { weekday in
+                                toggleBadgeWeekday(tag: category, weekday: weekday)
+                            })
                     }
-                    if !isPseudo {
+                    if selection.kind == .linkedToAll,
+                       badgeDaySelectionsByTag["すべて"]?
+                           .isTargetEnabled != true {
+                        Text("「すべて」が対象になっていないため、このタグも対象になりません。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    } else if selection.isTargetEnabled,
+                              selection.kind == .weekly,
+                              selection.weekdays.isEmpty {
+                        Text("曜日を選んでください。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                } header: {
+                    Text("バッジ・今日は済み")
+                } footer: {
+                    Text("対象をオフにしても対象の日の設定は残ります。")
+                }
+                if !isPseudo {
+                    Section {
                         Button(role: .destructive) {
-                            // Only the site links come off. The
-                            // tag row stays deleted in the
-                            // database, and tasks / past
-                            // occurrences under it are kept.
-                            store.deleteCategory(category)
-                            notificationStore.deleteTag(category)
-                            selectedTags.remove(category)
-                            if initialCategory == category { initialCategory = "すべて" }
-                            if badgeTarget == category { badgeTarget = "すべて" }
-                            removeBadgeWeekdayTag(category)
-                        } label: { Label("タグを削除", systemImage: "trash") }
+                            pendingTagDeletion = category
+                        } label: {
+                            Label("タグを削除", systemImage: "trash")
+                        }
                     }
-                } label: {
-                    Image(systemName: "ellipsis.circle")
                 }
-                .tint(.primary)
             }
-            HStack(spacing: 4) {
-                Image(systemName: "calendar")
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-                Text(badgeSelectionDisplayText(for: category))
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-                Spacer(minLength: 0)
+            .navigationTitle(category)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("閉じる") { editingCategory = nil }
+                }
             }
-            .accessibilityLabel("\(category)の対象の日、\(badgeSelectionDisplayText(for: category))")
-            if storedBadgeSelection(for: category)?.kind == .weekly {
-                WeekdayToggleRowView(
-                    tag: category,
-                    weekdays: Set(badgeSelection(for: category).weekdays),
-                    tint: tagTint(category, selected: true),
-                    onToggle: { weekday in toggleBadgeWeekday(tag: category, weekday: weekday) }
-                )
+            .alert("種類を変更", isPresented: Binding(
+                get: { pendingTagKindChange != nil },
+                set: { if !$0 { pendingTagKindChange = nil } })) {
+                Button("キャンセル", role: .cancel) {
+                    pendingTagKindChange = nil
+                }
+                Button("変更する") {
+                    if let category = pendingTagKindChange {
+                        taskStore.setKind(
+                            taskStore.isTaskTag(category) ? .normal : .task,
+                            for: category)
+                        stripTaskTagsFromSites()
+                        refreshNotifications()
+                    }
+                    pendingTagKindChange = nil
+                }
+            } message: {
+                if let category = pendingTagKindChange {
+                    let siteCount = store.items.filter {
+                        $0.tagNames.contains(category)
+                    }.count
+                    let taskCount = taskStore.definitions.filter {
+                        $0.tag == category
+                    }.count
+                    Text(taskStore.isTaskTag(category)
+                         ? "「\(category)」を通常タグにします。登録済みのサイト\(siteCount)件とタスク\(taskCount)件は消えず、そのまま残ります。これから追加するカードの種類が変わります。"
+                         : "「\(category)」をタスクタグにします。サイト\(siteCount)件からはこのタグだけ外れます（他のタグは残ります）。タスク\(taskCount)件はそのまま残ります。これから追加するカードの種類が変わります。")
+                }
+            }
+            .alert("タグを削除", isPresented: Binding(
+                get: { pendingTagDeletion != nil },
+                set: { if !$0 { pendingTagDeletion = nil } })) {
+                Button("キャンセル", role: .cancel) {
+                    pendingTagDeletion = nil
+                }
+                Button("削除する", role: .destructive) {
+                    if let category = pendingTagDeletion {
+                        deleteTag(category)
+                    }
+                    pendingTagDeletion = nil
+                }
+            } message: {
+                if let category = pendingTagDeletion {
+                    Text("「\(category)」を削除します。サイトからはこのタグだけ外れます。タスクと過去分は残ります。")
+                }
             }
         }
-        .padding(.vertical, 2)
+        .preferredColorScheme(appearanceColorScheme)
+    }
+
+    /// Renames the tag open in the edit sheet, or merges it
+    /// into an existing tag of the new name. A merge closes
+    /// the sheet; a plain rename keeps editing under the new
+    /// name, so the sheet never points at the old name.
+    private func renameEditingCategory() {
+        guard let old = editingCategory else { return }
+        let new = editingCategoryNameText
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !new.isEmpty, new != "すべて", new != "なし",
+              new != old else { return }
+        if store.categories.contains(new),
+           taskStore.kind(for: old) != taskStore.kind(for: new) {
+            editingCategoryError = "通常タグとタスクタグは統合できません。"
+            return
+        }
+        let isMerge = store.categories.contains(new)
+        store.renameCategory(old, to: new)
+        taskStore.renameTag(old, to: new)
+        // Deleted definitions follow the rename like active
+        // ones; frozen versions keep the old name snapshot.
+        if taskStore.deletedDefinitions.contains(where: { $0.tag == old }) {
+            for index in taskStore.deletedDefinitions.indices
+            where taskStore.deletedDefinitions[index].tag == old {
+                taskStore.deletedDefinitions[index].tag = new
+            }
+            taskStore.restoreSnapshot(
+                tagKinds: taskStore.tagKinds,
+                definitions: taskStore.definitions,
+                deletedDefinitions: taskStore.deletedDefinitions,
+                occurrences: taskStore.occurrences,
+                definitionVersions: taskStore.definitionVersions,
+                templates: taskStore.templates)
+        }
+        renameTagDisplayOrder(old, to: new)
+        if selectedTags.contains(old) {
+            selectedTags.remove(old)
+            selectedTags.insert(new)
+        }
+        if initialCategory == old { initialCategory = new }
+        if badgeTarget == old { badgeTarget = new }
+        renameWeekdayTarget(old, to: new)
+        renameBadgeWeekdayTag(old, to: new)
+        notificationStore.renameTag(old, to: new)
+        reconcileTagSelectionWithTagBar()
+        editingCategoryError = nil
+        if isMerge {
+            editingCategory = nil
+        } else {
+            editingCategory = new
+            editingCategoryNameText = new
+        }
+    }
+
+    /// Deletes a tag from the edit sheet and closes it. The
+    /// tag row stays in the database as deleted (past tasks
+    /// keep it); only the site links come off.
+    private func deleteTag(_ category: String) {
+        store.deleteCategory(category)
+        notificationStore.deleteTag(category)
+        selectedTags.remove(category)
+        if initialCategory == category { initialCategory = "すべて" }
+        if badgeTarget == category { badgeTarget = "すべて" }
+        removeBadgeWeekdayTag(category)
+        if editingCategory == category { editingCategory = nil }
     }
 
     private var siteSettingsItems: [LinkItem] {
@@ -6576,12 +7161,10 @@ struct ContentView: View {
                 Spacer()
                 Menu {
                     Picker("並び替え", selection: $siteSettingsSortRaw) {
-                        Text("名前順").tag("name")
-                        Text("追加した順").tag("added")
-                        Text("更新が古い順").tag("oldestChecked")
-                        Text("更新が新しい順").tag("newestChecked")
-                        Text("タグ順").tag("tag")
-                        Text("ピン留めが先").tag("pinned")
+                        ForEach(AppSettings.choices(.siteSettingsSort),
+                                id: \.value) { choice in
+                            Text(choice.label).tag(choice.value)
+                        }
                     }
                     .tint(.primary)
                 } label: {
@@ -6693,7 +7276,7 @@ struct ContentView: View {
             }
         }
     } message: {
-        Text("次の設定が初期値に戻ります。表示・動作（表示モード、最初に表示するタグ、更新確認のタイミング、並び替え、起動時の表示、ページ拡大率、バッジ対象と対象の日、通常の日／休みの日期間、スワイプ操作、済みの表示、自動更新・保存、未来タスクの作成予定表示、サイト設定の並び替えと絞り込み）、キャラクター・テーマ色・テーマ選択と特別背景・背景画像（写真も削除されます）・アプリアイコン、ウィジェット／Live Activity／Dynamic Island（背景写真も削除されます）、Apple Watch、ポモドーロ、ヘルスケア、天気タスク、未完了通知ルール、日替わり処理で昨日分の通知を消す設定、リマインダー、署名通知とバックアップ通知、自動バックアップ（保存先・世代・曜日、Cookieを含めるかどうか、バックアップ後に自動お掃除）と同期コピー先、タイムアウト、タグ色・タグバー非表示・タグ表示順、日の区切り、小説ドメイン設定を含む小説モード設定、タスク追加許可、共有シートの確認画面、Face IDロック。\n消えないもの: 登録サイト、タスク、済み記録・スタンプ、ポイント・解放、各サイトの記録（保存ページや小説の続き位置も消えません）。")
+        Text("次の設定が初期値に戻ります。表示・動作（表示形式、最初に表示するタグ、取得条件、並び替え、起動時、サイトの文字サイズ、標準のバッジ対象と対象の日、通常の日／休みの日期間、スワイプ左右を入れ替え、済み・やらないの表示、自動更新・保存、繰り返しの作成予定を表示、サイト設定の並び替えと絞り込み）、キャラクター・テーマ色・テーマ選択と特別背景・背景画像（写真も削除されます）・アプリアイコン、ウィジェット／Live Activity／Dynamic Island（背景写真も削除されます）、Apple Watch、ポモドーロ、ヘルスケア、天気タスク、未完了通知ルール、日替わり処理で昨日分の通知を消す設定、リマインダー、署名通知とバックアップ通知、自動バックアップ（保存先・世代・曜日、保存ページを含める頻度・回数、Cookieを含めるかどうか、バックアップ後に自動お掃除）と同期コピー先、タイムアウト、タグ色・タグバー非表示・タグ表示順、日替わり時刻、小説ドメイン設定を含む小説モード設定、タスク追加許可、共有シート追加の確認画面、Face IDロック。\n消えないもの: 登録サイト、タスク、済み記録・スタンプ、ポイント・解放、各サイトの記録（保存ページや小説の続き位置も消えません）。")
     }
     .onAppear {
         lastDiagnosticText = PageDiagnostic.text
@@ -6820,6 +7403,13 @@ struct ContentView: View {
         .sheet(isPresented: presentedBinding($showingChangelog, fromSettings: true)) { ChangelogView().preferredColorScheme(appearanceColorScheme) }
         .sheet(isPresented: presentedBinding($showingArchive, fromSettings: true)) { archiveSheetView }
         .sheet(isPresented: presentedBinding($showingBulkTags, fromSettings: true)) { bulkTagsSheetView }
+        .sheet(isPresented: Binding(
+            get: { editingCategory != nil && showingSettings },
+            set: { if !$0 { editingCategory = nil } })) {
+            if let category = editingCategory {
+                tagEditSheetView(category)
+            }
+        }
         .sheet(item: presentedItemBinding($pendingBackup, fromSettings: true)) { backup in importBackupSheetView(backup) }
         .sheet(item: presentedItemBinding($pendingTaskImport, fromSettings: true)) { preview in taskImportSheetView(preview) }
         .sheet(item: Binding<NovelDomainSheetItem?>(
@@ -6834,7 +7424,7 @@ struct ContentView: View {
                         == item.domain.lowercased()
                 })
         }
-        .fileImporter(isPresented: presentedBinding($showingImporter, fromSettings: true), allowedContentTypes: [.json]) { result in
+        .fileImporter(isPresented: presentedBinding($showingImporter, fromSettings: true), allowedContentTypes: [.json, .zip]) { result in
             importFile(result)
         }
         .alert("タグを追加", isPresented: presentedBinding($showingAddCategory, fromSettings: true)) {
@@ -6845,69 +7435,6 @@ struct ContentView: View {
             }
             Button("キャンセル", role: .cancel) { newCategory = "" }
             Button("追加") { addCategoryFromAlert() }
-        }
-        .alert("タグ名を変更", isPresented: Binding(get: { renamingCategory != nil }, set: { if !$0 { renamingCategory = nil } })) {
-            TextField("タグ名", text: $renameCategoryText)
-            Button("キャンセル", role: .cancel) { renamingCategory = nil }
-            Button("変更") {
-                if let old = renamingCategory {
-                    let new = renameCategoryText.trimmingCharacters(in: .whitespacesAndNewlines)
-                    if store.categories.contains(new), taskStore.kind(for: old) != taskStore.kind(for: new) {
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { message = "通常タグとタスクタグは統合できません。" }
-                        renamingCategory = nil
-                        return
-                    }
-                    store.renameCategory(old, to: new)
-                    if !new.isEmpty && new != "すべて" && new != "なし" {
-                        taskStore.renameTag(old, to: new)
-                        // Deleted definitions follow the rename
-                        // like active ones; frozen versions keep
-                        // the old name snapshot on purpose.
-                        if taskStore.deletedDefinitions.contains(
-                            where: { $0.tag == old }) {
-                            for index in taskStore.deletedDefinitions.indices
-                            where taskStore.deletedDefinitions[index].tag == old {
-                                taskStore.deletedDefinitions[index].tag = new
-                            }
-                            taskStore.restoreSnapshot(
-                                tagKinds: taskStore.tagKinds,
-                                definitions: taskStore.definitions,
-                                deletedDefinitions:
-                                    taskStore.deletedDefinitions,
-                                occurrences: taskStore.occurrences,
-                                definitionVersions:
-                                    taskStore.definitionVersions,
-                                templates: taskStore.templates)
-                        }
-                    }
-                    if !new.isEmpty && new != "すべて" && new != "なし" { renameTagDisplayOrder(old, to: new) }
-                    if selectedTags.contains(old) { selectedTags.remove(old); if !new.isEmpty && new != "すべて" && new != "なし" { selectedTags.insert(new) } }
-                    if initialCategory == old && !new.isEmpty && new != "すべて" && new != "なし" { initialCategory = new }
-                    if badgeTarget == old && !new.isEmpty && new != "すべて" && new != "なし" { badgeTarget = new }
-                    if !new.isEmpty && new != "すべて" && new != "なし" { renameWeekdayTarget(old, to: new); renameBadgeWeekdayTag(old, to: new); notificationStore.renameTag(old, to: new) }
-                    reconcileTagSelectionWithTagBar()
-                }
-                renamingCategory = nil
-            }
-        } message: { Text("既にあるタグ名にすると統合されます。") }
-        .alert("種類を変更", isPresented: Binding(get: { pendingTagKindChange != nil }, set: { if !$0 { pendingTagKindChange = nil } })) {
-            Button("キャンセル", role: .cancel) { pendingTagKindChange = nil }
-            Button("変更する") {
-                if let category = pendingTagKindChange {
-                    taskStore.setKind(taskStore.isTaskTag(category) ? .normal : .task, for: category)
-                    stripTaskTagsFromSites()
-                    refreshNotifications()
-                }
-                pendingTagKindChange = nil
-            }
-        } message: {
-            if let category = pendingTagKindChange {
-                let siteCount = store.items.filter { $0.tagNames.contains(category) }.count
-                let taskCount = taskStore.definitions.filter { $0.tag == category }.count
-                Text(taskStore.isTaskTag(category)
-                     ? "「\(category)」を通常タグにします。登録済みのサイト\(siteCount)件とタスク\(taskCount)件は消えず、そのまま残ります。これから追加するカードの種類が変わります。"
-                     : "「\(category)」をタスクタグにします。サイト\(siteCount)件からはこのタグだけ外れます（他のタグは残ります）。タスク\(taskCount)件はそのまま残ります。これから追加するカードの種類が変わります。")
-            }
         }
         .alert("アクセスしますか？", isPresented: presentedBinding($showingCheckAllAccessPrompt, fromSettings: true)) {
             Button("やめる", role: .cancel) {}
@@ -6962,15 +7489,17 @@ struct ContentView: View {
                     .frame(height: !showsCharacterBackground ? 72 : (characterDisplayModeRaw == "small" ? 112 : 168))
                     .listRowInsets(EdgeInsets(top: 8, leading: 12, bottom: 8, trailing: 12))
                     Picker("背景での表示", selection: characterDisplayBinding) {
-                        Text("大きく表示").tag("large")
-                        Text("小さく表示").tag("small")
-                        Text("表示しない").tag("hidden")
+                        ForEach(AppSettings.choices(.characterDisplayMode),
+                                id: \.value) { choice in
+                            Text(choice.label).tag(choice.value)
+                        }
                     }
                     .pickerStyle(.segmented)
                     Picker("部屋の背景", selection: roomBackgroundBinding) {
-                        Text("しっかり").tag("strong")
-                        Text("うすく").tag("light")
-                        Text("なし").tag("none")
+                        ForEach(AppSettings.choices(.roomBackgroundMode),
+                                id: \.value) { choice in
+                            Text(choice.label).tag(choice.value)
+                        }
                     }
                     .pickerStyle(.segmented)
                 }
@@ -7244,15 +7773,11 @@ struct ContentView: View {
     }
 
     private func decodeUnlockIDs(_ raw: String) -> [String] {
-        guard let data = raw.data(using: .utf8),
-              let decoded = try? JSONDecoder().decode([String].self, from: data) else { return [] }
-        return decoded
+        StoredJSON.decodeStringEncoded([String].self, from: raw) ?? []
     }
 
     private func encodeUnlockIDs(_ ids: [String]) -> String {
-        guard let data = try? JSONEncoder().encode(ids),
-              let text = String(data: data, encoding: .utf8) else { return "[]" }
-        return text
+        StoredJSON.stringEncoded(ids) ?? "[]"
     }
 
     private var unseenUnlockIDs: [String] {
@@ -7688,12 +8213,10 @@ struct ContentView: View {
             .accessibilityLabel("繰り返しタスク一覧")
             Menu {
                 Picker("並び替え", selection: $sortModeRaw) {
-                    Text("手動順").tag("manual")
-                    Text("最近開いた順").tag("recent")
-                    Text("更新が古い順").tag("oldestChecked")
-                    Text("名前順").tag("name")
-                    Text("追加日順").tag("added")
-                    Text("直近順").tag("near")
+                    ForEach(AppSettings.choices(.sortMode),
+                            id: \.value) { choice in
+                        Text(choice.label).tag(choice.value)
+                    }
                 }
                 .tint(.primary)
             } label: {
@@ -8710,78 +9233,78 @@ struct ContentView: View {
         defer { CoreDatabase.endRestoreTransaction() }
         pendingUndo = nil
         undoToken = UUID()
-        displayModeRaw = DisplayMode.list.rawValue
-        initialCategory = "すべて"
-        globalCheckTimingRaw = CheckTiming.always.rawValue
-        sortModeRaw = "near"
-        startupModeRaw = "restore"
-        globalPageZoom = 1.0
-        badgeTarget = "すべて"
-        badgeTargetsByWeekdayRaw = "{}"
-        badgeWeekdaysByTagRaw = ""
-        badgeDaySelectionsByTagRaw = ""
+        displayModeRaw = AppSettings.resetString(.displayMode)
+        initialCategory = AppSettings.resetString(.initialCategory)
+        globalCheckTimingRaw = AppSettings.resetString(.checkTiming)
+        sortModeRaw = AppSettings.resetString(.sortMode)
+        startupModeRaw = AppSettings.resetString(.startupMode)
+        globalPageZoom = AppSettings.resetDouble(.globalPageZoom)
+        badgeTarget = AppSettings.resetString(.badgeTarget)
+        badgeTargetsByWeekdayRaw = AppSettings.resetString(.badgeTargetsByWeekday)
+        badgeWeekdaysByTagRaw = AppSettings.resetString(.badgeWeekdaysByTag)
+        badgeDaySelectionsByTagRaw = AppSettings.resetString(.badgeDaySelectionsByTag)
         dayPeriods = []
         DayPeriodStore.save(dayPeriods)
-        badgeCountModeRaw = "unopened"
-        siteSettingsSortRaw = "name"
+        badgeCountModeRaw = AppSettings.resetString(.badgeCountMode)
+        siteSettingsSortRaw = AppSettings.resetString(.siteSettingsSort)
         siteTimingFilterRaw = "all"
-        swipeSwapped = false
-        linkTaskAddAllowed = false
-        linkTaskAddConfirmation = true
-        shortcutTaskAddAllowed = false
-        shortcutTaskAddConfirmation = true
-        shareSiteConfirmation = false
-        appLockEnabled = false
-        appLockDelayMinutes = 0
-        appLockWidgetDisplayRaw = AppLockWidgetDisplay.show.rawValue
-        appLockNotificationDisplayRaw = AppLockNotificationDisplay.show.rawValue
-        appLockWatchHideTitles = false
-        moveDoneToBottom = true
-        hideDoneToday = false
-        doneDisplayModeRaw = ""
-        wifiPrefetch = true
-        futureRepeatPreviewEnabled = false
+        swipeSwapped = AppSettings.resetBool(.swipeSwapped)
+        linkTaskAddAllowed = AppSettings.resetBool(.linkTaskAddAllowed)
+        linkTaskAddConfirmation = AppSettings.resetBool(.linkTaskAddConfirmation)
+        shortcutTaskAddAllowed = AppSettings.resetBool(.shortcutTaskAddAllowed)
+        shortcutTaskAddConfirmation = AppSettings.resetBool(.shortcutTaskAddConfirmation)
+        shareSiteConfirmation = AppSettings.resetBool(.shareSiteConfirmation)
+        appLockEnabled = AppSettings.resetBool(.appLockEnabled)
+        appLockDelayMinutes = AppSettings.resetInt(.appLockDelayMinutes)
+        appLockWidgetDisplayRaw = AppSettings.resetString(.appLockWidgetDisplay)
+        appLockNotificationDisplayRaw = AppSettings.resetString(.appLockNotificationDisplay)
+        appLockWatchHideTitles = AppSettings.resetBool(.appLockWatchHideTitles)
+        moveDoneToBottom = AppSettings.resetBool(.moveDoneToBottom)
+        hideDoneToday = AppSettings.resetBool(.hideDoneToday)
+        doneDisplayModeRaw = AppSettings.resetString(.doneDisplayMode)
+        wifiPrefetch = AppSettings.resetBool(.wifiPrefetch)
+        futureRepeatPreviewEnabled = AppSettings.resetBool(.futureRepeatPreviewEnabled)
         futureRepeatPreviewDays =
-            FutureRepeatPreviewSettings.defaultDays
-        bearName = "くま"
-        themeColorRaw = "teal"
-        bearAccessory = "season"
-        bearScarfColorRaw = "theme"
-        fontStyleRaw = "standard"
-        fontSizeModeRaw = "app"
-        listFontSizeRaw = "standard"
-        characterRaw = "bear"
-        characterNamesRaw = "{}"
-        characterDisplayModeRaw = "large"
-        roomBackgroundModeRaw = "strong"
-        appearanceModeRaw = "system"
-        showPhrase = true
-        showDoneProgress = true
-        showProgressBar = true
-        showTodayDecorations = true
-        showDonePraise = true
-        listOverdueColorRaw = RemainingOverdueColor.lightRed.rawValue
-        customBackgroundEnabled = false
-        customBackgroundModeRaw = "fill"
-        customBackgroundScale = 1.0
-        customBackgroundOffsetX = 0.0
-        customBackgroundOffsetY = 0.0
+            AppSettings.resetInt(.futureRepeatPreviewDays)
+        bearName = AppSettings.resetString(.bearName)
+        themeColorRaw = AppSettings.resetString(.themeColor)
+        bearAccessory = AppSettings.resetString(.bearAccessory)
+        bearScarfColorRaw = AppSettings.resetString(.bearScarfColor)
+        fontStyleRaw = AppSettings.resetString(.fontStyle)
+        fontSizeModeRaw = AppSettings.resetString(.fontSizeMode)
+        listFontSizeRaw = AppSettings.resetString(.listFontSize)
+        characterRaw = AppSettings.resetString(.character)
+        characterNamesRaw = AppSettings.resetString(.characterNames)
+        characterDisplayModeRaw = AppSettings.resetString(.characterDisplayMode)
+        roomBackgroundModeRaw = AppSettings.resetString(.roomBackgroundMode)
+        appearanceModeRaw = AppSettings.resetString(.appearanceMode)
+        showPhrase = AppSettings.resetBool(.showPhrase)
+        showDoneProgress = AppSettings.resetBool(.showDoneProgress)
+        showProgressBar = AppSettings.resetBool(.showProgressBar)
+        showTodayDecorations = AppSettings.resetBool(.showTodayDecorations)
+        showDonePraise = AppSettings.resetBool(.showDonePraise)
+        listOverdueColorRaw = AppSettings.resetString(.listOverdueColor)
+        customBackgroundEnabled = AppSettings.resetBool(.customBackgroundEnabled)
+        customBackgroundModeRaw = AppSettings.resetString(.customBackgroundMode)
+        customBackgroundScale = AppSettings.resetDouble(.customBackgroundScale)
+        customBackgroundOffsetX = AppSettings.resetDouble(.customBackgroundOffsetX)
+        customBackgroundOffsetY = AppSettings.resetDouble(.customBackgroundOffsetY)
         // The background photo itself goes too, so turning the
         // setting back on cannot bring the old photo back.
         CustomBackgroundStore.remove()
         customBackgroundVersion += 1
         store.resetDisplayOrder()
-        hideEmptyTags = true
-        watchScopeRaw = "all"
-        watchIncludeOptional = true
-        widgetTag = "すべて"
-        widgetScopeRaw = "all"
-        widgetIncludeOptional = true
-        widgetBackgroundRaw = "seasonal"
-        widgetShowCharacter = true
-        widgetShowRowBackground = true
-        widgetHomeActionModeRaw = "immediate"
-        widgetLockActionModeRaw = "displayOnly"
+        hideEmptyTags = AppSettings.resetBool(.hideEmptyTags)
+        watchScopeRaw = AppSettings.resetString(.watchScope)
+        watchIncludeOptional = AppSettings.resetBool(.watchIncludeOptional)
+        widgetTag = AppSettings.resetString(.widgetTag)
+        widgetScopeRaw = AppSettings.resetString(.widgetScope)
+        widgetIncludeOptional = AppSettings.resetBool(.widgetIncludeOptional)
+        widgetBackgroundRaw = AppSettings.resetString(.widgetBackground)
+        widgetShowCharacter = AppSettings.resetBool(.widgetShowCharacter)
+        widgetShowRowBackground = AppSettings.resetBool(.widgetShowRowBackground)
+        widgetHomeActionModeRaw = AppSettings.resetString(.widgetHomeActionMode)
+        widgetLockActionModeRaw = AppSettings.resetString(.widgetLockActionMode)
         // Widget / Live Activity photos go too, placement and
         // image alike (the App Group copy is cleared by the
         // snapshot publish below).
@@ -8809,7 +9332,8 @@ struct ContentView: View {
             store.hiddenFromTagBarTags = []
         }
         novelStore.updateSettings { $0 = NovelSettings() }
-        taskStore.setDayBoundaryMinutes(0)
+        taskStore.setDayBoundaryMinutes(
+            AppSettings.resetInt(.dayBoundaryMinutes))
         refreshAppLockSurfaces()
         publishWidgetSnapshot()
         publishWatchSnapshot()
@@ -9185,8 +9709,11 @@ struct ContentView: View {
                !deletedTags.isEmpty {
                 preview.linkText! += "・削除済みタグ \(deletedTags.count)件"
             }
+            if let manifest = backup.savedPagesManifest {
+                preview.linkText! += "・保存ページ \(manifest.pages.count)件"
+            }
         } else if backup.settings != nil {
-            preview.linkText = "タグ \(backup.settings?.categories.count ?? 0)件（リンクは含まれていません）"
+            preview.linkText = "タグ \(backup.settings?.categories?.count ?? 0)件（リンクは含まれていません）"
         }
         if let tasks = backup.settings?.tasks {
             preview.taskText = "タスク \(tasks.definitions.count)件・回 \(tasks.occurrences.count)件・テンプレート \(tasks.templates?.count ?? 0)件・追加後 \(taskStore.definitions.count + tasks.definitions.count)件／置換後 \(tasks.definitions.count)件"
@@ -9209,13 +9736,14 @@ struct ContentView: View {
                     return a == b
                 }
             }.count
-            let reminderDuplicates = settings.reminders.filter {
+            let reminders = settings.reminders ?? []
+            let reminderDuplicates = reminders.filter {
                 exactReminderDuplicate($0, backupLinks: backup.links)
             }.count
-            if settings.notifications == nil {
-                preview.notificationText = "リマインダー \(settings.reminders.count)件（重複 \(reminderDuplicates)件）・未完了通知は含まれていません"
+            if settings.notifications?.rules == nil {
+                preview.notificationText = "リマインダー \(reminders.count)件（重複 \(reminderDuplicates)件）・未完了通知ルールは含まれていません"
             } else {
-                preview.notificationText = "未完了通知 \(rules.count)件（重複 \(ruleDuplicates)件）・リマインダー \(settings.reminders.count)件（重複 \(reminderDuplicates)件）・置換後 未完了通知 \(rules.count)件／リマインダー \(settings.reminders.count)件"
+                preview.notificationText = "未完了通知 \(rules.count)件（重複 \(ruleDuplicates)件）・リマインダー \(reminders.count)件（重複 \(reminderDuplicates)件）・置換後 未完了通知 \(rules.count)件／リマインダー \(reminders.count)件"
             }
             let progress = settings.novelProgress ?? [:]
             let episodes = settings.novelEpisodeLists ?? [:]
@@ -9230,7 +9758,9 @@ struct ContentView: View {
                 preview.appearanceText = "見た目・キャラクター・背景画像・アイコン・動作設定を含みます"
             }
         }
-        if let records = backup.dayRecords {
+        if backup.dayRecords != nil || backup.doneHistory != nil
+            || backup.siteStorage != nil || backup.cookies != nil {
+            let records = backup.dayRecords ?? [:]
             let conflicts = records.keys.filter { dayRecords[$0] != nil }.count
             let noteCount = records.values.filter(\.hasDailyNote).count
             let photoCount = backup.dailyNotePhotoDataByDayKey?.count ?? 0
@@ -9249,31 +9779,41 @@ struct ContentView: View {
     /// there. Points / widget defaults / surface photos are
     /// reset by their own helpers below.
     private func resetAppearanceSettingsForImport() {
-        bearName = "くま"
-        themeColorRaw = "teal"
-        bearAccessory = "season"
-        bearScarfColorRaw = "theme"
-        fontStyleRaw = "standard"
-        fontSizeModeRaw = "app"
-        listFontSizeRaw = "standard"
-        characterRaw = "bear"
-        characterNamesRaw = "{}"
-        characterDisplayModeRaw = "large"
-        roomBackgroundModeRaw = "strong"
-        appearanceModeRaw = "system"
-        showPhrase = true
-        showDoneProgress = true
-        showProgressBar = true
-        showTodayDecorations = true
-        showDonePraise = true
-        listOverdueColorRaw = RemainingOverdueColor.lightRed.rawValue
-        seenUnlockIDsRaw = ""
-        unseenUnlockIDsRaw = ""
-        customBackgroundEnabled = false
-        customBackgroundModeRaw = "fill"
-        customBackgroundScale = 1.0
-        customBackgroundOffsetX = 0.0
-        customBackgroundOffsetY = 0.0
+        bearName = AppSettings.resetString(.bearName)
+        themeColorRaw = AppSettings.resetString(.themeColor)
+        bearAccessory = AppSettings.resetString(.bearAccessory)
+        bearScarfColorRaw = AppSettings.resetString(.bearScarfColor)
+        fontStyleRaw = AppSettings.resetString(.fontStyle)
+        fontSizeModeRaw = AppSettings.resetString(.fontSizeMode)
+        listFontSizeRaw = AppSettings.resetString(.listFontSize)
+        characterRaw = AppSettings.resetString(.character)
+        characterNamesRaw = AppSettings.resetString(.characterNames)
+        characterDisplayModeRaw = AppSettings.resetString(
+            .characterDisplayMode)
+        roomBackgroundModeRaw = AppSettings.resetString(
+            .roomBackgroundMode)
+        appearanceModeRaw = AppSettings.resetString(.appearanceMode)
+        showPhrase = AppSettings.resetBool(.showPhrase)
+        showDoneProgress = AppSettings.resetBool(.showDoneProgress)
+        showProgressBar = AppSettings.resetBool(.showProgressBar)
+        showTodayDecorations = AppSettings.resetBool(
+            .showTodayDecorations)
+        showDonePraise = AppSettings.resetBool(.showDonePraise)
+        listOverdueColorRaw = AppSettings.resetString(
+            .listOverdueColor)
+        seenUnlockIDsRaw = AppSettings.defaultString(.seenUnlockIDs)
+        unseenUnlockIDsRaw = AppSettings.defaultString(
+            .unseenUnlockIDs)
+        customBackgroundEnabled = AppSettings.resetBool(
+            .customBackgroundEnabled)
+        customBackgroundModeRaw = AppSettings.resetString(
+            .customBackgroundMode)
+        customBackgroundScale = AppSettings.resetDouble(
+            .customBackgroundScale)
+        customBackgroundOffsetX = AppSettings.resetDouble(
+            .customBackgroundOffsetX)
+        customBackgroundOffsetY = AppSettings.resetDouble(
+            .customBackgroundOffsetY)
         CustomBackgroundStore.remove()
         customBackgroundVersion += 1
         if UIApplication.shared.supportsAlternateIcons,
@@ -9306,7 +9846,8 @@ struct ContentView: View {
         widgetIncludeOptional = defaults.includeOptional
         widgetBackgroundRaw = defaults.background
         widgetShowCharacter = defaults.showCharacter
-        widgetShowRowBackground = defaults.showRowBackground ?? true
+        widgetShowRowBackground = defaults.showRowBackground
+            ?? AppSettings.defaultBool(.widgetShowRowBackground)
         widgetHomeActionModeRaw = defaults.homeActionMode
         widgetLockActionModeRaw = defaults.lockActionMode
     }
@@ -9326,7 +9867,61 @@ struct ContentView: View {
     }
 
     private func finishImport(_ backup: PendingBackup, options: ImportOptions) {
+        // Saved pages follow the links choice: 置換 swaps
+        // the held pages for the backup's, 追加 adds only
+        // pages the destination site does not have yet, and
+        // 読み込まない leaves them alone. They are extracted
+        // and verified (catalogue, sizes, CRCs) before
+        // anything is changed, so a broken ZIP abandons the
+        // whole restore with current data untouched. A
+        // backup without saved pages (JSON, or a ZIP whose
+        // catalogue says none) never touches them.
+        var stagedSavedPages: [(
+            page: SavedPageBackupManifest.Page, url: URL)]?
+        var savedPagesStagingDirectory: URL?
+        defer {
+            if let savedPagesStagingDirectory {
+                try? FileManager.default.removeItem(
+                    at: savedPagesStagingDirectory)
+            }
+            if let url = backup.savedPagesArchiveURL {
+                try? FileManager.default.removeItem(at: url)
+            }
+        }
+        if let manifest = backup.savedPagesManifest,
+           backup.links != nil, options.links != .skip {
+            guard let archiveURL = backup.savedPagesArchiveURL
+            else {
+                message = "リストアできませんでした。バックアップのZIP／JSONファイルを選んでください。"
+                return
+            }
+            let staging = FileManager.default.temporaryDirectory
+                .appendingPathComponent(
+                    "saved-pages-restore-\(UUID().uuidString)",
+                    isDirectory: true)
+            do {
+                let urls = try BackupArchiveFile
+                    .extractSavedPages(
+                        zipURL: archiveURL, manifest: manifest,
+                        to: staging)
+                stagedSavedPages = Array(
+                    zip(manifest.pages, urls))
+                savedPagesStagingDirectory = staging
+            } catch {
+                try? FileManager.default.removeItem(at: staging)
+                message = "リストアできませんでした。バックアップのZIP／JSONファイルを選んでください。"
+                return
+            }
+        }
         let settings = backup.settings
+        // Notices shown with the completion message (a
+        // restored backup folder that could not be opened).
+        var restoreNotices: [String] = []
+        // Weather / health states the backup carries as on:
+        // checked once after the restore, without asking
+        // for any permission.
+        var checkWeatherAfterRestore = false
+        var checkHealthAfterRestore = false
         // The user confirmed this restore, so it replaces
         // centre data even where the startup check had
         // protected an unreadable unit, and the whole centre
@@ -9347,6 +9942,11 @@ struct ContentView: View {
             options.links == .skip
             ? []
             : Set((settings?.deletedTags ?? []).map(\.name))
+        // Tags that already exist before this restore: adding
+        // never overwrites their target days or on/off switch,
+        // including a tag with no entry of its own (off, or
+        // counting through すべて).
+        let existingTagNames = Set(store.categories + ["すべて", "なし"])
         loadDayRecords()
         // Imported done items are not new completions: no praise.
         previousDoneIDs = nil
@@ -9380,25 +9980,43 @@ struct ContentView: View {
                 if options.links == .replace {
                     var seenURLs = Set<String>()
                     let uniqueLinks = links.filter { seenURLs.insert($0.urlString).inserted }
+                    // Saved pages follow the same-URL site
+                    // across the replace, even when its ID
+                    // changes.
+                    let previousIDByURL = Dictionary(
+                        store.items.map { ($0.urlString, $0.id) },
+                        uniquingKeysWith: { first, _ in first })
                     store.importItems(uniqueLinks, merge: false)
+                    if backup.savedPagesManifest == nil {
+                        for item in uniqueLinks {
+                            if let previousID = previousIDByURL[item.urlString],
+                               previousID != item.id {
+                                PageArchiveStore.transferSavedPages(
+                                    from: previousID, to: item.id)
+                            }
+                        }
+                    }
                 } else {
                     store.importItems(links, merge: true)
                 }
             }
             if let settings {
                 if options.links == .replace {
-                    // Not written in the file means the initial
-                    // value, not this device's current one. The
-                    // link / task tags added below still join
-                    // the initial categories.
-                    store.categories = settings.categories.isEmpty
-                        ? ["勉強", "ゲーム", "ナレッジ"]
-                        : settings.categories
+                    // Tags not written in the file keep the
+                    // current ones; a written list (empty
+                    // included) replaces them as written. The
+                    // link / task tags added below still join.
+                    if let categories = settings.categories {
+                        store.categories = categories
+                    }
                     store.tagColors = settings.tagColors ?? [:]
                     store.hiddenFromTagBarTags = Set((settings.hiddenFromTagBarTags ?? [])
                         .filter { store.categories.contains($0) })
-                    // Missing in an older backup means off.
-                    hideEmptyTags = settings.hideEmptyTags ?? false
+                    // A single setting: missing keeps the
+                    // current value, a written value applies.
+                    if let hideEmpty = settings.hideEmptyTags {
+                        hideEmptyTags = hideEmpty
+                    }
                     if let order = settings.tagDisplayOrder {
                         saveTagDisplayOrder(order)
                     } else {
@@ -9425,7 +10043,7 @@ struct ContentView: View {
                         }
                     }
                 } else {
-                    settings.categories.forEach { store.addCategory($0) }
+                    settings.categories?.forEach { store.addCategory($0) }
                     if let colors = settings.tagColors {
                         for (tag, color) in colors where store.tagColors[tag] == nil {
                             store.tagColors[tag] = color
@@ -9435,29 +10053,40 @@ struct ContentView: View {
                         store.hiddenFromTagBarTags.formUnion(
                             hidden.filter { store.categories.contains($0) })
                     }
-                    // Adding only turns this on; an imported off
-                    // or a missing value never turns it off.
-                    if settings.hideEmptyTags == true {
-                        hideEmptyTags = true
-                    }
+                    // 対象がないタグを隠す is a single
+                    // setting: adding never changes it.
                     if let order = settings.tagDisplayOrder {
                         var merged = tagDisplayOrder
                         for tag in order where !merged.contains(tag) { merged.append(tag) }
                         saveTagDisplayOrder(merged)
                     }
-                    if let weekdays = settings.badgeWeekdaysByTag {
+                    if let selections = settings.badgeDaySelectionsByTag {
+                        var merged = badgeDaySelectionsByTag
+                        for (tag, selection) in selections
+                        where merged[tag] == nil
+                            && !existingTagNames.contains(tag) {
+                            merged[tag] = selection
+                        }
+                        // A new tag carried only in the legacy
+                        // weekday form still joins with that
+                        // meaning (no weekdays reads as off).
+                        if let weekdays = settings.badgeWeekdaysByTag {
+                            for (tag, days) in weekdays
+                            where merged[tag] == nil
+                                && !existingTagNames.contains(tag) {
+                                merged[tag] = DaySelection(
+                                    legacyWeekdays: Set(days))
+                            }
+                        }
+                        badgeDaySelectionsByTag = merged
+                    } else if let weekdays = settings.badgeWeekdaysByTag {
                         var merged = badgeWeekdaysByTag
-                        for (tag, days) in weekdays where merged[tag] == nil {
+                        for (tag, days) in weekdays
+                        where merged[tag] == nil
+                            && !existingTagNames.contains(tag) {
                             merged[tag] = Set(days)
                         }
                         badgeWeekdaysByTag = merged
-                    }
-                    if let selections = settings.badgeDaySelectionsByTag {
-                        var merged = badgeDaySelectionsByTag
-                        for (tag, selection) in selections where merged[tag] == nil {
-                            merged[tag] = selection
-                        }
-                        badgeDaySelectionsByTag = merged
                     }
                     if let importedPeriods = settings.dayPeriodOverrides {
                         for period in importedPeriods
@@ -9474,12 +10103,9 @@ struct ContentView: View {
                         }
                     }
                 }
-            } else if options.links == .replace {
-                // No settings in the file: replacing links also
-                // returns this tag setting to off, like an older
-                // backup without the field.
-                hideEmptyTags = false
             }
+            // No settings in the file: single settings such as
+            // 対象がないタグを隠す keep their current values.
             // Ensure every imported link tag exists as a category.
             store.items.flatMap(\.tagNames).forEach { store.addCategory($0) }
             // Deletion-pending sites from the backup go back
@@ -9575,91 +10201,95 @@ struct ContentView: View {
                 .forEach { store.addCategory($0.tag) }
         }
 
-        // Notifications: remaining rules, reminders and signing notice.
+        // Notifications: remaining rules, reminders and
+        // signing notice. Single settings (master switch,
+        // snooze, day-rollover cleanup, signing notice,
+        // manual expiry, shortcut name, backup reminder)
+        // change only on a replace, and only when the file
+        // actually carries them; adding only adds rules and
+        // reminders that are not here yet.
         if options.notifications != .skip, let settings {
-            if options.notifications == .replace {
-                if let notifications = settings.notifications {
-                    notificationStore.replaceSettingsFromBackup(RemainingNotificationSettings(
-                        masterEnabled: notifications.masterEnabled,
-                        snoozeMinutes: notifications.snoozeMinutes,
-                        rules: notifications.rules,
-                        stoppedChains: [:],
-                        stoppedRuleIDs: [],
-                        didRequestFirstLaunchPermission: false,
-                        chainStates: nil,
-                        clearYesterdayDeliveredNotifications:
-                            notifications
-                                .clearYesterdayDeliveredNotifications
-                                ?? false
-                    ))
-                    reminderStore.manualExpiry = notifications.signingManualExpiry
-                } else {
-                    // No 未完了通知 settings in the file: the
-                    // initial state (not a settings reset, so an
-                    // existing install does not gain default
-                    // rules), and no manual signing expiry.
-                    notificationStore.applyInitialSettings()
-                    reminderStore.manualExpiry = nil
-                }
-                reminderStore.items = settings.reminders.map { item in
-                    var copy = item
-                    if let linkID = item.linkID,
-                       let mapped = linkIDMap[linkID.uuidString],
+            func mappedReminder(_ item: ReminderItem) -> ReminderItem {
+                var copy = item
+                if let linkID = item.linkID {
+                    if let mapped = linkIDMap[linkID.uuidString],
                        let uuid = UUID(uuidString: mapped) {
                         copy.linkID = uuid
+                    } else if !store.items.contains(
+                        where: { $0.id == linkID }) {
+                        copy.linkID = nil
                     }
-                    return copy
                 }
-                reminderStore.signingEnabled = settings.signingEnabled
-                reminderStore.signingHour = settings.signingHour
-                reminderStore.signingMinute = settings.signingMinute
-                reminderStore.shortcutName = settings.shortcutName
-                // Missing in an older backup means off.
-                reminderStore.applyBackupReminder(
-                    enabled: settings.notifications?.backupEnabled ?? false,
-                    days: settings.notifications?.backupDays ?? 30,
-                    hour: settings.notifications?.backupHour ?? 20,
-                    minute: settings.notifications?.backupMinute ?? 0)
-            } else {
+                return copy
+            }
+            if options.notifications == .replace {
                 if let notifications = settings.notifications {
-                    notificationStore.appendImportedRules(notifications.rules)
-                    notificationStore.setSnoozeMinutes(notifications.snoozeMinutes)
-                    if notifications.masterEnabled && !notificationStore.masterEnabled {
-                        notificationStore.setMasterEnabled(true)
+                    notificationStore.replaceSettingsFromBackup(
+                        RemainingNotificationSettings(
+                            masterEnabled:
+                                notifications.masterEnabled,
+                            snoozeMinutes:
+                                notifications.snoozeMinutes
+                                ?? notificationStore.snoozeMinutes,
+                            rules: notifications.rules
+                                ?? notificationStore.rules,
+                            stoppedChains: [:],
+                            stoppedRuleIDs: [],
+                            didRequestFirstLaunchPermission: false,
+                            chainStates: nil,
+                            clearYesterdayDeliveredNotifications:
+                                notifications
+                                    .clearYesterdayDeliveredNotifications
+                                ?? notificationStore
+                                    .clearsYesterdayDeliveredNotifications
+                        ))
+                    if notifications.signingManualExpiryPresent {
+                        reminderStore.manualExpiry =
+                            notifications.signingManualExpiry
                     }
-                    if notifications
-                        .clearYesterdayDeliveredNotifications == true {
-                        notificationStore
-                            .setClearsYesterdayDeliveredNotifications(true)
+                    if notifications.backupEnabled != nil
+                        || notifications.backupDays != nil
+                        || notifications.backupHour != nil
+                        || notifications.backupMinute != nil {
+                        reminderStore.applyBackupReminder(
+                            enabled: notifications.backupEnabled
+                                ?? reminderStore.backupEnabled,
+                            days: notifications.backupDays
+                                ?? reminderStore.backupDays,
+                            hour: notifications.backupHour
+                                ?? reminderStore.backupHour,
+                            minute: notifications.backupMinute
+                                ?? reminderStore.backupMinute)
                     }
                 }
-                for item in settings.reminders where !exactReminderDuplicate(item, backupLinks: backup.links) {
-                    var copy = item
+                // No notification settings in the file: the
+                // current single settings and rules stay.
+                if let reminders = settings.reminders {
+                    reminderStore.items = reminders.map(
+                        mappedReminder)
+                }
+                if let value = settings.signingEnabled {
+                    reminderStore.signingEnabled = value
+                }
+                if let value = settings.signingHour {
+                    reminderStore.signingHour = value
+                }
+                if let value = settings.signingMinute {
+                    reminderStore.signingMinute = value
+                }
+                if let value = settings.shortcutName {
+                    reminderStore.shortcutName = value
+                }
+            } else {
+                if let rules = settings.notifications?.rules {
+                    notificationStore.appendImportedRules(rules)
+                }
+                for item in settings.reminders ?? []
+                where !exactReminderDuplicate(
+                    item, backupLinks: backup.links) {
+                    var copy = mappedReminder(item)
                     copy.id = UUID()
-                    if let linkID = item.linkID {
-                        if let mapped = linkIDMap[linkID.uuidString], let uuid = UUID(uuidString: mapped) {
-                            copy.linkID = uuid
-                        } else if !store.items.contains(where: { $0.id == linkID }) {
-                            copy.linkID = nil
-                        }
-                    }
                     reminderStore.items.append(copy)
-                }
-                if settings.signingEnabled {
-                    reminderStore.signingEnabled = true
-                    reminderStore.signingHour = settings.signingHour
-                    reminderStore.signingMinute = settings.signingMinute
-                    reminderStore.shortcutName = settings.shortcutName
-                    if let expiry = settings.notifications?.signingManualExpiry {
-                        reminderStore.manualExpiry = expiry
-                    }
-                }
-                if settings.notifications?.backupEnabled == true {
-                    reminderStore.applyBackupReminder(
-                        enabled: true,
-                        days: settings.notifications?.backupDays ?? 30,
-                        hour: settings.notifications?.backupHour ?? 20,
-                        minute: settings.notifications?.backupMinute ?? 0)
                 }
             }
         }
@@ -9667,12 +10297,11 @@ struct ContentView: View {
         // Novel mode.
         if options.novel != .skip, let settings {
             novelStore.importBackup(
-                // Replacing without novel settings in the file
-                // resets them; 続き位置 and 話一覧 are data, so
-                // their current handling is unchanged.
-                settings: options.novel == .replace
-                    ? (settings.novelSettings ?? NovelSettings())
-                    : settings.novelSettings,
+                // No novel settings in the file keeps the
+                // current ones, in replace mode too; adding
+                // keeps the single settings and only adds
+                // missing domains (see NovelStore).
+                settings: settings.novelSettings,
                 progress: settings.novelProgress,
                 episodeLists: settings.novelEpisodeLists,
                 replace: options.novel == .replace,
@@ -9681,64 +10310,85 @@ struct ContentView: View {
             )
         }
 
-        // Day records and stamps, including each day's note and
-        // photo. Imported photo file names belong to the exporting
-        // device, so photos are restored from the backup data
-        // under fresh names; a record whose photo data is missing
-        // (older backup) imports with no photo.
-        if options.records != .skip, let records = backup.dayRecords {
-            var importedRecords: [String: DayRecord] = [:]
-            for (key, var record) in records {
-                if let data = backup.dailyNotePhotoDataByDayKey?[key],
-                   let fileName = DailyNotePhotoStore.save(data: data) {
-                    record.dailyPhotoFileName = fileName
-                } else {
-                    record.dailyPhotoFileName = nil
+        // Records: day records and stamps, done history,
+        // held site records (localStorage) and cookies.
+        // Each part follows the records choice on its own,
+        // so a file without day records still restores the
+        // history / site records / cookies it carries, and
+        // 読み込まない changes none of them. A part the file
+        // does not carry keeps the current one; a written
+        // empty part restores as empty under 上書き / 置換.
+        if options.records != .skip {
+            let overwriteRecords =
+                options.records == .replace
+                || options.recordsConflict == .overwrite
+            if let records = backup.dayRecords {
+                var importedRecords: [String: DayRecord] = [:]
+                for (key, var record) in records {
+                    if let data = backup
+                        .dailyNotePhotoDataByDayKey?[key],
+                       let fileName = DailyNotePhotoStore
+                        .save(data: data) {
+                        record.dailyPhotoFileName = fileName
+                    } else {
+                        record.dailyPhotoFileName = nil
+                    }
+                    importedRecords[key] = record
                 }
-                importedRecords[key] = record
-            }
-            if options.records == .replace {
-                dayRecords = importedRecords
-            } else {
-                for (key, record) in importedRecords {
-                    if dayRecords[key] == nil || options.recordsConflict == .overwrite {
-                        dayRecords[key] = record
+                if options.records == .replace {
+                    dayRecords = importedRecords
+                } else {
+                    for (key, record) in importedRecords {
+                        if dayRecords[key] == nil
+                            || options.recordsConflict
+                                == .overwrite {
+                            dayRecords[key] = record
+                        }
                     }
                 }
+                persistDayRecords()
+                pruneDailyNotePhotos()
             }
-            persistDayRecords()
-            pruneDailyNotePhotos()
-            // Done history follows the records choice. An older
-            // backup has no history, so it is rebuilt from the
-            // imported sites' latest done dates and completed
-            // task occurrences instead of keeping stale entries.
+            // Done history follows the records choice. An
+            // older backup has no history: with day records
+            // it is rebuilt from the imported sites' latest
+            // done dates and completed task occurrences, as
+            // before; without them the current history stays.
             if let history = backup.doneHistory {
                 if options.records == .replace {
                     DoneHistoryStore.replaceAll(history)
                 } else {
-                    DoneHistoryStore.merge(history,
-                                           overwriteConflicts: options.recordsConflict == .overwrite)
+                    DoneHistoryStore.merge(
+                        history,
+                        overwriteConflicts:
+                            options.recordsConflict == .overwrite)
                 }
-            } else if options.records == .replace {
-                DoneHistoryStore.replaceAll(currentDoneHistorySeedEntries())
-            } else {
-                DoneHistoryStore.merge(currentDoneHistorySeedEntries(),
-                                       overwriteConflicts: false)
+            } else if backup.dayRecords != nil {
+                if options.records == .replace {
+                    DoneHistoryStore.replaceAll(
+                        currentDoneHistorySeedEntries())
+                } else {
+                    DoneHistoryStore.merge(
+                        currentDoneHistorySeedEntries(),
+                        overwriteConflicts: false)
+                }
             }
-            // Held site records follow the records choice. An
-            // older backup has none; keep the current held copy
-            // rather than erasing it.
+            // Held site records follow the records choice:
+            // 今ある記録を残す keeps the current entries and
+            // adds only missing ones, 上書き / 置換 swaps in
+            // the backup's (empty included).
             if let siteStorage = backup.siteStorage {
-                SavedPageStorageStore.importAll(siteStorage,
-                                                replace: options.records == .replace)
+                SavedPageStorageStore.importAll(
+                    siteStorage,
+                    mode: overwriteRecords
+                        ? .replaceAll : .addMissingOnly)
             }
-            // Cookies (login state) follow the records choice,
-            // like the held site records above. A backup without
-            // cookies leaves the current ones untouched; with
-            // cookies, replace swaps them all and add overwrites
-            // same name/domain/path ones and keeps the rest.
+            // Cookies (login state) likewise. No cookie
+            // field keeps the current cookies; a written
+            // empty list clears them under 上書き / 置換 and
+            // leaves them under 今ある記録を残す.
             if let cookies = backup.cookies {
-                let replace = options.records == .replace
+                let replace = overwriteRecords
                 Task { @MainActor in
                     await BackupCookieStore.importCookies(
                         cookies, replace: replace)
@@ -9755,24 +10405,48 @@ struct ContentView: View {
             startupModeRaw = settings.startupMode
             // Not written in the file means the initial value,
             // not this device's current value.
-            globalPageZoom = settings.globalPageZoom ?? 1.0
-            badgeTarget = settings.badgeTarget ?? "すべて"
+            globalPageZoom = settings.globalPageZoom
+                ?? AppSettings.defaultDouble(.globalPageZoom)
+            badgeTarget = settings.badgeTarget
+                ?? AppSettings.defaultString(.badgeTarget)
             badgeTargetsByWeekday = settings.badgeTargetsByWeekday ?? [:]
-            badgeCountModeRaw = settings.badgeCountMode ?? "unopened"
-            swipeSwapped = settings.swipeSwapped ?? false
+            badgeCountModeRaw = settings.badgeCountMode
+                ?? AppSettings.defaultString(.badgeCountMode)
+            swipeSwapped = settings.swipeSwapped
+                ?? AppSettings.defaultBool(.swipeSwapped)
             // Missing in an older backup means the initial value
             // (no confirmation screen).
-            shareSiteConfirmation = settings.shareSiteConfirmation ?? false
-            BackupSettingsStore.shared.importSyncSettings(settings.backupSync)
-            // Missing in an older backup means off.
+            shareSiteConfirmation = settings.shareSiteConfirmation
+                ?? AppSettings.defaultBool(.shareSiteConfirmation)
+            // Backup destination / generations / weekdays
+            // and the sync copy travel with the settings;
+            // fields the file does not carry keep the
+            // current values, and a folder that cannot be
+            // opened returns to unset with a notice.
+            restoreNotices += BackupSettingsStore.shared
+                .importMainSettings(settings.backupMain)
+            restoreNotices += BackupSettingsStore.shared
+                .importSyncSettings(settings.backupSync)
+            // Missing in an older backup keeps the current
+            // value (cookie inclusion stays off unless it
+            // was turned on here).
             BackupSettingsStore.shared.importIncludeCookies(
                 settings.backupIncludeCookies)
             BackupSettingsStore.shared.importCleanupAfterBackup(
                 settings.backupCleanupAfterBackup)
-            if let tasks = settings.tasks {
-                taskStore.setDayBoundaryMinutes(tasks.dayBoundaryMinutes)
-            } else {
-                taskStore.setDayBoundaryMinutes(0)
+            BackupSettingsStore.shared.importSavedPagesFrequency(
+                frequency: settings.backupSavedPagesFrequency,
+                everyCount: settings.backupSavedPagesEveryCount)
+            // 日替わり時刻 is a behaviour setting: it
+            // changes only when 見た目・動作設定 is applied,
+            // reading the new location first and an older
+            // backup's task-side value second. A task
+            // replace alone never changes it, and a file
+            // carrying neither keeps the current value.
+            if let minutes = settings.behavior?
+                .dayBoundaryMinutes
+                ?? settings.tasks?.dayBoundaryMinutes {
+                taskStore.setDayBoundaryMinutes(minutes)
             }
             if let behavior = settings.behavior {
                 siteSettingsSortRaw = behavior.siteSettingsSort
@@ -9783,14 +10457,22 @@ struct ContentView: View {
                 doneDisplayModeRaw = behavior.doneDisplayMode
                 wifiPrefetch = behavior.wifiPrefetch
                 futureRepeatPreviewEnabled =
-                    behavior.futureRepeatPreviewEnabled ?? false
+                    behavior.futureRepeatPreviewEnabled
+                    ?? AppSettings.defaultBool(
+                        .futureRepeatPreviewEnabled)
                 futureRepeatPreviewDays =
                     FutureRepeatPreviewSettings.normalized(
                         behavior.futureRepeatPreviewDays)
                 PomodoroStore.saveSettings(
                     behavior.pomodoro ?? PomodoroSettings())
                 WidgetCenter.shared.reloadAllTimelines()
-                // Missing in an older backup means off.
+                // Missing in an older backup means off. A
+                // state carried as on is checked once after
+                // the restore (no permission is requested).
+                checkHealthAfterRestore =
+                    behavior.health?.enabled == true
+                checkWeatherAfterRestore =
+                    behavior.weather?.enabled == true
                 healthSteps.importState(behavior.health)
                 weatherTasks.importState(behavior.weather)
                 // Missing in an older backup means initial values.
@@ -9798,14 +10480,19 @@ struct ContentView: View {
             } else {
                 // No behaviour settings in the file: every
                 // behaviour item returns to its initial value.
-                siteSettingsSortRaw = "name"
-                watchScopeRaw = "all"
-                watchIncludeOptional = true
-                moveDoneToBottom = true
-                hideDoneToday = false
-                doneDisplayModeRaw = ""
-                wifiPrefetch = true
-                futureRepeatPreviewEnabled = false
+                siteSettingsSortRaw = AppSettings.resetString(
+                    .siteSettingsSort)
+                watchScopeRaw = AppSettings.resetString(.watchScope)
+                watchIncludeOptional = AppSettings.resetBool(
+                    .watchIncludeOptional)
+                moveDoneToBottom = AppSettings.resetBool(
+                    .moveDoneToBottom)
+                hideDoneToday = AppSettings.resetBool(.hideDoneToday)
+                doneDisplayModeRaw = AppSettings.resetString(
+                    .doneDisplayMode)
+                wifiPrefetch = AppSettings.resetBool(.wifiPrefetch)
+                futureRepeatPreviewEnabled = AppSettings.resetBool(
+                    .futureRepeatPreviewEnabled)
                 futureRepeatPreviewDays =
                     FutureRepeatPreviewSettings.defaultDays
                 PomodoroStore.saveSettings(PomodoroSettings())
@@ -9855,14 +10542,16 @@ struct ContentView: View {
                 showPhrase = appearance.showPhrase
                 showDoneProgress = appearance.showDoneProgress
                 showProgressBar = appearance.showProgressBar
-                showTodayDecorations = appearance.showTodayDecorations ?? true
-                showDonePraise = appearance.showDonePraise ?? true
+                showTodayDecorations = appearance.showTodayDecorations
+                    ?? AppSettings.defaultBool(.showTodayDecorations)
+                showDonePraise = appearance.showDonePraise
+                    ?? AppSettings.defaultBool(.showDonePraise)
                 // Missing in an older backup means light red.
                 listOverdueColorRaw =
                     appearance.listOverdueColor
                         .flatMap(RemainingOverdueColor.init(rawValue:))?
                         .rawValue
-                    ?? RemainingOverdueColor.lightRed.rawValue
+                    ?? AppSettings.defaultString(.listOverdueColor)
                 seenUnlockIDsRaw = appearance.seenUnlockIDs
                 unseenUnlockIDsRaw = appearance.unseenUnlockIDs
                 customBackgroundModeRaw = appearance.customBackgroundMode
@@ -9892,7 +10581,9 @@ struct ContentView: View {
                     widgetIncludeOptional = defaults.includeOptional
                     widgetBackgroundRaw = defaults.background
                     widgetShowCharacter = defaults.showCharacter
-                    widgetShowRowBackground = defaults.showRowBackground ?? true
+                    widgetShowRowBackground = defaults.showRowBackground
+                        ?? AppSettings.defaultBool(
+                            .widgetShowRowBackground)
                     widgetHomeActionModeRaw = defaults.homeActionMode
                     widgetLockActionModeRaw = defaults.lockActionMode
                 } else {
@@ -9976,6 +10667,61 @@ struct ContentView: View {
         // reconciled, and a restored deletion-pending site
         // whose deadline already passed is finalised now.
         CoreDatabase.endRestoreTransaction()
+        if let stagedSavedPages {
+            // Map each page to its restored site by ID
+            // first, then by registered URL, so a site
+            // whose ID changed still gets its pages. On a
+            // replace, a page whose site is not in the
+            // restored list keeps its original site ID (an
+            // orphan, exactly as it was in the backup); on
+            // an add it is skipped, since there is no site
+            // to attach it to.
+            let destinations = store.items
+                + store.deletionPendingItems
+            let destinationByID = Dictionary(
+                destinations.map { ($0.id, $0.id) },
+                uniquingKeysWith: { first, _ in first })
+            let destinationByURL = Dictionary(
+                destinations.map { ($0.urlString, $0.id) },
+                uniquingKeysWith: { first, _ in first })
+            var restoredPages: [PageArchiveStore
+                .RestoredSavedPage] = []
+            for staged in stagedSavedPages {
+                let page = staged.page
+                let mapped = destinationByID[page.siteID]
+                    ?? page.siteURLString.flatMap {
+                        destinationByURL[$0]
+                    }
+                let destinationID = options.links == .replace
+                    ? (mapped ?? page.siteID) : mapped
+                guard let destinationID,
+                      let pageURL = URL(
+                        string: page.pageURLString)
+                else { continue }
+                restoredPages.append(.init(
+                    destinationID: destinationID,
+                    pageURL: pageURL,
+                    stagedArchiveURL: staged.url,
+                    savedAt: page.savedAt,
+                    firstSavedAt: page.firstSavedAt,
+                    etag: page.etag,
+                    lastModified: page.lastModified,
+                    byteCount: page.byteCount))
+            }
+            do {
+                if options.links == .replace {
+                    try PageArchiveStore
+                        .replaceAllSavedPages(
+                            with: restoredPages)
+                } else {
+                    try PageArchiveStore
+                        .addMissingSavedPages(restoredPages)
+                }
+            } catch {
+                restoreNotices.append(
+                    "保存ページを最後まで戻せませんでした。")
+            }
+        }
         _ = store.finalizeExpiredSiteDeletions()
         // Novel data the restore did not touch (小説を
         // リストアしない, or a file without it) stays in the
@@ -9996,7 +10742,18 @@ struct ContentView: View {
         updateBadge()
         refreshUnlockNotice()
         refreshNotifications()
-        message = "リストアしました。"
+        message = (["リストアしました。"] + restoreNotices)
+            .joined(separator: "\n")
+        // One check each for the weather / health states
+        // the backup carried as on. Neither asks for a
+        // permission; results use the usual small message.
+        if checkWeatherAfterRestore {
+            checkWeatherTasks(force: true,
+                              askLocationPermission: false)
+        }
+        if checkHealthAfterRestore {
+            checkHealthSteps()
+        }
     }
 
     private func checkLinkStatuses() async {
@@ -10146,13 +10903,12 @@ struct ContentView: View {
 
     private var badgeTargetsByWeekday: [String: String] {
         get {
-            guard let data = badgeTargetsByWeekdayRaw.data(using: .utf8),
-                  let decoded = try? JSONDecoder().decode([String: String].self, from: data) else { return [:] }
-            return decoded
+            StoredJSON.loadStringEncoded(
+                [String: String].self,
+                raw: badgeTargetsByWeekdayRaw) ?? [:]
         }
         nonmutating set {
-            if let data = try? JSONEncoder().encode(newValue),
-               let text = String(data: data, encoding: .utf8) {
+            if let text = StoredJSON.stringEncoded(newValue) {
                 badgeTargetsByWeekdayRaw = text
             }
         }
@@ -10168,30 +10924,19 @@ struct ContentView: View {
     /// edits the tag/weekday settings; until then the effective legacy
     /// standard/weekday-override settings are derived without changing them.
     private var storedBadgeWeekdaysByTag: [String: [Int]]? {
-        guard !badgeWeekdaysByTagRaw.isEmpty,
-              let data = badgeWeekdaysByTagRaw.data(using: .utf8),
-              let decoded = try? JSONDecoder().decode([String: [Int]].self, from: data) else { return nil }
-        return decoded
+        StoredJSON.loadStringEncoded(
+            [String: [Int]].self, raw: badgeWeekdaysByTagRaw)
     }
 
     private var badgeWeekdaysByTag: [String: Set<Int>] {
         get {
-            if let stored = storedBadgeWeekdaysByTag {
-                return Dictionary(uniqueKeysWithValues: stored.map { ($0.key, Set($0.value.filter { (1...7).contains($0) })) })
-            }
-            var derived: [String: Set<Int>] = [:]
-            for weekday in 1...7 {
-                let value = badgeTargetsByWeekday[String(weekday)] ?? badgeTarget
-                if !value.isEmpty && value != "対象なし" {
-                    derived[value, default: []].insert(weekday)
-                }
-            }
-            return derived
+            // Same derivation background runs use; the stored
+            // values above are already in UserDefaults.
+            BackgroundBadgeTargets.weekdaysByTag()
         }
         nonmutating set {
-            let stored = Dictionary(uniqueKeysWithValues: newValue.map { ($0.key, $0.value.sorted()) })
-            if let data = try? JSONEncoder().encode(stored),
-               let text = String(data: data, encoding: .utf8) {
+            let stored = newValue.mapValues { $0.sorted() }
+            if let text = StoredJSON.stringEncoded(stored) {
                 badgeWeekdaysByTagRaw = text
             }
         }
@@ -10202,64 +10947,99 @@ struct ContentView: View {
     /// from the weekday settings with their exact legacy meaning
     /// (Mon-Fri stays 平日 including holidays, and so on).
     private var storedBadgeDaySelectionsByTag: [String: DaySelection]? {
-        guard !badgeDaySelectionsByTagRaw.isEmpty,
-              let data = badgeDaySelectionsByTagRaw.data(using: .utf8),
-              let decoded = try? JSONDecoder().decode([String: DaySelection].self, from: data) else {
-            return nil
-        }
-        return decoded
+        StoredJSON.loadStringEncoded(
+            [String: DaySelection].self,
+            raw: badgeDaySelectionsByTagRaw)
     }
 
     private var badgeDaySelectionsByTag: [String: DaySelection] {
         get {
-            if let stored = storedBadgeDaySelectionsByTag {
-                return stored
-            }
-            return badgeWeekdaysByTag.mapValues { DaySelection(legacyWeekdays: $0) }
+            BackgroundBadgeTargets.selections(
+                emptyStoredSelectionsMeanNone: true)
         }
         nonmutating set {
-            if let data = try? JSONEncoder().encode(newValue),
-               let text = String(data: data, encoding: .utf8) {
+            if let text = StoredJSON.stringEncoded(newValue) {
                 badgeDaySelectionsByTagRaw = text
             }
             // Keep the legacy weekday view in step so older backups
-            // and readers still see approximately the same targets.
-            badgeWeekdaysByTag = newValue.mapValues { $0.legacyWeekdays }
+            // and readers still see approximately the same targets,
+            // switched-off tags included as covering no weekdays.
+            // A linked tag resolves to the すべて selection here;
+            // the stored selection itself stays linked.
+            badgeWeekdaysByTag = newValue.legacyWeekdaysByTag(
+                knownTags: Set(tagDisplayOrder))
         }
     }
 
+    /// The selection shown and edited for a tag. A tag with no
+    /// entry of its own still counts through an enabled すべて,
+    /// so it is shown as すべてと連動; without that it is off,
+    /// with no target days chosen yet.
     private func badgeSelection(for tag: String) -> DaySelection {
-        badgeDaySelectionsByTag[tag] ?? DaySelection(kind: .weekly, weekdays: [])
+        let selections = badgeDaySelectionsByTag
+        if let selection = selections[tag] { return selection }
+        if tag != "すべて",
+           let all = selections["すべて"], all.isTargetEnabled {
+            return DaySelection(kind: .linkedToAll,
+                                weekdays: all.weekdays,
+                                isTargetEnabled: true)
+        }
+        return DaySelection(kind: .weekly, weekdays: [],
+                            isTargetEnabled: false)
     }
 
-    /// The tag's stored/derived selection, or nil when the tag is
-    /// not a badge target at all. A missing tag must not look like
-    /// 曜日指定 with no weekdays chosen.
-    private func storedBadgeSelection(for tag: String) -> DaySelection? {
-        badgeDaySelectionsByTag[tag]
+    /// Whether the tag counts as a target at all: its own
+    /// switch, and for a linked tag the すべて switch too.
+    private func isBadgeTargetEnabled(for tag: String) -> Bool {
+        let selection = badgeSelection(for: tag)
+        guard selection.isTargetEnabled else { return false }
+        if selection.kind == .linkedToAll {
+            return badgeDaySelectionsByTag["すべて"]?
+                .isTargetEnabled == true
+        }
+        return true
     }
 
-    /// Small one-line label for the tag row, e.g.
-    /// "バッジ・今日は済み: 毎日" or "バッジ・今日は済み: 対象なし".
-    private func badgeSelectionDisplayText(for tag: String) -> String {
-        guard let selection = storedBadgeSelection(for: tag),
-              !(selection.kind == .weekly && selection.weekdays.isEmpty)
-        else { return "バッジ・今日は済み: 対象なし" }
-        return "バッジ・今日は済み: \(selection.label)"
-    }
-
-    /// Changes a tag's target days from the … menu. Switching to
-    /// 曜日指定 keeps the weekdays the previous selection covered
-    /// (or Mon-Fri), so it never lands on an empty weekday set
-    /// that looks like 対象なし.
+    /// Changes a tag's target days without touching its
+    /// on/off switch. Switching to 曜日指定 keeps the weekdays
+    /// the previous selection covered (or Mon-Fri), so it never
+    /// lands on an empty weekday set by accident.
     private func setBadgeSelectionKind(tag: String, kind: DaySelectionKind) {
+        // すべて cannot link to itself.
+        guard !(tag == "すべて" && kind == .linkedToAll) else {
+            return
+        }
         var selection = badgeSelection(for: tag)
-        if kind == .weekly, selection.weekdays.isEmpty {
-            let covered = selection.legacyWeekdays
+        if kind == .weekly,
+           selection.weekdays.isEmpty
+            || selection.kind == .linkedToAll {
+            let selections = badgeDaySelectionsByTag
+            let covered = selections
+                .effectiveSelection(for: tag)?.legacyWeekdays
+                ?? (selection.kind == .linkedToAll
+                    ? selections["すべて"]?.legacyWeekdays
+                    : selection.legacyWeekdays)
+                ?? []
             selection.weekdays = covered.isEmpty
                 ? [2, 3, 4, 5, 6] : Array(covered).sorted()
         }
         selection.kind = kind
+        setBadgeSelection(tag: tag, selection: selection)
+    }
+
+    /// The 対象にする switch, separate from the target days:
+    /// switching off keeps the chosen days, switching back on
+    /// reuses them. The one kept state with no target day at
+    /// all (曜日指定 with no weekday, from before the switch
+    /// existed) becomes 毎日 when switched on, so the row
+    /// never shows "on, but no day counts".
+    private func setBadgeTargetEnabled(tag: String, on: Bool) {
+        var selection = badgeSelection(for: tag)
+        selection.isTargetEnabled = on
+        if on, selection.kind == .weekly,
+           selection.weekdays.isEmpty {
+            selection.kind = .daily
+        }
         setBadgeSelection(tag: tag, selection: selection)
     }
 
@@ -10269,34 +11049,32 @@ struct ContentView: View {
         badgeDaySelectionsByTag = dict
     }
 
+    /// Toggling a weekday keeps the on/off switch as it is:
+    /// editing the days while off does not switch the tag
+    /// back into a target.
     private func toggleBadgeWeekday(tag: String, weekday: Int) {
         var selection = badgeSelection(for: tag)
         var days = Set(selection.weekdays)
         if selection.kind != .weekly {
-            days = selection.legacyWeekdays
+            let selections = badgeDaySelectionsByTag
+            days = selections
+                .effectiveSelection(for: tag)?.legacyWeekdays
+                ?? (selection.kind == .linkedToAll
+                    ? selections["すべて"]?.legacyWeekdays
+                    : selection.legacyWeekdays)
+                ?? []
         }
         if days.contains(weekday) { days.remove(weekday) } else { days.insert(weekday) }
-        selection = DaySelection(kind: .weekly, weekdays: Array(days))
+        selection.kind = .weekly
+        selection.weekdays = Array(days).sorted()
         setBadgeSelection(tag: tag, selection: selection)
     }
 
-    private func setBadgeWeekdays(tag: String, all: Bool) {
-        setBadgeSelection(tag: tag,
-                          selection: all ? DaySelection(kind: .daily)
-                                         : DaySelection(kind: .weekly, weekdays: []))
-    }
-
-    private func matchBadgeWeekdaysToAll(tag: String) {
-        guard tag != "すべて" else { return }
-        setBadgeSelection(tag: tag, selection: badgeSelection(for: "すべて"))
-    }
-
-    /// Tags counting as targets on `day` under the unified day
+    /// The target scope for `day` under the unified day
     /// selections and registered periods.
-    private func badgeTags(on day: Date) -> Set<String> {
-        Set(badgeDaySelectionsByTag.filter {
-            $0.value.matches(day, overrides: dayPeriods)
-        }.keys)
+    private func badgeTags(on day: Date) -> BadgeTargetScope {
+        badgeDaySelectionsByTag.targetScope(
+            on: day, overrides: dayPeriods)
     }
 
     private func renameBadgeWeekdayTag(_ old: String, to new: String) {
@@ -10332,18 +11110,16 @@ struct ContentView: View {
         badgeWeekdaysByTag = dict
     }
 
-    private var todayBadgeTags: Set<String> {
+    private var todayBadgeTags: BadgeTargetScope {
         badgeTags(on: DayBoundary.logicalDate(for: Date()))
     }
 
     /// `tags` is passed in so a whole-list judgement decodes
     /// the badge settings once, not once per site.
     private func isInTodayBadgeScope(
-        _ item: LinkItem, tags: Set<String>
+        _ item: LinkItem, tags: BadgeTargetScope
     ) -> Bool {
-        tags.contains("すべて")
-            || (tags.contains("なし") && item.tagNames.isEmpty)
-            || !tags.isDisjoint(with: Set(item.tagNames))
+        tags.includes(tags: item.tagNames)
     }
 
     private var badgeTargetItems: [LinkItem] {
@@ -10359,7 +11135,7 @@ struct ContentView: View {
     private var badgeTargetTaskCards: [TaskCardData] {
         let tags = todayBadgeTags
         return taskStore.targetCards().filter { card in
-            tags.contains("すべて") || tags.contains(card.effective.tag)
+            tags.includes(tag: card.effective.tag)
         }
     }
 
@@ -10465,7 +11241,7 @@ struct ContentView: View {
             guard let doneAt = item.doneAt else { continue }
             entries.append(DoneHistoryEntry(
                 kind: .site, sourceID: item.id, name: item.title,
-                logicalDay: DayBoundary.logicalDate(for: doneAt),
+                logicalDay: DayBoundary.operationLogicalDay(at: doneAt),
                 completedAt: doneAt))
         }
         // A completed occurrence is named by its frozen
@@ -10794,24 +11570,62 @@ struct ContentView: View {
     }
 
     private func importFile(_ result: Result<URL, Error>) {
+        // Temporary copy of a chosen ZIP that includes
+        // saved pages, kept for the restore; removed here
+        // when the file turns out not to be a backup.
+        var keptArchiveURL: URL?
         do {
             let url = try result.get()
             let accessed = url.startAccessingSecurityScopedResource()
             defer { if accessed { url.stopAccessingSecurityScopedResource() } }
-            let data = try Data(contentsOf: url)
-            // A generic task import file declares its format
-            // name; route it to the add-only preview instead of
-            // the backup restore. The whole file is checked
-            // before anything is shown or added.
-            if TaskImportParser.isImportFile(data) {
-                let result = TaskImportParser.parse(data)
-                if let preview = result.preview {
-                    pendingTaskImport = preview
-                } else {
-                    message = result.error
-                        ?? "取り込みファイルを読み取れませんでした。"
+            // ZIP or JSON is decided by the contents, never
+            // by the file name: a renamed backup still
+            // restores, and whether saved pages are included
+            // is decided by the catalogue inside the ZIP.
+            let head = (try? FileHandle(forReadingFrom: url))
+                .map { handle -> Data in
+                    defer { try? handle.close() }
+                    return handle.readData(ofLength: 4)
+                } ?? Data()
+            let isZip = head.count == 4
+                && head[0] == 0x50 && head[1] == 0x4B
+                && ((head[2] == 0x03 && head[3] == 0x04)
+                    || (head[2] == 0x05 && head[3] == 0x06)
+                    || (head[2] == 0x07 && head[3] == 0x08))
+            let data: Data
+            var savedPagesManifest: SavedPageBackupManifest?
+            if isZip {
+                // An empty ZIP, one without the catalogue,
+                // a broken one, or an unrelated ZIP is
+                // rejected here, before anything is shown.
+                let read = try BackupArchiveFile.read(at: url)
+                data = read.backupJSON
+                if read.manifest.includesSavedPages {
+                    savedPagesManifest = read.manifest
+                    let copy = FileManager.default
+                        .temporaryDirectory
+                        .appendingPathComponent(
+                            "backup-restore-\(UUID().uuidString).zip")
+                    try FileManager.default.copyItem(
+                        at: url, to: copy)
+                    keptArchiveURL = copy
                 }
-                return
+            } else {
+                data = try Data(contentsOf: url)
+                // A generic task import file declares its format
+                // name; route it to the add-only preview instead of
+                // the backup restore. The whole file is checked
+                // before anything is shown or added.
+                if TaskImportParser.isImportFile(data) {
+                    let result = TaskImportParser.parse(data)
+                    if let preview = result.preview {
+                        pendingTaskImport = preview
+                    } else {
+                        message = result.error
+                            ?? "取り込みファイルを読み取れませんでした。"
+                    }
+                    return
+                }
             }
             // New backups use ISO-8601 dates; older settings backups used
             // the default numeric date encoding, so try both. The
@@ -10839,43 +11653,124 @@ struct ContentView: View {
                         numericCollector.unreadable)
             }
             loadDayRecords()
-            if let result = decode(CombinedBackup.self),
-               !(result.missing.contains("サイト")
-                 && result.missing.contains("設定")) {
-                // A combined file may carry only links or only
-                // settings; the absent side already decoded as
-                // empty / initial values. When both sides are
-                // absent it is not a combined file at all (a
-                // settings-only file has its fields at the top
-                // level), so fall through to the tries below.
-                let combined = result.value
-                pendingBackup = PendingBackup(
-                    links: combined.links, settings: combined.settings,
-                    dayRecords: combined.dayRecords,
-                    dailyNotePhotoDataByDayKey:
-                        combined.dailyNotePhotoDataByDayKey,
-                    doneHistory: combined.doneHistory,
-                    siteStorage: combined.siteStorage,
-                    cookies: combined.cookies,
-                    deletionPendingLinks:
-                        combined.deletionPendingLinks,
-                    missingLabels: result.missing,
-                    unreadableLabels: result.unreadable)
-            } else if let result = decode([LinkItem].self) {
-                pendingBackup = PendingBackup(
-                    links: result.value, settings: nil, dayRecords: nil,
-                    missingLabels: result.missing,
-                    unreadableLabels: result.unreadable)
-            } else if let result = decode(SettingsBackup.self) {
-                pendingBackup = PendingBackup(
-                    links: nil, settings: result.value, dayRecords: nil,
-                    missingLabels: result.missing,
-                    unreadableLabels: result.unreadable)
-            } else {
+            // An empty file, unrelated JSON, or an empty
+            // link list alone is not a backup: it must not
+            // be accepted as an all-initial-values backup
+            // (which a replace could turn into zero sites).
+            // A genuine backup whose written items are
+            // empty arrays still reads, because its known
+            // keys are present.
+            guard !data.isEmpty,
+                  let raw = try? JSONSerialization
+                    .jsonObject(with: data) else {
                 throw CocoaError(.fileReadCorruptFile)
             }
+            let combinedKeys: Set<String> = [
+                "links", "settings", "dayRecords",
+                "dailyNotePhotoDataByDayKey", "doneHistory",
+                "siteStorage", "cookies",
+                "deletionPendingLinks"
+            ]
+            let settingsKeys: Set<String> = [
+                "displayMode", "initialCategory",
+                "globalCheckTiming", "sortMode", "startupMode",
+                "reminders", "signingEnabled", "signingHour",
+                "signingMinute", "shortcutName", "categories",
+                "globalPageZoom", "badgeTarget",
+                "badgeTargetsByWeekday", "swipeSwapped",
+                "badgeWeekdaysByTag", "badgeDaySelectionsByTag",
+                "dayPeriodOverrides", "badgeCountMode",
+                "tagDisplayOrder", "tagColors",
+                "hiddenFromTagBarTags", "hideEmptyTags",
+                "novelSettings", "novelProgress",
+                "novelEpisodeLists", "appearance", "behavior",
+                "tasks", "notifications", "taskAddPermissions",
+                "appLock", "shareSiteConfirmation",
+                "backupMain", "backupSync",
+                "backupIncludeCookies",
+                "backupCleanupAfterBackup",
+                "backupSavedPagesFrequency",
+                "backupSavedPagesEveryCount", "deletedTags"
+            ]
+            var pending: PendingBackup?
+            if let object = raw as? [String: Any] {
+                let keys = Set(object.keys)
+                if !keys.isDisjoint(with: combinedKeys) {
+                    // Only the sides actually written are
+                    // carried: a records-only file has no
+                    // links / settings side to replace with
+                    // initial values.
+                    let linksWritten = object["links"] is [Any]
+                    let settingsWritten =
+                        (object["settings"] as? [String: Any])?
+                            .isEmpty == false
+                    let recordsWritten = !keys.isDisjoint(
+                        with: ["dayRecords", "doneHistory",
+                               "siteStorage", "cookies",
+                               "dailyNotePhotoDataByDayKey"])
+                    let pendingWritten =
+                        object["deletionPendingLinks"] is [Any]
+                    let emptyLinksOnly = linksWritten
+                        && (object["links"] as? [Any])?.isEmpty
+                            == true
+                        && !settingsWritten && !recordsWritten
+                        && !pendingWritten
+                    if !emptyLinksOnly,
+                       linksWritten || settingsWritten
+                        || recordsWritten || pendingWritten,
+                       let result = decode(CombinedBackup.self) {
+                        let combined = result.value
+                        pending = PendingBackup(
+                            links: linksWritten
+                                ? combined.links : nil,
+                            settings: settingsWritten
+                                ? combined.settings : nil,
+                            dayRecords: combined.dayRecords,
+                            dailyNotePhotoDataByDayKey:
+                                combined
+                                    .dailyNotePhotoDataByDayKey,
+                            doneHistory: combined.doneHistory,
+                            siteStorage: combined.siteStorage,
+                            cookies: combined.cookies,
+                            deletionPendingLinks:
+                                combined.deletionPendingLinks,
+                            missingLabels: result.missing,
+                            unreadableLabels: result.unreadable)
+                    }
+                } else if !keys.isDisjoint(with: settingsKeys),
+                          let result = decode(SettingsBackup.self) {
+                    pending = PendingBackup(
+                        links: nil, settings: result.value,
+                        dayRecords: nil,
+                        missingLabels: result.missing,
+                        unreadableLabels: result.unreadable)
+                }
+            } else if let array = raw as? [Any], !array.isEmpty,
+                      array.allSatisfy({
+                          ($0 as? [String: Any])?["urlString"]
+                              is String
+                      }),
+                      let result = decode([LinkItem].self),
+                      !result.value.isEmpty {
+                pending = PendingBackup(
+                    links: result.value, settings: nil,
+                    dayRecords: nil,
+                    missingLabels: result.missing,
+                    unreadableLabels: result.unreadable)
+            }
+            guard var pending else {
+                throw CocoaError(.fileReadCorruptFile)
+            }
+            pending.savedPagesManifest = savedPagesManifest
+            pending.savedPagesArchiveURL = keptArchiveURL
+            pending.prepareForRestore()
+            pendingBackup = pending
         } catch {
-            message = "リストアできませんでした。バックアップのJSONファイルを選んでください。"
+            if let keptArchiveURL {
+                try? FileManager.default.removeItem(
+                    at: keptArchiveURL)
+            }
+            message = "リストアできませんでした。バックアップのZIP／JSONファイルを選んでください。"
         }
     }
 }
@@ -10898,7 +11793,11 @@ struct ImportBackupView: View {
             || backup.settings?.novelProgress != nil
             || backup.settings?.novelEpisodeLists != nil
     }
-    private var hasRecords: Bool { backup.dayRecords != nil }
+    private var hasRecords: Bool {
+        backup.dayRecords != nil || backup.doneHistory != nil
+            || backup.siteStorage != nil
+            || backup.cookies != nil
+    }
     private var hasAppearance: Bool { backup.settings != nil }
 
     var body: some View {
@@ -10956,7 +11855,7 @@ struct ImportBackupView: View {
                         }
                         .pickerStyle(.segmented)
                         if options.records == .add {
-                            Picker("同じ日の記録", selection: $options.recordsConflict) {
+                            Picker("同じ記録", selection: $options.recordsConflict) {
                                 ForEach(ImportConflictMode.allCases) { mode in
                                     Text(mode.label).tag(mode)
                                 }
@@ -10987,23 +11886,17 @@ struct ImportBackupView: View {
                             Text(text).font(.caption).foregroundStyle(.secondary)
                         }
                         Toggle("適用する", isOn: $options.appearanceAndBehavior)
-                        let initialLabels =
-                            backup.initialValueLabels(options: options)
-                        if !initialLabels.missing.isEmpty {
-                            Text("書かれていないため初期値になります: "
-                                 + initialLabels.missing
-                                    .joined(separator: "、"))
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                                .fixedSize(horizontal: false, vertical: true)
-                        }
-                        if !initialLabels.unreadable.isEmpty {
-                            Text("読めなかったため初期値になります: "
-                                 + initialLabels.unreadable
-                                    .joined(separator: "、"))
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                                .fixedSize(horizontal: false, vertical: true)
+                        issueTexts
+                    }
+                }
+                if !hasAppearance {
+                    let labels = backup.initialValueLabels(
+                        options: options)
+                    if !labels.missing.isEmpty
+                        || !labels.unreadable.isEmpty
+                        || !backup.duplicateLabels.isEmpty {
+                        Section("読み込みについて") {
+                            issueTexts
                         }
                     }
                 }
@@ -11021,6 +11914,33 @@ struct ImportBackupView: View {
                     }
                 }
             }
+        }
+    }
+
+    @ViewBuilder
+    private var issueTexts: some View {
+        let labels = backup.initialValueLabels(options: options)
+        if !labels.missing.isEmpty {
+            Text("書かれていないため初期値になります: "
+                 + labels.missing.joined(separator: "、"))
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        if !labels.unreadable.isEmpty {
+            Text("読めなかったため、その項目は読み込みません: "
+                 + labels.unreadable.joined(separator: "、"))
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        if !backup.duplicateLabels.isEmpty {
+            Text("同じIDが重複していたため、後の分は読み込みません: "
+                 + backup.duplicateLabels
+                    .joined(separator: "、"))
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
         }
     }
 
@@ -11086,6 +12006,7 @@ extension URL: @retroactive Identifiable { public var id: String { absoluteStrin
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("7.42", ["設定とバックアップの仕組みを整理し、保存ページも含めたZIPバックアップを作れるようにしました。タグ編集画面を追加し、対象にする／しないと対象の日を分けて設定できるようにしました。"]),
         ("7.41", ["アプリの動作を軽くし、小説の先取り基準『保存済みのページ』が一番先の保存済み話の次から取るように直しました。先取り件数の初期値は1件です。"]),
         ("7.40", ["サイトやタスクなどの保存方法をSQLiteに変え、タグや繰り返し設定を消しても過去分が残るようにしました。対象がないタグを隠す設定も追加しました。"]),
         ("7.39", ["再生・シャッフルと、一覧下の並び替え・追加ボタンの外側の背景を消し、丸いボタンだけが見えるようにしました。"]),
@@ -11317,8 +12238,7 @@ struct WeekdayToggleRowView: View {
     private let labels = ["日", "月", "火", "水", "木", "金", "土"]
 
     var body: some View {
-        HStack(spacing: 6) {
-            Spacer(minLength: 0)
+        HStack(spacing: 4) {
             ForEach(1...7, id: \.self) { weekday in
                 let isOn = weekdays.contains(weekday)
                 Button { onToggle(weekday) } label: {
@@ -11327,7 +12247,8 @@ struct WeekdayToggleRowView: View {
                         .foregroundStyle(isOn ? Color.white : Color.secondary)
                         .frame(width: 32, height: 32)
                         .background(isOn ? tint : Color.secondary.opacity(0.18), in: Circle())
-                        .contentShape(Circle())
+                        .frame(maxWidth: .infinity, minHeight: 32)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("\(tag)を\(labels[weekday - 1])曜の対象\(isOn ? "から外す" : "にする")")
@@ -11918,8 +12839,8 @@ struct BearFigure: View {
 }
 
 struct RecordCalendarView: View {
-    @AppStorage("pocketLink.characterDisplayMode") private var characterDisplayModeRaw = "large"
-    @AppStorage("pocketLink.roomBackgroundMode") private var roomBackgroundModeRaw = "strong"
+    @AppStorage(AppSettings.key(.characterDisplayMode)) private var characterDisplayModeRaw = AppSettings.defaultString(.characterDisplayMode)
+    @AppStorage(AppSettings.key(.roomBackgroundMode)) private var roomBackgroundModeRaw = AppSettings.defaultString(.roomBackgroundMode)
     private var showsCharacterBackground: Bool {
         characterDisplayModeRaw != "hidden" && roomBackgroundModeRaw != "none"
     }
@@ -13332,12 +14253,12 @@ extension ReminderItem {
         message = container.tolerant(String.self, forKey: .message,
                                      default: "",
                                      label: "リマインダーの文面")
-        hour = min(max(container.tolerant(
-            Int.self, forKey: .hour, default: 20,
-            label: "リマインダーの時刻（時）"), 0), 23)
-        minute = min(max(container.tolerant(
-            Int.self, forKey: .minute, default: 0,
-            label: "リマインダーの時刻（分）"), 0), 59)
+        hour = container.tolerantInt(
+            forKey: .hour, default: 20,
+            label: "リマインダーの時刻（時）", range: 0...23)
+        minute = container.tolerantInt(
+            forKey: .minute, default: 0,
+            label: "リマインダーの時刻（分）", range: 0...59)
         condition = container.tolerantOptional(
             ReminderCondition.self, forKey: .condition,
             label: "リマインダーの条件", recordMissing: false) ?? .none
@@ -13359,10 +14280,9 @@ extension ReminderItem {
                 decoder.decodeIssues?.recordMissing(
                     "リマインダーの繰り返し")
             }
-            let legacyWeekdays = (container.tolerantOptionalArray(
-                Int.self, forKey: .weekdays,
-                label: "リマインダーの曜日") ?? [])
-                .filter { (1...7).contains($0) }
+            let legacyWeekdays = container.tolerantOptionalIntArray(
+                forKey: .weekdays,
+                label: "リマインダーの曜日", range: 1...7) ?? []
             let boundary = DayBoundary.current
             let now = Date()
             let logicalToday = boundary.logicalDate(for: now)
@@ -13404,29 +14324,35 @@ extension ReminderItem {
 @MainActor
 final class ReminderStore: ObservableObject {
     @Published var items: [ReminderItem] = [] { didSet { save() } }
-    @Published var signingEnabled: Bool { didSet { UserDefaults.standard.set(signingEnabled, forKey: "pocketLink.signingReminder.enabled") } }
-    @Published var signingHour: Int { didSet { UserDefaults.standard.set(signingHour, forKey: "pocketLink.signingReminder.hour") } }
-    @Published var signingMinute: Int { didSet { UserDefaults.standard.set(signingMinute, forKey: "pocketLink.signingReminder.minute") } }
+    // Keys and initial values are defined once in AppSettings.
+    @Published var signingEnabled: Bool { didSet { AppSettings.set(.bool(signingEnabled), for: .signingEnabled) } }
+    @Published var signingHour: Int { didSet { AppSettings.set(.int(signingHour), for: .signingHour) } }
+    @Published var signingMinute: Int { didSet { AppSettings.set(.int(signingMinute), for: .signingMinute) } }
     @Published var manualExpiry: Date? { didSet { UserDefaults.standard.set(manualExpiry?.timeIntervalSince1970, forKey: "pocketLink.signingReminder.manualExpiry") } }
-    @Published var shortcutName: String { didSet { UserDefaults.standard.set(shortcutName, forKey: "pocketLink.signingReminder.shortcutName") } }
+    @Published var shortcutName: String { didSet { AppSettings.set(.string(shortcutName), for: .signingShortcutName) } }
     /// Backup-export reminder, like the signing reminder: off by
     /// default, fires once when the chosen number of days has
     /// passed since the last export (or since it was turned on,
     /// if nothing has been exported yet) at the chosen time.
-    @Published var backupEnabled: Bool { didSet { UserDefaults.standard.set(backupEnabled, forKey: "pocketLink.backupReminder.enabled") } }
-    @Published var backupDays: Int { didSet { UserDefaults.standard.set(backupDays, forKey: "pocketLink.backupReminder.days") } }
-    @Published var backupHour: Int { didSet { UserDefaults.standard.set(backupHour, forKey: "pocketLink.backupReminder.hour") } }
-    @Published var backupMinute: Int { didSet { UserDefaults.standard.set(backupMinute, forKey: "pocketLink.backupReminder.minute") } }
+    @Published var backupEnabled: Bool { didSet { AppSettings.set(.bool(backupEnabled), for: .backupReminderEnabled) } }
+    @Published var backupDays: Int { didSet { AppSettings.set(.int(backupDays), for: .backupReminderDays) } }
+    @Published var backupHour: Int { didSet { AppSettings.set(.int(backupHour), for: .backupReminderHour) } }
+    @Published var backupMinute: Int { didSet { AppSettings.set(.int(backupMinute), for: .backupReminderMinute) } }
     /// When the reminder was turned on; the countdown base while
     /// nothing has ever been exported.
     @Published var backupEnabledAt: Date? { didSet { UserDefaults.standard.set(backupEnabledAt?.timeIntervalSince1970, forKey: "pocketLink.backupReminder.enabledAt") } }
 
     /// Suppresses the save while reloading from the database.
     private var isReloading = false
-    /// Set by ContentView from the notification master switch. Existing
-    /// reminders/signing notifications keep their own settings, but are
-    /// not reserved while notifications as a whole are off.
-    var notificationsEnabled = true
+    /// The one notification master switch, the same value
+    /// remaining-item notifications and Pomodoro read.
+    /// Existing reminders/signing notifications keep their own
+    /// settings, but are not reserved while notifications as
+    /// a whole are off. Never set yet counts as on, as before.
+    var notificationsEnabled: Bool {
+        RemainingNotificationSettings.migrateMasterEnabledIfNeeded()
+        return NotificationMasterStore.currentValue() ?? true
+    }
     /// Capacity left for existing reminders/signing notifications after
     /// remaining notifications have been allocated within iOS's limit.
     var pendingLimit = 64
@@ -13556,10 +14482,10 @@ final class ReminderStore: ObservableObject {
     }
 
     func resetBackupReminder() {
-        backupEnabled = false
-        backupDays = 30
-        backupHour = 20
-        backupMinute = 0
+        backupEnabled = AppSettings.resetBool(.backupReminderEnabled)
+        backupDays = AppSettings.resetInt(.backupReminderDays)
+        backupHour = AppSettings.resetInt(.backupReminderHour)
+        backupMinute = AppSettings.resetInt(.backupReminderMinute)
         backupEnabledAt = nil
     }
 
@@ -13567,26 +14493,26 @@ final class ReminderStore: ObservableObject {
     /// backup reminder return to their initial values.
     func resetSettings() {
         items = []
-        signingEnabled = false
-        signingHour = 20
-        signingMinute = 0
+        signingEnabled = AppSettings.resetBool(.signingEnabled)
+        signingHour = AppSettings.resetInt(.signingHour)
+        signingMinute = AppSettings.resetInt(.signingMinute)
         manualExpiry = nil
-        shortcutName = "SideStore更新"
+        shortcutName = AppSettings.resetString(.signingShortcutName)
         resetBackupReminder()
     }
 
     init() {
-        shortcutName = UserDefaults.standard.string(forKey: "pocketLink.signingReminder.shortcutName") ?? "SideStore更新"
-        signingEnabled = UserDefaults.standard.bool(forKey: "pocketLink.signingReminder.enabled")
-        signingHour = UserDefaults.standard.object(forKey: "pocketLink.signingReminder.hour") as? Int ?? 20
-        signingMinute = UserDefaults.standard.object(forKey: "pocketLink.signingReminder.minute") as? Int ?? 0
+        shortcutName = AppSettings.string(.signingShortcutName)
+        signingEnabled = AppSettings.bool(.signingEnabled)
+        signingHour = AppSettings.int(.signingHour)
+        signingMinute = AppSettings.int(.signingMinute)
         if let value = UserDefaults.standard.object(forKey: "pocketLink.signingReminder.manualExpiry") as? Double, value > 0 {
             manualExpiry = Date(timeIntervalSince1970: value)
         } else { manualExpiry = nil }
-        backupEnabled = UserDefaults.standard.bool(forKey: "pocketLink.backupReminder.enabled")
-        backupDays = min(365, max(1, UserDefaults.standard.object(forKey: "pocketLink.backupReminder.days") as? Int ?? 30))
-        backupHour = UserDefaults.standard.object(forKey: "pocketLink.backupReminder.hour") as? Int ?? 20
-        backupMinute = UserDefaults.standard.object(forKey: "pocketLink.backupReminder.minute") as? Int ?? 0
+        backupEnabled = AppSettings.bool(.backupReminderEnabled)
+        backupDays = min(365, max(1, AppSettings.int(.backupReminderDays)))
+        backupHour = AppSettings.int(.backupReminderHour)
+        backupMinute = AppSettings.int(.backupReminderMinute)
         if let value = UserDefaults.standard.object(forKey: "pocketLink.backupReminder.enabledAt") as? Double, value > 0 {
             backupEnabledAt = Date(timeIntervalSince1970: value)
         } else { backupEnabledAt = nil }
@@ -13636,9 +14562,6 @@ final class ReminderStore: ObservableObject {
         let pending = await center.pendingNotificationRequests()
         guard generation == scheduleGeneration, !Task.isCancelled else { return }
         center.removePendingNotificationRequests(withIdentifiers: pending.map(\.identifier).filter { $0.hasPrefix("reminder.") || $0.hasPrefix("signing.") || $0.hasPrefix("backup.") })
-        if let notificationSettings = RemainingNotificationSettings.load() {
-            notificationsEnabled = notificationSettings.masterEnabled
-        }
         let remainingPendingCount = pending.filter { $0.identifier.hasPrefix("remaining.") }.count
         let pomodoroPendingCount = pending.filter {
             $0.identifier == "pomodoro.phaseEnd"
@@ -13763,9 +14686,6 @@ final class ReminderStore: ObservableObject {
         let center = UNUserNotificationCenter.current()
         center.removePendingNotificationRequests(
             withIdentifiers: ["backup.reminder"])
-        if let notificationSettings = RemainingNotificationSettings.load() {
-            notificationsEnabled = notificationSettings.masterEnabled
-        }
         guard notificationsEnabled,
               let request = backupReminderRequest() else { return }
         await NotificationBudget.add(request)
@@ -13852,10 +14772,12 @@ struct ReminderListView: View {
                             onNotificationsChanged(false)
                         }
                     )) {
-                        Text("15分後").tag(15)
-                        Text("30分後").tag(30)
-                        Text("1時間後").tag(60)
-                        Text("2時間後").tag(120)
+                        ForEach(AppSettings.choices(
+                                    .notificationSnoozeMinutes),
+                                id: \.value) { choice in
+                            Text(choice.label)
+                                .tag(Int(choice.value) ?? 0)
+                        }
                     }
                     .tint(.primary)
                 } header: {
@@ -14321,8 +15243,9 @@ final class BrowserSession: ObservableObject {
     private var wifiPathSatisfied = false
 
     init() {
-        if let data = UserDefaults.standard.data(forKey: "pocketLink.openedIDs"),
-           let ids = try? JSONDecoder().decode([UUID].self, from: data) {
+        if let ids = StoredJSON.load(
+            [UUID].self, key: "pocketLink.openedIDs",
+            defaults: .standard) {
             openedIDs = ids
         }
         if let string = UserDefaults.standard.string(forKey: "pocketLink.currentID") {
@@ -14379,9 +15302,9 @@ final class BrowserSession: ObservableObject {
     }
 
     private func saveOpened() {
-        if let data = try? JSONEncoder().encode(openedIDs) {
-            UserDefaults.standard.set(data, forKey: "pocketLink.openedIDs")
-        }
+        StoredJSON.save(
+            openedIDs, key: "pocketLink.openedIDs",
+            defaults: .standard)
         UserDefaults.standard.set(currentID?.uuidString, forKey: "pocketLink.currentID")
     }
 

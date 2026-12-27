@@ -212,7 +212,7 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
 @main
 struct HelloApp: App {
     @UIApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
-    @AppStorage("pocketLink.appearanceMode") private var appearanceModeRaw = "system"
+    @AppStorage(AppSettings.key(.appearanceMode)) private var appearanceModeRaw = AppSettings.defaultString(.appearanceMode)
 
     private var appearanceColorScheme: ColorScheme? {
         switch appearanceModeRaw {
@@ -385,8 +385,10 @@ private struct StartupGateView: View {
     /// so a missing value keeps meaning off for them.
     private func seedNewInstallSettings() {
         let defaults = UserDefaults.standard
-        if defaults.object(forKey: "pocketLink.hideEmptyTags") == nil {
-            defaults.set(true, forKey: "pocketLink.hideEmptyTags")
+        if defaults.object(forKey: AppSettings.key(.hideEmptyTags)) == nil {
+            AppSettings.set(
+                .bool(AppSettings.resetBool(.hideEmptyTags)),
+                for: .hideEmptyTags, defaults: defaults)
         }
     }
 

@@ -196,12 +196,26 @@ enum SavedPageStorageStore {
         return result
     }
 
-    /// Imports held entries from a backup. Add mode union-merges
-    /// per key so neither side's records disappear; replace mode
-    /// swaps the whole held set for the backup's.
-    static func importAll(_ imported: [String: [String: String]], replace: Bool) {
+    /// How a backup's held entries meet the current ones,
+    /// following the records choice on the restore screen.
+    enum ImportMode {
+        /// 今ある記録を残す: current entries stay, only
+        /// origins / keys not held yet are added.
+        case addMissingOnly
+        /// 上書き / 置換: the held set becomes the
+        /// backup's, empty included.
+        case replaceAll
+    }
+
+    /// Imports held entries from a backup under the records
+    /// choice, exactly like the day records and cookies.
+    static func importAll(
+        _ imported: [String: [String: String]],
+        mode: ImportMode
+    ) {
         lock.lock()
         defer { lock.unlock() }
+        let replace = mode == .replaceAll
         if replace, let directory = Self.directory {
             try? FileManager.default.removeItem(at: directory)
         }
@@ -211,12 +225,8 @@ enum SavedPageStorageStore {
             let filtered = entries.filter { $0.value.utf8.count <= maxValueBytes }
             let existing = replace ? nil : loadLocked(origin: origin)
             var merged = existing?.entries ?? [:]
-            for (key, value) in filtered {
-                if let held = merged[key], held != value {
-                    merged[key] = mergedValue(held: held, incoming: value)
-                } else {
-                    merged[key] = value
-                }
+            for (key, value) in filtered where merged[key] == nil {
+                merged[key] = value
             }
             let snapshot = Snapshot(
                 origin: origin,

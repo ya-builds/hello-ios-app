@@ -16,37 +16,10 @@ private enum PocketLinkIntentData {
     /// Tags that count as today's targets, following the same badge
     /// scope the app's 「今日の残り」 list uses (weekday settings
     /// included, optional sites excluded by the caller).
-    static var todayTargetTags: Set<String> {
-        let defaults = UserDefaults.standard
-        let logicalToday = DayBoundary.logicalDate(for: Date())
-        let weekday = DayBoundary.weekday(for: Date())
-        // Unified day selections (毎日／通常の日／休みの日／平日／土日／
-        // 曜日指定) with the registered periods.
-        if let raw = defaults.string(forKey: "pocketLink.badgeDaySelectionsByTag"),
-           !raw.isEmpty,
-           let data = raw.data(using: .utf8),
-           let decoded = try? JSONDecoder().decode([String: DaySelection].self, from: data),
-           !decoded.isEmpty {
-            let overrides = CoreDatabase.loadDayPeriods()
-            return Set(decoded.filter {
-                $0.value.matches(logicalToday, overrides: overrides)
-            }.keys)
-        }
-        if let raw = defaults.string(forKey: "pocketLink.badgeWeekdaysByTag"),
-           !raw.isEmpty,
-           let data = raw.data(using: .utf8),
-           let decoded = try? JSONDecoder().decode([String: [Int]].self, from: data) {
-            return Set(decoded.filter { $0.value.contains(weekday) }.keys)
-        }
-        var legacy: [String: String] = [:]
-        if let raw = defaults.string(forKey: "pocketLink.badgeTargetsByWeekday"),
-           let data = raw.data(using: .utf8),
-           let decoded = try? JSONDecoder().decode([String: String].self, from: data) {
-            legacy = decoded
-        }
-        let standard = defaults.string(forKey: "pocketLink.badgeTarget") ?? "すべて"
-        let value = legacy[String(weekday)] ?? standard
-        return value.isEmpty || value == "対象なし" ? [] : [value]
+    static var todayTargetTags: BadgeTargetScope {
+        // Same derivation the screen and background runs use.
+        BackgroundBadgeTargets.tags(
+            on: DayBoundary.logicalDate(for: Date()))
     }
 
     /// Titles still remaining today: unfinished sites in today's scope
@@ -67,9 +40,7 @@ private enum PocketLinkIntentData {
                 !item.isOptionalSite
                     && !item.isDoneToday
                     && !item.isSkippedToday
-                    && (tags.contains("すべて")
-                        || (tags.contains("なし") && item.tagNames.isEmpty)
-                        || !tags.isDisjoint(with: Set(item.tagNames)))
+                    && (tags.includes(tags: item.tagNames))
             }
             .map(\.title)
         let taskTitles = await MainActor.run { () -> [String] in
@@ -77,7 +48,7 @@ private enum PocketLinkIntentData {
             return taskStore.targetCards()
                 .filter { card in
                     card.isPending
-                        && (tags.contains("すべて") || tags.contains(card.effective.tag))
+                        && tags.includes(tag: card.effective.tag)
                 }
                 .map(\.effective.text)
         }

@@ -192,20 +192,19 @@ extension TimeoutSettings {
 /// so the screen update, the batch update, prefetch, the domain
 /// gate and the weather fetch all see the same values.
 enum TimeoutSettingsStore {
-    private static let key = "pocketLink.timeoutSettings.v1"
+    private static var key: String {
+        AppSettings.key(.timeoutSettings)
+    }
 
     static func load() -> TimeoutSettings {
-        guard let data = UserDefaults.standard.data(forKey: key),
-              let decoded = try? JSONDecoder().decode(
-                TimeoutSettings.self, from: data)
-        else { return TimeoutSettings() }
-        return decoded.normalized
+        StoredJSON.load(
+            TimeoutSettings.self, key: key,
+            defaults: .standard)?.normalized ?? TimeoutSettings()
     }
 
     static func save(_ settings: TimeoutSettings) {
-        if let data = try? JSONEncoder().encode(settings.normalized) {
-            UserDefaults.standard.set(data, forKey: key)
-        }
+        StoredJSON.save(
+            settings.normalized, key: key, defaults: .standard)
     }
 
     static func reset() {

@@ -133,7 +133,7 @@ enum DoneHistoryStore {
                        name: String, at date: Date) {
         let entry = DoneHistoryEntry(
             kind: kind, sourceID: sourceID, name: name,
-            logicalDay: DayBoundary.logicalDate(for: date),
+            logicalDay: DayBoundary.operationLogicalDay(at: date),
             completedAt: date,
             completedAtKnown: true)
         lock.lock()
@@ -189,7 +189,7 @@ enum DoneHistoryStore {
         for site in sites {
             guard let doneAt = site.doneAt else { continue }
             add(DoneHistoryEntry(kind: .site, sourceID: site.id, name: site.name,
-                                 logicalDay: DayBoundary.logicalDate(for: doneAt),
+                                 logicalDay: DayBoundary.operationLogicalDay(at: doneAt),
                                  completedAt: doneAt))
         }
         for task in tasks {

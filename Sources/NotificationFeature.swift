@@ -249,31 +249,34 @@ extension RemainingNotificationRule {
         isEnabled = container.tolerant(
             Bool.self, forKey: .isEnabled,
             default: true, label: "未完了通知ルールの有効状態")
-        hour = container.tolerant(
-            Int.self, forKey: .hour,
-            default: 20, label: "未完了通知ルールの開始時")
-        minute = container.tolerant(
-            Int.self, forKey: .minute,
-            default: 0, label: "未完了通知ルールの開始分")
+        hour = container.tolerantInt(
+            forKey: .hour, default: 20,
+            label: "未完了通知ルールの開始時", range: 0...23)
+        minute = container.tolerantInt(
+            forKey: .minute, default: 0,
+            label: "未完了通知ルールの開始分", range: 0...59)
         scope = container.tolerant(
             RemainingNotificationScope.self, forKey: .scope,
             default: .todayTarget, label: "未完了通知ルールの範囲")
         includeOptional = container.tolerant(
             Bool.self, forKey: .includeOptional,
             default: false, label: "未完了通知ルールの任意サイト")
-        intervalMinutes = container.tolerantOptional(
-            Int.self, forKey: .intervalMinutes,
-            label: "未完了通知ルールの繰り返し間隔")
+        intervalMinutes = container.tolerantOptionalInt(
+            forKey: .intervalMinutes,
+            label: "未完了通知ルールの繰り返し間隔",
+            range: 5...1440)
         intervalMode = container.tolerantOptional(
             RemainingNotificationIntervalMode.self,
             forKey: .intervalMode,
             label: "未完了通知ルールの繰り返し方法")
-        maxCount = container.tolerantOptional(
-            Int.self, forKey: .maxCount,
-            label: "未完了通知ルールの最大回数")
-        endTimeMinutes = container.tolerantOptional(
-            Int.self, forKey: .endTimeMinutes,
-            label: "未完了通知ルールの終了時刻")
+        maxCount = container.tolerantOptionalInt(
+            forKey: .maxCount,
+            label: "未完了通知ルールの最大回数",
+            range: 1...Int.max)
+        endTimeMinutes = container.tolerantOptionalInt(
+            forKey: .endTimeMinutes,
+            label: "未完了通知ルールの終了時刻",
+            range: 0...1439)
         endDate = container.tolerantOptional(
             Date.self, forKey: .endDate,
             label: "未完了通知ルールの終了日時")
@@ -302,7 +305,14 @@ struct RemainingNotificationChainState: Codable, Equatable {
 }
 
 struct RemainingNotificationSettings: Codable, Equatable {
-    var masterEnabled: Bool
+    /// Legacy location of the notification master switch.
+    /// The one current value lives in `NotificationMasterStore`
+    /// and is read by remaining-item notifications, reminders
+    /// and the Pomodoro phase-end notification alike; this
+    /// field only carries the value found in settings saved
+    /// by an older version until `load()` migrates it, and
+    /// `save()` never writes it again.
+    var masterEnabled: Bool?
     var snoozeMinutes: Int
     var rules: [RemainingNotificationRule]
     /// Same-day chains stopped from a notification, keyed by rule ID.
@@ -327,17 +337,62 @@ struct RemainingNotificationSettings: Codable, Equatable {
     static let storageKey = "pocketLink.remainingNotifications.v1"
     static let existedBeforeFeatureKey = "pocketLink.remainingNotifications.existedBeforeFeature"
 
+    /// The master switch as every notification kind sees it.
+    var effectiveMasterEnabled: Bool {
+        NotificationMasterStore.currentValue()
+            ?? masterEnabled ?? false
+    }
+
+    private static let masterMigrationLock = NSLock()
+    private nonisolated(unsafe) static var masterMigrationChecked = false
+
+    /// Moves the master switch out of settings saved by an
+    /// older version into `NotificationMasterStore`, once.
+    /// The settings-screen value wins over the old Pomodoro
+    /// copy that used to be written under the same key, so
+    /// the current 「通知」 toggle state is kept exactly.
+    /// Entrances that read the switch without loading these
+    /// settings (reminders) call this first.
+    static func migrateMasterEnabledIfNeeded() {
+        masterMigrationLock.lock()
+        let checked = masterMigrationChecked
+        masterMigrationLock.unlock()
+        guard !checked else { return }
+        _ = load()
+    }
+
+    private static func markMasterMigrationChecked() {
+        masterMigrationLock.lock()
+        masterMigrationChecked = true
+        masterMigrationLock.unlock()
+    }
+
     static func load() -> RemainingNotificationSettings? {
-        guard let data = UserDefaults.standard.data(forKey: storageKey),
-              let decoded = try? JSONDecoder().decode(RemainingNotificationSettings.self, from: data) else {
+        guard let decoded = StoredJSON.load(
+            RemainingNotificationSettings.self, key: storageKey,
+            defaults: .standard) else {
             return nil
         }
+        if let legacy = decoded.masterEnabled {
+            NotificationMasterStore.setValue(legacy)
+            var migrated = decoded
+            migrated.masterEnabled = nil
+            migrated.save()
+            markMasterMigrationChecked()
+            return migrated
+        }
+        markMasterMigrationChecked()
         return decoded
     }
 
     func save() {
-        guard let data = try? JSONEncoder().encode(self) else { return }
-        UserDefaults.standard.set(data, forKey: Self.storageKey)
+        // The master switch is not copied into these settings
+        // any more; NotificationMasterStore holds the one value.
+        var stored = self
+        stored.masterEnabled = nil
+        StoredJSON.save(
+            stored, key: Self.storageKey, defaults: .standard)
+        Self.markMasterMigrationChecked()
     }
 
     /// Records, before the rest of the app creates its first-launch data,
@@ -456,7 +511,14 @@ struct RemainingNotificationSettings: Codable, Equatable {
         let masterEnabled: Bool
         if usesDefaultRules {
             masterEnabled = true
-        } else if UserDefaults.standard.bool(forKey: "pocketLink.signingReminder.enabled") {
+        } else if purpose == .firstLaunch,
+                  let stored = NotificationMasterStore.currentValue() {
+            // No remaining-notification settings, but the old
+            // Pomodoro copy of the switch exists: that is the
+            // last state the toggle had, so keep it instead of
+            // deriving a new one.
+            masterEnabled = stored
+        } else if AppSettings.bool(.signingEnabled) {
             masterEnabled = true
         } else if CoreDatabase.loadReminders()
             .contains(where: \.isEnabled) {
@@ -558,6 +620,56 @@ struct RemainingNotificationContext {
     var dayBoundaryMinutes: Int = 0
 }
 
+/// Rebuilds every local notification within iOS's 64
+/// pending-request limit, in the one priority order both
+/// entrances use: reminders / signing / backup are estimated
+/// first, remaining-item notifications use the rest, and
+/// reminders are then capped to whatever capacity remains
+/// (the Pomodoro phase-end request counts in the budget).
+/// The screen (ContentView.refreshNotifications) and the
+/// background rebuild (BackgroundNotificationUpdater) differ
+/// only around this: snapshots, Live Activities, permission
+/// requests, cancellation and completion stay with the
+/// caller, as does building the context from live or stored
+/// state. Reminder conditions are judged from the same
+/// context here, so the two entrances never disagree.
+@MainActor
+enum NotificationRebuilder {
+    /// Returns false when `shouldContinue` stopped the
+    /// rebuild between the remaining-item and reminder
+    /// passes (the screen cancelling a superseded refresh).
+    @discardableResult
+    static func rebuild(
+        notificationStore: RemainingNotificationStore,
+        reminderStore: ReminderStore,
+        context: RemainingNotificationContext,
+        requestPermission: Bool,
+        shouldContinue: () -> Bool = { true }
+    ) async -> Bool {
+        guard shouldContinue() else { return false }
+        reminderStore.updateConditionResults(
+            context: context,
+            notificationStore: notificationStore)
+        let pomodoroCount = await UNUserNotificationCenter.current()
+            .pendingNotificationRequests()
+            .filter { $0.identifier == "pomodoro.phaseEnd" }.count
+        let remainingBudget = max(
+            0, 64 - reminderStore.estimatedPendingCount - pomodoroCount)
+        let scheduledRemaining = await notificationStore.schedule(
+            context: context,
+            budget: remainingBudget,
+            requestPermission: requestPermission
+        )
+        guard shouldContinue() else { return false }
+        reminderStore.pendingLimit = max(
+            0, 64 - scheduledRemaining - pomodoroCount)
+        await reminderStore.scheduleAll(
+            requestPermission: requestPermission
+                && notificationStore.masterEnabled)
+        return true
+    }
+}
+
 @MainActor
 final class RemainingNotificationStore: ObservableObject {
     @Published private(set) var settings: RemainingNotificationSettings {
@@ -569,20 +681,31 @@ final class RemainingNotificationStore: ObservableObject {
     @Published private(set) var badgeSetting: UNNotificationSetting = .notSupported
 
     private var scheduleGeneration = 0
+    /// Master switch value last seen by this store, so a
+    /// change made by a background entrance still redraws
+    /// the toggle on reload.
+    private var lastKnownMasterEnabled = false
 
     init() {
         if let loaded = RemainingNotificationSettings.load() {
             settings = loaded
         } else {
-            let initial = RemainingNotificationSettings.initial()
+            var initial = RemainingNotificationSettings.initial()
+            if let master = initial.masterEnabled {
+                NotificationMasterStore.setValue(master)
+            }
+            initial.masterEnabled = nil
             settings = initial
             initial.save()
         }
+        lastKnownMasterEnabled = masterEnabled
         RemainingNotificationActionHandler.registerCategories()
         Task { await refreshAuthorization() }
     }
 
-    var masterEnabled: Bool { settings.masterEnabled }
+    /// The one notification master switch, shared by
+    /// remaining-item notifications, reminders and Pomodoro.
+    var masterEnabled: Bool { settings.effectiveMasterEnabled }
     var rules: [RemainingNotificationRule] { settings.rules }
     var snoozeMinutes: Int { settings.snoozeMinutes }
     var clearsYesterdayDeliveredNotifications: Bool {
@@ -620,6 +743,10 @@ final class RemainingNotificationStore: ObservableObject {
         if let loaded = RemainingNotificationSettings.load(), loaded != settings {
             settings = loaded
         }
+        if masterEnabled != lastKnownMasterEnabled {
+            lastKnownMasterEnabled = masterEnabled
+            objectWillChange.send()
+        }
     }
 
     /// Settings reset: master switch, snooze and rules return to
@@ -645,11 +772,18 @@ final class RemainingNotificationStore: ObservableObject {
         var initial = RemainingNotificationSettings.initial(purpose: purpose)
         initial.didRequestFirstLaunchPermission =
             settings.didRequestFirstLaunchPermission
+        if let master = initial.masterEnabled {
+            NotificationMasterStore.setValue(master)
+        }
+        initial.masterEnabled = nil
         settings = initial
+        lastKnownMasterEnabled = masterEnabled
     }
 
     func setMasterEnabled(_ enabled: Bool) {
-        settings.masterEnabled = enabled
+        NotificationMasterStore.setValue(enabled)
+        lastKnownMasterEnabled = enabled
+        objectWillChange.send()
     }
 
     func setSnoozeMinutes(_ minutes: Int) {
@@ -669,7 +803,12 @@ final class RemainingNotificationStore: ObservableObject {
         updated.stoppedRuleIDs = []
         updated.chainStates = nil
         updated.didRequestFirstLaunchPermission = settings.didRequestFirstLaunchPermission
+        if let master = updated.masterEnabled {
+            NotificationMasterStore.setValue(master)
+        }
+        updated.masterEnabled = nil
         settings = updated
+        lastKnownMasterEnabled = masterEnabled
     }
 
     /// Appends imported rules, skipping only rules that are exactly the
@@ -844,7 +983,7 @@ final class RemainingNotificationStore: ObservableObject {
         guard generation == scheduleGeneration else { return 0 }
         let remainingPending = pending.filter { $0.identifier.hasPrefix("remaining.") }
 
-        let canNotify = settings.masterEnabled
+        let canNotify = masterEnabled
             && (authorizationStatus == .authorized || authorizationStatus == .provisional || authorizationStatus == .ephemeral)
         guard canNotify, budget > 0 else {
             center.removePendingNotificationRequests(withIdentifiers: remainingPending.map(\.identifier))
@@ -2657,26 +2796,25 @@ final class RemainingNotificationStore: ObservableObject {
 
     /// Tags counting as targets on `logicalDay`, under the unified
     /// day selections and registered periods.
-    private func badgeTags(on logicalDay: Date, context: RemainingNotificationContext) -> Set<String> {
+    private func badgeTags(on logicalDay: Date, context: RemainingNotificationContext) -> BadgeTargetScope {
         let selections: [String: DaySelection]
         if context.badgeDaySelectionsByTag.isEmpty {
             selections = context.badgeWeekdaysByTag.mapValues { DaySelection(legacyWeekdays: $0) }
         } else {
             selections = context.badgeDaySelectionsByTag
         }
-        return Set(selections.filter {
-            $0.value.matches(logicalDay, overrides: context.dayPeriodOverrides)
-        }.keys)
+        return selections.targetScope(
+            on: logicalDay, overrides: context.dayPeriodOverrides)
     }
 
     private func isBadgeTargetTag(_ tag: String, on day: Date, context: RemainingNotificationContext) -> Bool {
-        badgeTags(on: day, context: context).contains(tag)
+        badgeTags(on: day, context: context).includes(tag: tag)
     }
 
     private func isBadgeTarget(logicalDay: Date, rule: RemainingNotificationRule, context: RemainingNotificationContext) -> Bool {
         let tags = badgeTags(on: logicalDay, context: context)
         if let tag = rule.tag {
-            return tags.contains(tag) || tags.contains("すべて")
+            return tags.includes(tag: tag)
         }
         return !tags.isEmpty
     }
@@ -2707,9 +2845,7 @@ final class RemainingNotificationStore: ObservableObject {
                 }
             }
             if rule.scope == .todayTarget {
-                let inScope = badgeTags.contains("すべて")
-                    || (badgeTags.contains("なし") && item.tagNames.isEmpty)
-                    || !badgeTags.isDisjoint(with: Set(item.tagNames))
+                let inScope = badgeTags.includes(tags: item.tagNames)
                 guard inScope else { return false }
             }
             return true
@@ -2751,7 +2887,7 @@ final class RemainingNotificationStore: ObservableObject {
                   !coveredByTaskRule,
                   card.occurrence.effectiveDay <= through else { return false }
             if rule.scope == .todayTarget {
-                return badgeTags.contains("すべて") || badgeTags.contains(card.effective.tag)
+                return badgeTags.includes(tag: card.effective.tag)
             }
             return true
         }
@@ -2786,11 +2922,10 @@ final class RemainingNotificationStore: ObservableObject {
                        return false
                    }
                    if rule.scope == .todayTarget {
-                       return futureBadgeTags.contains("すべて")
-                           || futureBadgeTags.contains(
-                               EffectiveTaskValues(
-                                   definition: definition,
-                                   occurrence: occurrence).tag)
+                       return futureBadgeTags.includes(
+                           tag: EffectiveTaskValues(
+                               definition: definition,
+                               occurrence: occurrence).tag)
                    }
                    return true
                }) {
@@ -2822,8 +2957,7 @@ final class RemainingNotificationStore: ObservableObject {
                     return false
                 }
                 if rule.scope == .todayTarget,
-                   !badgeTags.contains("すべて"),
-                   !badgeTags.contains(definition.tag) {
+                   !badgeTags.includes(tag: definition.tag) {
                     return false
                 }
                 // A real pending occurrence that day was already
@@ -3124,7 +3258,7 @@ enum RemainingNotificationActionHandler {
     static func handleSnooze(content: UNNotificationContent, userInfo: [AnyHashable: Any]) async {
         guard let ruleID = userInfo["ruleID"] as? String,
               let settings = RemainingNotificationSettings.load(),
-              settings.masterEnabled else { return }
+              settings.effectiveMasterEnabled else { return }
         let kind = userInfo["kind"] as? String
         let isTask = kind == "task"
         let snoozed = UNMutableNotificationContent()

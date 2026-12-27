@@ -31,13 +31,19 @@ enum TaskShortcutLauncher {
     }
 }
 
-/// Shared future-list repeat-preview day choices and default.
-/// The default is used only when no value has been saved yet,
-/// after a settings reset, or when an older backup has no
-/// value; a saved choice is never changed automatically.
+/// Shared future-list repeat-preview day choices and default,
+/// defined once in AppSettings. The default is used only when
+/// no value has been saved yet, after a settings reset, or
+/// when an older backup has no value; a saved choice is never
+/// changed automatically.
 enum FutureRepeatPreviewSettings {
-    static let defaultDays = 7
-    static let choices = [7, 14, 30, 60, 90]
+    static var defaultDays: Int {
+        AppSettings.defaultInt(.futureRepeatPreviewDays)
+    }
+    static var choices: [Int] {
+        AppSettings.choices(.futureRepeatPreviewDays)
+            .compactMap { Int($0.value) }
+    }
 
     static func normalized(_ days: Int?) -> Int {
         guard let days, choices.contains(days) else {
@@ -200,125 +206,8 @@ struct TaskPhotoView: View {
     }
 }
 
-// MARK: - Day boundary
-
-/// The logical day used by tasks. A logical day starts at
-/// `dayBoundaryMinutes` after midnight instead of at 0:00, so with a
-/// boundary of 4:00, 2026-12-23 02:00 still belongs to the logical day
-/// whose calendar date is 2026-12-22.
-///
-/// A scheduled day (`scheduledDay`) is always stored as the calendar date
-/// of the logical day, normalised with `Calendar.startOfDay`.
-struct DayBoundary: Equatable {
-    static let defaultsKey = "pocketLink.dayBoundaryMinutes"
-
-    /// Minutes after midnight at which the logical day rolls over (0...1439).
-    let minutes: Int
-
-    /// With no argument, reads the stored boundary (default 0).
-    init(minutes: Int? = nil) {
-        let value = minutes ?? UserDefaults.standard.integer(forKey: Self.defaultsKey)
-        self.minutes = Self.normalised(value)
-    }
-
-    static func normalised(_ value: Int) -> Int {
-        ((value % 1440) + 1440) % 1440
-    }
-
-    static var currentMinutes: Int {
-        normalised(UserDefaults.standard.integer(forKey: defaultsKey))
-    }
-
-    static var current: DayBoundary { DayBoundary(minutes: currentMinutes) }
-
-    /// Calendar date (start of day) of the logical day containing `date`.
-    func logicalDate(for date: Date) -> Date {
-        let calendar = Calendar.current
-        let start = calendar.startOfDay(for: date)
-        let minuteOfDay = calendar.component(.hour, from: date) * 60
-            + calendar.component(.minute, from: date)
-        if minuteOfDay < minutes {
-            return calendar.date(byAdding: .day, value: -1, to: start) ?? start
-        }
-        return start
-    }
-
-    /// Same as `logicalDate(for:)`.
-    func logicalDay(for date: Date) -> Date { logicalDate(for: date) }
-
-    /// Weekday of the logical day containing `date` (1 = Sunday ... 7 = Saturday).
-    func weekday(for date: Date) -> Int {
-        Calendar.current.component(.weekday, from: logicalDate(for: date))
-    }
-
-    /// The real moment a logical day begins.
-    func actualStart(ofLogicalDay scheduledDay: Date) -> Date {
-        let calendar = Calendar.current
-        let start = calendar.startOfDay(for: scheduledDay)
-        return calendar.date(byAdding: .minute, value: minutes, to: start) ?? start
-    }
-
-    func isSameLogicalDay(_ lhs: Date, _ rhs: Date) -> Bool {
-        logicalDate(for: lhs) == logicalDate(for: rhs)
-    }
-
-    /// The real moment notifications for a scheduled day begin.
-    /// A time before the day boundary falls inside the logical day only on
-    /// the next calendar day (e.g. boundary 4:00, time 2:00 -> next day 2:00).
-    /// The logical day an actual calendar date plus start time
-    /// belongs to. A one-off task, a manually created
-    /// occurrence and 「今回分を編集」 take their date and start
-    /// time as an actual date and time: with a 4:00 boundary,
-    /// 12/27 3:00 is the 12/26 logical day, so it belongs to
-    /// the normal list on 12/26, not the future list. Without
-    /// a start time the calendar date is the logical day.
-    func logicalDay(calendarDay: Date, hasStartTime: Bool,
-                    hour: Int, minute: Int) -> Date {
-        let calendar = Calendar.current
-        let day = calendar.startOfDay(for: calendarDay)
-        guard hasStartTime, hour * 60 + minute < minutes else {
-            return day
-        }
-        return calendar.date(byAdding: .day, value: -1, to: day) ?? day
-    }
-
-    /// The actual calendar date a logical day plus start time
-    /// falls on, the inverse of `logicalDay(calendarDay:...)`:
-    /// editors and rows show this date with the start time, so
-    /// reopening and saving again never shifts the day.
-    func calendarDay(logicalDay: Date, hasStartTime: Bool,
-                     hour: Int, minute: Int) -> Date {
-        let calendar = Calendar.current
-        let day = calendar.startOfDay(for: logicalDay)
-        guard hasStartTime, hour * 60 + minute < minutes else {
-            return day
-        }
-        return calendar.date(byAdding: .day, value: 1, to: day) ?? day
-    }
-
-    func notificationStart(scheduledDay: Date, hour: Int, minute: Int) -> Date {
-        let calendar = Calendar.current
-        var day = calendar.startOfDay(for: scheduledDay)
-        if hour * 60 + minute < minutes {
-            day = calendar.date(byAdding: .day, value: 1, to: day) ?? day
-        }
-        return calendar.date(bySettingHour: hour, minute: minute, second: 0, of: day) ?? day
-    }
-
-    // Convenience wrappers using the stored boundary.
-    static func logicalDate(for date: Date) -> Date { current.logicalDate(for: date) }
-    static func logicalDay(for date: Date) -> Date { current.logicalDay(for: date) }
-    static func weekday(for date: Date) -> Int { current.weekday(for: date) }
-    static func actualStart(ofLogicalDay scheduledDay: Date) -> Date {
-        current.actualStart(ofLogicalDay: scheduledDay)
-    }
-    static func isSameLogicalDay(_ lhs: Date, _ rhs: Date) -> Bool {
-        current.isSameLogicalDay(lhs, rhs)
-    }
-    static func notificationStart(scheduledDay: Date, hour: Int, minute: Int) -> Date {
-        current.notificationStart(scheduledDay: scheduledDay, hour: hour, minute: minute)
-    }
-}
+// DayBoundary lives in Shared/DayBoundaryShared.swift: the
+// one logical-day judgement for the app and its surfaces.
 
 // MARK: - Repeat kind
 
@@ -424,41 +313,60 @@ enum TaskDeadlineKind: String, Codable, CaseIterable, Identifiable, Equatable {
 /// add immediately. The confirmation choice defaults to on when
 /// permission is first granted.
 enum TaskAddPermission {
-    static let linkAllowedKey = "pocketLink.taskAdd.linkAllowed"
-    static let linkConfirmationKey = "pocketLink.taskAdd.linkConfirmation"
-    static let shortcutAllowedKey = "pocketLink.taskAdd.shortcutAllowed"
-    static let shortcutConfirmationKey = "pocketLink.taskAdd.shortcutConfirmation"
+    // Keys and initial values live in AppSettings; the
+    // confirmation defaults differ from the share sheet's on
+    // purpose (see the definitions there).
+    static var linkAllowedKey: String {
+        AppSettings.key(.linkTaskAddAllowed)
+    }
+    static var linkConfirmationKey: String {
+        AppSettings.key(.linkTaskAddConfirmation)
+    }
+    static var shortcutAllowedKey: String {
+        AppSettings.key(.shortcutTaskAddAllowed)
+    }
+    static var shortcutConfirmationKey: String {
+        AppSettings.key(.shortcutTaskAddConfirmation)
+    }
     /// A task definition waiting for the confirmation screen, stored
     /// as JSON so a Shortcut can hand it to the app.
     static let pendingConfirmationKey = "pocketLink.taskAdd.pendingConfirmation"
 
     static var linkAllowed: Bool {
-        get { UserDefaults.standard.bool(forKey: linkAllowedKey) }
-        set { UserDefaults.standard.set(newValue, forKey: linkAllowedKey) }
+        get { AppSettings.bool(.linkTaskAddAllowed) }
+        set {
+            AppSettings.set(.bool(newValue), for: .linkTaskAddAllowed)
+        }
     }
     static var shortcutAllowed: Bool {
-        get { UserDefaults.standard.bool(forKey: shortcutAllowedKey) }
-        set { UserDefaults.standard.set(newValue, forKey: shortcutAllowedKey) }
+        get { AppSettings.bool(.shortcutTaskAddAllowed) }
+        set {
+            AppSettings.set(
+                .bool(newValue), for: .shortcutTaskAddAllowed)
+        }
     }
     static var linkConfirmation: Bool {
-        get { confirmation(forKey: linkConfirmationKey) }
-        set { UserDefaults.standard.set(newValue, forKey: linkConfirmationKey) }
+        // Unset means on (the AppSettings initial value):
+        // granting permission starts with the confirmation
+        // screen until the user turns it off.
+        get { AppSettings.bool(.linkTaskAddConfirmation) }
+        set {
+            AppSettings.set(
+                .bool(newValue), for: .linkTaskAddConfirmation)
+        }
     }
     static var shortcutConfirmation: Bool {
-        get { confirmation(forKey: shortcutConfirmationKey) }
-        set { UserDefaults.standard.set(newValue, forKey: shortcutConfirmationKey) }
-    }
-
-    private static func confirmation(forKey key: String) -> Bool {
-        // Unset means on: granting permission starts with the
-        // confirmation screen until the user turns it off.
-        UserDefaults.standard.object(forKey: key) as? Bool ?? true
+        get { AppSettings.bool(.shortcutTaskAddConfirmation) }
+        set {
+            AppSettings.set(
+                .bool(newValue), for: .shortcutTaskAddConfirmation)
+        }
     }
 
     static func storePendingConfirmation(_ definition: TaskDefinition) {
-        if let data = try? JSONEncoder().encode(definition) {
-            UserDefaults.standard.set(data, forKey: pendingConfirmationKey)
-        }
+        StoredJSON.save(
+            definition, key: pendingConfirmationKey,
+            defaults: .standard)
     }
 
     /// At most 3 additions per minute from each outside source
@@ -482,9 +390,11 @@ enum TaskAddPermission {
 
     static func takePendingConfirmation() -> TaskDefinition? {
         let defaults = UserDefaults.standard
-        guard let data = defaults.data(forKey: pendingConfirmationKey) else { return nil }
+        let definition = StoredJSON.load(
+            TaskDefinition.self, key: pendingConfirmationKey,
+            defaults: defaults)
         defaults.removeObject(forKey: pendingConfirmationKey)
-        return try? JSONDecoder().decode(TaskDefinition.self, from: data)
+        return definition
     }
 }
 
@@ -598,22 +508,23 @@ struct RepeatSchedule: Codable, Equatable {
     /// field falls back on its own. Optional fields may be absent
     /// without being recorded as a decode problem.
     init(from decoder: Decoder) throws {
+        _ = decoder.decodeIssues
         let container = try decoder.container(keyedBy: CodingKeys.self)
         kind = container.tolerant(
             TaskRepeatKind.self, forKey: .kind, default: .once,
             label: "繰り返しの種類")
-        weekdays = Array(Set(container.tolerantArray(
-            Int.self, forKey: .weekdays, label: "繰り返しの曜日")
-            .filter { (1...7).contains($0) })).sorted()
-        monthDay = min(max(container.tolerant(
-            Int.self, forKey: .monthDay, default: 1,
-            label: "繰り返しの日"), 1), 31)
-        intervalValue = max(container.tolerant(
-            Int.self, forKey: .intervalValue, default: 1,
-            label: "繰り返しの間隔"), 1)
-        yearMonth = container.tolerantOptional(
-            Int.self, forKey: .yearMonth, label: "繰り返しの月",
-            recordMissing: false).map { min(max($0, 1), 12) }
+        weekdays = Array(Set(container.tolerantIntArray(
+            forKey: .weekdays, label: "繰り返しの曜日",
+            range: 1...7))).sorted()
+        monthDay = container.tolerantInt(
+            forKey: .monthDay, default: 1,
+            label: "繰り返しの日", range: 1...31)
+        intervalValue = container.tolerantInt(
+            forKey: .intervalValue, default: 1,
+            label: "繰り返しの間隔", range: 1...Int.max)
+        yearMonth = container.tolerantOptionalInt(
+            forKey: .yearMonth, label: "繰り返しの月",
+            range: 1...12)
         normalDayShiftRaw = container.tolerantOptional(
             String.self, forKey: .normalDayShiftRaw,
             label: "繰り返しの通常の日へのずらし",
@@ -862,6 +773,7 @@ struct TaskDefinition: Identifiable, Codable, Equatable {
     /// lose the whole task list. Optional fields are legitimately
     /// absent in older data, so their absence is not recorded.
     init(from decoder: Decoder) throws {
+        _ = decoder.decodeIssues
         let container = try decoder.container(keyedBy: CodingKeys.self)
         id = container.tolerant(UUID.self, forKey: .id,
                                 default: UUID(), label: "タスク定義のID")
@@ -871,22 +783,26 @@ struct TaskDefinition: Identifiable, Codable, Equatable {
                                   default: "", label: "タスク定義の名前")
         memo = container.tolerant(String.self, forKey: .memo,
                                   default: "", label: "タスク定義のメモ")
-        hour = min(max(container.tolerant(Int.self, forKey: .hour,
-                                          default: 9, label: "タスク定義の開始時"), 0), 23)
-        minute = min(max(container.tolerant(Int.self, forKey: .minute,
-                                            default: 0, label: "タスク定義の開始分"), 0), 59)
+        hour = container.tolerantInt(
+            forKey: .hour, default: 9, label: "タスク定義の開始時",
+            range: 0...23)
+        minute = container.tolerantInt(
+            forKey: .minute, default: 0, label: "タスク定義の開始分",
+            range: 0...59)
         repeatKind = container.tolerant(TaskRepeatKind.self, forKey: .repeatKind,
                                         default: .once, label: "タスク定義の繰り返し")
-        weekdays = Array(Set(container.tolerantArray(
-            Int.self, forKey: .weekdays, label: "タスク定義の曜日")
-            .filter { (1...7).contains($0) })).sorted()
-        monthDay = min(max(container.tolerant(Int.self, forKey: .monthDay,
-                                              default: 1, label: "タスク定義の毎月の日"), 1), 31)
-        intervalValue = max(container.tolerant(Int.self, forKey: .intervalValue,
-                                               default: 1, label: "タスク定義の間隔"), 1)
-        yearMonth = container.tolerantOptional(
-            Int.self, forKey: .yearMonth, label: "タスク定義の毎年の月",
-            recordMissing: false).map { min(max($0, 1), 12) }
+        weekdays = Array(Set(container.tolerantIntArray(
+            forKey: .weekdays, label: "タスク定義の曜日",
+            range: 1...7))).sorted()
+        monthDay = container.tolerantInt(
+            forKey: .monthDay, default: 1,
+            label: "タスク定義の毎月の日", range: 1...31)
+        intervalValue = container.tolerantInt(
+            forKey: .intervalValue, default: 1,
+            label: "タスク定義の間隔", range: 1...Int.max)
+        yearMonth = container.tolerantOptionalInt(
+            forKey: .yearMonth, label: "タスク定義の毎年の月",
+            range: 1...12)
         normalDayShiftRaw = container.tolerantOptional(
             String.self, forKey: .normalDayShiftRaw,
             label: "タスク定義の通常の日へのずらし", recordMissing: false)
@@ -900,9 +816,9 @@ struct TaskDefinition: Identifiable, Codable, Equatable {
                                        default: true, label: "タスク定義の有効状態")
         createdAt = container.tolerant(Date.self, forKey: .createdAt,
                                        default: Date(), label: "タスク定義の作成日時")
-        estimateMinutes = container.tolerantOptional(
-            Int.self, forKey: .estimateMinutes, label: "タスク定義の目安時間",
-            recordMissing: false).map { min(max($0, 0), 1440) }
+        estimateMinutes = container.tolerantOptionalInt(
+            forKey: .estimateMinutes, label: "タスク定義の目安時間",
+            range: 0...1440)
         lastActualSeconds = container.tolerantOptional(
             Int.self, forKey: .lastActualSeconds, label: "タスク定義の前回の実際時間",
             recordMissing: false)
@@ -922,12 +838,12 @@ struct TaskDefinition: Identifiable, Codable, Equatable {
         deadlineKindRaw = container.tolerantOptional(
             String.self, forKey: .deadlineKindRaw, label: "タスク定義の期限の種類",
             recordMissing: false)
-        deadlineHour = container.tolerantOptional(
-            Int.self, forKey: .deadlineHour, label: "タスク定義の期限の時",
-            recordMissing: false).map { min(max($0, 0), 23) }
-        deadlineMinute = container.tolerantOptional(
-            Int.self, forKey: .deadlineMinute, label: "タスク定義の期限の分",
-            recordMissing: false).map { min(max($0, 0), 59) }
+        deadlineHour = container.tolerantOptionalInt(
+            forKey: .deadlineHour, label: "タスク定義の期限の時",
+            range: 0...23)
+        deadlineMinute = container.tolerantOptionalInt(
+            forKey: .deadlineMinute, label: "タスク定義の期限の分",
+            range: 0...59)
         autoExpire = container.tolerantOptional(
             Bool.self, forKey: .autoExpire, label: "タスク定義の期限切れ自動終了",
             recordMissing: false)
@@ -1305,6 +1221,7 @@ struct TaskOccurrence: Identifiable, Codable, Equatable {
     /// only. Overrides and other optional fields are legitimately
     /// absent in older data, so their absence is not recorded.
     init(from decoder: Decoder) throws {
+        _ = decoder.decodeIssues
         let container = try decoder.container(keyedBy: CodingKeys.self)
         id = container.tolerant(UUID.self, forKey: .id,
                                 default: UUID(), label: "タスク回のID")
@@ -1345,33 +1262,30 @@ struct TaskOccurrence: Identifiable, Codable, Equatable {
         overrideHasStartTime = container.tolerantOptional(
             Bool.self, forKey: .overrideHasStartTime,
             label: "タスク回の今回分の開始時間の有無", recordMissing: false)
-        overrideHour = container.tolerantOptional(
-            Int.self, forKey: .overrideHour, label: "タスク回の今回分の開始時",
-            recordMissing: false).map { min(max($0, 0), 23) }
-        overrideMinute = container.tolerantOptional(
-            Int.self, forKey: .overrideMinute, label: "タスク回の今回分の開始分",
-            recordMissing: false).map { min(max($0, 0), 59) }
+        overrideHour = container.tolerantOptionalInt(
+            forKey: .overrideHour, label: "タスク回の今回分の開始時",
+            range: 0...23)
+        overrideMinute = container.tolerantOptionalInt(
+            forKey: .overrideMinute, label: "タスク回の今回分の開始分",
+            range: 0...59)
         overrideEstimateSet = container.tolerantOptional(
             Bool.self, forKey: .overrideEstimateSet,
             label: "タスク回の今回分の目安時間の上書き", recordMissing: false)
-        overrideEstimateMinutes = container.tolerantOptional(
-            Int.self, forKey: .overrideEstimateMinutes,
-            label: "タスク回の今回分の目安時間", recordMissing: false)
-            .map { min(max($0, 0), 1440) }
+        overrideEstimateMinutes = container.tolerantOptionalInt(
+            forKey: .overrideEstimateMinutes,
+            label: "タスク回の今回分の目安時間", range: 0...1440)
         overrideDeadlineSet = container.tolerantOptional(
             Bool.self, forKey: .overrideDeadlineSet,
             label: "タスク回の今回分の期限の上書き", recordMissing: false)
         overrideDeadlineKindRaw = container.tolerantOptional(
             String.self, forKey: .overrideDeadlineKindRaw,
             label: "タスク回の今回分の期限の種類", recordMissing: false)
-        overrideDeadlineHour = container.tolerantOptional(
-            Int.self, forKey: .overrideDeadlineHour,
-            label: "タスク回の今回分の期限の時", recordMissing: false)
-            .map { min(max($0, 0), 23) }
-        overrideDeadlineMinute = container.tolerantOptional(
-            Int.self, forKey: .overrideDeadlineMinute,
-            label: "タスク回の今回分の期限の分", recordMissing: false)
-            .map { min(max($0, 0), 59) }
+        overrideDeadlineHour = container.tolerantOptionalInt(
+            forKey: .overrideDeadlineHour,
+            label: "タスク回の今回分の期限の時", range: 0...23)
+        overrideDeadlineMinute = container.tolerantOptionalInt(
+            forKey: .overrideDeadlineMinute,
+            label: "タスク回の今回分の期限の分", range: 0...59)
         overrideAutoExpire = container.tolerantOptional(
             Bool.self, forKey: .overrideAutoExpire,
             label: "タスク回の今回分の期限切れ自動終了", recordMissing: false)
@@ -1734,6 +1648,7 @@ struct TaskTemplate: Identifiable, Codable, Equatable {
     /// only. Optional fields are legitimately absent in older
     /// templates, so their absence is not recorded.
     init(from decoder: Decoder) throws {
+        _ = decoder.decodeIssues
         let container = try decoder.container(keyedBy: CodingKeys.self)
         id = container.tolerant(UUID.self, forKey: .id,
                                 default: UUID(), label: "テンプレートのID")
@@ -1745,28 +1660,32 @@ struct TaskTemplate: Identifiable, Codable, Equatable {
                                   default: "", label: "テンプレートのタスク名")
         memo = container.tolerant(String.self, forKey: .memo,
                                   default: "", label: "テンプレートのメモ")
-        hour = min(max(container.tolerant(Int.self, forKey: .hour,
-                                          default: 9, label: "テンプレートの開始時"), 0), 23)
-        minute = min(max(container.tolerant(Int.self, forKey: .minute,
-                                            default: 0, label: "テンプレートの開始分"), 0), 59)
+        hour = container.tolerantInt(
+            forKey: .hour, default: 9, label: "テンプレートの開始時",
+            range: 0...23)
+        minute = container.tolerantInt(
+            forKey: .minute, default: 0, label: "テンプレートの開始分",
+            range: 0...59)
         repeatKind = container.tolerant(TaskRepeatKind.self, forKey: .repeatKind,
                                         default: .once, label: "テンプレートの繰り返し")
-        weekdays = Array(Set(container.tolerantArray(
-            Int.self, forKey: .weekdays, label: "テンプレートの曜日")
-            .filter { (1...7).contains($0) })).sorted()
-        monthDay = min(max(container.tolerant(Int.self, forKey: .monthDay,
-                                              default: 1, label: "テンプレートの毎月の日"), 1), 31)
-        intervalValue = max(container.tolerant(Int.self, forKey: .intervalValue,
-                                               default: 1, label: "テンプレートの間隔"), 1)
-        yearMonth = container.tolerantOptional(
-            Int.self, forKey: .yearMonth, label: "テンプレートの毎年の月",
-            recordMissing: false).map { min(max($0, 1), 12) }
+        weekdays = Array(Set(container.tolerantIntArray(
+            forKey: .weekdays, label: "テンプレートの曜日",
+            range: 1...7))).sorted()
+        monthDay = container.tolerantInt(
+            forKey: .monthDay, default: 1,
+            label: "テンプレートの毎月の日", range: 1...31)
+        intervalValue = container.tolerantInt(
+            forKey: .intervalValue, default: 1,
+            label: "テンプレートの間隔", range: 1...Int.max)
+        yearMonth = container.tolerantOptionalInt(
+            forKey: .yearMonth, label: "テンプレートの毎年の月",
+            range: 1...12)
         normalDayShiftRaw = container.tolerantOptional(
             String.self, forKey: .normalDayShiftRaw,
             label: "テンプレートの通常の日へのずらし", recordMissing: false)
-        estimateMinutes = container.tolerantOptional(
-            Int.self, forKey: .estimateMinutes, label: "テンプレートの目安時間",
-            recordMissing: false).map { min(max($0, 0), 1440) }
+        estimateMinutes = container.tolerantOptionalInt(
+            forKey: .estimateMinutes, label: "テンプレートの目安時間",
+            range: 0...1440)
         skipNextIfPendingExists = container.tolerantOptional(
             Bool.self, forKey: .skipNextIfPendingExists,
             label: "テンプレートの未完了時の次回スキップ", recordMissing: false)
@@ -1776,12 +1695,12 @@ struct TaskTemplate: Identifiable, Codable, Equatable {
         deadlineKindRaw = container.tolerantOptional(
             String.self, forKey: .deadlineKindRaw, label: "テンプレートの期限の種類",
             recordMissing: false)
-        deadlineHour = container.tolerantOptional(
-            Int.self, forKey: .deadlineHour, label: "テンプレートの期限の時",
-            recordMissing: false).map { min(max($0, 0), 23) }
-        deadlineMinute = container.tolerantOptional(
-            Int.self, forKey: .deadlineMinute, label: "テンプレートの期限の分",
-            recordMissing: false).map { min(max($0, 0), 59) }
+        deadlineHour = container.tolerantOptionalInt(
+            forKey: .deadlineHour, label: "テンプレートの期限の時",
+            range: 0...23)
+        deadlineMinute = container.tolerantOptionalInt(
+            forKey: .deadlineMinute, label: "テンプレートの期限の分",
+            range: 0...59)
         autoExpire = container.tolerantOptional(
             Bool.self, forKey: .autoExpire, label: "テンプレートの期限切れ自動終了",
             recordMissing: false)
@@ -2069,6 +1988,7 @@ struct TaskDefinitionArchiveBackup: Codable, Equatable {
     }
 
     init(from decoder: Decoder) throws {
+        _ = decoder.decodeIssues
         let container = try decoder.container(keyedBy: CodingKeys.self)
         deletedDefinitions = container.tolerantArray(
             TaskDefinition.self, forKey: .deletedDefinitions,
@@ -2633,7 +2553,8 @@ final class TaskStore: ObservableObject {
 
     func setDayBoundaryMinutes(_ minutes: Int) {
         dayBoundaryMinutes = DayBoundary.normalised(minutes)
-        UserDefaults.standard.set(dayBoundaryMinutes, forKey: DayBoundary.defaultsKey)
+        AppSettings.set(.int(dayBoundaryMinutes),
+                        for: .dayBoundaryMinutes)
         generateOccurrences()
     }
 
@@ -2677,7 +2598,7 @@ final class TaskStore: ObservableObject {
             state.occurrences[index].status = .completed
             state.occurrences[index].completedAt = date
             state.occurrences[index].finishedLogicalDay =
-                DayBoundary.current.logicalDate(for: date)
+                DayBoundary.operationLogicalDay(at: date)
             state.occurrences[index].skippedAt = nil
             state.occurrences[index].startedAt = nil
             if let definition = state.displayDefinition(
@@ -2695,7 +2616,7 @@ final class TaskStore: ObservableObject {
             state.occurrences[index].status = .skipped
             state.occurrences[index].skippedAt = date
             state.occurrences[index].finishedLogicalDay =
-                DayBoundary.current.logicalDate(for: date)
+                DayBoundary.operationLogicalDay(at: date)
             state.occurrences[index].completedAt = nil
             state.occurrences[index].startedAt = nil
             DoneHistoryStore.removeAll(kind: .task, sourceID: occurrenceID)
@@ -2784,7 +2705,6 @@ final class TaskStore: ObservableObject {
             tagKinds: tagKinds,
             definitions: definitions,
             occurrences: occurrences,
-            dayBoundaryMinutes: dayBoundaryMinutes,
             photoDataByDefinitionID: photoData.isEmpty ? nil : photoData,
             templates: templates.isEmpty ? nil : templates,
             templatePhotoDataByTemplateID: templatePhotoData.isEmpty ? nil : templatePhotoData,
@@ -2844,7 +2764,8 @@ final class TaskStore: ObservableObject {
     /// same tag and text already exist), with fresh IDs so occurrences
     /// stay attached to the imported copy. In replace mode the imported
     /// state, including tag kinds and the day boundary, replaces the
-    /// current one. Returns the definition ID map used (identity
+    /// current one (日替わり時刻 aside: it is a behaviour
+    /// setting). Returns the definition ID map used (identity
     /// in replace mode).
     ///
     /// `archive` carries the deleted definitions and frozen
@@ -2956,8 +2877,10 @@ final class TaskStore: ObservableObject {
             where !definition.tag.isEmpty {
                 tagKinds[definition.tag] = .task
             }
-            dayBoundaryMinutes = DayBoundary.normalised(backup.dayBoundaryMinutes)
-            UserDefaults.standard.set(dayBoundaryMinutes, forKey: DayBoundary.defaultsKey)
+            // 日替わり時刻 is a behaviour setting, not part
+            // of the tasks: replacing tasks alone never
+            // changes it. Restore applies it with the
+            // appearance / behaviour settings.
         } else {
             for definition in activeImported + deletedImported {
                 definitionIDMap[definition.id] = UUID()
@@ -3718,7 +3641,7 @@ final class TaskStore: ObservableObject {
             state.occurrences[index].status = .expired
             state.occurrences[index].expiredAt = deadline
             state.occurrences[index].finishedLogicalDay =
-                boundary.logicalDate(for: deadline)
+                boundary.operationLogicalDay(at: deadline)
             state.occurrences[index].startedAt = nil
             DoneHistoryStore.removeAll(kind: .task, sourceID: occurrence.id)
             changed = true
@@ -3746,6 +3669,23 @@ final class TaskStore: ObservableObject {
         return result.startedExpired
     }
 
+    /// Generation as every entrance that can expire a started
+    /// task runs it: screen, home-screen update and day
+    /// rollover all stop the Pomodoro timer when a started
+    /// occurrence expires, through this one wrapper. Callers
+    /// that only generate (edits, store init) keep using
+    /// `generateOccurrences()` directly, as before.
+    @discardableResult
+    func generateOccurrencesEndingPomodoroIfNeeded(
+        now: Date = Date()
+    ) -> Bool {
+        let startedExpired = generateOccurrences(now: now)
+        if startedExpired {
+            PomodoroStore.perform(action: "end")
+        }
+        return startedExpired
+    }
+
     private nonisolated static func generateInState(
         _ state: inout State, boundary: DayBoundary, now: Date
     ) -> (changed: Bool, startedExpired: Bool) {
@@ -3769,7 +3709,7 @@ final class TaskStore: ObservableObject {
             && state.occurrences[index].finishedLogicalDay == nil {
             if let operatedAt = state.occurrences[index].operatedAt {
                 state.occurrences[index].finishedLogicalDay =
-                    boundary.logicalDate(for: operatedAt)
+                    boundary.operationLogicalDay(at: operatedAt)
                 changed = true
             }
         }
@@ -4333,7 +4273,7 @@ final class TaskStore: ObservableObject {
         state.occurrences[index].status = .completed
         state.occurrences[index].completedAt = date
         state.occurrences[index].finishedLogicalDay =
-            DayBoundary.current.logicalDate(for: date)
+            DayBoundary.operationLogicalDay(at: date)
         state.occurrences[index].skippedAt = nil
         state.occurrences[index].startedAt = nil
         let completedOccurrence = state.occurrences[index]
@@ -4421,7 +4361,7 @@ final class TaskStore: ObservableObject {
         state.occurrences[occurrenceIndex].status = .completed
         state.occurrences[occurrenceIndex].completedAt = date
         state.occurrences[occurrenceIndex].finishedLogicalDay =
-            DayBoundary.current.logicalDate(for: date)
+            DayBoundary.operationLogicalDay(at: date)
         state.occurrences[occurrenceIndex].skippedAt = nil
         state.occurrences[occurrenceIndex].startedAt = nil
         if let definitionIndex = state.definitions.firstIndex(
@@ -4474,7 +4414,7 @@ final class TaskStore: ObservableObject {
         state.occurrences[index].status = .skipped
         state.occurrences[index].skippedAt = date
         state.occurrences[index].finishedLogicalDay =
-            DayBoundary.current.logicalDate(for: date)
+            DayBoundary.operationLogicalDay(at: date)
         state.occurrences[index].completedAt = nil
         state.occurrences[index].startedAt = nil
         adopt(state)

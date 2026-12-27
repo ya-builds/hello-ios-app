@@ -269,6 +269,282 @@ enum PageArchiveStore {
         }
     }
 
+    // MARK: - Backup / restore
+
+    /// One saved page as a full backup carries it: the
+    /// archive file itself plus everything needed to put it
+    /// back (site, page URL, saved dates, update-check
+    /// validators). Only complete pages (archive and
+    /// metadata together, the same definition `load` uses)
+    /// are listed; an incomplete file is not a usable saved
+    /// page and stays for the cleanup confirmation.
+    struct BackupPageInfo {
+        var siteID: UUID
+        var pageURL: URL
+        var archiveURL: URL
+        var fileName: String
+        var savedAt: Date
+        var firstSavedAt: Date
+        var etag: String?
+        var lastModified: String?
+        var byteCount: Int64
+    }
+
+    /// Every saved page currently held, including pages of
+    /// deletion-pending and no-longer-registered sites, in
+    /// a stable order. A full backup is exactly this set.
+    static func backupPageInfos() -> [BackupPageInfo] {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let directory = Self.directory,
+              let files = try? FileManager.default
+                .contentsOfDirectory(
+                    at: directory,
+                    includingPropertiesForKeys: [.isDirectoryKey])
+        else { return [] }
+        var siteIDs: Set<UUID> = []
+        for file in files {
+            // Site directories, and legacy one-archive files
+            // (<siteID>.webarchive) not yet migrated.
+            if let id = UUID(
+                uuidString: file.deletingPathExtension()
+                    .lastPathComponent) {
+                siteIDs.insert(id)
+            }
+        }
+        var infos: [BackupPageInfo] = []
+        for siteID in siteIDs {
+            for page in savedPagesLocked(itemID: siteID) {
+                let byteCount = Int64(
+                    (try? page.archiveURL.resourceValues(
+                        forKeys: [.fileSizeKey]))?.fileSize ?? 0)
+                infos.append(BackupPageInfo(
+                    siteID: siteID, pageURL: page.pageURL,
+                    archiveURL: page.archiveURL,
+                    fileName: page.archiveURL.lastPathComponent,
+                    savedAt: page.savedAt,
+                    firstSavedAt: page.firstSavedAt,
+                    etag: page.etag,
+                    lastModified: page.lastModified,
+                    byteCount: byteCount))
+            }
+        }
+        return infos.sorted {
+            if $0.siteID != $1.siteID {
+                return $0.siteID.uuidString
+                    < $1.siteID.uuidString
+            }
+            if $0.firstSavedAt != $1.firstSavedAt {
+                return $0.firstSavedAt < $1.firstSavedAt
+            }
+            return normalizedPageKey($0.pageURL)
+                < normalizedPageKey($1.pageURL)
+        }
+    }
+
+    /// A saved page extracted from a backup ZIP and verified
+    /// (size and CRC), ready to be put back under
+    /// `destinationID` (the restored site, already mapped
+    /// by ID or registered URL by the caller).
+    struct RestoredSavedPage {
+        var destinationID: UUID
+        var pageURL: URL
+        var stagedArchiveURL: URL
+        var savedAt: Date
+        var firstSavedAt: Date
+        var etag: String?
+        var lastModified: String?
+        var byteCount: Int64
+    }
+
+    /// Replace restore: the held saved pages become exactly
+    /// the backup's. The new tree is built beside the
+    /// current one and swapped in by renaming directories,
+    /// so a failure while building leaves the current pages
+    /// untouched, and a failure during the swap puts the
+    /// old tree back. The catalogue is rebuilt to match.
+    /// Pages for the same destination site and page URL are
+    /// kept once (the first), which is how several
+    /// registrations of one URL meet the single restored
+    /// registration a replace produces.
+    static func replaceAllSavedPages(
+        with restored: [RestoredSavedPage]
+    ) throws {
+        guard let directory = Self.directory else {
+            throw BackupZipError.writeFailed
+        }
+        let parent = directory.deletingLastPathComponent()
+        let fileManager = FileManager.default
+        let newTree = parent.appendingPathComponent(
+            ".PageArchives-restore-\(UUID().uuidString)",
+            isDirectory: true)
+        let oldTree = parent.appendingPathComponent(
+            ".PageArchives-old-\(UUID().uuidString)",
+            isDirectory: true)
+        lock.lock()
+        defer { lock.unlock() }
+        var placed: [RestoredSavedPage] = []
+        do {
+            try fileManager.createDirectory(
+                at: newTree, withIntermediateDirectories: true)
+            var seen: Set<String> = []
+            for page in restored {
+                let key = page.destinationID.uuidString + "|"
+                    + normalizedPageKey(page.pageURL)
+                guard seen.insert(key).inserted else { continue }
+                let siteDir = newTree.appendingPathComponent(
+                    page.destinationID.uuidString,
+                    isDirectory: true)
+                try fileManager.createDirectory(
+                    at: siteDir, withIntermediateDirectories: true)
+                let base = pageFileName(for: page.pageURL)
+                try fileManager.copyItem(
+                    at: page.stagedArchiveURL,
+                    to: siteDir.appendingPathComponent(
+                        "\(base).webarchive"))
+                let metadata = Metadata(
+                    url: page.pageURL.absoluteString,
+                    savedAt: page.savedAt,
+                    firstSavedAt: page.firstSavedAt,
+                    etag: page.etag,
+                    lastModified: page.lastModified)
+                try JSONEncoder().encode(metadata).write(
+                    to: siteDir.appendingPathComponent(
+                        "\(base).json"),
+                    options: .atomic)
+                placed.append(page)
+            }
+        } catch {
+            try? fileManager.removeItem(at: newTree)
+            throw error
+        }
+        // Swap the trees. Until the new tree is in place,
+        // the old one can always be put back.
+        let hadCurrent = fileManager.fileExists(
+            atPath: directory.path)
+        do {
+            if hadCurrent {
+                try fileManager.moveItem(
+                    at: directory, to: oldTree)
+            }
+            do {
+                try fileManager.moveItem(
+                    at: newTree, to: directory)
+            } catch {
+                if hadCurrent {
+                    try? fileManager.moveItem(
+                        at: oldTree, to: directory)
+                }
+                throw error
+            }
+        } catch {
+            try? fileManager.removeItem(at: newTree)
+            throw error
+        }
+        try? fileManager.removeItem(at: oldTree)
+        if canSyncCatalog {
+            CoreDatabase.removeSavedPageCatalog(except: [])
+            for page in placed {
+                CoreDatabase.upsertSavedPageCatalog(
+                    SavedPageCatalogEntry(
+                        siteID: page.destinationID,
+                        urlString: page.pageURL.absoluteString,
+                        normalizedURL: normalizedPageKey(
+                            page.pageURL),
+                        fileName: pageFileName(for: page.pageURL)
+                            + ".webarchive",
+                        savedAt: page.savedAt,
+                        firstSavedAt: page.firstSavedAt,
+                        etag: page.etag,
+                        lastModified: page.lastModified,
+                        byteCount: page.byteCount))
+            }
+        }
+    }
+
+    /// Add restore: only pages the destination site does
+    /// not already have (by page URL) are added; a page
+    /// already held stays exactly as it is. Nothing is
+    /// deleted, so a failure part-way leaves current pages
+    /// untouched and only some additions missing.
+    /// Returns how many pages were added.
+    @discardableResult
+    static func addMissingSavedPages(
+        _ restored: [RestoredSavedPage]
+    ) throws -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        let fileManager = FileManager.default
+        var existingBySite: [UUID: Set<String>] = [:]
+        var added = 0
+        for page in restored {
+            if existingBySite[page.destinationID] == nil {
+                existingBySite[page.destinationID] = Set(
+                    savedPagesLocked(
+                        itemID: page.destinationID).map {
+                        normalizedPageKey($0.pageURL)
+                    })
+            }
+            let key = normalizedPageKey(page.pageURL)
+            guard existingBySite[page.destinationID]?
+                .contains(key) == false,
+                  let siteDir = itemDirectory(
+                    for: page.destinationID) else { continue }
+            try fileManager.createDirectory(
+                at: siteDir, withIntermediateDirectories: true)
+            let base = pageFileName(for: page.pageURL)
+            let archiveDestination = siteDir
+                .appendingPathComponent("\(base).webarchive")
+            // Write beside the destination first, then move
+            // into place, so an interrupted copy never
+            // leaves a half-written archive under the real
+            // name. An orphan archive file without metadata
+            // (not a usable page) is replaced.
+            let temporary = siteDir.appendingPathComponent(
+                ".restore-\(UUID().uuidString).tmp")
+            do {
+                try fileManager.copyItem(
+                    at: page.stagedArchiveURL, to: temporary)
+                if fileManager.fileExists(
+                    atPath: archiveDestination.path) {
+                    try fileManager.removeItem(
+                        at: archiveDestination)
+                }
+                try fileManager.moveItem(
+                    at: temporary, to: archiveDestination)
+            } catch {
+                try? fileManager.removeItem(at: temporary)
+                throw error
+            }
+            let metadata = Metadata(
+                url: page.pageURL.absoluteString,
+                savedAt: page.savedAt,
+                firstSavedAt: page.firstSavedAt,
+                etag: page.etag,
+                lastModified: page.lastModified)
+            try JSONEncoder().encode(metadata).write(
+                to: siteDir.appendingPathComponent(
+                    "\(base).json"),
+                options: .atomic)
+            existingBySite[page.destinationID]?.insert(key)
+            added += 1
+            if canSyncCatalog {
+                CoreDatabase.upsertSavedPageCatalog(
+                    SavedPageCatalogEntry(
+                        siteID: page.destinationID,
+                        urlString: page.pageURL.absoluteString,
+                        normalizedURL: key,
+                        fileName: "\(base).webarchive",
+                        savedAt: page.savedAt,
+                        firstSavedAt: page.firstSavedAt,
+                        etag: page.etag,
+                        lastModified: page.lastModified,
+                        byteCount: page.byteCount))
+            }
+        }
+        return added
+    }
+
     /// Returns the saved archive for the page being opened. When the
     /// exact page is not saved but the site has exactly one saved
     /// page on the same host (an ordinary one-page site whose final
@@ -334,6 +610,90 @@ enum PageArchiveStore {
               let main = archive["WebMainResource"] as? [String: Any],
               let htmlData = main["WebResourceData"] as? Data else { return nil }
         return String(decoding: htmlData, as: UTF8.self)
+    }
+
+    /// Hands a site's saved pages to the same-URL site a
+    /// replace restore put in its place (a different ID):
+    /// pages the destination does not have yet move over
+    /// with their catalogue rows, pages it already has stay
+    /// as they are, and nothing is deleted. The source
+    /// site's remaining files are left for the cleanup
+    /// confirmation, like any other orphan.
+    static func transferSavedPages(
+        from sourceID: UUID, to destinationID: UUID
+    ) {
+        guard sourceID != destinationID else { return }
+        lock.lock()
+        defer { lock.unlock() }
+        let pages = savedPagesLocked(itemID: sourceID)
+        guard !pages.isEmpty,
+              let destinationDir = itemDirectory(
+                for: destinationID) else { return }
+        let destinationKeys = Set(
+            savedPagesLocked(itemID: destinationID).map {
+                normalizedPageKey($0.pageURL)
+            })
+        var moved: [SavedPage] = []
+        for page in pages
+        where !destinationKeys.contains(
+            normalizedPageKey(page.pageURL)) {
+            do {
+                try FileManager.default.createDirectory(
+                    at: destinationDir,
+                    withIntermediateDirectories: true)
+                let archiveDestination = destinationDir
+                    .appendingPathComponent(
+                        page.archiveURL.lastPathComponent)
+                let metadataSource = page.archiveURL
+                    .deletingPathExtension()
+                    .appendingPathExtension("json")
+                let metadataDestination = destinationDir
+                    .appendingPathComponent(
+                        metadataSource.lastPathComponent)
+                guard !FileManager.default.fileExists(
+                    atPath: archiveDestination.path) else {
+                    continue
+                }
+                try FileManager.default.moveItem(
+                    at: page.archiveURL, to: archiveDestination)
+                if FileManager.default.fileExists(
+                    atPath: metadataSource.path) {
+                    try? FileManager.default.moveItem(
+                        at: metadataSource,
+                        to: metadataDestination)
+                }
+                moved.append(page)
+            } catch {
+                // Leave that page where it is; the restore
+                // itself must not fail over a saved page.
+                continue
+            }
+        }
+        guard !moved.isEmpty, canSyncCatalog else { return }
+        CoreDatabase.removeSavedPageCatalog(
+            siteID: sourceID,
+            normalizedURLs: moved.map {
+                normalizedPageKey($0.pageURL)
+            })
+        for page in moved {
+            let byteCount = Int64(
+                (try? destinationDir.appendingPathComponent(
+                    page.archiveURL.lastPathComponent)
+                    .resourceValues(forKeys: [.fileSizeKey]))?
+                    .fileSize ?? 0)
+            CoreDatabase.upsertSavedPageCatalog(
+                SavedPageCatalogEntry(
+                    siteID: destinationID,
+                    urlString: page.pageURL.absoluteString,
+                    normalizedURL: normalizedPageKey(
+                        page.pageURL),
+                    fileName: page.archiveURL.lastPathComponent,
+                    savedAt: page.savedAt,
+                    firstSavedAt: page.firstSavedAt,
+                    etag: page.etag,
+                    lastModified: page.lastModified,
+                    byteCount: byteCount))
+        }
     }
 
     /// Removes only the named saved pages of a site (the read

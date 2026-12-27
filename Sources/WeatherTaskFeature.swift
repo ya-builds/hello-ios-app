@@ -124,6 +124,7 @@ struct WeatherTaskState: Codable, Equatable {
     }
 
     init(from decoder: Decoder) throws {
+        _ = decoder.decodeIssues
         let container = try decoder.container(keyedBy: CodingKeys.self)
         enabled = try container.decodeIfPresent(Bool.self, forKey: .enabled) ?? false
         source = try container.decodeIfPresent(WeatherLocationSource.self, forKey: .source) ?? .current
@@ -137,8 +138,12 @@ struct WeatherTaskState: Codable, Equatable {
         lastCheckedDayKey = try container.decodeIfPresent(String.self, forKey: .lastCheckedDayKey)
         lastSummary = try container.decodeIfPresent(String.self, forKey: .lastSummary)
         startTimeEnabled = try container.decodeIfPresent(Bool.self, forKey: .startTimeEnabled) ?? false
-        startHour = min(max(try container.decodeIfPresent(Int.self, forKey: .startHour) ?? 7, 0), 23)
-        startMinute = min(max(try container.decodeIfPresent(Int.self, forKey: .startMinute) ?? 0, 0), 59)
+        startHour = container.tolerantInt(
+            forKey: .startHour, default: 7,
+            label: "天気タスクの開始時", range: 0...23)
+        startMinute = container.tolerantInt(
+            forKey: .startMinute, default: 0,
+            label: "天気タスクの開始分", range: 0...59)
         taskTag = try container.decodeIfPresent(String.self, forKey: .taskTag)
     }
 }
@@ -235,14 +240,15 @@ final class WeatherTaskStore: ObservableObject {
     private var candidateReplacementID: UUID?
 
     private let locationFetcher = OneShotLocationFetcher()
-    private let stateKey = "pocketLink.weatherTasks.v1"
+    private var stateKey: String { AppSettings.key(.weatherTasks) }
 
     /// Rain probability (%) at or above which an umbrella task is made.
     static let rainProbabilityThreshold = 50
 
     init() {
-        if let data = UserDefaults.standard.data(forKey: stateKey),
-           let decoded = try? JSONDecoder().decode(WeatherTaskState.self, from: data) {
+        if let decoded = StoredJSON.load(
+            WeatherTaskState.self, key: stateKey,
+            defaults: .standard) {
             state = Self.normalised(decoded)
         }
         statusText = state.lastSummary
@@ -345,9 +351,7 @@ final class WeatherTaskStore: ObservableObject {
     }
 
     private func save() {
-        if let data = try? JSONEncoder().encode(state) {
-            UserDefaults.standard.set(data, forKey: stateKey)
-        }
+        StoredJSON.save(state, key: stateKey, defaults: .standard)
     }
 
     static func dayKey(_ logicalDay: Date) -> String {

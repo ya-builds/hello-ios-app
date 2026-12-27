@@ -28,10 +28,13 @@ struct HealthStepsSegment: Codable, Equatable {
     }
 
     init(from decoder: Decoder) throws {
+        _ = decoder.decodeIssues
         let container = try decoder.container(keyedBy: CodingKeys.self)
         effectiveLogicalDay = try container.decode(Date.self, forKey: .effectiveLogicalDay)
         mode = try container.decodeIfPresent(HealthStepsMode.self, forKey: .mode) ?? .daily
-        goal = try container.decodeIfPresent(Int.self, forKey: .goal) ?? 5_000
+        goal = container.tolerantInt(
+            forKey: .goal, default: 5_000,
+            label: "ヘルスケア歩数の目標", range: 2_000...20_000)
     }
 }
 
@@ -55,10 +58,13 @@ struct HealthStepsState: Codable, Equatable {
     init() {}
 
     init(from decoder: Decoder) throws {
+        _ = decoder.decodeIssues
         let container = try decoder.container(keyedBy: CodingKeys.self)
         enabled = try container.decodeIfPresent(Bool.self, forKey: .enabled) ?? false
         mode = try container.decodeIfPresent(HealthStepsMode.self, forKey: .mode) ?? .daily
-        goal = try container.decodeIfPresent(Int.self, forKey: .goal) ?? 5_000
+        goal = container.tolerantInt(
+            forKey: .goal, default: 5_000,
+            label: "ヘルスケア歩数の目標", range: 2_000...20_000)
         activatedLogicalDay = try container.decodeIfPresent(Date.self, forKey: .activatedLogicalDay)
         segments = try container.decodeIfPresent([HealthStepsSegment].self, forKey: .segments) ?? []
         awardedPeriodKeys = try container.decodeIfPresent([String].self, forKey: .awardedPeriodKeys) ?? []
@@ -84,7 +90,7 @@ final class HealthStepsStore: ObservableObject {
     private var checkedPeriodKey: String?
 
     private let healthStore = HKHealthStore()
-    private let stateKey = "pocketLink.healthSteps.v1"
+    private var stateKey: String { AppSettings.key(.healthSteps) }
     private var rerunRequested = false
 
     init() {
@@ -97,8 +103,9 @@ final class HealthStepsStore: ObservableObject {
         // run, e.g. a startup contradiction) are unioned in, so
         // they are never lost or paid again.
         let awarded = Set(CoreDatabase.loadHealthAwards())
-        if let data = UserDefaults.standard.data(forKey: stateKey),
-           let decoded = try? JSONDecoder().decode(HealthStepsState.self, from: data) {
+        if let decoded = StoredJSON.load(
+            HealthStepsState.self, key: stateKey,
+            defaults: .standard) {
             var next = Self.normalised(decoded)
             next.awardedPeriodKeys = Array(
                 awarded.union(next.awardedPeriodKeys)).sorted()
@@ -207,9 +214,7 @@ final class HealthStepsStore: ObservableObject {
         if canSaveLedger {
             stored.awardedPeriodKeys = []
         }
-        if let data = try? JSONEncoder().encode(stored) {
-            UserDefaults.standard.set(data, forKey: stateKey)
-        }
+        StoredJSON.save(stored, key: stateKey, defaults: .standard)
         if canSaveLedger {
             CoreDatabase.saveHealthAwards(state.awardedPeriodKeys)
         }

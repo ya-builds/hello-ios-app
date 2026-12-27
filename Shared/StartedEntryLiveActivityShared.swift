@@ -527,24 +527,16 @@ actor StartedEntryLiveActivityManager {
     ) async -> Bool {
         let activities = Activity<StartedEntryLiveActivityAttributes>.activities
         guard enabled, !items.isEmpty else {
-            var changed = false
-            for activity in activities {
-                await activity.end(
-                    ActivityContent(state: activity.content.state,
-                                    staleDate: nil),
-                    dismissalPolicy: .immediate)
-                changed = true
-            }
             if items.isEmpty {
                 StartedEntrySelectionStore.selectedEntryID = nil
             }
             lastAppliedRelevanceScore = nil
-            LiveActivityLastAppliedContent.startedByEntryID = [:]
-            if changed {
-                await LiveActivityDynamicIslandPriority
-                    .refreshAllWhileLocked()
-            }
-            return changed
+            return await LiveActivityReconciler.endAll(
+                StartedEntryLiveActivityAttributes.self,
+                onCleared: {
+                    LiveActivityLastAppliedContent
+                        .startedByEntryID = [:]
+                })
         }
 
         // Keep the chosen entry while it is started. When it
@@ -639,85 +631,34 @@ actor StartedEntryLiveActivityManager {
         let relevanceScore = LiveActivityDynamicIslandPriority
             .startedScore(
                 mode: settings.dynamicIslandPriorityMode, rank: 0)
-        let activityContent = ActivityContent(
-            state: content,
+        let outcome = await LiveActivityReconciler.reconcile(
+            attributes: StartedEntryLiveActivityAttributes(
+                entryID: "started-entries",
+                kind: selectedNormalized.kind),
+            content: content,
             staleDate: content.estimateEndsAt,
-            relevanceScore: relevanceScore)
-
-        // Ended activities (eight-hour limit) ignore updates
-        // and are gone from the Dynamic Island while possibly
-        // remaining on the Lock Screen; clear them and request
-        // a fresh one below instead of updating them forever.
-        let liveActivities = activities.filter {
-            LiveActivityDynamicIslandPriority.isLive($0)
-        }
-        var endedChanged = false
-        for ended in activities where !liveActivities.contains(
-            where: { $0.id == ended.id }) {
-            await ended.end(
-                ActivityContent(state: ended.content.state,
-                                staleDate: nil),
-                dismissalPolicy: .immediate)
-            endedChanged = true
-        }
-        if liveActivities.isEmpty, endedChanged {
-            lastAppliedRelevanceScore = nil
-            LiveActivityLastAppliedContent.startedByEntryID = [:]
-        }
-        if let activity = liveActivities.first {
-            var changed = endedChanged
-            for duplicate in liveActivities.dropFirst() {
-                await duplicate.end(
-                    ActivityContent(state: duplicate.content.state,
-                                    staleDate: nil),
-                    dismissalPolicy: .immediate)
-                changed = true
-            }
-            guard activity.content.state != content
-                    || lastAppliedRelevanceScore != relevanceScore
-                    || activity.activityState == .stale
-                    || activity.content.staleDate != content.estimateEndsAt
-            else {
-                if changed {
-                    await LiveActivityDynamicIslandPriority
-                        .refreshAllWhileLocked()
-                }
-                return changed
-            }
-            await activity.update(activityContent)
-            LiveActivityLastAppliedContent
-                .startedByEntryID[activity.attributes.entryID] = content
+            relevanceScore: relevanceScore,
+            lastAppliedRelevanceScore: lastAppliedRelevanceScore,
+            refreshWhenUnchangedButCleaned: true,
+            recordApplied: { activity in
+                LiveActivityLastAppliedContent
+                    .startedByEntryID[activity.attributes.entryID] = content
+            },
+            onCleared: {
+                LiveActivityLastAppliedContent.startedByEntryID = [:]
+            })
+        switch outcome {
+        case .updated, .started:
             lastAppliedRelevanceScore = relevanceScore
-            await LiveActivityDynamicIslandPriority
-                .refreshAllWhileLocked()
-            return true
-        }
-        guard ActivityAuthorizationInfo().areActivitiesEnabled else {
-            lastAppliedRelevanceScore = nil
-            await LiveActivityDynamicIslandPriority
-                .refreshAllWhileLocked()
-            return endedChanged
-        }
-        do {
-            let activity = try Activity.request(
-                attributes: StartedEntryLiveActivityAttributes(
-                    entryID: "started-entries",
-                    kind: selectedNormalized.kind),
-                content: activityContent,
-                pushType: nil)
-            LiveActivityLastAppliedContent
-                .startedByEntryID[activity.attributes.entryID] = content
-            lastAppliedRelevanceScore = relevanceScore
-        } catch {
+        case .notAuthorized, .startFailed:
             // Starting from a widget extension may be rejected.
             // The app reconciles on launch/foreground.
             lastAppliedRelevanceScore = nil
-            await LiveActivityDynamicIslandPriority
-                .refreshAllWhileLocked()
-            return false
+        case .unchanged:
+            break
         }
-        await LiveActivityDynamicIslandPriority.refreshAllWhileLocked()
-        return true
+        return outcome.changed
     }
+
 }
 #endif

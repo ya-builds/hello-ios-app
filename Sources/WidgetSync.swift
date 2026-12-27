@@ -20,6 +20,15 @@ enum PhoneWidgetSync {
     }
 }
 
+/// Picker rows drawn from the one choice list in AppSettings,
+/// so a setting's choices and their order cannot drift
+/// between the settings screen, menus and backup messages.
+/// The tag type matches the picker's selection type.
+// Setting pickers list AppSettings.choices(...) inline with
+// ForEach and tag each row: wrapping the rows in a custom
+// subview can hide the tags from the picker's selection
+// label, so the rows stay direct children of each Picker.
+
 /// App-local copies of the widget / Live Activity background
 /// photos. The app keeps its own copy (so choosing and adjusting a
 /// photo still works, and export can include it, when App Group
@@ -985,10 +994,9 @@ struct OverdueColorPicker: View {
 
     var body: some View {
         Picker("超過の色", selection: $selection) {
-            Text("薄い赤").tag(RemainingOverdueColor.lightRed)
-            Text("赤").tag(RemainingOverdueColor.red)
-            Text("オレンジ").tag(RemainingOverdueColor.orange)
-            Text("色なし").tag(RemainingOverdueColor.none)
+            ForEach(RemainingOverdueColor.allCases, id: \.self) { color in
+                Text(color.label).tag(color)
+            }
         }
         .tint(.primary)
     }
@@ -1441,17 +1449,18 @@ struct PhoneWidgetSettingsSection: View {
             }
             .tint(.primary)
             Picker("表示範囲", selection: $scope) {
-                Text("残り全部").tag("all")
-                Text("今日の対象だけ").tag("today")
+                ForEach(AppSettings.choices(.widgetScope),
+                        id: \.value) { choice in
+                    Text(choice.label).tag(choice.value)
+                }
             }
             .tint(.primary)
             Toggle("任意サイトを含める", isOn: $includeOptional)
             Picker("背景", selection: $background) {
-                Text("季節テーマ").tag("seasonal")
-                Text("タグ色").tag("tag")
-                Text("アプリと合わせる").tag("app")
-                Text("写真").tag("photo")
-                Text("シンプル").tag("simple")
+                ForEach(AppSettings.choices(.widgetBackground),
+                        id: \.value) { choice in
+                    Text(choice.label).tag(choice.value)
+                }
             }
             .tint(.primary)
             Toggle("キャラクターを表示", isOn: $showCharacter)
@@ -1471,15 +1480,17 @@ struct PhoneWidgetSettingsSection: View {
                 }
             }
             Picker("ホーム画面の操作", selection: $homeActionMode) {
-                Text("即時").tag("immediate")
-                Text("二段階").tag("twoStep")
-                Text("表示のみ").tag("displayOnly")
+                ForEach(AppSettings.choices(.widgetHomeActionMode),
+                        id: \.value) { choice in
+                    Text(choice.label).tag(choice.value)
+                }
             }
             .tint(.primary)
             Picker("ロック画面の操作", selection: $lockActionMode) {
-                Text("即時").tag("immediate")
-                Text("二段階").tag("twoStep")
-                Text("表示のみ").tag("displayOnly")
+                ForEach(AppSettings.choices(.widgetLockActionMode),
+                        id: \.value) { choice in
+                    Text(choice.label).tag(choice.value)
+                }
             }
             .tint(.primary)
             Text("ここは新しいウィジェットの初期値です。置いたウィジェットは長押しの「ウィジェットを編集」で、タグ・背景・操作などを個別に変えられます。肉球が済み、足跡が今日はやらないです。")
@@ -1807,9 +1818,10 @@ struct SurfacePhotoSettingsView: View {
             }
 
             Picker("表示範囲", selection: $settings.mode) {
-                Text("全体表示").tag("fit")
-                Text("いっぱい").tag("fill")
-                Text("位置と拡大率").tag("adjust")
+                ForEach(AppSettings.choices(.surfacePhotoMode),
+                        id: \.value) { choice in
+                    Text(choice.label).tag(choice.value)
+                }
             }
             .pickerStyle(.segmented)
             .onChange(of: settings.mode) { _, _ in onChange() }

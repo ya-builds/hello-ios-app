@@ -350,6 +350,169 @@ actor LiveActivitySyncGate {
     }
 }
 
+/// The display-reconciliation steps all three Live Activity
+/// kinds share: ending everything when disabled / empty,
+/// clearing activities the system already ended (eight-hour
+/// limit; they ignore updates and are gone from the Dynamic
+/// Island while possibly remaining on the Lock Screen),
+/// ending duplicates, updating only when content, relevance,
+/// stale state or stale date changed, requesting a fresh
+/// activity when none is live and activities are authorised,
+/// and re-asserting Dynamic Island priority afterwards.
+/// What each kind shows (content, relevance, stale date,
+/// selection) stays with its manager, as do its own
+/// last-applied records: `recordApplied` / `onCleared` only
+/// maintain `LiveActivityLastAppliedContent`, which the
+/// priority refresh re-sends, so they run before it.
+/// Callers must hold `LiveActivitySyncGate`.
+enum LiveActivityReconciler {
+    enum Outcome {
+        /// A live activity already showed this content.
+        /// `cleaned` is true when ended / duplicate activities
+        /// were ended along the way.
+        case unchanged(cleaned: Bool)
+        case updated
+        case started
+        /// No live activity and activities are not authorised.
+        case notAuthorized(cleaned: Bool)
+        /// Requesting a fresh activity was rejected (for
+        /// example from a widget extension); the next app
+        /// sync retries.
+        case startFailed(cleaned: Bool)
+
+        /// Whether anything was created, updated or ended,
+        /// as the started-entry manager reports it. A failed
+        /// start reports false even when cleanup happened,
+        /// matching that manager's previous behaviour.
+        var changed: Bool {
+            switch self {
+            case .unchanged(let cleaned),
+                 .notAuthorized(let cleaned):
+                return cleaned
+            case .updated, .started:
+                return true
+            case .startFailed:
+                return false
+            }
+        }
+    }
+
+    /// Ends every activity of the kind. Returns whether any
+    /// existed; priority is re-asserted only then, so the
+    /// next kind moves to the front.
+    @discardableResult
+    static func endAll<Attributes: ActivityAttributes>(
+        _ attributes: Attributes.Type,
+        onCleared: () -> Void = {}
+    ) async -> Bool {
+        let activities = Activity<Attributes>.activities
+        for activity in activities {
+            await activity.end(
+                ActivityContent(
+                    state: activity.content.state, staleDate: nil),
+                dismissalPolicy: .immediate)
+        }
+        onCleared()
+        if !activities.isEmpty {
+            await LiveActivityDynamicIslandPriority
+                .refreshAllWhileLocked()
+        }
+        return !activities.isEmpty
+    }
+
+    static func reconcile<Attributes: ActivityAttributes>(
+        attributes: Attributes,
+        content: Attributes.ContentState,
+        staleDate: Date?,
+        relevanceScore: Double,
+        lastAppliedRelevanceScore: Double?,
+        needsUpdate: (Activity<Attributes>) -> Bool = { _ in false },
+        refreshWhenUnchangedButCleaned: Bool = false,
+        recordApplied: (Activity<Attributes>) -> Void = { _ in },
+        onCleared: () -> Void = {},
+        onUnchanged: (Activity<Attributes>) -> Void = { _ in },
+        onWillUpdate: (Activity<Attributes>) -> Void = { _ in },
+        onStarted: () -> Void = {},
+        onStartFailed: (Error) -> Void = { _ in }
+    ) async -> Outcome {
+        let activities = Activity<Attributes>.activities
+        let liveActivities = activities.filter {
+            LiveActivityDynamicIslandPriority.isLive($0)
+        }
+        var cleaned = false
+        for ended in activities where !liveActivities.contains(
+            where: { $0.id == ended.id }) {
+            await ended.end(
+                ActivityContent(
+                    state: ended.content.state, staleDate: nil),
+                dismissalPolicy: .immediate)
+            cleaned = true
+        }
+        if liveActivities.isEmpty, !activities.isEmpty {
+            onCleared()
+        }
+        let activityContent = ActivityContent(
+            state: content,
+            staleDate: staleDate,
+            relevanceScore: relevanceScore)
+        if let activity = liveActivities.first {
+            // Each kind has one activity; end duplicates.
+            for duplicate in liveActivities.dropFirst() {
+                await duplicate.end(
+                    ActivityContent(
+                        state: duplicate.content.state,
+                        staleDate: nil),
+                    dismissalPolicy: .immediate)
+                cleaned = true
+            }
+            // A stale activity, or one whose stale date has
+            // moved, is updated even when the content itself
+            // is unchanged; otherwise it stays stale and can
+            // drop out of the Dynamic Island while remaining
+            // on the Lock Screen.
+            guard activity.content.state != content
+                    || lastAppliedRelevanceScore != relevanceScore
+                    || activity.activityState == .stale
+                    || activity.content.staleDate != staleDate
+                    || needsUpdate(activity) else {
+                onUnchanged(activity)
+                if cleaned, refreshWhenUnchangedButCleaned {
+                    await LiveActivityDynamicIslandPriority
+                        .refreshAllWhileLocked()
+                }
+                return .unchanged(cleaned: cleaned)
+            }
+            onWillUpdate(activity)
+            await activity.update(activityContent)
+            recordApplied(activity)
+            await LiveActivityDynamicIslandPriority
+                .refreshAllWhileLocked()
+            return .updated
+        }
+        guard ActivityAuthorizationInfo().areActivitiesEnabled else {
+            await LiveActivityDynamicIslandPriority
+                .refreshAllWhileLocked()
+            return .notAuthorized(cleaned: cleaned)
+        }
+        do {
+            let activity = try Activity.request(
+                attributes: attributes,
+                content: activityContent,
+                pushType: nil)
+            recordApplied(activity)
+            onStarted()
+            await LiveActivityDynamicIslandPriority
+                .refreshAllWhileLocked()
+            return .started
+        } catch {
+            onStartFailed(error)
+            await LiveActivityDynamicIslandPriority
+                .refreshAllWhileLocked()
+            return .startFailed(cleaned: cleaned)
+        }
+    }
+}
+
 /// Starts, updates and ends the single Pomodoro Live Activity.
 ///
 /// The countdown itself is rendered by iOS from `endsAt`, so this
@@ -452,50 +615,24 @@ actor PomodoroLiveActivityManager {
             return
         }
         lastAppliedStateUpdatedAt = state.updatedAt
-        let activities = Activity<PomodoroLiveActivityAttributes>.activities
 
         guard settings.effectivePomodoroLiveActivityEnabled, state.phase != .idle else {
             lastAppliedContent = nil
             lastAppliedEnabled = settings.effectivePomodoroLiveActivityEnabled
             lastAppliedRelevanceScore = nil
+            let activities = Activity<PomodoroLiveActivityAttributes>.activities
             if !activities.isEmpty {
                 PomodoroDiagnostic.record(
                     "同期 \(source) Live Activity終了 \(activities.count)件")
             }
-            for activity in activities {
-                await activity.end(
-                    ActivityContent(state: activity.content.state, staleDate: nil),
-                    dismissalPolicy: .immediate
-                )
-            }
-            LiveActivityLastAppliedContent.pomodoro = nil
-            if !activities.isEmpty {
-                // Pomodoro ended: the next kind in the current
-                // priority order moves to the front automatically.
-                await LiveActivityDynamicIslandPriority.refreshAllWhileLocked()
-            }
+            // Pomodoro ended: the next kind in the current
+            // priority order moves to the front automatically.
+            await LiveActivityReconciler.endAll(
+                PomodoroLiveActivityAttributes.self,
+                onCleared: {
+                    LiveActivityLastAppliedContent.pomodoro = nil
+                })
             return
-        }
-
-        // An activity the system already ended (eight-hour
-        // limit) still appears in `activities` and can still
-        // be on the Lock Screen, but it is gone from the
-        // Dynamic Island and ignores updates. Clear it and
-        // fall through to requesting a fresh one below.
-        let liveActivities = activities.filter {
-            LiveActivityDynamicIslandPriority.isLive($0)
-        }
-        for ended in activities where !liveActivities.contains(
-            where: { $0.id == ended.id }) {
-            await ended.end(
-                ActivityContent(state: ended.content.state, staleDate: nil),
-                dismissalPolicy: .immediate
-            )
-        }
-        if liveActivities.isEmpty, !activities.isEmpty {
-            lastAppliedContent = nil
-            lastAppliedRelevanceScore = nil
-            LiveActivityLastAppliedContent.pomodoro = nil
         }
 
         let context = displayContext ?? .fromSnapshot()
@@ -529,80 +666,61 @@ actor PomodoroLiveActivityManager {
             phase: state.phase,
             isPaused: state.isPaused
         )
-        let activityContent = ActivityContent(
-            state: content,
+        let extraNeedsUpdate = lastAppliedEnabled != true
+            || lastAppliedContent != content
+        let outcome = await LiveActivityReconciler.reconcile(
+            attributes: PomodoroLiveActivityAttributes(),
+            content: content,
             staleDate: staleDate,
-            relevanceScore: relevanceScore
-        )
-
-        if let activity = liveActivities.first {
-            // End duplicates defensively; Pomodoro has one session.
-            for duplicate in liveActivities.dropFirst() {
-                await duplicate.end(
-                    ActivityContent(state: duplicate.content.state, staleDate: nil),
-                    dismissalPolicy: .immediate
-                )
-            }
-            guard lastAppliedEnabled != true
-                    || lastAppliedContent != content
-                    || lastAppliedRelevanceScore != relevanceScore
-                    || activity.content.state != content
-                    || activity.activityState == .stale
-                    || activity.content.staleDate != staleDate else {
+            relevanceScore: relevanceScore,
+            lastAppliedRelevanceScore: lastAppliedRelevanceScore,
+            needsUpdate: { _ in extraNeedsUpdate },
+            recordApplied: { _ in
+                LiveActivityLastAppliedContent.pomodoro = content
+            },
+            onCleared: {
+                LiveActivityLastAppliedContent.pomodoro = nil
+            },
+            onUnchanged: { activity in
                 if isOperationSource {
                     PomodoroDiagnostic.record(
                         "同期見送り \(source) 内容が同じため"
                         + " 表示中=\(activity.content.state.phaseRaw)"
                         + "/\(activity.content.state.isPaused ? "停止中" : "実行中")")
                 }
-                return
-            }
-            PomodoroDiagnostic.record(
-                "同期 \(source) Live Activity更新"
-                + " 表示中=\(activity.content.state.phaseRaw)"
-                + "/\(activity.content.state.isPaused ? "停止中" : "実行中")"
-                + " → \(content.phaseRaw)"
-                + "/\(content.isPaused ? "停止中" : "実行中")")
-            await activity.update(activityContent)
-            LiveActivityLastAppliedContent.pomodoro = content
+            },
+            onWillUpdate: { activity in
+                PomodoroDiagnostic.record(
+                    "同期 \(source) Live Activity更新"
+                    + " 表示中=\(activity.content.state.phaseRaw)"
+                    + "/\(activity.content.state.isPaused ? "停止中" : "実行中")"
+                    + " → \(content.phaseRaw)"
+                    + "/\(content.isPaused ? "停止中" : "実行中")")
+            },
+            onStarted: {
+                PomodoroDiagnostic.record(
+                    "同期 \(source) Live Activity開始 \(content.phaseRaw)")
+            },
+            onStartFailed: { error in
+                PomodoroDiagnostic.record(
+                    "同期 \(source) Live Activity開始失敗 \(error)")
+            })
+        switch outcome {
+        case .updated, .started:
             lastAppliedContent = content
             lastAppliedEnabled = true
             lastAppliedRelevanceScore = relevanceScore
-            await LiveActivityDynamicIslandPriority.refreshAllWhileLocked()
-            return
-        }
-
-        guard ActivityAuthorizationInfo().areActivitiesEnabled else {
+        case .notAuthorized, .startFailed:
+            // A widget extension may not be allowed to start
+            // the activity. Leave lastAppliedContent unset so
+            // opening the app retries with the same state.
             lastAppliedContent = nil
             lastAppliedEnabled = true
             lastAppliedRelevanceScore = nil
-            await LiveActivityDynamicIslandPriority.refreshAllWhileLocked()
-            return
+        case .unchanged:
+            break
         }
-
-        do {
-            _ = try Activity.request(
-                attributes: PomodoroLiveActivityAttributes(),
-                content: activityContent,
-                pushType: nil
-            )
-            LiveActivityLastAppliedContent.pomodoro = content
-            lastAppliedContent = content
-            lastAppliedEnabled = true
-            lastAppliedRelevanceScore = relevanceScore
-            PomodoroDiagnostic.record(
-                "同期 \(source) Live Activity開始 \(content.phaseRaw)")
-        } catch {
-            PomodoroDiagnostic.record(
-                "同期 \(source) Live Activity開始失敗 \(error)")
-            // A widget extension may not be allowed to start the
-            // activity. Leave lastAppliedContent unset so opening the
-            // app retries with the same Pomodoro state.
-            lastAppliedContent = nil
-            lastAppliedEnabled = true
-            lastAppliedRelevanceScore = nil
-        }
-        await LiveActivityDynamicIslandPriority.refreshAllWhileLocked()
     }
+
 }
 #endif

@@ -46,12 +46,12 @@ struct PomodoroView: View {
     @Environment(\.colorScheme) private var colorScheme
     @StateObject private var model = PomodoroViewModel()
     @StateObject private var rewardPoints = RewardPointsStore()
-    @AppStorage("pocketLink.themeColor") private var themeColorRaw = "teal"
-    @AppStorage("pocketLink.character") private var characterRaw = "bear"
-    @AppStorage("pocketLink.characterDisplayMode") private var characterDisplayModeRaw = "large"
-    @AppStorage("pocketLink.widgetShowCharacter") private var widgetShowCharacter = true
-    @AppStorage("pocketLink.bearAccessory") private var bearAccessory = "season"
-    @AppStorage("pocketLink.bearScarfColor") private var bearScarfColorRaw = "theme"
+    @AppStorage(AppSettings.key(.themeColor)) private var themeColorRaw = AppSettings.defaultString(.themeColor)
+    @AppStorage(AppSettings.key(.character)) private var characterRaw = AppSettings.defaultString(.character)
+    @AppStorage(AppSettings.key(.characterDisplayMode)) private var characterDisplayModeRaw = AppSettings.defaultString(.characterDisplayMode)
+    @AppStorage(AppSettings.key(.widgetShowCharacter)) private var widgetShowCharacter = AppSettings.defaultBool(.widgetShowCharacter)
+    @AppStorage(AppSettings.key(.bearAccessory)) private var bearAccessory = AppSettings.defaultString(.bearAccessory)
+    @AppStorage(AppSettings.key(.bearScarfColor)) private var bearScarfColorRaw = AppSettings.defaultString(.bearScarfColor)
     @State private var customFocusText = ""
 
     private var seasonalTheme: SeasonalThemeDefinition { rewardPoints.resolvedTheme }

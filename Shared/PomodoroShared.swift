@@ -366,6 +366,13 @@ enum RemainingOverdueColor: String, Codable, Equatable, CaseIterable {
     case orange
     case none
 
+    /// Choice names and order are defined once in AppSettings
+    /// (the list setting); each kind keeps its own value.
+    var label: String {
+        AppSettings.choiceLabel(.listOverdueColor, value: rawValue)
+            ?? rawValue
+    }
+
     /// Hex for the colored choices; nil for 色なし.
     var hex: String? {
         switch self {
@@ -1682,7 +1689,9 @@ enum PomodoroStore {
     static let changedNotification = Notification.Name("pocketLink.pomodoroChanged")
     static var appGroupID: String { PhoneWidgetAppGroup.id }
     static var isAppGroupAvailable: Bool { PhoneWidgetAppGroup.isAvailable }
-    private static let settingsKey = "pomodoro.settings.v1"
+    private static var settingsKey: String {
+        AppSettings.key(.pomodoroSettings)
+    }
     private static let stateKey = "pomodoro.state.v1"
 
     /// Shared storage when the App Group is actually granted.
@@ -1705,16 +1714,15 @@ enum PomodoroStore {
     }
 
     private static func decodeSettings(from defaults: UserDefaults?) -> PomodoroSettings? {
-        guard let data = defaults?.data(forKey: settingsKey) else { return nil }
-        return try? JSONDecoder().decode(PomodoroSettings.self, from: data)
+        StoredJSON.load(
+            PomodoroSettings.self, key: settingsKey, defaults: defaults)
     }
 
     private static func writeSettings(_ settings: PomodoroSettings,
                                       to defaults: UserDefaults?) {
-        guard let defaults,
-              let data = try? JSONEncoder().encode(settings.normalized) else { return }
-        defaults.set(data, forKey: settingsKey)
-        defaults.synchronize()
+        StoredJSON.save(
+            settings.normalized, key: settingsKey,
+            defaults: defaults, synchronize: true)
     }
 
     static func loadSettings() -> PomodoroSettings {
@@ -1752,25 +1760,16 @@ enum PomodoroStore {
         #endif
     }
 
-    /// Mirrors the master notification switch locally as well as in
-    /// the App Group, so phase-end notifications still respect it
-    /// when sharing is unavailable.
-    static func saveNotificationEnabled(_ enabled: Bool) {
-        localDefaults?.set(enabled, forKey: "notification.enabled.v1")
-        sharedDefaults?.set(enabled, forKey: "notification.enabled.v1")
-    }
-
     private static func decodeState(from defaults: UserDefaults?) -> PomodoroState? {
-        guard let data = defaults?.data(forKey: stateKey) else { return nil }
-        return try? JSONDecoder().decode(PomodoroState.self, from: data)
+        StoredJSON.load(
+            PomodoroState.self, key: stateKey, defaults: defaults)
     }
 
     private static func writeState(_ state: PomodoroState,
                                    to defaults: UserDefaults?) {
-        guard let defaults,
-              let data = try? JSONEncoder().encode(state) else { return }
-        defaults.set(data, forKey: stateKey)
-        defaults.synchronize()
+        StoredJSON.save(
+            state, key: stateKey, defaults: defaults,
+            synchronize: true)
     }
 
     private static func newestStoredState() -> PomodoroState? {
@@ -1895,10 +1894,10 @@ enum PomodoroStore {
     static func schedulePhaseEndNotification(for state: PomodoroState) {
         #if os(iOS)
         let center = UNUserNotificationCenter.current()
-        let notificationEnabled = sharedDefaults?.object(forKey: "notification.enabled.v1") != nil
-            ? sharedDefaults?.bool(forKey: "notification.enabled.v1")
-            : (localDefaults?.object(forKey: "notification.enabled.v1") != nil
-                ? localDefaults?.bool(forKey: "notification.enabled.v1") : nil)
+        // The one notification master switch, the same value
+        // remaining-item notifications and reminders read.
+        // Never set counts as on, as before.
+        let notificationEnabled = NotificationMasterStore.currentValue()
         if notificationEnabled == false {
             center.removePendingNotificationRequests(withIdentifiers: ["pomodoro.phaseEnd"])
             return

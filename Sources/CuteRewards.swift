@@ -357,9 +357,10 @@ struct CustomBackgroundSettingsView: View {
             }
 
             Picker("表示範囲", selection: $mode) {
-                Text("全体表示").tag("fit")
-                Text("画面いっぱい").tag("fill")
-                Text("位置と拡大率").tag("adjust")
+                ForEach(AppSettings.choices(.customBackgroundMode),
+                        id: \.value) { choice in
+                    Text(choice.label).tag(choice.value)
+                }
             }
             .pickerStyle(.segmented)
 

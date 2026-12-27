@@ -30,24 +30,10 @@ struct ShareSiteCatalog: Codable, Equatable {
 enum ShareSiteStore {
     private static let inboxKey = "shareSite.inbox.v1"
     private static let catalogKey = "shareSite.catalog.v1"
-    private static let fallbackGroupID = "group.com.ya-builds.mainichi-chotto.widget"
-
-    /// Same resolution as PhoneWidgetAppGroup: SideStore/AltStore
-    /// rewrites ALTAppGroups to the signing team's actual group.
-    private static var groupID: String {
-        if let groups = Bundle.main.object(forInfoDictionaryKey: "ALTAppGroups") as? [String],
-           let first = groups.first(where: { !$0.isEmpty }) {
-            return first
-        }
-        return fallbackGroupID
-    }
 
     static var defaults: UserDefaults? {
-        guard FileManager.default.containerURL(
-            forSecurityApplicationGroupIdentifier: groupID) != nil else {
-            return nil
-        }
-        return UserDefaults(suiteName: groupID)
+        AppGroupResolver.defaults(
+            fallbackID: AppGroupResolver.phoneFallbackID)
     }
 
     static var isAvailable: Bool { defaults != nil }
@@ -71,11 +57,9 @@ enum ShareSiteStore {
     // MARK: Inbox (extension writes, app imports)
 
     static func loadInbox() -> [ShareSiteInboxEntry] {
-        guard let data = defaults?.data(forKey: inboxKey),
-              let decoded = try? JSONDecoder().decode([ShareSiteInboxEntry].self, from: data) else {
-            return []
-        }
-        return decoded
+        StoredJSON.load(
+            [ShareSiteInboxEntry].self, key: inboxKey,
+            defaults: defaults) ?? []
     }
 
     @discardableResult
@@ -83,9 +67,7 @@ enum ShareSiteStore {
         guard let defaults else { return false }
         var entries = loadInbox()
         entries.append(entry)
-        guard let data = try? JSONEncoder().encode(entries) else { return false }
-        defaults.set(data, forKey: inboxKey)
-        return true
+        return StoredJSON.save(entries, key: inboxKey, defaults: defaults)
     }
 
     static func removeFromInbox(ids: Set<UUID>) {
@@ -93,21 +75,20 @@ enum ShareSiteStore {
         let remaining = loadInbox().filter { !ids.contains($0.id) }
         if remaining.isEmpty {
             defaults.removeObject(forKey: inboxKey)
-        } else if let data = try? JSONEncoder().encode(remaining) {
-            defaults.set(data, forKey: inboxKey)
+        } else {
+            StoredJSON.save(remaining, key: inboxKey, defaults: defaults)
         }
     }
 
     // MARK: Catalog (app publishes, extension reads)
 
     static func loadCatalog() -> ShareSiteCatalog? {
-        guard let data = defaults?.data(forKey: catalogKey) else { return nil }
-        return try? JSONDecoder().decode(ShareSiteCatalog.self, from: data)
+        StoredJSON.load(
+            ShareSiteCatalog.self, key: catalogKey, defaults: defaults)
     }
 
     static func saveCatalog(_ catalog: ShareSiteCatalog) {
-        guard let defaults, let data = try? JSONEncoder().encode(catalog) else { return }
-        defaults.set(data, forKey: catalogKey)
+        StoredJSON.save(catalog, key: catalogKey, defaults: defaults)
     }
 }
 #endif

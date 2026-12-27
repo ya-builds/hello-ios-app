@@ -349,19 +349,25 @@ struct PhoneWidgetDay: Codable, Equatable {
 /// Defaults chosen in the app. A widget's own long-press configuration
 /// wins over these; "automatic" in the widget means "use these".
 struct PhoneWidgetDefaults: Codable, Equatable {
-    var tag: String = "すべて"
+    // Initial values are defined once in AppSettings.
+    var tag: String = AppSettings.defaultString(.widgetTag)
     /// "all" or "today".
-    var scope: String = "all"
-    var includeOptional: Bool = true
+    var scope: String = AppSettings.defaultString(.widgetScope)
+    var includeOptional: Bool = AppSettings.defaultBool(
+        .widgetIncludeOptional)
     /// "tag", "seasonal", "app", "simple" or "photo".
-    var background: String = "seasonal"
-    var showCharacter: Bool = true
+    var background: String = AppSettings.defaultString(
+        .widgetBackground)
+    var showCharacter: Bool = AppSettings.defaultBool(
+        .widgetShowCharacter)
     /// Optional so snapshots/backups saved by older versions decode;
     /// nil means the row background is shown.
     var showRowBackground: Bool? = nil
     /// "immediate", "twoStep" or "displayOnly".
-    var homeActionMode: String = "immediate"
-    var lockActionMode: String = "displayOnly"
+    var homeActionMode: String = AppSettings.defaultString(
+        .widgetHomeActionMode)
+    var lockActionMode: String = AppSettings.defaultString(
+        .widgetLockActionMode)
     /// Optional so snapshots/backups saved by older versions decode.
     var widgetPhoto: SurfacePhotoSettings? = nil
     var liveActivityPhoto: SurfacePhotoSettings? = nil
@@ -385,36 +391,41 @@ extension PhoneWidgetDefaults {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         tag = container.tolerant(
             String.self, forKey: .tag,
-            default: "すべて", label: "ウィジェットのタグ")
+            default: AppSettings.defaultString(.widgetTag),
+            label: AppSettings.label(.widgetTag))
         scope = container.tolerant(
             String.self, forKey: .scope,
-            default: "all", label: "ウィジェットの表示範囲")
+            default: AppSettings.defaultString(.widgetScope),
+            label: AppSettings.label(.widgetScope))
         includeOptional = container.tolerant(
             Bool.self, forKey: .includeOptional,
-            default: true, label: "ウィジェットの任意サイト表示")
+            default: AppSettings.defaultBool(.widgetIncludeOptional),
+            label: AppSettings.label(.widgetIncludeOptional))
         background = container.tolerant(
             String.self, forKey: .background,
-            default: "seasonal", label: "ウィジェットの背景")
+            default: AppSettings.defaultString(.widgetBackground),
+            label: AppSettings.label(.widgetBackground))
         showCharacter = container.tolerant(
             Bool.self, forKey: .showCharacter,
-            default: true, label: "ウィジェットのキャラクター表示")
+            default: AppSettings.defaultBool(.widgetShowCharacter),
+            label: AppSettings.label(.widgetShowCharacter))
         showRowBackground = container.tolerantOptional(
             Bool.self, forKey: .showRowBackground,
-            label: "ウィジェットの行の背景表示")
+            label: AppSettings.label(.widgetShowRowBackground))
         homeActionMode = container.tolerant(
             String.self, forKey: .homeActionMode,
-            default: "immediate",
-            label: "ウィジェットのホーム画面の操作")
+            default: AppSettings.defaultString(.widgetHomeActionMode),
+            label: AppSettings.label(.widgetHomeActionMode))
         lockActionMode = container.tolerant(
             String.self, forKey: .lockActionMode,
-            default: "displayOnly",
-            label: "ウィジェットのロック画面の操作")
+            default: AppSettings.defaultString(.widgetLockActionMode),
+            label: AppSettings.label(.widgetLockActionMode))
         widgetPhoto = container.tolerantOptional(
             SurfacePhotoSettings.self, forKey: .widgetPhoto,
-            label: "ウィジェットの背景写真")
+            label: AppSettings.label(.widgetPhotoSettings))
         liveActivityPhoto = container.tolerantOptional(
             SurfacePhotoSettings.self, forKey: .liveActivityPhoto,
-            label: "Live Activityの背景写真")
+            label: AppSettings.label(.liveActivityPhotoSettings))
     }
 }
 
@@ -424,7 +435,7 @@ extension PhoneWidgetDefaults {
 struct SurfacePhotoSettings: Codable, Equatable, Hashable {
     var enabled: Bool = false
     /// "fit", "fill" or "adjust" (same vocabulary as the app photo).
-    var mode: String = "fill"
+    var mode: String = AppSettings.defaultString(.surfacePhotoMode)
     var scale: Double = 1
     var offsetX: Double = 0
     var offsetY: Double = 0
@@ -527,16 +538,12 @@ struct HealthStepsDisplaySnapshot: Codable, Equatable {
     }
 
     static func logicalDay(for date: Date, dayBoundaryMinutes: Int) -> Date {
-        let shifted = date.addingTimeInterval(-TimeInterval(dayBoundaryMinutes * 60))
-        return Calendar.current.startOfDay(for: shifted)
+        DayBoundary(minutes: dayBoundaryMinutes).logicalDate(for: date)
     }
 
     /// Real moment the next logical day begins after `date`.
     static func nextBoundary(after date: Date, dayBoundaryMinutes: Int) -> Date {
-        let logicalToday = logicalDay(for: date, dayBoundaryMinutes: dayBoundaryMinutes)
-        let nextLogicalDay = Calendar.current.date(byAdding: .day, value: 1, to: logicalToday)
-            ?? logicalToday.addingTimeInterval(86_400)
-        return nextLogicalDay.addingTimeInterval(TimeInterval(dayBoundaryMinutes * 60))
+        DayBoundary(minutes: dayBoundaryMinutes).nextBoundary(after: date)
     }
 }
 
@@ -662,35 +669,24 @@ struct PhoneWidgetConfirmation: Codable, Equatable {
 /// is unavailable every store below reads empty and writes nothing,
 /// so the failure is visible instead of splitting the data.
 enum PhoneWidgetAppGroup {
-    private static let fallbackID = "group.com.ya-builds.mainichi-chotto.widget"
-
-    /// SideStore/AltStore rewrites the `ALTAppGroups` Info.plist entry
-    /// to the signing team's actual App Group when re-signing, so the
-    /// value in the bundle wins over the fixed fallback. The app, the
-    /// widget extension and Pomodoro all resolve through here.
     static var id: String {
-        if let groups = Bundle.main.object(forInfoDictionaryKey: "ALTAppGroups") as? [String],
-           let first = groups.first(where: { !$0.isEmpty }) {
-            return first
-        }
-        return fallbackID
+        AppGroupResolver.id(
+            fallbackID: AppGroupResolver.phoneFallbackID)
     }
 
     static var isAvailable: Bool {
-        FileManager.default.containerURL(
-            forSecurityApplicationGroupIdentifier: id) != nil
-            && UserDefaults(suiteName: id) != nil
+        AppGroupResolver.isAvailable(
+            fallbackID: AppGroupResolver.phoneFallbackID)
     }
 
     static var defaults: UserDefaults? {
-        guard isAvailable else { return nil }
-        return UserDefaults(suiteName: id)
+        AppGroupResolver.defaults(
+            fallbackID: AppGroupResolver.phoneFallbackID)
     }
 
     static var containerURL: URL? {
-        guard isAvailable else { return nil }
-        return FileManager.default.containerURL(
-            forSecurityApplicationGroupIdentifier: id)
+        AppGroupResolver.containerURL(
+            fallbackID: AppGroupResolver.phoneFallbackID)
     }
 
     static var diagnosticText: String {
@@ -721,8 +717,9 @@ enum PhoneWidgetStore {
     // Snapshot
 
     static func loadSnapshot() -> PhoneWidgetSnapshot? {
-        guard let data = defaults?.data(forKey: snapshotKey) else { return nil }
-        return try? JSONDecoder().decode(PhoneWidgetSnapshot.self, from: data)
+        StoredJSON.load(
+            PhoneWidgetSnapshot.self, key: snapshotKey,
+            defaults: defaults)
     }
 
     /// Saves the snapshot unless its content (apart from
@@ -744,9 +741,9 @@ enum PhoneWidgetStore {
             ?? snapshot.generatedAt
         let contentChanged = existing == nil
             || comparable != existing
-        if contentChanged,
-           let data = try? JSONEncoder().encode(snapshot) {
-            defaults?.set(data, forKey: snapshotKey)
+        if contentChanged {
+            StoredJSON.save(
+                snapshot, key: snapshotKey, defaults: defaults)
         }
         let actedBefore = loadActedEntries()
         let startedBefore = loadStartedEntries()
@@ -810,21 +807,18 @@ enum PhoneWidgetStore {
     // Pending actions (widget -> app)
 
     static func loadPendingActions() -> [PhoneWidgetAction] {
-        guard let data = defaults?.data(forKey: pendingActionsKey),
-              let decoded = try? JSONDecoder().decode([PhoneWidgetAction].self, from: data) else {
-            return []
-        }
-        return decoded
+        StoredJSON.load(
+            [PhoneWidgetAction].self, key: pendingActionsKey,
+            defaults: defaults) ?? []
     }
 
     static func enqueueAction(_ action: PhoneWidgetAction) {
         var pending = loadPendingActions()
         guard !pending.contains(where: { $0.id == action.id }) else { return }
         pending.append(action)
-        if let data = try? JSONEncoder().encode(pending) {
-            defaults?.set(data, forKey: pendingActionsKey)
-            defaults?.synchronize()
-        }
+        StoredJSON.save(
+            pending, key: pendingActionsKey, defaults: defaults,
+            synchronize: true)
         // Optimistic display only: derive the day from the
         // operation time and the snapshot's boundary. The app
         // re-derives it when processing; points never use this.
@@ -866,17 +860,13 @@ enum PhoneWidgetStore {
     }
 
     static func loadActedEntries() -> [String: Date] {
-        guard let data = defaults?.data(forKey: actedKey),
-              let decoded = try? JSONDecoder().decode([String: Date].self, from: data) else {
-            return [:]
-        }
-        return decoded
+        StoredJSON.load(
+            [String: Date].self, key: actedKey,
+            defaults: defaults) ?? [:]
     }
 
     private static func saveActedEntries(_ acted: [String: Date]) {
-        if let data = try? JSONEncoder().encode(acted) {
-            defaults?.set(data, forKey: actedKey)
-        }
+        StoredJSON.save(acted, key: actedKey, defaults: defaults)
     }
 
     static func markActed(entryID: String, logicalDay: Date, at date: Date = Date()) {
@@ -906,17 +896,13 @@ enum PhoneWidgetStore {
     // Optimistically started entries (kept visible, unlike done/skip)
 
     static func loadStartedEntries() -> [String: Date] {
-        guard let data = defaults?.data(forKey: startedKey),
-              let decoded = try? JSONDecoder().decode([String: Date].self, from: data) else {
-            return [:]
-        }
-        return decoded
+        StoredJSON.load(
+            [String: Date].self, key: startedKey,
+            defaults: defaults) ?? [:]
     }
 
     private static func saveStartedEntries(_ started: [String: Date]) {
-        if let data = try? JSONEncoder().encode(started) {
-            defaults?.set(data, forKey: startedKey)
-        }
+        StoredJSON.save(started, key: startedKey, defaults: defaults)
     }
 
     static func markStarted(entryID: String, logicalDay: Date, at date: Date = Date()) {
@@ -970,18 +956,17 @@ enum PhoneWidgetStore {
     // Done/skip feedback rows (message + undo in the widget)
 
     static func loadFeedbacks() -> [PhoneWidgetFeedback] {
-        guard let data = defaults?.data(forKey: feedbackKey),
-              let decoded = try? JSONDecoder().decode([PhoneWidgetFeedback].self, from: data) else {
-            return []
-        }
-        return decoded
+        StoredJSON.load(
+            [PhoneWidgetFeedback].self, key: feedbackKey,
+            defaults: defaults) ?? []
     }
 
     private static func saveFeedbacks(_ feedbacks: [PhoneWidgetFeedback]) {
         if feedbacks.isEmpty {
             defaults?.removeObject(forKey: feedbackKey)
-        } else if let data = try? JSONEncoder().encode(feedbacks) {
-            defaults?.set(data, forKey: feedbackKey)
+        } else {
+            StoredJSON.save(
+                feedbacks, key: feedbackKey, defaults: defaults)
         }
         defaults?.synchronize()
     }
@@ -1012,10 +997,9 @@ enum PhoneWidgetStore {
         var pending = loadPendingActions()
         if pending.contains(where: { $0.id == id }) {
             pending.removeAll { $0.id == id }
-            if let data = try? JSONEncoder().encode(pending) {
-                defaults?.set(data, forKey: pendingActionsKey)
-                defaults?.synchronize()
-            }
+            StoredJSON.save(
+                pending, key: pendingActionsKey,
+                defaults: defaults, synchronize: true)
             unmarkActed(entryID: feedback.entry.id, logicalDay: feedback.logicalDay)
         } else {
             enqueueAction(PhoneWidgetAction(
@@ -1040,18 +1024,17 @@ enum PhoneWidgetStore {
     }
 
     static func loadRestoredEntries() -> [RestoredEntry] {
-        guard let data = defaults?.data(forKey: restoredKey),
-              let decoded = try? JSONDecoder().decode([RestoredEntry].self, from: data) else {
-            return []
-        }
-        return decoded
+        StoredJSON.load(
+            [RestoredEntry].self, key: restoredKey,
+            defaults: defaults) ?? []
     }
 
     private static func saveRestoredEntries(_ restored: [RestoredEntry]) {
         if restored.isEmpty {
             defaults?.removeObject(forKey: restoredKey)
-        } else if let data = try? JSONEncoder().encode(restored) {
-            defaults?.set(data, forKey: restoredKey)
+        } else {
+            StoredJSON.save(
+                restored, key: restoredKey, defaults: defaults)
         }
         defaults?.synchronize()
     }
@@ -1084,8 +1067,9 @@ enum PhoneWidgetStore {
     // Two-step confirmation state
 
     static func loadConfirmation() -> PhoneWidgetConfirmation? {
-        guard let data = defaults?.data(forKey: confirmationKey),
-              let decoded = try? JSONDecoder().decode(PhoneWidgetConfirmation.self, from: data) else {
+        guard let decoded = StoredJSON.load(
+            PhoneWidgetConfirmation.self, key: confirmationKey,
+            defaults: defaults) else {
             return nil
         }
         // A stale confirmation (older than two minutes) no longer counts.
@@ -1094,8 +1078,10 @@ enum PhoneWidgetStore {
     }
 
     static func saveConfirmation(_ confirmation: PhoneWidgetConfirmation?) {
-        if let confirmation, let data = try? JSONEncoder().encode(confirmation) {
-            defaults?.set(data, forKey: confirmationKey)
+        if let confirmation,
+           StoredJSON.save(
+            confirmation, key: confirmationKey,
+            defaults: defaults) {
         } else {
             defaults?.removeObject(forKey: confirmationKey)
         }
@@ -1112,17 +1098,14 @@ enum SurfacePhotoStore {
     static var isAvailable: Bool { PhoneWidgetAppGroup.isAvailable }
 
     static func loadSettings(_ kind: SurfacePhotoKind) -> SurfacePhotoSettings? {
-        guard let data = PhoneWidgetAppGroup.defaults?.data(forKey: kind.settingsKey),
-              let decoded = try? JSONDecoder().decode(SurfacePhotoSettings.self, from: data) else {
-            return nil
-        }
-        return decoded.normalized
+        StoredJSON.load(
+            SurfacePhotoSettings.self, key: kind.settingsKey,
+            defaults: PhoneWidgetAppGroup.defaults)?.normalized
     }
 
     @discardableResult
     static func saveSettings(_ settings: SurfacePhotoSettings, for kind: SurfacePhotoKind) -> Bool {
-        guard let defaults = PhoneWidgetAppGroup.defaults,
-              let data = try? JSONEncoder().encode(settings.normalized) else {
+        guard let defaults = PhoneWidgetAppGroup.defaults else {
             return false
         }
         // Already shared as-is: no rewrite, no synchronize.
@@ -1131,9 +1114,9 @@ enum SurfacePhotoStore {
         if loadSettings(kind) == settings.normalized {
             return true
         }
-        defaults.set(data, forKey: kind.settingsKey)
-        defaults.synchronize()
-        return true
+        return StoredJSON.save(
+            settings.normalized, key: kind.settingsKey,
+            defaults: defaults, synchronize: true)
     }
 
     private static func fileURL(_ kind: SurfacePhotoKind) -> URL? {

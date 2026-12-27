@@ -21,16 +21,13 @@ enum SiteCheckMarkStore {
     static let staleInterval: TimeInterval = 60
 
     private static func loadLocked() -> [String: Double] {
-        guard let data = UserDefaults.standard.data(forKey: key),
-              let decoded = try? JSONDecoder().decode([String: Double].self, from: data)
-        else { return [:] }
-        return decoded
+        StoredJSON.load(
+            [String: Double].self, key: key,
+            defaults: .standard) ?? [:]
     }
 
     private static func saveLocked(_ marks: [String: Double]) {
-        if let data = try? JSONEncoder().encode(marks) {
-            UserDefaults.standard.set(data, forKey: key)
-        }
+        StoredJSON.save(marks, key: key, defaults: .standard)
     }
 
     /// Claims the site for checking. Returns false when a fresh mark
@@ -112,7 +109,7 @@ enum BackgroundSiteChecker {
         let now = Date()
         let defaults = UserDefaults.standard
         let globalTiming = CheckTiming(
-            rawValue: defaults.string(forKey: "pocketLink.checkTiming") ?? ""
+            rawValue: AppSettings.string(.checkTiming, defaults: defaults)
         ) ?? .always
         let items = loadItems()
         let failures = loadFailures()
@@ -125,10 +122,10 @@ enum BackgroundSiteChecker {
         }
 
         let novelAutoUpdateIntervals: [String: Int] = {
-            guard let data = defaults.data(
-                forKey: "pocketLink.novelSettings.v1"),
-                  let settings = try? JSONDecoder().decode(
-                      NovelSettings.self, from: data),
+            guard let settings = StoredJSON.load(
+                NovelSettings.self,
+                key: AppSettings.key(.novelSettings),
+                defaults: defaults),
                   settings.enabled else { return [:] }
             var result: [String: Int] = [:]
             for domain in settings.domains {
@@ -329,36 +326,30 @@ enum BackgroundSiteChecker {
     private static func loadFailures() -> [String: Double] {
         failureLock.lock()
         defer { failureLock.unlock() }
-        guard let data = UserDefaults.standard.data(forKey: failureKey),
-              let decoded = try? JSONDecoder().decode([String: Double].self, from: data)
-        else { return [:] }
-        return decoded
+        return StoredJSON.load(
+            [String: Double].self, key: failureKey,
+            defaults: .standard) ?? [:]
     }
 
     private static func recordFailure(_ id: UUID) {
         failureLock.lock()
         defer { failureLock.unlock() }
-        var failures: [String: Double] = [:]
-        if let data = UserDefaults.standard.data(forKey: failureKey),
-           let decoded = try? JSONDecoder().decode([String: Double].self, from: data) {
-            failures = decoded
-        }
+        var failures = StoredJSON.load(
+            [String: Double].self, key: failureKey,
+            defaults: .standard) ?? [:]
         failures[id.uuidString] = Date().timeIntervalSince1970
-        if let data = try? JSONEncoder().encode(failures) {
-            UserDefaults.standard.set(data, forKey: failureKey)
-        }
+        StoredJSON.save(failures, key: failureKey, defaults: .standard)
     }
 
     private static func clearFailure(_ id: UUID) {
         failureLock.lock()
         defer { failureLock.unlock() }
-        guard let data = UserDefaults.standard.data(forKey: failureKey),
-              var failures = try? JSONDecoder().decode([String: Double].self, from: data),
+        guard var failures = StoredJSON.load(
+                [String: Double].self, key: failureKey,
+                defaults: .standard),
               failures[id.uuidString] != nil else { return }
         failures[id.uuidString] = nil
-        if let encoded = try? JSONEncoder().encode(failures) {
-            UserDefaults.standard.set(encoded, forKey: failureKey)
-        }
+        StoredJSON.save(failures, key: failureKey, defaults: .standard)
     }
 
     /// Same Wi-Fi judgement as the screen: the default path using
@@ -425,47 +416,66 @@ private final class WiFiJudgementBox: @unchecked Sendable {
 
 /// Badge target tags for a logical day, derived from UserDefaults
 /// with the same rules ContentView uses (unified day selections,
-/// then legacy weekday settings, then the standard target).
+/// then legacy weekday settings, then the standard target). The
+/// screen, background runs and Shortcuts all read through here
+/// so the derivation exists once.
 enum BackgroundBadgeTargets {
-    static func selections(defaults: UserDefaults = .standard) -> [String: DaySelection] {
-        if let raw = defaults.string(forKey: "pocketLink.badgeDaySelectionsByTag"),
-           !raw.isEmpty,
-           let data = raw.data(using: .utf8),
-           let decoded = try? JSONDecoder().decode([String: DaySelection].self, from: data),
-           !decoded.isEmpty {
-            return decoded
-        }
-        var weekdaysByTag: [String: Set<Int>] = [:]
-        if let raw = defaults.string(forKey: "pocketLink.badgeWeekdaysByTag"),
-           !raw.isEmpty,
-           let data = raw.data(using: .utf8),
-           let decoded = try? JSONDecoder().decode([String: [Int]].self, from: data) {
-            weekdaysByTag = Dictionary(uniqueKeysWithValues: decoded.map {
-                ($0.key, Set($0.value.filter { (1...7).contains($0) }))
-            })
-        } else {
-            var legacy: [String: String] = [:]
-            if let raw = defaults.string(forKey: "pocketLink.badgeTargetsByWeekday"),
-               let data = raw.data(using: .utf8),
-               let decoded = try? JSONDecoder().decode([String: String].self, from: data) {
-                legacy = decoded
-            }
-            let standard = defaults.string(forKey: "pocketLink.badgeTarget") ?? "すべて"
-            for weekday in 1...7 {
-                let value = legacy[String(weekday)] ?? standard
-                if !value.isEmpty && value != "対象なし" {
-                    weekdaysByTag[value, default: []].insert(weekday)
-                }
+    /// Stored tag -> weekdays, or the legacy standard /
+    /// per-weekday target derived without changing it.
+    static func weekdaysByTag(
+        defaults: UserDefaults = .standard
+    ) -> [String: Set<Int>] {
+        if let stored = StoredJSON.loadStringEncoded(
+            [String: [Int]].self,
+            raw: AppSettings.string(
+                .badgeWeekdaysByTag, defaults: defaults)) {
+            return stored.mapValues {
+                Set($0.filter { (1...7).contains($0) })
             }
         }
-        return weekdaysByTag.mapValues { DaySelection(legacyWeekdays: $0) }
+        let legacy = StoredJSON.loadStringEncoded(
+            [String: String].self,
+            raw: AppSettings.string(
+                .badgeTargetsByWeekday, defaults: defaults)) ?? [:]
+        let standard = AppSettings.string(
+            .badgeTarget, defaults: defaults)
+        var derived: [String: Set<Int>] = [:]
+        for weekday in 1...7 {
+            let value = legacy[String(weekday)] ?? standard
+            if !value.isEmpty && value != "対象なし" {
+                derived[value, default: []].insert(weekday)
+            }
+        }
+        return derived
     }
 
-    static func tags(on logicalDay: Date, defaults: UserDefaults = .standard) -> Set<String> {
+    /// Stored unified day selections, or selections derived
+    /// from the weekday settings with their exact legacy
+    /// meaning. The screen treats a stored empty selection set
+    /// as "no target tags" (the user cleared them); background
+    /// runs and Shortcuts have always derived the legacy
+    /// targets in that case, so the difference stays explicit
+    /// here instead of being silently unified.
+    static func selections(
+        defaults: UserDefaults = .standard,
+        emptyStoredSelectionsMeanNone: Bool = false
+    ) -> [String: DaySelection] {
+        if let stored = StoredJSON.loadStringEncoded(
+            [String: DaySelection].self,
+            raw: AppSettings.string(
+                .badgeDaySelectionsByTag, defaults: defaults)),
+           !stored.isEmpty || emptyStoredSelectionsMeanNone {
+            return stored
+        }
+        return weekdaysByTag(defaults: defaults).mapValues {
+            DaySelection(legacyWeekdays: $0)
+        }
+    }
+
+    static func tags(on logicalDay: Date, defaults: UserDefaults = .standard) -> BadgeTargetScope {
         let overrides = CoreDatabase.loadDayPeriods()
-        return Set(selections(defaults: defaults).filter {
-            $0.value.matches(logicalDay, overrides: overrides)
-        }.keys)
+        return selections(defaults: defaults).targetScope(
+            on: logicalDay, overrides: overrides)
     }
 
     static func tagDisplayOrder(categories: [String],
@@ -492,45 +502,88 @@ enum BackgroundBadgeTargets {
     }
 }
 
-// MARK: - Pending widget / Watch actions (shared background path)
+// MARK: - Pending widget / Watch actions
 
-/// Applies queued widget and Watch actions without opening the app.
-/// This is the background counterpart of ContentView's
-/// applyPendingWidgetActions / applyPendingWatchActions, minus
-/// points: awarding/revoking points stays a foreground moment (the
-/// user wants to see points increase when the app opens), and
-/// reconcilePoints on the next open awards completions applied
-/// here from their done/completed timestamps. An undo applied here
-/// clears those timestamps, so no point is awarded for it later;
-/// a point already awarded in the foreground for an entry undone
-/// here is revoked on the next open only for the all-done bonus,
-/// matching the foreground undo path's bonus handling as closely
-/// as stored data allows.
+/// Applies queued widget and Watch actions, the one path the
+/// screen and background entrances share. The differences
+/// between them stay explicit in `Mode` and `PointHooks`
+/// instead of being silently unified:
 ///
-/// Face ID lock: the foreground holds pending actions until
-/// unlock, and a background process cannot know whether the app
-/// is currently unlocked, so with the lock on nothing is drained
-/// here and the actions wait for the next unlock, as before.
+/// - Points are a foreground moment (the user wants to see
+///   points increase when the app opens), so only the screen
+///   passes hooks; completions applied in the background are
+///   awarded by reconcilePoints on the next open from their
+///   done/completed timestamps, and an undo applied there
+///   clears those timestamps so no point is awarded later.
+/// - A future-task widget action finds the existing
+///   occurrence on the screen, while the background creates
+///   it with `ensureOccurrence` when it is not there yet.
+/// - A Watch undo is applied in the background; the screen
+///   has always ignored it.
+/// - Face ID lock: the screen holds pending actions until
+///   unlock, and a background process cannot know whether
+///   the app is currently unlocked, so with the lock on the
+///   background drains nothing and the actions wait for the
+///   next unlock, as before.
+/// - Site actions apply only when the operation time belongs
+///   to today's logical day (judged once, from the operation
+///   time and the current day-boundary setting); a previous
+///   day's site done still earns its point on the screen.
 @MainActor
-enum BackgroundPendingActions {
+enum PendingActionApplier {
+    enum Mode {
+        case foreground
+        case background
+    }
+
+    /// Foreground-only point handling for widget actions.
+    struct PointHooks {
+        var isAwardable: (
+            _ action: PhoneWidgetAction,
+            _ actionDay: Date, _ logicalToday: Date
+        ) -> Bool = { _, _, _ in false }
+        var awardSiteDone: (_ siteID: UUID, _ actionDay: Date) -> Void =
+            { _, _ in }
+        var revokeSiteDone: (_ siteID: UUID, _ actionDay: Date) -> Void =
+            { _, _ in }
+        var awardTaskDone: (_ occurrenceID: UUID) -> Void = { _ in }
+        var revokeTaskDone: (_ occurrenceID: UUID) -> Void = { _ in }
+    }
+
+    /// Background entry: drains and applies both queues.
     /// Returns true when anything was applied.
     @discardableResult
-    static func apply(linkStore: LinkStore, taskStore: TaskStore) -> Bool {
+    static func applyInBackground(
+        linkStore: LinkStore, taskStore: TaskStore
+    ) -> Bool {
         guard !AppLockStore.currentConfig().enabled else { return false }
         var applied = false
-        applied = applyWatchActions(linkStore: linkStore,
-                                    taskStore: taskStore) || applied
-        applied = applyWidgetActions(linkStore: linkStore,
-                                     taskStore: taskStore) || applied
+        applied = applyWatchActions(
+            WatchSyncManager.shared.drainPendingActions(),
+            linkStore: linkStore, taskStore: taskStore,
+            mode: .background) || applied
+        applied = applyWidgetActions(
+            PhoneWidgetSync.drainPendingActions(),
+            linkStore: linkStore, taskStore: taskStore,
+            mode: .background) || applied
         return applied
     }
 
-    private static func applyWatchActions(linkStore: LinkStore,
-                                          taskStore: TaskStore) -> Bool {
-        let actions = WatchSyncManager.shared.drainPendingActions()
+    /// Returns true when there were actions to apply (the
+    /// screen then refreshes badge, record, toast and
+    /// notifications, even if every action turned out stale).
+    @discardableResult
+    static func applyWatchActions(
+        _ actions: [WatchAction],
+        linkStore: LinkStore, taskStore: TaskStore,
+        mode: Mode
+    ) -> Bool {
         guard !actions.isEmpty else { return false }
         for action in actions.sorted(by: { $0.createdAt < $1.createdAt }) {
             if action.entryID == "pomodoro" {
+                // The iPhone state is the source of truth. A queued
+                // Watch tap based on an older state must not override
+                // a change made on the iPhone after the tap.
                 let current = PomodoroStore.loadEffectiveState()
                 if let base = action.basePomodoroUpdatedAt,
                    current.updatedAt > base {
@@ -550,21 +603,30 @@ enum BackgroundPendingActions {
                 }
             } else if action.entryID.hasPrefix("task-"),
                       let id = UUID(uuidString: String(action.entryID.dropFirst(5))) {
-                applyTaskAction(occurrenceID: id, action: action.action,
-                                at: action.createdAt, taskStore: taskStore)
+                applyTaskAction(
+                    occurrenceID: id, action: action.action,
+                    at: action.createdAt, restoreStartedAt: nil,
+                    awardable: false, hooks: PointHooks(),
+                    allowsUndo: mode == .background,
+                    taskStore: taskStore)
             }
         }
         return true
     }
 
-    private static func applyWidgetActions(linkStore: LinkStore,
-                                           taskStore: TaskStore) -> Bool {
-        let actions = PhoneWidgetSync.drainPendingActions()
+    @discardableResult
+    static func applyWidgetActions(
+        _ actions: [PhoneWidgetAction],
+        linkStore: LinkStore, taskStore: TaskStore,
+        mode: Mode, hooks: PointHooks = PointHooks()
+    ) -> Bool {
         guard !actions.isEmpty else { return false }
         let boundary = DayBoundary(minutes: taskStore.dayBoundaryMinutes)
         let logicalToday = boundary.logicalDate(for: Date())
         for action in actions.sorted(by: { $0.createdAt < $1.createdAt }) {
             let actionDay = boundary.logicalDate(for: action.createdAt)
+            let awardable = hooks.isAwardable(
+                action, actionDay, logicalToday)
             if action.entryID.hasPrefix("site-"),
                let id = UUID(uuidString: String(action.entryID.dropFirst(5))),
                let item = linkStore.items.first(where: { $0.id == id }) {
@@ -581,6 +643,7 @@ enum BackgroundPendingActions {
                         _ = linkStore.pauseToday(item, at: action.createdAt)
                     } else if action.action == "undoDone" {
                         linkStore.setDoneToday(item, false, at: action.createdAt)
+                        hooks.revokeSiteDone(id, actionDay)
                         if let startedAt = action.restoreStartedAt {
                             linkStore.startToday(item, at: startedAt)
                         }
@@ -591,22 +654,44 @@ enum BackgroundPendingActions {
                         }
                     }
                 }
+                if awardable {
+                    hooks.awardSiteDone(id, actionDay)
+                }
             } else if action.entryID.hasPrefix("task-future-") {
+                // "task-future-<definitionUUID>-<epoch>"
                 let rest = String(action.entryID.dropFirst("task-future-".count))
                 let parts = rest.split(separator: "-")
+                // UUID itself contains dashes; the epoch is the last part.
                 if let epochText = parts.last, let epoch = Double(epochText) {
                     let definitionText = rest.dropLast(epochText.count + 1)
                     if let definitionID = UUID(uuidString: String(definitionText)) {
                         let scheduledDay = Calendar.current.startOfDay(
                             for: Date(timeIntervalSince1970: epoch))
-                        if let occurrenceID = taskStore.ensureOccurrence(
-                            definitionID: definitionID,
-                            scheduledDay: scheduledDay) {
-                            applyTaskAction(occurrenceID: occurrenceID,
-                                            action: action.action,
-                                            at: action.createdAt,
-                                            restoreStartedAt: action.restoreStartedAt,
-                                            taskStore: taskStore)
+                        let occurrenceID: UUID?
+                        switch mode {
+                        case .foreground:
+                            occurrenceID = taskStore.occurrences.first(where: {
+                                $0.definitionID == definitionID
+                                    && !$0.manuallyCreated
+                                    && Calendar.current.startOfDay(
+                                        for: $0.scheduledDay) == scheduledDay
+                                    && (action.action.hasPrefix("undo")
+                                        ? $0.status != .deleted
+                                        : $0.status == .pending)
+                            })?.id
+                        case .background:
+                            occurrenceID = taskStore.ensureOccurrence(
+                                definitionID: definitionID,
+                                scheduledDay: scheduledDay)
+                        }
+                        if let occurrenceID {
+                            applyTaskAction(
+                                occurrenceID: occurrenceID,
+                                action: action.action,
+                                at: action.createdAt,
+                                restoreStartedAt: action.restoreStartedAt,
+                                awardable: awardable, hooks: hooks,
+                                allowsUndo: true, taskStore: taskStore)
                         }
                     }
                 }
@@ -615,35 +700,46 @@ enum BackgroundPendingActions {
                       taskStore.occurrences.contains(where: {
                           $0.id == id && $0.status != .deleted
                       }) {
-                applyTaskAction(occurrenceID: id, action: action.action,
-                                at: action.createdAt,
-                                restoreStartedAt: action.restoreStartedAt,
-                                taskStore: taskStore)
+                applyTaskAction(
+                    occurrenceID: id, action: action.action,
+                    at: action.createdAt,
+                    restoreStartedAt: action.restoreStartedAt,
+                    awardable: awardable, hooks: hooks,
+                    allowsUndo: true, taskStore: taskStore)
             }
         }
         return true
     }
 
-    private static func applyTaskAction(occurrenceID: UUID, action: String,
-                                        at date: Date,
-                                        restoreStartedAt: Date? = nil,
-                                        taskStore: TaskStore) {
+    private static func applyTaskAction(
+        occurrenceID: UUID, action: String, at date: Date,
+        restoreStartedAt: Date?, awardable: Bool,
+        hooks: PointHooks, allowsUndo: Bool,
+        taskStore: TaskStore
+    ) {
+        var applied = true
         switch action {
         case "start":
             taskStore.start(occurrenceID: occurrenceID, at: date)
         case "pause":
-            _ = taskStore.pause(occurrenceID: occurrenceID, at: date)
+            applied = taskStore.pause(occurrenceID: occurrenceID, at: date)
         case "done":
             taskStore.complete(occurrenceID: occurrenceID, at: date)
         case "skip":
             taskStore.skip(occurrenceID: occurrenceID, at: date)
-        case "undoDone", "undoSkip":
+        case "undoDone", "undoSkip" where allowsUndo:
             taskStore.reopen(occurrenceID: occurrenceID)
             if let restoreStartedAt {
                 taskStore.start(occurrenceID: occurrenceID, at: restoreStartedAt)
             }
+            if action == "undoDone" {
+                hooks.revokeTaskDone(occurrenceID)
+            }
         default:
             break
+        }
+        if awardable, applied {
+            hooks.awardTaskDone(occurrenceID)
         }
     }
 }
@@ -667,9 +763,7 @@ enum BackgroundDayRecordSaver {
         let key = DayRecordRefresher.dayKey(forLogicalDay: yesterday)
         let badgeTags = BackgroundBadgeTargets.tags(on: yesterday)
         func inScope(_ item: LinkItem) -> Bool {
-            badgeTags.contains("すべて")
-                || (badgeTags.contains("なし") && item.tagNames.isEmpty)
-                || !badgeTags.isDisjoint(with: Set(item.tagNames))
+            badgeTags.includes(tags: item.tagNames)
         }
         func wasOn(_ date: Date?) -> Bool {
             guard let date else { return false }
@@ -692,8 +786,7 @@ enum BackgroundDayRecordSaver {
                   occurrence.status != .deleted,
                   let definition = displayDefinitions[occurrence.id]
             else { return false }
-            return badgeTags.contains("すべて")
-                || badgeTags.contains(EffectiveTaskValues(
+            return badgeTags.includes(tag: EffectiveTaskValues(
                     definition: definition, occurrence: occurrence).tag)
         }
         let existing = records[key]
@@ -730,16 +823,14 @@ enum BackgroundDayRecordSaver {
 enum BackgroundWatchPublisher {
     static func publish(linkStore: LinkStore, taskStore: TaskStore) {
         let defaults = UserDefaults.standard
-        let todayOnly = defaults.string(forKey: "pocketLink.watchScope") == "today"
-        let includeOptional = defaults.object(
-            forKey: "pocketLink.watchIncludeOptional") == nil
-            ? true : defaults.bool(forKey: "pocketLink.watchIncludeOptional")
+        let todayOnly = AppSettings.string(
+            .watchScope, defaults: defaults) == "today"
+        let includeOptional = AppSettings.bool(
+            .watchIncludeOptional, defaults: defaults)
         let badgeTags = BackgroundBadgeTargets.tags(
             on: DayBoundary.logicalDate(for: Date()))
         func inScope(_ item: LinkItem) -> Bool {
-            badgeTags.contains("すべて")
-                || (badgeTags.contains("なし") && item.tagNames.isEmpty)
-                || !badgeTags.isDisjoint(with: Set(item.tagNames))
+            badgeTags.includes(tags: item.tagNames)
         }
         let sitePool = linkStore.items.filter { item in
             guard item.isArchived != true,
@@ -749,7 +840,7 @@ enum BackgroundWatchPublisher {
         let remainingSites = sitePool.filter {
             !$0.isDoneToday && !$0.isSkippedToday
         }
-        let sortMode = defaults.string(forKey: "pocketLink.sortMode") ?? "near"
+        let sortMode = AppSettings.string(.sortMode, defaults: defaults)
         let sortedSites: [LinkItem]
         switch sortMode {
         case "recent":
@@ -780,8 +871,7 @@ enum BackgroundWatchPublisher {
             }
         }
         let taskPool = taskStore.visibleCards().filter { card in
-            !todayOnly || badgeTags.contains("すべて")
-                || badgeTags.contains(card.effective.tag)
+            !todayOnly || badgeTags.includes(tag: card.effective.tag)
         }
         let boundary = DayBoundary(minutes: taskStore.dayBoundaryMinutes)
         let logicalToday = boundary.logicalDate(for: Date())
@@ -990,9 +1080,7 @@ enum ShareSiteImporter {
     static func importInboxInBackground(linkStore: LinkStore) -> Bool {
         let lock = AppLockStore.currentConfig()
         guard !lock.enabled else { return false }
-        let defaults = UserDefaults.standard
-        let confirmation = defaults.bool(
-            forKey: "pocketLink.shareSite.confirmation")
+        let confirmation = AppSettings.bool(.shareSiteConfirmation)
         return importInbox(linkStore: linkStore,
                            confirmation: confirmation,
                            lockEnabled: lock.enabled)
@@ -1031,21 +1119,11 @@ enum BackgroundNotificationUpdater {
                 categories: linkStore.categories),
             dayBoundaryMinutes: taskStore.dayBoundaryMinutes
         )
-        reminderStore.notificationsEnabled = notificationStore.masterEnabled
-        reminderStore.updateConditionResults(
+        await NotificationRebuilder.rebuild(
+            notificationStore: notificationStore,
+            reminderStore: reminderStore,
             context: context,
-            notificationStore: notificationStore)
-        let pomodoroCount = await UNUserNotificationCenter.current()
-            .pendingNotificationRequests()
-            .filter { $0.identifier == "pomodoro.phaseEnd" }.count
-        let remainingBudget = max(
-            0, 64 - reminderStore.estimatedPendingCount - pomodoroCount)
-        let scheduledRemaining = await notificationStore.schedule(
-            context: context, budget: remainingBudget)
-        reminderStore.pendingLimit = max(
-            0, 64 - scheduledRemaining - pomodoroCount)
-        reminderStore.notificationsEnabled = notificationStore.masterEnabled
-        await reminderStore.scheduleAll(requestPermission: false)
+            requestPermission: false)
         NotificationCenter.default.post(
             name: Notification.Name("pocketLink.notificationsChanged"),
             object: nil
@@ -1077,22 +1155,18 @@ enum BackgroundHomeUpdater {
         ShareSiteImporter.importInboxInBackground(linkStore: linkStore)
         // Reflect widget / Watch taps first, then generate today's
         // occurrences, so everything below shows the latest state.
-        BackgroundPendingActions.apply(linkStore: linkStore,
+        PendingActionApplier.applyInBackground(linkStore: linkStore,
                                        taskStore: taskStore)
-        if taskStore.generateOccurrences() {
-            PomodoroStore.perform(action: "end")
-        }
-        let notificationStore = RemainingNotificationStore()
+        taskStore.generateOccurrencesEndingPomodoroIfNeeded()
         let defaults = UserDefaults.standard
 
         // Badge
-        let badgeCountMode = defaults.string(forKey: "pocketLink.badgeCountMode") ?? "unopened"
+        let badgeCountMode = AppSettings.string(
+            .badgeCountMode, defaults: defaults)
         let todayTags = BackgroundBadgeTargets.tags(
             on: DayBoundary.logicalDate(for: Date()))
         func inScope(_ item: LinkItem) -> Bool {
-            todayTags.contains("すべて")
-                || (todayTags.contains("なし") && item.tagNames.isEmpty)
-                || !todayTags.isDisjoint(with: Set(item.tagNames))
+todayTags.includes(tags: item.tagNames)
         }
         let siteCount = badgeCountMode == "none" ? 0 : linkStore.items.filter { item in
             item.isArchived != true && !item.isOptionalSite && inScope(item)
@@ -1104,7 +1178,7 @@ enum BackgroundHomeUpdater {
         }.count
         let taskCount = badgeCountMode == "none" ? 0 : taskStore.targetCards().filter {
             $0.isPending
-                && (todayTags.contains("すべて") || todayTags.contains($0.effective.tag))
+                && todayTags.includes(tag: $0.effective.tag)
         }.count
         try? await UNUserNotificationCenter.current()
             .setBadgeCount(siteCount + taskCount)
@@ -1121,7 +1195,7 @@ enum BackgroundHomeUpdater {
                 }.map { "site-\($0.id.uuidString)" }
                 + taskStore.targetCards().filter {
                     $0.isPending
-                        && (todayTags.contains("すべて") || todayTags.contains($0.effective.tag))
+                        && todayTags.includes(tag: $0.effective.tag)
                 }.map { "task-\($0.id.uuidString)" }
         )
 
@@ -1133,7 +1207,7 @@ enum BackgroundHomeUpdater {
                                          taskStore: taskStore)
 
         // Live Activities
-        PomodoroStore.saveNotificationEnabled(notificationStore.masterEnabled)
+        RemainingNotificationSettings.migrateMasterEnabledIfNeeded()
         PomodoroStore.schedulePhaseEndNotification(
             for: PomodoroStore.loadEffectiveState())
         await PomodoroLiveActivityManager.syncCurrentAndWait()
@@ -1146,30 +1220,15 @@ enum BackgroundHomeUpdater {
 
     private static func publishWidgetSnapshot(linkStore: LinkStore,
                                               taskStore: TaskStore) {
-        let defaults = UserDefaults.standard
-        func string(_ key: String, _ fallback: String) -> String {
-            defaults.string(forKey: key) ?? fallback
-        }
-        func bool(_ key: String, _ fallback: Bool) -> Bool {
-            defaults.object(forKey: key) == nil ? fallback : defaults.bool(forKey: key)
-        }
-        func photoSettings(_ key: String) -> SurfacePhotoSettings {
-            guard let raw = defaults.string(forKey: key),
-                  let data = raw.data(using: .utf8),
-                  let decoded = try? JSONDecoder().decode(
-                    SurfacePhotoSettings.self, from: data)
-            else { return SurfacePhotoSettings() }
-            return decoded.normalized
-        }
-        let widgetPhoto = photoSettings("pocketLink.widgetPhotoSettings")
-        let liveActivityPhoto = photoSettings("pocketLink.liveActivityPhotoSettings")
+        let widgetPhoto = StoredJSON.loadStringEncoded(SurfacePhotoSettings.self, raw: AppSettings.string(.widgetPhotoSettings))?.normalized ?? SurfacePhotoSettings()
+        let liveActivityPhoto = StoredJSON.loadStringEncoded(SurfacePhotoSettings.self, raw: AppSettings.string(.liveActivityPhotoSettings))?.normalized ?? SurfacePhotoSettings()
         SurfacePhotoLocalStore.syncToAppGroup(
             widget: widgetPhoto, liveActivity: liveActivityPhoto)
 
         let boundary = DayBoundary(minutes: taskStore.dayBoundaryMinutes)
         let logicalToday = boundary.logicalDate(for: Date())
         let calendar = Calendar.current
-        let sortMode = string("pocketLink.sortMode", "near")
+        let sortMode = AppSettings.string(.sortMode)
         func sortedSites(_ pool: [LinkItem]) -> [LinkItem] {
             switch sortMode {
             case "recent":
@@ -1217,9 +1276,7 @@ enum BackgroundHomeUpdater {
                 byAdding: .day, value: offset, to: logicalToday) else { continue }
             let badgeTags = BackgroundBadgeTargets.tags(on: logicalDay)
             func inScope(_ item: LinkItem) -> Bool {
-                badgeTags.contains("すべて")
-                    || (badgeTags.contains("なし") && item.tagNames.isEmpty)
-                    || !badgeTags.isDisjoint(with: Set(item.tagNames))
+                badgeTags.includes(tags: item.tagNames)
             }
             var entries: [PhoneWidgetEntry] = []
             if offset == 0 {
@@ -1228,8 +1285,7 @@ enum BackgroundHomeUpdater {
                         id: "task-\(card.id.uuidString)", kind: "task",
                         title: card.effective.text, memo: card.effective.memo,
                         tags: [card.effective.tag], isOptional: false,
-                        isTodayTarget: badgeTags.contains("すべて")
-                            || badgeTags.contains(card.effective.tag),
+                        isTodayTarget: badgeTags.includes(tag: card.effective.tag),
                         isOptionalTodayScope: false, sortIndex: entries.count,
                         startedAt: card.occurrence.startedAt,
                         estimateMinutes: card.effective.estimateMinutes,
@@ -1252,8 +1308,7 @@ enum BackgroundHomeUpdater {
                         id: "task-\(card.id.uuidString)", kind: "task",
                         title: card.effective.text, memo: card.effective.memo,
                         tags: [card.effective.tag], isOptional: false,
-                        isTodayTarget: badgeTags.contains("すべて")
-                            || badgeTags.contains(card.effective.tag),
+                        isTodayTarget: badgeTags.includes(tag: card.effective.tag),
                         isOptionalTodayScope: false, sortIndex: entries.count,
                         startedAt: card.occurrence.startedAt,
                         estimateMinutes: card.effective.estimateMinutes,
@@ -1280,8 +1335,7 @@ enum BackgroundHomeUpdater {
                         id: "task-\(occurrence.id.uuidString)", kind: "task",
                         title: effective.text, memo: effective.memo,
                         tags: [effective.tag], isOptional: false,
-                        isTodayTarget: badgeTags.contains("すべて")
-                            || badgeTags.contains(effective.tag),
+                        isTodayTarget: badgeTags.includes(tag: effective.tag),
                         isOptionalTodayScope: false, sortIndex: entries.count,
                         startedAt: occurrence.startedAt,
                         estimateMinutes: effective.estimateMinutes,
@@ -1320,8 +1374,7 @@ enum BackgroundHomeUpdater {
                             id: "task-\(existing.id.uuidString)", kind: "task",
                             title: effective.text, memo: effective.memo,
                             tags: [effective.tag], isOptional: false,
-                            isTodayTarget: badgeTags.contains("すべて")
-                                || badgeTags.contains(effective.tag),
+                            isTodayTarget: badgeTags.includes(tag: effective.tag),
                             isOptionalTodayScope: false, sortIndex: entries.count,
                             startedAt: existing.startedAt,
                             estimateMinutes: effective.estimateMinutes,
@@ -1341,8 +1394,7 @@ enum BackgroundHomeUpdater {
                             kind: "task",
                             title: definition.text, memo: definition.memo,
                             tags: [definition.tag], isOptional: false,
-                            isTodayTarget: badgeTags.contains("すべて")
-                                || badgeTags.contains(definition.tag),
+                            isTodayTarget: badgeTags.includes(tag: definition.tag),
                             isOptionalTodayScope: false, sortIndex: entries.count,
                             estimateMinutes: definition.estimateMinutes,
                             startTimeText: definition.hasStartTimeValue
@@ -1397,14 +1449,14 @@ enum BackgroundHomeUpdater {
             },
             days: days,
             defaults: PhoneWidgetDefaults(
-                tag: string("pocketLink.widgetTag", "すべて"),
-                scope: string("pocketLink.widgetScope", "all"),
-                includeOptional: bool("pocketLink.widgetIncludeOptional", true),
-                background: string("pocketLink.widgetBackground", "seasonal"),
-                showCharacter: bool("pocketLink.widgetShowCharacter", true),
-                showRowBackground: bool("pocketLink.widgetShowRowBackground", true),
-                homeActionMode: string("pocketLink.widgetHomeActionMode", "immediate"),
-                lockActionMode: string("pocketLink.widgetLockActionMode", "displayOnly"),
+                tag: AppSettings.string(.widgetTag),
+                scope: AppSettings.string(.widgetScope),
+                includeOptional: AppSettings.bool(.widgetIncludeOptional),
+                background: AppSettings.string(.widgetBackground),
+                showCharacter: AppSettings.bool(.widgetShowCharacter),
+                showRowBackground: AppSettings.bool(.widgetShowRowBackground),
+                homeActionMode: AppSettings.string(.widgetHomeActionMode),
+                lockActionMode: AppSettings.string(.widgetLockActionMode),
                 widgetPhoto: widgetPhoto,
                 liveActivityPhoto: liveActivityPhoto),
             themeID: rewardPoints.resolvedThemeID(),
@@ -1414,11 +1466,11 @@ enum BackgroundHomeUpdater {
             unlockedThemeIDs: rewardPoints.unlockedIDs
                 .filter { $0.hasPrefix("theme:") }.sorted(),
             specialBackgroundID: rewardPoints.specialBackgroundID,
-            characterID: string("pocketLink.character", "bear"),
-            accessoryID: string("pocketLink.bearAccessory", "season"),
-            themeColorRaw: string("pocketLink.themeColor", "teal"),
+            characterID: AppSettings.string(.character),
+            accessoryID: AppSettings.string(.bearAccessory),
+            themeColorRaw: AppSettings.string(.themeColor),
             pointsBalance: rewardPoints.balance,
-            characterDisplayModeRaw: string("pocketLink.characterDisplayMode", "large"),
+            characterDisplayModeRaw: AppSettings.string(.characterDisplayMode),
             healthSteps: healthSteps.displaySnapshot(boundary: boundary),
             dailyNote: DailyNoteDisplaySnapshot(
                 logicalDay: logicalToday,
@@ -1445,9 +1497,9 @@ final class BackupSettingsStore: ObservableObject {
     @Published private(set) var folderName: String?
     @Published var generations: Int {
         didSet {
-            UserDefaults.standard.set(
-                min(max(generations, 1), 100),
-                forKey: "pocketLink.autoBackup.generations")
+            AppSettings.set(
+                .int(min(max(generations, 1), 100)),
+                for: .autoBackupGenerations)
         }
     }
     /// Calendar weekdays (1 = Sunday ... 7 = Saturday) on which the
@@ -1462,7 +1514,7 @@ final class BackupSettingsStore: ObservableObject {
             }
             UserDefaults.standard.set(
                 cleaned.sorted(),
-                forKey: "pocketLink.autoBackup.weekdays")
+                forKey: AppSettings.key(.autoBackupWeekdays))
             // Keep the old single-weekday key in step so an older
             // build still runs on one of the chosen days.
             if let first = cleaned.sorted().first {
@@ -1488,15 +1540,15 @@ final class BackupSettingsStore: ObservableObject {
     /// Sync-copy generations. 0 means "same as the main backup".
     @Published var syncGenerations: Int {
         didSet {
-            UserDefaults.standard.set(
-                min(max(syncGenerations, 0), 100),
-                forKey: "pocketLink.autoBackup.syncGenerations")
+            AppSettings.set(
+                .int(min(max(syncGenerations, 0), 100)),
+                for: .autoBackupSyncGenerations)
         }
     }
     @Published var syncWifiOnly: Bool {
         didSet {
-            UserDefaults.standard.set(
-                syncWifiOnly, forKey: "pocketLink.autoBackup.syncWifiOnly")
+            AppSettings.set(
+                .bool(syncWifiOnly), for: .autoBackupSyncWifiOnly)
         }
     }
     @Published private(set) var lastSyncAt: Date?
@@ -1506,8 +1558,8 @@ final class BackupSettingsStore: ObservableObject {
     /// a leaked file would let someone reuse the logins.
     @Published var includeCookies: Bool {
         didSet {
-            UserDefaults.standard.set(
-                includeCookies, forKey: "pocketLink.autoBackup.includeCookies")
+            AppSettings.set(
+                .bool(includeCookies), for: .autoBackupIncludeCookies)
         }
     }
     /// Run the orphan cleanup automatically after a successful
@@ -1515,19 +1567,54 @@ final class BackupSettingsStore: ObservableObject {
     /// whether it is allowed to delete anything.
     @Published var cleanupAfterBackup: Bool {
         didSet {
-            UserDefaults.standard.set(
-                cleanupAfterBackup,
-                forKey: "pocketLink.autoBackup.cleanupAfterBackup")
+            AppSettings.set(
+                .bool(cleanupAfterBackup),
+                for: .autoBackupCleanupAfterBackup)
+        }
+    }
+    /// How often a backup also carries every saved page
+    /// (a full backup): never / every time / weekly /
+    /// monthly / every N backups. Unset means never, so an
+    /// existing install keeps its current behaviour until
+    /// the user chooses otherwise.
+    @Published var savedPagesFrequency: String {
+        didSet {
+            let valid = AppSettings.choices(
+                .autoBackupSavedPagesFrequency)
+                .contains { $0.value == savedPagesFrequency }
+            if !valid {
+                savedPagesFrequency = AppSettings.defaultString(
+                    .autoBackupSavedPagesFrequency)
+            }
+            AppSettings.set(
+                .string(savedPagesFrequency),
+                for: .autoBackupSavedPagesFrequency)
+        }
+    }
+    /// For the every-N-backups frequency: include saved
+    /// pages once per this many successful backups (2...99).
+    @Published var savedPagesEveryCount: Int {
+        didSet {
+            let clamped = min(max(savedPagesEveryCount, 2), 99)
+            if clamped != savedPagesEveryCount {
+                savedPagesEveryCount = clamped
+            }
+            AppSettings.set(
+                .int(clamped),
+                for: .autoBackupSavedPagesEveryCount)
         }
     }
 
     private init() {
         let defaults = UserDefaults.standard
         folderName = defaults.string(forKey: "pocketLink.autoBackup.folderName")
-        let storedGenerations = defaults.integer(
-            forKey: "pocketLink.autoBackup.generations")
-        generations = storedGenerations > 0 ? min(storedGenerations, 100) : 7
-        if let stored = defaults.array(forKey: "pocketLink.autoBackup.weekdays")
+        let storedGenerations = AppSettings.int(
+            .autoBackupGenerations, defaults: defaults)
+        generations = storedGenerations > 0
+            ? min(storedGenerations, 100)
+            : AppSettings.defaultInt(.autoBackupGenerations)
+        if let stored = defaults.array(
+            forKey: AppSettings.key(.autoBackupWeekdays))
             as? [Int] {
             weekdays = Set(stored.filter { (1...7).contains($0) })
         } else {
@@ -1541,19 +1628,28 @@ final class BackupSettingsStore: ObservableObject {
         lastError = defaults.string(forKey: "pocketLink.autoBackup.lastError")
         syncFolderName = defaults.string(
             forKey: "pocketLink.autoBackup.syncFolderName")
-        syncGenerations = min(max(defaults.integer(
-            forKey: "pocketLink.autoBackup.syncGenerations"), 0), 100)
-        syncWifiOnly = defaults.object(
-            forKey: "pocketLink.autoBackup.syncWifiOnly") == nil
-            ? true
-            : defaults.bool(forKey: "pocketLink.autoBackup.syncWifiOnly")
+        syncGenerations = min(max(AppSettings.int(
+            .autoBackupSyncGenerations, defaults: defaults), 0), 100)
+        syncWifiOnly = AppSettings.bool(
+            .autoBackupSyncWifiOnly, defaults: defaults)
         let lastSync = defaults.double(forKey: "pocketLink.autoBackup.lastSyncAt")
         lastSyncAt = lastSync > 0 ? Date(timeIntervalSince1970: lastSync) : nil
         lastSyncError = defaults.string(forKey: "pocketLink.autoBackup.lastSyncError")
-        includeCookies = defaults.bool(
-            forKey: "pocketLink.autoBackup.includeCookies")
-        cleanupAfterBackup = defaults.bool(
-            forKey: "pocketLink.autoBackup.cleanupAfterBackup")
+        includeCookies = AppSettings.bool(
+            .autoBackupIncludeCookies, defaults: defaults)
+        cleanupAfterBackup = AppSettings.bool(
+            .autoBackupCleanupAfterBackup, defaults: defaults)
+        let storedFrequency = AppSettings.string(
+            .autoBackupSavedPagesFrequency, defaults: defaults)
+        savedPagesFrequency = AppSettings.choices(
+            .autoBackupSavedPagesFrequency)
+            .contains { $0.value == storedFrequency }
+            ? storedFrequency
+            : AppSettings.defaultString(
+                .autoBackupSavedPagesFrequency)
+        savedPagesEveryCount = min(max(AppSettings.int(
+            .autoBackupSavedPagesEveryCount,
+            defaults: defaults), 2), 99)
     }
 
     var isSyncConfigured: Bool {
@@ -1576,50 +1672,275 @@ final class BackupSettingsStore: ObservableObject {
         defaults.removeObject(forKey: "pocketLink.autoBackup.folderBookmark")
         defaults.removeObject(forKey: "pocketLink.autoBackup.folderName")
         folderName = nil
-        generations = 7
+        generations = AppSettings.resetInt(.autoBackupGenerations)
         weekdays = [1]
         lastError = nil
         defaults.removeObject(forKey: "pocketLink.autoBackup.lastError")
         defaults.removeObject(forKey: "pocketLink.autoBackup.syncFolderBookmark")
         defaults.removeObject(forKey: "pocketLink.autoBackup.syncFolderName")
         syncFolderName = nil
-        syncGenerations = 0
-        syncWifiOnly = true
-        includeCookies = false
-        cleanupAfterBackup = false
+        syncGenerations = AppSettings.resetInt(
+            .autoBackupSyncGenerations)
+        syncWifiOnly = AppSettings.resetBool(.autoBackupSyncWifiOnly)
+        includeCookies = AppSettings.resetBool(
+            .autoBackupIncludeCookies)
+        cleanupAfterBackup = AppSettings.resetBool(
+            .autoBackupCleanupAfterBackup)
+        savedPagesFrequency = AppSettings.resetString(
+            .autoBackupSavedPagesFrequency)
+        savedPagesEveryCount = AppSettings.resetInt(
+            .autoBackupSavedPagesEveryCount)
         lastSyncError = nil
         defaults.removeObject(forKey: "pocketLink.autoBackup.lastSyncError")
     }
 
-    /// Applies sync-copy settings restored from a backup. A nil
-    /// value (older backup) returns them to the initial values.
-    func importSyncSettings(_ settings: BackupSyncSettings?) {
+    /// Applies main backup settings restored from a backup:
+    /// generations and weekdays when written, and the
+    /// destination folder when the file recorded one. A nil
+    /// settings value (older backup) keeps everything as it
+    /// is. Returns a notice when a restored folder could
+    /// not be opened and was returned to unset.
+    func importMainSettings(
+        _ settings: BackupMainSettings?
+    ) -> [String] {
+        guard let settings else { return [] }
+        if let value = settings.generations {
+            generations = value
+        }
+        if let value = settings.weekdays {
+            weekdays = Set(value)
+        }
+        guard settings.folderPresent else { return [] }
+        return applyRestoredFolder(
+            bookmark: settings.folderBookmark,
+            name: settings.folderName,
+            bookmarkKey: "pocketLink.autoBackup.folderBookmark",
+            nameKey: "pocketLink.autoBackup.folderName",
+            displayName: "バックアップ保存先フォルダ"
+        ) { folderName = $0 }
+    }
+
+    /// Applies sync-copy settings restored from a backup,
+    /// like `importMainSettings`: unwritten fields keep
+    /// their current values.
+    func importSyncSettings(
+        _ settings: BackupSyncSettings?
+    ) -> [String] {
+        guard let settings else { return [] }
+        if let value = settings.generations {
+            syncGenerations = value
+        }
+        if let value = settings.wifiOnly {
+            syncWifiOnly = value
+        }
+        guard settings.folderPresent else { return [] }
+        return applyRestoredFolder(
+            bookmark: settings.folderBookmark,
+            name: settings.folderName,
+            bookmarkKey:
+                "pocketLink.autoBackup.syncFolderBookmark",
+            nameKey: "pocketLink.autoBackup.syncFolderName",
+            displayName: "同期コピー先フォルダ"
+        ) { syncFolderName = $0 }
+    }
+
+    /// A restored folder is judged only by whether it can
+    /// actually be opened on this device — never by which
+    /// device wrote the backup. When it opens, it is kept
+    /// quietly; when it does not, it returns to unset and
+    /// the user is told to choose again. Nothing is created
+    /// at a place that cannot be opened. A written "no
+    /// folder" (both nil) simply unsets it.
+    private func applyRestoredFolder(
+        bookmark: Data?,
+        name: String?,
+        bookmarkKey: String,
+        nameKey: String,
+        displayName: String,
+        setName: (String?) -> Void
+    ) -> [String] {
         let defaults = UserDefaults.standard
-        if let bookmark = settings?.folderBookmark {
-            defaults.set(bookmark, forKey: "pocketLink.autoBackup.syncFolderBookmark")
-        } else {
-            defaults.removeObject(forKey: "pocketLink.autoBackup.syncFolderBookmark")
+        func unset() {
+            defaults.removeObject(forKey: bookmarkKey)
+            defaults.removeObject(forKey: nameKey)
+            setName(nil)
         }
-        syncFolderName = settings?.folderName
-        if let name = settings?.folderName {
-            defaults.set(name, forKey: "pocketLink.autoBackup.syncFolderName")
-        } else {
-            defaults.removeObject(forKey: "pocketLink.autoBackup.syncFolderName")
+        guard let bookmark else {
+            unset()
+            // A name without a bookmark cannot be opened.
+            return name == nil ? [] : [
+                "\(displayName)を開けなかったため未設定に戻しました。選び直してください。"
+            ]
         }
-        syncGenerations = settings?.generations ?? 0
-        syncWifiOnly = settings?.wifiOnly ?? true
+        var isStale = false
+        guard let folder = try? URL(
+            resolvingBookmarkData: bookmark,
+            options: [],
+            relativeTo: nil,
+            bookmarkDataIsStale: &isStale) else {
+            unset()
+            return [
+                "\(displayName)を開けなかったため未設定に戻しました。選び直してください。"
+            ]
+        }
+        let accessing = folder.startAccessingSecurityScopedResource()
+        defer {
+            if accessing {
+                folder.stopAccessingSecurityScopedResource()
+            }
+        }
+        var isDirectory: ObjCBool = false
+        let opens = FileManager.default.fileExists(
+            atPath: folder.path, isDirectory: &isDirectory)
+            && isDirectory.boolValue
+            && (try? FileManager.default.contentsOfDirectory(
+                atPath: folder.path)) != nil
+        guard opens else {
+            unset()
+            return [
+                "\(displayName)を開けなかったため未設定に戻しました。選び直してください。"
+            ]
+        }
+        var storedBookmark = bookmark
+        if isStale,
+           let refreshed = try? folder.bookmarkData(
+               options: .minimalBookmark,
+               includingResourceValuesForKeys: nil,
+               relativeTo: nil) {
+            storedBookmark = refreshed
+        }
+        defaults.set(storedBookmark, forKey: bookmarkKey)
+        let storedName = name ?? folder.lastPathComponent
+        defaults.set(storedName, forKey: nameKey)
+        setName(storedName)
+        return []
     }
 
     /// Applies the include-cookies setting restored from a
-    /// backup. A nil value (older backup) means off.
+    /// backup. A nil value (older backup) keeps the current
+    /// value, which is off unless turned on here.
     func importIncludeCookies(_ include: Bool?) {
-        includeCookies = include ?? false
+        if let include {
+            includeCookies = include
+        }
     }
 
-    /// Applies the cleanup-after-backup setting restored from a
-    /// backup. A nil value (older backup) means off.
+    /// Applies the cleanup-after-backup setting restored
+    /// from a backup. A nil value (older backup) keeps the
+    /// current value.
     func importCleanupAfterBackup(_ value: Bool?) {
-        cleanupAfterBackup = value ?? false
+        if let value {
+            cleanupAfterBackup = value
+        }
+    }
+
+    /// Applies the saved-page frequency restored from a
+    /// backup, like the other single backup settings: a
+    /// field the file does not carry (older backup) keeps
+    /// the current value. Called only when the restore
+    /// applies the appearance / behaviour settings, never
+    /// on an add-only restore.
+    func importSavedPagesFrequency(
+        frequency: String?, everyCount: Int?
+    ) {
+        if let frequency {
+            savedPagesFrequency = frequency
+        }
+        if let everyCount {
+            savedPagesEveryCount = everyCount
+        }
+    }
+
+    // MARK: Saved-page inclusion frequency
+
+    /// Records of the last successful backup that included
+    /// saved pages, for the weekly / monthly / every-N
+    /// decisions. Device-local bookkeeping, not a setting:
+    /// it is not in the backup and settings reset keeps it.
+    private enum SavedPagesRecord {
+        static let weekStartKey =
+            "pocketLink.autoBackup.savedPages.lastWeekStart"
+        static let monthKey =
+            "pocketLink.autoBackup.savedPages.lastMonth"
+        static let countSinceKey =
+            "pocketLink.autoBackup.savedPages.countSinceIncluded"
+    }
+
+    /// Start of the Sunday-first week containing `date`.
+    static func weekStart(for date: Date) -> Date {
+        var calendar = Calendar.current
+        calendar.firstWeekday = 1 // Sunday
+        return calendar.dateInterval(
+            of: .weekOfYear, for: date)?.start
+            ?? calendar.startOfDay(for: date)
+    }
+
+    static func monthKey(for date: Date) -> String {
+        let parts = Calendar.current.dateComponents(
+            [.year, .month], from: date)
+        return "\(parts.year ?? 0)-\(parts.month ?? 0)"
+    }
+
+    /// Whether a backup run at `date` includes saved pages
+    /// under the frequency setting. The manual
+    /// 「保存ページも含めてバックアップ」 button forces it
+    /// regardless of the setting.
+    func shouldIncludeSavedPages(
+        at date: Date, forced: Bool
+    ) -> Bool {
+        if forced { return true }
+        let defaults = UserDefaults.standard
+        switch savedPagesFrequency {
+        case "everyTime":
+            return true
+        case "weekly":
+            // Once per Sunday-first week, at that week's
+            // first backup.
+            let last = defaults.double(
+                forKey: SavedPagesRecord.weekStartKey)
+            return last <= 0
+                || Date(timeIntervalSince1970: last)
+                    < Self.weekStart(for: date)
+        case "monthly":
+            return defaults.string(
+                forKey: SavedPagesRecord.monthKey)
+                != Self.monthKey(for: date)
+        case "everyCount":
+            // Once per N successful backups: the Nth one
+            // since the last inclusion carries the pages.
+            let since = defaults.integer(
+                forKey: SavedPagesRecord.countSinceKey)
+            return since + 1 >= savedPagesEveryCount
+        default: // "never"
+            return false
+        }
+    }
+
+    /// Records a successful backup for the frequency
+    /// decisions. Only successes are recorded: a failed
+    /// backup neither counts toward every-N nor marks its
+    /// week / month as done. A backup that included saved
+    /// pages (including the forced manual one) resets all
+    /// three records.
+    func recordSuccessfulBackup(
+        includedSavedPages: Bool, at date: Date
+    ) {
+        let defaults = UserDefaults.standard
+        if includedSavedPages {
+            defaults.set(
+                Self.weekStart(for: date).timeIntervalSince1970,
+                forKey: SavedPagesRecord.weekStartKey)
+            defaults.set(
+                Self.monthKey(for: date),
+                forKey: SavedPagesRecord.monthKey)
+            defaults.set(
+                0, forKey: SavedPagesRecord.countSinceKey)
+        } else {
+            defaults.set(
+                defaults.integer(
+                    forKey: SavedPagesRecord.countSinceKey) + 1,
+                forKey: SavedPagesRecord.countSinceKey)
+        }
     }
 
     func setSyncFolder(_ url: URL) {
@@ -1665,8 +1986,17 @@ final class BackupSettingsStore: ObservableObject {
 
     /// Runs the backup. With `respectWeekday` (the Shortcut action)
     /// it silently does nothing on other weekdays or when no folder
-    /// is configured. The manual button passes false.
-    func run(respectWeekday: Bool) async {
+    /// is configured. The manual button passes false. Saved
+    /// pages are included when the frequency setting says so
+    /// for this run, or always when
+    /// `forceIncludeSavedPages` is set (the manual
+    /// 「保存ページも含めてバックアップ」 button). Every
+    /// backup is a ZIP; one without saved pages carries
+    /// only the backup JSON and its catalogue inside.
+    func run(
+        respectWeekday: Bool,
+        forceIncludeSavedPages: Bool = false
+    ) async {
         guard !isRunning else { return }
         if respectWeekday {
             guard isConfigured else { return }
@@ -1679,10 +2009,24 @@ final class BackupSettingsStore: ObservableObject {
         }
         isRunning = true
         defer { isRunning = false }
+        let runDate = Date()
+        let includeSavedPages = shouldIncludeSavedPages(
+            at: runDate, forced: forceIncludeSavedPages)
         do {
-            let data = try await CombinedBackupBuilder
-                .makeCombinedBackupData()
-            try writeAndPrune(data: data)
+            let zipURL = try await CombinedBackupBuilder
+                .makeBackupZipFile(
+                    includeSavedPages: includeSavedPages,
+                    date: runDate)
+            defer { try? FileManager.default.removeItem(at: zipURL) }
+            try writeAndPrune(
+                zipURL: zipURL,
+                includeSavedPages: includeSavedPages,
+                date: runDate)
+            // Only a successful backup counts toward the
+            // saved-page frequency.
+            recordSuccessfulBackup(
+                includedSavedPages: includeSavedPages,
+                at: runDate)
             lastSuccessAt = Date()
             lastError = nil
             UserDefaults.standard.set(
@@ -1834,11 +2178,27 @@ final class BackupSettingsStore: ObservableObject {
     static let fileNamePrefix = "mainichi-chotto-backup-"
 
     static func isBackupFileName(_ name: String) -> Bool {
-        // mainichi-chotto-backup-yyyyMMdd-HHmmss.json
-        guard name.hasPrefix(fileNamePrefix), name.hasSuffix(".json") else {
+        // mainichi-chotto-backup-yyyyMMdd-HHmmss.zip
+        // mainichi-chotto-backup-yyyyMMdd-HHmmss-full.zip
+        // (saved pages included; the name is only a label,
+        // restore decides from the catalogue inside)
+        // Older backups: ...-yyyyMMdd-HHmmss.json
+        // Generations are counted and pruned across all of
+        // these together, saved pages or not.
+        guard name.hasPrefix(fileNamePrefix) else {
             return false
         }
-        let middle = name.dropFirst(fileNamePrefix.count).dropLast(5)
+        var middle = name.dropFirst(fileNamePrefix.count)
+        if middle.hasSuffix(".zip") {
+            middle = middle.dropLast(4)
+            if middle.hasSuffix("-full") {
+                middle = middle.dropLast(5)
+            }
+        } else if middle.hasSuffix(".json") {
+            middle = middle.dropLast(5)
+        } else {
+            return false
+        }
         let parts = middle.split(separator: "-")
         guard parts.count == 2, parts[0].count == 8, parts[1].count == 6 else {
             return false
@@ -1846,7 +2206,9 @@ final class BackupSettingsStore: ObservableObject {
         return parts.allSatisfy { $0.allSatisfy(\.isNumber) }
     }
 
-    private func writeAndPrune(data: Data) throws {
+    private func writeAndPrune(
+        zipURL: URL, includeSavedPages: Bool, date: Date
+    ) throws {
         guard let bookmark = UserDefaults.standard.data(
             forKey: "pocketLink.autoBackup.folderBookmark") else {
             throw BackupError.folderNotConfigured
@@ -1873,14 +2235,17 @@ final class BackupSettingsStore: ObservableObject {
         let formatter = DateFormatter()
         formatter.dateFormat = "yyyyMMdd-HHmmss"
         formatter.locale = Locale(identifier: "en_US_POSIX")
-        let fileName = Self.fileNamePrefix + formatter.string(from: Date()) + ".json"
+        let fileName = Self.fileNamePrefix
+            + formatter.string(from: date)
+            + (includeSavedPages ? "-full" : "") + ".zip"
         let destination = folder.appendingPathComponent(fileName)
-        // Write to a temporary name first, then rename, so a killed
+        // Copy to a temporary name first, then rename, so a killed
         // app never leaves a half-written backup under the real name.
         let temporary = folder.appendingPathComponent(
             ".mainichi-chotto-backup-\(UUID().uuidString).tmp")
         do {
-            try data.write(to: temporary, options: .atomic)
+            try FileManager.default.copyItem(
+                at: zipURL, to: temporary)
             if FileManager.default.fileExists(atPath: destination.path) {
                 try FileManager.default.removeItem(at: destination)
             }
@@ -1920,7 +2285,21 @@ final class BackupSettingsStore: ObservableObject {
 /// stored data.
 @MainActor
 enum CombinedBackupBuilder {
-    static func makeCombinedBackupData(
+    /// Builds the backup ZIP at a temporary location and
+    /// returns its URL; the caller moves it into the backup
+    /// folder and removes the temporary file. The ZIP
+    /// always carries `backup.json` and the saved-page
+    /// catalogue (`manifest.json`); when
+    /// `includeSavedPages` is set it also carries every
+    /// saved page held at this moment (a full backup, no
+    /// difference from the previous one), so this one file
+    /// restores that moment. The ZIP itself is written off
+    /// the main actor, streaming page by page, so a large
+    /// full backup neither freezes the screen nor loads
+    /// pages into memory.
+    static func makeBackupZipFile(
+        includeSavedPages: Bool,
+        date: Date = Date(),
         linkStore: LinkStore? = nil,
         taskStore: TaskStore? = nil,
         reminderStore: ReminderStore? = nil,
@@ -1928,7 +2307,7 @@ enum CombinedBackupBuilder {
         rewardPoints: RewardPointsStore? = nil,
         healthSteps: HealthStepsStore? = nil,
         weatherTasks: WeatherTaskStore? = nil
-    ) async throws -> Data {
+    ) async throws -> URL {
         let combined = await makeCombinedBackup(
             linkStore: linkStore, taskStore: taskStore,
             reminderStore: reminderStore,
@@ -1938,7 +2317,59 @@ enum CombinedBackupBuilder {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         encoder.dateEncodingStrategy = .iso8601
-        return try encoder.encode(combined)
+        let backupJSON = try encoder.encode(combined)
+
+        var pageFiles: [BackupArchiveFile.PageFile] = []
+        if includeSavedPages {
+            let sitesByID = Dictionary(
+                (combined.links
+                    + (combined.deletionPendingLinks ?? []))
+                    .map { ($0.id, $0) },
+                uniquingKeysWith: { first, _ in first })
+            pageFiles = PageArchiveStore.backupPageInfos()
+                .map { info in
+                    let site = sitesByID[info.siteID]
+                    return BackupArchiveFile.PageFile(
+                        page: SavedPageBackupManifest.Page(
+                            siteID: info.siteID,
+                            siteTitle: site?.title,
+                            siteURLString: site?.urlString,
+                            pageURLString:
+                                info.pageURL.absoluteString,
+                            normalizedURL: PageArchiveStore
+                                .normalizedPageKey(info.pageURL),
+                            archivePath: "saved-pages/"
+                                + info.siteID.uuidString
+                                + "/" + info.fileName,
+                            fileName: info.fileName,
+                            savedAt: info.savedAt,
+                            firstSavedAt: info.firstSavedAt,
+                            etag: info.etag,
+                            lastModified: info.lastModified,
+                            byteCount: info.byteCount),
+                        fileURL: info.archiveURL)
+                }
+        }
+        let manifest = SavedPageBackupManifest(
+            format: SavedPageBackupManifest.formatName,
+            version: SavedPageBackupManifest.currentVersion,
+            createdAt: date,
+            includesSavedPages: includeSavedPages,
+            pages: pageFiles.map(\.page))
+        let destination = FileManager.default.temporaryDirectory
+            .appendingPathComponent(
+                "mainichi-chotto-backup-\(UUID().uuidString).zip")
+        do {
+            try await Task.detached(priority: .utility) {
+                try BackupArchiveFile.write(
+                    backupJSON: backupJSON, manifest: manifest,
+                    pageFiles: pageFiles, to: destination)
+            }.value
+        } catch {
+            try? FileManager.default.removeItem(at: destination)
+            throw error
+        }
+        return destination
     }
 
     static func makeCombinedBackup(
@@ -1951,28 +2382,6 @@ enum CombinedBackupBuilder {
         weatherTasks: WeatherTaskStore? = nil
     ) async -> CombinedBackup {
         let defaults = UserDefaults.standard
-        func string(_ key: String, _ fallback: String) -> String {
-            defaults.string(forKey: key) ?? fallback
-        }
-        func bool(_ key: String, _ fallback: Bool) -> Bool {
-            defaults.object(forKey: key) == nil ? fallback : defaults.bool(forKey: key)
-        }
-        func double(_ key: String, _ fallback: Double) -> Double {
-            defaults.object(forKey: key) == nil ? fallback : defaults.double(forKey: key)
-        }
-        func photoSettings(_ key: String) -> SurfacePhotoSettings {
-            guard let raw = defaults.string(forKey: key),
-                  let data = raw.data(using: .utf8),
-                  let decoded = try? JSONDecoder().decode(
-                    SurfacePhotoSettings.self, from: data)
-            else { return SurfacePhotoSettings() }
-            return decoded.normalized
-        }
-        func decodeDict<T: Decodable>(_ key: String) -> [String: T]? {
-            guard let raw = defaults.string(forKey: key), !raw.isEmpty,
-                  let data = raw.data(using: .utf8) else { return nil }
-            return try? JSONDecoder().decode([String: T].self, from: data)
-        }
 
         let linkStore = linkStore ?? LinkStore()
         let taskStore = taskStore ?? TaskStore()
@@ -2015,127 +2424,127 @@ enum CombinedBackupBuilder {
         // Unified list font size, derived from the legacy pair
         // when the migration has not run yet (e.g. a background
         // backup before the app was opened after updating).
-        let storedListFontSize = string("pocketLink.listFontSize", "")
+        let storedListFontSize = AppSettings.string(.listFontSize)
         let backupListFontSize: String
         if ["standard", "large", "system"].contains(storedListFontSize) {
             backupListFontSize = storedListFontSize
-        } else if string("pocketLink.fontSizeMode", "app") == "system" {
+        } else if AppSettings.string(.fontSizeMode) == "system" {
             backupListFontSize = "system"
-        } else if string("pocketLink.fontStyle", "standard") == "large" {
+        } else if AppSettings.string(.fontStyle) == "large" {
             backupListFontSize = "large"
         } else {
             backupListFontSize = "standard"
         }
-        let backupFontStyle = string("pocketLink.fontStyle", "standard") == "large"
-            ? "standard" : string("pocketLink.fontStyle", "standard")
+        let backupFontStyle = AppSettings.string(.fontStyle) == "large"
+            ? "standard" : AppSettings.string(.fontStyle)
         let settings = SettingsBackup(
-            displayMode: string("pocketLink.displayMode", DisplayMode.list.rawValue),
-            initialCategory: string("pocketLink.initialCategory", "すべて"),
-            globalCheckTiming: string(
-                "pocketLink.checkTiming", CheckTiming.always.rawValue),
-            sortMode: string("pocketLink.sortMode", "near"),
-            startupMode: string("pocketLink.startupMode", "restore"),
+            displayMode: AppSettings.string(.displayMode),
+            initialCategory: AppSettings.string(.initialCategory),
+            globalCheckTiming: AppSettings.string(.checkTiming),
+            sortMode: AppSettings.string(.sortMode),
+            startupMode: AppSettings.string(.startupMode),
             reminders: reminderStore.items,
             signingEnabled: reminderStore.signingEnabled,
             signingHour: reminderStore.signingHour,
             signingMinute: reminderStore.signingMinute,
             shortcutName: reminderStore.shortcutName,
             categories: linkStore.categories,
-            globalPageZoom: double("pocketLink.globalPageZoom", 1.0),
-            badgeTarget: string("pocketLink.badgeTarget", "すべて"),
-            badgeTargetsByWeekday: decodeDict("pocketLink.badgeTargetsByWeekday") ?? [:],
-            swipeSwapped: bool("pocketLink.swipeSwapped", false),
-            badgeWeekdaysByTag: decodeDict("pocketLink.badgeWeekdaysByTag"),
-            badgeDaySelectionsByTag: decodeDict("pocketLink.badgeDaySelectionsByTag"),
+            globalPageZoom: AppSettings.double(.globalPageZoom),
+            badgeTarget: AppSettings.string(.badgeTarget),
+            badgeTargetsByWeekday: StoredJSON.loadStringEncoded([String: String].self, raw: AppSettings.string(.badgeTargetsByWeekday)) ?? [:],
+            swipeSwapped: AppSettings.bool(.swipeSwapped),
+            // The legacy weekday form is recomputed from the
+            // selections when they exist, so a switched-off tag
+            // covers no weekdays there either.
+            badgeWeekdaysByTag: StoredJSON.loadStringEncoded(
+                [String: DaySelection].self,
+                raw: AppSettings.string(.badgeDaySelectionsByTag))
+                .map {
+                    $0.legacyWeekdaysByTag(
+                        knownTags: Set(
+                            ["すべて", "なし"] + linkStore.categories))
+                        .mapValues { $0.sorted() }
+                }
+                ?? StoredJSON.loadStringEncoded(
+                    [String: [Int]].self,
+                    raw: AppSettings.string(.badgeWeekdaysByTag)),
+            badgeDaySelectionsByTag: StoredJSON.loadStringEncoded([String: DaySelection].self, raw: AppSettings.string(.badgeDaySelectionsByTag)),
             dayPeriodOverrides: dayPeriods.isEmpty ? nil : dayPeriods,
-            badgeCountMode: string("pocketLink.badgeCountMode", "unopened"),
+            badgeCountMode: AppSettings.string(.badgeCountMode),
             tagDisplayOrder: BackgroundBadgeTargets.tagDisplayOrder(
                 categories: linkStore.categories),
             tagColors: linkStore.tagColors,
             hiddenFromTagBarTags: Array(linkStore.hiddenFromTagBarTags).sorted(),
-            hideEmptyTags: bool("pocketLink.hideEmptyTags", false),
+            hideEmptyTags: AppSettings.bool(.hideEmptyTags),
             novelSettings: novelStore.settings,
             novelProgress: novelStore.progressByItem,
             novelEpisodeLists: novelStore.episodeListsByItem,
             appearance: AppearanceBackup(
-                bearName: string("pocketLink.bearName", "くま"),
-                themeColor: string("pocketLink.themeColor", "teal"),
-                bearAccessory: string("pocketLink.bearAccessory", "season"),
-                bearScarfColor: string("pocketLink.bearScarfColor", "theme"),
+                bearName: AppSettings.string(.bearName),
+                themeColor: AppSettings.string(.themeColor),
+                bearAccessory: AppSettings.string(.bearAccessory),
+                bearScarfColor: AppSettings.string(.bearScarfColor),
                 fontStyle: backupFontStyle,
                 fontSizeMode: backupListFontSize == "system" ? "system" : "app",
                 listFontSize: backupListFontSize,
-                character: string("pocketLink.character", "bear"),
-                characterNames: string("pocketLink.characterNames", "{}"),
-                characterDisplayMode: string(
-                    "pocketLink.characterDisplayMode", "large"),
-                roomBackgroundMode: string("pocketLink.roomBackgroundMode", "strong"),
-                appearanceMode: string("pocketLink.appearanceMode", "system"),
-                showPhrase: bool("pocketLink.showPhrase", true),
-                showDoneProgress: bool("pocketLink.showDoneProgress", true),
-                showProgressBar: bool("pocketLink.showProgressBar", true),
-                showTodayDecorations: bool("pocketLink.showTodayDecorations", true),
-                showDonePraise: bool("pocketLink.showDonePraise", true),
-                listOverdueColor: string(
-                    "pocketLink.listOverdueColor",
-                    RemainingOverdueColor.lightRed.rawValue),
-                seenUnlockIDs: string("pocketLink.seenUnlockIDs", ""),
-                unseenUnlockIDs: string("pocketLink.unseenUnlockIDs", ""),
-                customBackgroundEnabled: bool(
-                    "pocketLink.customBackgroundEnabled", false),
-                customBackgroundMode: string("pocketLink.customBackgroundMode", "fill"),
-                customBackgroundScale: double("pocketLink.customBackgroundScale", 1.0),
-                customBackgroundOffsetX: double(
-                    "pocketLink.customBackgroundOffsetX", 0.0),
-                customBackgroundOffsetY: double(
-                    "pocketLink.customBackgroundOffsetY", 0.0),
+                character: AppSettings.string(.character),
+                characterNames: AppSettings.string(.characterNames),
+                characterDisplayMode: AppSettings.string(.characterDisplayMode),
+                roomBackgroundMode: AppSettings.string(.roomBackgroundMode),
+                appearanceMode: AppSettings.string(.appearanceMode),
+                showPhrase: AppSettings.bool(.showPhrase),
+                showDoneProgress: AppSettings.bool(.showDoneProgress),
+                showProgressBar: AppSettings.bool(.showProgressBar),
+                showTodayDecorations: AppSettings.bool(.showTodayDecorations),
+                showDonePraise: AppSettings.bool(.showDonePraise),
+                listOverdueColor: AppSettings.string(.listOverdueColor),
+                seenUnlockIDs: AppSettings.string(.seenUnlockIDs),
+                unseenUnlockIDs: AppSettings.string(.unseenUnlockIDs),
+                customBackgroundEnabled: AppSettings.bool(.customBackgroundEnabled),
+                customBackgroundMode: AppSettings.string(.customBackgroundMode),
+                customBackgroundScale: AppSettings.double(.customBackgroundScale),
+                customBackgroundOffsetX: AppSettings.double(.customBackgroundOffsetX),
+                customBackgroundOffsetY: AppSettings.double(.customBackgroundOffsetY),
                 customBackgroundData: CustomBackgroundStore.loadData(),
                 alternateIconName: UIApplication.shared.alternateIconName ?? "",
                 points: rewardPoints.exportState(),
                 widgetDefaults: PhoneWidgetDefaults(
-                    tag: string("pocketLink.widgetTag", "すべて"),
-                    scope: string("pocketLink.widgetScope", "all"),
-                    includeOptional: bool("pocketLink.widgetIncludeOptional", true),
-                    background: string("pocketLink.widgetBackground", "seasonal"),
-                    showCharacter: bool("pocketLink.widgetShowCharacter", true),
-                    showRowBackground: bool(
-                        "pocketLink.widgetShowRowBackground", true),
-                    homeActionMode: string(
-                        "pocketLink.widgetHomeActionMode", "immediate"),
-                    lockActionMode: string(
-                        "pocketLink.widgetLockActionMode", "displayOnly"),
-                    widgetPhoto: photoSettings("pocketLink.widgetPhotoSettings"),
-                    liveActivityPhoto: photoSettings(
-                        "pocketLink.liveActivityPhotoSettings")),
-                widgetPhoto: photoSettings("pocketLink.widgetPhotoSettings"),
+                    tag: AppSettings.string(.widgetTag),
+                    scope: AppSettings.string(.widgetScope),
+                    includeOptional: AppSettings.bool(.widgetIncludeOptional),
+                    background: AppSettings.string(.widgetBackground),
+                    showCharacter: AppSettings.bool(.widgetShowCharacter),
+                    showRowBackground: AppSettings.bool(.widgetShowRowBackground),
+                    homeActionMode: AppSettings.string(.widgetHomeActionMode),
+                    lockActionMode: AppSettings.string(.widgetLockActionMode),
+                    widgetPhoto: StoredJSON.loadStringEncoded(SurfacePhotoSettings.self, raw: AppSettings.string(.widgetPhotoSettings))?.normalized ?? SurfacePhotoSettings(),
+                    liveActivityPhoto: StoredJSON.loadStringEncoded(SurfacePhotoSettings.self, raw: AppSettings.string(.liveActivityPhotoSettings))?.normalized ?? SurfacePhotoSettings()),
+                widgetPhoto: StoredJSON.loadStringEncoded(SurfacePhotoSettings.self, raw: AppSettings.string(.widgetPhotoSettings))?.normalized ?? SurfacePhotoSettings(),
                 widgetPhotoData: SurfacePhotoLocalStore.loadData(.widget),
-                liveActivityPhoto: photoSettings(
-                    "pocketLink.liveActivityPhotoSettings"),
+                liveActivityPhoto: StoredJSON.loadStringEncoded(SurfacePhotoSettings.self, raw: AppSettings.string(.liveActivityPhotoSettings))?.normalized ?? SurfacePhotoSettings(),
                 liveActivityPhotoData: SurfacePhotoLocalStore.loadData(.liveActivity)
             ),
             behavior: BehaviorBackup(
-                siteSettingsSort: string("pocketLink.siteSettingsSort", "name"),
-                watchScope: string("pocketLink.watchScope", "all"),
-                watchIncludeOptional: bool("pocketLink.watchIncludeOptional", true),
-                moveDoneToBottom: bool("pocketLink.moveDoneToBottom", true),
-                hideDoneToday: bool("pocketLink.hideDoneToday", false),
-                doneDisplayMode: string("pocketLink.doneDisplayMode", ""),
-                wifiPrefetch: bool("pocketLink.wifiPrefetch", true),
-                futureRepeatPreviewEnabled: bool(
-                    "pocketLink.futureRepeatPreviewEnabled", false),
+                siteSettingsSort: AppSettings.string(.siteSettingsSort),
+                watchScope: AppSettings.string(.watchScope),
+                watchIncludeOptional: AppSettings.bool(.watchIncludeOptional),
+                moveDoneToBottom: AppSettings.bool(.moveDoneToBottom),
+                hideDoneToday: AppSettings.bool(.hideDoneToday),
+                doneDisplayMode: AppSettings.string(.doneDisplayMode),
+                wifiPrefetch: AppSettings.bool(.wifiPrefetch),
+                futureRepeatPreviewEnabled: AppSettings.bool(.futureRepeatPreviewEnabled),
                 futureRepeatPreviewDays:
                     FutureRepeatPreviewSettings.normalized(
-                        defaults.object(
-                            forKey: "pocketLink.futureRepeatPreviewDays")
-                            as? Int),
+                        AppSettings.int(.futureRepeatPreviewDays)),
                 pomodoro: PomodoroStore.loadSettings(),
                 health: healthSteps.exportState(),
                 weather: weatherTasks.exportState(),
-                timeouts: TimeoutSettingsStore.load()
+                timeouts: TimeoutSettingsStore.load(),
+                dayBoundaryMinutes: taskStore.dayBoundaryMinutes
             ),
             tasks: taskBackup,
             notifications: NotificationBackup(
-                masterEnabled: notificationSettings.masterEnabled,
+                masterEnabled: notificationStore.masterEnabled,
                 snoozeMinutes: notificationSettings.snoozeMinutes,
                 rules: notificationSettings.rules,
                 signingManualExpiry: reminderStore.manualExpiry,
@@ -2148,27 +2557,32 @@ enum CombinedBackupBuilder {
                         .clearsYesterdayDeliveredNotifications
             ),
             taskAddPermissions: TaskAddPermissionBackup(
-                linkAllowed: bool("pocketLink.taskAdd.linkAllowed", false),
-                linkConfirmation: bool("pocketLink.taskAdd.linkConfirmation", true),
-                shortcutAllowed: bool("pocketLink.taskAdd.shortcutAllowed", false),
-                shortcutConfirmation: bool(
-                    "pocketLink.taskAdd.shortcutConfirmation", true)
+                linkAllowed: AppSettings.bool(.linkTaskAddAllowed),
+                linkConfirmation: AppSettings.bool(.linkTaskAddConfirmation),
+                shortcutAllowed: AppSettings.bool(.shortcutTaskAddAllowed),
+                shortcutConfirmation: AppSettings.bool(.shortcutTaskAddConfirmation)
             ),
             appLock: AppLockStore.currentConfig(),
-            shareSiteConfirmation: bool(
-                "pocketLink.shareSite.confirmation", false),
+            shareSiteConfirmation: AppSettings.bool(.shareSiteConfirmation),
+            backupMain: BackupMainSettings(
+                folderName: defaults.string(
+                    forKey: "pocketLink.autoBackup.folderName"),
+                folderBookmark: defaults.data(
+                    forKey: "pocketLink.autoBackup.folderBookmark"),
+                generations: BackupSettingsStore.shared.generations,
+                weekdays: BackupSettingsStore.shared.weekdays.sorted()),
             backupSync: BackupSyncSettings(
                 folderName: defaults.string(
                     forKey: "pocketLink.autoBackup.syncFolderName"),
                 folderBookmark: defaults.data(
                     forKey: "pocketLink.autoBackup.syncFolderBookmark"),
-                generations: defaults.integer(
-                    forKey: "pocketLink.autoBackup.syncGenerations"),
-                wifiOnly: bool("pocketLink.autoBackup.syncWifiOnly", true)),
-            backupIncludeCookies: bool(
-                "pocketLink.autoBackup.includeCookies", false),
-            backupCleanupAfterBackup: bool(
-                "pocketLink.autoBackup.cleanupAfterBackup", false),
+                generations: AppSettings.int(
+                    .autoBackupSyncGenerations),
+                wifiOnly: AppSettings.bool(.autoBackupSyncWifiOnly)),
+            backupIncludeCookies: AppSettings.bool(.autoBackupIncludeCookies),
+            backupCleanupAfterBackup: AppSettings.bool(.autoBackupCleanupAfterBackup),
+            backupSavedPagesFrequency: BackupSettingsStore.shared.savedPagesFrequency,
+            backupSavedPagesEveryCount: BackupSettingsStore.shared.savedPagesEveryCount,
             deletedTags: deletedTags
         )
 
@@ -2202,7 +2616,7 @@ enum CombinedBackupBuilder {
         // (opted in, but none stored) stays distinct from nil
         // (not included), so restore can tell them apart.
         let cookies: [BackupCookie]? =
-            bool("pocketLink.autoBackup.includeCookies", false)
+            AppSettings.bool(.autoBackupIncludeCookies)
                 ? await BackupCookieStore.exportCookies()
                 : nil
         return CombinedBackup(
@@ -2245,27 +2659,35 @@ enum BackupCookieStore {
         }
     }
 
-    /// Restores cookies from a backup. Replace deletes every
-    /// current cookie first; add keeps current ones and
-    /// overwrites same name/domain/path ones. Note: HTTPCookie
-    /// created from properties cannot be marked HttpOnly, so a
-    /// restored cookie that was HttpOnly becomes readable from
-    /// page scripts until the site sets it again.
+    /// Restores cookies from a backup under the records
+    /// choice. Replace (上書き / 置換) deletes every current
+    /// cookie first, so an empty backup leaves none; adding
+    /// with 今ある記録を残す keeps current cookies and only
+    /// adds name/domain/path combinations not present yet.
+    /// Note: HTTPCookie created from properties cannot be
+    /// marked HttpOnly, so a restored cookie that was
+    /// HttpOnly becomes readable from page scripts until
+    /// the site sets it again.
     static func importCookies(_ cookies: [BackupCookie],
                               replace: Bool) async {
         let store = WKWebsiteDataStore.default().httpCookieStore
+        let current: [HTTPCookie] = await withCheckedContinuation {
+            continuation in
+            store.getAllCookies { continuation.resume(returning: $0) }
+        }
         if replace {
-            let current: [HTTPCookie] = await withCheckedContinuation {
-                continuation in
-                store.getAllCookies { continuation.resume(returning: $0) }
-            }
             for cookie in current {
                 await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
                     store.delete(cookie) { continuation.resume() }
                 }
             }
         }
-        for backup in cookies {
+        let existingKeys: Set<String> = replace ? [] : Set(current.map {
+            "\($0.name)\u{1}\($0.domain)\u{1}\($0.path)"
+        })
+        for backup in cookies
+        where !existingKeys.contains(
+            "\(backup.name)\u{1}\(backup.domain)\u{1}\(backup.path.isEmpty ? "/" : backup.path)") {
             var properties: [HTTPCookiePropertyKey: Any] = [
                 .name: backup.name,
                 .value: backup.value,
@@ -2346,6 +2768,37 @@ struct BackupSettingsSection: View {
                         .foregroundStyle(.orange)
                 }
             }
+            Picker(
+                AppSettings.label(.autoBackupSavedPagesFrequency),
+                selection: $store.savedPagesFrequency
+            ) {
+                ForEach(
+                    AppSettings.choices(
+                        .autoBackupSavedPagesFrequency),
+                    id: \.value
+                ) { choice in
+                    Text(choice.label).tag(choice.value)
+                }
+            }
+            if store.savedPagesFrequency == "everyCount" {
+                HStack {
+                    Text("何回に1回含めるか")
+                    Spacer()
+                    TextField(
+                        "回数",
+                        value: $store.savedPagesEveryCount,
+                        format: .number)
+                        .keyboardType(.numberPad)
+                        .multilineTextAlignment(.trailing)
+                        .frame(width: 70)
+                    Text("回")
+                        .foregroundStyle(.secondary)
+                    Stepper(
+                        "", value: $store.savedPagesEveryCount,
+                        in: 2...99)
+                        .labelsHidden()
+                }
+            }
             Button {
                 Task { await store.run(respectWeekday: false) }
             } label: {
@@ -2356,6 +2809,21 @@ struct BackupSettingsSection: View {
                 }
             }
             .disabled(store.isRunning || !store.isConfigured)
+            Button {
+                Task {
+                    await store.run(
+                        respectWeekday: false,
+                        forceIncludeSavedPages: true)
+                }
+            } label: {
+                Label(
+                    "保存ページも含めてバックアップ",
+                    systemImage: "archivebox")
+            }
+            .disabled(store.isRunning || !store.isConfigured)
+            Text("バックアップはZIPファイルです。保存ページは頻度設定に従って含め、「保存ページも含めてバックアップ」では頻度に関係なく、その時点の保存ページを全部含めます。含めたファイルの名前の末尾は「-full」になります。")
+                .font(.footnote)
+                .foregroundStyle(.secondary)
             Button { onRestore() } label: {
                 Label("リストア", systemImage: "arrow.counterclockwise")
             }
@@ -2530,7 +2998,7 @@ enum BackgroundDayRollover {
         //    lock on this stays queued until unlock, as in the
         //    foreground.
         ShareSiteImporter.importInboxInBackground(linkStore: linkStore)
-        BackgroundPendingActions.apply(linkStore: linkStore,
+        PendingActionApplier.applyInBackground(linkStore: linkStore,
                                        taskStore: taskStore)
         // 2. Expire overdue tasks; a started one that expired
         //    stops the Pomodoro timer right away.
@@ -2542,9 +3010,7 @@ enum BackgroundDayRollover {
         BackgroundDayRecordSaver.saveYesterday(linkStore: linkStore,
                                                taskStore: taskStore)
         // 4. Create today's recurring tasks.
-        if taskStore.generateOccurrences() {
-            PomodoroStore.perform(action: "end")
-        }
+        taskStore.generateOccurrencesEndingPomodoroIfNeeded()
         // 5. Weather task check (once per day). A failed location
         //    or forecast fetch does not mark the day checked, so
         //    opening the app retries it.

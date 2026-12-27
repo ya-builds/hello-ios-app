@@ -563,42 +563,14 @@ actor RemainingLiveActivityManager {
         staleDate: Date?,
         displayContext: PomodoroLiveActivityDisplayContext?
     ) async {
-        let activities = Activity<RemainingLiveActivityAttributes>.activities
         guard enabled else {
-            for activity in activities {
-                await activity.end(
-                    ActivityContent(state: activity.content.state, staleDate: nil),
-                    dismissalPolicy: .immediate
-                )
-            }
             lastAppliedRelevanceScore = nil
-            LiveActivityLastAppliedContent.remaining = nil
-            if !activities.isEmpty {
-                await LiveActivityDynamicIslandPriority.refreshAllWhileLocked()
-            }
+            await LiveActivityReconciler.endAll(
+                RemainingLiveActivityAttributes.self,
+                onCleared: {
+                    LiveActivityLastAppliedContent.remaining = nil
+                })
             return
-        }
-        // An activity the system already ended (eight-hour
-        // limit) still appears in `activities` and can still
-        // be on the Lock Screen, but it is gone from the
-        // Dynamic Island and ignores updates. That is the
-        // "Lock Screen shows it, Dynamic Island does not"
-        // state: clear the ended activity and fall through
-        // to requesting a fresh one below, instead of
-        // updating the ended one forever.
-        let liveActivities = activities.filter {
-            LiveActivityDynamicIslandPriority.isLive($0)
-        }
-        for ended in activities where !liveActivities.contains(
-            where: { $0.id == ended.id }) {
-            await ended.end(
-                ActivityContent(state: ended.content.state, staleDate: nil),
-                dismissalPolicy: .immediate
-            )
-        }
-        if liveActivities.isEmpty, !activities.isEmpty {
-            lastAppliedRelevanceScore = nil
-            LiveActivityLastAppliedContent.remaining = nil
         }
         let context = displayContext ?? .fromSnapshot()
         let settings = PomodoroStore.loadSettings()
@@ -673,55 +645,30 @@ actor RemainingLiveActivityManager {
         )
         let relevanceScore = LiveActivityDynamicIslandPriority
             .remainingScore(mode: settings.dynamicIslandPriorityMode)
-        let activityContent = ActivityContent(
-            state: content,
+        let outcome = await LiveActivityReconciler.reconcile(
+            attributes: RemainingLiveActivityAttributes(),
+            content: content,
             staleDate: staleDate,
-            relevanceScore: relevanceScore
-        )
-        if let activity = liveActivities.first {
-            for duplicate in liveActivities.dropFirst() {
-                await duplicate.end(
-                    ActivityContent(state: duplicate.content.state, staleDate: nil),
-                    dismissalPolicy: .immediate
-                )
-            }
-            // A stale activity, or one whose stale date has
-            // moved, is updated even when the content itself
-            // is unchanged; otherwise it stays stale and can
-            // drop out of the Dynamic Island while remaining
-            // on the Lock Screen.
-            guard activity.content.state != content
-                    || lastAppliedRelevanceScore != relevanceScore
-                    || activity.activityState == .stale
-                    || activity.content.staleDate != staleDate else {
-                return
-            }
-            await activity.update(activityContent)
-            LiveActivityLastAppliedContent.remaining = content
+            relevanceScore: relevanceScore,
+            lastAppliedRelevanceScore: lastAppliedRelevanceScore,
+            recordApplied: { _ in
+                LiveActivityLastAppliedContent.remaining = content
+            },
+            onCleared: {
+                LiveActivityLastAppliedContent.remaining = nil
+            })
+        switch outcome {
+        case .updated, .started:
             lastAppliedRelevanceScore = relevanceScore
-            await LiveActivityDynamicIslandPriority.refreshAllWhileLocked()
-            return
-        }
-        guard ActivityAuthorizationInfo().areActivitiesEnabled else {
+        case .notAuthorized, .startFailed:
+            // Reattached on the next app launch/foreground/
+            // notification tap sync if starting is rejected here.
             lastAppliedRelevanceScore = nil
-            await LiveActivityDynamicIslandPriority.refreshAllWhileLocked()
-            return
+        case .unchanged:
+            break
         }
-        do {
-            _ = try Activity.request(
-                attributes: RemainingLiveActivityAttributes(),
-                content: activityContent,
-                pushType: nil
-            )
-            LiveActivityLastAppliedContent.remaining = content
-            lastAppliedRelevanceScore = relevanceScore
-        } catch {
-            // Reattached on the next app launch/foreground/notification
-            // tap sync if starting is rejected here.
-            lastAppliedRelevanceScore = nil
-        }
-        await LiveActivityDynamicIslandPriority.refreshAllWhileLocked()
     }
+
 }
 
 /// Buttons on each task row of the remaining-task Live Activity:
@@ -766,7 +713,6 @@ struct RemainingTaskLiveActivityIntent: LiveActivityIntent {
         let now = Date()
         let snapshot = PhoneWidgetStore.loadSnapshot()
         let day = snapshot?.day(for: now)
-        let logicalDay = day?.logicalDay ?? Calendar.current.startOfDay(for: now)
         PhoneWidgetStore.enqueueAction(
             PhoneWidgetAction(
                 id: UUID(),

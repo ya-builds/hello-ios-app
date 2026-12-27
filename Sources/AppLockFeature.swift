@@ -219,7 +219,7 @@ private struct AppLockCoverView: View {
             Color(.systemBackground)
                 .ignoresSafeArea()
             VStack(spacing: 18) {
-                if defaults.string(forKey: "pocketLink.characterDisplayMode") == "hidden" {
+                if AppSettings.string(.characterDisplayMode, defaults: defaults) == "hidden" {
                     Image(systemName: "lock.fill")
                         .font(.system(size: 64, weight: .bold))
                         .foregroundStyle(.secondary)
@@ -228,10 +228,10 @@ private struct AppLockCoverView: View {
                 CharacterPortrait(
                     themeColor: themeColor,
                     happy: false,
-                    accessory: defaults.string(forKey: "pocketLink.bearAccessory") ?? "season",
+                    accessory: AppSettings.string(.bearAccessory, defaults: defaults),
                     scarfColor: themeColor,
                     sleeping: false,
-                    character: defaults.string(forKey: "pocketLink.character") ?? "bear",
+                    character: AppSettings.string(.character, defaults: defaults),
                     size: 240
                 )
                 }
@@ -250,7 +250,7 @@ private struct AppLockCoverView: View {
     }
 
     private var themeColor: Color {
-        switch defaults.string(forKey: "pocketLink.themeColor") ?? "teal" {
+        switch AppSettings.string(.themeColor, defaults: defaults) {
         case "pink": return .pink
         case "orange": return .orange
         case "purple": return .purple

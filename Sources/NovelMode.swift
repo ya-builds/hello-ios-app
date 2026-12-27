@@ -15,14 +15,46 @@ struct NovelDomainSettings: Codable, Equatable {
     init() {}
     enum CodingKeys: String, CodingKey { case maxConcurrent, waitSeconds, prefetchCount, prefetchBasis, autoUpdateIntervalMinutes }
     init(from decoder: Decoder) throws {
+        _ = decoder.decodeIssues
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        maxConcurrent = min(3, max(1, try c.decodeIfPresent(Int.self, forKey: .maxConcurrent) ?? 1))
-        waitSeconds = min(10, max(1, try c.decodeIfPresent(Int.self, forKey: .waitSeconds) ?? 1))
-        let count = try c.decodeIfPresent(Int.self, forKey: .prefetchCount) ?? 1
-        prefetchCount = [0, 1, 5, 10, 20].contains(count) ? count : 1
-        prefetchBasis = (try c.decodeIfPresent(String.self, forKey: .prefetchBasis)) == "loaded" ? "loaded" : "current"
-        let interval = try c.decodeIfPresent(Int.self, forKey: .autoUpdateIntervalMinutes) ?? 360
-        autoUpdateIntervalMinutes = [0, 30, 60, 120, 360, 720].contains(interval) ? interval : 360
+        // Out-of-range values are not moved to a nearby
+        // value: that field alone returns to its initial
+        // value and is reported in the restore preview.
+        maxConcurrent = c.tolerantInt(
+            forKey: .maxConcurrent, default: 1,
+            label: "小説ドメイン別設定（同時アクセス数）",
+            range: 1...3)
+        waitSeconds = c.tolerantInt(
+            forKey: .waitSeconds, default: 1,
+            label: "小説ドメイン別設定（待ち時間）",
+            range: 1...10)
+        prefetchCount = c.tolerantInt(
+            forKey: .prefetchCount, default: 1,
+            label: "小説ドメイン別設定（先取り件数）",
+            range: 0...20)
+        if ![0, 1, 5, 10, 20].contains(prefetchCount) {
+            decoder.decodeIssues?.recordUnreadable(
+                "小説ドメイン別設定（先取り件数）")
+            prefetchCount = 1
+        }
+        let basis = c.tolerantOptional(
+            String.self, forKey: .prefetchBasis,
+            label: "小説ドメイン別設定（先取り基準）")
+        if let basis, basis != "current", basis != "loaded" {
+            decoder.decodeIssues?.recordUnreadable(
+                "小説ドメイン別設定（先取り基準）")
+        }
+        prefetchBasis = basis == "loaded" ? "loaded" : "current"
+        autoUpdateIntervalMinutes = c.tolerantInt(
+            forKey: .autoUpdateIntervalMinutes, default: 360,
+            label: "小説ドメイン別設定（自動更新間隔）",
+            range: 0...720)
+        if ![0, 30, 60, 120, 360, 720]
+            .contains(autoUpdateIntervalMinutes) {
+            decoder.decodeIssues?.recordUnreadable(
+                "小説ドメイン別設定（自動更新間隔）")
+            autoUpdateIntervalMinutes = 360
+        }
     }
     mutating func normalized() {
         maxConcurrent = min(3, max(1, maxConcurrent))
@@ -52,15 +84,112 @@ struct NovelSettings: Codable, Equatable {
     }
 
     init(from decoder: Decoder) throws {
+        _ = decoder.decodeIssues
         let container = try decoder.container(keyedBy: CodingKeys.self)
-        enabled = try container.decodeIfPresent(Bool.self, forKey: .enabled) ?? true
-        domains = try container.decodeIfPresent([String].self, forKey: .domains) ?? ["kakuyomu.jp", "ncode.syosetu.com"]
-        domainSettings = try container.decodeIfPresent([String: NovelDomainSettings].self, forKey: .domainSettings) ?? [:]
-        barPosition = try container.decodeIfPresent(String.self, forKey: .barPosition) ?? "bottom"
-        autoMode = try container.decodeIfPresent(String.self, forKey: .autoMode) ?? "off"
-        autoSeconds = min(999, max(1, try container.decodeIfPresent(Int.self, forKey: .autoSeconds) ?? 30))
-        fontScale = try container.decodeIfPresent(Double.self, forKey: .fontScale) ?? 0
-        background = try container.decodeIfPresent(String.self, forKey: .background) ?? "default"
+        enabled = container.tolerant(
+            Bool.self, forKey: .enabled, default: true,
+            label: "小説モード")
+        domains = container.contains(.domains)
+            ? container.tolerantArray(
+                String.self, forKey: .domains,
+                label: "小説ドメイン")
+            : ["kakuyomu.jp", "ncode.syosetu.com"]
+        domainSettings = container.tolerantDictionary(
+            NovelDomainSettings.self, forKey: .domainSettings,
+            label: "小説ドメイン別設定")
+        barPosition = container.tolerant(
+            String.self, forKey: .barPosition, default: "bottom",
+            label: "小説モードのバーの位置")
+        if !["bottom", "top"].contains(barPosition) {
+            decoder.decodeIssues?.recordUnreadable(
+                "小説モードのバーの位置")
+            barPosition = "bottom"
+        }
+        autoMode = container.tolerant(
+            String.self, forKey: .autoMode, default: "off",
+            label: "小説モードの自動送り")
+        if !["off", "page", "time"].contains(autoMode) {
+            decoder.decodeIssues?.recordUnreadable(
+                "小説モードの自動送り")
+            autoMode = "off"
+        }
+        autoSeconds = container.tolerantInt(
+            forKey: .autoSeconds, default: 30,
+            label: "小説モードの自動送りの秒数", range: 1...999)
+        fontScale = container.tolerant(
+            Double.self, forKey: .fontScale, default: 0,
+            label: "小説モードの文字サイズ")
+        if ![0.0, 0.85, 1.0, 1.15, 1.3, 1.5].contains(fontScale) {
+            decoder.decodeIssues?.recordUnreadable(
+                "小説モードの文字サイズ")
+            fontScale = 0
+        }
+        background = container.tolerant(
+            String.self, forKey: .background, default: "default",
+            label: "小説モードの背景色")
+        if !["default", "white", "cream", "mint", "dark"]
+            .contains(background) {
+            decoder.decodeIssues?.recordUnreadable(
+                "小説モードの背景色")
+            background = "default"
+        }
+    }
+
+    /// Normalises domain names and domain-settings keys the
+    /// same way everywhere (lowercase host), without losing
+    /// a saved per-domain setting: a key that is not in the
+    /// domain list — a subdomain, or an upper-case spelling
+    /// — joins the list as its own domain instead of being
+    /// silently dropped or merged into its parent. When two
+    /// keys normalise to the same domain, the one already
+    /// written in normalised form wins; the others are
+    /// reported as collisions. Keys that are not domains at
+    /// all are reported as dropped.
+    func normalizedForImport()
+        -> (settings: NovelSettings, dropped: [String],
+            colliding: [String]) {
+        var next = self
+        var dropped: [String] = []
+        var domains: [String] = []
+        for raw in next.domains {
+            guard let domain = NovelStore.normalizedDomain(raw)
+            else {
+                dropped.append(raw)
+                continue
+            }
+            if !domains.contains(domain) {
+                domains.append(domain)
+            }
+        }
+        var colliding: [String] = []
+        var settingsByDomain: [String: NovelDomainSettings] = [:]
+        // Exact normalised keys first, so they win a
+        // collision with an upper-case / URL spelling.
+        let keys = next.domainSettings.keys.sorted {
+            let aExact = NovelStore.normalizedDomain($0) == $0
+            let bExact = NovelStore.normalizedDomain($1) == $1
+            if aExact != bExact { return aExact }
+            return $0 < $1
+        }
+        for key in keys {
+            guard let domain = NovelStore.normalizedDomain(key)
+            else {
+                dropped.append(key)
+                continue
+            }
+            if settingsByDomain[domain] != nil {
+                colliding.append(key)
+                continue
+            }
+            settingsByDomain[domain] = next.domainSettings[key]
+        }
+        for domain in settingsByDomain.keys.sorted()
+        where !domains.contains(domain) {
+            domains.append(domain)
+        }
+        next.domains = domains
+        next.domainSettings = settingsByDomain
+        return (next, dropped, colliding)
     }
 
     var summary: String {
@@ -140,7 +269,9 @@ final class NovelStore: ObservableObject {
         didSet { saveEpisodeLists() }
     }
 
-    private let settingsKey = "pocketLink.novelSettings.v1"
+    private var settingsKey: String {
+        AppSettings.key(.novelSettings)
+    }
     /// While true, didSet saves are held back so a change that
     /// touches both position and episode lists is written once,
     /// never as a half-updated pair.
@@ -149,8 +280,9 @@ final class NovelStore: ObservableObject {
     private init() {
         // Settings stay in UserDefaults; reading position and
         // episode lists are centre data in the database.
-        if let data = UserDefaults.standard.data(forKey: settingsKey),
-           let decoded = try? JSONDecoder().decode(NovelSettings.self, from: data) {
+        if let decoded = StoredJSON.load(
+            NovelSettings.self, key: settingsKey,
+            defaults: .standard) {
             settings = decoded
         } else {
             settings = NovelSettings()
@@ -161,9 +293,8 @@ final class NovelStore: ObservableObject {
     }
 
     private func saveSettings() {
-        if let data = try? JSONEncoder().encode(settings) {
-            UserDefaults.standard.set(data, forKey: settingsKey)
-        }
+        StoredJSON.save(
+            settings, key: settingsKey, defaults: .standard)
     }
 
     /// Re-reads settings, reading position and episode lists
@@ -184,9 +315,9 @@ final class NovelStore: ObservableObject {
         guard !StartupGuard.isProtected("novel"),
               CoreDatabase.databaseExists
                 || CoreDatabase.legacyDataExists else { return }
-        if let data = UserDefaults.standard.data(forKey: settingsKey),
-           let decoded = try? JSONDecoder().decode(
-               NovelSettings.self, from: data),
+        if let decoded = StoredJSON.load(
+               NovelSettings.self, key: settingsKey,
+               defaults: .standard),
            decoded != settings {
             settings = decoded
         }
@@ -298,7 +429,9 @@ final class NovelStore: ObservableObject {
 
     func applyBackup(settings backupSettings: NovelSettings?, progress backupProgress: [String: NovelProgress]?) {
         if let backupSettings {
-            updateSettings { $0 = backupSettings }
+            let normalized =
+                backupSettings.normalizedForImport().settings
+            updateSettings { $0 = normalized }
         }
         if let backupProgress {
             progressByItem = backupProgress
@@ -319,7 +452,31 @@ final class NovelStore: ObservableObject {
                       idMap: [String: String]) {
         func mappedKey(_ key: String) -> String { idMap[key] ?? key }
         if let backupSettings {
-            updateSettings { $0 = backupSettings }
+            let imported =
+                backupSettings.normalizedForImport().settings
+            if replace {
+                updateSettings { $0 = imported }
+            } else {
+                // Adding keeps this device's single settings
+                // (enabled, bar, auto, font, background) and
+                // only adds domains / per-domain settings
+                // that are not here yet; an existing domain's
+                // settings are never overwritten.
+                var next = settings
+                for domain in imported.domains
+                where !next.domains.contains(domain) {
+                    next.domains.append(domain)
+                }
+                for (domain, domainSettings)
+                    in imported.domainSettings
+                where next.domainSettings[domain] == nil {
+                    next.domainSettings[domain] = domainSettings
+                    if !next.domains.contains(domain) {
+                        next.domains.append(domain)
+                    }
+                }
+                updateSettings { $0 = next }
+            }
         }
         if replace {
             updateNovelData {
@@ -1879,16 +2036,13 @@ enum NovelDomainGate {
     }
 
     private static func loadLocked() -> [String: HostState] {
-        guard let data = defaults.data(forKey: key),
-              let decoded = try? JSONDecoder().decode([String: HostState].self, from: data)
-        else { return [:] }
-        return decoded
+        StoredJSON.load(
+            [String: HostState].self, key: key,
+            defaults: defaults) ?? [:]
     }
 
     private static func saveLocked(_ states: [String: HostState]) {
-        if let data = try? JSONEncoder().encode(states) {
-            defaults.set(data, forKey: key)
-        }
+        StoredJSON.save(states, key: key, defaults: defaults)
     }
 
     private static func pruned(_ state: HostState, now: Date) -> HostState {

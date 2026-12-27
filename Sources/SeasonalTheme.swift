@@ -122,7 +122,9 @@ final class RewardPointsStore: ObservableObject {
     /// done items are not paid out retroactively on first launch.
     private(set) var activatedAt: Date = Date()
 
-    private nonisolated static let themeSettingsKey = "pocketLink.themeSettings.v1"
+    private nonisolated static var themeSettingsKey: String {
+        AppSettings.key(.themeSettings)
+    }
     /// Points start moment, kept as a setting so it survives
     /// until the database exists. Balance, unlocks and the
     /// award ledger stay in the database (the ledger is what
@@ -145,9 +147,9 @@ final class RewardPointsStore: ObservableObject {
         if epoch > 0 {
             return Date(timeIntervalSince1970: epoch)
         }
-        if let data = defaults.data(forKey: legacyStateKey),
-           let state = try? JSONDecoder().decode(
-               PointsBackupState.self, from: data) {
+        if let state = StoredJSON.load(
+               PointsBackupState.self, key: legacyStateKey,
+               defaults: defaults) {
             return state.activatedAt
         }
         return nil
@@ -165,14 +167,14 @@ final class RewardPointsStore: ObservableObject {
     /// layer calls this while holding its own lock.
     nonisolated static func loadThemeSettings() -> ThemeSettingsState {
         let defaults = UserDefaults.standard
-        if let data = defaults.data(forKey: themeSettingsKey),
-           let decoded = try? JSONDecoder().decode(
-               ThemeSettingsState.self, from: data) {
+        if let decoded = StoredJSON.load(
+               ThemeSettingsState.self, key: themeSettingsKey,
+               defaults: defaults) {
             return decoded
         }
-        if let data = defaults.data(forKey: legacyStateKey),
-           let state = try? JSONDecoder().decode(
-               PointsBackupState.self, from: data) {
+        if let state = StoredJSON.load(
+               PointsBackupState.self, key: legacyStateKey,
+               defaults: defaults) {
             return ThemeSettingsState(
                 themeMode: state.themeMode,
                 selectedThemeID: state.selectedThemeID,
@@ -193,9 +195,8 @@ final class RewardPointsStore: ObservableObject {
             themeMode: themeMode, selectedThemeID: selectedThemeID,
             initialFreeThemeID: initialFreeThemeID,
             specialBackgroundID: specialBackgroundID)
-        if let data = try? JSONEncoder().encode(state) {
-            UserDefaults.standard.set(data, forKey: themeSettingsKey)
-        }
+        StoredJSON.save(
+            state, key: themeSettingsKey, defaults: .standard)
     }
 
     init() {
