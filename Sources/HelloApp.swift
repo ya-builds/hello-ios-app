@@ -47,8 +47,10 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
         // A plain tap that opens a screen in the app: remember
         // which delivered notification it was. ContentView
         // removes exactly that one after the screen actually
-        // opens (after Face ID unlock, when locked); if the
-        // destination is gone it keeps the notification.
+        // opens (after Face ID unlock, when locked). If the
+        // destination is gone, the list opens instead and the
+        // tapped notification is still removed; a failed
+        // Face ID unlock keeps it.
         // Action buttons and shortcut launches do not count.
         if response.actionIdentifier
             == UNNotificationDefaultActionIdentifier,
@@ -93,7 +95,24 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
                     userInfo: userInfo
                 )
             default:
-                UserDefaults.standard.set(userInfo["tag"] as? String ?? "すべて", forKey: "pocketLink.pendingRemainingTag")
+                // Plain tap: open the site itself. The tag
+                // stays as the fallback list if it is gone.
+                let defaults = UserDefaults.standard
+                defaults.set(userInfo["tag"] as? String ?? "すべて", forKey: "pocketLink.pendingRemainingTag")
+                if let entryID = userInfo["entryID"] as? String,
+                   entryID.hasPrefix("site-") {
+                    defaults.set(String(entryID.dropFirst(5)),
+                                 forKey: "pocketLink.pendingNotificationSiteID")
+                } else {
+                    defaults.removeObject(
+                        forKey: "pocketLink.pendingNotificationSiteID")
+                }
+                defaults.removeObject(
+                    forKey: "pocketLink.pendingNotificationTaskOccurrenceID")
+                defaults.removeObject(
+                    forKey: "pocketLink.pendingNotificationTaskDefinitionID")
+                defaults.removeObject(
+                    forKey: "pocketLink.pendingNotificationTaskScheduledDay")
                 NotificationCenter.default.post(name: Notification.Name("pocketLink.openRemainingList"), object: nil)
             }
             return
@@ -116,7 +135,36 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
                     userInfo: userInfo
                 )
             default:
-                UserDefaults.standard.set(userInfo["tag"] as? String ?? "すべて", forKey: "pocketLink.pendingRemainingTag")
+                // Plain tap: open the task itself. The tag
+                // stays as the fallback list if it is gone.
+                // definitionID + scheduledDay resolve a
+                // reservation made before the occurrence
+                // existed, as the action buttons already do.
+                let defaults = UserDefaults.standard
+                defaults.set(userInfo["tag"] as? String ?? "すべて", forKey: "pocketLink.pendingRemainingTag")
+                if let occurrenceID = userInfo["occurrenceID"] as? String {
+                    defaults.set(occurrenceID,
+                        forKey: "pocketLink.pendingNotificationTaskOccurrenceID")
+                } else {
+                    defaults.removeObject(
+                        forKey: "pocketLink.pendingNotificationTaskOccurrenceID")
+                }
+                if let definitionID = userInfo["definitionID"] as? String {
+                    defaults.set(definitionID,
+                        forKey: "pocketLink.pendingNotificationTaskDefinitionID")
+                } else {
+                    defaults.removeObject(
+                        forKey: "pocketLink.pendingNotificationTaskDefinitionID")
+                }
+                if let scheduledDay = userInfo["scheduledDay"] as? String {
+                    defaults.set(scheduledDay,
+                        forKey: "pocketLink.pendingNotificationTaskScheduledDay")
+                } else {
+                    defaults.removeObject(
+                        forKey: "pocketLink.pendingNotificationTaskScheduledDay")
+                }
+                defaults.removeObject(
+                    forKey: "pocketLink.pendingNotificationSiteID")
                 NotificationCenter.default.post(name: Notification.Name("pocketLink.openRemainingList"), object: nil)
             }
             return

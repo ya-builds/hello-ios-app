@@ -4009,6 +4009,9 @@ struct ContentView: View {
                 Task { await prefetchOnWiFi() }
                     processSavedPagePendingOnConnectivity()
                 Task { await updateWebsiteDataSize() }
+                if !appLockGate.isLocked {
+                    cleanDeliveredIndividualNotifications()
+                }
                 refreshNotifications(firstLaunch: true)
                 Task { await checkLinkStatuses() }
             if !didRestoreStartup {
@@ -4123,6 +4126,7 @@ struct ContentView: View {
                     updateBadge()
                     saveTodayRecord()
                     if !appLockGate.isLocked {
+                        cleanDeliveredIndividualNotifications()
                         showPendingTaskConfirmation()
                         handlePendingIntentAction()
                         openPendingRemainingListIfNeeded()
@@ -6153,6 +6157,7 @@ struct ContentView: View {
     }
 
     private func processDeferredAfterUnlock() {
+        cleanDeliveredIndividualNotifications()
         processSavedPagePendingOnConnectivity()
         checkAppGroupAtLaunch()
         openPendingLinkIfNeeded()
@@ -6249,6 +6254,31 @@ struct ContentView: View {
     private func forgetTappedNotification() {
         UserDefaults.standard.removeObject(
             forKey: "pocketLink.pendingTappedNotificationID")
+    }
+
+    /// Delivered individual (task / site) notifications are
+    /// cleared when the app opens, finished or not, so they
+    /// do not pile up in Notification Center. Only
+    /// delivered notifications of those two kinds are
+    /// removed: pending reservations, aggregate (まとめ)
+    /// notifications, reminders, signing-expiry and backup
+    /// notifications are never touched. Callers gate on
+    /// the app lock, so nothing is cleared before Face ID
+    /// unlock succeeds.
+    private func cleanDeliveredIndividualNotifications() {
+        Task {
+            let center = UNUserNotificationCenter.current()
+            let delivered = await center.deliveredNotifications()
+            let remove = delivered.filter {
+                let kind = $0.request.content.userInfo["kind"]
+                    as? String
+                return kind == "task" || kind == "siteTiming"
+            }.map(\.request.identifier)
+            if !remove.isEmpty {
+                center.removeDeliveredNotifications(
+                    withIdentifiers: remove)
+            }
+        }
     }
 
     /// Delivered individual notifications for tasks that
@@ -6630,19 +6660,74 @@ struct ContentView: View {
     }
 
     private func openPendingRemainingListIfNeeded() {
-        guard let tag = UserDefaults.standard.string(forKey: "pocketLink.pendingRemainingTag") else { return }
-        UserDefaults.standard.removeObject(forKey: "pocketLink.pendingRemainingTag")
-        browsingItem = nil
+        let defaults = UserDefaults.standard
+        guard let tag = defaults.string(forKey: "pocketLink.pendingRemainingTag") else { return }
+        defaults.removeObject(forKey: "pocketLink.pendingRemainingTag")
+        let pendingSiteID = defaults.string(
+            forKey: "pocketLink.pendingNotificationSiteID")
+        let pendingTaskOccurrenceID = defaults.string(
+            forKey: "pocketLink.pendingNotificationTaskOccurrenceID")
+        let pendingTaskDefinitionID = defaults.string(
+            forKey: "pocketLink.pendingNotificationTaskDefinitionID")
+        let pendingTaskScheduledDay = defaults.string(
+            forKey: "pocketLink.pendingNotificationTaskScheduledDay")
+        defaults.removeObject(
+            forKey: "pocketLink.pendingNotificationSiteID")
+        defaults.removeObject(
+            forKey: "pocketLink.pendingNotificationTaskOccurrenceID")
+        defaults.removeObject(
+            forKey: "pocketLink.pendingNotificationTaskDefinitionID")
+        defaults.removeObject(
+            forKey: "pocketLink.pendingNotificationTaskScheduledDay")
         showingSettings = false
         showingReminders = false
         searchText = ""
         selectTagForEntrance(tag)
-        if tag == "すべて" || tag == "なし"
-            || store.categories.contains(tag) {
+        // An individual notification opens its own target.
+        // Only when the target is gone does the tag list
+        // stay showing. Either way a screen opened, so the
+        // tapped notification is removed. This runs only
+        // when unlocked (callers gate on the lock, and the
+        // deferred path runs after unlock), so a failed
+        // Face ID attempt keeps the notification.
+        if let pendingSiteID,
+           let siteID = UUID(uuidString: pendingSiteID),
+           let item = store.items.first(where: { $0.id == siteID }) {
+            open(item)
             removeTappedDeliveredNotification()
-        } else {
-            forgetTappedNotification()
+            return
         }
+        if pendingTaskOccurrenceID != nil
+            || pendingTaskDefinitionID != nil {
+            generateTaskOccurrences()
+            let cards = taskStore.visibleCards()
+            var card = pendingTaskOccurrenceID
+                .flatMap { UUID(uuidString: $0) }
+                .flatMap { id in cards.first { $0.id == id } }
+            if card == nil,
+               let definitionID = pendingTaskDefinitionID
+                   .flatMap({ UUID(uuidString: $0) }),
+               let scheduledDayEpoch = pendingTaskScheduledDay
+                   .flatMap({ Double($0) }) {
+                let scheduledDay = Calendar.current.startOfDay(
+                    for: Date(timeIntervalSince1970: scheduledDayEpoch))
+                card = cards.first {
+                    $0.definition.id == definitionID
+                        && !$0.occurrence.manuallyCreated
+                        && Calendar.current.startOfDay(
+                            for: $0.occurrence.scheduledDay)
+                            == scheduledDay
+                }
+            }
+            browsingItem = nil
+            if let card {
+                openTaskOccurrence(card)
+            }
+            removeTappedDeliveredNotification()
+            return
+        }
+        browsingItem = nil
+        removeTappedDeliveredNotification()
     }
 
     private func openPomodoroIfNeeded() {
@@ -10114,6 +10199,9 @@ struct ContentView: View {
         // 「消さない」 setting governs only the usual
         // per-site deletion menu, never this clear.
         PageArchiveStore.removeAll()
+        // The remembered maximum / total episode count
+        // goes with the pages; reading positions stay.
+        novelStore.clearAllRememberedMaxEpisodes()
         cardDidChange()
         message = "保存したページを全部消しました。各サイトの記録は消していません。"
         Task { await updateWebsiteDataSize() }
@@ -10178,6 +10266,11 @@ struct ContentView: View {
                 of: item, in: store.allRegistrations) {
                 PageArchiveStore.remove(itemID: registration.id)
             }
+            // Once no saved page remains, the remembered
+            // maximum / total goes too (the reading
+            // position itself stays). Read-scope deletion
+            // above keeps adjusting by the deleted count.
+            novelStore.clearRememberedMaxEpisode(for: item)
         }
         cardDidChange()
     }
@@ -13265,6 +13358,7 @@ extension URL: @retroactive Identifiable { public var id: String { absoluteStrin
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("7.47", ["個別通知からタスクとサイトを直接開けるようにし、保存ページを全部消したときに最大話数も消すようにしました。"]),
         ("7.46", ["小説の話数を前後のつながりで数えるようにし、位置が分からないときは『?』と表示します。未保存のページでは別の保存ページを表示しないようにしました。"]),
         ("7.45", ["保存ページを同じURLで共有し、オフラインで開けなかったページを保存待ちに入れるようにしました。ログイン画面で前の保存を残し、保存ページの記録も離れる前に回収します。"]),
         ("7.44", ["更新直後にデータを読めない画面が出る不具合を直しました。"]),
@@ -15266,6 +15360,13 @@ struct LinkEditView: View {
                                     PageArchiveStore.remove(
                                         itemID: id)
                                 }
+                                // No saved page left: the
+                                // remembered maximum / total
+                                // goes too; the reading
+                                // position itself stays.
+                                NovelStore.shared
+                                    .clearRememberedMaxEpisode(
+                                        for: target)
                             }
                             draft.novelCacheCleared = true
                             onCardChanged()

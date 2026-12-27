@@ -210,10 +210,11 @@ struct NovelProgress: Codable, Equatable {
     /// episode numbers (for episode jumps).
     var maxEpisode: Int? = nil
     /// Largest total (saved episode pages) remembered so far.
-    /// The displayed total never drops below this when saved
-    /// pages are cleared; deleting read pages lowers it by the
-    /// deleted count, so the remaining count does not change.
-    /// Absent in older data: maxEpisode is the fallback.
+    /// Deleting read pages lowers it by the deleted count, so
+    /// the remaining count does not change. Deleting every
+    /// saved page clears it (and maxEpisode) while keeping
+    /// the reading position itself. Absent in older data:
+    /// maxEpisode is the fallback.
     var rememberedTotalEpisodes: Int? = nil
 
     init(urlString: String, scrollY: Double = 0, scrollRatio: Double = 0, hasNext: Bool? = nil, updatedAt: Date? = nil, currentEpisode: Int? = nil, maxEpisode: Int? = nil, rememberedTotalEpisodes: Int? = nil) {
@@ -1204,9 +1205,11 @@ final class NovelStore: ObservableObject {
             return position
         }
         if savedEpisodeURLs(for: item).isEmpty {
-            // Every saved page was deleted: the remembered
-            // position / total still describe where the
-            // reader is, so the numbers stay.
+            // Every saved page was deleted. The reading
+            // position itself stays (the bar can still
+            // show the current episode), but the remembered
+            // maximum / total is cleared with the pages,
+            // so the list shows no stale current/total pair.
             return progress.currentEpisode
                 ?? derivedEpisode(itemID: item.id, url: url)
         }
@@ -1214,28 +1217,42 @@ final class NovelStore: ObservableObject {
     }
 
     /// Total = number of saved episode pages, but never below
-    /// the remembered total: clearing saved pages (or an update
-    /// that has only re-saved the first page so far) must not
-    /// shrink the displayed total. Deleting read pages lowers
-    /// the remembered total by the deleted count (see
-    /// deleteReadSavedPages), so that path still reduces the
-    /// current/total pair and keeps the remaining count.
+    /// the remembered total while saved pages remain: an
+    /// update that has only re-saved the first page so far
+    /// must not shrink the displayed total. Deleting read
+    /// pages lowers the remembered total by the deleted
+    /// count (see deleteReadSavedPages), so that path still
+    /// reduces the current/total pair and keeps the
+    /// remaining count. Deleting every saved page clears
+    /// the remembered maximum / total instead (see
+    /// clearRememberedMaxEpisode), so no stale total stays
+    /// in the list or the bar; the current episode alone
+    /// never stands in for the total.
     func totalEpisode(for item: LinkItem) -> Int? {
         let savedCount = savedEpisodeURLs(for: item).count
+        let group = sameURLRegistrations(for: item)
         // The total is shared by same-URL registrations:
         // the largest remembered total among them counts,
         // while each registration's current position is
         // its own.
-        let remembered = sameURLRegistrations(for: item)
+        let remembered = group
             .compactMap { progress(for: $0) }
             .map {
                 $0.rememberedTotalEpisodes
                     ?? $0.maxEpisode
-                    ?? $0.currentEpisode
                     ?? 0
             }
             .max() ?? 0
-        let total = max(savedCount, remembered)
+        // Once pages are saved again after a full clear,
+        // the total reaches at least the current position
+        // (reopening episode 37 saves one page, not a
+        // total of 1). With no saved pages the remembered
+        // current position must not revive a total.
+        let currentFloor = savedCount > 0
+            ? group.compactMap { currentEpisode(for: $0) }
+                .max() ?? 0
+            : 0
+        let total = max(savedCount, remembered, currentFloor)
         return total > 0 ? total : nil
     }
 
@@ -1260,6 +1277,53 @@ final class NovelStore: ObservableObject {
         guard savedCount > remembered else { return }
         progress.rememberedTotalEpisodes = savedCount
         progressByItem[item.id.uuidString] = progress
+    }
+
+    /// Clears only the remembered maximum / total episode
+    /// count, keeping the reading position (URL, scroll,
+    /// current episode) itself. Called after every saved
+    /// page of a site was deleted: the list and the bar
+    /// must not keep showing the old total (37/44) for
+    /// pages that no longer exist. Same-URL registrations
+    /// share the pages and the total, so the whole group
+    /// is cleared together, and only once no saved page
+    /// (TOP included) remains for any of them.
+    func clearRememberedMaxEpisode(for item: LinkItem) {
+        let group = sameURLRegistrations(for: item, fresh: true)
+        let anySavedPageRemains = group.contains {
+            !PageArchiveStore.savedPageURLs(
+                itemID: $0.id, registeredURL: $0.url).isEmpty
+        }
+        guard !anySavedPageRemains else { return }
+        clearRememberedMaxEpisodes(
+            forItemIDs: group.map(\.id))
+    }
+
+    /// Settings clear: every saved page is gone, so every
+    /// remembered maximum / total goes with them. Reading
+    /// positions themselves stay.
+    func clearAllRememberedMaxEpisodes() {
+        clearRememberedMaxEpisodes(
+            forItemIDs: progressByItem.keys.compactMap(
+                UUID.init(uuidString:)))
+    }
+
+    private func clearRememberedMaxEpisodes(
+        forItemIDs itemIDs: [UUID]
+    ) {
+        let keys = itemIDs.map(\.uuidString).filter {
+            progressByItem[$0]?.maxEpisode != nil
+                || progressByItem[$0]?
+                    .rememberedTotalEpisodes != nil
+        }
+        guard !keys.isEmpty else { return }
+        updateNovelData {
+            for key in keys {
+                progressByItem[key]?.maxEpisode = nil
+                progressByItem[key]?
+                    .rememberedTotalEpisodes = nil
+            }
+        }
     }
 
     /// Deletes the read saved pages (before the current page)
@@ -1800,10 +1864,12 @@ final class NovelBrowserController: ObservableObject {
     @Published private(set) var isAtTop = false
 
     /// Total is the number of saved episode pages, floored at
-    /// the remembered total so clearing saved pages does not
-    /// shrink it; never the contents count. The page being
-    /// read counts once it is saved; until then it is the next
-    /// saved page. Displayed-number jumps use this same total.
+    /// the remembered total while saved pages remain; never
+    /// the contents count. Clearing every saved page clears
+    /// the remembered total too, so the bar keeps no stale
+    /// total. The page being read counts once it is saved;
+    /// until then it is the next saved page. Displayed-number
+    /// jumps use this same total.
     var totalEpisodes: Int? {
         guard let item else { return nil }
         let savedCount = NovelStore.shared.savedEpisodeURLs(for: item).count
@@ -2988,6 +3054,14 @@ final class NovelPrefetchCoordinator: ObservableObject {
         }
         var currentURL: URL?
         if settings.prefetchBasis == "loaded" {
+            // The basis is the furthest page actually
+            // saved right now, never the remembered
+            // maximum: after every saved page was cleared
+            // (maximum cleared with them), the refill
+            // above re-saves the current page first and
+            // prefetching continues after it, not after
+            // the deleted furthest page. With nothing
+            // saved and no current page, it starts at TOP.
             currentURL = store.furthestSavedEpisodeURL(for: item)
                 ?? store.progress(for: item).flatMap { URL(string: $0.urlString) }
                 ?? item.url
