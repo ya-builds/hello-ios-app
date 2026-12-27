@@ -29,14 +29,21 @@ targets:
         basedOnDependencyAnalysis: false
         script: |
           SDK=$(xcrun --sdk iphoneos --show-sdk-path)
+          WSDK=$(xcrun --sdk watchos --show-sdk-path)
           cd "$SRCROOT"
-          for f in Sources/*.swift; do
-            xcrun swiftc -typecheck -sdk "$SDK" -target arm64-apple-ios17.0 -swift-version 5 -D MAIN_APP -primary-file "$f" Sources/*.swift Shared/*.swift > /tmp/diag-one.log 2>&1
+          check() {
+            name="$1"; shift
+            xcrun swiftc -typecheck "$@" > "/tmp/diag-$name.log" 2>&1
             code=$?
-            crash=$(grep -c "Assertion failed" /tmp/diag-one.log)
-            if [ "$crash" != "0" ]; then echo "::warning file=project.yml,line=1::DIAGCRASH file=$f exit=$code"; fi
-          done
-          echo "::warning file=project.yml,line=2::DIAG primary loop done"
+            crash=$(grep -c "Assertion failed" "/tmp/diag-$name.log")
+            errs=$(grep -c "error:" "/tmp/diag-$name.log")
+            echo "::warning file=project.yml,line=1::DIAG group=$name exit=$code crash=$crash errors=$errs"
+          }
+          check mainwmo -sdk "$SDK" -target arm64-apple-ios17.0 -swift-version 5 -D MAIN_APP -wmo Sources/*.swift Shared/*.swift
+          check widget -sdk "$SDK" -target arm64-apple-ios17.0 -swift-version 5 WidgetApp/*.swift Shared/*.swift
+          check share -sdk "$SDK" -target arm64-apple-ios17.0 -swift-version 5 ShareExtension/*.swift Shared/ShareSiteShared.swift Shared/AppLockShared.swift
+          check watch -sdk "$WSDK" -target arm64_32-apple-watchos10.0 -swift-version 5 WatchApp/*.swift Shared/*.swift
+          check watchwidget -sdk "$WSDK" -target arm64_32-apple-watchos10.0 -swift-version 5 WatchWidget/*.swift Shared/*.swift
       - name: Remove stale generated sources
         basedOnDependencyAnalysis: false
         script: |
