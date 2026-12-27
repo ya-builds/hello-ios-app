@@ -180,9 +180,8 @@ enum BackupZipArchive {
                 inputCRC.update(chunk)
                 try chunk.withUnsafeBytes { raw in
                     if let baseAddress = raw.baseAddress {
-                        stream.src_ptr = UnsafePointer(
-                            baseAddress.assumingMemoryBound(
-                                to: UInt8.self))
+                        stream.src_ptr = baseAddress
+                            .assumingMemoryBound(to: UInt8.self)
                     } else {
                         stream.src_ptr = UnsafePointer<UInt8>(
                             bitPattern: 1)!
