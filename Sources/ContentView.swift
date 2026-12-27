@@ -4544,14 +4544,14 @@ struct ContentView: View {
         CharacterCatalog.name(for: characterRaw)
     }
     private var characterName: String {
-        if let dict = StoredJSON.decodeStringEncoded(
-               [String: String].self, from: characterNamesRaw),
+        if let dict = StoredJSON.loadStringEncoded(
+               [String: String].self, raw: characterNamesRaw),
            let name = dict[characterRaw], !name.isEmpty { return name }
         return characterRaw == "bear" ? bearName : defaultCharacterName
     }
     private func setCharacterName(_ name: String) {
-        var dict = StoredJSON.decodeStringEncoded(
-            [String: String].self, from: characterNamesRaw) ?? [:]
+        var dict = StoredJSON.loadStringEncoded(
+            [String: String].self, raw: characterNamesRaw) ?? [:]
         dict[characterRaw] = name
         if characterRaw == "bear" { bearName = name }
         if let text = StoredJSON.stringEncoded(dict) {
@@ -4969,9 +4969,9 @@ struct ContentView: View {
 
     private var widgetPhotoSettings: SurfacePhotoSettings {
         get {
-            StoredJSON.decodeStringEncoded(
+            StoredJSON.loadStringEncoded(
                 SurfacePhotoSettings.self,
-                from: widgetPhotoSettingsRaw)?.normalized
+                raw: widgetPhotoSettingsRaw)?.normalized
                 ?? SurfacePhotoSettings()
         }
         nonmutating set {
@@ -4984,9 +4984,9 @@ struct ContentView: View {
 
     private var liveActivityPhotoSettings: SurfacePhotoSettings {
         get {
-            StoredJSON.decodeStringEncoded(
+            StoredJSON.loadStringEncoded(
                 SurfacePhotoSettings.self,
-                from: liveActivityPhotoSettingsRaw)?.normalized
+                raw: liveActivityPhotoSettingsRaw)?.normalized
                 ?? SurfacePhotoSettings()
         }
         nonmutating set {
@@ -7773,7 +7773,7 @@ struct ContentView: View {
     }
 
     private func decodeUnlockIDs(_ raw: String) -> [String] {
-        StoredJSON.decodeStringEncoded([String].self, from: raw) ?? []
+        StoredJSON.loadStringEncoded([String].self, raw: raw) ?? []
     }
 
     private func encodeUnlockIDs(_ ids: [String]) -> String {
