@@ -20,7 +20,7 @@
       "version": "7.74",
       "buildVersion": "274",
       "versionDate": "2026-12-28T10:21:53Z",
-      "versionDescription": "毎日ちょっとずつ 7.74",
+      "versionDescription": "ロック画面の0件表示で、文言とキャラクターを縦中央に表示するようにしました。\n診断からLive Activityを作り直せるようにしました。\n診断を消せるようにし、表示を見直しました。",
       "downloadURL": "https://github.com/ya-builds/hello-ios-app/releases/download/v7.74/HelloApp.ipa",
       "size": 13626816,
       "versions": [
@@ -28,7 +28,7 @@
           "version": "7.74",
           "buildVersion": "274",
           "date": "2026-12-28T10:21:53Z",
-          "localizedDescription": "毎日ちょっとずつ 7.74",
+          "localizedDescription": "ロック画面の0件表示で、文言とキャラクターを縦中央に表示するようにしました。\n診断からLive Activityを作り直せるようにしました。\n診断を消せるようにし、表示を見直しました。",
           "downloadURL": "https://github.com/ya-builds/hello-ios-app/releases/download/v7.74/HelloApp.ipa",
           "size": 13626816,
           "sha256": "128b21fb6528a63ea20fe96ee5d42203cb081e639ef5217b360a00e814b756ac",
