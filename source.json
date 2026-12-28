@@ -20,7 +20,7 @@
       "version": "7.77",
       "buildVersion": "277",
       "versionDate": "2026-12-28T22:43:45Z",
-      "versionDescription": "毎日ちょっとずつ 7.77",
+      "versionDescription": "未完了通知ルールで通常の日と休みの日を分けられるようにし、通知ルールを複製できるようにしました。",
       "downloadURL": "https://github.com/ya-builds/hello-ios-app/releases/download/v7.77/HelloApp.ipa",
       "size": 13674249,
       "versions": [
@@ -28,7 +28,7 @@
           "version": "7.77",
           "buildVersion": "277",
           "date": "2026-12-28T22:43:45Z",
-          "localizedDescription": "毎日ちょっとずつ 7.77",
+          "localizedDescription": "未完了通知ルールで通常の日と休みの日を分けられるようにし、通知ルールを複製できるようにしました。",
           "downloadURL": "https://github.com/ya-builds/hello-ios-app/releases/download/v7.77/HelloApp.ipa",
           "size": 13674249,
           "sha256": "1cffad217b1581696588ee9d33bbc7fdeb0a62f34e2700524e0a0d9596fcf13f",
