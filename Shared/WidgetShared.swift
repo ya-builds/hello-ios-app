@@ -1350,7 +1350,7 @@ enum PhoneWidgetStore {
                 entryID: entryID, logicalDay: day.logicalDay)
         }
         saveFeedback(PhoneWidgetFeedback(
-            id: actionID, action: action,
+            id: id, action: action,
             logicalDay: day.logicalDay, entry: entry,
             createdAt: now,
             expiresAt: now.addingTimeInterval(10)))

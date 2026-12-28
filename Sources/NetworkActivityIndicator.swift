@@ -351,13 +351,13 @@ enum NetworkActivityOverlay {
             = false
         // Both bars sit above the clock and status icons
         // at the same height, clear of the Dynamic
-        // Island, and share one width: about two status
-        // icons. Left: aligned with the left edge of
+        // Island. Left: aligned with the left edge of
         // the clock, about the clock's width. Right:
-        // the Wi-Fi and battery icons' width, keeping
-        // its current right-hand position.
+        // from the Wi-Fi icon's left edge to the
+        // battery side, about two status icons wide.
         let barTop: CGFloat = 8
         let barWidth: CGFloat = 48
+        let indicatorWidth: CGFloat = 44
         let barHeight: CGFloat = 5
         NSLayoutConstraint.activate([
             indicator.topAnchor.constraint(
@@ -367,7 +367,7 @@ enum NetworkActivityOverlay {
                 equalTo: controller.view.trailingAnchor,
                 constant: -14),
             indicator.widthAnchor.constraint(
-                equalToConstant: barWidth),
+                equalToConstant: indicatorWidth),
             indicator.heightAnchor.constraint(
                 equalToConstant: barHeight),
             progress.topAnchor.constraint(
