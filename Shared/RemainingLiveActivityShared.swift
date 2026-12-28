@@ -746,9 +746,14 @@ actor RemainingLiveActivityManager {
         deferPriorityRefresh: Bool = false
     ) async {
         guard enabled else {
+            PomodoroDiagnostic.recordIfChanged(
+                key: "laDisabled-remaining",
+                "LA無効 未完了"
+                + " Activity\(Activity<RemainingLiveActivityAttributes>.activities.count)件")
             lastAppliedRelevanceScore = nil
             await LiveActivityReconciler.endAll(
                 RemainingLiveActivityAttributes.self,
+                diagnosticLabel: "未完了",
                 deferPriorityRefresh: deferPriorityRefresh,
                 onCleared: {
                     LiveActivityLastAppliedContent.remaining = nil
@@ -840,6 +845,7 @@ actor RemainingLiveActivityManager {
         let relevanceScore = LiveActivityDynamicIslandPriority
             .remainingScore(mode: settings.dynamicIslandPriorityMode)
         let outcome = await LiveActivityReconciler.reconcile(
+            diagnosticLabel: "未完了",
             attributes: RemainingLiveActivityAttributes(),
             content: content,
             staleDate: staleDate,
@@ -848,7 +854,8 @@ actor RemainingLiveActivityManager {
             deferPriorityRefresh: deferPriorityRefresh,
             recordApplied: { _ in
                 LiveActivityLastAppliedContent.remaining =
-                    .init(state: content, staleDate: staleDate)
+                    .init(state: content, staleDate: staleDate,
+                          relevanceScore: relevanceScore)
             },
             onCleared: {
                 LiveActivityLastAppliedContent.remaining = nil

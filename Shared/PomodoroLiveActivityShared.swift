@@ -262,14 +262,80 @@ enum LiveActivityDynamicIslandPriority {
         band(for: .remainingTasks, mode: mode)
     }
 
-    /// Re-asserts every existing activity's relevance after one of
-    /// them starts, ends or changes, so iOS re-picks the compact
-    /// presentation instead of keeping whichever activity happened
-    /// to be updated last. Callers must hold `LiveActivitySyncGate`.
-    static func refreshAllWhileLocked() async {
+    private struct RefreshJob {
+        var kind: Kind
+        var label: String
+        var score: Double
+        var staleDate: Date?
+        var isIdentical: Bool
+        var send: () async -> Void
+    }
+
+    private static func kindLabel(_ kind: Kind) -> String {
+        switch kind {
+        case .pomodoro: return "ポモドーロ"
+        case .startedEntry: return "開始中"
+        case .remainingTasks: return "未完了"
+        }
+    }
+
+    private static func stateSummary<Attributes: ActivityAttributes>(
+        _ activities: [Activity<Attributes>]
+    ) -> String {
+        // Counts only: no titles, URLs or other personal data.
+        var active = 0, stale = 0, ended = 0, dismissed = 0, other = 0
+        for activity in activities {
+            switch activity.activityState {
+            case .active: active += 1
+            case .stale: stale += 1
+            case .ended: ended += 1
+            case .dismissed: dismissed += 1
+            case .pending: other += 1
+            @unknown default: other += 1
+            }
+        }
+        return "件数\(activities.count)"
+            + "/active\(active)/stale\(stale)"
+            + "/ended\(ended)/dismissed\(dismissed)/他\(other)"
+    }
+
+    private static func staleSummary(_ date: Date?) -> String {
+        guard let date else { return "なし" }
+        let formatter = DateFormatter()
+        formatter.dateFormat = "HH:mm:ss"
+        return formatter.string(from: date)
+            + (date <= Date() ? "(過去)" : "")
+    }
+
+    /// Re-asserts existing activities' relevance so iOS re-picks
+    /// the compact presentation instead of keeping whichever
+    /// activity happened to be updated last. Callers must hold
+    /// `LiveActivitySyncGate`.
+    ///
+    /// Foreground return (`foregroundReassert`) is the one place
+    /// that may re-send identical content, and only for the
+    /// front kind, sent last: iOS may have dropped that kind
+    /// from the Dynamic Island while it stayed on the Lock
+    /// Screen, so it needs one re-assertion even when nothing
+    /// changed. The other kinds are sent back-to-front before
+    /// it, and skipped when content, stale date and relevance
+    /// are all identical to what was last applied, because
+    /// stacking identical updates for every kind is what
+    /// previously left the island blank. Other entrances keep
+    /// the previous all-kinds re-send unchanged.
+    static func refreshAllWhileLocked(
+        foregroundReassert: Bool = false
+    ) async {
         let mode = PomodoroStore.loadSettings().dynamicIslandPriorityMode
-        for activity in Activity<PomodoroLiveActivityAttributes>.activities
-            where isLive(activity) {
+        let kindOrder = order(for: mode)
+        var jobs: [RefreshJob] = []
+        var diagnostics: [String] = []
+
+        let pomodoroActivities =
+            Activity<PomodoroLiveActivityAttributes>.activities
+        var pomodoroDiagnostic =
+            "ポモドーロ[\(stateSummary(pomodoroActivities))]"
+        for activity in pomodoroActivities where isLive(activity) {
             // Only re-send content this process applied.
             // `activity.content.state` can lag an update
             // made by another process, and re-sending it
@@ -279,24 +345,41 @@ enum LiveActivityDynamicIslandPriority {
             // the relevance its own manager last set.
             guard let entry =
                 LiveActivityLastAppliedContent.pomodoro
-            else { continue }
+            else {
+                pomodoroDiagnostic += " 見送り=lastAppliedなし"
+                continue
+            }
             let state = entry.state
-            PomodoroDiagnostic.recordIfChanged(
-                key: "refreshAll",
-                "優先順位の再送 ポモドーロ=\(state.phaseRaw)"
-                + "/\(state.isPaused ? "停止中" : "実行中")"
-                + "/終了\(state.endsAt.map { ISO8601DateFormatter().string(from: $0) } ?? "なし")")
-            await activity.update(ActivityContent(
-                state: state,
+            let score = pomodoroScore(
+                mode: mode,
+                phase: state.phase,
+                isPaused: state.isPaused)
+            pomodoroDiagnostic +=
+                " score\(Int(score))"
+                + "/stale\(staleSummary(entry.staleDate))"
+            jobs.append(RefreshJob(
+                kind: .pomodoro,
+                label: "ポモドーロ",
+                score: score,
                 staleDate: entry.staleDate,
-                relevanceScore: pomodoroScore(
-                    mode: mode,
-                    phase: state.phase,
-                    isPaused: state.isPaused
-                )
-            ))
+                isIdentical: entry.relevanceScore == score
+                    && activity.content.state == state
+                    && activity.content.staleDate == entry.staleDate
+                    && activity.activityState != .stale,
+                send: {
+                    await activity.update(ActivityContent(
+                        state: state,
+                        staleDate: entry.staleDate,
+                        relevanceScore: score))
+                }))
         }
-        let started = Activity<StartedEntryLiveActivityAttributes>.activities
+        diagnostics.append(pomodoroDiagnostic)
+
+        let startedActivities =
+            Activity<StartedEntryLiveActivityAttributes>.activities
+        var startedDiagnostic =
+            "開始中[\(stateSummary(startedActivities))]"
+        let started = startedActivities
             .filter { isLive($0) }
             .sorted {
                 if $0.content.state.startedAt != $1.content.state.startedAt {
@@ -307,24 +390,107 @@ enum LiveActivityDynamicIslandPriority {
         for (rank, activity) in started.enumerated() {
             guard let entry = LiveActivityLastAppliedContent
                 .startedByEntryID[activity.attributes.entryID]
-            else { continue }
-            await activity.update(ActivityContent(
-                state: entry.state,
+            else {
+                startedDiagnostic += " 見送り=lastAppliedなし"
+                continue
+            }
+            let score = startedScore(mode: mode, rank: rank)
+            startedDiagnostic +=
+                " score\(Int(score))"
+                + "/stale\(staleSummary(entry.staleDate))"
+            jobs.append(RefreshJob(
+                kind: .startedEntry,
+                label: "開始中",
+                score: score,
                 staleDate: entry.staleDate,
-                relevanceScore: startedScore(mode: mode, rank: rank)
-            ))
+                isIdentical: entry.relevanceScore == score
+                    && activity.content.state == entry.state
+                    && activity.content.staleDate == entry.staleDate
+                    && activity.activityState != .stale,
+                send: {
+                    await activity.update(ActivityContent(
+                        state: entry.state,
+                        staleDate: entry.staleDate,
+                        relevanceScore: score))
+                }))
         }
-        for activity in Activity<RemainingLiveActivityAttributes>.activities
-            where isLive(activity) {
+        diagnostics.append(startedDiagnostic)
+
+        let remainingActivities =
+            Activity<RemainingLiveActivityAttributes>.activities
+        var remainingDiagnostic =
+            "未完了[\(stateSummary(remainingActivities))]"
+        for activity in remainingActivities where isLive(activity) {
             guard let entry =
                 LiveActivityLastAppliedContent.remaining
-            else { continue }
-            await activity.update(ActivityContent(
-                state: entry.state,
+            else {
+                remainingDiagnostic += " 見送り=lastAppliedなし"
+                continue
+            }
+            let score = remainingScore(mode: mode)
+            remainingDiagnostic +=
+                " score\(Int(score))"
+                + "/stale\(staleSummary(entry.staleDate))"
+            jobs.append(RefreshJob(
+                kind: .remainingTasks,
+                label: "未完了",
+                score: score,
                 staleDate: entry.staleDate,
-                relevanceScore: remainingScore(mode: mode)
-            ))
+                isIdentical: entry.relevanceScore == score
+                    && activity.content.state == entry.state
+                    && activity.content.staleDate == entry.staleDate
+                    && activity.activityState != .stale,
+                send: {
+                    await activity.update(ActivityContent(
+                        state: entry.state,
+                        staleDate: entry.staleDate,
+                        relevanceScore: score))
+                }))
         }
+        diagnostics.append(remainingDiagnostic)
+
+        // The front kind is the first kind in priority order
+        // that can actually be re-sent. A live kind without a
+        // last-applied record cannot be re-sent (see above);
+        // the diagnostic line shows that skip.
+        let frontKind = kindOrder.first { kind in
+            jobs.contains { $0.kind == kind }
+        }
+        let orderedJobs: [RefreshJob]
+        if foregroundReassert {
+            // Back-to-front, so the front kind is sent last.
+            orderedJobs = jobs.sorted {
+                let left = kindOrder.firstIndex(of: $0.kind) ?? 0
+                let right = kindOrder.firstIndex(of: $1.kind) ?? 0
+                if left != right { return left > right }
+                return $0.score > $1.score
+            }
+        } else {
+            orderedJobs = jobs
+        }
+
+        var sent: [String] = []
+        var skipped: [String] = []
+        for job in orderedJobs {
+            if foregroundReassert,
+               job.kind != frontKind,
+               job.isIdentical {
+                skipped.append("\(job.label)=同一内容")
+                continue
+            }
+            await job.send()
+            sent.append(job.label)
+        }
+
+        PomodoroDiagnostic.recordIfChanged(
+            key: "liveActivityRefresh",
+            "LA再送 \(foregroundReassert ? "前面復帰" : "通常")"
+            + " 優先=\(mode.rawValue)"
+            + " 前面=\(frontKind.map(kindLabel) ?? "なし")"
+            + " 許可=\(ActivityAuthorizationInfo().areActivitiesEnabled ? "あり" : "なし")"
+            + " 送信=[\(sent.joined(separator: ","))]"
+            + " 見送り=[\(skipped.joined(separator: ","))]"
+            + " " + diagnostics.joined(separator: " "))
     }
 }
 
@@ -341,6 +507,10 @@ enum LiveActivityLastAppliedContent {
     struct Entry<State> {
         var state: State
         var staleDate: Date?
+        /// Relevance last applied with this content, so the
+        /// foreground re-assertion can tell an identical
+        /// re-send from a relevance change.
+        var relevanceScore: Double?
     }
 
     static var pomodoro:
@@ -433,6 +603,7 @@ enum LiveActivityReconciler {
     @discardableResult
     static func endAll<Attributes: ActivityAttributes>(
         _ attributes: Attributes.Type,
+        diagnosticLabel: String = "LA",
         deferPriorityRefresh: Bool = false,
         onCleared: () -> Void = {}
     ) async -> Bool {
@@ -444,6 +615,11 @@ enum LiveActivityReconciler {
                 dismissalPolicy: .immediate)
         }
         onCleared()
+        if !activities.isEmpty {
+            PomodoroDiagnostic.recordIfChanged(
+                key: "laEndAll-\(diagnosticLabel)",
+                "LA終了 \(diagnosticLabel) 件数\(activities.count)")
+        }
         if !activities.isEmpty, !deferPriorityRefresh {
             await LiveActivityDynamicIslandPriority
                 .refreshAllWhileLocked()
@@ -452,6 +628,7 @@ enum LiveActivityReconciler {
     }
 
     static func reconcile<Attributes: ActivityAttributes>(
+        diagnosticLabel: String = "LA",
         attributes: Attributes,
         content: Attributes.ContentState,
         staleDate: Date?,
@@ -483,6 +660,13 @@ enum LiveActivityReconciler {
         if liveActivities.isEmpty, !activities.isEmpty {
             onCleared()
         }
+        if cleaned {
+            PomodoroDiagnostic.recordIfChanged(
+                key: "laCleaned-\(diagnosticLabel)",
+                "LA掃除 \(diagnosticLabel)"
+                + " 全\(activities.count)件"
+                + "/live\(liveActivities.count)件")
+        }
         let activityContent = ActivityContent(
             state: content,
             staleDate: staleDate,
@@ -496,6 +680,13 @@ enum LiveActivityReconciler {
                         staleDate: nil),
                     dismissalPolicy: .immediate)
                 cleaned = true
+            }
+            if cleaned {
+                PomodoroDiagnostic.recordIfChanged(
+                    key: "laCleaned-\(diagnosticLabel)",
+                    "LA掃除 \(diagnosticLabel)"
+                    + " 全\(activities.count)件"
+                    + "/live\(liveActivities.count)件")
             }
             // A stale activity, or one whose stale date has
             // moved, is updated even when the content itself
@@ -545,6 +736,10 @@ enum LiveActivityReconciler {
             return .updated
         }
         guard ActivityAuthorizationInfo().areActivitiesEnabled else {
+            PomodoroDiagnostic.recordIfChanged(
+                key: "laNotAuthorized-\(diagnosticLabel)",
+                "LA開始見送り \(diagnosticLabel) 許可なし"
+                + " 全\(activities.count)件")
             if cleaned, !deferPriorityRefresh {
                 await LiveActivityDynamicIslandPriority
                     .refreshAllWhileLocked()
@@ -564,6 +759,13 @@ enum LiveActivityReconciler {
             }
             return .started
         } catch {
+            // Domain/code only: no titles or URLs in diagnostics.
+            let nsError = error as NSError
+            PomodoroDiagnostic.recordIfChanged(
+                key: "laStartFailed-\(diagnosticLabel)",
+                "LA開始失敗 \(diagnosticLabel)"
+                + " \(nsError.domain)/\(nsError.code)"
+                + " 許可=\(ActivityAuthorizationInfo().areActivitiesEnabled ? "あり" : "なし")")
             onStartFailed(error)
             if cleaned, !deferPriorityRefresh {
                 await LiveActivityDynamicIslandPriority
@@ -722,6 +924,12 @@ actor PomodoroLiveActivityManager {
             lastAppliedEnabled = settings.effectivePomodoroLiveActivityEnabled
             lastAppliedRelevanceScore = nil
             let activities = Activity<PomodoroLiveActivityAttributes>.activities
+            PomodoroDiagnostic.recordIfChanged(
+                key: "laDisabled-pomodoro",
+                "LA無効/待機 ポモドーロ"
+                + " 有効=\(settings.effectivePomodoroLiveActivityEnabled ? "あり" : "なし")"
+                + " 段階=\(state.phase.rawValue)"
+                + " Activity\(activities.count)件")
             if !activities.isEmpty {
                 PomodoroDiagnostic.record(
                     "同期 \(source) Live Activity終了 \(activities.count)件")
@@ -730,6 +938,7 @@ actor PomodoroLiveActivityManager {
             // priority order moves to the front automatically.
             await LiveActivityReconciler.endAll(
                 PomodoroLiveActivityAttributes.self,
+                diagnosticLabel: "ポモドーロ",
                 deferPriorityRefresh: deferPriorityRefresh,
                 onCleared: {
                     LiveActivityLastAppliedContent.pomodoro = nil
@@ -779,6 +988,7 @@ actor PomodoroLiveActivityManager {
         let extraNeedsUpdate = lastAppliedEnabled != true
             || lastAppliedContent != content
         let outcome = await LiveActivityReconciler.reconcile(
+            diagnosticLabel: "ポモドーロ",
             attributes: PomodoroLiveActivityAttributes(),
             content: content,
             staleDate: staleDate,
@@ -788,7 +998,8 @@ actor PomodoroLiveActivityManager {
             deferPriorityRefresh: deferPriorityRefresh,
             recordApplied: { _ in
                 LiveActivityLastAppliedContent.pomodoro =
-                    .init(state: content, staleDate: staleDate)
+                    .init(state: content, staleDate: staleDate,
+                          relevanceScore: relevanceScore)
             },
             onCleared: {
                 LiveActivityLastAppliedContent.pomodoro = nil

@@ -550,12 +550,18 @@ actor StartedEntryLiveActivityManager {
     ) async -> Bool {
         let activities = Activity<StartedEntryLiveActivityAttributes>.activities
         guard enabled, !items.isEmpty else {
+            PomodoroDiagnostic.recordIfChanged(
+                key: "laDisabled-started",
+                "LA無効/空 開始中 有効=\(enabled ? "あり" : "なし")"
+                + " 項目\(items.count)件"
+                + " Activity\(activities.count)件")
             if items.isEmpty {
                 StartedEntrySelectionStore.selectedEntryID = nil
             }
             lastAppliedRelevanceScore = nil
             return await LiveActivityReconciler.endAll(
                 StartedEntryLiveActivityAttributes.self,
+                diagnosticLabel: "開始中",
                 deferPriorityRefresh: deferPriorityRefresh,
                 onCleared: {
                     LiveActivityLastAppliedContent
@@ -662,6 +668,7 @@ actor StartedEntryLiveActivityManager {
             .startedScore(
                 mode: settings.dynamicIslandPriorityMode, rank: 0)
         let outcome = await LiveActivityReconciler.reconcile(
+            diagnosticLabel: "開始中",
             attributes: StartedEntryLiveActivityAttributes(
                 entryID: "started-entries",
                 kind: selectedNormalized.kind),
@@ -675,7 +682,8 @@ actor StartedEntryLiveActivityManager {
                 LiveActivityLastAppliedContent
                     .startedByEntryID[activity.attributes.entryID] =
                     .init(state: content,
-                          staleDate: content.estimateEndsAt)
+                          staleDate: content.estimateEndsAt,
+                          relevanceScore: relevanceScore)
             },
             onCleared: {
                 LiveActivityLastAppliedContent.startedByEntryID = [:]

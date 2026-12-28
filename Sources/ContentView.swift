@@ -6710,7 +6710,7 @@ struct ContentView: View {
                         displayContext: liveActivityContext,
                         deferPriorityRefresh: true)
                 await LiveActivityDynamicIslandPriority
-                    .refreshAllWhileLocked()
+                    .refreshAllWhileLocked(foregroundReassert: true)
                 await LiveActivitySyncGate.shared.release()
             }
         } else {
@@ -13969,6 +13969,7 @@ extension URL: @retroactive Identifiable { public var id: String { absoluteStrin
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("7.73", ["アプリを前面に戻したときに、Dynamic Islandへ表示が戻るように見直しました。"]),
         ("7.72", ["直近0件・未完0件のロック画面と表示例で、文言とキャラクターを縦中央に表示するようにしました。", "アプリを前面に戻したときに、未完了表示がDynamic Islandへ戻るように見直しました。", "中サイズとスタンバイのポモドーロウィジェットで、トマトと段階名の表示を見直しました。"]),
         ("7.71", ["小さいポモドーロウィジェットの段階名と残り時間が重なる表示を直しました。"]),
         ("7.70", ["ポモドーロと開始中の残り時間・経過時間とボタンの表示、未完了表示の表示例とキャラクターの位置、ポモドーロ記録一覧とテンプレート欄を見直しました。"]),
