@@ -3234,6 +3234,9 @@ struct ContentView: View {
     @State private var pastedLinkText = ""
     @State private var pastedLinkMessage: String?
     @State private var editingTaskDefinition: TaskDefinition?
+    /// Notice for the definition editor when it was opened
+    /// from a completed task.
+    @State private var definitionEditNotice: String?
     @State private var editingTaskOccurrence: TaskCardData?
     /// Previous/next order captured when the task editor was
     /// opened from the normal or future list.
@@ -3242,9 +3245,10 @@ struct ContentView: View {
     @State private var taskEditNavigationEnabled = false
     /// Repeat whose 「タスクを作成」 creation screen is open.
     @State private var creatingTaskDefinition: TaskDefinition?
+    /// Card whose 「新規タスクを作成」 screen is open.
+    @State private var creatingFromCard: TaskCardData?
     /// Task whose settings are being saved as a template (name alert).
     @State private var templateSaveDefinition: TaskDefinition?
-    @State private var templateSaveName = ""
     @State private var newCategoryKind: TagKind = .normal
     @State private var lastLogicalDay = DayBoundary.logicalDay(for: Date())
     @State private var browsingItem: LinkItem?
@@ -3403,15 +3407,6 @@ struct ContentView: View {
     @State private var showingPastTasks = false
     @State private var showingFutureTasks = false
     @State private var showingRepeatingTasks = false
-    /// Editing was opened from the future-task list, so
-    /// closing the editor returns there instead of the
-    /// normal list.
-    @State private var returnToFutureTasks = false
-    @State private var returnToPastTasks = false
-    /// The occurrence editor is handing over to the definition
-    /// editor, so its dismissal must not reopen the future
-    /// list in between.
-    @State private var movingToDefinitionEdit = false
     @State private var dayRecords: [String: DayRecord] = [:]
     @State private var dayRecordsLoaded = false
     @State private var showingCompletionToast = false
@@ -4472,6 +4467,196 @@ struct ContentView: View {
         alertPresentations(sheetPresentations(content))
     }
 
+    /// The repeat-tag confirmation, attached to the screen
+    /// that saved the definition (and to the screens that
+    /// stay open underneath it, since saving dismisses the
+    /// definition editor itself). Cancelling still saves,
+    /// keeping the past as it was.
+    private func repeatTagSaveConfirmation<V: View>(
+        _ content: V
+    ) -> some View {
+        content.confirmationDialog(
+            "過去分は元のタグのままにしますか？",
+            isPresented: Binding(
+                get: { pendingRepeatTagSave != nil },
+                set: { if !$0 { pendingRepeatTagSave = nil } }),
+            titleVisibility: .visible) {
+            Button("過去分も新しいタグへ直す") {
+                if let definition = pendingRepeatTagSave {
+                    performSaveTaskDefinition(
+                        definition, rewritePast: true,
+                        oldTag: pendingRepeatTagOld)
+                }
+                pendingRepeatTagSave = nil
+            }
+            Button("過去分は元のタグのまま") {
+                if let definition = pendingRepeatTagSave {
+                    performSaveTaskDefinition(
+                        definition, rewritePast: false,
+                        oldTag: pendingRepeatTagOld)
+                }
+                pendingRepeatTagSave = nil
+            }
+            Button("キャンセル", role: .cancel) {
+                // Cancelling still saves, past unchanged.
+                if let definition = pendingRepeatTagSave {
+                    performSaveTaskDefinition(
+                        definition, rewritePast: false,
+                        oldTag: pendingRepeatTagOld)
+                }
+                pendingRepeatTagSave = nil
+            }
+        } message: {
+            Text("繰り返しのタグを変更しました。終わった回のタグをどうするか選んでください。キャンセルしても保存され、過去分は元のタグのままになります。")
+        }
+    }
+
+    /// The one definition editor, shared by the normal list,
+    /// the occurrence editor and the past/future lists. The
+    /// repeat-tag confirmation rides on this screen.
+    private func definitionEditorView(
+        definition: TaskDefinition,
+        notice: String?,
+        onCreateTask: ((TaskDefinition) -> Void)?
+    ) -> AnyView {
+        AnyView(repeatTagSaveConfirmation(
+            TaskDefinitionEditView(
+                definition: definition,
+                taskTags: taskCategories,
+                initialTag: definition.tag,
+                onSave: { updated in
+                    saveTaskDefinition(updated)
+                },
+                notice: notice,
+                onDelete: {
+                    deleteTaskDefinitionWithUndo(definition)
+                },
+                onCreateTask: onCreateTask)
+            .preferredColorScheme(appearanceColorScheme)))
+    }
+
+    /// 「新規タスクを作成」 from one card, shared by the
+    /// normal list menu and the occurrence / past / future
+    /// screens.
+    private func newTaskCreatorView(
+        card: TaskCardData
+    ) -> AnyView {
+        AnyView(repeatTagSaveConfirmation(
+            TaskCreateFromCardView(
+                card: card,
+                latestDefinition: latestTaskDefinition(for: card),
+                taskTags: taskCategories,
+                onSaveDefinition: { definition in
+                    saveTaskDefinition(definition)
+                },
+                onCreateOccurrence: { definition, values in
+                    createManualTask(definition: definition,
+                                     values: values)
+                })
+            .preferredColorScheme(appearanceColorScheme)))
+    }
+
+    /// The one occurrence editor, shared by the root detail
+    /// sheet and the past/future lists (which open it inside
+    /// their own sheet instead of closing first). Definition
+    /// editing, template saving and new-task creation all
+    /// open inside it; `fromPast` alone adds reopen/delete.
+    private func occurrenceNavigationView(
+        card: TaskCardData,
+        items: [TaskEditNavigationItem],
+        navigationEnabled: Bool,
+        fromPast: Bool
+    ) -> TaskOccurrenceNavigationView {
+        TaskOccurrenceNavigationView(
+            items: items.isEmpty ? [.card(card)] : items,
+            initialIndex: items.firstIndex {
+                if case .card(let itemCard) = $0 {
+                    return itemCard.id == card.id
+                }
+                return false
+            } ?? 0,
+            navigationEnabled: navigationEnabled,
+            taskTags: taskCategories,
+            onSaveMemo: { card, memo in
+                taskStore.setExtraMemo(memo, for: card)
+            }, onPause: { card in
+                pauseTask(card)
+            }, onPostpone: { card in
+                taskStore.postponeToTomorrow(card)
+                refreshNotifications()
+            }, onEditDefinition: { card in
+                // Compatibility only: the definition editor
+                // opens inside this screen through
+                // `definitionEditor` below. The editor opens
+                // on the latest definition, never on the
+                // card's frozen copy, so saving does not roll
+                // the repeat back or rewrite a completed
+                // occurrence.
+                guard let latest = editableRepeatDefinition(for: card)
+                else { return }
+                definitionEditNotice = card.isCompleted
+                    ? "今の繰り返し設定を表示しています。完了したタスクには反映されません。"
+                    : nil
+                editingTaskDefinition = latest
+            }, canEditDefinition: { card in
+                editableRepeatDefinition(for: card) != nil
+            }, onSaveEdit: {
+                card, text, tag, hasStartTime, hour, minute,
+                estimateMinutes, deadlineKind, deadlineHour,
+                deadlineMinute, autoExpire, memo, shortcutName,
+                effectiveDay in
+                let savedCard = taskStore.applyOccurrenceEdit(
+                    cardID: card.id, text: text, tag: tag,
+                    hasStartTime: hasStartTime, hour: hour, minute: minute,
+                    estimateMinutes: estimateMinutes,
+                    deadlineKind: deadlineKind,
+                    deadlineHour: deadlineHour,
+                    deadlineMinute: deadlineMinute,
+                    autoExpire: autoExpire, memo: memo,
+                    shortcutName: shortcutName,
+                    effectiveDay: effectiveDay)
+                // The editor only offers existing task tags,
+                // タグなし, or this occurrence's own (possibly
+                // deleted) tag, so saving must never register
+                // or revive a tag, nor turn a normal tag into
+                // a task tag.
+                refreshNotifications()
+                return savedCard
+            }, onResetOverrides: { card in
+                taskStore.clearOccurrenceOverrides(cardID: card.id)
+                refreshNotifications()
+            }, onReopen: fromPast ? { card in
+                // No undo bar from the past list: the
+                // confirmation in the editor is the guard.
+                taskStore.reopen(card)
+                refreshNotifications()
+                reconcilePoints()
+            } : nil,
+            onDeleteOccurrence: fromPast ? { card in
+                taskStore.deleteOccurrence(card)
+                refreshNotifications()
+                reconcilePoints()
+            } : nil,
+            editableDefinition: { card in
+                editableRepeatDefinition(for: card)
+            },
+            definitionEditor: { definition, notice, onCreateTask in
+                definitionEditorView(
+                    definition: definition, notice: notice,
+                    onCreateTask: onCreateTask)
+            },
+            newTaskCreator: { card in
+                newTaskCreatorView(card: card)
+            },
+            onSaveTemplate: { name, definition in
+                taskStore.saveTemplate(from: definition, name: name)
+            },
+            onCreateOccurrence: { definition, values in
+                createManualTask(definition: definition,
+                                 values: values)
+            })
+    }
+
     private func sheetPresentations<V: View>(_ content: V) -> some View {
         content
         .sheet(isPresented: $showingRecords) {
@@ -4567,26 +4752,16 @@ struct ContentView: View {
             .preferredColorScheme(appearanceColorScheme)
         }
         .sheet(item: $editingTaskDefinition, onDismiss: {
-            if returnToFutureTasks, creatingTaskDefinition == nil {
-                returnToFutureTasks = false
-                showingFutureTasks = true
-            }
+            definitionEditNotice = nil
         }) { definition in
-            TaskDefinitionEditView(definition: definition, taskTags: taskCategories, initialTag: definition.tag, onSave: { updated in
-                saveTaskDefinition(updated)
-            }, onDelete: {
-                deleteTaskDefinitionWithUndo(definition)
-            }, onCreateTask: { saved in
-                creatingTaskDefinition = saved
-            })
-            .preferredColorScheme(appearanceColorScheme)
+            definitionEditorView(
+                definition: definition,
+                notice: definitionEditNotice,
+                onCreateTask: { saved in
+                    creatingTaskDefinition = saved
+                })
         }
-        .sheet(item: $creatingTaskDefinition, onDismiss: {
-            if returnToFutureTasks {
-                returnToFutureTasks = false
-                showingFutureTasks = true
-            }
-        }) { definition in
+        .sheet(item: $creatingTaskDefinition) { definition in
             TaskManualCreationView(
                 definition: definition,
                 taskTags: taskCategories,
@@ -4598,91 +4773,24 @@ struct ContentView: View {
                 })
             .preferredColorScheme(appearanceColorScheme)
         }
-        .sheet(item: $editingTaskOccurrence, onDismiss: {
-            if movingToDefinitionEdit {
-                movingToDefinitionEdit = false
-            } else if returnToPastTasks {
-                returnToPastTasks = false
-                showingPastTasks = true
-            } else if returnToFutureTasks {
-                returnToFutureTasks = false
-                showingFutureTasks = true
-            }
-        }) { card in
-            TaskOccurrenceNavigationView(
-                items: taskEditNavigationItems.isEmpty
-                    ? [.card(card)] : taskEditNavigationItems,
-                initialIndex: taskEditNavigationItems.firstIndex {
-                    if case .card(let itemCard) = $0 {
-                        return itemCard.id == card.id
-                    }
-                    return false
-                } ?? 0,
-                navigationEnabled: taskEditNavigationEnabled,
-                taskTags: taskCategories,
-                onSaveMemo: { card, memo in
-                taskStore.setExtraMemo(memo, for: card)
-            }, onPause: { card in
-                pauseTask(card)
-            }, onPostpone: { card in
-                taskStore.postponeToTomorrow(card)
-                refreshNotifications()
-            }, onEditDefinition: { card in
-                // Only a pending occurrence following the
-                // latest repeat definition reaches here, and
-                // the editor opens on that latest definition,
-                // never on the card's frozen copy.
-                guard card.canEditRepeatDefinition,
-                      let latest = latestTaskDefinition(for: card)
-                else {
-                    editingTaskOccurrence = nil
-                    return
-                }
-                movingToDefinitionEdit = true
-                editingTaskOccurrence = nil
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
-                    editingTaskDefinition = latest
-                }
-            }, onSaveEdit: {
-                card, text, tag, hasStartTime, hour, minute,
-                estimateMinutes, deadlineKind, deadlineHour,
-                deadlineMinute, autoExpire, memo, shortcutName,
-                effectiveDay in
-                let savedCard = taskStore.applyOccurrenceEdit(
-                    cardID: card.id, text: text, tag: tag,
-                    hasStartTime: hasStartTime, hour: hour, minute: minute,
-                    estimateMinutes: estimateMinutes,
-                    deadlineKind: deadlineKind,
-                    deadlineHour: deadlineHour,
-                    deadlineMinute: deadlineMinute,
-                    autoExpire: autoExpire, memo: memo,
-                    shortcutName: shortcutName,
-                    effectiveDay: effectiveDay)
-                // The editor only offers existing task tags,
-                // タグなし, or this occurrence's own (possibly
-                // deleted) tag, so saving must never register
-                // or revive a tag, nor turn a normal tag into
-                // a task tag.
-                refreshNotifications()
-                return savedCard
-            }, onResetOverrides: { card in
-                taskStore.clearOccurrenceOverrides(cardID: card.id)
-                refreshNotifications()
-            }, onReopen: returnToPastTasks ? { card in
-                // No undo bar from the past list: the
-                // confirmation in the editor is the guard.
-                taskStore.reopen(card)
-                refreshNotifications()
-                reconcilePoints()
-            } : nil,
-            onDeleteOccurrence: returnToPastTasks ? { card in
-                taskStore.deleteOccurrence(card)
-                refreshNotifications()
-                reconcilePoints()
-            } : nil)
+        .sheet(item: $creatingFromCard) { card in
+            newTaskCreatorView(card: card)
+        }
+        .sheet(item: $editingTaskOccurrence) { card in
+            repeatTagSaveConfirmation(
+                occurrenceNavigationView(
+                    card: card,
+                    items: taskEditNavigationItems,
+                    navigationEnabled: taskEditNavigationEnabled,
+                    fromPast: false))
             .preferredColorScheme(appearanceColorScheme)
         }
         .sheet(isPresented: $showingPastTasks) {
+            // The tag confirmation also rides on the list
+            // sheet itself: the definition editor opened
+            // inside the list dismisses itself on save, so
+            // this surviving screen is what presents it.
+            repeatTagSaveConfirmation(
             TaskDefinitionListView(
                 kind: .past,
                 pastCards: taskStore.pastOccurrenceCards(),
@@ -4690,17 +4798,23 @@ struct ContentView: View {
                 subtitle: { _ in "" },
                 onSaveDefinition: { saveTaskDefinition($0) },
                 onDeleteDefinition: { deleteTaskDefinitionWithUndo($0) },
-                onEditOccurrence: { card, navigationItems in
-                    returnToPastTasks = true
-                    showingPastTasks = false
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
-                        openTaskOccurrence(
-                            card, navigationItems: navigationItems)
-                    }
+                onSaveTemplate: { name, definition in
+                    taskStore.saveTemplate(from: definition, name: name)
+                },
+                occurrenceEditor: { card, navigationItems in
+                    AnyView(repeatTagSaveConfirmation(
+                        occurrenceNavigationView(
+                            card: card, items: navigationItems,
+                            navigationEnabled: true, fromPast: true))
+                        .preferredColorScheme(appearanceColorScheme))
+                },
+                newTaskCreator: { card in
+                    newTaskCreatorView(card: card)
                 })
-            .preferredColorScheme(appearanceColorScheme)
+            .preferredColorScheme(appearanceColorScheme))
         }
         .sheet(isPresented: $showingFutureTasks) {
+            repeatTagSaveConfirmation(
             TaskDefinitionListView(
                 kind: .future,
                 futureCards: taskStore.futureOccurrenceCards(),
@@ -4715,14 +4829,6 @@ struct ContentView: View {
                     createManualTask(definition: definition,
                                      values: values)
                 },
-                onEditOccurrence: { card, navigationItems in
-                    returnToFutureTasks = true
-                    showingFutureTasks = false
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
-                        openTaskOccurrence(
-                            card, navigationItems: navigationItems)
-                    }
-                },
                 onDeleteOccurrence: { card in
                     deleteTaskOccurrenceWithUndo(card)
                 },
@@ -4731,10 +4837,25 @@ struct ContentView: View {
                         days: futureRepeatPreviewDays)
                     : [],
                 showPreview: $futureRepeatPreviewEnabled,
-                previewDays: $futureRepeatPreviewDays)
-            .preferredColorScheme(appearanceColorScheme)
+                previewDays: $futureRepeatPreviewDays,
+                occurrenceEditor: { card, navigationItems in
+                    AnyView(repeatTagSaveConfirmation(
+                        occurrenceNavigationView(
+                            card: card, items: navigationItems,
+                            navigationEnabled: true, fromPast: false))
+                        .preferredColorScheme(appearanceColorScheme))
+                },
+                newTaskCreator: { card in
+                    newTaskCreatorView(card: card)
+                })
+            .preferredColorScheme(appearanceColorScheme))
         }
         .sheet(isPresented: $showingRepeatingTasks) {
+            // Same as the past/future lists: the list's own
+            // definition editor dismisses itself on save, so
+            // the repeat-tag confirmation is presented from
+            // this sheet, which stays open underneath.
+            repeatTagSaveConfirmation(
             TaskDefinitionListView(
                 kind: .repeating,
                 definitions: taskStore.repeatingDefinitions(),
@@ -4753,7 +4874,7 @@ struct ContentView: View {
                     createManualTask(definition: definition,
                                      values: values)
                 })
-            .preferredColorScheme(appearanceColorScheme)
+            .preferredColorScheme(appearanceColorScheme))
         }
         .fullScreenCover(item: $browsingItem) { item in
             BrowserView(item: item, session: browserSession, items: store.items, effectiveTiming: { effectiveTiming(for: $0) }, globalPageZoom: globalPageZoom, sequenceRemaining: sequenceQueue.count, onSequenceAction: sequenceQueue.isEmpty ? nil : { action in sequenceAdvance(action) }, onExitSequence: { sequenceQueue = [] }, onChecked: { id, date, kind in handleChecked(id, at: date, kind: kind) }, onZoomChanged: { id, zoom in store.setZoom(id, zoom: zoom) })
@@ -4773,40 +4894,6 @@ struct ContentView: View {
 
     private func alertPresentations<V: View>(_ content: V) -> some View {
         content
-        .confirmationDialog(
-            "過去分は元のタグのままにしますか？",
-            isPresented: Binding(
-                get: { pendingRepeatTagSave != nil },
-                set: { if !$0 { pendingRepeatTagSave = nil } }),
-            titleVisibility: .visible) {
-            Button("過去分も新しいタグへ直す") {
-                if let definition = pendingRepeatTagSave {
-                    performSaveTaskDefinition(
-                        definition, rewritePast: true,
-                        oldTag: pendingRepeatTagOld)
-                }
-                pendingRepeatTagSave = nil
-            }
-            Button("過去分は元のタグのまま") {
-                if let definition = pendingRepeatTagSave {
-                    performSaveTaskDefinition(
-                        definition, rewritePast: false,
-                        oldTag: pendingRepeatTagOld)
-                }
-                pendingRepeatTagSave = nil
-            }
-            Button("キャンセル", role: .cancel) {
-                // Cancelling still saves, past unchanged.
-                if let definition = pendingRepeatTagSave {
-                    performSaveTaskDefinition(
-                        definition, rewritePast: false,
-                        oldTag: pendingRepeatTagOld)
-                }
-                pendingRepeatTagSave = nil
-            }
-        } message: {
-            Text("繰り返しのタグを変更しました。終わった回のタグをどうするか選んでください。キャンセルしても保存され、過去分は元のタグのままになります。")
-        }
         .alert("タグ名がぶつかっています", isPresented: Binding(
             get: { !tagCollisions.isEmpty },
             set: { _ in })) {
@@ -4910,22 +4997,12 @@ struct ContentView: View {
             }
             Button("キャンセル", role: .cancel) { stopCheckItem = nil }
         }
-        .alert("テンプレートに保存", isPresented: Binding(
-            get: { templateSaveDefinition != nil },
-            set: { if !$0 { templateSaveDefinition = nil } }
-        )) {
-            TextField("テンプレート名", text: $templateSaveName)
-            Button("キャンセル", role: .cancel) { templateSaveDefinition = nil }
-            Button("保存") {
-                if let definition = templateSaveDefinition {
-                    taskStore.saveTemplate(from: definition, name: templateSaveName)
-                    message = "テンプレート「\(templateSaveName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? definition.text : templateSaveName)」を保存しました。タスク追加画面の上から選べます。"
-                }
-                templateSaveDefinition = nil
-            }
-        } message: {
-            Text("タグ・繰り返し・開始時刻・目安時間・メモ・写真を保存します。")
-        }
+        .taskTemplateSaveAlert(
+            definition: $templateSaveDefinition,
+            onSave: { name, definition in
+                taskStore.saveTemplate(from: definition, name: name)
+                message = "テンプレート「\(name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? definition.text : name)」を保存しました。タスク追加画面の上から選べます。"
+            })
         .alert("共有不可", isPresented: $showingAppGroupWarning) {
             Button("OK", role: .cancel) {}
             Button("設定で確認") {
@@ -6517,20 +6594,31 @@ struct ContentView: View {
         }
     }
 
+    /// The latest repeat definition that may be edited from
+    /// this card, if any. This is the one place deciding
+    /// 「繰り返し設定を編集」 availability: a pending or
+    /// completed occurrence whose latest definition still
+    /// exists and is repeating. A deleted definition and a
+    /// one-off task return nil. The editor always opens on
+    /// this latest definition, never the card's frozen copy.
+    private func editableRepeatDefinition(
+        for card: TaskCardData
+    ) -> TaskDefinition? {
+        guard card.isPending || card.isCompleted,
+              let latest = latestTaskDefinition(for: card),
+              latest.repeatKind != .once
+        else { return nil }
+        return latest
+    }
+
     /// Whether the long-press menu may offer 編集 /
-    /// 繰り返し設定を編集 for this card. Repeat settings are
-    /// edited only from a pending occurrence following the
-    /// latest definition (`canEditRepeatDefinition`); a
-    /// one-off task's own editor stays available while its
-    /// definition is the current one. A finished occurrence
-    /// or one left behind by a deleted definition is edited
-    /// through 「今回分を編集」 (its overrides) only, so the
-    /// menu does not offer an editor that would roll the
-    /// latest definition back or silently fail to save.
+    /// 繰り返し設定を編集 for this card: repeat settings via
+    /// `editableRepeatDefinition`, and a one-off task's own
+    /// editor while its definition is the current one.
     private func canEditTaskDefinition(
         from card: TaskCardData
     ) -> Bool {
-        if card.canEditRepeatDefinition { return true }
+        if editableRepeatDefinition(for: card) != nil { return true }
         return card.definition.repeatKind == .once
             && !card.usesFrozenDefinition
             && latestTaskDefinition(for: card) != nil
@@ -9630,8 +9718,12 @@ struct ContentView: View {
         }
         if canEditTaskDefinition(from: card) {
             Button {
+                definitionEditNotice = card.isCompleted
+                    ? "今の繰り返し設定を表示しています。完了したタスクには反映されません。"
+                    : nil
                 editingTaskDefinition =
-                    latestTaskDefinition(for: card)
+                    editableRepeatDefinition(for: card)
+                    ?? latestTaskDefinition(for: card)
                     ?? card.definition
             } label: {
                 // A one-off task has no repeat to set; the same
@@ -9652,8 +9744,16 @@ struct ContentView: View {
             }
         }
         Button {
-            templateSaveName = card.definition.text
-            templateSaveDefinition = card.definition
+            creatingFromCard = card
+        } label: {
+            Label("新規タスクを作成", systemImage: "plus.circle")
+        }
+        Button {
+            // The template keeps this occurrence's effective
+            // values; its name starts from the effective text.
+            templateSaveDefinition = card
+                .definitionWithEffectiveValues(
+                    validTags: taskCategories)
         } label: {
             Label("テンプレートに保存", systemImage: "doc.on.doc")
         }
@@ -13441,6 +13541,7 @@ extension URL: @retroactive Identifiable { public var id: String { absoluteStrin
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("7.58", ["過去のタスク一覧と、タスクから新規作成・テンプレート保存できる入口を見直しました。"]),
         ("7.57", ["休みの日のカレンダー登録と、当日の区分変更時のタスク反映を直しました。"]),
         ("7.56", ["直近がないときのDynamic Island表示を直し、0件のときの表示を設定できるようにしました。"]),
         ("7.55", ["休みの日を選んだカレンダーへ登録できるようにしました。"]),

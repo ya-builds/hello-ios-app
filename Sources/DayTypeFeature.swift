@@ -291,6 +291,35 @@ struct DayPeriodManagementView: View {
         syncCalendar(oldPeriod: oldPeriod, newPeriod: saved)
     }
 
+    /// Short reflection explanation: only the non-zero
+    /// counts get a sentence, the record/photo/points note
+    /// only when something is deleted, and the 反映しない
+    /// note only when something would be created.
+    private func reflectionMessage(
+        _ plan: DayPeriodTaskReflectionPlan
+    ) -> String {
+        var sentences: [String] = []
+        if plan.createCount > 0 {
+            sentences.append(
+                "新しく対象になる今日のタスクを\(plan.createCount)件作成します。")
+        }
+        if plan.deleteCount > 0 {
+            sentences.append(
+                "不要になった未着手タスクを\(plan.deleteCount)件削除します。")
+        }
+        if plan.keepCount > 0 {
+            sentences.append(
+                "開始済み・編集済み・完了済みのタスク\(plan.keepCount)件は残します。")
+        }
+        if plan.deleteCount > 0 {
+            sentences.append("記録・写真・ポイントは消えません。")
+        }
+        if plan.createCount > 0 {
+            sentences.append("反映しない場合、その日分は作りません。")
+        }
+        return sentences.joined()
+    }
+
     var body: some View {
         NavigationStack {
             ScrollView {
@@ -498,12 +527,11 @@ struct DayPeriodManagementView: View {
             } message: {
                 Text(calendarFailure ?? "")
             }
-            .confirmationDialog(
+            .alert(
                 "今日の区分が変わりました",
                 isPresented: Binding(
                     get: { pendingReflection != nil },
-                    set: { if !$0 { pendingReflection = nil } }),
-                titleVisibility: .visible) {
+                    set: { if !$0 { pendingReflection = nil } })) {
                 Button("タスクへ反映する") {
                     if let plan = pendingReflection {
                         pendingReflection = nil
@@ -515,12 +543,11 @@ struct DayPeriodManagementView: View {
                 }
             } message: {
                 if let plan = pendingReflection {
-                    Text("新しく対象になる今日のタスクを\(plan.createCount)件作成し、不要になった未着手タスクを\(plan.deleteCount)件削除します。開始済み・編集済み・完了済みのタスク\(plan.keepCount)件は残します。記録、写真、ポイントは削除しません。反映しない場合、その日分のタスクは作りません。")
+                    Text(reflectionMessage(plan))
                 }
             }
-            .confirmationDialog("この期間を削除しますか？",
-                                isPresented: $showingDeleteConfirm,
-                                titleVisibility: .visible) {
+            .alert("この期間を削除しますか？",
+                   isPresented: $showingDeleteConfirm) {
                 Button("削除", role: .destructive) {
                     if let period = periods.first(
                         where: { $0.id == editingID }) {

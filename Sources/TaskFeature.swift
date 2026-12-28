@@ -1517,16 +1517,6 @@ struct TaskCardData: Identifiable, Equatable {
     var isSkipped: Bool { occurrence.status == .skipped }
     var isExpired: Bool { occurrence.status == .expired }
 
-    /// Whether 「繰り返し設定を編集」 can be offered for this
-    /// card: only a pending occurrence following the latest
-    /// repeat definition. A finished occurrence is edited
-    /// through its overrides only, and a deleted definition
-    /// has no repeat left to edit.
-    var canEditRepeatDefinition: Bool {
-        isPending && !usesFrozenDefinition
-            && definition.repeatKind != .once
-    }
-
     /// Definition values with this occurrence's overrides applied.
     var effective: EffectiveTaskValues {
         EffectiveTaskValues(definition: definition, occurrence: occurrence)
@@ -1535,6 +1525,112 @@ struct TaskCardData: Identifiable, Equatable {
     /// The memo this occurrence shows (override memo, or the
     /// definition memo plus this occurrence's extra memo).
     var displayMemo: String { effective.memo }
+
+    /// A copy of this card's definition carrying the values
+    /// this occurrence actually shows: name, tag, memo (the
+    /// extra memo included), start time, deadline, estimate,
+    /// shortcut and photo. The repeat settings stay exactly
+    /// as the definition has them. A tag that is not in
+    /// `validTags` (a deleted tag, for example) is dropped
+    /// instead of being revived. Used to save a template
+    /// from a card and as the basis of a new-task draft.
+    func definitionWithEffectiveValues(
+        validTags: [String]
+    ) -> TaskDefinition {
+        let values = effective
+        var copy = definition
+        copy.text = values.text
+        copy.tag = validTags.contains(values.tag) ? values.tag : ""
+        copy.memo = values.memo
+        copy.hasStartTime = values.hasStartTime
+        copy.hour = values.hour
+        copy.minute = values.minute
+        copy.deadlineKindRaw = values.deadlineKind == .none
+            ? nil : values.deadlineKind.rawValue
+        copy.deadlineHour = values.deadlineHour
+        copy.deadlineMinute = values.deadlineMinute
+        copy.autoExpire = values.autoExpires
+        copy.estimateMinutes = values.estimateMinutes
+        copy.shortcutName = values.shortcutName
+        copy.photoFileName = values.photoFileName
+        return copy
+    }
+
+    /// A brand-new task definition drafted from this card:
+    /// the effective values and the repeat settings, but a
+    /// fresh ID, starting on the logical today with no end
+    /// day, and none of the old task's history (previous
+    /// actual time, skipped days, pause origin, deletion).
+    /// A repeating draft starts enabled; a one-off draft
+    /// keeps the one-off switch off, like a new task.
+    func draftDefinition(validTags: [String]) -> TaskDefinition {
+        var draft = definitionWithEffectiveValues(
+            validTags: validTags)
+        draft.id = UUID()
+        draft.startDay = Calendar.current.startOfDay(
+            for: DayBoundary.current.logicalDate(for: Date()))
+        draft.endDay = nil
+        draft.isEnabled = draft.repeatKind != .once
+        draft.createdAt = Date()
+        draft.lastActualSeconds = nil
+        draft.skippedScheduledDays = nil
+        draft.originDefinitionID = nil
+        draft.deletedAt = nil
+        return draft
+    }
+
+    /// Estimate against actual, like "30→45分 (+15)".
+    /// Exact minutes stay short; a remainder or a sub-minute
+    /// actual keeps its seconds, like
+    /// "30→45分30秒 (+15分30秒)" or "30→45秒 (-29分15秒)".
+    /// Nil without a positive estimate or an actual time.
+    var estimateActualText: String? {
+        guard let estimate = effective.estimateMinutes,
+              estimate > 0,
+              let actualSeconds = occurrence.actualSeconds
+        else { return nil }
+        let actual = max(0, actualSeconds)
+        let difference = actual - estimate * 60
+        func durationText(_ seconds: Int) -> String {
+            if seconds < 60 { return "\(seconds)秒" }
+            if seconds % 60 == 0 { return "\(seconds / 60)分" }
+            return "\(seconds / 60)分\(seconds % 60)秒"
+        }
+        let differenceText: String
+        if difference % 60 == 0 {
+            // Whole minutes read as a plain signed number.
+            differenceText = difference >= 0
+                ? "+\(difference / 60)" : "\(difference / 60)"
+        } else if difference > 0 {
+            differenceText = "+\(durationText(difference))"
+        } else {
+            differenceText = "-\(durationText(-difference))"
+        }
+        return "\(estimate)→\(durationText(actual)) (\(differenceText))"
+    }
+
+    /// Whether this card passes a 目安超過 (estimate overrun)
+    /// filter. A nil threshold passes everything. Otherwise
+    /// only a normally completed occurrence with a positive
+    /// estimate and an actual time can pass: a threshold of
+    /// zero means "over the estimate at all", and any other
+    /// threshold (negative included) means the overrun is
+    /// at least that many seconds.
+    func matchesEstimateOverrun(
+        thresholdSeconds: Int?
+    ) -> Bool {
+        guard let thresholdSeconds else { return true }
+        guard isCompleted,
+              occurrence.pausedCompletion != true,
+              let estimate = effective.estimateMinutes,
+              estimate > 0,
+              let actualSeconds = occurrence.actualSeconds
+        else { return false }
+        if thresholdSeconds == 0 {
+            return actualSeconds > estimate * 60
+        }
+        return actualSeconds - estimate * 60 >= thresholdSeconds
+    }
 }
 
 /// A reusable set of task settings the user saved from an existing
@@ -5661,6 +5757,88 @@ struct RepeatScheduleEditorView: View {
     }
 }
 
+// MARK: - Shared template saving / create menu
+
+/// The one 「テンプレートに保存」 alert, shared by every
+/// surface that offers it (the definition list, the
+/// occurrence detail, ...). Setting `definition` presents
+/// the alert with the name starting from the definition's
+/// text; 保存 hands the entered name and the definition to
+/// `onSave`, and either button clears `definition`.
+private struct TaskTemplateSaveAlertModifier: ViewModifier {
+    @Binding var definition: TaskDefinition?
+    let onSave: ((String, TaskDefinition) -> Void)?
+
+    @State private var name = ""
+
+    func body(content: Content) -> some View {
+        content
+            .alert("テンプレートに保存", isPresented: Binding(
+                get: { definition != nil },
+                set: { if !$0 { definition = nil } }
+            )) {
+                TextField("テンプレート名", text: $name)
+                Button("キャンセル", role: .cancel) {
+                    definition = nil
+                }
+                Button("保存") {
+                    if let definition {
+                        onSave?(name, definition)
+                    }
+                    definition = nil
+                }
+            } message: {
+                Text("タグ・繰り返し・開始時刻・目安時間・メモ・写真を保存します。")
+            }
+            .onChange(of: definition, initial: true) { _, newValue in
+                if let newValue {
+                    name = newValue.text
+                }
+            }
+    }
+}
+
+extension View {
+    /// Presents the shared 「テンプレートに保存」 alert
+    /// whenever `definition` is set. See
+    /// `TaskTemplateSaveAlertModifier`.
+    func taskTemplateSaveAlert(
+        definition: Binding<TaskDefinition?>,
+        onSave: ((String, TaskDefinition) -> Void)?
+    ) -> some View {
+        modifier(TaskTemplateSaveAlertModifier(
+            definition: definition, onSave: onSave))
+    }
+}
+
+/// The long-press 「新規タスクを作成」 / 「テンプレートに保存」
+/// buttons, shared by the past and future rows (and the
+/// template button of a definition row). Each button is
+/// shown only when its route exists, so a surface with
+/// only one of the two still offers that one.
+@ViewBuilder
+func taskCreateAndTemplateMenuButtons(
+    showCreate: Bool,
+    showTemplate: Bool,
+    onCreateNewTask: @escaping () -> Void,
+    onSaveTemplate: @escaping () -> Void
+) -> some View {
+    if showCreate {
+        Button {
+            onCreateNewTask()
+        } label: {
+            Label("新規タスクを作成", systemImage: "plus.circle")
+        }
+    }
+    if showTemplate {
+        Button {
+            onSaveTemplate()
+        } label: {
+            Label("テンプレートに保存", systemImage: "doc.on.doc")
+        }
+    }
+}
+
 // MARK: - Definition edit view
 
 /// 「よく使う組み合わせ」: a named combination of the three
@@ -5722,6 +5900,18 @@ struct TaskDefinitionEditView: View {
     /// True when this screen is the confirmation screen for a task
     /// added from a link or Shortcut: same fields, add title.
     private let isConfirmation: Bool
+    /// Shown at the top when opened from a completed task:
+    /// the editor shows the latest repeat settings, and
+    /// saving does not rewrite the completed occurrence.
+    private let notice: String?
+    /// True when `definition` is a new-task draft (see
+    /// `TaskCardData.draftDefinition`): the screen is the
+    /// add-task screen seeded from an existing card, so it
+    /// shows no template list, no delete button and no
+    /// 「タスクを作成」, copies the photo to a new file on
+    /// save, and shows no previous actual time. Saving
+    /// keeps the draft's fresh ID.
+    private let isNewDraft: Bool
 
     private static let newTagValue = "\u{0}new-tag"
 
@@ -5773,10 +5963,14 @@ struct TaskDefinitionEditView: View {
          onUpsertTemplate: ((TaskTemplate) -> Void)? = nil,
          onDeleteTemplate: ((UUID) -> Void)? = nil,
          onSave: @escaping (TaskDefinition) -> Void,
+         notice: String? = nil,
          onDelete: (() -> Void)? = nil,
          isConfirmation: Bool = false,
-         onCreateTask: ((TaskDefinition) -> Void)? = nil) {
+         onCreateTask: ((TaskDefinition) -> Void)? = nil,
+         isNewDraft: Bool = false) {
         self.isConfirmation = isConfirmation
+        self.notice = notice
+        self.isNewDraft = isNewDraft
         self.editingTemplate = editingTemplate
         self.onUpsertTemplate = onUpsertTemplate
         self.onDeleteTemplate = onDeleteTemplate
@@ -5879,12 +6073,16 @@ struct TaskDefinitionEditView: View {
         _photoData = State(initialValue: TaskPhotoStore.loadData(
             fileName: definition?.photoFileName
         ))
+        // A draft's photo is copied on save, so the new task
+        // never shares the source card's photo file.
+        _photoChanged = State(initialValue: isNewDraft)
         _templates = State(initialValue: templates)
         _templateName = State(initialValue: editingTemplate?.name ?? "")
     }
 
     private var definitionEditorTitle: String {
         if editingTemplate != nil { return "テンプレートを編集" }
+        if isNewDraft { return "新しいタスク" }
         if isConfirmation { return "タスクを追加" }
         guard definition != nil else { return "新しいタスク" }
         return repeatKind == .once
@@ -5972,11 +6170,18 @@ struct TaskDefinitionEditView: View {
     var body: some View {
         NavigationStack {
             Form {
+                if let notice {
+                    Section {
+                        Text(notice)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
                 if editingTemplate != nil {
                     Section("テンプレート名") {
                         TextField("テンプレート名", text: $templateName)
                     }
-                } else if definition == nil {
+                } else if definition == nil, !isNewDraft {
                     templateSection
                 }
                 Section {
@@ -6106,7 +6311,8 @@ struct TaskDefinitionEditView: View {
                             Text("分").foregroundStyle(.secondary)
                         }
                     }
-                    if let lastActual = definition?.lastActualSeconds {
+                    if !isNewDraft,
+                       let lastActual = definition?.lastActualSeconds {
                         LabeledContent("前回の実際時間", value: actualDurationText(lastActual))
                     }
                     RepeatScheduleEditorView(
@@ -6141,6 +6347,7 @@ struct TaskDefinitionEditView: View {
                     }
                 }
                 if editingTemplate == nil, definition != nil,
+                   !isNewDraft,
                    repeatKind != .once, let onCreateTask {
                     Section {
                         Button {
@@ -6167,7 +6374,7 @@ struct TaskDefinitionEditView: View {
                         Text("日付を選んで、この繰り返しのタスクを1回分作ります。")
                     }
                 }
-                if definition != nil, onDelete != nil {
+                if definition != nil, onDelete != nil, !isNewDraft {
                     Section {
                         Button(editingTemplate == nil
                                    ? "このタスクを削除" : "このテンプレートを削除",
@@ -6429,10 +6636,15 @@ struct TaskDefinitionEditView: View {
             estimateMinutes: hasEstimate
                 ? Int(estimateText.trimmingCharacters(in: .whitespacesAndNewlines))
                 : nil,
-            lastActualSeconds: definition?.lastActualSeconds,
+            // A draft keeps its fresh ID (above) and none of
+            // the source task's history.
+            lastActualSeconds: isNewDraft
+                ? nil : definition?.lastActualSeconds,
             skipNextIfPendingExists: skipNextIfPendingExists,
-            originDefinitionID: definition?.originDefinitionID,
-            skippedScheduledDays: definition?.skippedScheduledDays,
+            originDefinitionID: isNewDraft
+                ? nil : definition?.originDefinitionID,
+            skippedScheduledDays: isNewDraft
+                ? nil : definition?.skippedScheduledDays,
             photoFileName: photoFileName,
             hasStartTime: hasStartTime,
             deadlineKind: deadlineKind,
@@ -6547,6 +6759,11 @@ struct TaskOccurrenceEditView: View {
     var onPause: (() -> Void)? = nil
     var onPostpone: (() -> Void)? = nil
     let onEditDefinition: () -> Void
+    /// Whether 「繰り返し設定を編集」 is offered. Decided by
+    /// the caller from the latest definition, so a completed
+    /// occurrence can open it while a deleted definition or
+    /// a one-off task cannot.
+    var canEditDefinition: Bool = false
     /// Existing task tags offered in the tag picker.
     var taskTags: [String] = []
     /// (text, tag, hasStartTime, hour, minute, estimateMinutes,
@@ -6565,6 +6782,20 @@ struct TaskOccurrenceEditView: View {
     /// Previous/next sequence from the normal or future list.
     /// Nil for creation and other entrances.
     var navigationContext: TaskEditNavigationContext? = nil
+    /// 「新規タスクを作成」 from this occurrence. Shown only
+    /// in edit mode when set; unsaved changes are saved
+    /// first, and the caller opens the creation screen over
+    /// this detail instead of replacing it.
+    var onCreateNewTask: (() -> Void)? = nil
+    /// 「テンプレートに保存」 from this occurrence, with the
+    /// same save-first rule. The caller presents the shared
+    /// template alert over this detail.
+    var onSaveTemplate: (() -> Void)? = nil
+    /// True when the caller presents the repeat editor as a
+    /// sheet over this detail: 「繰り返し設定を編集」 then
+    /// keeps this detail open instead of dismissing it and
+    /// handing over to the caller.
+    var opensDefinitionEditorInPlace: Bool = false
 
     @State private var text: String
     @State private var selectedTag: String
@@ -6609,6 +6840,7 @@ struct TaskOccurrenceEditView: View {
          onPause: (() -> Void)? = nil,
          onPostpone: (() -> Void)? = nil,
          onEditDefinition: @escaping () -> Void,
+         canEditDefinition: Bool = false,
          taskTags: [String] = [],
          onSaveEdit: ((String, String, Bool, Int, Int, Int?,
                        TaskDeadlineKind, Int?, Int?, Bool, String,
@@ -6618,7 +6850,10 @@ struct TaskOccurrenceEditView: View {
          onDeleteOccurrence: (() -> Void)? = nil,
          mode: Mode = .editOccurrence,
          initialDay: Date? = nil,
-         navigationContext: TaskEditNavigationContext? = nil) {
+         navigationContext: TaskEditNavigationContext? = nil,
+         onCreateNewTask: (() -> Void)? = nil,
+         onSaveTemplate: (() -> Void)? = nil,
+         opensDefinitionEditorInPlace: Bool = false) {
         self.mode = mode
         self.card = card
         self.onSaveMemo = onSaveMemo
@@ -6626,12 +6861,17 @@ struct TaskOccurrenceEditView: View {
         self.onPause = onPause
         self.onPostpone = onPostpone
         self.onEditDefinition = onEditDefinition
+        self.canEditDefinition = canEditDefinition
         self.taskTags = taskTags
         self.onSaveEdit = onSaveEdit
         self.onResetOverrides = onResetOverrides
         self.onReopen = onReopen
         self.onDeleteOccurrence = onDeleteOccurrence
         self.navigationContext = navigationContext
+        self.onCreateNewTask = onCreateNewTask
+        self.onSaveTemplate = onSaveTemplate
+        self.opensDefinitionEditorInPlace =
+            opensDefinitionEditorInPlace
         // Every field starts from this occurrence's effective
         // values, so an already-overridden occurrence reopens
         // showing its own values.
@@ -6857,9 +7097,9 @@ struct TaskOccurrenceEditView: View {
             VStack(spacing: 0) {
                 navigationStrip
                 Form {
-                if card.definition.photoFileName != nil {
+                if card.effective.photoFileName != nil {
                     Section {
-                        TaskPhotoView(fileName: card.definition.photoFileName,
+                        TaskPhotoView(fileName: card.effective.photoFileName,
                                       width: nil, height: 220, cornerRadius: 16)
                             .listRowInsets(EdgeInsets())
                     }
@@ -6988,24 +7228,30 @@ struct TaskOccurrenceEditView: View {
                         }
                     }
                 }
-                // Repeat settings can only be edited from a
-                // pending occurrence following the latest
-                // definition. A finished occurrence, or one
-                // left behind by a deleted definition, is
-                // edited through its overrides only; resetting
-                // those overrides is still offered.
+                // Repeat settings are edited through the
+                // latest definition when the caller offers it
+                // (pending or completed occurrence, definition
+                // still present and repeating). Resetting this
+                // occurrence's overrides is offered separately.
                 if mode == .editOccurrence,
-                   card.canEditRepeatDefinition
+                   canEditDefinition
                        || card.occurrence.hasOverrides {
                     Section {
-                    if card.canEditRepeatDefinition {
+                    if canEditDefinition {
                     Button {
                         saveAll()
-                        dismiss()
-                        // Let this sheet close before the caller presents the
-                        // definition editor.
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+                        if opensDefinitionEditorInPlace {
+                            // The caller sheets the repeat
+                            // editor over this detail, which
+                            // stays open underneath.
                             onEditDefinition()
+                        } else {
+                            dismiss()
+                            // Let this sheet close before the caller presents the
+                            // definition editor.
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+                                onEditDefinition()
+                            }
                         }
                     } label: {
                         Label("繰り返し設定を編集", systemImage: "repeat")
@@ -7022,6 +7268,36 @@ struct TaskOccurrenceEditView: View {
                         }
                     }
                     }
+                }
+                // Making a new task from this one, or saving
+                // it as a template, without leaving the
+                // detail. Unsaved changes are saved first so
+                // the new task / template carries the values
+                // on screen; the caller then presents over
+                // this detail.
+                if mode == .editOccurrence,
+                   onCreateNewTask != nil || onSaveTemplate != nil {
+                    Section {
+                        if let onCreateNewTask {
+                            Button {
+                                if hasUnsavedChanges { saveAll() }
+                                onCreateNewTask()
+                            } label: {
+                                Label("新規タスクを作成",
+                                      systemImage: "plus.circle")
+                            }
+                        }
+                        if let onSaveTemplate {
+                            Button {
+                                if hasUnsavedChanges { saveAll() }
+                                onSaveTemplate()
+                            } label: {
+                                Label("テンプレートに保存",
+                                      systemImage: "doc.on.doc")
+                            }
+                        }
+                    }
+                    .disabled(validationMessage != nil)
                 }
                 }
                 .disabled(mode == .preview)
@@ -7115,14 +7391,55 @@ struct TaskOccurrenceNavigationView: View {
     var onPause: ((TaskCardData) -> Void)? = nil
     var onPostpone: ((TaskCardData) -> Void)? = nil
     let onEditDefinition: (TaskCardData) -> Void
+    var canEditDefinition: (TaskCardData) -> Bool = { _ in false }
     var onSaveEdit: ((TaskCardData, String, String, Bool, Int, Int,
                       Int?, TaskDeadlineKind, Int?, Int?, Bool,
                       String, String, Date) -> TaskCardData?)? = nil
     var onResetOverrides: ((TaskCardData) -> Void)? = nil
     var onReopen: ((TaskCardData) -> Void)? = nil
     var onDeleteOccurrence: ((TaskCardData) -> Void)? = nil
+    /// The latest repeat definition behind a card, when it
+    /// can still be edited (never the card's frozen copy).
+    /// Together with `definitionEditor`, this keeps the
+    /// detail open and sheets the repeat editor over it;
+    /// without them, `onEditDefinition` keeps its old
+    /// close-and-hand-over behaviour.
+    var editableDefinition: (TaskCardData) -> TaskDefinition? = { _ in nil }
+    /// Builds the repeat editor for a definition, with the
+    /// notice to show and the callback its 「タスクを作成」
+    /// hands the saved definition to.
+    var definitionEditor:
+        ((TaskDefinition, String?,
+          @escaping (TaskDefinition) -> Void) -> AnyView)? = nil
+    /// Builds the 「新規タスクを作成」 screen for a card,
+    /// sheeted over the detail.
+    var newTaskCreator: ((TaskCardData) -> AnyView)? = nil
+    /// Saves a template from the detail, through the shared
+    /// alert with the card's effective values.
+    var onSaveTemplate: ((String, TaskDefinition) -> Void)? = nil
+    /// Creates one occurrence by hand from the repeat
+    /// editor's 「タスクを作成」, and returns the message
+    /// saying which list it went into.
+    var onCreateOccurrence:
+        ((TaskDefinition, TaskOccurrenceEditValues) -> String?)? = nil
 
     @State private var index: Int
+    /// Repeat editor sheeted over the detail.
+    @State private var definitionEditRequest:
+        DefinitionEditRequest?
+    /// Manual creation sheeted over the detail, from the
+    /// repeat editor's 「タスクを作成」.
+    @State private var creatingDefinition: TaskDefinition?
+    /// New-task creation sheeted over the detail.
+    @State private var newTaskCard: TaskCardData?
+    @State private var templateSaveDefinition: TaskDefinition?
+    @State private var message: String?
+
+    private struct DefinitionEditRequest: Identifiable {
+        let id = UUID()
+        let definition: TaskDefinition
+        let notice: String?
+    }
 
     init(items: [TaskEditNavigationItem],
          initialIndex: Int,
@@ -7132,12 +7449,23 @@ struct TaskOccurrenceNavigationView: View {
          onPause: ((TaskCardData) -> Void)? = nil,
          onPostpone: ((TaskCardData) -> Void)? = nil,
          onEditDefinition: @escaping (TaskCardData) -> Void,
+         canEditDefinition: @escaping (TaskCardData) -> Bool = { _ in false },
          onSaveEdit: ((TaskCardData, String, String, Bool, Int, Int,
                        Int?, TaskDeadlineKind, Int?, Int?, Bool,
                        String, String, Date) -> TaskCardData?)? = nil,
          onResetOverrides: ((TaskCardData) -> Void)? = nil,
          onReopen: ((TaskCardData) -> Void)? = nil,
-         onDeleteOccurrence: ((TaskCardData) -> Void)? = nil) {
+         onDeleteOccurrence: ((TaskCardData) -> Void)? = nil,
+         editableDefinition: @escaping (TaskCardData)
+            -> TaskDefinition? = { _ in nil },
+         definitionEditor: ((TaskDefinition, String?,
+                             @escaping (TaskDefinition) -> Void)
+                            -> AnyView)? = nil,
+         newTaskCreator: ((TaskCardData) -> AnyView)? = nil,
+         onSaveTemplate: ((String, TaskDefinition) -> Void)? = nil,
+         onCreateOccurrence: ((TaskDefinition,
+                               TaskOccurrenceEditValues)
+                              -> String?)? = nil) {
         _items = State(initialValue: items)
         self.navigationEnabled = navigationEnabled
         self.taskTags = taskTags
@@ -7145,10 +7473,16 @@ struct TaskOccurrenceNavigationView: View {
         self.onPause = onPause
         self.onPostpone = onPostpone
         self.onEditDefinition = onEditDefinition
+        self.canEditDefinition = canEditDefinition
         self.onSaveEdit = onSaveEdit
         self.onResetOverrides = onResetOverrides
         self.onReopen = onReopen
         self.onDeleteOccurrence = onDeleteOccurrence
+        self.editableDefinition = editableDefinition
+        self.definitionEditor = definitionEditor
+        self.newTaskCreator = newTaskCreator
+        self.onSaveTemplate = onSaveTemplate
+        self.onCreateOccurrence = onCreateOccurrence
         _index = State(initialValue: min(
             max(initialIndex, 0), max(items.count - 1, 0)))
     }
@@ -7163,11 +7497,77 @@ struct TaskOccurrenceNavigationView: View {
         }
     }
 
-    var body: some View {
-        if items.indices.contains(index) {
-            editor(for: items[index])
-                .id(items[index].id)
+    /// The card as last saved in this sequence. The detail
+    /// saves unsaved changes before 「新規タスクを作成」 /
+    /// 「テンプレートに保存」, and that save replaces the
+    /// item here, so reading the card back from `items`
+    /// carries the values just saved instead of the
+    /// opening snapshot.
+    private func currentCard(id: UUID) -> TaskCardData? {
+        for item in items {
+            if case .card(let card) = item, card.id == id {
+                return card
+            }
         }
+        return nil
+    }
+
+    var body: some View {
+        Group {
+            if items.indices.contains(index) {
+                editor(for: items[index])
+                    .id(items[index].id)
+            }
+        }
+        // Sheets over the detail: the detail itself is never
+        // closed for the repeat editor, manual creation, a
+        // new task, or template saving.
+        .sheet(item: $definitionEditRequest) { request in
+            if let definitionEditor {
+                definitionEditor(
+                    request.definition, request.notice
+                ) { saved in
+                    creatingDefinition = saved
+                }
+            }
+        }
+        .sheet(item: $creatingDefinition) { definition in
+            TaskManualCreationView(
+                definition: definition,
+                taskTags: taskTags,
+                onCreate: { values in
+                    let result = onCreateOccurrence?(
+                        definition, values)
+                    message = result
+                    return result
+                })
+        }
+        .sheet(item: $newTaskCard) { card in
+            if let newTaskCreator {
+                newTaskCreator(card)
+            }
+        }
+        .taskTemplateSaveAlert(
+            definition: $templateSaveDefinition,
+            onSave: onSaveTemplate)
+        .alert("毎日ちょっとずつ", isPresented: Binding(
+            get: { message != nil },
+            set: { if !$0 { message = nil } }
+        )) {
+            Button("OK", role: .cancel) { message = nil }
+        } message: {
+            Text(message ?? "")
+        }
+    }
+
+    /// The definition to edit in a sheet over the detail,
+    /// when both the editor builder and an editable latest
+    /// definition exist. Nil keeps the old hand-over.
+    private func innerEditableDefinition(
+        for card: TaskCardData
+    ) -> TaskDefinition? {
+        guard definitionEditor != nil else { return nil }
+        return editableDefinition(card)
     }
 
     @ViewBuilder
@@ -7181,7 +7581,25 @@ struct TaskOccurrenceNavigationView: View {
                 onPostpone: onPostpone.map { postpone in
                     { postpone(card) }
                 },
-                onEditDefinition: { onEditDefinition(card) },
+                onEditDefinition: {
+                    if let latest = innerEditableDefinition(
+                        for: card) {
+                        // The editor shows the latest repeat
+                        // settings over this detail; saving
+                        // does not rewrite a completed
+                        // occurrence.
+                        definitionEditRequest =
+                            DefinitionEditRequest(
+                                definition: latest,
+                                notice: card.isCompleted
+                                    ? "今の繰り返し設定を表示しています。完了したタスクには反映されません。"
+                                    : nil)
+                    } else {
+                        onEditDefinition(card)
+                    }
+                },
+                canEditDefinition: canEditDefinition(card)
+                    || innerEditableDefinition(for: card) != nil,
                 taskTags: taskTags,
                 onSaveEdit: { text, tag, hasStartTime, hour, minute,
                               estimateMinutes, deadlineKind,
@@ -7212,7 +7630,21 @@ struct TaskOccurrenceNavigationView: View {
                 onDeleteOccurrence: onDeleteOccurrence.map {
                     delete in { delete(card) }
                 },
-                navigationContext: navigationContext)
+                navigationContext: navigationContext,
+                onCreateNewTask: newTaskCreator == nil ? nil : {
+                    // The detail saved any unsaved changes
+                    // before calling this, so the item here
+                    // already carries them.
+                    newTaskCard = currentCard(id: card.id) ?? card
+                },
+                onSaveTemplate: onSaveTemplate == nil ? nil : {
+                    let current = currentCard(id: card.id) ?? card
+                    templateSaveDefinition = current
+                        .definitionWithEffectiveValues(
+                            validTags: taskTags)
+                },
+                opensDefinitionEditorInPlace:
+                    innerEditableDefinition(for: card) != nil)
         case .preview(let entry):
             // Display-only synthetic card. It is never saved,
             // so moving through previews creates no task.
@@ -7242,6 +7674,15 @@ struct TaskOccurrenceNavigationView: View {
 struct TaskManualCreationView: View {
     let definition: TaskDefinition
     var taskTags: [String] = []
+    /// The card this creation was started from, when it was
+    /// started from an existing occurrence (「新規タスクを
+    /// 作成」 on a repeating task). The fields then start
+    /// from that card's effective values — extra memo and
+    /// photo included, a deleted tag dropped — while the
+    /// created occurrence still belongs to `definition`
+    /// (the latest repeat) and the date starts at the
+    /// logical today.
+    var sourceCard: TaskCardData? = nil
     /// Creates the occurrence and returns the message saying
     /// which list it went into.
     let onCreate: (TaskOccurrenceEditValues) -> String?
@@ -7250,23 +7691,60 @@ struct TaskManualCreationView: View {
         DayBoundary.current.logicalDate(for: Date())
     }
 
+    /// The values the fields start from: the source card's
+    /// effective values, or the repeat's own.
+    private var initialValues: EffectiveTaskValues {
+        sourceCard?.effective
+            ?? EffectiveTaskValues(definition: definition)
+    }
+
     /// The creation screen's initial date: the actual
-    /// calendar date of today's logical day at the repeat's
+    /// calendar date of today's logical day at the initial
     /// start time, so creating without touching the date
     /// makes today's task even when the start time is before
     /// the day boundary.
     private var initialCalendarDay: Date {
         DayBoundary.current.calendarDay(
             logicalDay: today,
-            hasStartTime: definition.hasStartTimeValue,
-            hour: definition.hour, minute: definition.minute)
+            hasStartTime: initialValues.hasStartTime,
+            hour: initialValues.hour, minute: initialValues.minute)
     }
 
     private var placeholder: TaskOccurrence {
-        TaskOccurrence(
+        guard let sourceCard else {
+            return TaskOccurrence(
+                definitionID: definition.id,
+                scheduledDay: today,
+                isManuallyCreated: true)
+        }
+        // Seed every field through the placeholder's
+        // overrides, so the editor shows the source card's
+        // effective values (and its photo) while the repeat
+        // behind it stays the latest definition. A tag that
+        // no longer exists is dropped, not revived.
+        let values = sourceCard.effective
+        return TaskOccurrence(
             definitionID: definition.id,
             scheduledDay: today,
-            isManuallyCreated: true)
+            overrideText: values.text,
+            overrideTag: taskTags.contains(values.tag)
+                ? values.tag : "",
+            overrideHasStartTime: values.hasStartTime,
+            overrideHour: values.hour,
+            overrideMinute: values.minute,
+            overrideEstimateSet: true,
+            overrideEstimateMinutes: values.estimateMinutes,
+            overrideDeadlineSet: true,
+            overrideDeadlineKindRaw: values.deadlineKind == .none
+                ? nil : values.deadlineKind.rawValue,
+            overrideDeadlineHour: values.deadlineHour,
+            overrideDeadlineMinute: values.deadlineMinute,
+            overrideAutoExpire: values.autoExpires,
+            isManuallyCreated: true,
+            overrideMemo: values.memo,
+            overrideShortcutName: values.shortcutName ?? "",
+            overridePhotoSet: true,
+            overridePhotoFileName: values.photoFileName)
     }
 
     var body: some View {
@@ -7293,6 +7771,63 @@ struct TaskManualCreationView: View {
             },
             mode: .createFromRepeat,
             initialDay: initialCalendarDay)
+    }
+}
+
+/// 「新規タスクを作成」 from an existing card. When the
+/// latest definition behind the card still repeats, this is
+/// the manual creation screen for that repeat, starting
+/// from the card's effective values on the logical today.
+/// Otherwise (a one-off task, or no latest definition
+/// because it was deleted) it is the add-task screen
+/// seeded with a draft of the card, repeat settings kept,
+/// saved as a brand-new definition through
+/// `onSaveDefinition`.
+struct TaskCreateFromCardView: View {
+    let card: TaskCardData
+    let latestDefinition: TaskDefinition?
+    var taskTags: [String] = []
+    let onSaveDefinition: (TaskDefinition) -> Void
+    var onCreateOccurrence:
+        ((TaskDefinition, TaskOccurrenceEditValues) -> String?)? = nil
+
+    /// Drafted once, so re-rendering never changes the new
+    /// task's ID under the editor.
+    private let draft: TaskDefinition
+
+    init(card: TaskCardData,
+         latestDefinition: TaskDefinition?,
+         taskTags: [String] = [],
+         onSaveDefinition: @escaping (TaskDefinition) -> Void,
+         onCreateOccurrence: ((TaskDefinition,
+                               TaskOccurrenceEditValues)
+                              -> String?)? = nil) {
+        self.card = card
+        self.latestDefinition = latestDefinition
+        self.taskTags = taskTags
+        self.onSaveDefinition = onSaveDefinition
+        self.onCreateOccurrence = onCreateOccurrence
+        self.draft = card.draftDefinition(validTags: taskTags)
+    }
+
+    var body: some View {
+        if let latestDefinition,
+           latestDefinition.repeatKind != .once {
+            TaskManualCreationView(
+                definition: latestDefinition,
+                taskTags: taskTags,
+                sourceCard: card,
+                onCreate: { values in
+                    onCreateOccurrence?(latestDefinition, values)
+                })
+        } else {
+            TaskDefinitionEditView(
+                definition: draft,
+                taskTags: taskTags,
+                initialTag: draft.tag,
+                onSave: onSaveDefinition,
+                isNewDraft: true)
+        }
     }
 }
 
@@ -7374,12 +7909,31 @@ struct TaskDefinitionListView: View {
     /// Future list only: how many days of preview to show.
     var previewDays: Binding<Int> =
         .constant(FutureRepeatPreviewSettings.defaultDays)
+    /// Builds the occurrence detail for a past / future row.
+    /// When set, tapping or editing a row sheets the detail
+    /// over this list instead of closing the list and handing
+    /// over through `onEditOccurrence`.
+    var occurrenceEditor:
+        ((TaskCardData, [TaskEditNavigationItem]) -> AnyView)? = nil
+    /// Builds the 「新規タスクを作成」 screen for a past /
+    /// future row's long-press menu, sheeted over this list.
+    var newTaskCreator: ((TaskCardData) -> AnyView)? = nil
 
     @State private var editingDefinition: TaskDefinition?
     @State private var creatingDefinition: TaskDefinition?
     @State private var templateSaveDefinition: TaskDefinition?
-    @State private var templateSaveName = ""
     @State private var message: String?
+    /// Occurrence detail sheeted over this list.
+    @State private var occurrenceEditRequest:
+        OccurrenceEditRequest?
+    /// New-task creation sheeted over this list.
+    @State private var newTaskCard: TaskCardData?
+
+    private struct OccurrenceEditRequest: Identifiable {
+        let id = UUID()
+        let card: TaskCardData
+        let items: [TaskEditNavigationItem]
+    }
     /// Repeating list only; always starts off each time the
     /// list is opened, so period-ended repeats stay hidden
     /// until asked for.
@@ -7397,8 +7951,17 @@ struct TaskDefinitionListView: View {
         return Calendar.current.date(
             byAdding: .day, value: -7, to: today) ?? today
     }()
+    /// Past detail conditions. State only: none of these is
+    /// remembered for the next opening.
+    @State private var showsPastDetailConditions = false
     @State private var pastTagFilter: String? = nil
     @State private var pastNameQuery = ""
+    @State private var pastEstimateOverrunEnabled = false
+    /// +1 / -1 for the 目安超過 threshold.
+    @State private var pastEstimateOverrunSign = 1
+    @State private var pastEstimateOverrunHours = 0
+    @State private var pastEstimateOverrunMinutes = 0
+    @State private var pastEstimateOverrunSeconds = 0
 
     var body: some View {
         NavigationStack {
@@ -7520,23 +8083,19 @@ struct TaskDefinitionListView: View {
                         return result
                     })
             }
-            .alert("テンプレートに保存", isPresented: Binding(
-                get: { templateSaveDefinition != nil },
-                set: { if !$0 { templateSaveDefinition = nil } }
-            )) {
-                TextField("テンプレート名", text: $templateSaveName)
-                Button("キャンセル", role: .cancel) {
-                    templateSaveDefinition = nil
+            .sheet(item: $occurrenceEditRequest) { request in
+                if let occurrenceEditor {
+                    occurrenceEditor(request.card, request.items)
                 }
-                Button("保存") {
-                    if let definition = templateSaveDefinition {
-                        onSaveTemplate?(templateSaveName, definition)
-                    }
-                    templateSaveDefinition = nil
-                }
-            } message: {
-                Text("タグ・繰り返し・開始時刻・目安時間・メモ・写真を保存します。")
             }
+            .sheet(item: $newTaskCard) { card in
+                if let newTaskCreator {
+                    newTaskCreator(card)
+                }
+            }
+            .taskTemplateSaveAlert(
+                definition: $templateSaveDefinition,
+                onSave: onSaveTemplate)
             .alert("毎日ちょっとずつ", isPresented: Binding(
                 get: { message != nil },
                 set: { if !$0 { message = nil } }
@@ -7576,15 +8135,72 @@ struct TaskDefinitionListView: View {
         return options
     }
 
+    /// The 目安超過 threshold in seconds, or nil while the
+    /// condition is off (everything passes).
+    private var pastEstimateOverrunThreshold: Int? {
+        guard pastEstimateOverrunEnabled else { return nil }
+        return pastEstimateOverrunSign
+            * (pastEstimateOverrunHours * 3600
+               + pastEstimateOverrunMinutes * 60
+               + pastEstimateOverrunSeconds)
+    }
+
+    /// How many detail conditions are active: tag, name
+    /// search, and 目安超過. The period itself is not a
+    /// detail condition.
+    private var pastDetailConditionCount: Int {
+        var count = 0
+        if pastTagFilter != nil { count += 1 }
+        if !pastNameQuery.trimmingCharacters(
+            in: .whitespacesAndNewlines).isEmpty { count += 1 }
+        if pastEstimateOverrunEnabled { count += 1 }
+        return count
+    }
+
+    /// 「条件を消す」: tag, search and 目安超過 off, and the
+    /// period back to the seven days ending yesterday.
+    private func clearPastConditions() {
+        pastTagFilter = nil
+        pastNameQuery = ""
+        pastEstimateOverrunEnabled = false
+        pastEstimateOverrunSign = 1
+        pastEstimateOverrunHours = 0
+        pastEstimateOverrunMinutes = 0
+        pastEstimateOverrunSeconds = 0
+        let today = DayBoundary.current.logicalDate(for: Date())
+        pastRangeStart = Calendar.current.date(
+            byAdding: .day, value: -1, to: today) ?? today
+        pastRangeEnd = Calendar.current.date(
+            byAdding: .day, value: -7, to: today) ?? today
+    }
+
     private var filteredPastCards: [TaskCardData] {
         let query = pastNameQuery.trimmingCharacters(
             in: .whitespacesAndNewlines)
+        let threshold = pastEstimateOverrunThreshold
         return pastCardsInRange.filter { card in
             (pastTagFilter == nil
              || card.effective.tag == pastTagFilter)
             && (query.isEmpty
                 || card.effective.text
                     .localizedCaseInsensitiveContains(query))
+            && card.matchesEstimateOverrun(
+                thresholdSeconds: threshold)
+        }
+    }
+
+    /// Opens a past / future row's detail: sheeted over
+    /// this list when the caller builds it, otherwise the
+    /// old close-and-hand-over through `onEditOccurrence`.
+    private func openOccurrence(
+        _ card: TaskCardData,
+        items: [TaskEditNavigationItem]
+    ) {
+        if occurrenceEditor != nil {
+            occurrenceEditRequest = OccurrenceEditRequest(
+                card: card, items: items)
+        } else {
+            onEditOccurrence?(card, items)
         }
     }
 
@@ -7612,7 +8228,7 @@ struct TaskDefinitionListView: View {
 
     private var pastFilterSection: some View {
         Section {
-            HStack(spacing: 8) {
+            HStack(spacing: 4) {
                 DatePicker("", selection: $pastRangeStart,
                            displayedComponents: .date)
                     .labelsHidden()
@@ -7621,27 +8237,108 @@ struct TaskDefinitionListView: View {
                            displayedComponents: .date)
                     .labelsHidden()
                 Spacer(minLength: 0)
-            }
-            Picker("タグ", selection: $pastTagFilter) {
-                Text("すべて").tag(String?.none)
-                ForEach(pastTagOptions, id: \.self) { tag in
-                    Text(tag.isEmpty ? "タグなし" : tag)
-                        .tag(String?.some(tag))
-                }
-            }
-            HStack(spacing: 6) {
-                Image(systemName: "magnifyingglass")
-                    .foregroundStyle(.secondary)
-                TextField("名前で検索", text: $pastNameQuery)
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled()
-                if !pastNameQuery.isEmpty {
-                    Button { pastNameQuery = "" } label: {
-                        Image(systemName: "xmark.circle.fill")
-                            .foregroundStyle(.secondary)
+                Button {
+                    withAnimation {
+                        showsPastDetailConditions.toggle()
                     }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("検索を消す")
+                } label: {
+                    HStack(spacing: 2) {
+                        Text(pastDetailConditionCount > 0
+                             ? "詳細条件 \(pastDetailConditionCount)"
+                             : "詳細条件")
+                            .lineLimit(1)
+                        Image(systemName: showsPastDetailConditions
+                              ? "chevron.up" : "chevron.down")
+                            .font(.caption2.weight(.semibold))
+                    }
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
+                }
+                .buttonStyle(.borderless)
+                .accessibilityLabel(pastDetailConditionCount > 0
+                    ? "詳細条件、\(pastDetailConditionCount)件有効"
+                    : "詳細条件")
+            }
+            if showsPastDetailConditions {
+                Picker("タグ", selection: $pastTagFilter) {
+                    Text("すべて").tag(String?.none)
+                    ForEach(pastTagOptions, id: \.self) { tag in
+                        Text(tag.isEmpty ? "タグなし" : tag)
+                            .tag(String?.some(tag))
+                    }
+                }
+                HStack(spacing: 6) {
+                    Image(systemName: "magnifyingglass")
+                        .foregroundStyle(.secondary)
+                    TextField("名前で検索", text: $pastNameQuery)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                    if !pastNameQuery.isEmpty {
+                        Button { pastNameQuery = "" } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .foregroundStyle(.secondary)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("検索を消す")
+                    }
+                }
+                Toggle("目安超過で絞る",
+                       isOn: $pastEstimateOverrunEnabled)
+                if pastEstimateOverrunEnabled {
+                    // Sign and 時:分:秒 wheels, slid up and
+                    // down. +00:00:00 means over the estimate
+                    // at all; a negative value also keeps
+                    // tasks that finished a little early.
+                    HStack(spacing: 0) {
+                        Picker("符号",
+                               selection: $pastEstimateOverrunSign) {
+                            Text("+").tag(1)
+                            Text("-").tag(-1)
+                        }
+                        .pickerStyle(.wheel)
+                        .frame(width: 44, height: 96)
+                        .clipped()
+                        Picker("時",
+                               selection: $pastEstimateOverrunHours) {
+                            ForEach(0...24, id: \.self) { value in
+                                Text(String(format: "%02d", value))
+                                    .tag(value)
+                            }
+                        }
+                        .pickerStyle(.wheel)
+                        .frame(width: 52, height: 96)
+                        .clipped()
+                        Text(":").foregroundStyle(.secondary)
+                        Picker("分",
+                               selection: $pastEstimateOverrunMinutes) {
+                            ForEach(0...59, id: \.self) { value in
+                                Text(String(format: "%02d", value))
+                                    .tag(value)
+                            }
+                        }
+                        .pickerStyle(.wheel)
+                        .frame(width: 52, height: 96)
+                        .clipped()
+                        Text(":").foregroundStyle(.secondary)
+                        Picker("秒",
+                               selection: $pastEstimateOverrunSeconds) {
+                            ForEach(0...59, id: \.self) { value in
+                                Text(String(format: "%02d", value))
+                                    .tag(value)
+                            }
+                        }
+                        .pickerStyle(.wheel)
+                        .frame(width: 52, height: 96)
+                        .clipped()
+                        Spacer(minLength: 0)
+                    }
+                    .labelsHidden()
+                    Text("目安よりこの時間以上かかった完了タスクだけを表示します。+00:00:00は目安を超えたもの全部です。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Button("条件を消す", role: .destructive) {
+                    clearPastConditions()
                 }
             }
         }
@@ -7661,6 +8358,9 @@ struct TaskDefinitionListView: View {
                 .dateTime.hour(.twoDigits(amPM: .omitted))
                     .minute(.twoDigits)))
         }
+        if let estimateActual = card.estimateActualText {
+            parts.append(estimateActual)
+        }
         if !card.effective.tag.isEmpty {
             parts.append(card.effective.tag)
         }
@@ -7679,10 +8379,10 @@ struct TaskDefinitionListView: View {
 
     @ViewBuilder
     private func pastRow(_ card: TaskCardData) -> some View {
-        Button {
-            onEditOccurrence?(
+        let row = Button {
+            openOccurrence(
                 card,
-                filteredPastCards.map { .card($0) })
+                items: filteredPastCards.map { .card($0) })
         } label: {
             rowContent(text: card.effective.text,
                        subtitle: pastSubtitle(card),
@@ -7691,6 +8391,21 @@ struct TaskDefinitionListView: View {
         .buttonStyle(.plain)
         .listRowInsets(EdgeInsets(top: 4, leading: 16,
                                   bottom: 4, trailing: 16))
+        if newTaskCreator != nil || onSaveTemplate != nil {
+            row.contextMenu {
+                taskCreateAndTemplateMenuButtons(
+                    showCreate: newTaskCreator != nil,
+                    showTemplate: onSaveTemplate != nil,
+                    onCreateNewTask: { newTaskCard = card },
+                    onSaveTemplate: {
+                        templateSaveDefinition = card
+                            .definitionWithEffectiveValues(
+                                validTags: taskTags)
+                    })
+            }
+        } else {
+            row
+        }
     }
 
     /// Repeats whose period has ended (end day before the
@@ -7818,7 +8533,8 @@ struct TaskDefinitionListView: View {
         switch row {
         case .card(let card):
             Button {
-                onEditOccurrence?(card, futureRows.map(\.navigationItem))
+                openOccurrence(
+                    card, items: futureRows.map(\.navigationItem))
             } label: {
                 rowContent(text: card.effective.text,
                            subtitle: futureCardSubtitle(card),
@@ -7828,7 +8544,9 @@ struct TaskDefinitionListView: View {
             .contextMenu { futureCardMenu(card) }
             .swipeActions(edge: .trailing, allowsFullSwipe: true) {
                 Button {
-                    onEditOccurrence?(card, futureRows.map(\.navigationItem))
+                    openOccurrence(
+                        card,
+                        items: futureRows.map(\.navigationItem))
                 } label: {
                     Label("編集", systemImage: "pencil")
                 }
@@ -8058,7 +8776,10 @@ struct TaskDefinitionListView: View {
 
     @ViewBuilder
     private func futureCardMenu(_ card: TaskCardData) -> some View {
-        Button { onEditOccurrence?(card, futureRows.map(\.navigationItem)) } label: {
+        Button {
+            openOccurrence(
+                card, items: futureRows.map(\.navigationItem))
+        } label: {
             Label("編集", systemImage: "pencil")
         }
         if let shortcutName = card.effective.shortcutName {
@@ -8068,14 +8789,15 @@ struct TaskDefinitionListView: View {
                 Label("ショートカットを実行", systemImage: "bolt.circle")
             }
         }
-        if onSaveTemplate != nil {
-            Button {
-                templateSaveName = card.effective.text
-                templateSaveDefinition = card.definition
-            } label: {
-                Label("テンプレートに保存", systemImage: "doc.on.doc")
-            }
-        }
+        taskCreateAndTemplateMenuButtons(
+            showCreate: newTaskCreator != nil,
+            showTemplate: onSaveTemplate != nil,
+            onCreateNewTask: { newTaskCard = card },
+            onSaveTemplate: {
+                templateSaveDefinition = card
+                    .definitionWithEffectiveValues(
+                        validTags: taskTags)
+            })
         Button(role: .destructive) {
             onDeleteOccurrence?(card)
         } label: {
@@ -8120,14 +8842,13 @@ struct TaskDefinitionListView: View {
                 Label("ショートカットを実行", systemImage: "bolt.circle")
             }
         }
-        if onSaveTemplate != nil {
-            Button {
-                templateSaveName = definition.text
+        taskCreateAndTemplateMenuButtons(
+            showCreate: false,
+            showTemplate: onSaveTemplate != nil,
+            onCreateNewTask: {},
+            onSaveTemplate: {
                 templateSaveDefinition = definition
-            } label: {
-                Label("テンプレートに保存", systemImage: "doc.on.doc")
-            }
-        }
+            })
         Button(role: .destructive) {
             onDeleteDefinition(definition)
         } label: {
