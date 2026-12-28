@@ -287,6 +287,13 @@ struct LiveActivityPreviewRow: View {
             showsCharacter: showsCharacter,
             photo: photo,
             previewEntries: previewEntries)
+            // A new identity per preview state, so the
+            // list row height is re-measured when the
+            // sample switches (通常 / 超過 / 直近0 / 未完0)
+            // instead of keeping the previous height and
+            // clipping the content.
+            .id("\(kind)-\(surface)-\(overduePreview)"
+                + "-\(remainingPreviewMode)")
             .listRowInsets(EdgeInsets(top: 8, leading: 12,
                                       bottom: 8, trailing: 12))
     }
@@ -2295,6 +2302,14 @@ struct LiveActivityPreviewView: View {
 
     // MARK: Sample states
 
+    /// Same lock-display condition as the real activity,
+    /// shared by all three kinds so no preview can show
+    /// buttons the real one hides (or the reverse).
+    private var previewAppLockDisplayRaw: String {
+        AppLockStore.currentConfig()
+            .effectiveWidgetDisplay.rawValue
+    }
+
     private var pomodoroState: PomodoroLiveActivityAttributes.ContentState {
         let focus = max(1, settings.focusMinutes)
         return .init(
@@ -2312,11 +2327,7 @@ struct LiveActivityPreviewView: View {
             backgroundHex: theme.backgroundHex,
             photo: photo,
             dynamicIslandDisplayRaw: settings.pomodoroDynamicIslandDisplay.rawValue,
-            // Same lock-display condition as the real
-            // activity, so the preview cannot show buttons
-            // the real one hides (or the reverse).
-            appLockDisplayRaw: AppLockStore.currentConfig()
-                .effectiveWidgetDisplay.rawValue,
+            appLockDisplayRaw: previewAppLockDisplayRaw,
             lockCharacterSizeRaw:
                 settings.pomodoroLockCharacterSize.rawValue)
     }
@@ -2369,6 +2380,7 @@ struct LiveActivityPreviewView: View {
             showsTaskNames: settings.liveActivityShowsTaskNames,
             dynamicIslandNameCharacterLimit:
                 settings.startedEntryNameCharacterLimit,
+            appLockDisplayRaw: previewAppLockDisplayRaw,
             leadingItemsRaw: settings.startedLeadingItems.rawNames,
             rightDisplayRaw: settings.startedRightDisplay.rawValue,
             overdueColorRaw: settings.startedOverdueColor.rawValue,
@@ -2457,6 +2469,7 @@ struct LiveActivityPreviewView: View {
             showsTaskNames: settings.liveActivityShowsTaskNames,
             dynamicIslandNameCharacterLimit:
                 settings.remainingNameCharacterLimit,
+            appLockDisplayRaw: previewAppLockDisplayRaw,
             nearCount: zeroSample ? 0 : selection.nearCount,
             selectionModeRaw: remainingPreviewMode == .nearZero
                 ? RemainingTaskSelectionMode.near.rawValue
@@ -2502,13 +2515,27 @@ struct LiveActivityPreviewView: View {
     }
 
     /// Lock Screen card: the shared content on the activity tint.
+    /// Measured like the real Lock Screen: iOS caps a Lock
+    /// Screen Live Activity at about 160pt (the same cap
+    /// the remaining-rows height budget is derived from),
+    /// and the content keeps its ideal height inside that
+    /// cap instead of being centred in a shorter list row
+    /// and clipped at the top, which is what happened
+    /// when switching the remaining preview to 直近0 /
+    /// 未完0. The row identity below also changes with
+    /// the preview state, so the list re-measures the row
+    /// height on every switch.
     private func lockPreview<Content: View>(
         backgroundHex: [String],
         @ViewBuilder content: () -> Content
     ) -> some View {
         content()
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(maxWidth: .infinity, maxHeight: 160,
+                   alignment: .topLeading)
             .background(Color(hex: backgroundHex.last ?? "FFFFFF"))
             .clipShape(RoundedRectangle(cornerRadius: 24))
+            .clipped()
             .allowsHitTesting(false)
     }
 

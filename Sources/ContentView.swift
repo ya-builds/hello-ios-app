@@ -13893,6 +13893,7 @@ extension URL: @retroactive Identifiable { public var id: String { absoluteStrin
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("7.70", ["ポモドーロと開始中の残り時間・経過時間とボタンの表示、未完了表示の表示例とキャラクターの位置、ポモドーロ記録一覧とテンプレート欄を見直しました。"]),
         ("7.69", ["ポモドーロの残り時間とボタンの表示、未完了表示の右の数字と表示例、記録一覧の検索条件を見直し、操作が止まりにくくなるよう直しました。"]),
         ("7.68", ["Dynamic Islandとポモドーロの表示を見直しました。"]),
         ("7.67", ["ポモドーロの集中・休憩時間の記録と、通信中表示・Dynamic Island展開表示を見直しました。"]),

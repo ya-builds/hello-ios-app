@@ -541,12 +541,46 @@ struct PomodoroLiveActivityCharacter: View {
     }
 }
 
+/// A system-ticking time text (timer interval / timer
+/// style) laid over a hidden plain-text copy that alone
+/// decides the size.
+///
+/// The ticking text has no finite ideal size: measured
+/// without a proposed width it can come back non-finite,
+/// and a stack that also contains a finite hidden copy
+/// still reports the larger (non-finite) size, so the
+/// running timer was placed at width zero and its height
+/// pushed the buttons below it out of the Lock Screen
+/// cap, while the paused plain text showed. As an
+/// overlay the ticking text is proposed exactly the
+/// hidden copy's size and cannot change it, in width or
+/// height. The sizing text is the widest the ticking
+/// text will get (see the callers), so a digit boundary
+/// (9:59 to 10:00, or an elapsed time growing) cannot
+/// outgrow it; no fixed width is introduced.
+struct LiveActivityTimerText<Content: View>: View {
+    var sizingText: String
+    @ViewBuilder var content: () -> Content
+
+    var body: some View {
+        Text(sizingText)
+            .lineLimit(1)
+            .hidden()
+            .accessibilityHidden(true)
+            .overlay(alignment: .trailing) {
+                content()
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.7)
+            }
+    }
+}
+
 struct PomodoroLiveActivityTimer: View {
     var state: PomodoroLiveActivityAttributes.ContentState
     var isStale: Bool = false
 
     /// Remaining time as the timer-interval text shows
-    /// it, hours included, for the hidden width copy.
+    /// it, hours included, for the hidden sizing copy.
     private static func remainingText(seconds: Int) -> String {
         let value = max(0, seconds)
         if value >= 3600 {
@@ -562,26 +596,20 @@ struct PomodoroLiveActivityTimer: View {
         if effective.phase.isRunningPhase,
            !effective.isPaused, let endsAt = effective.endsAt,
            endsAt > Date() {
-            // A timer-interval text has no finite ideal
-            // width: measured without a proposed width it
-            // can come back non-finite and be placed at
-            // width zero (the running timer vanished on
-            // the Lock Screen and in the expanded island,
-            // while the paused plain text showed). The
-            // hidden copy of the same remaining time, in
-            // the same font, gives it the finite width of
-            // its own text; no fixed width is introduced.
-            ZStack(alignment: .trailing) {
-                Text(Self.remainingText(
-                    seconds: Int(
-                        endsAt.timeIntervalSinceNow.rounded())))
-                    .lineLimit(1)
-                    .hidden()
-                    .accessibilityHidden(true)
+            // Size to the whole phase (or the remaining
+            // time, if it is somehow longer): the remaining
+            // time only shrinks from there, so the width
+            // already fits every digit boundary below it
+            // and the row does not change width as it ticks.
+            LiveActivityTimerText(
+                sizingText: Self.remainingText(
+                    seconds: max(
+                        effective.phaseDurationSeconds,
+                        Int(endsAt.timeIntervalSinceNow
+                            .rounded(.up))))
+            ) {
                 Text(timerInterval: Date()...endsAt,
                      countsDown: true)
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.7)
             }
         } else if let paused = effective.pausedRemainingSeconds {
             Text(PomodoroStore.formatRemaining(paused))
@@ -713,7 +741,6 @@ struct PomodoroLiveActivityLockContent: View {
                     PomodoroLiveActivityTimer(state: state, isStale: isStale)
                         .font(.system(size: 42 * heightScale, weight: .bold, design: .rounded).monospacedDigit())
                         .lineLimit(1)
-                        .fixedSize()
                 }
                 if let endsAt = effectiveState.endsAt,
                    effectiveState.phase.isRunningPhase,
@@ -872,12 +899,32 @@ struct StartedEntryLiveActivityTimer: View {
     var state: StartedEntryLiveActivityAttributes.ContentState
     var isStale: Bool = false
 
+    /// Widest elapsed text below the next hour digit: the
+    /// elapsed time only grows, so sizing to the current
+    /// value would be outgrown at 9:59 to 10:00 and again
+    /// at 59:59 to 1:00:00. Minutes and seconds are
+    /// already two digits in the timer style, so the
+    /// sizing copy pads the leading field to the width
+    /// it reaches just before the next hour digit. Past
+    /// ten hours the hour field keeps its current digit
+    /// count, padded the same way.
+    private var sizingText: String {
+        let elapsed = max(
+            0, Int(Date().timeIntervalSince(state.startedAt)))
+        if elapsed < 3600 {
+            return "00:00"
+        }
+        let hourDigits = String(elapsed / 3600).count
+        return String(repeating: "0", count: hourDigits)
+            + ":00:00"
+    }
+
     /// Always the elapsed time, whether or not an estimate is
     /// set and whether it has passed.
     var body: some View {
-        Text(state.startedAt, style: .timer)
-            .lineLimit(1)
-            .minimumScaleFactor(0.7)
+        LiveActivityTimerText(sizingText: sizingText) {
+            Text(state.startedAt, style: .timer)
+        }
     }
 }
 
@@ -1177,7 +1224,6 @@ struct StartedEntryLiveActivityLockContent: View {
                             }
                         }
                     }
-                    .fixedSize(horizontal: true, vertical: false)
                 }
             }
             StartedEntryLiveActivityButtons(
@@ -2078,6 +2124,16 @@ struct RemainingLiveActivityLockContent: View {
         state.appLockDisplay == .show && !state.displayTasks.isEmpty
     }
 
+    /// No rows to show (直近0件 with tasks remaining, or
+    /// 全0件): the header text stays centered where it is
+    /// and the character sits beside the tomato button
+    /// below, at the same place in both cases, instead of
+    /// beside the header where its position moved with
+    /// the header text's length.
+    private var isZeroState: Bool {
+        state.displayTasks.isEmpty
+    }
+
     var body: some View {
         VStack(spacing: 4) {
             if showsRows {
@@ -2091,7 +2147,7 @@ struct RemainingLiveActivityLockContent: View {
                     // 160pt cap minus vertical padding (12), the
                     // spacing (4) and the tomato/character bar,
                     // so every chosen row fits.
-                    heightBudget: 144 - bottomBarHeight
+                    heightBudget: 144 - bottomBarHeight(standard: 26)
                 )
                 HStack(spacing: 8) {
                     RemainingLiveActivityPomodoroButton(
@@ -2101,11 +2157,13 @@ struct RemainingLiveActivityLockContent: View {
                     Spacer(minLength: 4)
                     character(size: lockCharacterSize(standard: 26))
                 }
-                .frame(height: bottomBarHeight)
+                .frame(height: bottomBarHeight(standard: 26))
             } else {
                 SurfaceTitlePriorityRow(spacing: 10) {
                     HStack(spacing: 10) {
-                        character(size: lockCharacterSize(standard: 42))
+                        if !isZeroState {
+                            character(size: lockCharacterSize(standard: 42))
+                        }
                         Text(state.headerText)
                             .surfaceTitleClipped()
                             .font(.system(size: lockHeaderFontSize)
@@ -2119,13 +2177,34 @@ struct RemainingLiveActivityLockContent: View {
                     // number only duplicates it.
                     EmptyView()
                 }
+                // The header row keeps the height it had
+                // with the character beside the text (its
+                // drawn frame is 1.1 times the size), so
+                // the centered header text stays in the
+                // same place and the settings preview row
+                // cannot report a shorter height and clip
+                // the header text when switching to
+                // 直近0 / 未完0.
+                .frame(height: zeroHeaderHeight)
                 HStack(spacing: 8) {
                     RemainingLiveActivityPomodoroButton(
                         state: state, interactive: interactive,
                         compactIcon: true,
                         previewShowsButton: previewShowsPomodoroButton)
+                        // Keep the tomato button's place
+                        // (its label is 46x28) even while
+                        // Pomodoro is running and no button
+                        // shows, so the character beside it
+                        // does not move.
+                        .frame(width: isZeroState ? 46 : nil,
+                               height: 28)
+                    if isZeroState {
+                        character(size: lockCharacterSize(standard: 42))
+                    }
                     Spacer(minLength: 4)
                 }
+                .frame(height: isZeroState
+                       ? bottomBarHeight(standard: 42) : 28)
             }
         }
         .padding(.horizontal, 14)
@@ -2136,11 +2215,22 @@ struct RemainingLiveActivityLockContent: View {
         .liveActivityPhotoBackground(state.photo)
     }
 
-    /// Height of the tomato/character bar under the rows; a
-    /// large character makes it taller and leaves less room
-    /// for the rows, which then scale down instead of dropping.
-    private var bottomBarHeight: CGFloat {
-        max(28, lockCharacterSize(standard: 26) * 1.1)
+    /// Height of the tomato/character bar; a large
+    /// character makes it taller and leaves less room
+    /// for the rows, which then scale down instead of
+    /// dropping. The rows use the small character, the
+    /// zero state the large one beside the tomato button.
+    private func bottomBarHeight(standard: CGFloat) -> CGFloat {
+        max(28, lockCharacterSize(standard: standard) * 1.1)
+    }
+
+    /// Height of the zero-state header row: the character
+    /// frame it had beside the text (1.1 times its size,
+    /// as drawn) or the header text, whichever is taller,
+    /// so the centered text keeps its place.
+    private var zeroHeaderHeight: CGFloat {
+        max(lockCharacterSize(standard: 42) * 1.1,
+            lockHeaderFontSize)
     }
 
     private var lockHeaderFontSize: CGFloat {

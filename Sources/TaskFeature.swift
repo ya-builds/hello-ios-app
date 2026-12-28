@@ -6326,6 +6326,11 @@ struct TaskDefinitionEditView: View {
     @State private var appliedTemplateID: UUID?
     @State private var editingTemplateItem: TaskTemplate?
     @State private var templateToDelete: TaskTemplate?
+    /// Template list fold and search. State only: neither
+    /// is saved, so every opening starts folded to one
+    /// line with no query, and reset / backup are unchanged.
+    @State private var showsTemplates = false
+    @State private var templateQuery = ""
 
     init(definition: TaskDefinition?,
          taskTags: [String],
@@ -6837,6 +6842,22 @@ struct TaskDefinitionEditView: View {
 
     // MARK: Templates in the add-task screen
 
+    /// Templates matching the search query by name, tag,
+    /// or the summary description shown under the name.
+    /// An empty query shows every template, in the same
+    /// order as before.
+    private var filteredTemplates: [TaskTemplate] {
+        let query = templateQuery.trimmingCharacters(
+            in: .whitespacesAndNewlines)
+        guard !query.isEmpty else { return templates }
+        return templates.filter { template in
+            template.name.localizedCaseInsensitiveContains(query)
+                || template.tag.localizedCaseInsensitiveContains(query)
+                || template.summaryText
+                    .localizedCaseInsensitiveContains(query)
+        }
+    }
+
     @ViewBuilder
     private var templateSection: some View {
         Section {
@@ -6845,64 +6866,99 @@ struct TaskDefinitionEditView: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
             } else {
-                ForEach(templates) { template in
-                    Button {
-                        applyTemplate(template)
-                    } label: {
-                        HStack(spacing: 10) {
-                            if template.photoFileName != nil {
-                                TaskPhotoView(fileName: template.photoFileName,
-                                              width: 36, height: 36, cornerRadius: 8)
-                            } else {
-                                Image(systemName: "doc.on.doc")
-                                    .foregroundStyle(.teal)
-                                    .frame(width: 36, height: 36)
-                                    .background(Color.teal.opacity(0.12),
-                                                in: RoundedRectangle(cornerRadius: 8))
-                            }
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(template.name)
-                                    .foregroundStyle(.primary)
-                                    .lineLimit(1)
-                                Text(template.summaryText)
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                                    .lineLimit(1)
-                            }
-                            Spacer()
-                            if appliedTemplateID == template.id {
-                                Image(systemName: "checkmark.circle.fill")
-                                    .foregroundStyle(.teal)
-                            }
-                        }
-                        .contentShape(Rectangle())
+                Button {
+                    withAnimation {
+                        showsTemplates.toggle()
                     }
-                    .buttonStyle(.plain)
-                    .swipeActions(edge: .trailing, allowsFullSwipe: true) {
-                        Button(role: .destructive) {
-                            deleteTemplate(template)
-                        } label: {
-                            Label("削除", systemImage: "trash")
-                        }
+                } label: {
+                    HStack(spacing: 6) {
+                        Text("テンプレート \(templates.count)件")
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
+                        Spacer(minLength: 0)
+                        Image(systemName: showsTemplates
+                              ? "chevron.up" : "chevron.down")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.secondary)
                     }
-                    .contextMenu {
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(
+                    "テンプレート \(templates.count)件")
+                .accessibilityHint(showsTemplates
+                    ? "タップでテンプレートを閉じる"
+                    : "タップでテンプレートを開く")
+                if showsTemplates {
+                    ListSearchFieldRow(
+                        placeholder: "名前・タグ・説明で検索",
+                        query: $templateQuery)
+                    if filteredTemplates.isEmpty {
+                        Text("条件に合うテンプレートはありません")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    ForEach(filteredTemplates) { template in
                         Button {
-                            editingTemplateItem = template
+                            applyTemplate(template)
                         } label: {
-                            Label("テンプレートを編集", systemImage: "pencil")
+                            HStack(spacing: 10) {
+                                if template.photoFileName != nil {
+                                    TaskPhotoView(fileName: template.photoFileName,
+                                                  width: 36, height: 36, cornerRadius: 8)
+                                } else {
+                                    Image(systemName: "doc.on.doc")
+                                        .foregroundStyle(.teal)
+                                        .frame(width: 36, height: 36)
+                                        .background(Color.teal.opacity(0.12),
+                                                    in: RoundedRectangle(cornerRadius: 8))
+                                }
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(template.name)
+                                        .foregroundStyle(.primary)
+                                        .lineLimit(1)
+                                    Text(template.summaryText)
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                }
+                                Spacer()
+                                if appliedTemplateID == template.id {
+                                    Image(systemName: "checkmark.circle.fill")
+                                        .foregroundStyle(.teal)
+                                }
+                            }
+                            .contentShape(Rectangle())
                         }
-                        Button(role: .destructive) {
-                            templateToDelete = template
-                        } label: {
-                            Label("テンプレートを削除", systemImage: "trash")
+                        .buttonStyle(.plain)
+                        .swipeActions(edge: .trailing, allowsFullSwipe: true) {
+                            Button(role: .destructive) {
+                                deleteTemplate(template)
+                            } label: {
+                                Label("削除", systemImage: "trash")
+                            }
+                        }
+                        .contextMenu {
+                            Button {
+                                editingTemplateItem = template
+                            } label: {
+                                Label("テンプレートを編集", systemImage: "pencil")
+                            }
+                            Button(role: .destructive) {
+                                templateToDelete = template
+                            } label: {
+                                Label("テンプレートを削除", systemImage: "trash")
+                            }
                         }
                     }
                 }
             }
         } header: {
-            Text("テンプレート")
+            if templates.isEmpty {
+                Text("テンプレート")
+            }
         } footer: {
-            if !templates.isEmpty {
+            if !templates.isEmpty, showsTemplates {
                 Text("選ぶと設定が入ります。長押しでテンプレート自体の編集と削除ができます。")
             }
         }
@@ -8418,8 +8474,8 @@ struct TaskDefinitionListView: View {
                                             pastRow(card)
                                         }
                                     } header: {
-                                        listSectionHeader(
-                                            title: futureGroupTitle(group.day),
+                                        ListSectionHeaderView(
+                                            title: ListDayTitle.text(for: group.day),
                                             count: group.cards.count)
                                     }
                                 }
@@ -8452,8 +8508,8 @@ struct TaskDefinitionListView: View {
                                             futureRow(row)
                                         }
                                     } header: {
-                                        listSectionHeader(
-                                            title: futureGroupTitle(group.day),
+                                        ListSectionHeaderView(
+                                            title: ListDayTitle.text(for: group.day),
                                             count: group.rows.count)
                                     }
                                 }
@@ -8477,7 +8533,7 @@ struct TaskDefinitionListView: View {
                                         definitionRow(definition)
                                     }
                                 } header: {
-                                    listSectionHeader(
+                                    ListSectionHeaderView(
                                         title: group.title,
                                         count: group.definitions.count)
                                 }
@@ -8691,21 +8747,8 @@ struct TaskDefinitionListView: View {
                             .tag(String?.some(tag))
                     }
                 }
-                HStack(spacing: 6) {
-                    Image(systemName: "magnifyingglass")
-                        .foregroundStyle(.secondary)
-                    TextField("名前で検索", text: $pastNameQuery)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                    if !pastNameQuery.isEmpty {
-                        Button { pastNameQuery = "" } label: {
-                            Image(systemName: "xmark.circle.fill")
-                                .foregroundStyle(.secondary)
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel("検索を消す")
-                    }
-                }
+                ListSearchFieldRow(placeholder: "名前で検索",
+                                   query: $pastNameQuery)
                 Toggle("目安超過で絞る",
                        isOn: $pastEstimateOverrunEnabled)
                 if pastEstimateOverrunEnabled {
@@ -8808,7 +8851,7 @@ struct TaskDefinitionListView: View {
                 card,
                 items: filteredPastCards.map { .card($0) })
         } label: {
-            rowContent(text: card.effective.text,
+            ListRowContentView(text: card.effective.text,
                        subtitle: pastSubtitle(card),
                        isPreview: false)
         }
@@ -8852,29 +8895,6 @@ struct TaskDefinitionListView: View {
         showPreview.wrappedValue ? previewEntries : []
     }
 
-    /// The gray divider bar shared by the future list's date
-    /// groups and the repeating list's category groups.
-    private func listSectionHeader(title: String,
-                                   count: Int) -> some View {
-        HStack(spacing: 8) {
-            Text(title)
-                .font(.subheadline.weight(.semibold))
-                .lineLimit(1)
-                .minimumScaleFactor(0.8)
-            Spacer(minLength: 8)
-            Text("\(count)件")
-                .font(.caption)
-                .lineLimit(1)
-        }
-        .foregroundStyle(.white)
-        .padding(.horizontal, 16)
-        .padding(.vertical, 5)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color.gray)
-        .listRowInsets(EdgeInsets())
-        .textCase(nil)
-    }
-
     private struct FutureGroup: Identifiable {
         let day: Date
         let rows: [FutureRow]
@@ -8894,19 +8914,6 @@ struct TaskDefinitionListView: View {
             }
         }
         return groups
-    }
-
-    private func futureGroupTitle(_ day: Date) -> String {
-        let calendar = Calendar.current
-        let parts = calendar.dateComponents(
-            [.year, .month, .day, .weekday], from: day)
-        let weekdays = ["日", "月", "火", "水", "木", "金", "土"]
-        let weekday = weekdays[
-            min(max((parts.weekday ?? 1) - 1, 0), weekdays.count - 1)]
-        let monthDay = "\(parts.month ?? 1)月\(parts.day ?? 1)日（\(weekday)）"
-        let currentYear = calendar.component(.year, from: Date())
-        return parts.year == currentYear
-            ? monthDay : "\(parts.year ?? currentYear)年\(monthDay)"
     }
 
     private enum FutureRow: Identifiable {
@@ -8960,7 +8967,7 @@ struct TaskDefinitionListView: View {
                 openOccurrence(
                     card, items: futureRows.map(\.navigationItem))
             } label: {
-                rowContent(text: card.effective.text,
+                ListRowContentView(text: card.effective.text,
                            subtitle: futureCardSubtitle(card),
                            isPreview: false)
             }
@@ -8987,7 +8994,7 @@ struct TaskDefinitionListView: View {
             Button {
                 editingDefinition = entry.definition
             } label: {
-                rowContent(text: entry.definition.text,
+                ListRowContentView(text: entry.definition.text,
                            subtitle: previewSubtitle(entry),
                            isPreview: true)
             }
@@ -9126,7 +9133,7 @@ struct TaskDefinitionListView: View {
         Button {
             editingDefinition = definition
         } label: {
-            rowContent(text: definition.text,
+            ListRowContentView(text: definition.text,
                        subtitle: subtitle(definition),
                        isPreview: false)
         }
@@ -9167,35 +9174,6 @@ struct TaskDefinitionListView: View {
             parts.append("#\(card.effective.tag)")
         }
         return parts.joined(separator: "・")
-    }
-
-    /// Shared compact row: no left icon, so the name gets the
-    /// full width (up to two lines) over a one-line subtitle.
-    /// Preview rows are tinted so a scheduled repeat reads
-    /// differently from a real task.
-    private func rowContent(text: String, subtitle: String,
-                            isPreview: Bool) -> some View {
-        HStack(spacing: 6) {
-            VStack(alignment: .leading, spacing: 1) {
-                Text(text)
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(isPreview ? Color.teal : Color.primary)
-                    .lineLimit(2)
-                if !subtitle.isEmpty {
-                    Text(subtitle)
-                        .font(.caption)
-                        .foregroundStyle(isPreview
-                            ? Color.teal.opacity(0.75) : Color.secondary)
-                        .lineLimit(1)
-                }
-            }
-            Spacer(minLength: 0)
-            Image(systemName: "chevron.right")
-                .font(.caption2.weight(.semibold))
-                .foregroundStyle(.tertiary)
-        }
-        .contentShape(Rectangle())
-        .padding(.vertical, 1)
     }
 
     @ViewBuilder

@@ -821,6 +821,30 @@ struct PomodoroRecordListView: View {
         }
     }
 
+    /// The search conditions win first: the day dividers
+    /// only split the already-filtered records, by the
+    /// actual calendar day each step started (no
+    /// day-boundary adjustment), newest day first. The
+    /// count on each divider is the filtered count for
+    /// that day. Order inside a day stays as filtered.
+    private struct RecordGroup: Identifiable {
+        let day: Date
+        let records: [PomodoroRecord]
+        var id: Date { day }
+    }
+
+    private var groupedRecords: [RecordGroup] {
+        var byDay: [Date: [PomodoroRecord]] = [:]
+        for record in filteredRecords {
+            let day = Calendar.current.startOfDay(
+                for: record.startedAt)
+            byDay[day, default: []].append(record)
+        }
+        return byDay.keys.sorted(by: >).map { day in
+            RecordGroup(day: day, records: byDay[day] ?? [])
+        }
+    }
+
     var body: some View {
         NavigationStack {
             List {
@@ -921,24 +945,35 @@ struct PomodoroRecordListView: View {
                             .foregroundStyle(.secondary)
                     }
                 } else {
-                    Section {
-                        ForEach(filteredRecords) { record in
-                            recordRow(record)
-                                .swipeActions(
-                                    edge: .trailing,
-                                    allowsFullSwipe: true
-                                ) {
-                                    Button(role: .destructive) {
-                                        delete(record)
-                                    } label: {
-                                        Label("削除",
-                                              systemImage: "trash")
+                    ForEach(groupedRecords) { group in
+                        Section {
+                            ForEach(group.records) { record in
+                                recordRow(record)
+                                    .swipeActions(
+                                        edge: .trailing,
+                                        allowsFullSwipe: true
+                                    ) {
+                                        Button(role: .destructive) {
+                                            delete(record)
+                                        } label: {
+                                            Label("削除",
+                                                  systemImage: "trash")
+                                        }
                                     }
-                                }
+                                    .listRowInsets(EdgeInsets(
+                                        top: 4, leading: 16,
+                                        bottom: 4, trailing: 16))
+                            }
+                        } header: {
+                            ListSectionHeaderView(
+                                title: ListDayTitle.text(
+                                    for: group.day),
+                                count: group.records.count)
                         }
                     }
                 }
             }
+            .listStyle(.plain)
             .navigationTitle("記録一覧")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -980,18 +1015,17 @@ struct PomodoroRecordListView: View {
         }
     }
 
+    /// Same words as before, in the shared list row
+    /// appearance. No photo and no chevron: a record row
+    /// has nowhere to navigate to.
     private func recordRow(_ record: PomodoroRecord) -> some View {
-        VStack(alignment: .leading, spacing: 3) {
-            Text("\(dateRangeText(record))　\(record.phase.label) \(durationText(record.totalSeconds))")
-                .fixedSize(horizontal: false, vertical: true)
-            if record.pausedSeconds > 0 {
-                Text("うち\(durationText(record.pausedSeconds))一時停止")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-        }
-        .padding(.vertical, 2)
+        ListRowContentView(
+            text: "\(dateRangeText(record))　\(record.phase.label) \(durationText(record.totalSeconds))",
+            subtitle: record.pausedSeconds > 0
+                ? "うち\(durationText(record.pausedSeconds))一時停止"
+                : "",
+            isPreview: false,
+            showsChevron: false)
     }
 
     private func delete(_ record: PomodoroRecord) {

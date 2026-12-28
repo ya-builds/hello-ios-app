@@ -104,6 +104,69 @@ private struct SurfaceTitlePriorityLayout: Layout {
     var spacing: CGFloat
     var alignment: VerticalAlignment
 
+    /// A finite, non-negative cap from a proposal, or nil
+    /// when the surface proposed nothing usable.
+    private func cap(_ value: CGFloat?) -> CGFloat? {
+        value.flatMap { $0.isFinite ? max(0, $0) : nil }
+    }
+
+    /// Measure the trailing side inside the proposed
+    /// bounds. A trailing side with no finite ideal size
+    /// (a ticking time text) is measured again inside the
+    /// proposal instead of being dropped to width zero
+    /// and vanishing, and a height far beyond the row
+    /// (the same texts can report an enormous finite
+    /// height) is capped to the proposal, or to the
+    /// title side's height when the surface proposed no
+    /// height, so it cannot push the buttons below the
+    /// row out of the surface cap. Legitimate trailing
+    /// content (counts, captions, buttons) keeps its
+    /// measured size within the proposal, as before.
+    /// No new size values: every bound comes from the
+    /// proposal or from the title side itself.
+    private func trailingSize(
+        _ trailing: LayoutSubviews.Element,
+        proposal: ProposedViewSize,
+        titleHeight: CGFloat?
+    ) -> CGSize {
+        let widthCap = cap(proposal.width)
+        let heightCap = cap(proposal.height) ?? titleHeight
+        var ideal = trailing.sizeThatFits(.unspecified)
+        let pathological = !ideal.width.isFinite
+            || !ideal.height.isFinite
+        if pathological
+            || (widthCap.map { ideal.width > $0 } ?? false)
+            || (heightCap.map { ideal.height > $0 } ?? false) {
+            ideal = trailing.sizeThatFits(
+                ProposedViewSize(
+                    width: widthCap, height: heightCap))
+        }
+        let width: CGFloat
+        if ideal.width.isFinite {
+            width = min(max(0, ideal.width), widthCap ?? .infinity)
+        } else {
+            // Still no finite width inside the proposal:
+            // give it the proposed width rather than zero,
+            // so the content is placed instead of dropped.
+            width = widthCap ?? 0
+        }
+        let height: CGFloat
+        if ideal.height.isFinite {
+            // Only the pathological case is capped to the
+            // title height; a legitimate trailing side
+            // taller than the title (row buttons beside a
+            // one-line title) keeps its height when the
+            // surface proposed none.
+            let capHeight = cap(proposal.height)
+                ?? (pathological ? titleHeight : nil)
+            height = min(max(0, ideal.height),
+                         capHeight ?? .infinity)
+        } else {
+            height = heightCap ?? 0
+        }
+        return CGSize(width: width, height: height)
+    }
+
     func sizeThatFits(
         proposal: ProposedViewSize,
         subviews: Subviews,
@@ -112,25 +175,6 @@ private struct SurfaceTitlePriorityLayout: Layout {
         guard subviews.count == 2 else { return .zero }
         let title = subviews[0]
         let trailing = subviews[1]
-        var trailingIdeal = trailing.sizeThatFits(.unspecified)
-        if !trailingIdeal.width.isFinite
-            || !trailingIdeal.height.isFinite {
-            // A trailing side with no finite ideal size
-            // (a timer-interval text) is measured again
-            // inside the proposed width instead of being
-            // dropped to width zero and vanishing.
-            let offered = proposal.width.flatMap {
-                $0.isFinite ? max(0, $0) : nil
-            }
-            trailingIdeal = trailing.sizeThatFits(
-                ProposedViewSize(width: offered, height: nil))
-        }
-        let trailingSize = CGSize(
-            width: trailingIdeal.width.isFinite
-                ? trailingIdeal.width : 0,
-            height: trailingIdeal.height.isFinite
-                ? trailingIdeal.height : 0)
-        let gap = trailingSize.width > 0 ? spacing : 0
         let titleIdeal = title.sizeThatFits(.unspecified)
         // A title containing a max-width frame reports an
         // infinite ideal width. Returning that (when the
@@ -142,9 +186,13 @@ private struct SurfaceTitlePriorityLayout: Layout {
         // non-finite size.
         let finiteTitleWidth = titleIdeal.width.isFinite
             ? titleIdeal.width : 0
-        let proposedWidth = proposal.width.flatMap {
-            $0.isFinite ? max(0, $0) : nil
-        }
+        let finiteTitleHeight = titleIdeal.height.isFinite
+            ? titleIdeal.height : 0
+        let trailingSize = trailingSize(
+            trailing, proposal: proposal,
+            titleHeight: finiteTitleHeight)
+        let gap = trailingSize.width > 0 ? spacing : 0
+        let proposedWidth = cap(proposal.width)
         let width = proposedWidth
             ?? (finiteTitleWidth + gap + trailingSize.width)
         // The trailing captions are truncatable text. Cap
@@ -162,12 +210,14 @@ private struct SurfaceTitlePriorityLayout: Layout {
         // so the tomato vanished and the time moved up.
         let titleSize = title.sizeThatFits(
             ProposedViewSize(width: titleWidth, height: nil))
+        let titleHeight = titleSize.height.isFinite
+            ? titleSize.height : finiteTitleHeight
+        let rowHeight = max(titleHeight, trailingSize.height)
         return CGSize(
             width: width,
-            height: max(
-                titleSize.height.isFinite ? titleSize.height : 0,
-                trailingSize.height.isFinite
-                    ? trailingSize.height : 0))
+            height: cap(proposal.height).map {
+                min(rowHeight, $0)
+            } ?? rowHeight)
     }
 
     func placeSubviews(
@@ -179,18 +229,22 @@ private struct SurfaceTitlePriorityLayout: Layout {
         guard subviews.count == 2 else { return }
         let title = subviews[0]
         let trailing = subviews[1]
-        var trailingIdeal = trailing.sizeThatFits(.unspecified)
-        if !trailingIdeal.width.isFinite {
-            trailingIdeal = trailing.sizeThatFits(
-                ProposedViewSize(
-                    width: max(0, bounds.width), height: nil))
-        }
+        let titleIdeal = title.sizeThatFits(.unspecified)
+        // Place the trailing side inside the row bounds:
+        // width and height both capped to the bounds, so
+        // a ticking time text cannot be placed at width
+        // zero or with a height that leaves the row.
+        let measured = trailingSize(
+            trailing,
+            proposal: ProposedViewSize(
+                width: max(0, bounds.width),
+                height: max(0, bounds.height)),
+            titleHeight: titleIdeal.height.isFinite
+                ? titleIdeal.height : nil)
         let trailingWidth = min(
-            trailingIdeal.width.isFinite
-                ? max(0, trailingIdeal.width) : 0,
-            max(0, bounds.width))
-        let trailingSize = trailing.sizeThatFits(
-            ProposedViewSize(width: trailingWidth, height: nil))
+            measured.width, max(0, bounds.width))
+        let trailingHeight = min(
+            measured.height, max(0, bounds.height))
         let gap = trailingWidth > 0 ? spacing : 0
         // The title is offered the full surface width minus
         // the priority trailing side. Visually this is the
@@ -202,22 +256,25 @@ private struct SurfaceTitlePriorityLayout: Layout {
             0, bounds.width - gap - trailingWidth)
         let titleSize = title.sizeThatFits(
             ProposedViewSize(width: titleWidth, height: nil))
+        let titleHeight = min(
+            titleSize.height.isFinite ? titleSize.height : 0,
+            max(0, bounds.height))
         func yOffset(for height: CGFloat) -> CGFloat {
             alignment == .top
                 ? bounds.minY
                 : bounds.minY + (bounds.height - height) / 2
         }
         title.place(
-            at: CGPoint(x: bounds.minX, y: yOffset(for: titleSize.height)),
+            at: CGPoint(x: bounds.minX, y: yOffset(for: titleHeight)),
             proposal: ProposedViewSize(
-                width: titleWidth, height: titleSize.height))
+                width: titleWidth, height: titleHeight))
         trailing.place(
             at: CGPoint(
                 x: bounds.maxX - trailingWidth,
-                y: yOffset(for: trailingSize.height)),
+                y: yOffset(for: trailingHeight)),
             proposal: ProposedViewSize(
                 width: trailingWidth,
-                height: trailingSize.height))
+                height: trailingHeight))
     }
 }
 
