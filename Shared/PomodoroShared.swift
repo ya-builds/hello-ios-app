@@ -519,6 +519,14 @@ enum PomodoroAmbientSound: String, Codable, Equatable, CaseIterable {
     case rain
     case waves
     case wind
+    case stream
+    case forest
+    case whiteNoise
+    case campfire
+    case cafe
+    case rainyCafe
+    case library
+    case livelyCafe
 
     var label: String {
         switch self {
@@ -526,15 +534,34 @@ enum PomodoroAmbientSound: String, Codable, Equatable, CaseIterable {
         case .rain: return "雨"
         case .waves: return "波"
         case .wind: return "風"
+        case .stream: return "川のせせらぎ"
+        case .forest: return "森の音・鳥のさえずり"
+        case .whiteNoise: return "ホワイトノイズ"
+        case .campfire: return "焚き火"
+        case .cafe: return "カフェのざわめき"
+        case .rainyCafe: return "雨の日のカフェ"
+        case .library: return "図書館"
+        case .livelyCafe: return "賑やかなカフェ"
         }
     }
 }
 
-/// One registered Pomodoro time combination: focus, break, how
-/// many focus rounds before a long break, and the long break.
-/// The name defaults to the combination itself
-/// (「25分・5分・4回・15分」) and can be renamed freely; a name
-/// still equal to the old default follows later time edits.
+/// One registered Pomodoro combination: focus, break, how
+/// many focus rounds before a long break, the long break,
+/// the two auto-start switches and the ambient sound. The
+/// name defaults to the time combination itself
+/// (「25分・5分・4回・15分」) and can be renamed freely.
+/// Editing the active values never edits a preset; a preset
+/// changes only through its explicit edit action, and it
+/// takes effect only through its explicit apply action.
+///
+/// The auto-start and ambient fields are optional only for
+/// presets saved before they were part of a preset. Such a
+/// preset does not specify them, so applying it leaves the
+/// current switches and sound as they are instead of
+/// converting the old preset to guessed values. Adding or
+/// editing a preset records the current values, after which
+/// they are part of that preset.
 struct PomodoroPreset: Codable, Equatable, Identifiable {
     var id: UUID = UUID()
     var name: String
@@ -542,6 +569,9 @@ struct PomodoroPreset: Codable, Equatable, Identifiable {
     var breakMinutes: Int
     var longBreakEvery: Int
     var longBreakMinutes: Int
+    var autoStartBreakAfterFocus: Bool?
+    var autoStartFocusAfterBreak: Bool?
+    var ambientSound: PomodoroAmbientSound?
 
     init(
         id: UUID = UUID(),
@@ -549,13 +579,19 @@ struct PomodoroPreset: Codable, Equatable, Identifiable {
         focusMinutes: Int,
         breakMinutes: Int,
         longBreakEvery: Int,
-        longBreakMinutes: Int
+        longBreakMinutes: Int,
+        autoStartBreakAfterFocus: Bool? = nil,
+        autoStartFocusAfterBreak: Bool? = nil,
+        ambientSound: PomodoroAmbientSound? = nil
     ) {
         self.id = id
         self.focusMinutes = focusMinutes
         self.breakMinutes = breakMinutes
         self.longBreakEvery = longBreakEvery
         self.longBreakMinutes = longBreakMinutes
+        self.autoStartBreakAfterFocus = autoStartBreakAfterFocus
+        self.autoStartFocusAfterBreak = autoStartFocusAfterBreak
+        self.ambientSound = ambientSound
         self.name = name ?? Self.defaultName(
             focusMinutes: focusMinutes,
             breakMinutes: breakMinutes,
@@ -595,6 +631,9 @@ struct PomodoroPreset: Codable, Equatable, Identifiable {
     private enum CodingKeys: String, CodingKey {
         case id, name, focusMinutes, breakMinutes
         case longBreakEvery, longBreakMinutes
+        case autoStartBreakAfterFocus
+        case autoStartFocusAfterBreak
+        case ambientSound
     }
 
     init(from decoder: Decoder) throws {
@@ -616,6 +655,17 @@ struct PomodoroPreset: Codable, Equatable, Identifiable {
                 breakMinutes: breakMinutes,
                 longBreakEvery: longBreakEvery,
                 longBreakMinutes: longBreakMinutes)
+        // Absent in presets saved before these were part of
+        // a preset: nil keeps them unspecified (see above).
+        // An unknown ambient raw value also stays nil rather
+        // than failing the whole settings decode.
+        autoStartBreakAfterFocus = try container.decodeIfPresent(
+            Bool.self, forKey: .autoStartBreakAfterFocus)
+        autoStartFocusAfterBreak = try container.decodeIfPresent(
+            Bool.self, forKey: .autoStartFocusAfterBreak)
+        ambientSound = try container.decodeIfPresent(
+            String.self, forKey: .ambientSound)
+            .flatMap(PomodoroAmbientSound.init(rawValue:))
     }
 }
 
@@ -624,17 +674,20 @@ struct PomodoroSettings: Codable, Equatable {
     var breakMinutes: Int = 5
     var longBreakEvery: Int = 4
     var longBreakMinutes: Int = 15
-    /// Registered time combinations. The four values above stay
-    /// the active combination (older versions and the widget
-    /// read only those); selecting a preset copies its values
-    /// into them, and editing the times updates the selected
+    /// Registered combinations. The values above stay the
+    /// active combination (older versions and the widget read
+    /// only those); applying a preset copies its values into
+    /// them, while editing the active values never edits a
     /// preset. Settings/backups saved before presets existed
     /// get one preset made from the values they carry.
     var presets: [PomodoroPreset] = [
         PomodoroPreset(
             id: PomodoroSettings.defaultPresetID,
             focusMinutes: 25, breakMinutes: 5,
-            longBreakEvery: 4, longBreakMinutes: 15)
+            longBreakEvery: 4, longBreakMinutes: 15,
+            autoStartBreakAfterFocus: false,
+            autoStartFocusAfterBreak: false,
+            ambientSound: .none)
     ]
     var selectedPresetID: UUID? = PomodoroSettings.defaultPresetID
 
@@ -868,7 +921,10 @@ struct PomodoroSettings: Codable, Equatable {
                 focusMinutes: focusMinutes,
                 breakMinutes: breakMinutes,
                 longBreakEvery: longBreakEvery,
-                longBreakMinutes: longBreakMinutes)
+                longBreakMinutes: longBreakMinutes,
+                autoStartBreakAfterFocus: autoStartBreakAfterFocus,
+                autoStartFocusAfterBreak: autoStartFocusAfterBreak,
+                ambientSound: ambientSound)
             self.presets = [preset]
             self.selectedPresetID = preset.id
         }
@@ -1002,7 +1058,8 @@ struct PomodoroSettings: Codable, Equatable {
         // presets existed: the current combination becomes the
         // first preset, selected (the approved conversion). A
         // present-but-empty list stays empty.
-        if container.contains(.presets) {
+        let hadPresets = container.contains(.presets)
+        if hadPresets {
             presets = ((try? container.decodeIfPresent(
                 [PomodoroPreset].self, forKey: .presets)) ?? nil) ?? []
             selectedPresetID = try container.decodeIfPresent(
@@ -1031,6 +1088,15 @@ struct PomodoroSettings: Codable, Equatable {
         ambientSound = try container.decodeIfPresent(
             String.self, forKey: .ambientSound)
             .flatMap(PomodoroAmbientSound.init(rawValue:)) ?? .none
+        if !hadPresets, presets.count == 1 {
+            // The first preset made above is the current
+            // combination, auto-start and ambient included.
+            presets[0].autoStartBreakAfterFocus =
+                autoStartBreakAfterFocus
+            presets[0].autoStartFocusAfterBreak =
+                autoStartFocusAfterBreak
+            presets[0].ambientSound = ambientSound
+        }
         // Settings and backups saved before Live Activities existed
         // have no value here; the feature defaults to on. The legacy
         // combined switch controlled both Pomodoro and started
@@ -1670,12 +1736,61 @@ struct PomodoroSettings: Codable, Equatable {
     }
 
     /// Applies a preset's combination as the active values.
+    /// Fields an older preset does not specify (nil) leave
+    /// the current auto-start switches and ambient sound
+    /// unchanged.
     mutating func selectPreset(_ preset: PomodoroPreset) {
         focusMinutes = preset.focusMinutes
         breakMinutes = preset.breakMinutes
         longBreakEvery = preset.longBreakEvery
         longBreakMinutes = preset.longBreakMinutes
+        if let value = preset.autoStartBreakAfterFocus {
+            autoStartBreakAfterFocus = value
+        }
+        if let value = preset.autoStartFocusAfterBreak {
+            autoStartFocusAfterBreak = value
+        }
+        if let value = preset.ambientSound {
+            ambientSound = value
+        }
         selectedPresetID = preset.id
+    }
+
+    /// A preset capturing the active combination, used by
+    /// both adding a preset and explicitly editing one, so
+    /// the two entrances record exactly the same fields.
+    func presetFromCurrent(
+        id: UUID = UUID(), name: String? = nil
+    ) -> PomodoroPreset {
+        PomodoroPreset(
+            id: id,
+            name: name,
+            focusMinutes: focusMinutes,
+            breakMinutes: breakMinutes,
+            longBreakEvery: longBreakEvery,
+            longBreakMinutes: longBreakMinutes,
+            autoStartBreakAfterFocus: autoStartBreakAfterFocus,
+            autoStartFocusAfterBreak: autoStartFocusAfterBreak,
+            ambientSound: ambientSound)
+    }
+
+    /// Whether the active values still match the selected
+    /// (last applied) preset. Unspecified fields of an older
+    /// preset match anything, as applying it left them alone.
+    var activeValuesMatchSelectedPreset: Bool {
+        guard let preset = selectedPreset else { return false }
+        return focusMinutes == preset.focusMinutes
+            && breakMinutes == preset.breakMinutes
+            && longBreakEvery == preset.longBreakEvery
+            && longBreakMinutes == preset.longBreakMinutes
+            && (preset.autoStartBreakAfterFocus == nil
+                || preset.autoStartBreakAfterFocus
+                    == autoStartBreakAfterFocus)
+            && (preset.autoStartFocusAfterBreak == nil
+                || preset.autoStartFocusAfterBreak
+                    == autoStartFocusAfterBreak)
+            && (preset.ambientSound == nil
+                || preset.ambientSound == ambientSound)
     }
 
     var normalized: PomodoroSettings {
@@ -1712,13 +1827,11 @@ struct PomodoroSettings: Codable, Equatable {
             .isEmpty {
             zeroIsland.fixedText = "未完"
         }
-        // Presets: clamp each, drop duplicate ids, and keep
-        // the selected preset in step with the active values,
-        // so editing the times edits the selected preset. A
-        // name still equal to its old default follows the new
-        // combination; a renamed preset keeps its name. An
-        // unknown selected id becomes no selection rather
-        // than overwriting another preset.
+        // Presets: clamp each and drop duplicate ids. The
+        // selected preset is never rewritten from the active
+        // values: editing the times, switches or sound must
+        // not silently edit a preset. An unknown selected id
+        // becomes no selection.
         let activeFocus = min(max(focusMinutes, 1), 240)
         let activeBreak = min(max(breakMinutes, 1), 120)
         let activeEvery = min(max(longBreakEvery, 1), 20)
@@ -1730,19 +1843,8 @@ struct PomodoroSettings: Codable, Equatable {
         }
         var normalizedSelectedID = selectedPresetID
         if let selectedID = normalizedSelectedID,
-           let index = normalizedPresets.firstIndex(
+           !normalizedPresets.contains(
                where: { $0.id == selectedID }) {
-            var preset = normalizedPresets[index]
-            let oldDefaultName = preset.defaultName
-            preset.focusMinutes = activeFocus
-            preset.breakMinutes = activeBreak
-            preset.longBreakEvery = activeEvery
-            preset.longBreakMinutes = activeLong
-            if preset.name == oldDefaultName {
-                preset.name = preset.defaultName
-            }
-            normalizedPresets[index] = preset
-        } else if normalizedSelectedID != nil {
             normalizedSelectedID = nil
         }
         return PomodoroSettings(

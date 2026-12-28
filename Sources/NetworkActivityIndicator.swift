@@ -97,9 +97,8 @@ final class NetworkActivityCenter: ObservableObject,
             // A begin/end pair can overtake each other in
             // the queue; the counter itself is the truth.
             let current = currentlyActive
-            if isActive != current {
-                isActive = current
-            }
+            guard isActive != current else { return }
+            isActive = current
             lock.lock()
             let callbacks = Array(observers.values)
             lock.unlock()
@@ -231,9 +230,8 @@ final class UpdateProgressCenter: ObservableObject,
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
             let current = currentFraction
-            if fraction != current {
-                fraction = current
-            }
+            guard fraction != current else { return }
+            fraction = current
             lock.lock()
             let callbacks = Array(observers.values)
             lock.unlock()
@@ -571,6 +569,7 @@ private final class UpdateProgressBarView: UIView {
     }
 
     func setFraction(_ newValue: Double?) {
+        guard fraction != newValue else { return }
         fraction = newValue
         guard let newValue else {
             alpha = 0
