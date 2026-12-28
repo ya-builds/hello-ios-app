@@ -18,8 +18,18 @@ enum CoreDataSnapshotNormalizer {
     /// template / version / override referencing a tag that
     /// already has a row never promotes that row back to a
     /// task tag, and no reference ever revives a deleted tag.
+    ///
+    /// A frozen version no occurrence references is dropped:
+    /// it is the one piece of stored data that is removed
+    /// automatically, because nothing can ever show it again.
+    /// `preservingVersionIDs` keeps versions whose reference
+    /// could not be checked (an occurrence row whose payload
+    /// could not be read, judged by the caller from the raw
+    /// `version_id` column); every version an occurrence in
+    /// the snapshot references, in any status, is kept.
     static func normalized(
-        _ input: CoreDataSnapshot
+        _ input: CoreDataSnapshot,
+        preservingVersionIDs: Set<UUID> = []
     ) throws -> CoreDataSnapshot {
         var snapshot = input
 
@@ -306,7 +316,7 @@ enum CoreDataSnapshotNormalizer {
                       version.definitionID
                           == occurrence.definitionID else {
                     throw CoreDatabaseError.invalidData(
-                        "タスク：固定した定義の版が見つかりません。")
+                        "タスク：表示用コピーが見つかりません。")
                 }
                 occurrence.frozenVersionID = mapped
             } else if occurrence.status != .pending
@@ -321,7 +331,16 @@ enum CoreDataSnapshotNormalizer {
             }
             snapshot.occurrences[index] = occurrence
         }
-        snapshot.versions = versionsByHash.values.sorted {
+        let referencedVersionIDs = Set(
+            snapshot.occurrences.compactMap(\.frozenVersionID))
+        let preservedVersionIDs = Set(
+            preservingVersionIDs.map {
+                versionIDMap[$0] ?? $0
+            })
+        snapshot.versions = versionsByHash.values.filter {
+            referencedVersionIDs.contains($0.id)
+                || preservedVersionIDs.contains($0.id)
+        }.sorted {
             $0.createdAt < $1.createdAt
         }
 

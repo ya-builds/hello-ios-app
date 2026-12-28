@@ -1,5 +1,6 @@
 import Foundation
 import SQLite3
+import UIKit
 
 /// A tag as stored in SQLite. The name remains the value used by
 /// the existing screens and backup format, while the stable ID is
@@ -129,15 +130,48 @@ struct CoreDataSnapshot: Equatable {
 enum CoreDatabaseError: LocalizedError {
     case unavailable(String)
     case invalidData(String)
-    case sqlite(String)
+    case sqlite(String, code: Int32? = nil)
 
     var errorDescription: String? {
         switch self {
         case .unavailable(let message),
-             .invalidData(let message),
-             .sqlite(let message):
+             .invalidData(let message):
             return message
+        case .sqlite:
+            // SQLite's own wording (for example
+            // "authorization denied") is diagnostic detail,
+            // not a user-facing explanation.
+            return "データベース：今は保存データを読めません。端末のロック解除後に開き直してください。"
         }
+    }
+
+    /// Raw detail kept for diagnostics only.
+    var diagnosticDescription: String {
+        switch self {
+        case .unavailable(let message),
+             .invalidData(let message):
+            return message
+        case .sqlite(let message, let code):
+            if let code {
+                return "sqlite code=\(code) message=\(message)"
+            }
+            return "sqlite message=\(message)"
+        }
+    }
+
+    /// SQLITE_AUTH / SQLITE_CANTOPEN while protected data is
+    /// not yet available is a temporary state after a reboot,
+    /// not evidence that the stored data is broken.
+    var isTemporarilyUnavailable: Bool {
+        guard case .sqlite(let message, let code) = self else {
+            return false
+        }
+        if code == SQLITE_AUTH || code == SQLITE_CANTOPEN {
+            return true
+        }
+        let lowered = message.lowercased()
+        return lowered.contains("authorization denied")
+            || lowered.contains("unable to open database file")
     }
 }
 
@@ -191,7 +225,7 @@ final class SQLiteConnection {
                 String(cString: sqlite3_errmsg($0))
             } ?? "SQLiteを開けませんでした"
             if let opened { sqlite3_close(opened) }
-            throw CoreDatabaseError.sqlite(message)
+            throw CoreDatabaseError.sqlite(message, code: result)
         }
         handle = opened
         sqlite3_busy_timeout(opened, 5_000)
@@ -228,6 +262,11 @@ final class SQLiteConnection {
         return String(cString: sqlite3_errmsg(handle))
     }
 
+    private var lastErrorCode: Int32? {
+        guard let handle else { return nil }
+        return sqlite3_errcode(handle)
+    }
+
     func execute(_ sql: String,
                  values: [CoreDatabaseValue] = []) throws {
         _ = try query(sql, values: values)
@@ -244,7 +283,7 @@ final class SQLiteConnection {
         let prepare = sqlite3_prepare_v2(
             handle, sql, -1, &statement, nil)
         guard prepare == SQLITE_OK, let statement else {
-            throw CoreDatabaseError.sqlite(lastError)
+            throw CoreDatabaseError.sqlite(lastError, code: lastErrorCode)
         }
         defer { sqlite3_finalize(statement) }
         for (offset, value) in values.enumerated() {
@@ -274,7 +313,7 @@ final class SQLiteConnection {
                 }
             }
             guard bound == SQLITE_OK else {
-                throw CoreDatabaseError.sqlite(lastError)
+                throw CoreDatabaseError.sqlite(lastError, code: lastErrorCode)
             }
         }
         var rows: [[CoreDatabaseValue]] = []
@@ -317,7 +356,7 @@ final class SQLiteConnection {
             } else if step == SQLITE_DONE {
                 return rows
             } else {
-                throw CoreDatabaseError.sqlite(lastError)
+                throw CoreDatabaseError.sqlite(lastError, code: lastErrorCode)
             }
         }
     }
@@ -733,6 +772,13 @@ enum CoreDatabasePreparation: Equatable {
     case ready
     case newInstall
     case migrationRequired
+    /// The database exists but cannot be opened yet, most
+    /// likely because protected data is unavailable before
+    /// the first unlock after a reboot. This is not a
+    /// contradiction and must be rechecked when protected
+    /// data becomes available or the app returns to the
+    /// foreground.
+    case temporarilyUnavailable([String])
     /// `protectAll` is true when the database itself cannot
     /// be trusted (unreadable, broken relations, missing
     /// first-launch flag), so no unit may be overwritten. It
@@ -969,6 +1015,28 @@ enum CoreDatabase {
     /// or deletes anything: a stale temporary migration
     /// database is left for the next migration / creation to
     /// discard, and is never promoted.
+    /// Forgets only the cached startup decision, never any
+    /// stored data. Called when protected data becomes
+    /// available and when the app returns to the foreground,
+    /// so a temporary failure before the first unlock does
+    /// not stick for the life of the process.
+    static func invalidatePreparationCache() {
+        lock.lock()
+        defer { lock.unlock() }
+        // A ready decision stays cached (rechecking it
+        // would mean a full integrity check on every
+        // foreground return). Only an unready decision is
+        // forgotten and rechecked.
+        if let cache = preparationCache,
+           cache.result != .ready {
+            invalidatePreparationCacheLocked()
+        }
+    }
+
+    static var isProtectedDataAvailable: Bool {
+        UIApplication.shared.isProtectedDataAvailable
+    }
+
     static func preparation() -> CoreDatabasePreparation {
         lock.lock()
         defer { lock.unlock() }
@@ -979,7 +1047,15 @@ enum CoreDatabase {
             if let cache = preparationCache,
                cache.database == databaseIdentity,
                cache.marker == markerIdentity {
-                return cache.result
+                if case .temporarilyUnavailable = cache.result,
+                   isProtectedDataAvailable {
+                    // Protected data can be read now: forget
+                    // the temporary decision and inspect again
+                    // instead of keeping the empty-looking state.
+                    invalidatePreparationCacheLocked()
+                } else {
+                    return cache.result
+                }
             }
             // A different database or marker file than the
             // cached decision was made for: the old decision,
@@ -1020,6 +1096,19 @@ enum CoreDatabase {
                     migrationCompleted:
                         inspection.migrationCompleted)
             } catch let error as CoreDatabaseError {
+                PageDiagnostic.record(
+                    "保存データ読み込み失敗 "
+                    + error.diagnosticDescription
+                    + " protectedDataAvailable="
+                    + String(isProtectedDataAvailable))
+                if error.isTemporarilyUnavailable,
+                   !isProtectedDataAvailable {
+                    return cacheAndReturn(
+                        .temporarilyUnavailable([
+                            "データベース：今は保存データを読めません。端末のロック解除後に開き直してください。"
+                        ]),
+                        migrationCompleted: nil)
+                }
                 return cacheAndReturn(
                     .anomaly(
                         [error.localizedDescription],
@@ -1151,7 +1240,8 @@ enum CoreDatabase {
             removeTemporaryDatabaseLocked()
         case .migrationRequired:
             try migrateLocked()
-        case .anomaly(let messages, _):
+        case .anomaly(let messages, _),
+             .temporarilyUnavailable(let messages):
             throw CoreDatabaseError.invalidData(
                 messages.joined(separator: "\n"))
         }
@@ -1178,7 +1268,7 @@ enum CoreDatabase {
             }
         case .migrationRequired:
             try? migrateLocked()
-        case .newInstall, .anomaly:
+        case .newInstall, .anomaly, .temporarilyUnavailable:
             return
         }
     }
@@ -2429,9 +2519,14 @@ extension CoreDatabase {
     /// (with their occurrences) and frozen versions that the
     /// caller did not mention are kept: saving only the
     /// visible definitions must not erase the past. Removing
-    /// them is explicit (`deleteDeletedTaskDefinitions`,
-    /// `deleteUnusedTaskVersions`), as is a full snapshot
-    /// replace, which clears the tables before calling this.
+    /// deleted definitions is explicit
+    /// (`deleteDeletedTaskDefinitions`), as is a full
+    /// snapshot replace, which clears the tables before
+    /// calling this. The one automatic removal is a frozen
+    /// version no occurrence references any more: the
+    /// normalizer drops it, except when an occurrence row
+    /// could not be read and its raw `version_id` is the
+    /// only evidence of the reference.
     ///
     /// With `replaceTags` (the domain save), `tagKinds` is
     /// the complete set of current task tags, which is how
@@ -2490,8 +2585,27 @@ extension CoreDatabase {
         snapshot.versions = input.versions + preservedVersions
         snapshot.displayOrder = try readDisplayOrder(
             tags: snapshot.tags, in: db)
+        // Occurrence rows whose payload could not be read
+        // are absent from `existing.occurrences`, so their
+        // reference cannot be judged from the decoded data.
+        // Keep the versions their raw `version_id` names.
+        let readableOccurrenceIDs = Set(
+            existing.occurrences.map(\.id.uuidString))
+        var uncertainVersionIDs: Set<UUID> = []
+        for row in try db.query(
+            "SELECT id,version_id FROM task_occurrences") {
+            guard row.count >= 2,
+                  let occurrenceID = row[0].string,
+                  !readableOccurrenceIDs.contains(occurrenceID),
+                  let versionID = row[1].string
+                      .flatMap(UUID.init(uuidString:))
+            else { continue }
+            uncertainVersionIDs.insert(versionID)
+        }
         let normalized = try CoreDataSnapshotNormalizer
-            .normalized(snapshot)
+            .normalized(
+                snapshot,
+                preservingVersionIDs: uncertainVersionIDs)
         let normalizedKindByTagName = Dictionary(
             uniqueKeysWithValues: normalized.tags.map {
                 ($0.name, $0.kind)
@@ -4148,16 +4262,13 @@ extension CoreDatabase {
 
     // MARK: Cleanup and deletion-pending sites
 
-    static func unusedTaskVersions() -> [TaskDefinitionVersion] {
-        let data = loadTaskData()
-        let used = Set(data.occurrences.compactMap(\.frozenVersionID))
-        return data.versions.filter { !used.contains($0.id) }
-    }
-
-    /// Explicit removal, for confirmed cleanup. Ordinary task
-    /// saves preserve unused versions, so this deletes rows
-    /// directly and still refuses any version an occurrence
-    /// references.
+    /// Explicit removal of named versions, for a replace
+    /// import dropping versions the backup does not carry.
+    /// Ordinary task saves already drop versions nothing
+    /// references; this still refuses any version an
+    /// occurrence references, judged by the raw
+    /// `version_id` column so an unreadable occurrence row
+    /// keeps its version.
     static func deleteUnusedTaskVersions(ids: Set<UUID>) {
         guard !ids.isEmpty, !protected("tasks") else { return }
         try? transaction {
@@ -4212,9 +4323,12 @@ extension CoreDatabase {
     }
 
     /// Explicitly removes deleted definitions and their
-    /// occurrences, for confirmed cleanup. Frozen versions
-    /// are left for `deleteUnusedTaskVersions`. Active
-    /// definitions are never removed here.
+    /// occurrences, for a replace import. Frozen versions
+    /// those occurrences were the last to reference go with
+    /// them, in the same transaction; the raw `version_id`
+    /// column decides, so an unreadable occurrence row
+    /// keeps its version. Active definitions are never
+    /// removed here.
     static func deleteDeletedTaskDefinitions(ids: Set<UUID>) {
         guard !ids.isEmpty, !protected("tasks") else { return }
         try? transaction {
@@ -4238,6 +4352,15 @@ extension CoreDatabase {
                             + "AND deleted_at IS NOT NULL",
                         values: [.text(id.uuidString)])
                 }
+                try db.execute(
+                    """
+                    DELETE FROM task_definition_versions
+                    WHERE NOT EXISTS (
+                        SELECT 1 FROM task_occurrences
+                        WHERE version_id
+                            = task_definition_versions.id
+                    )
+                    """)
             }
         }
     }

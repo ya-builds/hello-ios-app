@@ -937,6 +937,91 @@ enum PhoneWidgetAppGroup {
     }
 }
 
+/// Version diagnostic for Settings -> Data -> 診断: the app
+/// version, the widget extensions installed inside this
+/// app bundle, and the version of the extension process
+/// that last actually ran (recorded by the extension
+/// itself into the App Group from its timeline providers
+/// and widget button intents). Live Activity button
+/// intents run in the app process, so they are not used
+/// as proof of the extension version. Nothing here is a
+/// setting or part of a backup; the run record is
+/// diagnostic state only and is not cleared with the log,
+/// so it still shows which extension ran last.
+enum WidgetExtensionRunDiagnostic {
+    /// Compile-time marker proving this recording code is
+    /// in the running extension binary, independent of the
+    /// bundle version strings.
+    static let compileMarker = "extRunDiag1"
+    private static let key = "widgetExtension.lastRun.v1"
+
+    private static func versionText(_ bundle: Bundle) -> String {
+        let version = bundle.object(
+            forInfoDictionaryKey: "CFBundleShortVersionString")
+            as? String ?? "不明"
+        let build = bundle.object(
+            forInfoDictionaryKey: "CFBundleVersion")
+            as? String ?? "不明"
+        return "\(version)/build\(build)"
+    }
+
+    /// Called from the widget extension's timeline
+    /// providers and widget button intents. A no-op in
+    /// the app process, and nothing is recorded when the
+    /// App Group is unavailable (that itself is shown by
+    /// the missing record beside the installed version).
+    static func recordExtensionRun(source: String) {
+        guard Bundle.main.bundleURL.pathExtension == "appex",
+              let defaults = PhoneWidgetAppGroup.defaults
+        else { return }
+        let formatter = DateFormatter()
+        formatter.dateFormat = "yyyy-MM-dd HH:mm:ss"
+        let line = "\(versionText(Bundle.main))"
+            + " marker=\(compileMarker)"
+            + " AppGroup=\(PhoneWidgetAppGroup.isAvailable ? "あり" : "なし")"
+            + " \(formatter.string(from: Date()))"
+            + " 経路=\(source)"
+        defaults.set(line, forKey: key)
+    }
+
+    /// Lines for the diagnostic section, app process only:
+    /// app version, each installed PlugIns/*.appex with
+    /// its version/build and bundle-id suffix, and the
+    /// last extension run recorded above.
+    static var summaryText: String {
+        var lines = ["本体 \(versionText(Bundle.main))"]
+        let plugIns = Bundle.main.bundleURL
+            .appendingPathComponent("PlugIns")
+        let urls = (try? FileManager.default
+            .contentsOfDirectory(
+                at: plugIns, includingPropertiesForKeys: nil))
+            ?? []
+        let extensions = urls
+            .filter { $0.pathExtension == "appex" }
+            .sorted { $0.lastPathComponent < $1.lastPathComponent }
+        if extensions.isEmpty {
+            lines.append("インストール済み拡張 なし")
+        }
+        for url in extensions {
+            guard let bundle = Bundle(url: url) else {
+                lines.append(
+                    "インストール済み拡張 \(url.lastPathComponent) 読めません")
+                continue
+            }
+            let suffix = (bundle.bundleIdentifier ?? "")
+                .split(separator: ".").last.map(String.init)
+                ?? url.deletingPathExtension().lastPathComponent
+            lines.append(
+                "インストール済み拡張 \(suffix) \(versionText(bundle))")
+        }
+        let lastRun = PhoneWidgetAppGroup.defaults?
+            .string(forKey: key)
+        lines.append(
+            "拡張が最後に動いた版 \(lastRun ?? "まだ記録なし")")
+        return lines.joined(separator: "\n")
+    }
+}
+
 /// Storage shared between the iPhone app and its widget extension.
 enum PhoneWidgetStore {
     static var appGroupID: String { PhoneWidgetAppGroup.id }

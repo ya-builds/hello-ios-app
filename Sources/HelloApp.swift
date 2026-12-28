@@ -24,14 +24,25 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
     }
 
     func applicationDidBecomeActive(_ application: UIApplication) {
+        // Forget only the cached startup decision so a
+        // temporary failure before the first unlock is
+        // rechecked now that the app is in the foreground.
+        CoreDatabase.invalidatePreparationCache()
         // The scene may not have existed at launch; the
         // overlay also installs itself on scene activation.
         NetworkActivityOverlay.installIfNeeded()
+        guard !StartupGuard.blocksDerivedRebuild else { return }
         // Launch / foreground return: an auto-started phase
         // is saved and synced to every surface here, even
         // before (or without) the list screen refreshing.
         PomodoroSyncCoordinator.reconcile(
             source: "前面復帰", forceSync: true)
+    }
+
+    func applicationProtectedDataDidBecomeAvailable(
+        _ application: UIApplication
+    ) {
+        CoreDatabase.invalidatePreparationCache()
     }
 
     func application(_ application: UIApplication, performActionFor shortcutItem: UIApplicationShortcutItem, completionHandler: @escaping (Bool) -> Void) {
@@ -310,6 +321,7 @@ struct HelloApp: App {
 /// stores) exist, so nothing is seeded, saved, pruned or rebuilt
 /// before the user has seen a contradiction.
 private struct StartupGateView: View {
+    @Environment(\.scenePhase) private var scenePhase
     @State private var evaluation = StartupGuard.evaluateDetailed()
     @State private var proceeded = false
     @State private var migrationError: String?
@@ -363,9 +375,10 @@ private struct StartupGateView: View {
                             "移行できませんでした。元のデータは消していません。"
                     }
                 } catch {
+                    PageDiagnostic.record(
+                        "移行失敗 " + String(describing: error))
                     migrationError =
-                        "移行できませんでした。元のデータは消していません。\n"
-                        + error.localizedDescription
+                        "移行できませんでした。元のデータは消していません。"
                 }
             }
         } else {
@@ -386,9 +399,11 @@ private struct StartupGateView: View {
                         startupError = nil
                         proceeded = true
                     } catch {
+                        PageDiagnostic.record(
+                            "初期データ投入失敗 "
+                            + String(describing: error))
                         startupError =
-                            "初期データを入れられませんでした。元のデータは消していません。\n"
-                            + error.localizedDescription
+                            "初期データを入れられませんでした。元のデータは消していません。"
                     }
                 },
                 onUseAsIs: {
@@ -406,10 +421,29 @@ private struct StartupGateView: View {
                             startupError = nil
                             proceeded = true
                         } catch {
+                            PageDiagnostic.record(
+                                "データベース作成失敗 "
+                                + String(describing: error))
                             startupError =
-                                "データベースを作れませんでした。\n"
-                                + error.localizedDescription
+                                "データベースを作れませんでした。元のデータは消していません。"
                         }
+                    } else if evaluation.protectedUnits.count
+                        == StartupGuard.Unit.allCases.count {
+                        // Every unit is unreadable: entering
+                        // the normal screen would look empty
+                        // and invite rebuilding derived copies
+                        // from that empty state. Stay on a
+                        // retry screen instead.
+                        StartupGuard.setProtectedUnits(
+                            evaluation.protectedUnits)
+                        evaluation = StartupGuard.Evaluation(
+                            decision: .temporarilyUnavailable(
+                                evaluation.decision.messages.isEmpty
+                                    ? ["データベース：今は保存データを読めません。端末のロック解除後に開き直してください。"]
+                                    : evaluation.decision.messages),
+                            unitStates: evaluation.unitStates,
+                            protectedUnits: evaluation.protectedUnits,
+                            markerExists: evaluation.markerExists)
                     } else {
                         StartupGuard.setProtectedUnits(
                             evaluation.protectedUnits)
@@ -430,9 +464,11 @@ private struct StartupGateView: View {
                                 .createEmptyDatabase()
                             StartupGuard.clearProtectedUnits()
                         } catch {
+                            PageDiagnostic.record(
+                                "データベース作成失敗 "
+                                + String(describing: error))
                             startupError =
-                                "データベースを作れませんでした。\n"
-                                + error.localizedDescription
+                                "データベースを作れませんでした。元のデータは消していません。"
                             return
                         }
                     } else {
@@ -444,7 +480,34 @@ private struct StartupGateView: View {
                     UserDefaults.standard.set(
                         true, forKey: "pocketLink.pendingOpenSettings")
                     proceeded = true
+                },
+                onRetry: {
+                    retryEvaluation()
                 })
+            .onChange(of: scenePhase) { _, phase in
+                if phase == .active, !proceeded {
+                    retryEvaluation()
+                }
+            }
+            .onReceive(NotificationCenter.default.publisher(
+                for: UIApplication
+                    .protectedDataDidBecomeAvailableNotification)
+            ) { _ in
+                if !proceeded {
+                    retryEvaluation()
+                }
+            }
+        }
+    }
+
+    /// Forgets the cached decision (not any data) and
+    /// reads the saved data again.
+    private func retryEvaluation() {
+        CoreDatabase.invalidatePreparationCache()
+        startupError = nil
+        evaluation = StartupGuard.evaluateDetailed()
+        if evaluation.decision == .normal {
+            StartupGuard.clearProtectedUnits()
         }
     }
 

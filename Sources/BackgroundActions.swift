@@ -1171,6 +1171,7 @@ enum ShareSiteImporter {
 enum BackgroundNotificationUpdater {
     static func rebuild(linkStore: LinkStore,
                         taskStore: TaskStore) async {
+        guard !StartupGuard.blocksDerivedRebuild else { return }
         let notificationStore = RemainingNotificationStore()
         let reminderStore = ReminderStore()
         let context = RemainingNotificationContext(
@@ -1220,6 +1221,7 @@ enum BackgroundHomeUpdater {
     }
 
     static func run() async {
+        guard !StartupGuard.blocksDerivedRebuild else { return }
         let linkStore = LinkStore()
         let taskStore = TaskStore(generateOnInit: false)
         ShareSiteImporter.importInboxInBackground(linkStore: linkStore)
@@ -2098,6 +2100,16 @@ final class BackupSettingsStore: ObservableObject {
             recordError("保存先フォルダが未設定です。")
             return
         }
+        if StartupGuard.blocksDerivedRebuild {
+            // Never create a near-empty backup generation
+            // (and prune an older good one) while centre
+            // data cannot be read.
+            if !respectWeekday {
+                recordError(
+                    "保存データを読めていないため、バックアップを止めました。")
+            }
+            return
+        }
         isRunning = true
         defer { isRunning = false }
         let runDate = Date()
@@ -2373,8 +2385,14 @@ final class BackupSettingsStore: ObservableObject {
 
     enum BackupError: LocalizedError {
         case folderNotConfigured
+        case dataUnavailable
         var errorDescription: String? {
-            "保存先フォルダが未設定です。"
+            switch self {
+            case .folderNotConfigured:
+                return "保存先フォルダが未設定です。"
+            case .dataUnavailable:
+                return "保存データを読めていないため、バックアップを止めました。"
+            }
         }
     }
 }
@@ -2421,6 +2439,9 @@ enum CombinedBackupBuilder {
         pendingSavedPages:
             [SavedPageBackupManifest.PendingSavedPage]? = nil
     ) async throws -> URL {
+        guard !StartupGuard.blocksDerivedRebuild else {
+            throw BackupSettingsStore.BackupError.dataUnavailable
+        }
         let combined = await makeCombinedBackup(
             linkStore: linkStore, taskStore: taskStore,
             reminderStore: reminderStore,

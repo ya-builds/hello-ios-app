@@ -70,6 +70,15 @@ struct DynamicIslandFixedTextView: View {
     var template: String
     var color: Color = .white
     var needsTicking: Bool = false
+    /// Compact leading side only: draw as a plain one-line
+    /// text instead of through the clipped-title layout, so
+    /// the small island never depends on that custom layout
+    /// for its left side. The text keeps its natural finite
+    /// width and is clipped where the region runs out, with
+    /// no ellipsis, as before; a very long text can push the
+    /// name beside it further than the clipped layout did.
+    /// The right side and minimal keep the clipped layout.
+    var plainCompact: Bool = false
     var values: (Date) -> LiveActivityFixedTextValues
 
     var body: some View {
@@ -82,13 +91,36 @@ struct DynamicIslandFixedTextView: View {
         }
     }
 
+    @ViewBuilder
     private func text(at date: Date) -> some View {
-        Text(LiveActivityFixedTextFormat.expand(
-            template, values: values(date)))
-            .font(.subheadline.weight(.bold))
-            .foregroundStyle(color)
-            .lineLimit(1)
-            .surfaceTitleClipped()
+        let expanded = LiveActivityFixedTextFormat.expand(
+            template, values: values(date))
+        if plainCompact {
+            Text(expanded)
+                .font(.subheadline.weight(.bold))
+                .foregroundStyle(color)
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
+                .clipped()
+        } else {
+            Text(expanded)
+                .font(.subheadline.weight(.bold))
+                .foregroundStyle(color)
+                .lineLimit(1)
+                .surfaceTitleClipped()
+        }
+    }
+
+    /// Diagnostic metadata for the compact leading fixed
+    /// text: whether the expansion is empty, its character
+    /// count, and whether it ticks. The string itself is
+    /// never recorded.
+    var compactDiagnosticSummary: String {
+        let expanded = LiveActivityFixedTextFormat.expand(
+            template, values: values(Date()))
+        return "固定左空=\(expanded.isEmpty ? "あり" : "なし")"
+            + "/固定左文字数=\(expanded.count)"
+            + "/固定左刻む=\(needsTicking ? "あり" : "なし")"
     }
 }
 
@@ -421,6 +453,79 @@ enum LiveActivityButtonAction {
     case remaining(entryID: String, action: String)
 }
 
+/// Button row that always reports a finite size.
+///
+/// The capsule labels use `maxWidth: .infinity` so the
+/// buttons share the Lock Screen width equally. In the
+/// expanded Dynamic Island the bottom region may be
+/// proposed no width at all, and a plain HStack then
+/// reports the infinity back, which can leave the whole
+/// island blank. This row instead divides a finite
+/// proposed width equally, and with no usable proposal
+/// falls back to the buttons' own ideal widths. No fixed
+/// width is introduced: every bound comes from the
+/// proposal or from the buttons themselves. The Lock
+/// Screen, which proposes a finite width, keeps the
+/// equal-share look as before.
+struct LiveActivityFiniteButtonRow: Layout {
+    var spacing: CGFloat = 8
+
+    private func finite(_ value: CGFloat?) -> CGFloat? {
+        value.flatMap { $0.isFinite ? max(0, $0) : nil }
+    }
+
+    private func widths(
+        proposal: ProposedViewSize, subviews: Subviews
+    ) -> [CGFloat] {
+        guard !subviews.isEmpty else { return [] }
+        let gaps = spacing * CGFloat(subviews.count - 1)
+        if let proposed = finite(proposal.width) {
+            let each = max(0, (proposed - gaps)
+                / CGFloat(subviews.count))
+            return Array(repeating: each, count: subviews.count)
+        }
+        return subviews.map { subview in
+            let ideal = subview.sizeThatFits(.unspecified).width
+            return ideal.isFinite ? max(0, ideal) : 0
+        }
+    }
+
+    func sizeThatFits(
+        proposal: ProposedViewSize,
+        subviews: Subviews,
+        cache: inout ()
+    ) -> CGSize {
+        let widths = widths(proposal: proposal, subviews: subviews)
+        guard !widths.isEmpty else { return .zero }
+        let gaps = spacing * CGFloat(widths.count - 1)
+        let height = zip(subviews, widths).map { subview, width in
+            let size = subview.sizeThatFits(
+                ProposedViewSize(width: width, height: nil))
+            return size.height.isFinite ? max(0, size.height) : 0
+        }.max() ?? 0
+        return CGSize(
+            width: widths.reduce(0, +) + gaps,
+            height: height)
+    }
+
+    func placeSubviews(
+        in bounds: CGRect,
+        proposal: ProposedViewSize,
+        subviews: Subviews,
+        cache: inout ()
+    ) {
+        let widths = widths(proposal: proposal, subviews: subviews)
+        var x = bounds.minX
+        for (subview, width) in zip(subviews, widths) {
+            subview.place(
+                at: CGPoint(x: x, y: bounds.minY),
+                proposal: ProposedViewSize(
+                    width: width, height: bounds.height))
+            x += width + spacing
+        }
+    }
+}
+
 struct LiveActivityCapsuleButton: View {
     let title: String
     let icon: String
@@ -632,7 +737,7 @@ struct PomodoroLiveActivityButtons: View {
 
     var body: some View {
         if state.appLockDisplay == .show {
-            HStack(spacing: 8) {
+            LiveActivityFiniteButtonRow(spacing: 8) {
                 switch state.effectivePhase(isStale: isStale) {
                 case .focus, .breakTime, .longBreak:
                     button(action: "togglePause",
@@ -1033,7 +1138,7 @@ struct StartedEntryLiveActivityButtons: View {
 
     var body: some View {
         if state.appLockDisplay == .show {
-            HStack(spacing: 8) {
+            LiveActivityFiniteButtonRow(spacing: 8) {
                 ForEach(Array(slots.enumerated()),
                         id: \.offset) { _, slot in
                     switch slot {
@@ -1435,7 +1540,8 @@ struct StartedEntryDynamicIslandPieces {
                 fixedTextView: state.leadingItems.contains(.fixedText)
                     && state.appLockDisplay != .hide
                     ? AnyView(fixedTextView(
-                        template: state.effectiveFixedText))
+                        template: state.effectiveFixedText,
+                        plainCompact: true))
                     : nil)
             .accessibilityLabel(state.displayTitle(kind: effectiveKind))
         }
@@ -1502,7 +1608,7 @@ struct StartedEntryDynamicIslandPieces {
     }
 
     private func fixedTextView(
-        template: String
+        template: String, plainCompact: Bool = false
     ) -> DynamicIslandFixedTextView {
         DynamicIslandFixedTextView(
             template: template,
@@ -1510,7 +1616,19 @@ struct StartedEntryDynamicIslandPieces {
             needsTicking: template.contains("%3")
                 || template.contains("%A")
                 || template.contains("%B"),
+            plainCompact: plainCompact,
             values: { fixedTextValues(at: $0) })
+    }
+
+    /// Compact-left fixed-text metadata for diagnostics,
+    /// or nil when the item is off or hidden by the lock
+    /// display. No string content is included.
+    var compactLeftFixedTextDiagnostic: String? {
+        guard state.leadingItems.contains(.fixedText),
+              state.appLockDisplay != .hide else { return nil }
+        return fixedTextView(
+            template: state.effectiveFixedText,
+            plainCompact: true).compactDiagnosticSummary
     }
 
     @ViewBuilder
@@ -2091,12 +2209,17 @@ struct RemainingLiveActivityPomodoroButton: View {
                 }
                 .buttonStyle(.plain)
             } else {
-                LiveActivityCapsuleButton(
-                    title: nextAction.title, icon: nextAction.icon,
-                    inkHex: state.inkHex, interactive: interactive,
-                    height: fullButtonHeight,
-                    fontSize: fullButtonFontSize,
-                    action: .pomodoro(nextAction.action))
+                // Finite row even for one button: the expanded
+                // island may propose no width, and the label's
+                // maxWidth infinity must not be reported back.
+                LiveActivityFiniteButtonRow(spacing: 8) {
+                    LiveActivityCapsuleButton(
+                        title: nextAction.title, icon: nextAction.icon,
+                        inkHex: state.inkHex, interactive: interactive,
+                        height: fullButtonHeight,
+                        fontSize: fullButtonFontSize,
+                        action: .pomodoro(nextAction.action))
+                }
             }
         }
     }
@@ -2139,18 +2262,20 @@ struct RemainingLiveActivityLockContent: View {
             if isZeroState {
                 // Zero state only: keep the header and the
                 // tomato/character bar together at their
-                // ideal height and centre the pair in the
+                // natural height and centre the pair in the
                 // full card height the Lock Screen
                 // proposes. The spacers make the centring
-                // explicit and the fixed pair height keeps
-                // the extra card height outside the pair;
-                // alignment alone left the header at the
-                // top and the character at the bottom on
-                // device (直近0件 and おしまい).
+                // explicit and put the extra card height
+                // above and below the pair; alignment alone
+                // left the header at the top and the
+                // character at the bottom on device
+                // (直近0件 and おしまい). The pair height is
+                // not fixed: fixing it to a computed height
+                // counted the character in both rows and
+                // split the pair apart inside the frame.
                 VStack(spacing: 0) {
                     Spacer(minLength: 0)
                     contentStack
-                        .frame(height: zeroContentHeight)
                     Spacer(minLength: 0)
                 }
                 .frame(maxHeight: .infinity)
@@ -2207,15 +2332,14 @@ struct RemainingLiveActivityLockContent: View {
                     // number only duplicates it.
                     EmptyView()
                 }
-                // The header row keeps the height it had
-                // with the character beside the text (its
-                // drawn frame is 1.1 times the size), so
-                // the centered header text stays in the
-                // same place and the settings preview row
-                // cannot report a shorter height and clip
-                // the header text when switching to
-                // 直近0 / 未完0.
-                .frame(height: zeroHeaderHeight)
+                // With rows hidden but tasks remaining, the
+                // character sits beside the header and the
+                // row keeps its height. In the zero state
+                // the character is in the bar below, so the
+                // header row is the text's natural height
+                // and the pair stays together.
+                .frame(height: isZeroState
+                       ? nil : headerHeightWithCharacter)
                 HStack(spacing: 8) {
                     if isZeroState {
                         // Keep the tomato button's place
@@ -2266,27 +2390,13 @@ struct RemainingLiveActivityLockContent: View {
         max(28, lockCharacterSize(standard: standard) * 1.1)
     }
 
-    /// Height of the zero-state header row: the character
-    /// frame it had beside the text (1.1 times its size,
-    /// as drawn) or the header text, whichever is taller,
-    /// so the centered text keeps its place.
-    private var zeroHeaderHeight: CGFloat {
+    /// Height of the header row when the character sits
+    /// beside the text: the character frame (1.1 times its
+    /// size, as drawn) or the header text, whichever is
+    /// taller, so the centered text keeps its place.
+    private var headerHeightWithCharacter: CGFloat {
         max(lockCharacterSize(standard: 42) * 1.1,
             lockHeaderFontSize)
-    }
-
-    /// Ideal height of the zero-state pair: the header row,
-    /// the stack spacing (4), the tomato/character bar and
-    /// the vertical padding (6 top and bottom), all values
-    /// the content stack already uses. Fixing the pair to
-    /// this height keeps the card's extra height in the
-    /// spacers above and below instead of between the rows.
-    /// A large character or text size grows the pair through
-    /// the same terms; if it ever exceeds the card height
-    /// the spacers shrink to nothing first.
-    private var zeroContentHeight: CGFloat {
-        zeroHeaderHeight + 4
-            + bottomBarHeight(standard: 42) + 12
     }
 
     private var lockHeaderFontSize: CGFloat {
@@ -2482,7 +2592,8 @@ struct RemainingDynamicIslandPieces {
                 fixedTextView: state.effectiveLeadingItems.contains(.fixedText)
                     && state.appLockDisplay != .hide
                     ? AnyView(fixedTextView(
-                        template: state.effectiveFixedTextForIsland))
+                        template: state.effectiveFixedTextForIsland,
+                        plainCompact: true))
                     : nil)
             .accessibilityLabel(state.remainingCount == 0
                                 ? "タスクはおしまい"
@@ -2491,14 +2602,26 @@ struct RemainingDynamicIslandPieces {
     }
 
     private func fixedTextView(
-        template: String
+        template: String, plainCompact: Bool = false
     ) -> DynamicIslandFixedTextView {
         DynamicIslandFixedTextView(
             template: template,
             color: overdueColor ?? .white,
             needsTicking: template.contains("%A")
                 || template.contains("%B"),
+            plainCompact: plainCompact,
             values: { state.fixedTextValues(at: $0) })
+    }
+
+    /// Compact-left fixed-text metadata for diagnostics,
+    /// or nil when the item is off or hidden by the lock
+    /// display. No string content is included.
+    var compactLeftFixedTextDiagnostic: String? {
+        guard state.effectiveLeadingItems.contains(.fixedText),
+              state.appLockDisplay != .hide else { return nil }
+        return fixedTextView(
+            template: state.effectiveFixedTextForIsland,
+            plainCompact: true).compactDiagnosticSummary
     }
 
     @ViewBuilder

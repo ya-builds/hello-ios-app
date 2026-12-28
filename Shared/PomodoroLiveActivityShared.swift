@@ -363,8 +363,13 @@ enum LiveActivityDynamicIslandPriority {
             && (state.rightDisplay == .none
                 || (state.rightDisplay == .fixedText
                     && (state.rightFixedText ?? "").isEmpty))
+        let fixed = StartedEntryDynamicIslandPieces(
+            state: state, entryID: "",
+            kind: state.selectedItem.kind)
+            .compactLeftFixedTextDiagnostic
         return "左=[\(state.leadingItems.rawNames.joined(separator: ","))]"
             + "/左空=\(leftEmpty ? "あり" : "なし")"
+            + (fixed.map { "/" + $0 } ?? "/固定左=なし")
             + "/右=\(state.rightDisplay.rawValue)"
             + "/右空=\(rightEmpty ? "あり" : "なし")"
     }
@@ -384,8 +389,11 @@ enum LiveActivityDynamicIslandPriority {
                         .compactMap(\.scheduledStartAt).isEmpty)
                 || (right == .fixedText
                     && (state.effectiveRightFixedText ?? "").isEmpty))
+        let fixed = RemainingDynamicIslandPieces(state: state)
+            .compactLeftFixedTextDiagnostic
         return "左=[\(items.rawNames.joined(separator: ","))]"
             + "/左空=\(leftEmpty ? "あり" : "なし")"
+            + (fixed.map { "/" + $0 } ?? "/固定左=なし")
             + "/右=\(right.rawValue)"
             + "/右空=\(rightEmpty ? "あり" : "なし")"
             + "/0件個別=\(state.usesZeroDynamicIslandSettings ? "あり" : "なし")"

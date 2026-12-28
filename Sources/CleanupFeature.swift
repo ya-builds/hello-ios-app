@@ -23,14 +23,12 @@ struct CleanupItem: Identifiable, Equatable {
         case savedPages
         case taskPhoto
         case dailyPhoto
-        case unusedTaskVersion
 
         var label: String {
             switch self {
             case .savedPages: return "保存ページ"
             case .taskPhoto: return "タスクの写真"
             case .dailyPhoto: return "日別記録の写真"
-            case .unusedTaskVersion: return "使われていない固定版"
             }
         }
     }
@@ -58,49 +56,28 @@ struct CleanupItem: Identifiable, Equatable {
     /// Saved pages only: the site whose catalogue rows are
     /// removed together with the files.
     var siteID: UUID? = nil
-    /// Unused task versions only: the version row to delete.
-    var versionID: UUID? = nil
 }
 
-/// Finds stored files (and unused frozen task versions) whose
-/// referencing record is gone, so the user can review and delete
-/// them. References are judged from the SQLite centre database.
-/// Nothing here runs on its own: the only automatic path is
+/// Finds stored files whose referencing record is gone, so
+/// the user can review and delete them. References are
+/// judged from the SQLite centre database. Nothing here
+/// runs on its own: the only automatic path is
 /// `runAutomaticAfterBackupIfAllowed()`, which requires its
-/// setting and a clean startup check, and covers only the kinds
-/// it covered before (saved pages and photos); unused versions
-/// are deleted only when the user selects them here.
+/// setting and a clean startup check. A frozen task version
+/// nothing references is not listed here at all: the common
+/// save repair drops it automatically.
 enum OrphanCleanup {
     struct Summary: Equatable {
         var count: Int
         var totalBytes: Int64
-        /// Frozen task versions this deletion actually removed
-        /// from the database. A live task store still holds
-        /// them in memory, and its next ordinary save would
-        /// write them back, so whoever owns that store must
-        /// re-read the database when this is not empty.
-        /// `delete(items:)` also posts
-        /// `taskVersionsDeletedNotification` for owners that
-        /// are not the direct caller.
-        var deletedVersionIDs: Set<UUID> = []
 
         var bytes: Int64 { totalBytes }
     }
 
-    /// Posted after unused frozen task versions were removed
-    /// from the database, with the removed IDs (as strings)
-    /// under `versionIDs` in the user info. The owner of the
-    /// live task store re-reads the database on this, before
-    /// any save from the stale in-memory state can write the
-    /// versions back.
-    static let taskVersionsDeletedNotification = Notification.Name(
-        "pocketLink.taskVersionsDeleted")
-
     private static let cleanupAfterBackupKey =
         "pocketLink.autoBackup.cleanupAfterBackup"
 
-    /// Lists orphaned saved pages, photos and unused frozen
-    /// task versions.
+    /// Lists orphaned saved pages and photos.
     ///
     /// A kind is listed only when its referencing data could be
     /// read from the database. While the startup check protects
@@ -125,7 +102,6 @@ enum OrphanCleanup {
                 kind: .taskPhoto,
                 directoryName: "TaskPhotos",
                 referencedNames: photoNames.task)
-            items += unusedTaskVersions()
         }
         if !StartupGuard.isProtected("records") {
             items += orphanedPhotos(
@@ -160,7 +136,7 @@ enum OrphanCleanup {
     }
 
     /// Whether anything counts as a cleanup target: an
-    /// orphaned file / unused version, or a saved-page
+    /// orphaned file, or a saved-page
     /// pending entry that failed three or more times. The
     /// reminder condition judges through here so every
     /// entrance counts the same targets.
@@ -169,24 +145,14 @@ enum OrphanCleanup {
             || !scan().isEmpty
     }
 
-    /// Deletes the given items, returning how many were removed
-    /// and their total size. An item counts only when everything
-    /// it owns is gone; a frozen version counts only when the
-    /// database row is actually gone afterwards (one that
-    /// gained a referencing occurrence since the scan is kept
-    /// by the database layer and does not count).
+    /// Deletes the given items, returning how many were
+    /// removed and their total size. An item counts only
+    /// when everything it owns is gone.
     @discardableResult
     static func delete(items: [CleanupItem]) -> Summary {
         var deletedCount = 0
         var deletedBytes: Int64 = 0
-        var versionIDs: Set<UUID> = []
         for item in items {
-            if item.kind == .unusedTaskVersion {
-                if let versionID = item.versionID {
-                    versionIDs.insert(versionID)
-                }
-                continue
-            }
             let targets = item.deletionURLs.isEmpty
                 ? [item.dirURL, item.fileURL].compactMap { $0 }
                 : item.deletionURLs
@@ -218,33 +184,9 @@ enum OrphanCleanup {
                 deletedBytes += item.bytes
             }
         }
-        var deletedVersionIDs: Set<UUID> = []
-        if !versionIDs.isEmpty {
-            // Re-checked inside: a version that gained a
-            // referencing occurrence since the scan is kept.
-            CoreDatabase.deleteUnusedTaskVersions(ids: versionIDs)
-            // Which rows are really gone decides both the
-            // count and what the caller must re-read. This is
-            // a confirmed manual deletion, not a frequent
-            // path, so one read back is acceptable here.
-            let remainingIDs = Set(
-                CoreDatabase.loadTaskData().versions.map(\.id))
-            deletedVersionIDs = versionIDs.subtracting(remainingIDs)
-            deletedCount += deletedVersionIDs.count
-            if !deletedVersionIDs.isEmpty {
-                NotificationCenter.default.post(
-                    name: taskVersionsDeletedNotification,
-                    object: nil,
-                    userInfo: [
-                        "versionIDs": deletedVersionIDs
-                            .map(\.uuidString).sorted()
-                    ])
-            }
-        }
         return Summary(
             count: deletedCount,
-            totalBytes: deletedBytes,
-            deletedVersionIDs: deletedVersionIDs)
+            totalBytes: deletedBytes)
     }
 
     /// Automatic cleanup after a successful backup. Runs only
@@ -255,12 +197,7 @@ enum OrphanCleanup {
         guard UserDefaults.standard.bool(forKey: cleanupAfterBackupKey),
               !StartupGuard.evaluate().isContradiction
         else { return Summary(count: 0, totalBytes: 0) }
-        // Automatic deletion does not grow: unused frozen
-        // versions are only ever deleted by selection on the
-        // cleanup screen, never by this path.
-        return delete(items: scan().filter {
-            $0.kind != .unusedTaskVersion
-        })
+        return delete(items: scan())
     }
 
     // MARK: - References
@@ -272,29 +209,6 @@ enum OrphanCleanup {
         let data = CoreDatabase.loadLinkData()
         return Set(data.items.map(\.id)
             + data.deletionPendingItems.map(\.id))
-    }
-
-    /// Frozen task versions no occurrence points at any more.
-    /// Their photos, if any, stay referenced by the version
-    /// until it is deleted, and are listed by a later scan.
-    private static func unusedTaskVersions() -> [CleanupItem] {
-        CoreDatabase.unusedTaskVersions().map { version in
-            CleanupItem(
-                id: "unusedTaskVersion-\(version.id.uuidString)",
-                kind: .unusedTaskVersion,
-                title: version.definition.text,
-                detail: version.tagName,
-                bytes: 0,
-                date: version.createdAt,
-                urls: [],
-                fileURL: nil,
-                dirURL: nil,
-                thumbnailFileURL: nil,
-                savedPages: [],
-                pageCount: 0,
-                deletionURLs: [],
-                versionID: version.id)
-        }
     }
 
     // MARK: - Saved pages
@@ -656,7 +570,7 @@ struct CleanupView: View {
         List {
             Section {
                 Label(
-                    "別のバックアップをリストアすれば参照が戻る可能性があります。削除すると、その保存ページや写真、使われていない固定版は戻せません。",
+                    "別のバックアップをリストアすれば必要になる可能性があります。削除すると、その保存ページや写真は戻せません。",
                     systemImage: "exclamationmark.triangle")
                     .font(.footnote)
                     .foregroundStyle(.orange)
@@ -676,7 +590,7 @@ struct CleanupView: View {
 
             if items.isEmpty {
                 Section {
-                    Text("参照先のない保存ページや写真、使われていない固定版はありません。")
+                    Text("消せる保存ページや写真はありません。")
                         .foregroundStyle(.secondary)
                 }
             } else {
@@ -685,11 +599,13 @@ struct CleanupView: View {
                         Button("まとめて削除（\(selectedItems.count)件）") {
                             pendingDelete = .selected
                         }
+                        .buttonStyle(.borderless)
                         .disabled(selectedItems.isEmpty)
                         Spacer()
                         Button("全削除", role: .destructive) {
                             pendingDelete = .all
                         }
+                        .buttonStyle(.borderless)
                     }
                 } footer: {
                     Text("全部で\(items.count)件・\(byteText(items.reduce(Int64(0)) { $0 + $1.bytes }))あります。")
@@ -728,7 +644,7 @@ struct CleanupView: View {
                 pendingDelete = nil
             }
         } message: {
-            Text("別のバックアップをリストアすれば参照が戻る可能性があります。削除した保存ページや写真、使われていない固定版は戻せません。")
+            Text("別のバックアップをリストアすれば必要になる可能性があります。削除した保存ページや写真は戻せません。")
         }
         .confirmationDialog(
             "保存待ちをやめますか？",
@@ -837,11 +753,6 @@ struct CleanupView: View {
 
                 if item.kind == .taskPhoto || item.kind == .dailyPhoto {
                     thumbnail(for: item)
-                } else if item.kind == .unusedTaskVersion {
-                    Image(systemName: "doc.on.doc")
-                        .font(.title3)
-                        .foregroundStyle(.secondary)
-                        .frame(width: 48, height: 48)
                 }
 
                 Button {
@@ -928,18 +839,13 @@ struct CleanupView: View {
 
     private func detailText(for item: CleanupItem) -> String {
         var parts: [String] = []
-        if item.kind == .unusedTaskVersion, !item.detail.isEmpty {
-            parts.append(item.detail)
-        }
         if item.kind == .savedPages {
             parts.append("\(item.pageCount)ページ")
             if let firstURL = item.urls.first {
                 parts.append(firstURL.absoluteString)
             }
         }
-        if item.kind != .unusedTaskVersion {
-            parts.append(byteText(item.bytes))
-        }
+        parts.append(byteText(item.bytes))
         if let date = item.date {
             parts.append(dateText(date))
         }
@@ -958,8 +864,6 @@ struct CleanupView: View {
             }
         case .taskPhoto, .dailyPhoto:
             preview = .photo(item)
-        case .unusedTaskVersion:
-            toggleSelection(of: item)
         }
     }
 
@@ -991,17 +895,10 @@ struct CleanupView: View {
         }
         pendingDelete = nil
         guard !targets.isEmpty else { return }
-        // When frozen versions were removed, `delete` has
-        // already posted `taskVersionsDeletedNotification`
-        // so the live task store re-reads the database
-        // instead of saving its stale versions back; the
-        // result carries the same IDs for direct callers.
         _ = OrphanCleanup.delete(items: targets)
         reload()
         // Cleanup targets changed, so reminder conditions are
-        // judged again by the foreground refresh. That
-        // refresh also re-reads the task store, as a second
-        // guard behind the version-deletion notice above.
+        // judged again by the foreground refresh.
         NotificationCenter.default.post(
             name: Notification.Name("pocketLink.notificationsChanged"),
             object: nil)

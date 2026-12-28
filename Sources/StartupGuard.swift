@@ -68,6 +68,11 @@ enum StartupGuard {
         case normal
         case firstLaunch
         case migrationRequired
+        /// Saved data exists but cannot be read yet (for
+        /// example before the first unlock after a reboot).
+        /// This is separate from a contradiction: retrying
+        /// after unlocking is the expected path.
+        case temporarilyUnavailable([String])
         /// Human-readable problems, grouped by data unit.
         case contradiction([String])
 
@@ -77,10 +82,13 @@ enum StartupGuard {
         }
 
         var messages: [String] {
-            if case .contradiction(let messages) = self {
+            switch self {
+            case .contradiction(let messages),
+                 .temporarilyUnavailable(let messages):
                 return messages
+            default:
+                return []
             }
-            return []
         }
     }
 
@@ -205,6 +213,23 @@ enum StartupGuard {
         setProtectedUnits([])
     }
 
+    /// Whether centre data is currently unreadable or
+    /// protected, so derived copies must not be rebuilt from
+    /// the empty-looking in-memory state. A readable
+    /// contradiction (protected units empty) does not stop
+    /// derived rebuilds.
+    static var blocksDerivedRebuild: Bool {
+        if !protectedUnits.isEmpty { return true }
+        switch CoreDatabase.preparation() {
+        case .temporarilyUnavailable, .migrationRequired:
+            return true
+        case .anomaly(_, let protectAll):
+            return protectAll
+        case .ready, .newInstall:
+            return false
+        }
+    }
+
     // MARK: - Evaluation
 
     /// Startup decision. For a ready database this first runs
@@ -221,6 +246,12 @@ enum StartupGuard {
         case .migrationRequired:
             return Evaluation(
                 decision: .migrationRequired,
+                unitStates: [:],
+                protectedUnits: Set(Unit.allCases.map(\.rawValue)),
+                markerExists: marker)
+        case .temporarilyUnavailable(let messages):
+            return Evaluation(
+                decision: .temporarilyUnavailable(messages),
                 unitStates: [:],
                 protectedUnits: Set(Unit.allCases.map(\.rawValue)),
                 markerExists: marker)
@@ -282,7 +313,7 @@ enum StartupGuard {
         }.count
         if orphanOccurrences > 0 {
             messages.append(
-                "タスク：元のタスク定義または固定した版がない回が\(orphanOccurrences)件あります。")
+                "タスク：元のタスク定義または表示用コピーがない回が\(orphanOccurrences)件あります。")
         }
         let taskPhotoNames = snapshot.definitions.compactMap(\.photoFileName)
             + snapshot.deletedDefinitions.compactMap(\.photoFileName)
@@ -415,19 +446,22 @@ struct StartupGuardView: View {
     var onInitialData: () -> Void
     var onUseAsIs: () -> Void
     var onRestore: () -> Void
+    var onRetry: (() -> Void)? = nil
 
     init(
         decision: StartupGuard.Decision,
         errorMessage: String? = nil,
         onInitialData: @escaping () -> Void,
         onUseAsIs: @escaping () -> Void,
-        onRestore: @escaping () -> Void
+        onRestore: @escaping () -> Void,
+        onRetry: (() -> Void)? = nil
     ) {
         self.decision = decision
         self.errorMessage = errorMessage
         self.onInitialData = onInitialData
         self.onUseAsIs = onUseAsIs
         self.onRestore = onRestore
+        self.onRetry = onRetry
     }
 
     var body: some View {
@@ -438,6 +472,8 @@ struct StartupGuardView: View {
                     firstLaunchContent
                 case .migrationRequired:
                     migrationContent
+                case .temporarilyUnavailable(let messages):
+                    retryContent(messages: messages)
                 case .contradiction(let messages):
                     contradictionContent(messages: messages)
                 case .normal:
@@ -460,11 +496,9 @@ struct StartupGuardView: View {
             Text("初期データ（よく使うサイトなど）を入れて始めますか？")
             Text("入れずに、空の状態から始めることもできます。バックアップがある場合は、あとから「設定」→「データ」からリストアできます。")
                 .foregroundStyle(.secondary)
-            VStack(spacing: 12) {
-                Button("初期データを入れる") { onInitialData() }
-                    .buttonStyle(.borderedProminent)
-                Button("入れない") { onUseAsIs() }
-                    .buttonStyle(.bordered)
+            VStack(spacing: 36) {
+                startupChoiceButton("初期データを入れる", prominent: true) { onInitialData() }
+                startupChoiceButton("入れない", prominent: false) { onUseAsIs() }
             }
             .frame(maxWidth: .infinity)
         }
@@ -474,6 +508,35 @@ struct StartupGuardView: View {
         VStack(alignment: .leading, spacing: 20) {
             title("データを移行しています")
             Text("終わるまでこの画面でお待ちください。")
+                .foregroundStyle(.secondary)
+        }
+    }
+
+    private func retryContent(messages: [String]) -> some View {
+        VStack(alignment: .leading, spacing: 20) {
+            title("今は読めていません")
+            Text("保存データは消していません。今は読めていないため、空の画面へは進みません。端末のロックを解除してから、もう一度読み直してください。")
+            VStack(alignment: .leading, spacing: 8) {
+                ForEach(Array(messages.enumerated()), id: \.offset) { _, message in
+                    HStack(alignment: .top, spacing: 8) {
+                        Image(systemName: "exclamationmark.triangle")
+                            .foregroundStyle(.orange)
+                        Text(message)
+                    }
+                }
+            }
+            .padding(12)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                RoundedRectangle(cornerRadius: 12)
+                    .fill(Color.orange.opacity(0.12)))
+            VStack(spacing: 36) {
+                startupChoiceButton("もう一度読み直す", prominent: true) { onRetry?() }
+                startupChoiceButton("リストアする", prominent: false) { onRestore() }
+            }
+            .frame(maxWidth: .infinity)
+            Text("読み直しても同じ場合は、バックアップがあるか確認してリストアしてください。")
+                .font(.footnote)
                 .foregroundStyle(.secondary)
         }
     }
@@ -496,13 +559,10 @@ struct StartupGuardView: View {
             .background(
                 RoundedRectangle(cornerRadius: 12)
                     .fill(Color.orange.opacity(0.12)))
-            VStack(spacing: 12) {
-                Button("リストアする") { onRestore() }
-                    .buttonStyle(.borderedProminent)
-                Button("このまま使う") { onUseAsIs() }
-                    .buttonStyle(.bordered)
-                Button("初期データを入れる") { onInitialData() }
-                    .buttonStyle(.bordered)
+            VStack(spacing: 36) {
+                startupChoiceButton("リストアする", prominent: true) { onRestore() }
+                startupChoiceButton("このまま使う", prominent: false) { onUseAsIs() }
+                startupChoiceButton("初期データを入れる", prominent: false) { onInitialData() }
             }
             .frame(maxWidth: .infinity)
             Text("「初期データを入れる」を選んでも、見つかった他のデータは消しません。「このまま使う」を選んだあとも、この画面が次回以降も表示される場合は、バックアップがあるか確認してリストアしてください。")
@@ -515,9 +575,31 @@ struct StartupGuardView: View {
         VStack(alignment: .leading, spacing: 20) {
             title("データの確認")
             Text("データに問題は見つかりませんでした。")
-            Button("このまま使う") { onUseAsIs() }
+            startupChoiceButton("このまま使う", prominent: true) { onUseAsIs() }
+        }
+    }
+
+    /// 起動確認の選択ボタン。誤タップを避けるため、通常のボタンより
+    /// 大きくし、呼び出し側で間隔も大きく取る。文字サイズが大きい
+    /// 場合は高さが伸び、画面全体は ScrollView でスクロールできる。
+    @ViewBuilder
+    private func startupChoiceButton(
+        _ title: String,
+        prominent: Bool,
+        action: @escaping () -> Void
+    ) -> some View {
+        let label = Text(title)
+            .font(.title3.weight(.semibold))
+            .multilineTextAlignment(.center)
+            .padding(.horizontal, 16)
+            .padding(.vertical, 8)
+            .frame(maxWidth: .infinity, minHeight: 72)
+        if prominent {
+            Button(action: action) { label }
                 .buttonStyle(.borderedProminent)
-                .frame(maxWidth: .infinity)
+        } else {
+            Button(action: action) { label }
+                .buttonStyle(.bordered)
         }
     }
 

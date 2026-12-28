@@ -1152,6 +1152,7 @@ struct WeatherTaskSettingsSection: View {
                         } label: {
                             Image(systemName: "chevron.up")
                         }
+                        .buttonStyle(.borderless)
                         .disabled(index == 0)
                         .accessibilityLabel("\(place.displayName)を上へ")
                         Button {
@@ -1160,6 +1161,7 @@ struct WeatherTaskSettingsSection: View {
                         } label: {
                             Image(systemName: "chevron.down")
                         }
+                        .buttonStyle(.borderless)
                         .disabled(index == store.places.count - 1)
                         .accessibilityLabel("\(place.displayName)を下へ")
                         Button(role: .destructive) {
@@ -1168,9 +1170,9 @@ struct WeatherTaskSettingsSection: View {
                         } label: {
                             Image(systemName: "trash")
                         }
+                        .buttonStyle(.borderless)
                         .accessibilityLabel("\(place.displayName)を削除")
                     }
-                    .buttonStyle(.borderless)
                 }
             }
             if !store.includesCurrentLocation {

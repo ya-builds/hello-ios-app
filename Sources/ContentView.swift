@@ -1586,7 +1586,7 @@ struct TaskBackup: Codable {
     var templates: [TaskTemplate]? = nil
     /// Compressed template photo data keyed by template ID.
     var templatePhotoDataByTemplateID: [String: Data]? = nil
-    /// Deleted definitions and frozen versions (固定版),
+    /// Deleted definitions and frozen versions (表示用コピー),
     /// with the photos they reference, so past occurrences
     /// still resolve after a restore. Optional so older
     /// backup files still decode; missing means the backup
@@ -2151,7 +2151,7 @@ extension TaskBackup {
         definitionArchive = container.tolerantOptional(
             TaskDefinitionArchiveBackup.self,
             forKey: .definitionArchive,
-            label: "削除済みタスク・固定版")
+            label: "削除済みタスク・表示用コピー")
     }
 }
 
@@ -2757,7 +2757,7 @@ struct PendingBackup: Identifiable {
                     var versionIDs: Set<UUID> = []
                     archive.versions = deduped(
                         archive.versions,
-                        label: "タスク定義の固定した版",
+                        label: "タスク定義の表示用コピー",
                         id: \.id, seen: &versionIDs) ?? []
                     tasks.definitionArchive = archive
                 }
@@ -2974,9 +2974,9 @@ extension PendingBackup {
             let taskLabels = [
                 "タスク", "タスクの回", "タグの種類", "タスクの写真",
                 "タスクテンプレート", "タスクテンプレートの写真",
-                "削除済みタスク・固定版", "削除したタスク定義",
-                "タスク定義の固定した版",
-                "削除したタスク・固定した版の写真",
+                "削除済みタスク・表示用コピー", "削除したタスク定義",
+                "タスク定義の表示用コピー",
+                "削除したタスク・表示用コピーの写真",
                 "タスクの識別子", "タスクの名前", "タスクの開始時刻（時）",
                 "タスクの開始時刻（分）", "タスクの曜日",
                 "タスクの繰り返しの種類", "タスクの繰り返し間隔",
@@ -4185,22 +4185,12 @@ struct ContentView: View {
                     publishWatchSnapshot()
                 }
             }
-            .onReceive(NotificationCenter.default.publisher(for: OrphanCleanup.taskVersionsDeletedNotification)) { _ in
-                // Cleanup removed unused frozen versions from
-                // the database directly. Re-read it now, at
-                // deletion time, so this live store's next
-                // save cannot write them back. (Leaving the
-                // cleanup screen reloads once more, as a
-                // second guard.)
-                taskStore.reloadFromDefaults()
-            }
             .onReceive(NotificationCenter.default.publisher(for: Notification.Name("pocketLink.notificationsChanged"))) { _ in
                 // Another entrance changed the database (a
-                // notification action, cleanup deleting unused
-                // frozen versions, ...). Reload every live
-                // store from it before anything here saves, so
-                // a stale in-memory copy cannot write deleted
-                // frozen versions or novel positions back.
+                // notification action, cleanup, ...). Reload
+                // every live store from it before anything
+                // here saves, so a stale in-memory copy cannot
+                // write deleted data back.
                 notificationStore.reloadFromDefaults()
                 store.reloadFromDefaults()
                 taskStore.reloadFromDefaults()
@@ -5481,6 +5471,7 @@ struct ContentView: View {
     }
 
     private func publishWatchSnapshot() {
+        guard !StartupGuard.blocksDerivedRebuild else { return }
         loadDayRecords()
         WatchSyncManager.shared.publish(watchSnapshot)
     }
@@ -5895,6 +5886,7 @@ struct ContentView: View {
     }
 
     private func publishWidgetSnapshot() {
+        guard !StartupGuard.blocksDerivedRebuild else { return }
         loadDayRecords()
         // Mirror the surface photos into the App Group first, so a
         // snapshot that enables them never points at a missing file.
@@ -6613,6 +6605,14 @@ struct ContentView: View {
         rebuildLiveActivities: Bool = false,
         completions: [() -> Void]
     ) {
+        if StartupGuard.blocksDerivedRebuild {
+            // Centre data is unreadable/protected: keep the
+            // existing notifications, widgets, Live
+            // Activities and badge instead of rebuilding
+            // them from the empty-looking state.
+            completions.forEach { $0() }
+            return
+        }
         cleanDeliveredFinishedNotifications()
         // One visible-cards calculation for the Live
         // Activity summaries and the notification context
@@ -11181,7 +11181,7 @@ struct ContentView: View {
             }
             if let versions = tasks.definitionArchive?.versions,
                !versions.isEmpty {
-                preview.taskText! += "・固定版 \(versions.count)件"
+                preview.taskText! += "・表示用コピー \(versions.count)件"
             }
         }
         if let settings = backup.settings {
@@ -13330,6 +13330,7 @@ struct ContentView: View {
     }
 
     private func updateBadge() {
+        guard !StartupGuard.blocksDerivedRebuild else { return }
         // Judge the targets once; the count and the entry
         // list are the same judgement.
         let countedSites = badgeCountModeRaw == "none" ? []
@@ -14067,6 +14068,7 @@ extension URL: @retroactive Identifiable { public var id: String { absoluteStrin
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("7.75", ["再起動直後に保存データを読めない場合、読み直せるようにしました。", "データ確認画面のボタンを大きく離しました。", "使われていない表示用コピーを自動で整理するようにしました。", "横に並んだボタンが一緒に動く問題を直しました。", "ロック画面の0件表示とDynamic Islandの表示を見直しました。"]),
         ("7.74", ["ロック画面の0件表示で、文言とキャラクターを縦中央に表示するようにしました。", "診断からLive Activityを作り直せるようにしました。", "診断を消せるようにし、表示を見直しました。"]),
         ("7.73", ["アプリを前面に戻したときに、Dynamic Islandへ表示が戻るように見直しました。"]),
         ("7.72", ["直近0件・未完0件のロック画面と表示例で、文言とキャラクターを縦中央に表示するようにしました。", "アプリを前面に戻したときに、未完了表示がDynamic Islandへ戻るように見直しました。", "中サイズとスタンバイのポモドーロウィジェットで、トマトと段階名の表示を見直しました。"]),
@@ -16182,10 +16184,12 @@ struct LinkEditView: View {
                         draft.urlString = copied.trimmingCharacters(in: .whitespacesAndNewlines)
                     }
                 }
+                .buttonStyle(.borderless)
                 Spacer()
                 Button(draft.isFetchingTitle ? "取得中…" : "名前を取得") {
                     Task { await fetchTitle() }
                 }
+                .buttonStyle(.borderless)
                 .disabled(draft.isFetchingTitle || normalizedURL == nil)
             }
         }
@@ -17401,6 +17405,8 @@ struct DataDiagnosticResetSectionsView: View {
     private var wholeDiagnosticText: String {
         pageDiagnosticText + "\n--- ポモドーロ ---\n"
             + pomodoroDiagnosticText
+            + "\n--- 版 ---\n"
+            + WidgetExtensionRunDiagnostic.summaryText
     }
 
     private var hasDiagnostic: Bool {
@@ -17416,6 +17422,19 @@ struct DataDiagnosticResetSectionsView: View {
             DiagnosticLinesView(
                 title: "ポモドーロ・Live Activity",
                 text: pomodoroDiagnosticText)
+            VStack(alignment: .leading, spacing: 4) {
+                Text("版").font(.subheadline.weight(.semibold))
+                ForEach(
+                    WidgetExtensionRunDiagnostic.summaryText
+                        .split(separator: "\n").map(String.init),
+                    id: \.self
+                ) { line in
+                    Text(line)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+            }
             HStack(spacing: 12) {
                 Button {
                     UIPasteboard.general.string = wholeDiagnosticText
@@ -17431,12 +17450,14 @@ struct DataDiagnosticResetSectionsView: View {
                 } label: {
                     Label("全体をコピー", systemImage: "doc.on.doc")
                 }
+                .buttonStyle(.borderless)
                 Spacer()
                 Button(role: .destructive) {
                     showingClearConfirm = true
                 } label: {
                     Label("診断を消す", systemImage: "trash")
                 }
+                .buttonStyle(.borderless)
                 .disabled(!hasDiagnostic)
             }
             if diagnosticCopied {

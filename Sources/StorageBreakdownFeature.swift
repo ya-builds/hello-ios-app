@@ -409,7 +409,7 @@ enum StorageBreakdownScanner {
             "tags": "タグ",
             "site_tags": "サイトのタグ付け",
             "task_definitions": "タスクの定義",
-            "task_definition_versions": "タスクの固定版",
+            "task_definition_versions": "タスクの表示用コピー",
             "task_occurrences": "タスクの回",
             "task_templates": "タスクのテンプレート",
             "day_records": "日別記録",

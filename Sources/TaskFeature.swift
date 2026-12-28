@@ -1378,7 +1378,7 @@ struct TaskOccurrence: Identifiable, Codable, Equatable {
             .trimmingCharacters(in: .whitespacesAndNewlines)
         frozenVersionID = container.tolerantOptional(
             UUID.self, forKey: .frozenVersionID,
-            label: "タスク回の固定した定義の版", recordMissing: false)
+            label: "タスク回の表示用コピー", recordMissing: false)
         overridePhotoSet = container.tolerantOptional(
             Bool.self, forKey: .overridePhotoSet,
             label: "タスク回の今回分の写真の上書き",
@@ -2249,10 +2249,10 @@ struct TaskDefinitionArchiveBackup: Codable, Equatable {
             label: "削除したタスク定義")
         versions = container.tolerantArray(
             TaskDefinitionVersion.self, forKey: .versions,
-            label: "タスク定義の固定した版")
+            label: "タスク定義の表示用コピー")
         photoDataByFileName = container.tolerantOptionalDictionary(
             Data.self, forKey: .photoDataByFileName,
-            label: "削除したタスク・固定した版の写真")
+            label: "削除したタスク・表示用コピーの写真")
     }
 }
 
@@ -2303,9 +2303,9 @@ final class TaskStore: ObservableObject {
     @Published var occurrences: [TaskOccurrence] = []
     /// Frozen definition versions. A finished occurrence,
     /// and every occurrence left behind by a deleted
-    /// definition, points at one of these. Versions nothing
-    /// points at any more are kept; removing them is an
-    /// explicit お掃除確認 choice, never automatic.
+    /// definition, points at one of these. A version
+    /// nothing points at any more is dropped by the
+    /// load/save repair, so it never accumulates.
     @Published var definitionVersions: [TaskDefinitionVersion] = []
     @Published var templates: [TaskTemplate] = []
     @Published var dayBoundaryMinutes: Int = 0
@@ -2576,7 +2576,8 @@ final class TaskStore: ObservableObject {
 
     /// Saves the whole state, deleted definitions and frozen
     /// versions included, so an ordinary save can never drop
-    /// them. Photo files are not pruned here.
+    /// a version an occurrence still references. Photo
+    /// files are not pruned here.
     private func save() {
         let current = currentState
         let repaired = Self.repairedState(current)
@@ -2640,9 +2641,12 @@ final class TaskStore: ObservableObject {
     ///   older data and older backups arrive in);
     /// - a frozen version ID that points nowhere is frozen
     ///   again from the definition instead of failing the
-    ///   whole save.
-    ///
-    /// Unused versions are kept as they are.
+    ///   whole save;
+    /// - a frozen version no occurrence references is
+    ///   dropped. That is the one automatic removal: it
+    ///   can never be shown again, so it is not left for
+    ///   the user to delete by hand. Every occurrence in
+    ///   the state counts, whatever its status.
     private nonisolated static func repairedState(
         _ input: State
     ) -> State {
@@ -2732,6 +2736,24 @@ final class TaskStore: ObservableObject {
                 state.occurrences[index].frozenVersionID = nil
             }
         }
+        let referencedVersionIDs = Set(
+            state.occurrences.compactMap(\.frozenVersionID))
+        let droppedPhotoNames = Set(
+            state.versions
+                .filter {
+                    !referencedVersionIDs.contains($0.id)
+                }
+                .compactMap(\.definition.photoFileName))
+        state.versions = state.versions.filter {
+            referencedVersionIDs.contains($0.id)
+        }
+        if !droppedPhotoNames.isEmpty {
+            // The version goes automatically, its photo does
+            // not: keep the file for お掃除確認 instead of
+            // letting the undo-expiry photo prune take it.
+            TaskPhotoStore.protect(
+                fileNames: droppedPhotoNames)
+        }
         return state
     }
 
@@ -2792,10 +2814,9 @@ final class TaskStore: ObservableObject {
     /// The snapshot shape predates deleted definitions and
     /// frozen versions, so those are reconciled instead of
     /// dropped: a definition the snapshot has as active is
-    /// active again (undoing its deletion), occurrences in
-    /// the snapshot keep pointing at versions that are all
-    /// still here, and versions the undone action created
-    /// stay as unused versions (never auto-deleted).
+    /// active again (undoing its deletion), and occurrences
+    /// in the snapshot keep pointing at versions that are
+    /// all still here. No caller uses this shape today.
     func restoreSnapshot(tagKinds: [String: TagKind],
                          definitions: [TaskDefinition],
                          occurrences: [TaskOccurrence],
@@ -2815,6 +2836,10 @@ final class TaskStore: ObservableObject {
 
     /// Full snapshot restore including deleted definitions
     /// and frozen versions, for callers that capture them.
+    /// Undo uses this too: a version the undone action
+    /// froze is referenced by no restored occurrence, so
+    /// the common save repair and normalizer drop it
+    /// instead of leaving it behind.
     func restoreSnapshot(tagKinds: [String: TagKind],
                          definitions: [TaskDefinition],
                          deletedDefinitions: [TaskDefinition],
@@ -3540,14 +3565,33 @@ final class TaskStore: ObservableObject {
             where: { $0.id == id }) else { return }
         var state = currentState
         let definition = state.definitions[index]
-        let versionID = Self.freezeVersionID(
-            for: definition, in: &state)
-        for occurrenceIndex in state.occurrences.indices
-        where state.occurrences[occurrenceIndex].definitionID == id
-            && state.occurrences[occurrenceIndex]
-                .frozenVersionID == nil {
-            state.occurrences[occurrenceIndex].frozenVersionID =
-                versionID
+        // Freeze only when an occurrence actually needs the
+        // version: deleting a definition with no occurrences,
+        // or one whose occurrences are all frozen already,
+        // must not leave a version nothing references. An
+        // occurrence pointing at a version that no longer
+        // exists counts as needing one, matching the repair
+        // the save below would otherwise do on its own.
+        let existingVersionIDs = Set(state.versions.map(\.id))
+        let needsVersion = state.occurrences.contains {
+            $0.definitionID == id
+                && !($0.frozenVersionID.map {
+                    existingVersionIDs.contains($0)
+                } ?? false)
+        }
+        if needsVersion {
+            let versionID = Self.freezeVersionID(
+                for: definition, in: &state)
+            for occurrenceIndex in state.occurrences.indices
+            where state.occurrences[occurrenceIndex]
+                    .definitionID == id
+                && !(state.occurrences[occurrenceIndex]
+                    .frozenVersionID.map {
+                        existingVersionIDs.contains($0)
+                    } ?? false) {
+                state.occurrences[occurrenceIndex]
+                    .frozenVersionID = versionID
+            }
         }
         var deleted = definition
         deleted.deletedAt = Date()

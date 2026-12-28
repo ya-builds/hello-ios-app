@@ -379,6 +379,7 @@ struct HelloWidgetActionIntent: AppIntent {
     }
 
     func perform() async throws -> some IntentResult {
+        WidgetExtensionRunDiagnostic.recordExtensionRun(source: "intent:HelloWidgetAction")
         // Face ID lock: actions are allowed only while titles show.
         guard AppLockStore.loadSharedConfig().allowsWidgetActions else {
             return .result()
@@ -469,6 +470,7 @@ struct HelloWidgetUndoIntent: AppIntent {
     init(feedbackID: UUID) { self.feedbackID = feedbackID.uuidString }
 
     func perform() async throws -> some IntentResult {
+        WidgetExtensionRunDiagnostic.recordExtensionRun(source: "intent:HelloWidgetUndo")
         guard AppLockStore.loadSharedConfig().allowsWidgetActions,
               let id = UUID(uuidString: feedbackID),
               let feedback = PhoneWidgetStore.undoFeedback(id: id) else {
@@ -593,6 +595,7 @@ struct HelloWidgetProvider: AppIntentTimelineProvider {
     }
 
     func timeline(for configuration: HelloWidgetConfigurationIntent, in context: Context) async -> Timeline<HelloWidgetEntry> {
+        WidgetExtensionRunDiagnostic.recordExtensionRun(source: "timeline:HelloWidget")
         let now = Date()
         let snapshot = PhoneWidgetStore.loadSnapshot()
         // Highest priority, always kept: now, each logical-day
@@ -1693,6 +1696,7 @@ struct PomodoroWidgetIntent: AppIntent {
     init(action: String) { self.action = action }
 
     func perform() async throws -> some IntentResult {
+        WidgetExtensionRunDiagnostic.recordExtensionRun(source: "intent:PomodoroWidget")
         // Face ID lock: widget actions are allowed only while the
         // widget display is そのまま表示 (same rule as done/skip).
         guard AppLockStore.loadSharedConfig().allowsWidgetActions else {
@@ -1750,6 +1754,7 @@ struct PomodoroWidgetProvider: AppIntentTimelineProvider {
 
     func timeline(for configuration: PomodoroWidgetConfigurationIntent,
                   in context: Context) async -> Timeline<PomodoroWidgetEntry> {
+        WidgetExtensionRunDiagnostic.recordExtensionRun(source: "timeline:PomodoroWidget")
         let now = Date()
         var entries = [makeEntry(at: now, configuration: configuration)]
         // An entry at each phase end, following auto-start
@@ -2241,6 +2246,7 @@ struct HealthStepsWidgetProvider: AppIntentTimelineProvider {
 
     func timeline(for configuration: HealthStepsWidgetConfigurationIntent,
                   in context: Context) async -> Timeline<HealthStepsWidgetEntry> {
+        WidgetExtensionRunDiagnostic.recordExtensionRun(source: "timeline:HealthStepsWidget")
         let now = Date()
         let entry = makeEntry(at: now, configuration: configuration)
         // No HealthKit access here: the app refreshes the shared copy
@@ -2522,6 +2528,7 @@ struct DailyNoteWidgetProvider: AppIntentTimelineProvider {
 
     func timeline(for configuration: DailyNoteWidgetConfigurationIntent,
                   in context: Context) async -> Timeline<DailyNoteWidgetEntry> {
+        WidgetExtensionRunDiagnostic.recordExtensionRun(source: "timeline:DailyNoteWidget")
         let now = Date()
         let entry = makeEntry(at: now, configuration: configuration)
         // Wake at the next logical-day boundary so yesterday's note
@@ -2803,6 +2810,7 @@ struct StandByProvider: AppIntentTimelineProvider {
 
     func timeline(for configuration: StandByConfigurationIntent,
                   in context: Context) async -> Timeline<StandByEntry> {
+        WidgetExtensionRunDiagnostic.recordExtensionRun(source: "timeline:StandByWidget")
         let now = Date()
         let first = makeEntry(at: now, configuration: configuration)
         var boundaryDates = [now]
