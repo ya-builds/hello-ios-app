@@ -858,7 +858,13 @@ struct PomodoroSettings: Codable, Equatable {
             self.presets = presets
             self.selectedPresetID = selectedPresetID
         } else {
+            // Deterministic id: a fresh random id on
+            // every decode would make the shared and
+            // local copies differ on every load, so
+            // loadSettings would rewrite (and
+            // synchronize) a copy every time it ran.
             let preset = PomodoroPreset(
+                id: PomodoroSettings.defaultPresetID,
                 focusMinutes: focusMinutes,
                 breakMinutes: breakMinutes,
                 longBreakEvery: longBreakEvery,
@@ -1002,7 +1008,13 @@ struct PomodoroSettings: Codable, Equatable {
             selectedPresetID = try container.decodeIfPresent(
                 UUID.self, forKey: .selectedPresetID)
         } else {
+            // Deterministic id: a fresh random id on
+            // every decode would make the shared and
+            // local copies differ on every load, so
+            // loadSettings would rewrite (and
+            // synchronize) a copy every time it ran.
             let preset = PomodoroPreset(
+                id: PomodoroSettings.defaultPresetID,
                 focusMinutes: focusMinutes,
                 breakMinutes: breakMinutes,
                 longBreakEvery: longBreakEvery,

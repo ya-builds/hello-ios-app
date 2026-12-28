@@ -149,6 +149,7 @@ enum NetworkActivityOverlay {
     private static var window: PassthroughWindow?
     private static var observerKey: UUID?
     private static var sceneObserver: NSObjectProtocol?
+    private static var installRetries = 0
 
     static func installIfNeeded() {
         if sceneObserver == nil {
@@ -171,13 +172,43 @@ enum NetworkActivityOverlay {
                         == .foregroundInactive
             })
         else { return }
+        // Never show the overlay before the app's own
+        // window is key: a second window shown first at
+        // launch can take over the scene and leave the
+        // app window black underneath. The scene
+        // observer and applicationDidBecomeActive call
+        // back in; one deferred retry covers the gap
+        // between scene activation and the main window
+        // becoming key.
+        guard scene.windows.contains(where: {
+            $0.isKeyWindow && $0 !== window
+        }) else {
+            if installRetries < 20 {
+                installRetries += 1
+                DispatchQueue.main.asyncAfter(
+                    deadline: .now() + 0.25
+                ) {
+                    Task { @MainActor in
+                        installIfNeeded()
+                    }
+                }
+            }
+            return
+        }
+        installRetries = 0
         if let window, window.windowScene === scene {
             window.isHidden = false
             return
         }
         let indicator = NetworkActivityBarView()
         let controller = UIViewController()
+        // A clear background alone is not transparency:
+        // views and windows are opaque by default, and an
+        // opaque full-screen window with a clear colour
+        // composites as black over the whole app. Every
+        // layer of the overlay must opt out of opacity.
         controller.view.backgroundColor = .clear
+        controller.view.isOpaque = false
         controller.view.isUserInteractionEnabled = false
         controller.view.addSubview(indicator)
         indicator.translatesAutoresizingMaskIntoConstraints
@@ -200,6 +231,7 @@ enum NetworkActivityOverlay {
         // full-screen pages), below system alerts.
         overlay.windowLevel = .statusBar + 1
         overlay.backgroundColor = .clear
+        overlay.isOpaque = false
         overlay.isUserInteractionEnabled = false
         overlay.isHidden = false
         window = overlay
@@ -235,6 +267,8 @@ private final class NetworkActivityBarView: UIView {
 
     override init(frame: CGRect) {
         super.init(frame: frame)
+        backgroundColor = .clear
+        isOpaque = false
         isUserInteractionEnabled = false
         isAccessibilityElement = false
         layer.addSublayer(trackLayer)

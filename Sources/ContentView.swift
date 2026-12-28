@@ -13545,6 +13545,7 @@ extension URL: @retroactive Identifiable { public var id: String { absoluteStrin
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("7.60", ["起動時に画面が黒くなる問題を直しました。"]),
         ("7.59", ["ポモドーロのプリセット・自動開始・環境音と、通信中表示を追加しました。"]),
         ("7.58", ["過去のタスク一覧と、タスクから新規作成・テンプレート保存できる入口を見直しました。"]),
         ("7.57", ["休みの日のカレンダー登録と、当日の区分変更時のタスク反映を直しました。"]),
