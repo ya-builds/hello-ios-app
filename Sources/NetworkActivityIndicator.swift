@@ -353,31 +353,35 @@ enum NetworkActivityOverlay {
             = false
         // Both bars sit above the clock and status icons
         // at the same height, clear of the Dynamic
-        // Island. Left: about the width of the clock.
-        // Right: its left edge starts around the Wi-Fi
-        // icon, so the travelling segment crosses above
-        // the icons instead of covering the battery.
+        // Island, and share one width: about two status
+        // icons. Left: aligned with the left edge of
+        // the clock, about the clock's width. Right:
+        // the Wi-Fi and battery icons' width, keeping
+        // its current right-hand position.
+        let barTop: CGFloat = 8
+        let barWidth: CGFloat = 48
+        let barHeight: CGFloat = 5
         NSLayoutConstraint.activate([
             indicator.topAnchor.constraint(
                 equalTo: controller.view.topAnchor,
-                constant: 8),
+                constant: barTop),
             indicator.trailingAnchor.constraint(
                 equalTo: controller.view.trailingAnchor,
                 constant: -14),
             indicator.widthAnchor.constraint(
-                equalToConstant: 78),
+                equalToConstant: barWidth),
             indicator.heightAnchor.constraint(
-                equalToConstant: 5),
+                equalToConstant: barHeight),
             progress.topAnchor.constraint(
                 equalTo: controller.view.topAnchor,
-                constant: 8),
+                constant: barTop),
             progress.leadingAnchor.constraint(
                 equalTo: controller.view.leadingAnchor,
-                constant: 14),
+                constant: 42),
             progress.widthAnchor.constraint(
-                equalToConstant: 64),
+                equalToConstant: barWidth),
             progress.heightAnchor.constraint(
-                equalToConstant: 5),
+                equalToConstant: barHeight),
         ])
         let overlay = PassthroughWindow(windowScene: scene)
         overlay.rootViewController = controller

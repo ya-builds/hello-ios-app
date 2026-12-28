@@ -13676,6 +13676,7 @@ extension URL: @retroactive Identifiable { public var id: String { absoluteStrin
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("7.63", ["通信中表示と進捗バーの幅と位置を直しました。"]),
         ("7.62", ["通信中表示と進捗バーの位置を直しました。"]),
         ("7.61", ["通信中表示と進捗バーを追加し、画面のチラチラと設定画面の開閉状態を直しました。"]),
         ("7.60", ["起動時に画面が黒くなる問題を直しました。"]),
