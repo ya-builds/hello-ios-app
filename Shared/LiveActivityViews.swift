@@ -88,7 +88,7 @@ struct DynamicIslandFixedTextView: View {
             .font(.subheadline.weight(.bold))
             .foregroundStyle(color)
             .lineLimit(1)
-            .truncationMode(.tail)
+            .surfaceTitleClipped()
     }
 }
 
@@ -633,6 +633,7 @@ struct PomodoroLiveActivityLockContent: View {
                             iconSize: 24)
                             .font(.title3.weight(.semibold))
                             .lineLimit(1)
+                            .surfaceTitleClipped()
                         if state.effectiveCompletedCount(isStale: isStale) > 0 {
                             Text("\(state.effectiveCompletedCount(isStale: isStale))回終わり")
                                 .font(.subheadline.weight(.semibold))
@@ -694,6 +695,7 @@ struct PomodoroDynamicIslandPieces {
                 iconSize: 22)
                 .font(.title3.weight(.semibold))
                 .lineLimit(1)
+                .surfaceTitleClipped()
             if state.effectiveCompletedCount(isStale: isStale) > 0 {
                 Text("\(state.effectiveCompletedCount(isStale: isStale))回終わり")
                     .font(.caption)
@@ -1019,7 +1021,7 @@ struct StartedEntryLiveActivityLockContent: View {
                         .foregroundStyle(
                             overdueTitleColor ?? foreground)
                         .lineLimit(2)
-                        .truncationMode(.tail)
+                        .surfaceTitleClipped()
                     if showsSubLine {
                         HStack(spacing: 6) {
                             if state.displayContent.contains(.tag),
@@ -1158,7 +1160,7 @@ struct StartedEntryDynamicIslandPieces {
                     .weight(.semibold))
                 .foregroundStyle(overdueColor ?? .white)
                 .lineLimit(1)
-                .truncationMode(.tail)
+                .surfaceTitleClipped()
             if showsExpandedSubLine {
                 HStack(spacing: 6) {
                     if state.displayContent.contains(.tag),
@@ -1683,7 +1685,7 @@ struct RemainingLiveActivityTaskRows: View {
                                 overdueTextColor(task: task)
                                     ?? skipForeground)
                             .lineLimit(1)
-                            .truncationMode(.tail)
+                            .surfaceTitleClipped()
                             .layoutPriority(2)
                             .accessibilityLabel(
                                 task.isOverdue()
@@ -1964,6 +1966,7 @@ struct RemainingLiveActivityLockContent: View {
                 HStack(spacing: 10) {
                     character(size: lockCharacterSize(standard: 42))
                     Text(state.headerText)
+                        .surfaceTitleClipped()
                         .font(.system(size: lockHeaderFontSize)
                             .weight(.semibold))
                         .lineLimit(1)
@@ -2282,6 +2285,7 @@ struct RemainingDynamicIslandPieces {
                     .font(.subheadline.weight(.bold))
                     .foregroundStyle(overdueColor ?? .white)
                     .lineLimit(1)
+                    .surfaceTitleClipped()
             } else if state.effectiveLeadingItems.contains(.fixedText) {
                 fixedTextView(
                     template: state.effectiveFixedTextForIsland)

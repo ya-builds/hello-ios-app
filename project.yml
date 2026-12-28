@@ -25,10 +25,23 @@ targets:
       # (import SQLite3). Extensions never open the database.
       - sdk: libsqlite3.tbd
     preBuildScripts:
+      # Always run (basedOnDependencyAnalysis: false): whether the
+      # stale generated paths exist is filesystem state outside the
+      # declared inputs, so there is nothing for dependency analysis
+      # to compare. Running before every build guarantees a stale
+      # generated source left by an earlier project generation is
+      # never picked up by this build.
       - name: Remove stale generated sources
         basedOnDependencyAnalysis: false
         script: |
           rm -rf "$SRCROOT/HelloApp" "$SRCROOT/HelloIOSApp" "$SRCROOT/Sources/DayType.swift"
+      # Always run (basedOnDependencyAnalysis: false): the PNGs are
+      # generated into the asset catalog in the source tree from the
+      # checked-in .b64 files and are not declared build outputs, so
+      # dependency analysis cannot tell whether they are present or
+      # current. Regenerating before every build covers a clean
+      # checkout (no PNGs yet) and a changed .b64 alike, so the asset
+      # catalog compile always sees the current icons.
       - name: Decode alternate icons
         basedOnDependencyAnalysis: false
         script: |
@@ -42,6 +55,11 @@ targets:
             done
           done
     postBuildScripts:
+      # Always run (basedOnDependencyAnalysis: false): the loose icon
+      # files are written straight into the built app bundle, which
+      # is recreated by each build and is not a declared output of
+      # this script. It must run after every build, or the bundle
+      # that gets packaged would be missing the alternate icons.
       - name: Install loose alternate icon files
         basedOnDependencyAnalysis: false
         script: |
@@ -58,6 +76,12 @@ targets:
       # entitlements would not be embedded in the binary and SideStore/
       # AltStore could not tell that the app needs its App Group.
       # Ad-hoc sign with the entitlements as a template for re-signing.
+      # Always run (basedOnDependencyAnalysis: false): signing
+      # modifies the built app bundle in place, and every build
+      # produces a fresh unsigned bundle, so the ad-hoc signature
+      # has to be applied again after each build; there is no
+      # declared output whose timestamp could prove it already ran
+      # on this bundle.
       - name: Embed entitlements for re-signing
         basedOnDependencyAnalysis: false
         script: |
@@ -78,8 +102,8 @@ targets:
       properties:
         CFBundleDisplayName: Mainichi Chotto
         CFBundleName: MainichiChotto
-        CFBundleShortVersionString: "7.63"
-        CFBundleVersion: "263"
+        CFBundleShortVersionString: "7.64"
+        CFBundleVersion: "264"
         ALTAppGroups:
           - group.com.ya-builds.mainichi-chotto.widget
         NSSupportsLiveActivities: true
@@ -203,8 +227,8 @@ targets:
         SWIFT_ACTIVE_COMPILATION_CONDITIONS: "MAIN_APP $(inherited)"
         SWIFT_COMPILATION_MODE: incremental
         OTHER_LDFLAGS: "-lsqlite3"
-        MARKETING_VERSION: "7.63"
-        CURRENT_PROJECT_VERSION: "263"
+        MARKETING_VERSION: "7.64"
+        CURRENT_PROJECT_VERSION: "264"
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         ASSETCATALOG_COMPILER_ALTERNATE_APPICON_NAMES: "WhiteBear PawIcon BookStarIcon CheckIcon MaiIcon HeartPawIcon RibbonStarIcon PuddingIcon ProgressCheckIcon CalendarBookmarkIcon FlatCalendarBookmarkIcon GreenCalendarBookmarkIcon WideBookmarkCheckIcon ProgressCheckWhiteNavyIcon ProgressCheckWhiteBlueGrayIcon ProgressCheckWhiteTealIcon"
         ASSETCATALOG_COMPILER_INCLUDE_ALL_APPICON_ASSETS: "YES"
@@ -220,6 +244,12 @@ targets:
       - path: WatchApp
       - path: Shared
     preBuildScripts:
+      # Always run (basedOnDependencyAnalysis: false): the icon is
+      # copied into the watch asset catalog in the source tree and
+      # that copy is not a declared build output, so dependency
+      # analysis cannot tell whether it is present or current.
+      # Copying before every build covers a clean checkout and a
+      # changed source icon alike.
       - name: Prepare watch app icon
         basedOnDependencyAnalysis: false
         script: |
@@ -233,8 +263,8 @@ targets:
       properties:
         CFBundleDisplayName: Mainichi Chotto
         CFBundleName: MainichiChotto
-        CFBundleShortVersionString: "7.63"
-        CFBundleVersion: "263"
+        CFBundleShortVersionString: "7.64"
+        CFBundleVersion: "264"
         CFBundleIconName: AppIcon
         WKApplication: true
         WKCompanionAppBundleIdentifier: com.example.helloapp
@@ -252,8 +282,8 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: com.example.helloapp.watchkitapp
         TARGETED_DEVICE_FAMILY: "4"
         SWIFT_VERSION: "5.0"
-        MARKETING_VERSION: "7.63"
-        CURRENT_PROJECT_VERSION: "263"
+        MARKETING_VERSION: "7.64"
+        CURRENT_PROJECT_VERSION: "264"
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         SKIP_INSTALL: "YES"
         ENABLE_USER_SCRIPT_SANDBOXING: "NO"
@@ -269,8 +299,8 @@ targets:
       properties:
         CFBundleDisplayName: Remaining Count
         CFBundleName: RemainingCount
-        CFBundleShortVersionString: "7.63"
-        CFBundleVersion: "263"
+        CFBundleShortVersionString: "7.64"
+        CFBundleVersion: "264"
         NSExtension:
           NSExtensionPointIdentifier: com.apple.widgetkit-extension
     entitlements:
@@ -283,8 +313,8 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: com.example.helloapp.watchkitapp.widget
         TARGETED_DEVICE_FAMILY: "4"
         SWIFT_VERSION: "5.0"
-        MARKETING_VERSION: "7.63"
-        CURRENT_PROJECT_VERSION: "263"
+        MARKETING_VERSION: "7.64"
+        CURRENT_PROJECT_VERSION: "264"
         SKIP_INSTALL: "YES"
   HelloWidget:
     type: app-extension
@@ -296,6 +326,10 @@ targets:
     postBuildScripts:
       # Same as the main app: embed the App Group entitlement in the
       # unsigned build so SideStore/AltStore can provision it.
+      # Always run (basedOnDependencyAnalysis: false): signing
+      # modifies the built widget bundle in place, and every build
+      # produces a fresh unsigned bundle, so the ad-hoc signature
+      # has to be applied again after each build.
       - name: Embed entitlements for re-signing
         basedOnDependencyAnalysis: false
         script: |
@@ -314,8 +348,8 @@ targets:
       properties:
         CFBundleDisplayName: Mainichi Chotto
         CFBundleName: MainichiChotto
-        CFBundleShortVersionString: "7.63"
-        CFBundleVersion: "263"
+        CFBundleShortVersionString: "7.64"
+        CFBundleVersion: "264"
         ALTAppGroups:
           - group.com.ya-builds.mainichi-chotto.widget
         NSExtension:
@@ -330,8 +364,8 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: com.example.helloapp.widget
         TARGETED_DEVICE_FAMILY: "1,2"
         SWIFT_VERSION: "5.0"
-        MARKETING_VERSION: "7.63"
-        CURRENT_PROJECT_VERSION: "263"
+        MARKETING_VERSION: "7.64"
+        CURRENT_PROJECT_VERSION: "264"
         SKIP_INSTALL: "YES"
         ENABLE_USER_SCRIPT_SANDBOXING: "NO"
   HelloShare:
@@ -347,6 +381,10 @@ targets:
     postBuildScripts:
       # Same as the widget: embed the App Group entitlement in the
       # unsigned build so SideStore/AltStore can provision it.
+      # Always run (basedOnDependencyAnalysis: false): signing
+      # modifies the built share-extension bundle in place, and
+      # every build produces a fresh unsigned bundle, so the ad-hoc
+      # signature has to be applied again after each build.
       - name: Embed entitlements for re-signing
         basedOnDependencyAnalysis: false
         script: |
@@ -366,8 +404,8 @@ targets:
         CFBundleDisplayName: Mainichi Chotto
         NSFaceIDUsageDescription: 共有シートからサイトを追加するときに、本人かどうか確認するためにFace IDを使います。
         CFBundleName: MainichiChottoShare
-        CFBundleShortVersionString: "7.63"
-        CFBundleVersion: "263"
+        CFBundleShortVersionString: "7.64"
+        CFBundleVersion: "264"
         ALTAppGroups:
           - group.com.ya-builds.mainichi-chotto.widget
         NSExtension:
@@ -391,7 +429,7 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: com.example.helloapp.share
         TARGETED_DEVICE_FAMILY: "1,2"
         SWIFT_VERSION: "5.0"
-        MARKETING_VERSION: "7.63"
-        CURRENT_PROJECT_VERSION: "263"
+        MARKETING_VERSION: "7.64"
+        CURRENT_PROJECT_VERSION: "264"
         SKIP_INSTALL: "YES"
         ENABLE_USER_SCRIPT_SANDBOXING: "NO"

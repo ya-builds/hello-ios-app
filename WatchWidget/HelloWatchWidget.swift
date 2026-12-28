@@ -41,9 +41,11 @@ struct RemainingComplicationView: View {
         case .accessoryInline:
             Label(entry.hasSnapshot ? "残り\(entry.count)件" : "毎日ちょっとずつ",
                   systemImage: "checkmark.circle")
+                .surfaceTitleClipped()
         case .accessoryRectangular:
             VStack(alignment: .leading, spacing: 2) {
                 Label("毎日ちょっとずつ", systemImage: "checkmark.circle")
+                    .surfaceTitleClipped()
                     .font(.caption2)
                     .foregroundStyle(.secondary)
                 Text(entry.hasSnapshot ? "残り\(entry.count)件" : "iPhoneで開いてください")
@@ -162,11 +164,13 @@ struct PomodoroComplicationView: View {
             HStack(spacing: 4) {
                 Image(systemName: "timer")
                 Text(phaseLabel)
+                    .surfaceTitleClipped()
                 timeText.monospacedDigit()
             }
         case .accessoryRectangular:
             VStack(alignment: .leading, spacing: 2) {
                 PomodoroTomatoLabel(text: phaseLabel, iconSize: 14)
+                    .surfaceTitleClipped()
                     .font(.caption2)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
@@ -250,9 +254,11 @@ struct TaskComplicationView: View {
         case .accessoryInline:
             Label(entry.hasSnapshot ? "タスク残り\(entry.count)件" : "タスク",
                   systemImage: "checklist")
+                .surfaceTitleClipped()
         case .accessoryRectangular:
             VStack(alignment: .leading, spacing: 2) {
                 Label("タスク", systemImage: "checklist")
+                    .surfaceTitleClipped()
                     .font(.caption2)
                     .foregroundStyle(.secondary)
                 Text(entry.hasSnapshot ? "残り\(entry.count)件" : "iPhoneで開いてください")
@@ -378,9 +384,11 @@ struct HealthStepsComplicationView: View {
         switch family {
         case .accessoryInline:
             Label("\(title) \(mainText)", systemImage: "figure.walk")
+                .surfaceTitleClipped()
         case .accessoryRectangular:
             VStack(alignment: .leading, spacing: 2) {
                 Label(title, systemImage: "figure.walk")
+                    .surfaceTitleClipped()
                     .font(.caption2)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
@@ -503,6 +511,7 @@ struct DailyNoteComplicationView: View {
         switch family {
         case .accessoryInline:
             Label("今日の一言 \(mainText)", systemImage: "text.bubble")
+                .surfaceTitleClipped()
         case .accessoryRectangular:
             HStack(spacing: 6) {
                 if let photoImage {
@@ -515,6 +524,7 @@ struct DailyNoteComplicationView: View {
                 }
                 VStack(alignment: .leading, spacing: 2) {
                     Label("今日の一言", systemImage: "text.bubble")
+                        .surfaceTitleClipped()
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                         .lineLimit(1)

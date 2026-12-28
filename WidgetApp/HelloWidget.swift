@@ -169,6 +169,75 @@ enum WidgetTextColorOption: String, AppEnum {
     }
 }
 
+/// Icon size for the list / Pomodoro / steps / daily-note
+/// widgets, chosen per widget in its long-press
+/// configuration. 自動 (the default) follows the widget's
+/// font size; an explicit choice is an absolute size that
+/// does not move with the font size. Only the target icons
+/// scale — the character and photos never do. Like every
+/// long-press setting, this is outside settings reset and
+/// backup.
+enum WidgetIconSizeOption: String, AppEnum {
+    case automatic, small, standard, large, extraLarge
+    static var typeDisplayRepresentation =
+        TypeDisplayRepresentation(name: "アイコンサイズ")
+    static var caseDisplayRepresentations:
+        [WidgetIconSizeOption: DisplayRepresentation] = [
+        .automatic: "自動（文字サイズに合わせる）",
+        .small: "小",
+        .standard: "標準",
+        .large: "大",
+        .extraLarge: "特大"
+    ]
+
+    /// The absolute icon scale, or nil for 自動.
+    var scale: CGFloat? {
+        switch self {
+        case .automatic: return nil
+        case .small: return 0.85
+        case .standard: return 1
+        case .large: return 1.15
+        case .extraLarge: return 1.3
+        }
+    }
+
+    /// The extra multiplier to apply to an icon inside the
+    /// widget's whole-content font scaling. 自動 adds
+    /// nothing (the icon grows with the text). An explicit
+    /// choice divides out the font scale, so the icon's
+    /// final size is the chosen scale whatever the font
+    /// size is, instead of the two multiplying. Pass the
+    /// effective whole-content scale: the font scale on the
+    /// home screen, 1 on the lock screen, where the text is
+    /// not scaled.
+    func appliedScale(fontScale: CGFloat) -> CGFloat {
+        guard let scale else { return 1 }
+        return scale / max(fontScale, 0.01)
+    }
+}
+
+/// The one extra action beside 再生・済み・一時停止, chosen
+/// per widget in its long-press configuration. なし is the
+/// default; a site turns 明日にする into 今日はやらない,
+/// and a dateless task shows no extra button. Outside
+/// settings reset and backup, like the other long-press
+/// settings.
+enum WidgetAdditionalActionOption: String, AppEnum {
+    case none, skip, tomorrow
+    static var typeDisplayRepresentation =
+        TypeDisplayRepresentation(name: "追加操作")
+    static var caseDisplayRepresentations:
+        [WidgetAdditionalActionOption: DisplayRepresentation] = [
+        .none: "なし",
+        .skip: "今日はやらない",
+        .tomorrow: "明日にする"
+    ]
+
+    var shared: PhoneWidgetAdditionalAction {
+        PhoneWidgetAdditionalAction(rawValue: rawValue) ?? .none
+    }
+}
+
 /// Scales a home-screen widget's whole content (text, icons and
 /// buttons together) by laying it out in a proportionally smaller
 /// or larger box and scaling that box back to the widget size.
@@ -198,7 +267,7 @@ extension View {
 
 struct HelloWidgetConfigurationIntent: WidgetConfigurationIntent {
     static var title: LocalizedStringResource = "毎日ちょっとずつ"
-    static var description = IntentDescription("表示するタグ、背景、操作の仕方を選べます。")
+    static var description = IntentDescription("表示するタグ、背景、操作の仕方を選べます。再生と済みは常に表示され、一時停止と追加操作（今日はやらない／明日にする）はここで選べます。")
 
     @Parameter(title: "表示するタグ")
     var tag: WidgetTagEntity?
@@ -227,6 +296,17 @@ struct HelloWidgetConfigurationIntent: WidgetConfigurationIntent {
     @Parameter(title: "文字の色", default: .app)
     var textColor: WidgetTextColorOption
 
+    @Parameter(title: "アイコンサイズ", default: .automatic)
+    var iconSize: WidgetIconSizeOption
+
+    // 再生 and 済み are always shown (except 表示のみ);
+    // only 一時停止 can be hidden, and it starts hidden.
+    @Parameter(title: "一時停止を表示", default: false)
+    var showsPause: Bool
+
+    @Parameter(title: "追加操作", default: .none)
+    var additionalAction: WidgetAdditionalActionOption
+
     init() {}
 
     static var parameterSummary: some ParameterSummary {
@@ -240,14 +320,18 @@ struct HelloWidgetConfigurationIntent: WidgetConfigurationIntent {
             \.$actionMode
             \.$fontSize
             \.$textColor
+            \.$iconSize
+            \.$showsPause
+            \.$additionalAction
         }
     }
 }
 
-// MARK: - Done / skip action
+// MARK: - Row action (start / done / pause / skip / tomorrow)
 
 struct HelloWidgetActionIntent: AppIntent {
-    static var title: LocalizedStringResource = "済み・今日はやらない"
+    static var title: LocalizedStringResource =
+        "開始・済み・一時停止・今日はやらない・明日にする"
     static var isDiscoverable = false
 
     @Parameter(title: "項目")
@@ -276,9 +360,11 @@ struct HelloWidgetActionIntent: AppIntent {
         guard AppLockStore.loadSharedConfig().allowsWidgetActions else {
             return .result()
         }
-        // Sites cannot be paused (no button is shown for them;
-        // this guards a stale widget still offering one).
-        guard !(action == "pause"
+        // Sites cannot be paused or postponed (no such button
+        // is shown for them — 明日にする becomes
+        // 今日はやらない; this guards a stale widget still
+        // offering one).
+        guard !((action == "pause" || action == "tomorrow")
                 && PhoneWidgetStore.isSiteEntry(entryID: entryID)) else {
             return .result()
         }
@@ -289,9 +375,11 @@ struct HelloWidgetActionIntent: AppIntent {
             PhoneWidgetAction(id: actionID, entryID: entryID, action: action,
                               createdAt: now)
         )
-        // Done/skip leaves a message with an undo button in the
-        // row's place for about ten seconds (home-screen widget).
-        if action == "done" || action == "skip",
+        // Done/skip/tomorrow leaves a message with an undo
+        // button in the row's place for about ten seconds
+        // (home-screen widget).
+        if action == "done" || action == "skip"
+            || action == "tomorrow",
            let snapshot = PhoneWidgetStore.loadSnapshot(),
            let day = snapshot.days.first(where: { $0.logicalDay == logicalDay }),
            var entry = day.entries.first(where: { $0.id == entryID }) {
@@ -326,7 +414,8 @@ struct HelloWidgetActionIntent: AppIntent {
                     enabled: PomodoroStore.loadSettings().effectiveStartedEntryLiveActivityEnabled
                 )
             }
-        } else if action == "done" || action == "skip" || action == "pause" {
+        } else if action == "done" || action == "skip"
+                    || action == "pause" || action == "tomorrow" {
             await StartedEntryLiveActivityManager.shared.end(entryID: entryID)
         }
         await SurfaceActionReconciler.reconcile(entryID: entryID, action: action)
@@ -357,7 +446,7 @@ private func syncRemainingLiveActivity(now: Date) async {
     }
 }
 
-/// Undo button on a done/skip feedback row in the home-screen
+/// Undo button on a done/skip/tomorrow feedback row
 /// widget. Drops the queued action, or queues a reverse action
 /// when the app already applied it.
 struct HelloWidgetUndoIntent: AppIntent {
@@ -377,8 +466,8 @@ struct HelloWidgetUndoIntent: AppIntent {
             return .result()
         }
         let now = Date()
-        // The entry had been started before done/skip ended its
-        // Live Activity; bring that activity back.
+        // The entry had been started before the action ended
+        // its Live Activity; bring that activity back.
         if let startedAt = feedback.entry.startedAt {
             await StartedEntryLiveActivityManager.upsertAndWait(
                 item: StartedEntryLiveActivityItem(
@@ -397,7 +486,9 @@ struct HelloWidgetUndoIntent: AppIntent {
         }
         await SurfaceActionReconciler.reconcile(
             entryID: feedback.entry.id,
-            action: feedback.action == "skip" ? "undoSkip" : "undoDone")
+            action: PhoneWidgetRowAction(
+                rawValue: feedback.action)?.undoActionRaw
+                ?? "undoDone")
         await syncRemainingLiveActivity(now: now)
         WidgetCenter.shared.reloadAllTimelines()
         return .result()
@@ -569,6 +660,9 @@ private struct ResolvedWidgetConfig {
     var actionMode: String
     var fontSize: WidgetFontSizeOption
     var textColor: WidgetTextColorOption
+    var iconSize: WidgetIconSizeOption
+    var showsPause: Bool
+    var additionalAction: PhoneWidgetAdditionalAction
 }
 
 private func resolveConfig(entry: HelloWidgetEntry, family: WidgetFamily) -> ResolvedWidgetConfig {
@@ -598,7 +692,11 @@ private func resolveConfig(entry: HelloWidgetEntry, family: WidgetFamily) -> Res
         // Face ID lock: no actions while titles are hidden.
         // An action mode this version does not know (left in
         // the app defaults by another version) shows only,
-        // rather than acting on an unknown meaning.
+        // rather than acting on an unknown meaning. The app
+        // defaults start at 即時 on the home screen and
+        // 表示のみ on the lock screen; the circular and
+        // inline lock families never show buttons at all,
+        // whatever this resolves to.
         actionMode: {
             guard (entry.snapshot?.appLockDisplay ?? .show) == .show
             else { return "displayOnly" }
@@ -611,7 +709,10 @@ private func resolveConfig(entry: HelloWidgetEntry, family: WidgetFamily) -> Res
         fontSize: config.fontSize.resolved(
             appDefaultRaw: defaults.fontSize),
         textColor: config.textColor.resolved(
-            appDefaultRaw: defaults.textColor)
+            appDefaultRaw: defaults.textColor),
+        iconSize: config.iconSize,
+        showsPause: config.showsPause,
+        additionalAction: config.additionalAction.shared
     )
 }
 
@@ -642,7 +743,7 @@ private func visibleEntries(entry: HelloWidgetEntry, config: ResolvedWidgetConfi
 }
 
 /// One home-screen row: a normal entry, or the feedback message
-/// standing in a done/skipped row's place.
+/// standing in a done/skipped/postponed row's place.
 private struct HomeRow: Identifiable {
     var entry: PhoneWidgetEntry
     var feedback: PhoneWidgetFeedback?
@@ -748,6 +849,15 @@ struct HelloWidgetView: View {
     private func secondaryTextColor(_ automatic: Color) -> Color {
         isAccessoryFamily ? automatic : config.textColor.resolveSecondary(automatic)
     }
+    /// Extra icon multiplier inside the whole-content font
+    /// scaling (see WidgetIconSizeOption.appliedScale). The
+    /// lock families are not font-scaled, so their icons
+    /// take the chosen scale as-is. The character is never
+    /// scaled by this.
+    private var iconAppliedScale: CGFloat {
+        config.iconSize.appliedScale(
+            fontScale: isAccessoryFamily ? 1 : config.fontSize.scale)
+    }
 
     var body: some View {
         let result = visibleEntries(entry: entry, config: config)
@@ -792,7 +902,8 @@ struct HelloWidgetView: View {
             case .accessoryCircular:
                 VStack(spacing: 1) {
                     Image(systemName: "pawprint.fill")
-                        .font(.system(size: 17, weight: .bold))
+                        .font(.system(size: 17 * iconAppliedScale,
+                                      weight: .bold))
                     Text("共有不可")
                         .font(.caption.weight(.bold))
                         .lineLimit(1)
@@ -801,7 +912,8 @@ struct HelloWidgetView: View {
             default:
                 HStack(spacing: 4) {
                     Image(systemName: "pawprint.fill")
-                        .font(.subheadline.weight(.bold))
+                        .font(.system(size: 15 * iconAppliedScale,
+                                      weight: .bold))
                     Text("共有不可")
                         .font(.headline.weight(.semibold))
                         .lineLimit(1)
@@ -821,7 +933,8 @@ struct HelloWidgetView: View {
                 Label("ロック中", systemImage: "lock.fill")
             } else {
                 Image(systemName: "lock.fill")
-                    .font(.title3.weight(.bold))
+                    .font(.system(size: 20 * iconAppliedScale,
+                                  weight: .bold))
                 if family != .accessoryCircular {
                     Text("ロック中")
                         .font(.headline.weight(.semibold))
@@ -848,7 +961,8 @@ struct HelloWidgetView: View {
             case .accessoryRectangular:
                 HStack(spacing: 4) {
                     Image(systemName: "pawprint.fill")
-                        .font(.subheadline.weight(.bold))
+                        .font(.system(size: 15 * iconAppliedScale,
+                                      weight: .bold))
                     Text("残り\(count)件")
                         .font(.headline.weight(.semibold))
                         .lineLimit(1)
@@ -1024,14 +1138,18 @@ struct HelloWidgetView: View {
     }
 
     /// 「済みにしました　取り消し」 standing in the row's place
-    /// for about ten seconds after a done/skip tap.
+    /// for about ten seconds after a done/skip/tomorrow tap.
     private func feedbackRow(feedback: PhoneWidgetFeedback) -> some View {
-        let isDone = feedback.action == "done"
+        let action = PhoneWidgetRowAction(
+            rawValue: feedback.action) ?? .done
         return HStack(spacing: family == .systemLarge ? 7 : 5) {
-            Image(systemName: isDone ? "pawprint.fill" : "shoeprints.fill")
-                .font(.system(size: 16, weight: .bold))
+            Image(systemName: action.symbolName)
+                .font(.system(
+                    size: (action == .tomorrow ? 18 : 16)
+                        * iconAppliedScale,
+                    weight: .bold))
                 .foregroundStyle(Color(hex: theme.accentHex))
-            Text(isDone ? "済みにしました" : "今日はやらないにしました")
+            Text(action.feedbackText ?? "済みにしました")
                 .font(.subheadline.weight(.semibold))
                 .foregroundStyle(rowTextColor)
                 .lineLimit(1)
@@ -1046,7 +1164,7 @@ struct HelloWidgetView: View {
                     .background(Color(hex: theme.accentHex), in: Capsule())
             }
             .buttonStyle(.plain)
-            .accessibilityLabel("\(feedback.entry.title)の\(isDone ? "済み" : "今日はやらない")を取り消す")
+            .accessibilityLabel("\(feedback.entry.title)の\(action.accessibilityVerb)を取り消す")
         }
         .padding(.horizontal, family == .systemLarge ? 8 : 6)
         .padding(.vertical, family == .systemLarge ? 7 : 3)
@@ -1065,6 +1183,7 @@ struct HelloWidgetView: View {
                 VStack(alignment: .leading, spacing: 1) {
                     HStack(spacing: 5) {
                         Text(item.title)
+                            .surfaceTitleClipped()
                             .font(.headline.weight(.semibold))
                             .foregroundStyle(
                                 overdueTextColor(
@@ -1096,25 +1215,36 @@ struct HelloWidgetView: View {
                 .contentShape(Rectangle())
             }
             Spacer(minLength: 4)
-            if isStarted(item: item, day: day) {
-                if item.kind == "task",
-                   config.actionMode != "displayOnly", let day {
-                    actionButton(item: item, day: day, action: "pause")
-                } else {
-                    // Sites cannot be paused, and display-only
-                    // mode offers no button either: 開始中.
-                    Text("開始中")
-                        .font(.caption.weight(.bold))
-                        .foregroundStyle(textColor(.teal))
+            // Right-aligned action icons in the order
+            // 再生、済み、一時停止、追加, judged by the one
+            // shared rule (phoneWidgetRowButtons) the lock
+            // screen and the settings preview also use.
+            // Hidden icons give their width to the title.
+            if let day {
+                let buttons = phoneWidgetRowButtons(
+                    entry: item,
+                    started: isStarted(item: item, day: day),
+                    displayOnly: config.actionMode == "displayOnly",
+                    showsPause: config.showsPause,
+                    additional: config.additionalAction)
+                ForEach(Array(buttons.slots.enumerated()),
+                        id: \.offset) { _, slot in
+                    switch slot {
+                    case .action(let action):
+                        actionButton(item: item, day: day,
+                                     action: action)
+                    case .startedLabel:
+                        Text("開始中")
+                            .font(.caption.weight(.bold))
+                            .foregroundStyle(textColor(.teal))
+                            .lineLimit(1)
+                            .fixedSize()
+                    }
                 }
-            } else if item.kind == "task", config.actionMode != "displayOnly", let day {
-                // Sites open from the row tap, so only tasks need a
-                // start button; the freed space goes to the title.
-                actionButton(item: item, day: day, action: "start")
-            }
-            if config.actionMode != "displayOnly", let day {
-                actionButton(item: item, day: day, action: "done")
-                actionButton(item: item, day: day, action: "skip")
+            } else if isStarted(item: item, day: day) {
+                Text("開始中")
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(textColor(.teal))
             }
         }
         .padding(.horizontal, family == .systemLarge ? 8 : 6)
@@ -1186,33 +1316,57 @@ struct HelloWidgetView: View {
         return item.startTimeDisplayText(on: entry.date)
     }
 
-    private func actionButton(item: PhoneWidgetEntry, day: PhoneWidgetDay, action: String) -> some View {
-        let isDone = action == "done"
-        let isStart = action == "start"
-        let isPause = action == "pause"
-        return Button(intent: HelloWidgetActionIntent(entryID: item.id, action: action,
-                                                      logicalDay: day.logicalDay)) {
+    private func actionButton(
+        item: PhoneWidgetEntry, day: PhoneWidgetDay,
+        action: PhoneWidgetRowAction
+    ) -> some View {
+        // 再生・済み・一時停止 sit on the accent disc; the
+        // additional action (skip / tomorrow) on a pale one,
+        // as before. play.circle / pause.circle carry their
+        // own ring, so they are drawn larger than the paw to
+        // read at the same weight inside the disc.
+        let isAdditional = action == .skip || action == .tomorrow
+        let glyphSize: CGFloat
+        switch action {
+        case .start, .pause: glyphSize = 20
+        case .done, .tomorrow: glyphSize = 18
+        case .skip: glyphSize = 16
+        }
+        return Button(intent: HelloWidgetActionIntent(
+            entryID: item.id, action: action.rawValue,
+            logicalDay: day.logicalDay)) {
             ZStack {
                 Circle()
-                    .fill(isDone || isStart || isPause ? Color(hex: theme.accentHex) : Color.white.opacity(0.9))
-                Image(systemName: isStart ? "play.fill" : (isPause ? "pause.fill" : (isDone ? "pawprint.fill" : "shoeprints.fill")))
-                    .font(.system(size: isDone ? 18 : 16, weight: .bold))
-                    .foregroundStyle(isDone || isStart || isPause
-                                     ? Color.white
-                                     : Color(hex: theme.inkHex).opacity(0.65))
+                    .fill(isAdditional
+                          ? Color.white.opacity(0.9)
+                          : Color(hex: theme.accentHex))
+                Image(systemName: action.symbolName)
+                    .font(.system(
+                        size: glyphSize * iconAppliedScale,
+                        weight: .bold))
+                    .foregroundStyle(isAdditional
+                                     ? Color(hex: theme.inkHex).opacity(0.65)
+                                     : Color.white)
             }
-            .frame(width: family == .systemLarge ? 40 : 34, height: family == .systemLarge ? 40 : 34)
+            .frame(
+                width: (family == .systemLarge ? 40 : 34)
+                    * iconAppliedScale,
+                height: (family == .systemLarge ? 40 : 34)
+                    * iconAppliedScale)
         }
         .buttonStyle(.plain)
-        .accessibilityLabel("\(item.title)を\(isStart ? "開始する" : (isPause ? "一時停止する" : (isDone ? "済みにする" : "今日はやらない")))")
+        .accessibilityLabel(
+            "\(item.title)を\(action.accessibilityVerb)")
     }
 
     // Lock screen
 
+    /// Circular lock family: display only, never buttons.
     private func circularView(count: Int) -> some View {
         VStack(spacing: 1) {
             Image(systemName: "pawprint.fill")
-                .font(.system(size: 17, weight: .bold))
+                .font(.system(size: 17 * iconAppliedScale,
+                              weight: .bold))
             Text("\(count)")
                 .font(.title3.weight(.bold))
         }
@@ -1228,7 +1382,8 @@ struct HelloWidgetView: View {
             if entries.isEmpty {
                 HStack(spacing: 4) {
                     Image(systemName: "pawprint.fill")
-                        .font(.subheadline.weight(.bold))
+                        .font(.system(size: 15 * iconAppliedScale,
+                                      weight: .bold))
                     Text(config.tagDeleted ? "" : "今日はおしまい")
                         .font(.headline.weight(.semibold))
                         .lineLimit(1)
@@ -1243,11 +1398,13 @@ struct HelloWidgetView: View {
             } else {
                 HStack(spacing: 4) {
                     Image(systemName: "pawprint.fill")
-                        .font(.subheadline.weight(.bold))
+                        .font(.system(size: 15 * iconAppliedScale,
+                                      weight: .bold))
                     destinationLink(
                         url: taskDestinationURL(entryID: entries[0].id)) {
                         HStack(spacing: 5) {
                             Text(entries[0].title)
+                                .surfaceTitleClipped()
                                 .font(.headline.weight(.semibold))
                                 .foregroundStyle(
                                     overdueTextColor(
@@ -1277,33 +1434,51 @@ struct HelloWidgetView: View {
                         .font(.caption.weight(.semibold))
                         .lineLimit(1)
                 }
-                if config.actionMode != "displayOnly", let day, let first = entries.first {
-                    HStack(spacing: 6) {
-                        if isStarted(item: first, day: day) {
-                            if first.kind == "task" {
-                                lockActionButton(item: first, day: day, action: "pause")
-                            } else {
-                                // Sites cannot be paused: 開始中
-                                // in the pause button's place.
-                                Text("開始中")
-                                    .font(.subheadline.weight(.bold))
-                                    .frame(maxWidth: .infinity)
-                                    .frame(height: 36)
-                                    .background(Color.white.opacity(0.18),
-                                                in: Capsule())
-                                    .overlay {
-                                        Capsule()
-                                            .stroke(Color.white.opacity(0.35),
+                if let day, let first = entries.first {
+                    // Same judgement and order as the home
+                    // screen: 再生、済み、一時停止、追加.
+                    // 表示のみ (the lock-screen default)
+                    // leaves only the 開始中 label, if any.
+                    let buttons = phoneWidgetRowButtons(
+                        entry: first,
+                        started: isStarted(item: first, day: day),
+                        displayOnly:
+                            config.actionMode == "displayOnly",
+                        showsPause: config.showsPause,
+                        additional: config.additionalAction)
+                    if buttons.slots.isEmpty {
+                        Spacer(minLength: 0)
+                    } else {
+                        HStack(spacing: 6) {
+                            ForEach(
+                                Array(buttons.slots.enumerated()),
+                                id: \.offset) { _, slot in
+                                switch slot {
+                                case .action(let action):
+                                    lockActionButton(
+                                        item: first, day: day,
+                                        action: action)
+                                case .startedLabel:
+                                    Text("開始中")
+                                        .font(.subheadline
+                                            .weight(.bold))
+                                        .lineLimit(1)
+                                        .frame(maxWidth: .infinity)
+                                        .frame(height: 36)
+                                        .background(
+                                            Color.white
+                                                .opacity(0.18),
+                                            in: Capsule())
+                                        .overlay {
+                                            Capsule()
+                                                .stroke(
+                                                    Color.white
+                                                        .opacity(0.35),
                                                     lineWidth: 1)
-                                    }
+                                        }
+                                }
                             }
-                        } else if first.kind == "task" {
-                            // Sites open from the row tap, so only
-                            // tasks need a start button here.
-                            lockActionButton(item: first, day: day, action: "start")
                         }
-                        lockActionButton(item: first, day: day, action: "done")
-                        lockActionButton(item: first, day: day, action: "skip")
                     }
                 } else {
                     Spacer(minLength: 0)
@@ -1314,14 +1489,22 @@ struct HelloWidgetView: View {
         .accessibilityElement(children: .contain)
     }
 
-    private func lockActionButton(item: PhoneWidgetEntry, day: PhoneWidgetDay, action: String) -> some View {
-        let isDone = action == "done"
-        let isStart = action == "start"
-        let isPause = action == "pause"
-        return Button(intent: HelloWidgetActionIntent(entryID: item.id, action: action,
-                                                      logicalDay: day.logicalDay)) {
-            Image(systemName: isStart ? "play.fill" : (isPause ? "pause.fill" : (isDone ? "pawprint.fill" : "shoeprints.fill")))
-                .font(.system(size: 20, weight: .bold))
+    private func lockActionButton(
+        item: PhoneWidgetEntry, day: PhoneWidgetDay,
+        action: PhoneWidgetRowAction
+    ) -> some View {
+        // The capsule height stays fixed so the row does not
+        // jump with the icon size; only the glyph scales.
+        // calendar.badge.plus is detailed, so it is drawn a
+        // little larger than the others.
+        return Button(intent: HelloWidgetActionIntent(
+            entryID: item.id, action: action.rawValue,
+            logicalDay: day.logicalDay)) {
+            Image(systemName: action.symbolName)
+                .font(.system(
+                    size: (action == .tomorrow ? 22 : 20)
+                        * iconAppliedScale,
+                    weight: .bold))
                 .frame(maxWidth: .infinity)
                 .frame(height: 36)
                 .background(Color.white.opacity(0.18),
@@ -1334,9 +1517,13 @@ struct HelloWidgetView: View {
                 .contentShape(Capsule())
         }
         .buttonStyle(.plain)
-        .accessibilityLabel("\(item.title)を\(isStart ? "開始する" : (isPause ? "一時停止する" : (isDone ? "済みにする" : "今日はやらない")))")
+        .accessibilityLabel(
+            "\(item.title)を\(action.accessibilityVerb)")
     }
 
+    /// Inline lock family: display only, never buttons. The
+    /// system renders this single line, so the icon size
+    /// setting does not apply here.
     private func inlineView(count: Int) -> some View {
         let dateText = inlineDateText(for: entry.date)
         return Label(config.tagDeleted ? dateText : "\(dateText) \(config.tag) あと\(count)件",
@@ -1425,7 +1612,7 @@ struct HelloWidget: Widget {
             HelloWidgetView(entry: entry)
         }
         .configurationDisplayName("毎日ちょっとずつ")
-        .description("指定したタグの残りを表示して、肉球で済み、足跡で今日はやらないにできます。")
+        .description("指定したタグの残りを表示します。再生と肉球（済み）は常に表示され、一時停止と追加操作（月で今日はやらない、カレンダーで明日にする）は長押しで選べます。")
         .supportedFamilies([.systemMedium, .systemLarge,
                             .accessoryCircular, .accessoryRectangular, .accessoryInline])
     }
@@ -1472,7 +1659,7 @@ struct PomodoroWidgetIntent: AppIntent {
 
 struct PomodoroWidgetConfigurationIntent: WidgetConfigurationIntent {
     static var title: LocalizedStringResource = "ポモドーロ"
-    static var description = IntentDescription("ウィジェットの文字サイズと文字の色を選べます。")
+    static var description = IntentDescription("ウィジェットの文字サイズ、文字の色、アイコンサイズを選べます。")
 
     @Parameter(title: "ウィジェットの文字サイズ", default: .app)
     var fontSize: WidgetFontSizeOption
@@ -1480,12 +1667,16 @@ struct PomodoroWidgetConfigurationIntent: WidgetConfigurationIntent {
     @Parameter(title: "文字の色", default: .app)
     var textColor: WidgetTextColorOption
 
+    @Parameter(title: "アイコンサイズ", default: .automatic)
+    var iconSize: WidgetIconSizeOption
+
     init() {}
 
     static var parameterSummary: some ParameterSummary {
         Summary {
             \.$fontSize
             \.$textColor
+            \.$iconSize
         }
     }
 }
@@ -1566,6 +1757,24 @@ private func resolvedTextColor(
         appDefaultRaw: (snapshot?.defaults ?? PhoneWidgetDefaults()).textColor)
 }
 
+/// Extra icon multiplier for the Pomodoro / steps /
+/// daily-note widgets, the same rule as the list widget:
+/// 自動 follows the font size (no extra multiplier), an
+/// explicit size divides the font scale out. Lock families
+/// are not font-scaled, so they pass an effective scale
+/// of 1. The character and photos are never scaled.
+private func resolvedIconAppliedScale(
+    _ iconSize: WidgetIconSizeOption,
+    fontSize: WidgetFontSizeOption,
+    snapshot: PhoneWidgetSnapshot?,
+    isAccessory: Bool
+) -> CGFloat {
+    iconSize.appliedScale(
+        fontScale: isAccessory
+            ? 1
+            : resolvedFontSize(fontSize, snapshot: snapshot).scale)
+}
+
 struct PomodoroWidgetView: View {
     @Environment(\.widgetFamily) private var family
     @Environment(\.colorScheme) private var colorScheme
@@ -1619,6 +1828,13 @@ struct PomodoroWidgetView: View {
     private var isAccessory: Bool {
         family == .accessoryCircular || family == .accessoryRectangular || family == .accessoryInline
     }
+    private var iconAppliedScale: CGFloat {
+        resolvedIconAppliedScale(
+            entry.configuration.iconSize,
+            fontSize: entry.configuration.fontSize,
+            snapshot: entry.snapshot,
+            isAccessory: isAccessory)
+    }
     private var showsCharacter: Bool {
         (entry.snapshot?.defaults.showCharacter ?? true)
             && entry.snapshot?.characterDisplayModeRaw != "hidden"
@@ -1661,12 +1877,13 @@ struct PomodoroWidgetView: View {
                                countsDown: true)
                 } else {
                     Text("\(inlineDateText(for: entry.date)) \(state.phase.label) \(remainingText)")
+                        .surfaceTitleClipped()
                 }
             case .accessoryCircular:
                 ZStack {
                     AccessoryWidgetBackground()
                     VStack(spacing: 0) {
-                        TomatoIcon(size: 15)
+                        TomatoIcon(size: 15 * iconAppliedScale)
                         accessoryRemainingText
                             .font(.caption.monospacedDigit().weight(.bold))
                             .lineLimit(1)
@@ -1676,8 +1893,11 @@ struct PomodoroWidgetView: View {
             case .accessoryRectangular:
                 HStack(spacing: 8) {
                     VStack(alignment: .leading, spacing: 1) {
-                        PomodoroTomatoLabel(text: state.phase.label, iconSize: 16)
+                        PomodoroTomatoLabel(
+                            text: state.phase.label,
+                            iconSize: 16 * iconAppliedScale)
                             .font(.subheadline.weight(.bold))
+                            .surfaceTitleClipped()
                         accessoryRemainingText
                             .font(.title2.monospacedDigit().weight(.bold))
                     }
@@ -1706,9 +1926,13 @@ struct PomodoroWidgetView: View {
                     }
                     VStack(alignment: .leading, spacing: family == .systemSmall ? 6 : 8) {
                         HStack(spacing: 5) {
-                            TomatoIcon(size: family == .systemSmall ? 22 : 24)
+                            TomatoIcon(
+                                size: (family == .systemSmall
+                                       ? 22 : 24)
+                                    * iconAppliedScale)
                             if family != .systemSmall || state.phase != .idle {
                                 Text(state.phase.label)
+                                    .surfaceTitleClipped()
                                     .font(family == .systemSmall ? .headline.weight(.bold) : .title3.weight(.semibold))
                                     .lineLimit(1)
                                     .minimumScaleFactor(0.8)
@@ -1830,7 +2054,10 @@ struct PomodoroWidgetView: View {
         Button(intent: PomodoroWidgetIntent(action: action)) {
             HStack(spacing: 4) {
                 Image(systemName: icon)
-                    .font(.subheadline.weight(.bold))
+                    .font(.system(
+                        size: (compact ? 15 : 17)
+                            * iconAppliedScale,
+                        weight: .bold))
                 Text(title)
                     .font(compact ? .subheadline.weight(.bold) : .headline.weight(.bold))
                     .lineLimit(1)
@@ -1865,7 +2092,7 @@ struct PomodoroWidget: Widget {
 
 struct HealthStepsWidgetConfigurationIntent: WidgetConfigurationIntent {
     static var title: LocalizedStringResource = "歩数"
-    static var description = IntentDescription("ウィジェットの文字サイズと文字の色を選べます。")
+    static var description = IntentDescription("ウィジェットの文字サイズ、文字の色、アイコンサイズを選べます。")
 
     @Parameter(title: "ウィジェットの文字サイズ", default: .app)
     var fontSize: WidgetFontSizeOption
@@ -1873,12 +2100,16 @@ struct HealthStepsWidgetConfigurationIntent: WidgetConfigurationIntent {
     @Parameter(title: "文字の色", default: .app)
     var textColor: WidgetTextColorOption
 
+    @Parameter(title: "アイコンサイズ", default: .automatic)
+    var iconSize: WidgetIconSizeOption
+
     init() {}
 
     static var parameterSummary: some ParameterSummary {
         Summary {
             \.$fontSize
             \.$textColor
+            \.$iconSize
         }
     }
 }
@@ -1937,6 +2168,13 @@ struct HealthStepsWidgetView: View {
     private var health: HealthStepsDisplaySnapshot? { entry.health }
     private var isAccessory: Bool {
         family == .accessoryCircular || family == .accessoryRectangular || family == .accessoryInline
+    }
+    private var iconAppliedScale: CGFloat {
+        resolvedIconAppliedScale(
+            entry.configuration.iconSize,
+            fontSize: entry.configuration.fontSize,
+            snapshot: entry.snapshot,
+            isAccessory: isAccessory)
     }
 
     private var theme: SeasonalThemeDefinition {
@@ -2005,13 +2243,15 @@ struct HealthStepsWidgetView: View {
             switch family {
             case .accessoryInline:
                 Label("\(title) \(mainText)", systemImage: "figure.walk")
+                    .surfaceTitleClipped()
             case .accessoryCircular:
                 ZStack {
                     AccessoryWidgetBackground()
                     VStack(spacing: 0) {
                         Image(systemName: health?.achieved == true && entry.isCurrent
                               ? "checkmark.circle.fill" : "figure.walk")
-                            .font(.caption)
+                            .font(.system(
+                                size: 12 * iconAppliedScale))
                         Text(shortText)
                             .font(.caption.weight(.bold))
                             .lineLimit(1)
@@ -2020,10 +2260,16 @@ struct HealthStepsWidgetView: View {
                 }
             case .accessoryRectangular:
                 VStack(alignment: .leading, spacing: 2) {
-                    Label(title, systemImage: "figure.walk")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
+                    HStack(spacing: 4) {
+                        Image(systemName: "figure.walk")
+                            .font(.system(
+                                size: 11 * iconAppliedScale))
+                        Text(title)
+                            .surfaceTitleClipped()
+                            .font(.caption2)
+                            .lineLimit(1)
+                    }
+                    .foregroundStyle(.secondary)
                     Text(mainText)
                         .font(.headline)
                         .lineLimit(1)
@@ -2037,10 +2283,17 @@ struct HealthStepsWidgetView: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
             default:
                 VStack(alignment: .leading, spacing: family == .systemSmall ? 5 : 7) {
-                    Label(title, systemImage: "figure.walk")
-                        .font(.subheadline.weight(.bold))
-                        .foregroundStyle(inkColor)
-                        .lineLimit(1)
+                    HStack(spacing: 4) {
+                        Image(systemName: "figure.walk")
+                            .font(.system(
+                                size: 15 * iconAppliedScale,
+                                weight: .bold))
+                        Text(title)
+                            .surfaceTitleClipped()
+                            .font(.subheadline.weight(.bold))
+                            .lineLimit(1)
+                    }
+                    .foregroundStyle(inkColor)
                     Text(mainText)
                         .font(.system(size: family == .systemSmall ? 27 : 34,
                                       weight: .bold, design: .rounded))
@@ -2115,7 +2368,7 @@ struct HealthStepsWidget: Widget {
 
 struct DailyNoteWidgetConfigurationIntent: WidgetConfigurationIntent {
     static var title: LocalizedStringResource = "今日の一言"
-    static var description = IntentDescription("ウィジェットの文字サイズと文字の色を選べます。")
+    static var description = IntentDescription("ウィジェットの文字サイズ、文字の色、アイコンサイズを選べます。")
 
     @Parameter(title: "ウィジェットの文字サイズ", default: .app)
     var fontSize: WidgetFontSizeOption
@@ -2123,12 +2376,16 @@ struct DailyNoteWidgetConfigurationIntent: WidgetConfigurationIntent {
     @Parameter(title: "文字の色", default: .app)
     var textColor: WidgetTextColorOption
 
+    @Parameter(title: "アイコンサイズ", default: .automatic)
+    var iconSize: WidgetIconSizeOption
+
     init() {}
 
     static var parameterSummary: some ParameterSummary {
         Summary {
             \.$fontSize
             \.$textColor
+            \.$iconSize
         }
     }
 }
@@ -2191,6 +2448,31 @@ struct DailyNoteWidgetView: View {
     private var isAccessory: Bool {
         family == .accessoryCircular || family == .accessoryRectangular || family == .accessoryInline
     }
+    private var iconAppliedScale: CGFloat {
+        resolvedIconAppliedScale(
+            entry.configuration.iconSize,
+            fontSize: entry.configuration.fontSize,
+            snapshot: entry.snapshot,
+            isAccessory: isAccessory)
+    }
+
+    /// 「今日の一言」 heading with its icon at the chosen
+    /// icon size. The photo is never scaled by that setting.
+    private func titleLabel(
+        iconBaseSize: CGFloat, font: Font, color: Color
+    ) -> some View {
+        HStack(spacing: 4) {
+            Image(systemName: "text.bubble")
+                .font(.system(
+                    size: iconBaseSize * iconAppliedScale,
+                    weight: .bold))
+            Text("今日の一言")
+                .surfaceTitleClipped()
+                .font(font)
+                .lineLimit(1)
+        }
+        .foregroundStyle(color)
+    }
     private var lockDisplay: AppLockWidgetDisplay {
         entry.snapshot?.appLockDisplay ?? .show
     }
@@ -2236,6 +2518,7 @@ struct DailyNoteWidgetView: View {
             switch family {
             case .accessoryInline:
                 Label("今日の一言 \(memoText)", systemImage: "text.bubble")
+                    .surfaceTitleClipped()
             case .accessoryCircular:
                 ZStack {
                     AccessoryWidgetBackground()
@@ -2246,7 +2529,8 @@ struct DailyNoteWidgetView: View {
                             .clipShape(Circle())
                     } else {
                         Image(systemName: "text.bubble")
-                            .font(.title3)
+                            .font(.system(
+                                size: 20 * iconAppliedScale))
                     }
                 }
             case .accessoryRectangular:
@@ -2260,10 +2544,9 @@ struct DailyNoteWidgetView: View {
                             .clipShape(RoundedRectangle(cornerRadius: 8))
                     }
                     VStack(alignment: .leading, spacing: 2) {
-                        Label("今日の一言", systemImage: "text.bubble")
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
+                        titleLabel(iconBaseSize: 11,
+                                   font: .caption2,
+                                   color: .secondary)
                         Text(memoText)
                             .font(.headline)
                             .lineLimit(2)
@@ -2283,9 +2566,10 @@ struct DailyNoteWidgetView: View {
                             .clipShape(RoundedRectangle(cornerRadius: 12))
                     }
                     VStack(alignment: .leading, spacing: 6) {
-                        Label("今日の一言", systemImage: "text.bubble")
-                            .font(.subheadline.weight(.bold))
-                            .foregroundStyle(inkColor)
+                        titleLabel(
+                            iconBaseSize: 15,
+                            font: .subheadline.weight(.bold),
+                            color: inkColor)
                         Text(memoText)
                             .font(.title3.weight(.semibold))
                             .foregroundStyle(inkColor)
@@ -2302,10 +2586,10 @@ struct DailyNoteWidgetView: View {
                     .stroke(Color(hex: theme.accentHex).opacity(0.45), lineWidth: 1.5))
             default:
                 VStack(alignment: .leading, spacing: 6) {
-                    Label("今日の一言", systemImage: "text.bubble")
-                        .font(.subheadline.weight(.bold))
-                        .foregroundStyle(inkColor)
-                        .lineLimit(1)
+                    titleLabel(
+                        iconBaseSize: 15,
+                        font: .subheadline.weight(.bold),
+                        color: inkColor)
                     if let photoImage {
                         Image(uiImage: photoImage)
                             .resizable()
@@ -2559,6 +2843,7 @@ struct StandByWidgetView: View {
             HStack(spacing: 5) {
                 TomatoIcon(size: 22)
                 Text(state.phase.label)
+                    .surfaceTitleClipped()
                     .font(.headline.weight(.bold))
                     .lineLimit(1)
                 if state.completedFocusCount > 0 {
@@ -2700,6 +2985,7 @@ struct StandByWidgetView: View {
     private var dailyNoteView: some View {
         VStack(spacing: 6) {
             Label("今日の一言", systemImage: "text.bubble")
+                .surfaceTitleClipped()
                 .font(.subheadline.weight(.bold))
                 .lineLimit(1)
             if lockDisplay == .show, note?.hasPhoto == true,

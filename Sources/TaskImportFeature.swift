@@ -176,6 +176,10 @@ enum TaskImportParser {
             kind = .once
         }
 
+        // No start date means a blank date, like the other
+        // outside routes; the import day stays as the anchor
+        // a repeat counts from.
+        let hasScheduledDate = entry.startDate != nil
         let startDay: Date
         if let text = entry.startDate {
             guard let parsed = parseDay(text) else {
@@ -190,7 +194,9 @@ enum TaskImportParser {
             guard let parsed = parseDay(text) else {
                 return .failure("終了日「\(text)」は yyyy-MM-dd の形にしてください。")
             }
-            guard parsed >= startDay else {
+            // With a blank start date there is no start day
+            // for the end day to precede.
+            guard !hasScheduledDate || parsed >= startDay else {
                 return .failure("終了日が開始日より前です。")
             }
             endDay = parsed
@@ -339,7 +345,8 @@ enum TaskImportParser {
                 deadlineHour: deadlineHour,
                 deadlineMinute: deadlineMinute,
                 autoExpire: entry.autoExpire,
-                shortcutName: entry.shortcutName)
+                shortcutName: entry.shortcutName,
+                hasScheduledDate: hasScheduledDate)
             return .success(TaskImportItem(
                 template: template,
                 title: name,
@@ -355,7 +362,9 @@ enum TaskImportParser {
             repeatKind: kind, weekdays: weekdays,
             monthDay: monthDay, intervalValue: interval,
             yearMonth: yearMonth, normalDayShift: shift,
-            startDay: startDay, endDay: endDay,
+            startDay: startDay,
+            hasScheduledDate: hasScheduledDate,
+            endDay: endDay,
             isEnabled: entry.enabled ?? true,
             estimateMinutes: estimate,
             skipNextIfPendingExists: entry.skipNextIfPending ?? true,
@@ -365,10 +374,18 @@ enum TaskImportParser {
             deadlineMinute: deadlineMinute,
             autoExpire: entry.autoExpire,
             shortcutName: entry.shortcutName)
-        var detail = kind == .once
-            ? dayFormatter.string(from: startDay)
-            : "\(repeatText)・\(dayFormatter.string(from: startDay))から"
-        if hasStartTime {
+        var detail: String
+        if !hasScheduledDate {
+            // Blank date: no day to show. A one-off also
+            // shows no start time, since it does not apply
+            // while the date is blank.
+            detail = kind == .once ? "日付なし" : repeatText
+        } else {
+            detail = kind == .once
+                ? dayFormatter.string(from: startDay)
+                : "\(repeatText)・\(dayFormatter.string(from: startDay))から"
+        }
+        if hasStartTime, hasScheduledDate || kind != .once {
             detail += String(format: " %d:%02d", hour, minute)
         }
         if let estimate {

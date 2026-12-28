@@ -1305,15 +1305,28 @@ final class LinkStore: ObservableObject {
 
     func markChecked(_ id: UUID, at date: Date) {
         guard let index = items.firstIndex(where: { $0.id == id }) else { return }
-        items[index].lastCheckedAt = date
-        items[index].isLinkBroken = false
+        // One assignment, so one publish and one save.
+        var updated = items[index]
+        updated.lastCheckedAt = date
+        updated.isLinkBroken = false
+        items[index] = updated
     }
 
-    func setLinkBroken(_ id: UUID, broken: Bool) {
-        guard let index = items.firstIndex(where: { $0.id == id }),
-              (items[index].isLinkBroken == true) != broken
-        else { return }
-        items[index].isLinkBroken = broken
+    /// Applies a whole link-status sweep at once: one
+    /// assignment (and one save) instead of one per site,
+    /// so the list and any open settings sheet redraw once
+    /// at the end rather than flickering per result.
+    func applyLinkBrokenResults(_ results: [UUID: Bool]) {
+        var updated = items
+        var changed = false
+        for index in updated.indices {
+            guard let broken = results[updated[index].id],
+                  (updated[index].isLinkBroken == true) != broken
+            else { continue }
+            updated[index].isLinkBroken = broken
+            changed = true
+        }
+        if changed { items = updated }
     }
 
     func setCheckTiming(_ id: UUID, timing: String?) {
@@ -3676,7 +3689,7 @@ struct ContentView: View {
         let targetIDs = showingTodayRemainingOnly ? Set(badgeTargetTaskCards.map(\.id)) : nil
         return taskStore.visibleCards().filter { card in
             (targetIDs?.contains(card.id) ?? true) &&
-            (!showingTodayRemainingOnly || card.isPending) &&
+            (!showingTodayRemainingOnly || card.isRemainingToday) &&
             !showUntaggedOnly &&
             selectedTags.isSubset(of: [card.effective.tag]) &&
             (!selectedTags.isEmpty
@@ -3722,7 +3735,7 @@ struct ContentView: View {
                 return item.isStartedToday
                     && !item.isDoneToday && !item.isSkippedToday
             case .task(let card):
-                return card.isPending
+                return card.isRemainingToday
                     && card.occurrence.startedAt != nil
             }
         }
@@ -3773,7 +3786,7 @@ struct ContentView: View {
                 isCandidate: { entry in
                     switch entry {
                     case .task(let card):
-                        return card.isPending
+                        return card.isRemainingToday
                             && card.occurrence.startedAt == nil
                     case .site(let item):
                         return !item.isDoneToday
@@ -4203,7 +4216,19 @@ struct ContentView: View {
                     processSavedPagePendingOnConnectivity()
                 }
             }
-            .onChange(of: store.items) { _, newItems in
+            .onChange(of: store.items) { oldItems, newItems in
+                // Update checks stamp lastCheckedAt (and the
+                // link sweep stamps isLinkBroken, the browser
+                // pageZoom) site by site. None of those move
+                // points, records, badge or notifications,
+                // and the batch already re-notifies once at
+                // the end, so metadata-only changes skip the
+                // whole side-effect chain instead of
+                // rebuilding notifications per site (which
+                // also redrew open settings sheets).
+                guard !Self.isCheckMetadataOnlyChange(
+                    from: oldItems, to: newItems)
+                else { return }
                 publishShareSiteCatalog()
                 reconcilePoints()
                 saveTodayRecord()
@@ -5530,7 +5555,8 @@ struct ContentView: View {
         // Judged once for all eight days instead of per day:
         // visible cards, today's counts, badge selections,
         // existing scheduled occurrences and pending repeats.
-        let pendingCards = taskStore.visibleCards().filter(\.isPending)
+        let pendingCards = taskStore.visibleCards()
+            .filter(\.isPending)
         let enrichEntries = taskStore.widgetEntryEnricher()
         let formatCounts = todayFormatCounts
         let badgeSelections = badgeDaySelectionsByTag
@@ -5568,7 +5594,7 @@ struct ContentView: View {
 
             // Tasks first, matching the iPhone list.
             if offset == 0 {
-                for card in pendingCards {
+                for card in pendingCards.filter(\.isRemainingToday) {
                     entries.append(PhoneWidgetEntry(
                         id: "task-\(card.id.uuidString)", kind: "task",
                         title: card.effective.text, memo: card.effective.memo,
@@ -5617,6 +5643,7 @@ struct ContentView: View {
                     else { continue }
                     let effective = EffectiveTaskValues(
                         definition: definition, occurrence: occurrence)
+                    guard effective.hasScheduledDate else { continue }
                     entries.append(PhoneWidgetEntry(
                         id: "task-\(occurrence.id.uuidString)", kind: "task",
                         title: effective.text, memo: effective.memo,
@@ -5968,14 +5995,26 @@ struct ContentView: View {
                     taskStore.displayDefinitionsByOccurrenceID()
                 let taskTargets = taskStore.occurrences.filter {
                     occurrence in
-                    guard occurrence.effectiveDay == day,
-                          occurrence.status != .deleted,
+                    guard occurrence.status != .deleted,
                           let definition =
                             displayDefinitions[occurrence.id]
                     else { return false }
-                    return scope.includes(tag: EffectiveTaskValues(
+                    let effective = EffectiveTaskValues(
                         definition: definition,
-                        occurrence: occurrence).tag)
+                        occurrence: occurrence)
+                    // A dateless task belongs to yesterday
+                    // when it was finished or taken out for
+                    // that day; its anchor day says nothing.
+                    let belongs = effective.hasScheduledDate
+                        ? occurrence.effectiveDay == day
+                        : [occurrence.completedAt,
+                           occurrence.skippedAt]
+                            .compactMap { $0 }
+                            .contains {
+                                boundary.logicalDate(for: $0) == day
+                            }
+                    guard belongs else { return false }
+                    return scope.includes(tag: effective.tag)
                 }
                 func siteFinished(_ item: LinkItem) -> Bool {
                     [item.doneAt, item.skippedAt]
@@ -5987,11 +6026,16 @@ struct ContentView: View {
                 allFinished = (!siteTargets.isEmpty
                                || !taskTargets.isEmpty)
                     && siteTargets.allSatisfy(siteFinished)
-                    && taskTargets.allSatisfy {
-                        ($0.status == .completed
-                         && $0.pausedCompletion != true)
-                            || $0.status == .skipped
-                            || $0.status == .expired
+                    && taskTargets.allSatisfy { occurrence in
+                        (occurrence.status == .completed
+                         && occurrence.pausedCompletion != true)
+                            || occurrence.status == .skipped
+                            || occurrence.status == .expired
+                            || (occurrence.status == .pending
+                                && occurrence.skippedAt.map {
+                                    boundary.logicalDate(for: $0)
+                                        == day
+                                } ?? false)
                     }
                 finishedAfterActivation =
                     siteTargets.contains {
@@ -6743,7 +6787,8 @@ struct ContentView: View {
         updateBadge()
         refreshNotifications(requestPermission: true)
         let logicalToday = DayBoundary.current.logicalDate(for: Date())
-        let destination = created.occurrence.effectiveDay > logicalToday
+        let destination = created.effective.hasScheduledDate
+            && created.occurrence.effectiveDay > logicalToday
             ? "未来のタスク一覧" : "通常の一覧"
         return "「\(created.effective.text)」を\(destination)に作りました。"
     }
@@ -6886,6 +6931,7 @@ struct ContentView: View {
                 recreateAllNotifications(completion: completion)
             }
         )
+        .equatable()
         .preferredColorScheme(appearanceColorScheme)
     }
 
@@ -9552,7 +9598,8 @@ struct ContentView: View {
     /// is judged by its deadline only, so starting early does
     /// not turn the pause icon red when the start time arrives.
     private func taskIsOverdue(_ card: TaskCardData) -> Bool {
-        guard card.isPending else { return false }
+        guard card.isRemainingToday,
+              card.effective.hasScheduledDate else { return false }
         let boundary = DayBoundary(minutes: taskStore.dayBoundaryMinutes)
         let deadlineAt = card.effective.deadlineDate(
             effectiveDay: card.occurrence.effectiveDay,
@@ -9677,7 +9724,7 @@ struct ContentView: View {
                 }
             }
             .tint(card.isCompleted || card.isExpired ? .gray : .green)
-            if card.isPending {
+            if card.isPending, card.effective.hasScheduledDate {
                 Button {
                     taskStore.postponeToTomorrow(card)
                     refreshNotifications()
@@ -9751,7 +9798,7 @@ struct ContentView: View {
         } label: {
             Label(card.isSkipped ? "やらない解除" : "今日はやらない", systemImage: card.isSkipped ? "arrow.uturn.backward" : "moon.fill")
         }
-        if card.isPending {
+        if card.isPending, card.effective.hasScheduledDate {
             Button {
                 taskStore.postponeToTomorrow(card)
                 refreshNotifications()
@@ -10339,6 +10386,32 @@ struct ContentView: View {
     private func cardDidChange() {
         updateBadge()
         refreshNotifications()
+    }
+
+    /// Whether two site lists differ only in check
+    /// metadata (last check time, link-broken mark, page
+    /// zoom). Order and identity must be unchanged.
+    private static func isCheckMetadataOnlyChange(
+        from oldItems: [LinkItem], to newItems: [LinkItem]
+    ) -> Bool {
+        guard oldItems.count == newItems.count else {
+            return false
+        }
+        for (old, new) in zip(oldItems, newItems) {
+            guard old.id == new.id else { return false }
+            var strippedOld = old
+            var strippedNew = new
+            strippedOld.lastCheckedAt = nil
+            strippedNew.lastCheckedAt = nil
+            strippedOld.isLinkBroken = nil
+            strippedNew.isLinkBroken = nil
+            strippedOld.pageZoom = nil
+            strippedNew.pageZoom = nil
+            guard strippedOld == strippedNew else {
+                return false
+            }
+        }
+        return true
     }
 
     private func clearSavedPages() {
@@ -12260,6 +12333,10 @@ struct ContentView: View {
     private func checkLinkStatuses() async {
         browserSession.refreshWiFiJudgement()
         guard browserSession.isWiFi else { return }
+        // Collect first, apply once at the end: applying
+        // per site redraws the list (and any open settings
+        // sheet) for every result.
+        var results: [UUID: Bool] = [:]
         for item in store.items {
             guard !item.isUpdateExcludedSite, let url = item.url else { continue }
             var request = URLRequest(url: url, timeoutInterval: TimeInterval(TimeoutSettingsStore.parameters(for: .screen).updateCheckSeconds))
@@ -12267,12 +12344,13 @@ struct ContentView: View {
             do {
                 let (_, response) = try await BrowserCookieSession.data(for: request)
                 if let http = response as? HTTPURLResponse {
-                    store.setLinkBroken(item.id, broken: http.statusCode >= 400 && http.statusCode != 401 && http.statusCode != 403 && http.statusCode != 405)
+                    results[item.id] = http.statusCode >= 400 && http.statusCode != 401 && http.statusCode != 403 && http.statusCode != 405
                 }
             } catch {
-                store.setLinkBroken(item.id, broken: true)
+                results[item.id] = true
             }
         }
+        store.applyLinkBrokenResults(results)
     }
 
     private func requestCheck(_ item: LinkItem) {
@@ -12768,7 +12846,7 @@ struct ContentView: View {
     }
 
     private func persistDayRecords() {
-        dayRecordsLoaded = true
+        if !dayRecordsLoaded { dayRecordsLoaded = true }
         // Day records are centre data in SQLite. Never create
         // the database from here (the startup gate owns that),
         // and a protected records unit is left untouched
@@ -12843,7 +12921,12 @@ struct ContentView: View {
                 kind: .task, sourceID: occurrence.id,
                 name: EffectiveTaskValues(
                     definition: definition, occurrence: occurrence).text,
-                logicalDay: occurrence.scheduledDay,
+                logicalDay: EffectiveTaskValues(
+                    definition: definition,
+                    occurrence: occurrence).hasScheduledDate
+                    ? occurrence.scheduledDay
+                    : (occurrence.finishedLogicalDay
+                       ?? occurrence.scheduledDay),
                 completedAt: occurrence.completedAt ?? occurrence.scheduledDay,
                 completedAtKnown: occurrence.completedAt != nil))
         }
@@ -12871,7 +12954,7 @@ struct ContentView: View {
 
     private func loadDayRecords() {
         guard !dayRecordsLoaded, dayRecords.isEmpty else {
-            dayRecordsLoaded = true
+            if !dayRecordsLoaded { dayRecordsLoaded = true }
             return
         }
         dayRecords = CoreDatabase.loadDayRecords()
@@ -12952,7 +13035,7 @@ struct ContentView: View {
                 return !(item.lastOpenedAt.map { DayBoundary.isSameLogicalDay($0, Date()) } ?? false)
             }
         let countedTasks = badgeCountModeRaw == "none" ? []
-            : badgeTargetTaskCards.filter(\.isPending)
+            : badgeTargetTaskCards.filter(\.isRemainingToday)
         let count = countedSites.count + countedTasks.count
         SurfaceActionReconciler.recordBadge(
             count: count,
@@ -13028,7 +13111,7 @@ struct ContentView: View {
     }
 
     private var sequenceTaskTargets: [TaskCardData] {
-        visibleTaskCards.filter(\.isPending)
+        visibleTaskCards.filter(\.isRemainingToday)
     }
 
     private func startSequence(shuffled: Bool, scope: SequenceScope = .sites) {
@@ -13044,7 +13127,7 @@ struct ContentView: View {
                 case .site(let item):
                     return (!item.isDoneToday && !item.isSkippedToday) ? .site(item.id) : nil
                 case .task(let card):
-                    return card.isPending ? .task(card.id) : nil
+                    return card.isRemainingToday ? .task(card.id) : nil
                 }
             }
         }
@@ -13085,7 +13168,7 @@ struct ContentView: View {
                 return
             case .task(let id):
                 guard let card = taskStore.visibleCards().first(where: { $0.id == id }),
-                      card.isPending else {
+                      card.isRemainingToday else {
                     sequenceQueue.removeFirst()
                     continue
                 }
@@ -13676,6 +13759,7 @@ extension URL: @retroactive Identifiable { public var id: String { absoluteStrin
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("7.64", ["ポモドーロのプリセットと環境音、ウィジェットの操作とアイコン、日付なしタスク、大きい文字表示、タイトルの省略表示を見直しました。"]),
         ("7.63", ["通信中表示と進捗バーの幅と位置を直しました。"]),
         ("7.62", ["通信中表示と進捗バーの位置を直しました。"]),
         ("7.61", ["通信中表示と進捗バーを追加し、画面のチラチラと設定画面の開閉状態を直しました。"]),
@@ -15295,6 +15379,18 @@ struct LinkRow: View {
 
 struct LinkCard: View {
     @Environment(\.themePalette) private var palette
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    /// Card minimum height, growing with the text size so
+    /// larger text gets a taller card instead of more
+    /// truncation. At the standard size these are 92 / 132,
+    /// as before.
+    @ScaledMetric(relativeTo: .headline)
+    private var simpleCardMinHeight: CGFloat = 92
+    @ScaledMetric(relativeTo: .headline)
+    private var cardMinHeight: CGFloat = 132
+    private var isLargerText: Bool {
+        dynamicTypeSize.isLargerThanStandard
+    }
     let item: LinkItem
     let isChecking: Bool
     let isSimple: Bool
@@ -15378,14 +15474,14 @@ struct LinkCard: View {
                 .font(.headline)
                 .foregroundStyle(palette.text)
                 .multilineTextAlignment(.leading)
-                .lineLimit(3)
+                .lineLimit(isLargerText ? nil : 3)
             Spacer(minLength: 0)
             if !item.tagNames.isEmpty { TagNamesText(tags: item.tagNames, tagColors: tagColors) }
             if let memo = item.memo, !memo.isEmpty {
                 Text(memo)
                     .font(.caption)
                     .foregroundStyle(palette.secondary)
-                    .lineLimit(1)
+                    .lineLimit(isLargerText ? nil : 1)
             }
             if let timing = item.timingSummaryText {
                 Text(timing)
@@ -15398,7 +15494,9 @@ struct LinkCard: View {
                 timingLabel: nil,
                 novelProgressText: novelProgressText)
         }
-        .frame(maxWidth: .infinity, minHeight: isSimple ? 92 : 132, alignment: .leading)
+        .frame(maxWidth: .infinity,
+               minHeight: isSimple ? simpleCardMinHeight : cardMinHeight,
+               alignment: .leading)
         .padding(14)
         .background(palette.card.opacity(0.96), in: RoundedRectangle(cornerRadius: 18))
         .shadow(color: Color.brown.opacity(0.15), radius: 4, y: 2)
@@ -16395,12 +16493,8 @@ final class ReminderStore: ObservableObject {
                 let name = shortcutName.trimmingCharacters(in: .whitespacesAndNewlines)
                 if !name.isEmpty { content.userInfo = ["shortcutName": name] }
                 let trigger = UNCalendarNotificationTrigger(dateMatching: components, repeats: false)
-                do {
-                    if await NotificationBudget.add(UNNotificationRequest(identifier: "signing.\(daysBefore)", content: content, trigger: trigger)) {
-                        scheduled += 1
-                    }
-                } catch {
-                    continue
+                if await NotificationBudget.add(UNNotificationRequest(identifier: "signing.\(daysBefore)", content: content, trigger: trigger)) {
+                    scheduled += 1
                 }
             }
         }
@@ -16511,7 +16605,27 @@ final class ReminderStore: ObservableObject {
     }
 }
 
-struct ReminderListView: View {
+struct ReminderListView: View, Equatable {
+    /// The parent redraws for every update-check stamp and
+    /// spinner change; without this the notification
+    /// settings list rebuilt (and flickered) with it. Only
+    /// what the list actually shows decides equality: the
+    /// two stores by identity (their own published changes
+    /// still redraw), link id/title pairs, categories and
+    /// task tags. Closures are actions, not display state.
+    static func == (
+        lhs: ReminderListView, rhs: ReminderListView
+    ) -> Bool {
+        lhs.store === rhs.store
+            && lhs.notificationStore === rhs.notificationStore
+            && lhs.links.map { "\($0.id.uuidString)|\($0.title)" }
+                == rhs.links.map {
+                    "\($0.id.uuidString)|\($0.title)"
+                }
+            && lhs.categories == rhs.categories
+            && lhs.taskTags == rhs.taskTags
+    }
+
     @Environment(\.dismiss) private var dismiss
     @ObservedObject var store: ReminderStore
     @ObservedObject var notificationStore: RemainingNotificationStore
@@ -17098,12 +17212,14 @@ final class BrowserSession: ObservableObject {
         let wasOnline = isOnline
         let wasWiFi = isWiFi
         self.pathSatisfied = pathSatisfied
-        isOnline = pathSatisfied || wifiPathSatisfied
+        let newOnline = pathSatisfied || wifiPathSatisfied
+        if isOnline != newOnline { isOnline = newOnline }
         let changed = self.defaultPathUsesWiFi != defaultPathUsesWiFi
             || self.wifiPathSatisfied != wifiPathSatisfied
         self.defaultPathUsesWiFi = defaultPathUsesWiFi
         self.wifiPathSatisfied = wifiPathSatisfied
-        isWiFi = defaultPathUsesWiFi || wifiPathSatisfied
+        let newWiFi = defaultPathUsesWiFi || wifiPathSatisfied
+        if isWiFi != newWiFi { isWiFi = newWiFi }
         // Connectivity returning (or Wi-Fi appearing) is
         // the opportunity for queued saved pages.
         if (!wasOnline && isOnline) || (!wasWiFi && isWiFi) {
@@ -18468,6 +18584,7 @@ struct BrowserView: View {
     let onChecked: (UUID, Date, CheckFetchKind) -> Void
     let onZoomChanged: (UUID, Double?) -> Void
     @State private var showingReloadAccessPrompt = false
+    @State private var showingSiteTitle = false
 
     private var currentItem: LinkItem {
         items.first(where: { $0.id == session.currentID }) ?? item
@@ -18511,6 +18628,9 @@ struct BrowserView: View {
                 startNovelControllerIfNeeded()
             }
             .onChange(of: currentItem.id) { _, _ in
+                // Never leave the previous site's title popup
+                // over the newly shown site.
+                showingSiteTitle = false
                 startNovelControllerIfNeeded()
             }
             .onChange(of: scenePhase) { _, phase in
@@ -18572,9 +18692,31 @@ struct BrowserView: View {
                         }
                         .disabled(session.openedIDs.count < 2 || sequenceRemaining > 0)
                         .accessibilityLabel("前のサイト")
-                        Text(currentItem.title)
-                            .font(.headline)
-                            .lineLimit(1)
+                        Button {
+                            showingSiteTitle = true
+                        } label: {
+                            Text(currentItem.title)
+                                .font(.headline)
+                                .lineLimit(1)
+                                .surfaceTitleClipped()
+                                .foregroundStyle(.primary)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("\(currentItem.title)。タップで全文を表示")
+                        .popover(isPresented: $showingSiteTitle) {
+                            VStack(alignment: .leading, spacing: 12) {
+                                Text(currentItem.title)
+                                    .font(.headline)
+                                    .fixedSize(horizontal: false,
+                                               vertical: true)
+                                Button("閉じる") {
+                                    showingSiteTitle = false
+                                }
+                            }
+                            .padding(16)
+                            .frame(maxWidth: 320, alignment: .leading)
+                            .presentationCompactAdaptation(.popover)
+                        }
                         Button {
                             session.move(by: 1)
                         } label: {

@@ -1072,6 +1072,7 @@ struct WidgetKindPreview: View {
                 index, row in
                 HStack(spacing: 5) {
                     Text(row.title)
+                        .surfaceTitleClipped()
                         .font(.headline.weight(.semibold))
                         .foregroundStyle(
                             index == 0 ? (overdueColor ?? .primary)
@@ -1089,17 +1090,47 @@ struct WidgetKindPreview: View {
                             .fixedSize()
                     }
                     Spacer(minLength: 4)
-                    Image(systemName: kind == .started
-                          ? "pause.fill" : "play.fill")
-                        .font(.system(size: 14, weight: .bold))
-                        .foregroundStyle(.white)
-                        .frame(width: 32, height: 32)
-                        .background(Color.accentColor, in: Circle())
-                    Image(systemName: "pawprint.fill")
-                        .font(.system(size: 16, weight: .bold))
-                        .foregroundStyle(.white)
-                        .frame(width: 32, height: 32)
-                        .background(Color.accentColor, in: Circle())
+                    // The widget's default buttons, judged by
+                    // the shared rule: 再生・済み always, and
+                    // a started row shows 開始中 because
+                    // 一時停止 starts hidden in the
+                    // long-press settings.
+                    let buttons = phoneWidgetRowButtons(
+                        entry: PhoneWidgetEntry(
+                            id: "task-preview", kind: "task",
+                            title: row.title, memo: "",
+                            tags: [], isOptional: false,
+                            isTodayTarget: true,
+                            isOptionalTodayScope: false,
+                            sortIndex: index),
+                        started: kind == .started,
+                        displayOnly: false,
+                        showsPause: false,
+                        additional: .none)
+                    ForEach(Array(buttons.slots.enumerated()),
+                            id: \.offset) { _, slot in
+                        switch slot {
+                        case .action(let action):
+                            Image(systemName: action.symbolName)
+                                .font(.system(
+                                    size: action == .start
+                                        || action == .pause
+                                        ? 19 : 17,
+                                    weight: .bold))
+                                .foregroundStyle(.white)
+                                .frame(width: 32, height: 32)
+                                .background(Color.accentColor,
+                                            in: Circle())
+                                .accessibilityLabel(
+                                    "\(row.title)を\(action.accessibilityVerb)")
+                        case .startedLabel:
+                            Text("開始中")
+                                .font(.caption.weight(.bold))
+                                .foregroundStyle(.teal)
+                                .lineLimit(1)
+                                .fixedSize()
+                        }
+                    }
                 }
                 .padding(.horizontal, 6)
                 .padding(.vertical, 3)
@@ -1644,7 +1675,7 @@ struct PhoneWidgetSettingsSection: View {
                 }
             }
             .tint(.primary)
-            Text("ウィジェットの文字サイズ・色はアプリ本体の文字サイズとは別設定です。ここでは新しいウィジェットの初期値を決めます。置いたウィジェットは長押しで個別に変えられます。長押しで個別に変えた設定は、設定の初期化とバックアップの対象外です。肉球が済み、足跡が今日はやらないです。")
+            Text("ウィジェットの文字サイズ・色はアプリ本体の文字サイズとは別設定です。ここでは新しいウィジェットの初期値を決めます。置いたウィジェットは長押しで個別に変えられます。長押しで個別に変えた設定は、設定の初期化とバックアップの対象外です。再生と肉球（済み）は、表示のみのとき以外は常に表示されます。一時停止は長押しで表示に変えられます（最初は表示しません）。追加操作は長押しで、なし（最初）・今日はやらない（月）・明日にする（カレンダー）から1つ選べます。サイトでは明日にするの代わりに今日はやらないになり、日付のないタスクでは明日にするは表示されません。アイコンサイズは、一覧・ポモドーロ・歩数・今日の一言の長押しで、自動（最初、文字サイズに合わせます）・小・標準・大・特大から選べます。自動以外は文字サイズを変えてもアイコンの大きさは変わりません。キャラクターと写真の大きさは変わりません。")
                 .font(.caption)
                 .foregroundStyle(.secondary)
         }
@@ -1716,6 +1747,7 @@ struct PhoneWidgetSettingsSection: View {
                             VStack(alignment: .leading, spacing: 1) {
                                 HStack(spacing: 5) {
                                     Text(entry.title).font(.headline.weight(.semibold)).lineLimit(1)
+                                        .surfaceTitleClipped()
                                         .foregroundStyle(previewOverdueColor(entry) ?? previewRowTextColor)
                                     if let timeText = previewTimeText(entry) {
                                         Text(timeText)
@@ -1732,54 +1764,62 @@ struct PhoneWidgetSettingsSection: View {
                                 }
                             }
                             Spacer(minLength: 4)
-                            if entry.startedAt != nil {
-                                if entry.kind == "task",
-                                   homeActionMode != "displayOnly" {
-                                    // Match the widget: only a
-                                    // started task can be paused.
-                                    Image(systemName: "pause.fill")
-                                        .font(.system(size: 16, weight: .bold))
+                            // Match the widget's default icons
+                            // and order, judged by the shared
+                            // rule: 再生・済み always, 一時停止
+                            // hidden and no additional action
+                            // until the long-press settings say
+                            // otherwise. Icon size follows the
+                            // font size, as 自動 does; the
+                            // character behind does not scale.
+                            let buttons = phoneWidgetRowButtons(
+                                entry: entry,
+                                started: entry.startedAt != nil,
+                                displayOnly:
+                                    homeActionMode == "displayOnly",
+                                showsPause: false,
+                                additional: .none)
+                            ForEach(
+                                Array(buttons.slots.enumerated()),
+                                id: \.offset) { _, slot in
+                                switch slot {
+                                case .action(let action):
+                                    Image(
+                                        systemName: action.symbolName)
+                                        .font(.system(
+                                            size: (action == .start
+                                                   || action == .pause
+                                                   ? 20 : 18)
+                                                * previewIconScale,
+                                            weight: .bold))
                                         .foregroundStyle(.white)
-                                        .frame(width: 34, height: 34)
-                                        .background(Color(hex: theme.accentHex), in: Circle())
-                                        .accessibilityLabel("\(entry.title)を一時停止する")
-                                } else {
-                                    // A started site cannot be
-                                    // paused; it keeps showing
-                                    // 開始中, like a display-only
-                                    // started task.
+                                        .frame(
+                                            width: 34
+                                                * previewIconScale,
+                                            height: 34
+                                                * previewIconScale)
+                                        .background(
+                                            Color(hex: theme.accentHex),
+                                            in: Circle())
+                                        .accessibilityLabel(
+                                            "\(entry.title)を\(action.accessibilityVerb)")
+                                case .startedLabel:
                                     Text("開始中")
                                         .font(.caption.weight(.bold))
-                                        .foregroundStyle(resolvedPreviewTextColor(.teal))
+                                        .foregroundStyle(
+                                            resolvedPreviewTextColor(
+                                                .teal))
+                                        .lineLimit(1)
+                                        .fixedSize()
                                 }
-                            } else if entry.kind == "task",
-                                      homeActionMode != "displayOnly" {
-                                Image(systemName: "play.fill")
-                                    .font(.system(size: 16, weight: .bold))
-                                    .foregroundStyle(.white)
-                                    .frame(width: 34, height: 34)
-                                    .background(Color(hex: theme.accentHex), in: Circle())
-                                    .accessibilityLabel("\(entry.title)を開始する")
-                            }
-                            if homeActionMode != "displayOnly" {
-                            Image(systemName: "pawprint.fill")
-                                .font(.system(size: 18, weight: .bold))
-                                .foregroundStyle(.white)
-                                .frame(width: 34, height: 34)
-                                .background(Color(hex: theme.accentHex), in: Circle())
-                                .accessibilityLabel("\(entry.title)を済みにする")
-                            Image(systemName: "shoeprints.fill")
-                                .font(.system(size: 16, weight: .bold))
-                                .foregroundStyle(Color(hex: theme.inkHex).opacity(0.65))
-                                .frame(width: 34, height: 34)
-                                .background(Color.white.opacity(0.85), in: Circle())
-                                .accessibilityLabel("\(entry.title)を今日はやらない")
                             }
                         }
                         .padding(.horizontal, 6)
                         .padding(.vertical, 3)
-                        // Match the medium widget's row height.
-                        .frame(height: 42)
+                        // Match the medium widget's row height,
+                        // growing instead of clipping when the
+                        // font (and with it the icons) is large.
+                        .frame(minHeight: 42)
                         .background(showRowBackground ? theme.palette(darkAppearance: false).card.opacity(0.96) : Color.clear,
                                     in: RoundedRectangle(cornerRadius: 14))
                     }
@@ -1850,6 +1890,19 @@ struct PhoneWidgetSettingsSection: View {
         case "large": return .xLarge
         case "extraLarge": return .xxLarge
         default: return .large
+        }
+    }
+
+    /// Icon scale in the preview: the long-press icon size
+    /// starts at 自動, which follows the font size, so the
+    /// preview icons take the font size's own scale (the
+    /// same values the widget's font scaling uses).
+    private var previewIconScale: CGFloat {
+        switch fontSize {
+        case "small": return 0.85
+        case "large": return 1.15
+        case "extraLarge": return 1.3
+        default: return 1
         }
     }
 

@@ -1,6 +1,19 @@
 import SwiftUI
 import WebKit
 
+extension DynamicTypeSize {
+    /// Whether the size in effect is larger than the standard
+    /// size (`.large`). ContentView resolves the app's font
+    /// size setting once into the environment: standard stays
+    /// `.large`, the in-app large choice is `.xLarge`, and
+    /// following the iPhone setting passes the system size
+    /// (capped at `.xxxLarge`), so this is true exactly when
+    /// the text on screen is larger than standard. Screens
+    /// that adapt their layout to large text judge it here
+    /// instead of restating the comparison.
+    var isLargerThanStandard: Bool { self > .large }
+}
+
 // MARK: - Novel mode models
 
 struct NovelDomainSettings: Codable, Equatable {
@@ -2785,6 +2798,7 @@ final class NovelBrowserController: ObservableObject {
 // MARK: - Novel bar
 
 struct NovelBarView: View {
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @ObservedObject var controller: NovelBrowserController
     @ObservedObject private var store = NovelStore.shared
     @State private var showingSeconds = false
@@ -2844,7 +2858,12 @@ struct NovelBarView: View {
                 VStack(spacing: 1) {
                     Text(remainingText)
                         .font(.subheadline.monospacedDigit().weight(.semibold))
-                    Text("秒数").font(.caption2)
+                    // Larger than standard, the bar keeps the
+                    // numbers and drops the text labels so the
+                    // six controls still fit on one row.
+                    if !dynamicTypeSize.isLargerThanStandard {
+                        Text("秒数").font(.caption2)
+                    }
                 }
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, 3)
@@ -2868,7 +2887,9 @@ struct NovelBarView: View {
                 VStack(spacing: 1) {
                     Text(episodeText2)
                         .font(.subheadline.monospacedDigit().weight(.semibold))
-                    Text("話数").font(.caption2)
+                    if !dynamicTypeSize.isLargerThanStandard {
+                        Text("話数").font(.caption2)
+                    }
                 }
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, 3)
@@ -3040,7 +3061,9 @@ struct NovelBarView: View {
         Button(action: action) {
             VStack(spacing: 1) {
                 Image(systemName: systemImage).font(.body.weight(.semibold))
-                Text(title).font(.caption2)
+                if !dynamicTypeSize.isLargerThanStandard {
+                    Text(title).font(.caption2)
+                }
             }
             .frame(maxWidth: .infinity)
             .padding(.vertical, 3)

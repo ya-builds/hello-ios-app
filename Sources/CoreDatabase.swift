@@ -3537,7 +3537,7 @@ extension CoreDatabase {
         guard databaseExists else { return nil }
         return try? withDatabase {
             try readDeletedTags(in: $0)
-        } ?? nil
+        }
     }
 
     static func saveLinkData(_ data: CoreLinkData) {
@@ -3717,7 +3717,7 @@ extension CoreDatabase {
     static func loadNovelDataIfReadable() -> CoreNovelData? {
         prepareForUse()
         guard databaseExists else { return nil }
-        return try? withDatabase { try readNovel(in: $0) } ?? nil
+        return try? withDatabase { try readNovel(in: $0) }
     }
 
     static func saveNovelData(_ data: CoreNovelData) {
@@ -4358,7 +4358,7 @@ extension CoreDatabase {
     static func currentSnapshot() -> CoreDataSnapshot? {
         prepareForUse()
         guard databaseExists else { return nil }
-        return try? withDatabase { try readSnapshot(in: $0) } ?? nil
+        return try? withDatabase { try readSnapshot(in: $0) }
     }
 
     /// Throwing snapshot read for backup export, so a failed

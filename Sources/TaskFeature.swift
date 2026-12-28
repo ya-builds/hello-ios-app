@@ -473,7 +473,15 @@ struct RepeatSchedule: Codable, Equatable {
     var intervalValue: Int
     var yearMonth: Int?
     var normalDayShiftRaw: String?
+    /// Anchor day for interval counting. Kept even when the
+    /// start date itself is blank (`hasScheduledDate == false`),
+    /// so an every-n-days / n-months repeat still has the
+    /// creation day to count from.
     var startDay: Date
+    /// Nil (older data) or true means a start date is set;
+    /// false means the start date field is blank. The anchor
+    /// above is then the day the task was created / imported.
+    var hasScheduledDate: Bool?
     var endDay: Date?
 
     init(kind: TaskRepeatKind = .once,
@@ -483,6 +491,7 @@ struct RepeatSchedule: Codable, Equatable {
          yearMonth: Int? = nil,
          normalDayShift: TaskNormalDayShift = .none,
          startDay: Date = DayBoundary.current.logicalDate(for: Date()),
+         hasScheduledDate: Bool? = nil,
          endDay: Date? = nil) {
         self.kind = kind
         self.weekdays = Array(Set(weekdays.filter {
@@ -494,6 +503,7 @@ struct RepeatSchedule: Codable, Equatable {
         self.normalDayShiftRaw = normalDayShift == .none
             ? nil : normalDayShift.rawValue
         self.startDay = Calendar.current.startOfDay(for: startDay)
+        self.hasScheduledDate = hasScheduledDate
         self.endDay = endDay.map {
             Calendar.current.startOfDay(for: $0)
         }
@@ -501,7 +511,7 @@ struct RepeatSchedule: Codable, Equatable {
 
     private enum CodingKeys: String, CodingKey {
         case kind, weekdays, monthDay, intervalValue, yearMonth
-        case normalDayShiftRaw, startDay, endDay
+        case normalDayShiftRaw, startDay, hasScheduledDate, endDay
     }
 
     /// Tolerant decoding like the surrounding models: one bad
@@ -533,6 +543,9 @@ struct RepeatSchedule: Codable, Equatable {
             Date.self, forKey: .startDay,
             default: DayBoundary.current.logicalDate(for: Date()),
             label: "繰り返しの開始日"))
+        hasScheduledDate = container.tolerantOptional(
+            Bool.self, forKey: .hasScheduledDate,
+            label: "繰り返しの開始日の有無", recordMissing: false)
         endDay = container.tolerantOptional(
             Date.self, forKey: .endDay, label: "繰り返しの終了日",
             recordMissing: false).map {
@@ -544,6 +557,10 @@ struct RepeatSchedule: Codable, Equatable {
         normalDayShiftRaw.flatMap(TaskNormalDayShift.init(rawValue:))
             ?? .none
     }
+
+    /// Whether a start date is set. Older data has none of
+    /// this field and always had a start date.
+    var hasScheduledDateValue: Bool { hasScheduledDate ?? true }
 
     var yearMonthValue: Int {
         min(max(yearMonth ?? 1, 1), 12)
@@ -567,7 +584,7 @@ struct RepeatSchedule: Codable, Equatable {
         if kind == .monthlyWeekday, weekdays.isEmpty {
             return "曜日を選んでください。"
         }
-        if let endDay,
+        if hasScheduledDateValue, let endDay,
            Calendar.current.startOfDay(for: endDay)
             < Calendar.current.startOfDay(for: startDay) {
             return "終了日は開始日以降にしてください。"
@@ -641,6 +658,14 @@ struct TaskDefinition: Identifiable, Codable, Equatable {
     /// an n-month / n-year repeat lands in, and its day decides
     /// the parity of an n-week repeat.
     var startDay: Date
+    /// Nil (older data) or true means the date field has a
+    /// date; false means it is blank. For a one-off task the
+    /// task itself then has no date and stays in the normal
+    /// list until done. For a repeat only the start date is
+    /// blank: occurrences still land on their scheduled
+    /// days, counted from `startDay` as the anchor (the
+    /// creation / import day when it was left blank).
+    var hasScheduledDate: Bool?
     /// Last scheduled day, inclusive. Nil means no end.
     var endDay: Date?
     /// When false, no new occurrences are generated; existing pending
@@ -705,6 +730,7 @@ struct TaskDefinition: Identifiable, Codable, Equatable {
          yearMonth: Int? = nil,
          normalDayShift: TaskNormalDayShift = .none,
          startDay: Date = Date(),
+         hasScheduledDate: Bool? = nil,
          endDay: Date? = nil,
          isEnabled: Bool = true,
          createdAt: Date = Date(),
@@ -735,6 +761,7 @@ struct TaskDefinition: Identifiable, Codable, Equatable {
         self.normalDayShiftRaw = normalDayShift == .none
             ? nil : normalDayShift.rawValue
         self.startDay = Calendar.current.startOfDay(for: startDay)
+        self.hasScheduledDate = hasScheduledDate
         self.endDay = endDay.map { Calendar.current.startOfDay(for: $0) }
         self.isEnabled = isEnabled
         self.createdAt = createdAt
@@ -761,7 +788,7 @@ struct TaskDefinition: Identifiable, Codable, Equatable {
     private enum CodingKeys: String, CodingKey {
         case id, tag, text, memo, hour, minute, repeatKind, weekdays
         case monthDay, intervalValue, yearMonth, normalDayShiftRaw
-        case startDay, endDay, isEnabled, createdAt
+        case startDay, hasScheduledDate, endDay, isEnabled, createdAt
         case estimateMinutes, lastActualSeconds, skipNextIfPendingExists
         case originDefinitionID, skippedScheduledDays, hasStartTime
         case deadlineKindRaw, deadlineHour, deadlineMinute, autoExpire
@@ -808,6 +835,9 @@ struct TaskDefinition: Identifiable, Codable, Equatable {
             label: "タスク定義の通常の日へのずらし", recordMissing: false)
         startDay = Calendar.current.startOfDay(for: container.tolerant(
             Date.self, forKey: .startDay, default: Date(), label: "タスク定義の開始日"))
+        hasScheduledDate = container.tolerantOptional(
+            Bool.self, forKey: .hasScheduledDate,
+            label: "タスク定義の日付の有無", recordMissing: false)
         endDay = container.tolerantOptional(Date.self, forKey: .endDay,
                                             label: "タスク定義の終了日",
                                             recordMissing: false)
@@ -869,6 +899,18 @@ struct TaskDefinition: Identifiable, Codable, Equatable {
 
     var timeText: String { String(format: "%d:%02d", hour, minute) }
 
+    /// Whether the date field has a date. Older definitions
+    /// always had one.
+    var hasScheduledDateValue: Bool { hasScheduledDate ?? true }
+
+    /// A one-off task with a blank date: no scheduled day,
+    /// no start time, no deadline, never overdue. A repeat
+    /// with a blank start date is not this; its occurrences
+    /// have their own days.
+    var isDatelessOneOff: Bool {
+        repeatKind == .once && !hasScheduledDateValue
+    }
+
     /// Definitions saved before start times became optional keep
     /// their stored time.
     var hasStartTimeValue: Bool { hasStartTime ?? true }
@@ -891,7 +933,9 @@ struct TaskDefinition: Identifiable, Codable, Equatable {
                     ?? Calendar.current.component(.month, from: startDay),
                 normalDayShift: normalDayShiftRaw
                     .flatMap(TaskNormalDayShift.init(rawValue:)) ?? .none,
-                startDay: startDay, endDay: endDay)
+                startDay: startDay,
+                hasScheduledDate: hasScheduledDate,
+                endDay: endDay)
         }
         set {
             repeatKind = newValue.kind
@@ -901,6 +945,7 @@ struct TaskDefinition: Identifiable, Codable, Equatable {
             yearMonth = newValue.yearMonth
             normalDayShiftRaw = newValue.normalDayShiftRaw
             startDay = newValue.startDay
+            hasScheduledDate = newValue.hasScheduledDate
             endDay = newValue.endDay
         }
     }
@@ -924,6 +969,7 @@ struct TaskDefinition: Identifiable, Codable, Equatable {
     /// Short deadline label, e.g. "期限 その日の終わり". Nil when
     /// no deadline is set.
     var deadlineText: String? {
+        if isDatelessOneOff { return nil }
         switch deadlineKind {
         case .none: return nil
         case .endOfDay: return "期限 その日の終わり"
@@ -934,6 +980,7 @@ struct TaskDefinition: Identifiable, Codable, Equatable {
     /// The real moment the deadline for an occurrence on
     /// `effectiveDay` passes. Nil when no deadline is set.
     func deadlineDate(effectiveDay: Date, boundary: DayBoundary) -> Date? {
+        if isDatelessOneOff { return nil }
         let calendar = Calendar.current
         let day = calendar.startOfDay(for: effectiveDay)
         switch deadlineKind {
@@ -958,7 +1005,7 @@ struct TaskDefinition: Identifiable, Codable, Equatable {
     /// on `effectiveDay` arrives. Nil when no start time is set.
     func scheduledStartDate(effectiveDay: Date,
                             boundary: DayBoundary) -> Date? {
-        guard hasStartTimeValue else { return nil }
+        guard hasStartTimeValue, !isDatelessOneOff else { return nil }
         return boundary.notificationStart(
             scheduledDay: effectiveDay, hour: hour, minute: minute)
     }
@@ -974,7 +1021,7 @@ struct TaskDefinition: Identifiable, Codable, Equatable {
 
     var summaryText: String {
         var parts = [repeatText]
-        if hasStartTimeValue { parts.append(timeText) }
+        if hasStartTimeValue, !isDatelessOneOff { parts.append(timeText) }
         if let deadlineText { parts.append(deadlineText) }
         if let estimateMinutes { parts.append("目安\(estimateMinutes)分") }
         var text = parts.joined(separator: "・")
@@ -1098,6 +1145,17 @@ struct TaskOccurrence: Identifiable, Codable, Equatable {
     /// completion earns no point and no stamp. Optional so
     /// older data decodes as a normal completion.
     var pausedCompletion: Bool? = nil
+    /// This occurrence's own date presence, when it differs
+    /// from what the definition implies: false is a dateless
+    /// occurrence (its date was cleared; it stays in the
+    /// normal list, 今日はやらない only removes it for that
+    /// day, and 明日にする is not offered), true is a dated
+    /// occurrence of a dateless one-off definition. Nil
+    /// follows the definition: a dateless one-off is
+    /// dateless, every other occurrence has its day.
+    /// `scheduledDay` stays as the occurrence's identity /
+    /// anchor either way, so generation never recreates it.
+    var overrideHasScheduledDate: Bool? = nil
 
     init(id: UUID = UUID(),
          definitionID: UUID,
@@ -1131,7 +1189,8 @@ struct TaskOccurrence: Identifiable, Codable, Equatable {
          overridePhotoSet: Bool? = nil,
          overridePhotoFileName: String? = nil,
          hasFinishedBefore: Bool? = nil,
-         pausedCompletion: Bool? = nil) {
+         pausedCompletion: Bool? = nil,
+         overrideHasScheduledDate: Bool? = nil) {
         self.id = id
         self.definitionID = definitionID
         self.scheduledDay = Calendar.current.startOfDay(for: scheduledDay)
@@ -1174,6 +1233,7 @@ struct TaskOccurrence: Identifiable, Codable, Equatable {
         self.overridePhotoFileName = overridePhotoFileName
         self.hasFinishedBefore = hasFinishedBefore
         self.pausedCompletion = pausedCompletion
+        self.overrideHasScheduledDate = overrideHasScheduledDate
     }
 
     /// Whether any per-occurrence override is stored.
@@ -1186,6 +1246,7 @@ struct TaskOccurrence: Identifiable, Codable, Equatable {
             || overrideDeadlineMinute != nil || overrideAutoExpire != nil
             || overrideMemo != nil || overrideShortcutName != nil
             || overridePhotoSet != nil
+            || overrideHasScheduledDate != nil
     }
 
     /// Drops every per-occurrence override, back to the definition.
@@ -1206,6 +1267,7 @@ struct TaskOccurrence: Identifiable, Codable, Equatable {
         overrideShortcutName = nil
         overridePhotoSet = nil
         overridePhotoFileName = nil
+        overrideHasScheduledDate = nil
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -1221,6 +1283,7 @@ struct TaskOccurrence: Identifiable, Codable, Equatable {
         case overrideShortcutName, frozenVersionID
         case overridePhotoSet, overridePhotoFileName
         case hasFinishedBefore, pausedCompletion
+        case overrideHasScheduledDate
     }
 
     /// Tolerant decoding, like the definition: a missing or
@@ -1329,6 +1392,16 @@ struct TaskOccurrence: Identifiable, Codable, Equatable {
         pausedCompletion = container.tolerantOptional(
             Bool.self, forKey: .pausedCompletion,
             label: "タスク回の一時停止完了", recordMissing: false)
+        overrideHasScheduledDate = container.tolerantOptional(
+            Bool.self, forKey: .overrideHasScheduledDate,
+            label: "タスク回の日付の有無", recordMissing: false)
+    }
+
+    /// Whether this occurrence has a date, judged with the
+    /// definition it is shown with. See
+    /// `overrideHasScheduledDate`.
+    func hasScheduledDate(definition: TaskDefinition) -> Bool {
+        overrideHasScheduledDate ?? !definition.isDatelessOneOff
     }
 
     /// When it was completed, skipped or expired, if it was.
@@ -1364,6 +1437,19 @@ struct TaskOccurrence: Identifiable, Codable, Equatable {
 /// widget so every surface judges the same way. With no
 /// occurrence, it is just the definition values.
 struct EffectiveTaskValues: Equatable {
+    /// Whether this occurrence has a date. Without one the
+    /// stored start time / deadline below stay as entered
+    /// (`storedHasStartTime` and friends) but are inactive:
+    /// `hasStartTime` is false, `deadlineKind` is `.none`
+    /// and `autoExpires` is false, so notifications, expiry
+    /// and overdue judgement never use them. Entering a
+    /// date again reactivates the stored values.
+    var hasScheduledDate: Bool
+    var storedHasStartTime: Bool
+    var storedDeadlineKind: TaskDeadlineKind
+    var storedDeadlineHour: Int?
+    var storedDeadlineMinute: Int?
+    var storedAutoExpires: Bool
     var text: String
     var tag: String
     var memo: String
@@ -1381,6 +1467,8 @@ struct EffectiveTaskValues: Equatable {
     var photoFileName: String?
 
     init(definition: TaskDefinition, occurrence: TaskOccurrence? = nil) {
+        hasScheduledDate = occurrence?.hasScheduledDate(
+            definition: definition) ?? !definition.isDatelessOneOff
         text = occurrence?.overrideText ?? definition.text
         tag = occurrence?.overrideTag ?? definition.tag
         if let overrideMemo = occurrence?.overrideMemo {
@@ -1393,14 +1481,15 @@ struct EffectiveTaskValues: Equatable {
                 .joined(separator: "\n")
         }
         if let overrideHasStartTime = occurrence?.overrideHasStartTime {
-            hasStartTime = overrideHasStartTime
+            storedHasStartTime = overrideHasStartTime
             hour = occurrence?.overrideHour ?? definition.hour
             minute = occurrence?.overrideMinute ?? definition.minute
         } else {
-            hasStartTime = definition.hasStartTimeValue
+            storedHasStartTime = definition.hasStartTimeValue
             hour = definition.hour
             minute = definition.minute
         }
+        hasStartTime = storedHasStartTime && hasScheduledDate
         if occurrence?.overrideEstimateSet == true {
             // Nil here means no estimate for this occurrence.
             estimateMinutes = occurrence?.overrideEstimateMinutes
@@ -1408,17 +1497,21 @@ struct EffectiveTaskValues: Equatable {
             estimateMinutes = definition.estimateMinutes
         }
         if occurrence?.overrideDeadlineSet == true {
-            deadlineKind = occurrence?.overrideDeadlineKindRaw
+            storedDeadlineKind = occurrence?.overrideDeadlineKindRaw
                 .flatMap(TaskDeadlineKind.init(rawValue:)) ?? .none
-            deadlineHour = occurrence?.overrideDeadlineHour
-            deadlineMinute = occurrence?.overrideDeadlineMinute
-            autoExpires = occurrence?.overrideAutoExpire ?? false
+            storedDeadlineHour = occurrence?.overrideDeadlineHour
+            storedDeadlineMinute = occurrence?.overrideDeadlineMinute
+            storedAutoExpires = occurrence?.overrideAutoExpire ?? false
         } else {
-            deadlineKind = definition.deadlineKind
-            deadlineHour = definition.deadlineHour
-            deadlineMinute = definition.deadlineMinute
-            autoExpires = definition.autoExpires
+            storedDeadlineKind = definition.deadlineKind
+            storedDeadlineHour = definition.deadlineHour
+            storedDeadlineMinute = definition.deadlineMinute
+            storedAutoExpires = definition.autoExpires
         }
+        deadlineKind = hasScheduledDate ? storedDeadlineKind : .none
+        deadlineHour = storedDeadlineHour
+        deadlineMinute = storedDeadlineMinute
+        autoExpires = hasScheduledDate && storedAutoExpires
         if let overrideShortcutName = occurrence?.overrideShortcutName {
             // An empty override is a real value (no shortcut).
             shortcutName = overrideShortcutName.isEmpty
@@ -1454,7 +1547,7 @@ struct EffectiveTaskValues: Equatable {
     /// on `effectiveDay` arrives. Nil when no start time is set.
     func scheduledStartDate(effectiveDay: Date,
                             boundary: DayBoundary) -> Date? {
-        guard hasStartTime else { return nil }
+        guard hasStartTime, hasScheduledDate else { return nil }
         return boundary.notificationStart(
             scheduledDay: effectiveDay, hour: hour, minute: minute)
     }
@@ -1462,6 +1555,7 @@ struct EffectiveTaskValues: Equatable {
     /// The real moment the deadline for an occurrence on
     /// `effectiveDay` passes. Nil when no deadline is set.
     func deadlineDate(effectiveDay: Date, boundary: DayBoundary) -> Date? {
+        guard hasScheduledDate else { return nil }
         let calendar = Calendar.current
         let day = calendar.startOfDay(for: effectiveDay)
         switch deadlineKind {
@@ -1493,7 +1587,7 @@ typealias TaskOccurrenceEditValues = (
     hour: Int, minute: Int, estimateMinutes: Int?,
     deadlineKind: TaskDeadlineKind, deadlineHour: Int?,
     deadlineMinute: Int?, autoExpire: Bool, memo: String,
-    shortcutName: String, effectiveDay: Date
+    shortcutName: String, effectiveDay: Date?
 )
 
 struct TaskCardData: Identifiable, Equatable {
@@ -1514,7 +1608,19 @@ struct TaskCardData: Identifiable, Equatable {
     var id: UUID { occurrence.id }
     var isPending: Bool { occurrence.status == .pending }
     var isCompleted: Bool { occurrence.status == .completed }
-    var isSkipped: Bool { occurrence.status == .skipped }
+    /// 今日はやらない. A dateless occurrence stays pending
+    /// and is only out of today's targets, like a site; a
+    /// dated one ends as `.skipped`.
+    var isSkipped: Bool {
+        occurrence.status == .skipped
+            || (isPending && !effective.hasScheduledDate
+                && occurrence.skippedAt.map {
+                    DayBoundary.isSameLogicalDay($0, Date())
+                } ?? false)
+    }
+    /// Pending and counting as remaining today: not done,
+    /// not 今日はやらない, not expired.
+    var isRemainingToday: Bool { isPending && !isSkipped }
     var isExpired: Bool { occurrence.status == .expired }
 
     /// Definition values with this occurrence's overrides applied.
@@ -1542,14 +1648,19 @@ struct TaskCardData: Identifiable, Equatable {
         copy.text = values.text
         copy.tag = validTags.contains(values.tag) ? values.tag : ""
         copy.memo = values.memo
-        copy.hasStartTime = values.hasStartTime
+        // The stored start time / deadline travel even while
+        // dateless, so they come back when a date is entered.
+        copy.hasStartTime = values.storedHasStartTime
         copy.hour = values.hour
         copy.minute = values.minute
-        copy.deadlineKindRaw = values.deadlineKind == .none
-            ? nil : values.deadlineKind.rawValue
-        copy.deadlineHour = values.deadlineHour
-        copy.deadlineMinute = values.deadlineMinute
-        copy.autoExpire = values.autoExpires
+        copy.deadlineKindRaw = values.storedDeadlineKind == .none
+            ? nil : values.storedDeadlineKind.rawValue
+        copy.deadlineHour = values.storedDeadlineHour
+        copy.deadlineMinute = values.storedDeadlineMinute
+        copy.autoExpire = values.storedAutoExpires
+        if copy.repeatKind == .once {
+            copy.hasScheduledDate = values.hasScheduledDate
+        }
         copy.estimateMinutes = values.estimateMinutes
         copy.shortcutName = values.shortcutName
         copy.photoFileName = values.photoFileName
@@ -1567,6 +1678,8 @@ struct TaskCardData: Identifiable, Equatable {
         var draft = definitionWithEffectiveValues(
             validTags: validTags)
         draft.id = UUID()
+        // A dateless draft stays dateless; its anchor is
+        // today, like a task created with a blank date.
         draft.startDay = Calendar.current.startOfDay(
             for: DayBoundary.current.logicalDate(for: Date()))
         draft.endDay = nil
@@ -1674,6 +1787,10 @@ struct TaskTemplate: Identifiable, Codable, Equatable {
     /// Shortcut name carried like the other task fields.
     /// Optional so older templates decode as having none.
     var shortcutName: String?
+    /// Nil (older templates) or true means a task made from
+    /// this template starts with a date (today, as before);
+    /// false means its date field starts blank.
+    var hasScheduledDate: Bool?
     var createdAt: Date
 
     init(id: UUID = UUID(),
@@ -1698,7 +1815,8 @@ struct TaskTemplate: Identifiable, Codable, Equatable {
          deadlineHour: Int? = nil,
          deadlineMinute: Int? = nil,
          autoExpire: Bool? = nil,
-         shortcutName: String? = nil) {
+         shortcutName: String? = nil,
+         hasScheduledDate: Bool? = nil) {
         self.id = id
         self.name = name
         self.tag = tag
@@ -1726,6 +1844,7 @@ struct TaskTemplate: Identifiable, Codable, Equatable {
             .trimmingCharacters(in: .whitespacesAndNewlines)
         self.shortcutName = (trimmedShortcut?.isEmpty ?? true)
             ? nil : trimmedShortcut
+        self.hasScheduledDate = hasScheduledDate
     }
 
     init(name: String, from definition: TaskDefinition) {
@@ -1750,7 +1869,8 @@ struct TaskTemplate: Identifiable, Codable, Equatable {
             deadlineHour: definition.deadlineHour,
             deadlineMinute: definition.deadlineMinute,
             autoExpire: definition.autoExpire,
-            shortcutName: definition.shortcutName
+            shortcutName: definition.shortcutName,
+            hasScheduledDate: definition.hasScheduledDate
         )
     }
 
@@ -1760,7 +1880,7 @@ struct TaskTemplate: Identifiable, Codable, Equatable {
         case estimateMinutes
         case skipNextIfPendingExists, hasStartTime, deadlineKindRaw
         case deadlineHour, deadlineMinute, autoExpire, photoFileName
-        case shortcutName, createdAt
+        case shortcutName, hasScheduledDate, createdAt
     }
 
     /// Tolerant decoding, like the definition: a missing or
@@ -1832,6 +1952,9 @@ struct TaskTemplate: Identifiable, Codable, Equatable {
             recordMissing: false)?
             .trimmingCharacters(in: .whitespacesAndNewlines)
         shortcutName = (trimmedShortcut?.isEmpty ?? true) ? nil : trimmedShortcut
+        hasScheduledDate = container.tolerantOptional(
+            Bool.self, forKey: .hasScheduledDate,
+            label: "テンプレートの日付の有無", recordMissing: false)
         createdAt = container.tolerant(Date.self, forKey: .createdAt,
                                        default: Date(), label: "テンプレートの作成日時")
     }
@@ -1839,6 +1962,8 @@ struct TaskTemplate: Identifiable, Codable, Equatable {
     var skipsNextIfPendingExists: Bool { skipNextIfPendingExists ?? true }
 
     var hasStartTimeValue: Bool { hasStartTime ?? true }
+
+    var hasScheduledDateValue: Bool { hasScheduledDate ?? true }
 
     var deadlineKind: TaskDeadlineKind {
         deadlineKindRaw.flatMap(TaskDeadlineKind.init(rawValue:)) ?? .none
@@ -1855,7 +1980,8 @@ struct TaskTemplate: Identifiable, Codable, Equatable {
             monthDay: monthDay, intervalValue: intervalValue,
             yearMonth: yearMonth,
             normalDayShift: normalDayShiftRaw
-                .flatMap(TaskNormalDayShift.init(rawValue:)) ?? .none)
+                .flatMap(TaskNormalDayShift.init(rawValue:)) ?? .none,
+            hasScheduledDate: hasScheduledDate)
     }
 
     var normalDayShift: TaskNormalDayShift {
@@ -1867,8 +1993,9 @@ struct TaskTemplate: Identifiable, Codable, Equatable {
     /// One-line summary for the template list, e.g. "仕事・平日 9:00・目安30分".
     var summaryText: String {
         var parts = [tag, repeatText]
-        if hasStartTimeValue { parts.append(timeText) }
-        switch deadlineKind {
+        let datelessOneOff = repeatKind == .once && !hasScheduledDateValue
+        if hasStartTimeValue, !datelessOneOff { parts.append(timeText) }
+        switch datelessOneOff ? .none : deadlineKind {
         case .none: break
         case .endOfDay: parts.append("期限 その日の終わり")
         case .time:
@@ -1891,7 +2018,10 @@ struct TaskAddParameters {
     var title: String = ""
     var memo: String = ""
     var estimateMinutes: Int?
-    /// Scheduled (logical) day. Nil means the logical today.
+    /// Scheduled (logical) day. Nil means no date was
+    /// specified, so the task is created with a blank date
+    /// (the receipt day stays as its anchor). This replaces
+    /// the old "omitted means today" reading.
     var scheduledDay: Date?
     /// Tag name as specified. Nil means unspecified, which uses the
     /// first task tag like the ordinary add screen. A specified tag
@@ -2039,8 +2169,11 @@ struct TaskAddParameters {
             let latest = calendar.date(byAdding: .year, value: 10, to: today) ?? today
             return min(max(start, earliest), latest)
         }
-        let day = clampedDay(scheduledDay) ?? today
-        let validEndDay = clampedDay(endDay).flatMap { $0 >= day ? $0 : nil }
+        let specifiedDay = clampedDay(scheduledDay)
+        let day = specifiedDay ?? today
+        let validEndDay = clampedDay(endDay).flatMap {
+            specifiedDay == nil || $0 >= day ? $0 : nil
+        }
         let validEstimate = estimateMinutes.flatMap {
             (1...10080).contains($0) ? $0 : nil
         }
@@ -2066,6 +2199,7 @@ struct TaskAddParameters {
                 ?? calendar.component(.month, from: day),
             normalDayShift: normalDayShift,
             startDay: day,
+            hasScheduledDate: specifiedDay != nil,
             endDay: validEndDay,
             isEnabled: repeatKind != .once,
             createdAt: now,
@@ -3325,8 +3459,23 @@ final class TaskStore: ObservableObject {
                 || old.yearMonth != definition.yearMonth
                 || old.normalDayShift != definition.normalDayShift
                 || old.startDay != definition.startDay
+                || old.hasScheduledDateValue
+                    != definition.hasScheduledDateValue
                 || old.endDay != definition.endDay {
                 definition.skippedScheduledDays = nil
+            }
+            // Clearing a repeat's future start date means the
+            // schedule is no longer held back: count from
+            // today instead of waiting for the old start.
+            // A past anchor stays, keeping interval parity
+            // and never backfilling.
+            if definition.repeatKind != .once,
+               old.hasScheduledDateValue,
+               !definition.hasScheduledDateValue {
+                let logicalToday = dayBoundary.logicalDate(for: Date())
+                if definition.startDay > logicalToday {
+                    definition.startDay = logicalToday
+                }
             }
             definitions[index] = definition
         } else {
@@ -3346,18 +3495,28 @@ final class TaskStore: ObservableObject {
                    && $0.status == .pending
                    && $0.frozenVersionID == nil
            }) {
-            // The definition date is the actual calendar date;
-            // the occurrence belongs to the logical day that
-            // date plus its start time falls in.
-            let logicalDay = dayBoundary.logicalDay(
-                calendarDay: definition.startDay,
-                hasStartTime: definition.hasStartTimeValue,
-                hour: definition.hour, minute: definition.minute)
-            if occurrences[index].effectiveDay != logicalDay {
-            occurrences[index].scheduledDay = logicalDay
-            occurrences[index].postponedToDay = nil
-            occurrences[index].startedAt = nil
-            occurrences[index].actualSeconds = nil
+            if definition.isDatelessOneOff {
+                // Clearing the date keeps the occurrence as
+                // it is (started / paused state included);
+                // only its date presence follows.
+                occurrences[index].overrideHasScheduledDate = nil
+                occurrences[index].postponedToDay = nil
+                occurrences[index].actualCalendarDay = nil
+            } else {
+                occurrences[index].overrideHasScheduledDate = nil
+                // The definition date is the actual calendar
+                // date; the occurrence belongs to the logical
+                // day that date plus its start time falls in.
+                let logicalDay = dayBoundary.logicalDay(
+                    calendarDay: definition.startDay,
+                    hasStartTime: definition.hasStartTimeValue,
+                    hour: definition.hour, minute: definition.minute)
+                if occurrences[index].effectiveDay != logicalDay {
+                    occurrences[index].scheduledDay = logicalDay
+                    occurrences[index].postponedToDay = nil
+                    occurrences[index].startedAt = nil
+                    occurrences[index].actualSeconds = nil
+                }
             }
         }
         save()
@@ -3832,7 +3991,8 @@ final class TaskStore: ObservableObject {
             // follows, with its overrides applied.
             let effective = EffectiveTaskValues(
                 definition: definition, occurrence: occurrence)
-            guard effective.autoExpires,
+            guard effective.hasScheduledDate,
+                  effective.autoExpires,
                   let deadline = effective.deadlineDate(
                       effectiveDay: occurrence.effectiveDay, boundary: boundary),
                   deadline <= now else { continue }
@@ -4186,6 +4346,7 @@ final class TaskStore: ObservableObject {
                   definition.repeatKind != .once else { continue }
             let effective = EffectiveTaskValues(
                 definition: definition, occurrence: occurrence)
+            guard effective.hasScheduledDate else { continue }
             if occurrence.actualCalendarDay == nil,
                occurrence.manuallyCreated {
                 occurrence.actualCalendarDay = boundary.calendarDay(
@@ -4250,6 +4411,7 @@ final class TaskStore: ObservableObject {
                     // created occurrence is the user's own task
                     // whatever day they chose for it.
                     && !occurrence.hasOverrides
+                    && occurrence.overrideHasScheduledDate != false
                     && !occurrence.manuallyCreated
                     // A frozen occurrence is left behind, not
                     // a schedule entry the edited definition
@@ -4305,7 +4467,14 @@ final class TaskStore: ObservableObject {
                     calendarDay: definition.startDay,
                     hasStartTime: definition.hasStartTimeValue,
                     hour: definition.hour, minute: definition.minute)
-                if let index = state.occurrences.firstIndex(where: {
+                if definition.isDatelessOneOff,
+                   state.occurrences.contains(where: {
+                       $0.definitionID == definition.id
+                   }) {
+                    // The one dateless occurrence already
+                    // exists (or existed); never recreate it.
+                    dueDays = []
+                } else if let index = state.occurrences.firstIndex(where: {
                     $0.definitionID == definition.id
                         && $0.status == .pending
                         && $0.postponedToDay == nil
@@ -4482,6 +4651,9 @@ final class TaskStore: ObservableObject {
                 effectiveDay: effectiveDay, boundary: boundary)
             entry.deadlineAt = effective.deadlineDate(
                 effectiveDay: effectiveDay, boundary: boundary)
+            // 明日にする needs a date; a dateless task never
+            // offers it in the widget.
+            entry.canPostponeToTomorrow = effective.hasScheduledDate
             return entry
             }
         }
@@ -4521,9 +4693,11 @@ final class TaskStore: ObservableObject {
             // A future occurrence left behind by a deleted
             // definition stays in this list, frozen.
             guard occurrence.status == .pending,
-                  occurrence.effectiveDay > logicalToday
+                  occurrence.effectiveDay > logicalToday,
+                  let card = state.card(for: occurrence),
+                  card.effective.hasScheduledDate
             else { return nil }
-            return state.card(for: occurrence)
+            return card
         }.sorted {
             if $0.occurrence.effectiveDay != $1.occurrence.effectiveDay {
                 return $0.occurrence.effectiveDay < $1.occurrence.effectiveDay
@@ -4579,6 +4753,15 @@ final class TaskStore: ObservableObject {
         } ? DayPeriodStore.load() : []
         for definition in definitions
         where definition.repeatKind != .once && definition.isEnabled {
+            // While an earlier occurrence (including a
+            // dateless one) is pending and the repeat does
+            // not create the next, nothing is previewed:
+            // generation would not create it either.
+            if definition.skipsNextIfPendingExists,
+               hasPendingOccurrence(
+                   forRepeatOriginID: definition.repeatOriginID) {
+                continue
+            }
             let skipped = Set((definition.skippedScheduledDays ?? [])
                 .map { calendar.startOfDay(for: $0) })
             for day in Self.occurrenceDates(
@@ -4625,16 +4808,22 @@ final class TaskStore: ObservableObject {
         // The chosen date and start time are an actual date
         // and time; the occurrence belongs to the logical day
         // they fall in, which decides the normal list versus
-        // the future-task list.
-        let day = Calendar.current.startOfDay(for: values.effectiveDay)
-        let logicalDay = dayBoundary.logicalDay(
-            calendarDay: day, hasStartTime: values.hasStartTime,
-            hour: values.hour, minute: values.minute)
+        // the future-task list. A blank date makes a dateless
+        // occurrence anchored on today, in the normal list.
+        let day = values.effectiveDay.map {
+            Calendar.current.startOfDay(for: $0)
+        }
+        let logicalDay = day.map {
+            dayBoundary.logicalDay(
+                calendarDay: $0, hasStartTime: values.hasStartTime,
+                hour: values.hour, minute: values.minute)
+        } ?? dayBoundary.logicalDate(for: Date())
         let occurrence = TaskOccurrence(
             definitionID: definition.id,
             scheduledDay: logicalDay,
             isManuallyCreated: true,
-            actualCalendarDay: day)
+            actualCalendarDay: day,
+            overrideHasScheduledDate: day == nil ? false : nil)
         occurrences.append(occurrence)
         save()
         applyOccurrenceEdit(
@@ -4683,8 +4872,16 @@ final class TaskStore: ObservableObject {
         let logicalToday = boundary.logicalDate(for: now)
         let state = currentState
         let result = occurrences.compactMap { occurrence -> TaskCardData? in
+            guard let card = state.card(for: occurrence) else {
+                return nil
+            }
             let scheduledDay = occurrence.effectiveDay
-            guard scheduledDay <= logicalToday else { return nil }
+            // A dateless pending occurrence is always in the
+            // normal list, whatever its anchor day says.
+            let datelessPending = occurrence.status == .pending
+                && !card.effective.hasScheduledDate
+            guard datelessPending || scheduledDay <= logicalToday
+            else { return nil }
             switch occurrence.status {
             case .pending:
                 break
@@ -4704,9 +4901,27 @@ final class TaskStore: ObservableObject {
             // and left-behind occurrences show their frozen
             // version. Neither is dropped for its definition
             // having been deleted since.
-            return state.card(for: occurrence)
+            return card
         }
         return result.sorted { lhs, rhs in
+            // Dated tasks first, then dateless tasks (the
+            // caller puts sites after both). Dateless tasks
+            // keep creation order.
+            let lhsDateless = !lhs.effective.hasScheduledDate
+            let rhsDateless = !rhs.effective.hasScheduledDate
+            if lhsDateless != rhsDateless { return rhsDateless }
+            if lhsDateless {
+                if lhs.definition.createdAt != rhs.definition.createdAt {
+                    return lhs.definition.createdAt
+                        < rhs.definition.createdAt
+                }
+                if lhs.occurrence.scheduledDay
+                    != rhs.occurrence.scheduledDay {
+                    return lhs.occurrence.scheduledDay
+                        < rhs.occurrence.scheduledDay
+                }
+                return lhs.id.uuidString < rhs.id.uuidString
+            }
             let lhsDay = lhs.occurrence.effectiveDay
             let rhsDay = rhs.occurrence.effectiveDay
             if lhsDay != rhsDay { return lhsDay < rhsDay }
@@ -4738,6 +4953,9 @@ final class TaskStore: ObservableObject {
     func start(occurrenceID: UUID, at date: Date = Date()) {
         updateOccurrence(id: occurrenceID) { occurrence in
             guard occurrence.status == .pending else { return }
+            // Starting a dateless task taken out for today
+            // puts it back into today's targets, like a site.
+            occurrence.skippedAt = nil
             if let existing = occurrence.startedAt, existing <= date { return }
             occurrence.startedAt = date
         }
@@ -4873,17 +5091,18 @@ final class TaskStore: ObservableObject {
             minute: effective.minute,
             repeatKind: .once,
             startDay: occurrence.effectiveDay,
+            hasScheduledDate: effective.hasScheduledDate,
             isEnabled: false,
             estimateMinutes: remainingMinutes,
             skipNextIfPendingExists: true,
             originDefinitionID: definition.repeatOriginID,
             photoFileName: definition.photoFileName,
-            hasStartTime: effective.hasStartTime,
-            deadlineKind: effective.deadlineKind,
-            deadlineHour: effective.deadlineHour,
-            deadlineMinute: effective.deadlineMinute,
-            autoExpire: effective.deadlineKind == .none
-                ? false : effective.autoExpires,
+            hasStartTime: effective.storedHasStartTime,
+            deadlineKind: effective.storedDeadlineKind,
+            deadlineHour: effective.storedDeadlineHour,
+            deadlineMinute: effective.storedDeadlineMinute,
+            autoExpire: effective.storedDeadlineKind == .none
+                ? false : effective.storedAutoExpires,
             shortcutName: effective.shortcutName
         )
         state.definitions.append(remainingDefinition)
@@ -4902,6 +5121,18 @@ final class TaskStore: ObservableObject {
             where: { $0.id == occurrenceID }),
               state.occurrences[index].status == .pending
         else { return }
+        // A dateless task is only out of today's targets,
+        // like a site: it stays pending and returns tomorrow.
+        if let definition = state.displayDefinition(
+            for: state.occurrences[index]),
+           !state.occurrences[index].hasScheduledDate(
+               definition: definition) {
+            state.occurrences[index].skippedAt = date
+            state.occurrences[index].startedAt = nil
+            adopt(state)
+            save()
+            return
+        }
         Self.freezeOccurrence(at: index, in: &state)
         state.occurrences[index].status = .skipped
         state.occurrences[index].skippedAt = date
@@ -4952,9 +5183,17 @@ final class TaskStore: ObservableObject {
     func reopen(occurrenceID: UUID) {
         var state = currentState
         guard let index = state.occurrences.firstIndex(
-            where: { $0.id == occurrenceID }),
-              state.occurrences[index].status != .pending
-        else { return }
+            where: { $0.id == occurrenceID }) else { return }
+        // Undoing 今日はやらない on a dateless task only
+        // clears that day's mark; the task never finished.
+        if state.occurrences[index].status == .pending {
+            guard state.occurrences[index].skippedAt != nil
+            else { return }
+            state.occurrences[index].skippedAt = nil
+            adopt(state)
+            save()
+            return
+        }
         let occurrence = state.occurrences[index]
         if let latest = state.definitions.first(where: {
             $0.id == occurrence.definitionID
@@ -5005,14 +5244,14 @@ final class TaskStore: ObservableObject {
         occurrence.overrideTag =
             shown.tag == latest.tag ? nil : shown.tag
 
-        if shown.hasStartTime == latest.hasStartTimeValue,
+        if shown.storedHasStartTime == latest.hasStartTimeValue,
            shown.hour == latest.hour,
            shown.minute == latest.minute {
             occurrence.overrideHasStartTime = nil
             occurrence.overrideHour = nil
             occurrence.overrideMinute = nil
         } else {
-            occurrence.overrideHasStartTime = shown.hasStartTime
+            occurrence.overrideHasStartTime = shown.storedHasStartTime
             occurrence.overrideHour = shown.hour
             occurrence.overrideMinute = shown.minute
         }
@@ -5038,9 +5277,10 @@ final class TaskStore: ObservableObject {
                     min(max(minute ?? 59, 0), 59), autoExpires)
         }
         let shownDeadline = deadlineValues(
-            kind: shown.deadlineKind, hour: shown.deadlineHour,
-            minute: shown.deadlineMinute,
-            autoExpires: shown.autoExpires)
+            kind: shown.storedDeadlineKind,
+            hour: shown.storedDeadlineHour,
+            minute: shown.storedDeadlineMinute,
+            autoExpires: shown.storedAutoExpires)
         let latestDeadline = deadlineValues(
             kind: latest.deadlineKind, hour: latest.deadlineHour,
             minute: latest.deadlineMinute,
@@ -5101,14 +5341,50 @@ final class TaskStore: ObservableObject {
     }
 
     func postponeToTomorrow(occurrenceID: UUID) {
-        updateOccurrence(id: occurrenceID) { occurrence in
-            guard occurrence.status == .pending else { return }
-            let calendar = Calendar.current
-            occurrence.postponedToDay = calendar.date(
-                byAdding: .day, value: 1, to: occurrence.effectiveDay)
-            occurrence.startedAt = nil
-            occurrence.actualSeconds = nil
-        }
+        var state = currentState
+        guard let index = state.occurrences.firstIndex(
+            where: { $0.id == occurrenceID }),
+              state.occurrences[index].status == .pending,
+              let definition = state.displayDefinition(
+                  for: state.occurrences[index]),
+              state.occurrences[index].hasScheduledDate(
+                  definition: definition)
+        else { return }
+        let calendar = Calendar.current
+        state.occurrences[index].postponedToDay = calendar.date(
+            byAdding: .day, value: 1,
+            to: state.occurrences[index].effectiveDay)
+        state.occurrences[index].startedAt = nil
+        state.occurrences[index].actualSeconds = nil
+        state.occurrences[index].skippedAt = nil
+        adopt(state)
+        save()
+    }
+
+    /// Undoes one 明日にする (widget feedback): moves the
+    /// effective day one day back, clearing the move when it
+    /// lands on the scheduled day again.
+    func undoPostponeToTomorrow(occurrenceID: UUID) {
+        var state = currentState
+        guard let index = state.occurrences.firstIndex(
+            where: { $0.id == occurrenceID }),
+              state.occurrences[index].status == .pending,
+              let definition = state.displayDefinition(
+                  for: state.occurrences[index]),
+              state.occurrences[index].hasScheduledDate(
+                  definition: definition)
+        else { return }
+        let calendar = Calendar.current
+        guard let previous = calendar.date(
+            byAdding: .day, value: -1,
+            to: state.occurrences[index].effectiveDay)
+        else { return }
+        state.occurrences[index].postponedToDay =
+            previous == calendar.startOfDay(
+                for: state.occurrences[index].scheduledDay)
+            ? nil : previous
+        adopt(state)
+        save()
     }
 
     func setExtraMemo(_ memo: String, for card: TaskCardData) {
@@ -5240,6 +5516,8 @@ final class TaskStore: ObservableObject {
             newShortcutName == (definition.shortcutName ?? "")
             ? nil : newShortcutName
 
+        let wasDateless = !occurrence.hasScheduledDate(
+            definition: definition)
         if let effectiveDay {
             // The date of this occurrence only. The scheduled
             // day stays as the occurrence's identity, so repeat
@@ -5249,17 +5527,27 @@ final class TaskStore: ObservableObject {
             // 「未完了が残っていたら次回分を作らない」 is on.
             // Moving it back to its scheduled day clears the
             // move. A started occurrence moved to another day
-            // goes back to not-started, like 「明日にする」.
+            // goes back to not-started, like 「明日にする」;
+            // entering a date on a dateless occurrence keeps
+            // its started / paused state.
             // The editor's date and start time are an actual
             // date and time; the occurrence belongs to the
             // logical day they fall in under the day boundary.
             let calendarDay = Calendar.current.startOfDay(
                 for: effectiveDay)
             occurrence.actualCalendarDay = calendarDay
+            occurrence.skippedAt = occurrence.status == .pending
+                ? nil : occurrence.skippedAt
+            if definition.repeatKind == .once {
+                occurrence.overrideHasScheduledDate = nil
+            } else if occurrence.overrideHasScheduledDate == false {
+                occurrence.overrideHasScheduledDate = true
+            }
             let newDay = dayBoundary.logicalDay(
                 calendarDay: calendarDay, hasStartTime: hasStartTime,
                 hour: newHour, minute: newMinute)
-            if newDay != occurrence.effectiveDay {
+            let oldDay = occurrence.effectiveDay
+            if newDay != oldDay || wasDateless {
                 if definition.repeatKind == .once {
                     // A one-off task is one independent
                     // occurrence: move the occurrence itself
@@ -5276,17 +5564,40 @@ final class TaskStore: ObservableObject {
                        let definitionIndex = definitions.firstIndex(
                         where: { $0.id == definition.id }) {
                         definitions[definitionIndex].startDay = calendarDay
+                        definitions[definitionIndex]
+                            .hasScheduledDate = true
                     }
                 } else {
                     occurrence.postponedToDay =
                         newDay == Calendar.current.startOfDay(
                             for: occurrence.scheduledDay) ? nil : newDay
                 }
-                occurrence.startedAt = nil
-                occurrence.actualSeconds = nil
+                if !wasDateless, newDay != oldDay {
+                    occurrence.startedAt = nil
+                    occurrence.actualSeconds = nil
+                }
+            }
+        } else {
+            // Clearing the date: the occurrence stays linked
+            // to its repeat (or its one-off definition), keeps
+            // its started / paused state, and from now on
+            // stays in the normal list until done. Its
+            // scheduled day remains only as its identity.
+            occurrence.postponedToDay = nil
+            occurrence.actualCalendarDay = nil
+            if definition.repeatKind == .once {
+                occurrence.overrideHasScheduledDate = nil
+                if occurrence.status == .pending,
+                   occurrence.frozenVersionID == nil,
+                   let definitionIndex = definitions.firstIndex(
+                    where: { $0.id == definition.id }) {
+                    definitions[definitionIndex]
+                        .hasScheduledDate = false
+                }
+            } else {
+                occurrence.overrideHasScheduledDate = false
             }
         }
-
         occurrences[index] = occurrence
         save()
         if occurrence.status == .completed {
@@ -5318,6 +5629,8 @@ final class TaskStore: ObservableObject {
 // MARK: - Row / card views
 
 private func taskScheduleText(for card: TaskCardData) -> String {
+    // No date, no date label: the row shows nothing here.
+    guard card.effective.hasScheduledDate else { return "" }
     let calendar = Calendar.current
     let scheduledDay = card.occurrence.effectiveDay
     let logicalToday = DayBoundary.current.logicalDate(for: Date())
@@ -5419,10 +5732,12 @@ struct TaskRow: View {
                 }
                 HStack(spacing: 6) {
                     TagNamesText(tags: card.effective.tag.isEmpty ? [] : [card.effective.tag], tagColors: tagColors)
-                    Text(taskScheduleText(for: card))
-                        .font(.caption)
-                        .foregroundStyle(palette.secondary)
-                        .lineLimit(1)
+                    if card.effective.hasScheduledDate {
+                        Text(taskScheduleText(for: card))
+                            .font(.caption)
+                            .foregroundStyle(palette.secondary)
+                            .lineLimit(1)
+                    }
                 }
                 if !isSimple, !card.displayMemo.isEmpty {
                     Text(card.displayMemo)
@@ -5473,12 +5788,22 @@ struct TaskRow: View {
         }
         .contentShape(Rectangle())
         .padding(.vertical, isSimple ? 1 : 3)
-        .opacity(card.isPending ? 1 : 0.5)
+        .opacity(card.isPending && !card.isSkipped ? 1 : 0.5)
     }
 }
 
 struct TaskCard: View {
     @Environment(\.themePalette) private var palette
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    /// Card minimum height, growing with the text size so
+    /// larger text gets a taller card instead of more
+    /// truncation. At the standard size this is 132, as
+    /// before.
+    @ScaledMetric(relativeTo: .headline)
+    private var cardMinHeight: CGFloat = 132
+    private var isLargerText: Bool {
+        dynamicTypeSize.isLargerThanStandard
+    }
     let card: TaskCardData
     var tagColors: [String: String] = [:]
     /// Play/pause icon colour while overdue; nil keeps the
@@ -5535,20 +5860,22 @@ struct TaskCard: View {
                 .foregroundStyle(palette.text)
                 .strikethrough(card.isCompleted)
                 .multilineTextAlignment(.leading)
-                .lineLimit(3)
+                .lineLimit(isLargerText ? nil : 3)
             Spacer(minLength: 0)
             TagNamesText(tags: card.effective.tag.isEmpty ? [] : [card.effective.tag], tagColors: tagColors)
             if !card.displayMemo.isEmpty {
                 Text(card.displayMemo)
                     .font(.caption)
                     .foregroundStyle(palette.secondary)
-                    .lineLimit(3)
+                    .lineLimit(isLargerText ? nil : 3)
                     .fixedSize(horizontal: false, vertical: true)
             }
-            Text(taskScheduleText(for: card))
-                .font(.caption)
-                .foregroundStyle(palette.secondary)
-                .lineLimit(1)
+            if card.effective.hasScheduledDate {
+                Text(taskScheduleText(for: card))
+                    .font(.caption)
+                    .foregroundStyle(palette.secondary)
+                    .lineLimit(1)
+            }
             if let timing = taskTimingText(for: card) {
                 Text(timing)
                     .font(.caption2)
@@ -5556,12 +5883,56 @@ struct TaskCard: View {
                     .lineLimit(1)
             }
         }
-        .frame(maxWidth: .infinity, minHeight: 132, alignment: .leading)
+        .frame(maxWidth: .infinity, minHeight: cardMinHeight,
+               alignment: .leading)
         .padding(14)
         .background(palette.card.opacity(0.96),
                     in: RoundedRectangle(cornerRadius: 18))
         .shadow(color: Color.brown.opacity(0.15), radius: 4, y: 2)
-        .opacity(card.isPending ? 1 : 0.5)
+        .opacity(card.isPending && !card.isSkipped ? 1 : 0.5)
+    }
+}
+
+/// A date row that can be blank, shared by the definition
+/// editor, the template editor and the occurrence editor:
+/// a date picker with a clear button, or an empty field
+/// that tapping fills with a date to choose. No wording
+/// for the blank state is shown.
+struct OptionalTaskDateRow: View {
+    let label: String
+    @Binding var hasDate: Bool
+    @Binding var day: Date
+
+    var body: some View {
+        HStack {
+            Text(label)
+            Spacer()
+            if hasDate {
+                DatePicker("", selection: $day,
+                           displayedComponents: .date)
+                    .labelsHidden()
+                Button {
+                    hasDate = false
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.borderless)
+                .accessibilityLabel("\(label)を消す")
+            } else {
+                Button {
+                    hasDate = true
+                } label: {
+                    Text("")
+                        .frame(minWidth: 110, minHeight: 28)
+                        .background(
+                            Color.secondary.opacity(0.12),
+                            in: RoundedRectangle(cornerRadius: 8))
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("\(label)を選ぶ")
+            }
+        }
     }
 }
 
@@ -5927,6 +6298,7 @@ struct TaskDefinitionEditView: View {
     @State private var intervalValue: Int
     @State private var yearMonth: Int
     @State private var normalDayShift: TaskNormalDayShift
+    @State private var hasScheduledDate: Bool
     @State private var startDay: Date
     @State private var hasEndDay: Bool
     @State private var endDay: Date
@@ -5993,6 +6365,7 @@ struct TaskDefinitionEditView: View {
                 yearMonth: template.yearMonth,
                 normalDayShift: template.normalDayShift,
                 startDay: DayBoundary.current.logicalDate(for: Date()),
+                hasScheduledDate: template.hasScheduledDate,
                 estimateMinutes: template.estimateMinutes,
                 skipNextIfPendingExists: template.skipNextIfPendingExists,
                 photoFileName: template.photoFileName,
@@ -6043,6 +6416,10 @@ struct TaskDefinitionEditView: View {
         _yearMonth = State(initialValue: definition?.yearMonthValue
             ?? calendar.component(.month, from: logicalToday))
         _normalDayShift = State(initialValue: definition?.normalDayShift ?? .none)
+        // A new task starts with today's date; clearing the
+        // field makes it blank.
+        _hasScheduledDate = State(
+            initialValue: definition?.hasScheduledDateValue ?? true)
         _startDay = State(initialValue: start)
         _hasEndDay = State(initialValue: definition?.endDay != nil)
         _endDay = State(initialValue: definition?.endDay ?? start)
@@ -6105,6 +6482,7 @@ struct TaskDefinitionEditView: View {
                     monthDay: monthDay, intervalValue: intervalValue,
                     yearMonth: yearMonth, normalDayShift: normalDayShift,
                     startDay: startDay,
+                    hasScheduledDate: hasScheduledDate,
                     endDay: hasEndDay ? endDay : nil)
             },
             set: { schedule in
@@ -6114,6 +6492,7 @@ struct TaskDefinitionEditView: View {
                 intervalValue = schedule.intervalValue
                 yearMonth = schedule.yearMonthValue
                 normalDayShift = schedule.normalDayShift
+                hasScheduledDate = schedule.hasScheduledDateValue
                 startDay = schedule.startDay
                 hasEndDay = schedule.endDay != nil
                 if let scheduleEndDay = schedule.endDay {
@@ -6273,31 +6652,47 @@ struct TaskDefinitionEditView: View {
                     }
                 }
                 Section {
-                    if editingTemplate == nil {
-                        DatePicker(repeatKind == .once ? "予定日" : "開始日",
-                                   selection: $startDay,
-                                   displayedComponents: .date)
-                    }
+                    OptionalTaskDateRow(
+                        label: repeatKind == .once ? "予定日" : "開始日",
+                        hasDate: $hasScheduledDate,
+                        day: $startDay)
+                    // A dateless one-off keeps its stored start
+                    // time / deadline but does not use them
+                    // until a date is entered again. A repeat
+                    // with a blank start date still uses them
+                    // on each occurrence's day.
+                    let datelessOneOff = repeatKind == .once
+                        && !hasScheduledDate
                     Toggle("開始時間を設定", isOn: $hasStartTime)
+                        .disabled(datelessOneOff)
                     if hasStartTime {
                         DatePicker("開始時刻", selection: $time, displayedComponents: .hourAndMinute)
+                            .disabled(datelessOneOff)
                     }
                     Picker("期限", selection: $deadlineKind) {
                         ForEach(TaskDeadlineKind.allCases) { kind in
                             Text(kind.label).tag(kind)
                         }
                     }
+                    .disabled(datelessOneOff)
                     if deadlineKind == .time {
                         DatePicker("期限の時刻", selection: $deadlineTime,
                                    displayedComponents: .hourAndMinute)
+                            .disabled(datelessOneOff)
                     }
                     if deadlineKind != .none {
                         Toggle("期限を過ぎたら自動で終了", isOn: $autoExpire)
-                        if autoExpire {
+                            .disabled(datelessOneOff)
+                        if autoExpire, !datelessOneOff {
                             Text("過ぎたら「期限切れ」で終わります。開始中でも終わります。")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
+                    }
+                    if datelessOneOff {
+                        Text("日付がない間は、期限と開始時刻は使いません。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
                     }
                     Toggle("目安時間を設定", isOn: $hasEstimate)
                     if hasEstimate {
@@ -6539,6 +6934,7 @@ struct TaskDefinitionEditView: View {
         yearMonth = template.yearMonth
             ?? calendar.component(.month, from: logicalToday)
         normalDayShift = template.normalDayShift
+        hasScheduledDate = template.hasScheduledDateValue
         startDay = logicalToday
         hasEndDay = false
         endDay = logicalToday
@@ -6630,6 +7026,7 @@ struct TaskDefinitionEditView: View {
             yearMonth: yearMonth,
             normalDayShift: normalDayShift,
             startDay: savedStartDay,
+            hasScheduledDate: hasScheduledDate,
             endDay: hasEndDay ? endDay : nil,
             isEnabled: repeatKind == .once ? false : isEnabled,
             createdAt: definition?.createdAt ?? Date(),
@@ -6699,7 +7096,8 @@ struct TaskDefinitionEditView: View {
             deadlineHour: calendar.component(.hour, from: deadlineTime),
             deadlineMinute: calendar.component(.minute, from: deadlineTime),
             autoExpire: deadlineKind == .none ? false : autoExpire,
-            shortcutName: shortcutName
+            shortcutName: shortcutName,
+            hasScheduledDate: hasScheduledDate
         )
         onUpsertTemplate?(saved)
         dismiss()
@@ -6771,7 +7169,7 @@ struct TaskOccurrenceEditView: View {
     /// memo, shortcutName, effectiveDay)
     var onSaveEdit: ((String, String, Bool, Int, Int, Int?,
                       TaskDeadlineKind, Int?, Int?, Bool, String,
-                      String, Date) -> Void)? = nil
+                      String, Date?) -> Void)? = nil
     /// 「繰り返し設定に戻す」: clears this occurrence's overrides.
     var onResetOverrides: (() -> Void)? = nil
     /// Past list only: reopen / delete this finished
@@ -6808,8 +7206,12 @@ struct TaskOccurrenceEditView: View {
     @State private var autoExpire: Bool
     @State private var memo: String
     @State private var shortcutName: String
-    /// The day this occurrence belongs to (its effective day).
-    @State private var occurrenceDay: Date
+    /// The day this occurrence belongs to (its effective
+    /// day), or nil when its date field is blank.
+    @State private var occurrenceDay: Date?
+    /// Picker value kept while the date is blank, so tapping
+    /// the empty field offers a sensible day to choose.
+    @State private var occurrenceDayAnchor: Date
     @State private var initialSnapshot: EditSnapshot
     @State private var pendingMoveDirection: Int?
     @State private var showingReopenConfirm = false
@@ -6831,7 +7233,7 @@ struct TaskOccurrenceEditView: View {
         var autoExpire: Bool
         var memo: String
         var shortcutName: String
-        var occurrenceDay: Date
+        var occurrenceDay: Date?
     }
 
     init(card: TaskCardData,
@@ -6844,7 +7246,7 @@ struct TaskOccurrenceEditView: View {
          taskTags: [String] = [],
          onSaveEdit: ((String, String, Bool, Int, Int, Int?,
                        TaskDeadlineKind, Int?, Int?, Bool, String,
-                       String, Date) -> Void)? = nil,
+                       String, Date?) -> Void)? = nil,
          onResetOverrides: (() -> Void)? = nil,
          onReopen: (() -> Void)? = nil,
          onDeleteOccurrence: (() -> Void)? = nil,
@@ -6879,7 +7281,7 @@ struct TaskOccurrenceEditView: View {
         let calendar = Calendar.current
         _text = State(initialValue: effective.text)
         _selectedTag = State(initialValue: effective.tag)
-        _hasStartTime = State(initialValue: effective.hasStartTime)
+        _hasStartTime = State(initialValue: effective.storedHasStartTime)
         _startTime = State(initialValue: calendar.date(
             bySettingHour: effective.hour,
             minute: effective.minute,
@@ -6887,13 +7289,13 @@ struct TaskOccurrenceEditView: View {
             of: Date()) ?? Date())
         _hasEstimate = State(initialValue: effective.estimateMinutes != nil)
         _estimateText = State(initialValue: String(effective.estimateMinutes ?? 10))
-        _deadlineKind = State(initialValue: effective.deadlineKind)
+        _deadlineKind = State(initialValue: effective.storedDeadlineKind)
         _deadlineTime = State(initialValue: calendar.date(
-            bySettingHour: effective.deadlineHour ?? 23,
-            minute: effective.deadlineMinute ?? 59,
+            bySettingHour: effective.storedDeadlineHour ?? 23,
+            minute: effective.storedDeadlineMinute ?? 59,
             second: 0,
             of: Date()) ?? Date())
-        _autoExpire = State(initialValue: effective.autoExpires)
+        _autoExpire = State(initialValue: effective.storedAutoExpires)
         _memo = State(initialValue: effective.memo)
         _shortcutName = State(initialValue: effective.shortcutName ?? "")
         // The date field shows the actual calendar date of
@@ -6901,29 +7303,35 @@ struct TaskOccurrenceEditView: View {
         // 12/26 logical day starting 12/27 3:00 (4:00
         // boundary) reopens as 12/27 3:00 and saving it again
         // does not shift the day.
-        let initialOccurrenceDay = initialDay
+        let anchorOccurrenceDay = initialDay
             ?? card.occurrence.actualCalendarDay
             ?? DayBoundary.current.calendarDay(
                 logicalDay: card.occurrence.effectiveDay,
-                hasStartTime: effective.hasStartTime,
+                hasStartTime: effective.storedHasStartTime,
                 hour: effective.hour, minute: effective.minute)
+        let initialOccurrenceDay: Date? =
+            (initialDay != nil || effective.hasScheduledDate)
+            ? anchorOccurrenceDay : nil
         _occurrenceDay = State(initialValue: initialOccurrenceDay)
+        _occurrenceDayAnchor = State(
+            initialValue: anchorOccurrenceDay)
         _initialSnapshot = State(initialValue: EditSnapshot(
             text: effective.text,
             selectedTag: effective.tag,
-            hasStartTime: effective.hasStartTime,
+            hasStartTime: effective.storedHasStartTime,
             startHour: effective.hour,
             startMinute: effective.minute,
             hasEstimate: effective.estimateMinutes != nil,
             estimateText: String(effective.estimateMinutes ?? 10),
-            deadlineKind: effective.deadlineKind,
-            deadlineHour: effective.deadlineHour ?? 23,
-            deadlineMinute: effective.deadlineMinute ?? 59,
-            autoExpire: effective.autoExpires,
+            deadlineKind: effective.storedDeadlineKind,
+            deadlineHour: effective.storedDeadlineHour ?? 23,
+            deadlineMinute: effective.storedDeadlineMinute ?? 59,
+            autoExpire: effective.storedAutoExpires,
             memo: effective.memo,
             shortcutName: effective.shortcutName ?? "",
-            occurrenceDay: calendar.startOfDay(
-                for: initialOccurrenceDay)))
+            occurrenceDay: initialOccurrenceDay.map {
+                calendar.startOfDay(for: $0)
+            }))
         _pendingMoveDirection = State(initialValue: nil)
     }
 
@@ -7010,7 +7418,9 @@ struct TaskOccurrenceEditView: View {
             autoExpire: autoExpire,
             memo: memo,
             shortcutName: shortcutName,
-            occurrenceDay: calendar.startOfDay(for: occurrenceDay))
+            occurrenceDay: occurrenceDay.map {
+                calendar.startOfDay(for: $0)
+            })
     }
 
     private var hasUnsavedChanges: Bool {
@@ -7138,29 +7548,51 @@ struct TaskOccurrenceEditView: View {
                     }
                 }
                 Section {
-                    DatePicker("日付", selection: $occurrenceDay,
-                               displayedComponents: .date)
+                    OptionalTaskDateRow(
+                        label: "日付",
+                        hasDate: Binding(
+                            get: { occurrenceDay != nil },
+                            set: {
+                                occurrenceDay = $0
+                                    ? occurrenceDayAnchor : nil
+                            }),
+                        day: Binding(
+                            get: { occurrenceDay ?? occurrenceDayAnchor },
+                            set: {
+                                occurrenceDayAnchor = $0
+                                occurrenceDay = $0
+                            }))
                     Toggle("開始時間を設定", isOn: $hasStartTime)
+                        .disabled(occurrenceDay == nil)
                     if hasStartTime {
                         DatePicker("開始時刻", selection: $startTime,
                                    displayedComponents: .hourAndMinute)
+                            .disabled(occurrenceDay == nil)
                     }
                     Picker("期限", selection: $deadlineKind) {
                         ForEach(TaskDeadlineKind.allCases) { kind in
                             Text(kind.label).tag(kind)
                         }
                     }
+                    .disabled(occurrenceDay == nil)
                     if deadlineKind == .time {
                         DatePicker("期限の時刻", selection: $deadlineTime,
                                    displayedComponents: .hourAndMinute)
+                            .disabled(occurrenceDay == nil)
                     }
                     if deadlineKind != .none {
                         Toggle("期限を過ぎたら自動で終了", isOn: $autoExpire)
-                        if autoExpire {
+                            .disabled(occurrenceDay == nil)
+                        if autoExpire, occurrenceDay != nil {
                             Text("過ぎたら「期限切れ」で終わります。開始中でも終わります。")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
+                    }
+                    if occurrenceDay == nil {
+                        Text("日付がない間は、期限と開始時刻は使いません。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
                     }
                     Toggle("目安時間を設定", isOn: $hasEstimate)
                     if hasEstimate {
@@ -7197,7 +7629,8 @@ struct TaskOccurrenceEditView: View {
                         }
                     }
                 }
-                if mode == .editOccurrence, card.isPending, let onPostpone {
+                if mode == .editOccurrence, card.isPending,
+                   occurrenceDay != nil, let onPostpone {
                     Section {
                         Button {
                             onPostpone()
@@ -7394,7 +7827,7 @@ struct TaskOccurrenceNavigationView: View {
     var canEditDefinition: (TaskCardData) -> Bool = { _ in false }
     var onSaveEdit: ((TaskCardData, String, String, Bool, Int, Int,
                       Int?, TaskDeadlineKind, Int?, Int?, Bool,
-                      String, String, Date) -> TaskCardData?)? = nil
+                      String, String, Date?) -> TaskCardData?)? = nil
     var onResetOverrides: ((TaskCardData) -> Void)? = nil
     var onReopen: ((TaskCardData) -> Void)? = nil
     var onDeleteOccurrence: ((TaskCardData) -> Void)? = nil
@@ -7452,7 +7885,7 @@ struct TaskOccurrenceNavigationView: View {
          canEditDefinition: @escaping (TaskCardData) -> Bool = { _ in false },
          onSaveEdit: ((TaskCardData, String, String, Bool, Int, Int,
                        Int?, TaskDeadlineKind, Int?, Int?, Bool,
-                       String, String, Date) -> TaskCardData?)? = nil,
+                       String, String, Date?) -> TaskCardData?)? = nil,
          onResetOverrides: ((TaskCardData) -> Void)? = nil,
          onReopen: ((TaskCardData) -> Void)? = nil,
          onDeleteOccurrence: ((TaskCardData) -> Void)? = nil,

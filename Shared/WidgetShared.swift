@@ -253,6 +253,142 @@ struct PhoneWidgetEntry: Codable, Equatable, Identifiable {
     /// switched off for it). Optional so snapshots saved by
     /// older versions still decode; nil means included.
     var isIncludedInAll: Bool? = nil
+    /// Whether 「明日にする」 may be offered for this entry.
+    /// The app sets it (a dateless task has no day to move
+    /// from, so it is false there); nil — an older snapshot,
+    /// or a site, which never postpones — also hides the
+    /// button. Only an explicit true shows it.
+    var canPostponeToTomorrow: Bool? = nil
+}
+
+/// One action button on a widget row. The raw values are the
+/// action strings queued for the app, so the button, its icon
+/// and the queued operation cannot drift apart between the
+/// home-screen widget, the lock-screen widget and the
+/// settings preview.
+enum PhoneWidgetRowAction: String, Equatable {
+    case start, done, pause, skip, tomorrow
+
+    var symbolName: String {
+        switch self {
+        case .start: return "play.circle"
+        case .done: return "pawprint.fill"
+        case .pause: return "pause.circle"
+        case .skip: return "moon.fill"
+        case .tomorrow: return "calendar.badge.plus"
+        }
+    }
+
+    /// Verb phrase for accessibility labels ("〜を<verb>").
+    var accessibilityVerb: String {
+        switch self {
+        case .start: return "開始する"
+        case .done: return "済みにする"
+        case .pause: return "一時停止する"
+        case .skip: return "今日はやらない"
+        case .tomorrow: return "明日にする"
+        }
+    }
+
+    /// Message shown in the row's place after the tap, for the
+    /// actions that leave the row (done / skip / tomorrow).
+    var feedbackText: String? {
+        switch self {
+        case .done: return "済みにしました"
+        case .skip: return "今日はやらないにしました"
+        case .tomorrow: return "明日にしました"
+        case .start, .pause: return nil
+        }
+    }
+
+    /// The queued action that undoes this one, for the
+    /// feedback row's undo button.
+    var undoActionRaw: String? {
+        switch self {
+        case .done: return "undoDone"
+        case .skip: return "undoSkip"
+        case .tomorrow: return "undoTomorrow"
+        case .start, .pause: return nil
+        }
+    }
+}
+
+/// The one extra action a widget may add beside 再生・済み
+/// (and 一時停止), chosen in the widget's long-press
+/// configuration. なし is the default.
+enum PhoneWidgetAdditionalAction: String, Equatable {
+    case none, skip, tomorrow
+
+    /// The button this choice puts on one row, if any. A site
+    /// cannot be postponed, so 明日にする becomes
+    /// 今日はやらない there; なし stays なし for sites too.
+    /// A task whose `canPostponeToTomorrow` is not true
+    /// (dateless, or an older snapshot) gets no button
+    /// instead of a substitute.
+    func resolvedAction(for entry: PhoneWidgetEntry)
+        -> PhoneWidgetRowAction? {
+        switch self {
+        case .none:
+            return nil
+        case .skip:
+            return .skip
+        case .tomorrow:
+            if entry.kind == "site" { return .skip }
+            return entry.canPostponeToTomorrow == true
+                ? .tomorrow : nil
+        }
+    }
+}
+
+/// One slot in a widget row's action area: a button, or the
+/// 「開始中」 label standing in the pause position.
+enum PhoneWidgetRowSlot: Equatable {
+    case action(PhoneWidgetRowAction)
+    case startedLabel
+}
+
+/// The buttons one widget row shows, in display order
+/// （再生・済み・一時停止・追加）. This is the single
+/// judgement the home-screen rows, the lock-screen
+/// rectangular rows and the settings preview share.
+struct PhoneWidgetRowButtons: Equatable {
+    var slots: [PhoneWidgetRowSlot] = []
+}
+
+func phoneWidgetRowButtons(
+    entry: PhoneWidgetEntry,
+    started: Bool,
+    displayOnly: Bool,
+    showsPause: Bool,
+    additional: PhoneWidgetAdditionalAction
+) -> PhoneWidgetRowButtons {
+    // 表示のみ: no buttons at all; a started row still says so.
+    guard !displayOnly else {
+        return PhoneWidgetRowButtons(
+            slots: started ? [.startedLabel] : [])
+    }
+    var slots: [PhoneWidgetRowSlot] = []
+    // 再生 and 済み are always shown (outside 表示のみ).
+    // Sites open from the row tap itself, so only tasks get
+    // a start button; a started row has no play either.
+    if !started, entry.kind == "task" {
+        slots.append(.action(.start))
+    }
+    slots.append(.action(.done))
+    if started {
+        if entry.kind == "task", showsPause {
+            slots.append(.action(.pause))
+        } else {
+            // Sites cannot be paused, and a task with the
+            // pause button hidden still shows that it is
+            // running, in the same position.
+            slots.append(.startedLabel)
+        }
+    }
+    if let extra = additional.resolvedAction(for: entry) {
+        slots.append(.action(extra))
+    }
+    return PhoneWidgetRowButtons(slots: slots)
 }
 
 extension PhoneWidgetEntry {
@@ -700,7 +836,8 @@ extension PhoneWidgetSnapshot {
 struct PhoneWidgetAction: Codable, Equatable, Identifiable {
     var id: UUID
     var entryID: String
-    /// "start", "pause", "done", "skip", "undoDone" or "undoSkip".
+    /// "start", "pause", "done", "skip", "tomorrow",
+    /// "undoDone", "undoSkip" or "undoTomorrow".
     var action: String
     /// Legacy: older versions pinned the logical day here. New
     /// actions record only the operation time; the side that
@@ -715,15 +852,15 @@ struct PhoneWidgetAction: Codable, Equatable, Identifiable {
     var restoreStartedAt: Date? = nil
 }
 
-/// A done/skip taken in the home-screen widget, shown in place of
-/// the row for a few seconds with an undo button. Carries the row
-/// itself so the message stays (and undo stays possible) even if
-/// the app applies the action and publishes a snapshot without
-/// the entry in the meantime.
+/// A done/skip/tomorrow taken in the home-screen widget, shown
+/// in place of the row for a few seconds with an undo button.
+/// Carries the row itself so the message stays (and undo stays
+/// possible) even if the app applies the action and publishes
+/// a snapshot without the entry in the meantime.
 struct PhoneWidgetFeedback: Codable, Equatable, Identifiable {
     /// The id of the PhoneWidgetAction it can undo.
     var id: UUID
-    /// "done" or "skip".
+    /// "done", "skip" or "tomorrow".
     var action: String
     var logicalDay: Date
     var entry: PhoneWidgetEntry
@@ -876,9 +1013,10 @@ enum PhoneWidgetStore {
 
     /// Whether an entry is a site, by the snapshot's own kind
     /// when the entry is in it, falling back to the id prefix
-    /// when it is not. Sites cannot be paused from the widget /
-    /// Live Activities, so their intents check this defensively
-    /// even though no pause button is shown for a site.
+    /// when it is not. Sites cannot be paused or postponed
+    /// from the widget / Live Activities, so their intents
+    /// check this defensively even though no pause or
+    /// tomorrow button is shown for a site.
     static func isSiteEntry(entryID: String) -> Bool {
         if let entry = loadSnapshot()?.days
             .flatMap(\.entries)
@@ -901,14 +1039,17 @@ enum PhoneWidgetStore {
     /// queue uses this one judgement, so the order of queued
     /// actions means the same thing everywhere: 「一時停止→開始」
     /// is a resume (started), 「開始→一時停止」 is paused. A
-    /// site pause is invalid (sites cannot be paused) and is
-    /// ignored, so an older valid action for the same site
-    /// still stands.
+    /// site pause is invalid (sites cannot be paused), and a
+    /// site tomorrow / undoTomorrow is invalid too (sites
+    /// cannot be postponed; the button becomes 今日はやらない
+    /// instead), so those are ignored and an older valid
+    /// action for the same site still stands.
     static func latestPendingActionByEntryID()
         -> [String: PhoneWidgetAction] {
         var latest: [String: PhoneWidgetAction] = [:]
         for action in loadPendingActions() {
-            if action.action == "pause",
+            if ["pause", "tomorrow", "undoTomorrow"]
+                .contains(action.action),
                action.entryID.hasPrefix("site-") {
                 continue
             }
@@ -918,6 +1059,15 @@ enum PhoneWidgetStore {
     }
 
     static func enqueueAction(_ action: PhoneWidgetAction) {
+        // Sites cannot be postponed: a tomorrow (or its undo)
+        // aimed at a site is dropped here, so it neither
+        // queues for the app nor hides the site's row. The
+        // button itself becomes 今日はやらない for sites;
+        // this guards a stale widget still offering tomorrow.
+        if ["tomorrow", "undoTomorrow"].contains(action.action),
+           action.entryID.hasPrefix("site-") {
+            return
+        }
         var pending = loadPendingActions()
         guard !pending.contains(where: { $0.id == action.id }) else { return }
         pending.append(action)
@@ -933,8 +1083,12 @@ enum PhoneWidgetStore {
         if action.action == "start" {
             markStarted(entryID: action.entryID, logicalDay: displayDay, at: action.createdAt)
         } else if action.action.hasPrefix("undo") {
+            // undoDone / undoSkip / undoTomorrow: the row
+            // comes back.
             unmarkActed(entryID: action.entryID, logicalDay: displayDay)
         } else {
+            // done / skip / pause / tomorrow: the row leaves
+            // today's list (tomorrow moves it to tomorrow).
             markActed(entryID: action.entryID, logicalDay: displayDay, at: action.createdAt)
         }
     }
@@ -1073,7 +1227,8 @@ enum PhoneWidgetStore {
         // once neither remains and a snapshot generated after
         // the action no longer contains the entry is the action
         // confirmed and the mark pruned.
-        let pending = pendingEntryIDs(actions: ["done", "skip", "pause"])
+        let pending = pendingEntryIDs(
+            actions: ["done", "skip", "pause", "tomorrow"])
         let feedbackEntryIDs = Set(loadFeedbacks()
             .filter { $0.expiresAt > snapshot.generatedAt }
             .map(\.entry.id))
@@ -1097,7 +1252,7 @@ enum PhoneWidgetStore {
         saveActedEntries(acted)
     }
 
-    // Done/skip feedback rows (message + undo in the widget)
+    // Done/skip/tomorrow feedback rows (message + undo)
 
     static func loadFeedbacks() -> [PhoneWidgetFeedback] {
         StoredJSON.load(
@@ -1127,11 +1282,12 @@ enum PhoneWidgetStore {
         loadFeedbacks().filter { $0.createdAt <= date && date < $0.expiresAt }
     }
 
-    /// Undoes the done/skip behind a feedback row. If the app has
-    /// not applied the action yet, the queued action is dropped;
-    /// if it already has, a reverse action is queued for the app
-    /// to revert state, points and history. Either way the row
-    /// stops being optimistically hidden.
+    /// Undoes the done/skip/tomorrow behind a feedback row.
+    /// If the app has not applied the action yet, the queued
+    /// action is dropped; if it already has, a reverse action
+    /// (undoDone / undoSkip / undoTomorrow) is queued for the
+    /// app to revert state, points and history. Either way
+    /// the row stops being optimistically hidden.
     @discardableResult
     static func undoFeedback(id: UUID, at now: Date = Date()) -> PhoneWidgetFeedback? {
         var feedbacks = loadFeedbacks()
@@ -1148,7 +1304,9 @@ enum PhoneWidgetStore {
         } else {
             enqueueAction(PhoneWidgetAction(
                 id: UUID(), entryID: feedback.entry.id,
-                action: feedback.action == "done" ? "undoDone" : "undoSkip",
+                action: PhoneWidgetRowAction(
+                    rawValue: feedback.action)?.undoActionRaw
+                    ?? "undoDone",
                 createdAt: now,
                 restoreStartedAt: feedback.entry.startedAt))
             // The latest snapshot no longer contains the entry, so
@@ -1194,7 +1352,7 @@ enum PhoneWidgetStore {
         var restored = loadRestoredEntries()
         guard !restored.isEmpty else { return }
         let pendingUndos = pendingEntryIDs(
-            actions: ["undoDone", "undoSkip"])
+            actions: ["undoDone", "undoSkip", "undoTomorrow"])
         let present = Set(snapshot.days.flatMap { day in
             day.entries.map { actedKey(entryID: $0.id, logicalDay: day.logicalDay) }
         })

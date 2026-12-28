@@ -144,7 +144,7 @@ enum StartedEntryLiveActivityActionHandler {
         let boundary = DayBoundary(minutes: taskStore.dayBoundaryMinutes)
         let logicalToday = boundary.logicalDate(for: now)
         let cards = taskStore.visibleCards().filter {
-            $0.isPending
+            $0.isRemainingToday
                 && linkStore.isShownInAll(tags: [$0.effective.tag])
         }
         var pool = cards
@@ -254,7 +254,7 @@ enum StartedEntryLiveActivityActionHandler {
         let logicalToday = boundary.logicalDate(for: Date())
         let taskItems = taskStore.visibleCards()
             .filter {
-                $0.isPending && $0.occurrence.startedAt != nil
+                $0.isRemainingToday && $0.occurrence.startedAt != nil
                     && linkStore.isShownInAll(
                         tags: [$0.effective.tag])
             }

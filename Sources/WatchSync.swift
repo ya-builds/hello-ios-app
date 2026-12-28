@@ -199,7 +199,7 @@ enum WatchEntryBuilder {
         }
         let boundary = DayBoundary(minutes: dayBoundaryMinutes)
         let logicalToday = boundary.logicalDate(for: Date())
-        let taskCandidates = taskPool.filter(\.isPending).map { card in
+        let taskCandidates = taskPool.filter(\.isRemainingToday).map { card in
             WatchEntryOrderingCandidate(
                 entry: WatchEntry(
                     id: "task-\(card.id.uuidString)",

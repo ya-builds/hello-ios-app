@@ -378,6 +378,7 @@ struct WatchEntryRow: View {
         VStack(alignment: .leading, spacing: 2) {
             Text(store.displayTitle(for: entry))
                 .lineLimit(2)
+                .surfaceTitleClipped()
             if store.isStarted(entry) {
                 Text("開始中")
                     .font(.caption2.weight(.bold))
@@ -448,6 +449,7 @@ struct WatchEntryDetailView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 10) {
                 Text(store.displayTitle(for: entry))
+                    .surfaceTitleClipped()
                     .font(.headline)
                 if !store.hideTitles, !entry.memo.isEmpty {
                     Text(entry.memo)
@@ -524,6 +526,7 @@ struct WatchPomodoroRow: View {
                     let state = pomodoro.state.effective(at: context.date, settings: pomodoro.settings)
                     Text(state.isPaused ? "\(state.phase.label)・停止中" : state.phase.label)
                         .lineLimit(1)
+                        .surfaceTitleClipped()
                     Spacer()
                     WatchPomodoroTimeText(pomodoro: pomodoro, now: context.date)
                         .font(.body.weight(.semibold))
@@ -572,6 +575,7 @@ struct WatchPomodoroView: View {
                                 text: state.isPaused ? "\(state.phase.label)・停止中" : state.phase.label,
                                 iconSize: 20)
                                 .font(.headline)
+                                .surfaceTitleClipped()
                             WatchPomodoroTimeText(pomodoro: pomodoro, now: context.date)
                                 .font(.system(size: 40, weight: .bold, design: .rounded))
                                 .monospacedDigit()
@@ -690,6 +694,7 @@ struct WatchHealthStepsRow: View {
                 .foregroundStyle(.green)
             Text(health?.periodTitle ?? "今日の歩数")
                 .lineLimit(1)
+                .surfaceTitleClipped()
             Spacer()
             if let health, health.enabled, isCurrent, let steps = health.steps {
                 Text("\(steps.formatted())歩")
@@ -724,6 +729,7 @@ struct WatchHealthStepsView: View {
                         .font(.title2)
                         .foregroundStyle(.green)
                     Text(health.periodTitle)
+                        .surfaceTitleClipped()
                         .font(.headline)
                     if !health.enabled {
                         Text("ヘルスケア連携はオフです")
@@ -812,6 +818,7 @@ struct WatchDailyNoteRow: View {
             }
             VStack(alignment: .leading, spacing: 1) {
                 Text("今日の一言")
+                    .surfaceTitleClipped()
                     .font(.caption2)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)

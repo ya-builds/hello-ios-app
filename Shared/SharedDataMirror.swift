@@ -51,20 +51,28 @@ enum SurfaceActionReconciler {
         shared.synchronize()
     }
 
-    /// After a widget done/skip: drop the entry from the badge if
-    /// it was counted, and remove its pending/delivered
-    /// notifications. Undo reverses the badge part.
+    /// After a widget done/skip/tomorrow: drop the entry from
+    /// the badge if it was counted, and remove its
+    /// pending/delivered notifications (tomorrow moves it out
+    /// of today, so today's notifications go too; the app
+    /// rebuilds tomorrow's when it applies the action). Undo
+    /// reverses the badge part; notifications are rebuilt by
+    /// the app, as with undoDone / undoSkip.
     static func reconcile(entryID: String, action: String) async {
-        if action == "done" || action == "skip" || action == "pause" {
+        if action == "done" || action == "skip"
+            || action == "pause" || action == "tomorrow" {
             await removeNotifications(entryID: entryID)
         }
         guard action == "done" || action == "skip"
-                || action == "undoDone" || action == "undoSkip",
+                || action == "tomorrow"
+                || action == "undoDone" || action == "undoSkip"
+                || action == "undoTomorrow",
               let shared = PhoneWidgetAppGroup.defaults,
               shared.object(forKey: badgeCountKey) != nil else { return }
         var entryIDs = shared.stringArray(forKey: badgeEntryIDsKey) ?? []
         var count = shared.integer(forKey: badgeCountKey)
-        if action == "done" || action == "skip" {
+        if action == "done" || action == "skip"
+            || action == "tomorrow" {
             guard entryIDs.contains(entryID) else { return }
             entryIDs.removeAll { $0 == entryID }
             count = max(0, count - 1)

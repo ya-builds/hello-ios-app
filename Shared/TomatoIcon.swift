@@ -1,5 +1,17 @@
 import SwiftUI
 
+/// Titles on widgets, Live Activity, Dynamic Island, the
+/// Watch app and their settings previews never show an
+/// ellipsis: a title that does not fit is simply clipped
+/// where it runs out, so the characters that do fit keep
+/// their full width beside the icons. App list/card titles,
+/// novel titles and URLs keep their usual truncation.
+extension View {
+    func surfaceTitleClipped() -> some View {
+        truncationMode(.clip)
+    }
+}
+
 /// Red tomato mark for Pomodoro. SF Symbols has no tomato, so it is
 /// drawn from shapes: a red body with a green calyx on top. Shared by
 /// the app, widgets, Live Activity and Watch so every surface shows

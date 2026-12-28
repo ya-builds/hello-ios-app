@@ -47,7 +47,7 @@ private enum PocketLinkIntentData {
             let taskStore = TaskStore()
             return taskStore.targetCards()
                 .filter { card in
-                    card.isPending
+                    card.isRemainingToday
                         && tags.includes(tag: card.effective.tag)
                 }
                 .map(\.effective.text)
@@ -251,13 +251,13 @@ struct AddPocketLinkTaskIntent: AppIntent {
     @Parameter(title: "目安（分）")
     var estimateMinutes: Int?
 
-    @Parameter(title: "予定日（空なら今日）")
+    @Parameter(title: "予定日（空なら日付なし）")
     var scheduledDate: Date?
 
     @Parameter(title: "タグ（空なら最初のタスクタグ）")
     var tag: PocketLinkTagEntity?
 
-    @Parameter(title: "期限", default: .none)
+    @Parameter(title: "期限", default: PocketLinkTaskDeadline.none)
     var deadline: PocketLinkTaskDeadline
 
     @Parameter(title: "期限の時刻（期限が「その日の時刻」のとき）")

@@ -732,6 +732,14 @@ enum PendingActionApplier {
                         // widget) leaves the started site
                         // showing as started. Task pause is
                         // unchanged below.
+                    } else if action.action == "tomorrow"
+                                || action.action == "undoTomorrow" {
+                        // Sites cannot be postponed: the
+                        // widget's additional action becomes
+                        // 今日はやらない for a site, so a
+                        // queued tomorrow (for example from
+                        // a stale widget) is ignored. Task
+                        // tomorrow is handled below.
                     } else if action.action == "undoDone" {
                         linkStore.setDoneToday(item, false, at: action.createdAt)
                         hooks.revokeSiteDone(id, actionDay)
@@ -818,6 +826,20 @@ enum PendingActionApplier {
             taskStore.complete(occurrenceID: occurrenceID, at: date)
         case "skip":
             taskStore.skip(occurrenceID: occurrenceID, at: date)
+        case "tomorrow":
+            // 明日にする. A dateless task is disabled inside
+            // postponeToTomorrow itself, so a queued action
+            // for one (stale widget, or the date was cleared
+            // after the tap) moves nothing.
+            taskStore.postponeToTomorrow(occurrenceID: occurrenceID)
+        case "undoTomorrow":
+            if allowsUndo {
+                taskStore.undoPostponeToTomorrow(
+                    occurrenceID: occurrenceID)
+                if let restoreStartedAt {
+                    taskStore.start(occurrenceID: occurrenceID, at: restoreStartedAt)
+                }
+            }
         case "undoDone", "undoSkip":
             if allowsUndo {
                 taskStore.reopen(occurrenceID: occurrenceID)
@@ -875,12 +897,25 @@ enum BackgroundDayRecordSaver {
         let displayDefinitions =
             taskStore.displayDefinitionsByOccurrenceID()
         let taskOccurrences = taskStore.occurrences.filter { occurrence in
-            guard occurrence.effectiveDay == yesterday,
-                  occurrence.status != .deleted,
+            guard occurrence.status != .deleted,
                   let definition = displayDefinitions[occurrence.id]
             else { return false }
-            return badgeTags.includes(tag: EffectiveTaskValues(
-                    definition: definition, occurrence: occurrence).tag)
+            let effective = EffectiveTaskValues(
+                definition: definition, occurrence: occurrence)
+            // A dateless task belongs to yesterday when it
+            // was finished or taken out for that day; its
+            // anchor day says nothing. One still pending
+            // and untouched yesterday was a target too,
+            // like a site, but only a finished / skipped
+            // one can be told apart from today's here, so
+            // the untouched case follows the foreground
+            // record written while it was yesterday.
+            let belongs = effective.hasScheduledDate
+                ? occurrence.effectiveDay == yesterday
+                : wasOn(occurrence.completedAt)
+                    || wasOn(occurrence.skippedAt)
+            guard belongs else { return false }
+            return badgeTags.includes(tag: effective.tag)
         }
         let existing = records[key]
         let record = DayRecord(
@@ -891,7 +926,9 @@ enum BackgroundDayRecordSaver {
                 }.count,
             targetCount: targets.count + taskOccurrences.count,
             hasSkipped: targets.contains { wasOn($0.skippedAt) }
-                || taskOccurrences.contains { $0.status == .skipped },
+                || taskOccurrences.contains {
+                    $0.status == .skipped || wasOn($0.skippedAt)
+                },
             memo: existing?.memo,
             bonusCount: optionalTargets.filter { wasOn($0.doneAt) }.count,
             dailyPhotoFileName: existing?.dailyPhotoFileName,
@@ -901,6 +938,8 @@ enum BackgroundDayRecordSaver {
             skippedCount: targets.filter { wasOn($0.skippedAt) }.count
                 + taskOccurrences.filter {
                     $0.status == .skipped
+                        || ($0.status == .pending
+                            && wasOn($0.skippedAt))
                 }.count)
         // Do not invent an empty record for a day with no targets
         // and no existing record.
@@ -1208,7 +1247,7 @@ todayTags.includes(tags: item.tagNames)
                     } ?? false))
         }.count
         let taskCount = badgeCountMode == "none" ? 0 : taskStore.targetCards().filter {
-            $0.isPending
+            $0.isRemainingToday
                 && todayTags.includes(tag: $0.effective.tag)
         }.count
         try? await UNUserNotificationCenter.current()
@@ -1225,7 +1264,7 @@ todayTags.includes(tags: item.tagNames)
                             } ?? false))
                 }.map { "site-\($0.id.uuidString)" }
                 + taskStore.targetCards().filter {
-                    $0.isPending
+                    $0.isRemainingToday
                         && todayTags.includes(tag: $0.effective.tag)
                 }.map { "task-\($0.id.uuidString)" }
         )
@@ -1311,7 +1350,7 @@ todayTags.includes(tags: item.tagNames)
             }
             var entries: [PhoneWidgetEntry] = []
             if offset == 0 {
-                for card in taskStore.visibleCards().filter(\.isPending) {
+                for card in taskStore.visibleCards().filter(\.isRemainingToday) {
                     entries.append(PhoneWidgetEntry(
                         id: "task-\(card.id.uuidString)", kind: "task",
                         title: card.effective.text, memo: card.effective.memo,
@@ -1362,6 +1401,9 @@ todayTags.includes(tags: item.tagNames)
                     else { continue }
                     let effective = EffectiveTaskValues(
                         definition: definition, occurrence: occurrence)
+                    // A dateless task already carries over
+                    // above; never add it again by anchor day.
+                    guard effective.hasScheduledDate else { continue }
                     entries.append(PhoneWidgetEntry(
                         id: "task-\(occurrence.id.uuidString)", kind: "task",
                         title: effective.text, memo: effective.memo,

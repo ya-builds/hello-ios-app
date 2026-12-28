@@ -820,7 +820,7 @@ final class RemainingNotificationStore: ObservableObject {
         for rule in imported {
             let duplicate = updated.rules.contains { existing in
                 var a = existing
-                var b = rule
+                let b = rule
                 a.id = b.id
                 return a == b
             }
@@ -1395,7 +1395,7 @@ final class RemainingNotificationStore: ObservableObject {
             }
             let phase = userInfo["phase"] as? String
             let stillPending = context.taskCards.contains { card in
-                card.isPending
+                card.isRemainingToday
                     && card.occurrence.definitionID == definitionID
                     && (rule.tag == nil || card.effective.tag == rule.tag)
                     && calendar.startOfDay(for: card.occurrence.scheduledDay) == scheduledDay
@@ -1475,7 +1475,7 @@ final class RemainingNotificationStore: ObservableObject {
                 if entryID.hasPrefix("task-"),
                    let occurrenceID = UUID(uuidString: String(entryID.dropFirst(5))) {
                     return context.taskCards.contains {
-                        $0.id == occurrenceID && $0.isPending && $0.occurrence.startedAt != nil
+                        $0.id == occurrenceID && $0.isRemainingToday && $0.occurrence.startedAt != nil
                     }
                 }
                 return false
@@ -2022,7 +2022,7 @@ final class RemainingNotificationStore: ObservableObject {
 
         var chainsByDefinition: [UUID: [Chain]] = [:]
         var existingKeys = Set<String>()
-        for card in context.taskCards where card.isPending {
+        for card in context.taskCards where card.isRemainingToday {
             let scheduledDay = calendar.startOfDay(for: card.occurrence.scheduledDay)
             // Recorded even when this rule does not cover the
             // occurrence's effective tag, so the assumed-future
@@ -2039,7 +2039,11 @@ final class RemainingNotificationStore: ObservableObject {
             // Once started, completion checks still apply.
             guard card.effective.hasStartTime
                     || card.occurrence.startedAt != nil else { continue }
-            let effectiveDay = card.occurrence.effectiveDay
+            // A dateless task has no start chain; once
+            // started, its completion chain belongs to
+            // today, not to its anchor day.
+            let effectiveDay = card.effective.hasScheduledDate
+                ? card.occurrence.effectiveDay : logicalToday
             let start = card.effective.scheduledStartDate(
                     effectiveDay: effectiveDay, boundary: boundary)
                 ?? card.occurrence.startedAt
@@ -2067,7 +2071,8 @@ final class RemainingNotificationStore: ObservableObject {
                 definition: definition, occurrence: occurrence)
             let scheduledDay = calendar.startOfDay(for: occurrence.scheduledDay)
             let effectiveDay = occurrence.effectiveDay
-            guard effectiveDay > logicalToday else { continue }
+            guard effective.hasScheduledDate,
+                  effectiveDay > logicalToday else { continue }
             let key = "\(definition.id.uuidString)|\(scheduledDay.timeIntervalSince1970)"
             guard occurrence.manuallyCreated
                     || !existingKeys.contains(key) else { continue }
@@ -2124,8 +2129,11 @@ final class RemainingNotificationStore: ObservableObject {
                         continue
                     }
                     // No start time: no start notification for
-                    // assumed future occurrences either.
-                    guard definition.hasStartTimeValue else { continue }
+                    // assumed future occurrences either. A
+                    // dateless one-off has no start chain at
+                    // all, however its stored time reads.
+                    guard definition.hasStartTimeValue,
+                          !definition.isDatelessOneOff else { continue }
                     let start = boundary.notificationStart(
                         scheduledDay: scheduledDay,
                         hour: definition.hour,
@@ -2907,9 +2915,14 @@ final class RemainingNotificationStore: ObservableObject {
                     hasOverallRule: hasOverallRule)
                 && (card.effective.hasStartTime
                     || card.occurrence.startedAt != nil)
-            guard card.isPending,
+            guard card.isRemainingToday,
                   !coveredByTaskRule,
-                  card.occurrence.effectiveDay <= through else { return false }
+                  // A dateless task counts for every day
+                  // until done, like a site; its anchor day
+                  // does not hold it back.
+                  !card.effective.hasScheduledDate
+                    || card.occurrence.effectiveDay <= through
+            else { return false }
             if rule.scope == .todayTarget {
                 return badgeTags.includes(tag: card.effective.tag)
             }
@@ -2940,16 +2953,19 @@ final class RemainingNotificationStore: ObservableObject {
             if rule.tag == nil,
                context.taskOccurrences.contains(where: { occurrence in
                    guard occurrence.status == .pending,
-                         occurrence.effectiveDay <= logicalDay,
                          let definition = displayDefinition(
                             for: occurrence, context: context) else {
                        return false
                    }
+                   let effective = EffectiveTaskValues(
+                       definition: definition,
+                       occurrence: occurrence)
+                   guard !effective.hasScheduledDate
+                       || occurrence.effectiveDay <= logicalDay
+                   else { return false }
                    if rule.scope == .todayTarget {
                        return futureBadgeTags.includes(
-                           tag: EffectiveTaskValues(
-                               definition: definition,
-                               occurrence: occurrence).tag)
+                           tag: effective.tag)
                    }
                    return true
                }) {
@@ -2964,7 +2980,8 @@ final class RemainingNotificationStore: ObservableObject {
             // so the active definition values decide here; a
             // deleted definition assumes nothing.
             return context.taskDefinitions.contains { definition in
-                guard definition.generatesOccurrences,
+                guard definition.repeatKind != .once,
+                      definition.generatesOccurrences,
                       !(taskTagHasIndividualCoverage(
                             definition.tag,
                             tagsWithEnabledRule: tagsWithEnabledRule,
@@ -3009,9 +3026,10 @@ final class RemainingNotificationStore: ObservableObject {
         let logicalToday = boundary.logicalDate(for: now)
         if isTaskRule(rule, context: context), let tag = rule.tag {
             return context.taskCards.contains { card in
-                card.isPending
+                card.isRemainingToday
                     && card.effective.tag == tag
-                    && card.occurrence.effectiveDay <= logicalToday
+                    && (!card.effective.hasScheduledDate
+                        || card.occurrence.effectiveDay <= logicalToday)
             }
         }
         if scopedItems(rule: rule, logicalDay: logicalToday, context: context)
