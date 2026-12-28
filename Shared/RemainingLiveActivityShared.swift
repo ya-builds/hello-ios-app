@@ -817,7 +817,7 @@ actor RemainingLiveActivityManager {
             // notification tap sync if starting is rejected here.
             lastAppliedRelevanceScore = nil
         case .unchanged:
-            break
+            lastAppliedRelevanceScore = relevanceScore
         }
     }
 

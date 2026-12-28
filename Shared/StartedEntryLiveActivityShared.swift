@@ -660,7 +660,7 @@ actor StartedEntryLiveActivityManager {
             // The app reconciles on launch/foreground.
             lastAppliedRelevanceScore = nil
         case .unchanged:
-            break
+            lastAppliedRelevanceScore = relevanceScore
         }
         return outcome.changed
     }

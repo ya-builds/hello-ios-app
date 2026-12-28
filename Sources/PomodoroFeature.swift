@@ -32,10 +32,15 @@ final class PomodoroViewModel: ObservableObject {
         // idempotent inside it.
         let result = PomodoroSyncCoordinator.reconcile(
             source: "ポモドーロ画面")
-        let stateChanged = result.state != state
-        settings = result.settings
-        state = result.state
-        if stateChanged {
+        // Assigning the same values every second rebuilt
+        // the whole form and could make the start button
+        // feel frozen. Only publish actual changes; the
+        // countdown text itself is rendered by iOS.
+        if result.settings != settings {
+            settings = result.settings
+        }
+        if result.state != state {
+            state = result.state
             records = PomodoroStore.loadRecords()
         }
     }
@@ -44,13 +49,14 @@ final class PomodoroViewModel: ObservableObject {
         records = PomodoroStore.loadRecords()
     }
 
-    func deleteRecord(_ record: PomodoroRecord) {
-        PomodoroStore.deleteRecord(id: record.id)
+    func deleteRecords(_ recordsToDelete: [PomodoroRecord]) {
+        PomodoroStore.deleteRecords(
+            ids: recordsToDelete.map(\.id))
         records = PomodoroStore.loadRecords()
     }
 
-    func restoreRecord(_ record: PomodoroRecord) {
-        PomodoroStore.restoreRecord(record)
+    func restoreRecords(_ recordsToRestore: [PomodoroRecord]) {
+        PomodoroStore.restoreRecords(recordsToRestore)
         records = PomodoroStore.loadRecords()
     }
 
@@ -67,9 +73,12 @@ final class PomodoroViewModel: ObservableObject {
 
     func perform(_ action: String) {
         // perform reconciles through the coordinator.
-        state = PomodoroStore.perform(action: action)
-        settings = PomodoroStore.loadSettings()
-        records = PomodoroStore.loadRecords()
+        let newState = PomodoroStore.perform(action: action)
+        if newState != state { state = newState }
+        let newSettings = PomodoroStore.loadSettings()
+        if newSettings != settings { settings = newSettings }
+        let newRecords = PomodoroStore.loadRecords()
+        if newRecords != records { records = newRecords }
     }
 }
 
@@ -453,11 +462,14 @@ struct PomodoroView: View {
                 }
             }
             .onReceive(Timer.publish(every: 1, on: .main, in: .common).autoconnect()) { _ in
-                // Pick up widget actions and finished phases while open.
-                // The Live Activity manager ignores unchanged content,
-                // so this does not send an update every second.
+                // Pick up widget actions and finished phases
+                // while open. Do not also sync the Live
+                // Activity here: refresh reconciles a phase
+                // change, and onChange below syncs the new
+                // state/settings. The extra every-second sync
+                // queued diagnostic writes and ActivityKit
+                // work behind the start button.
                 model.refresh()
-                syncLiveActivity()
             }
             .onChange(of: model.state) { _, _ in syncLiveActivity() }
             .onChange(of: model.settings) { _, _ in syncLiveActivity() }
@@ -736,25 +748,98 @@ struct PomodoroView: View {
 struct PomodoroRecordListView: View {
     @ObservedObject var model: PomodoroViewModel
     @Environment(\.dismiss) private var dismiss
-    @State private var deletedRecord: PomodoroRecord?
+    @State private var deletedRecords: [PomodoroRecord] = []
+    @State private var showsDeleteDisplayedConfirmation = false
     @State private var undoToken = UUID()
+    /// Search conditions, state only: never saved as a
+    /// setting, so reset and backup are unchanged. Every
+    /// opening starts from the last seven days (today and
+    /// the six days before it) and no step chosen, which
+    /// shows every step.
+    @State private var rangeStart: Date =
+        DateRangeFilter.lastSevenDays(endingOn: Date()).first
+    @State private var rangeEnd: Date =
+        DateRangeFilter.lastSevenDays(endingOn: Date()).second
+    @State private var selectedPhases: Set<PomodoroPhase> = []
+
+    private var filteredRecords: [PomodoroRecord] {
+        let filter = DateRangeFilter(
+            first: rangeStart, second: rangeEnd)
+        return model.records.filter { record in
+            filter.contains(day: record.startedAt)
+                && (selectedPhases.isEmpty
+                    || selectedPhases.contains(record.phase))
+        }
+    }
 
     var body: some View {
         NavigationStack {
-            Group {
-                if model.records.isEmpty {
-                    VStack(spacing: 8) {
-                        Image(systemName: "list.bullet.rectangle")
-                            .font(.title2)
-                            .foregroundStyle(.secondary)
-                        Text("まだ記録がありません")
+            List {
+                Section {
+                    DateRangeFilterRow(first: $rangeStart,
+                                       second: $rangeEnd)
+                    HStack(spacing: 6) {
+                        ForEach(
+                            [PomodoroPhase.focus, .breakTime,
+                             .longBreak],
+                            id: \.self
+                        ) { phase in
+                            Button {
+                                if selectedPhases.contains(phase) {
+                                    selectedPhases.remove(phase)
+                                } else {
+                                    selectedPhases.insert(phase)
+                                }
+                            } label: {
+                                Text(phase.label)
+                                    .lineLimit(1)
+                            }
+                            .buttonStyle(.bordered)
+                            .tint(selectedPhases.contains(phase)
+                                  ? .accentColor : .gray)
+                            .accessibilityLabel(
+                                "\(phase.label)を\(selectedPhases.contains(phase) ? "検索条件から外す" : "検索条件に入れる")")
+                        }
+                        Spacer(minLength: 0)
+                        Button("条件を消す", role: .destructive) {
+                            let range = DateRangeFilter
+                                .lastSevenDays(endingOn: Date())
+                            rangeStart = range.first
+                            rangeEnd = range.second
+                            selectedPhases = []
+                        }
+                        .buttonStyle(.borderless)
+                        .lineLimit(1)
+                    }
+                    if selectedPhases.isEmpty {
+                        Text("ステップ指定なし（すべて表示）")
+                            .font(.caption)
                             .foregroundStyle(.secondary)
                     }
-                    .frame(maxWidth: .infinity,
-                           maxHeight: .infinity)
+                    HStack(spacing: 6) {
+                        Text("\(filteredRecords.count)件表示中")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Spacer(minLength: 0)
+                        Button("表示中を全部消す",
+                               role: .destructive) {
+                            showsDeleteDisplayedConfirmation = true
+                        }
+                        .buttonStyle(.borderless)
+                        .lineLimit(1)
+                        .disabled(filteredRecords.isEmpty)
+                    }
+                }
+                if filteredRecords.isEmpty {
+                    Section {
+                        Text(model.records.isEmpty
+                             ? "まだ記録がありません"
+                             : "条件に合う記録はありません")
+                            .foregroundStyle(.secondary)
+                    }
                 } else {
-                    List {
-                        ForEach(model.records) { record in
+                    Section {
+                        ForEach(filteredRecords) { record in
                             recordRow(record)
                                 .swipeActions(
                                     edge: .trailing,
@@ -778,10 +863,23 @@ struct PomodoroRecordListView: View {
                     Button("閉じる") { dismiss() }
                 }
             }
+            .confirmationDialog(
+                "表示中の記録を全部消しますか？",
+                isPresented: $showsDeleteDisplayedConfirmation,
+                titleVisibility: .visible
+            ) {
+                Button("\(filteredRecords.count)件を削除",
+                       role: .destructive) {
+                    delete(filteredRecords)
+                }
+                Button("キャンセル", role: .cancel) {}
+            } message: {
+                Text("検索条件で表示中の\(filteredRecords.count)件だけを消します。表示されていない記録は消えません。削除後5秒間取り消せます。")
+            }
             .overlay(alignment: .bottom) {
-                if deletedRecord != nil {
+                if !deletedRecords.isEmpty {
                     HStack(spacing: 12) {
-                        Text("記録を削除しました")
+                        Text(deletedRecords.count == 1 ? "記録を削除しました" : "\(deletedRecords.count)件の記録を削除しました")
                         Button("取り消す") { undoDelete() }
                             .fontWeight(.semibold)
                     }
@@ -811,23 +909,30 @@ struct PomodoroRecordListView: View {
     }
 
     private func delete(_ record: PomodoroRecord) {
-        model.deleteRecord(record)
-        deletedRecord = record
+        delete([record])
+    }
+
+    /// One record and the displayed set share the same
+    /// delete / undo path and the same five-second undo.
+    private func delete(_ records: [PomodoroRecord]) {
+        guard !records.isEmpty else { return }
+        model.deleteRecords(records)
+        deletedRecords = records
         let token = UUID()
         undoToken = token
         Task { @MainActor in
             try? await Task.sleep(
                 nanoseconds: 5_000_000_000)
             if undoToken == token {
-                deletedRecord = nil
+                deletedRecords = []
             }
         }
     }
 
     private func undoDelete() {
-        guard let deletedRecord else { return }
-        model.restoreRecord(deletedRecord)
-        self.deletedRecord = nil
+        guard !deletedRecords.isEmpty else { return }
+        model.restoreRecords(deletedRecords)
+        deletedRecords = []
         undoToken = UUID()
     }
 
@@ -879,6 +984,11 @@ final class PomodoroAmbientSoundPlayer {
 
     private var engine: AVAudioEngine?
     private var currentSound: PomodoroAmbientSound = .none
+    /// Sound whose engine is being started off the main
+    /// actor, and a generation so a late start cannot
+    /// resurrect a sound that was already stopped.
+    private var startingSound: PomodoroAmbientSound = .none
+    private var startGeneration = 0
     private var phaseEndWorkItem: DispatchWorkItem?
     /// A sound being previewed from the settings row. It
     /// plays outside a focus phase until stopped, the
@@ -963,43 +1073,80 @@ final class PomodoroAmbientSoundPlayer {
     }
 
     private func start(_ sound: PomodoroAmbientSound) {
+        guard startingSound != sound else { return }
         stop()
-        let session = AVAudioSession.sharedInstance()
-        do {
-            try session.setCategory(
-                .playback, mode: .default, options: [.mixWithOthers])
-            try session.setActive(true)
-        } catch {
-            return
-        }
-        let engine = AVAudioEngine()
-        let format = AVAudioFormat(
-            standardFormatWithSampleRate: 44_100, channels: 1)!
-        let generator = AmbientNoiseGenerator(sound: sound)
-        let source = AVAudioSourceNode { _, _, frameCount, audioBufferList in
-            let buffers = UnsafeMutableAudioBufferListPointer(audioBufferList)
-            for buffer in buffers {
-                guard let samples = buffer.mData?
-                    .assumingMemoryBound(to: Float.self) else { continue }
-                for frame in 0..<Int(frameCount) {
-                    samples[frame] = generator.nextSample()
+        startingSound = sound
+        startGeneration += 1
+        let generation = startGeneration
+        // Audio-session activation and engine start can
+        // block. They used to run synchronously on the main
+        // actor inside the start tap, freezing the screen;
+        // the timer state is already saved by then, so the
+        // sound can follow a moment later.
+        DispatchQueue.global(qos: .userInitiated).async {
+            let session = AVAudioSession.sharedInstance()
+            do {
+                try session.setCategory(
+                    .playback, mode: .default,
+                    options: [.mixWithOthers])
+                try session.setActive(true)
+            } catch {
+                Task { @MainActor in
+                    if self.startGeneration == generation {
+                        self.startingSound = .none
+                    }
                 }
+                return
             }
-            return noErr
+            let engine = AVAudioEngine()
+            let format = AVAudioFormat(
+                standardFormatWithSampleRate: 44_100,
+                channels: 1)!
+            let generator = AmbientNoiseGenerator(sound: sound)
+            let source = AVAudioSourceNode {
+                _, _, frameCount, audioBufferList in
+                let buffers = UnsafeMutableAudioBufferListPointer(
+                    audioBufferList)
+                for buffer in buffers {
+                    guard let samples = buffer.mData?
+                        .assumingMemoryBound(to: Float.self)
+                    else { continue }
+                    for frame in 0..<Int(frameCount) {
+                        samples[frame] = generator.nextSample()
+                    }
+                }
+                return noErr
+            }
+            engine.attach(source)
+            engine.connect(
+                source, to: engine.mainMixerNode, format: format)
+            engine.mainMixerNode.outputVolume = 0.5
+            do {
+                try engine.start()
+            } catch {
+                Task { @MainActor in
+                    if self.startGeneration == generation {
+                        self.startingSound = .none
+                    }
+                }
+                return
+            }
+            Task { @MainActor in
+                guard self.startGeneration == generation,
+                      self.startingSound == sound else {
+                    engine.stop()
+                    return
+                }
+                self.engine = engine
+                self.currentSound = sound
+                self.startingSound = .none
+            }
         }
-        engine.attach(source)
-        engine.connect(source, to: engine.mainMixerNode, format: format)
-        engine.mainMixerNode.outputVolume = 0.5
-        do {
-            try engine.start()
-        } catch {
-            return
-        }
-        self.engine = engine
-        currentSound = sound
     }
 
     private func stop() {
+        startGeneration += 1
+        startingSound = .none
         engine?.stop()
         engine = nil
         currentSound = .none

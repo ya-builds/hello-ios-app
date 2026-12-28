@@ -140,11 +140,12 @@ enum PomodoroSyncCoordinator {
                 WatchSyncManager.shared.publishPomodoroUpdate()
             }
         }
-        if Thread.isMainThread {
-            MainActor.assumeIsolated(syncAppSurfaces)
-        } else {
-            Task { @MainActor in syncAppSurfaces() }
-        }
+        // Always defer: ambient-sound start (audio session
+        // activation) and the Watch publish must not block
+        // the tap that started the phase or the screen
+        // update that shows it. They still run immediately
+        // after, on the main actor, in order.
+        Task { @MainActor in syncAppSurfaces() }
         #endif
         return Result(state: state, settings: settings,
                       changed: changed)

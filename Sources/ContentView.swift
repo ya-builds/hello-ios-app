@@ -4139,7 +4139,11 @@ struct ContentView: View {
                 // Pomodoro surfaces through the coordinator;
                 // the list screen only republishes its full
                 // Watch snapshot (entries included) here.
-                publishWatchSnapshot()
+                // Defer it: this notification is posted
+                // synchronously inside the Pomodoro start
+                // operation, and building the full snapshot
+                // there froze the Pomodoro screen.
+                Task { @MainActor in publishWatchSnapshot() }
             }
             .onReceive(NotificationCenter.default.publisher(for: OrphanCleanup.taskVersionsDeletedNotification)) { _ in
                 // Cleanup removed unused frozen versions from
@@ -13806,6 +13810,7 @@ extension URL: @retroactive Identifiable { public var id: String { absoluteStrin
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("7.68", ["Dynamic Islandとポモドーロの表示を見直しました。"]),
         ("7.67", ["ポモドーロの集中・休憩時間の記録と、通信中表示・Dynamic Island展開表示を見直しました。"]),
         ("7.66", ["ポモドーロの自動開始後の同期と、ウィジェット・Live Activity・通信中表示を見直しました。"]),
         ("7.65", ["長いタイトルの表示、Dynamic Islandの0件表示、ポモドーロのプリセット名と環境音を見直しました。"]),

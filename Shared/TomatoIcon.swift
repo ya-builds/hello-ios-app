@@ -112,7 +112,12 @@ private struct SurfaceTitlePriorityLayout: Layout {
         guard subviews.count == 2 else { return .zero }
         let title = subviews[0]
         let trailing = subviews[1]
-        let trailingSize = trailing.sizeThatFits(.unspecified)
+        let trailingIdeal = trailing.sizeThatFits(.unspecified)
+        let trailingSize = CGSize(
+            width: trailingIdeal.width.isFinite
+                ? trailingIdeal.width : 0,
+            height: trailingIdeal.height.isFinite
+                ? trailingIdeal.height : 0)
         let gap = trailingSize.width > 0 ? spacing : 0
         let titleIdeal = title.sizeThatFits(.unspecified)
         // A title containing a max-width frame reports an
@@ -125,9 +130,18 @@ private struct SurfaceTitlePriorityLayout: Layout {
         // non-finite size.
         let finiteTitleWidth = titleIdeal.width.isFinite
             ? titleIdeal.width : 0
-        let width = proposal.width
+        let proposedWidth = proposal.width.flatMap {
+            $0.isFinite ? max(0, $0) : nil
+        }
+        let width = proposedWidth
             ?? (finiteTitleWidth + gap + trailingSize.width)
-        let titleWidth = max(0, width - gap - trailingSize.width)
+        // The trailing captions are truncatable text. Cap
+        // their measured width to the surface so a long tag,
+        // estimate and memo cannot push the whole row (and
+        // its buttons) outside the Dynamic Island bounds;
+        // the buttons keep priority inside that width.
+        let trailingWidth = min(trailingSize.width, width)
+        let titleWidth = max(0, width - gap - trailingWidth)
         // Measure the title at its ideal height. Offering
         // the row's proposed height let a title whose only
         // content is a fixed-size icon (the small Pomodoro
@@ -137,7 +151,7 @@ private struct SurfaceTitlePriorityLayout: Layout {
         let titleSize = title.sizeThatFits(
             ProposedViewSize(width: titleWidth, height: nil))
         return CGSize(
-            width: max(width, trailingSize.width),
+            width: width,
             height: max(
                 titleSize.height.isFinite ? titleSize.height : 0,
                 trailingSize.height.isFinite
@@ -153,8 +167,14 @@ private struct SurfaceTitlePriorityLayout: Layout {
         guard subviews.count == 2 else { return }
         let title = subviews[0]
         let trailing = subviews[1]
-        let trailingSize = trailing.sizeThatFits(.unspecified)
-        let gap = trailingSize.width > 0 ? spacing : 0
+        let trailingIdeal = trailing.sizeThatFits(.unspecified)
+        let trailingWidth = min(
+            trailingIdeal.width.isFinite
+                ? max(0, trailingIdeal.width) : 0,
+            max(0, bounds.width))
+        let trailingSize = trailing.sizeThatFits(
+            ProposedViewSize(width: trailingWidth, height: nil))
+        let gap = trailingWidth > 0 ? spacing : 0
         // The title is offered the full surface width minus
         // the priority trailing side. Visually this is the
         // title running behind the time/count/buttons with
@@ -162,7 +182,7 @@ private struct SurfaceTitlePriorityLayout: Layout {
         // drawn, so photo and seasonal backgrounds stay
         // continuous, and the title's left edge never moves.
         let titleWidth = max(
-            0, bounds.width - gap - trailingSize.width)
+            0, bounds.width - gap - trailingWidth)
         let titleSize = title.sizeThatFits(
             ProposedViewSize(width: titleWidth, height: nil))
         func yOffset(for height: CGFloat) -> CGFloat {
@@ -176,9 +196,11 @@ private struct SurfaceTitlePriorityLayout: Layout {
                 width: titleWidth, height: titleSize.height))
         trailing.place(
             at: CGPoint(
-                x: bounds.maxX - trailingSize.width,
+                x: bounds.maxX - trailingWidth,
                 y: yOffset(for: trailingSize.height)),
-            proposal: .unspecified)
+            proposal: ProposedViewSize(
+                width: trailingWidth,
+                height: trailingSize.height))
     }
 }
 

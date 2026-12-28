@@ -266,8 +266,16 @@ enum LiveActivityDynamicIslandPriority {
         let mode = PomodoroStore.loadSettings().dynamicIslandPriorityMode
         for activity in Activity<PomodoroLiveActivityAttributes>.activities
             where isLive(activity) {
-            let state = LiveActivityLastAppliedContent.pomodoro
-                ?? activity.content.state
+            // Only re-send content this process applied.
+            // `activity.content.state` can lag an update
+            // made by another process, and re-sending it
+            // here put the old phase back on the Lock
+            // Screen while the widget (timeline-driven)
+            // already showed the new one. Skipping keeps
+            // the relevance its own manager last set.
+            guard let state =
+                LiveActivityLastAppliedContent.pomodoro
+            else { continue }
             PomodoroDiagnostic.recordIfChanged(
                 key: "refreshAll",
                 "優先順位の再送 ポモドーロ=\(state.phaseRaw)"
@@ -292,19 +300,22 @@ enum LiveActivityDynamicIslandPriority {
                 return $0.attributes.entryID < $1.attributes.entryID
             }
         for (rank, activity) in started.enumerated() {
+            guard let state = LiveActivityLastAppliedContent
+                .startedByEntryID[activity.attributes.entryID]
+            else { continue }
             await activity.update(ActivityContent(
-                state: LiveActivityLastAppliedContent
-                    .startedByEntryID[activity.attributes.entryID]
-                    ?? activity.content.state,
+                state: state,
                 staleDate: activity.content.staleDate,
                 relevanceScore: startedScore(mode: mode, rank: rank)
             ))
         }
         for activity in Activity<RemainingLiveActivityAttributes>.activities
             where isLive(activity) {
+            guard let state =
+                LiveActivityLastAppliedContent.remaining
+            else { continue }
             await activity.update(ActivityContent(
-                state: LiveActivityLastAppliedContent.remaining
-                    ?? activity.content.state,
+                state: state,
                 staleDate: activity.content.staleDate,
                 relevanceScore: remainingScore(mode: mode)
             ))
@@ -501,13 +512,26 @@ enum LiveActivityReconciler {
             onWillUpdate(activity)
             await activity.update(activityContent)
             recordApplied(activity)
-            await LiveActivityDynamicIslandPriority
-                .refreshAllWhileLocked()
+            // A content-only update does not change which
+            // kind is in front. Re-sending every activity
+            // after each one flooded ActivityKit (the
+            // Pomodoro screen syncs often) and could leave
+            // the Dynamic Island blank while the Lock Screen
+            // still showed the activity. Priority is only
+            // re-asserted when relevance changed or an
+            // ended/duplicate activity was cleaned up.
+            if cleaned
+                || lastAppliedRelevanceScore != relevanceScore {
+                await LiveActivityDynamicIslandPriority
+                    .refreshAllWhileLocked()
+            }
             return .updated
         }
         guard ActivityAuthorizationInfo().areActivitiesEnabled else {
-            await LiveActivityDynamicIslandPriority
-                .refreshAllWhileLocked()
+            if cleaned {
+                await LiveActivityDynamicIslandPriority
+                    .refreshAllWhileLocked()
+            }
             return .notAuthorized(cleaned: cleaned)
         }
         do {
@@ -522,8 +546,10 @@ enum LiveActivityReconciler {
             return .started
         } catch {
             onStartFailed(error)
-            await LiveActivityDynamicIslandPriority
-                .refreshAllWhileLocked()
+            if cleaned {
+                await LiveActivityDynamicIslandPriority
+                    .refreshAllWhileLocked()
+            }
             return .startFailed(cleaned: cleaned)
         }
     }
@@ -635,6 +661,7 @@ actor PomodoroLiveActivityManager {
         // The in-app screen syncs every second; log only operation
         // sources and actual changes so the log stays readable.
         let isOperationSource = source != "その他"
+            && source != "ポモドーロ画面"
         if isOperationSource || state.updatedAt != lastAppliedStateUpdatedAt {
             PomodoroDiagnostic.record(
                 "同期 \(source) 状態=\(PomodoroDiagnostic.summary(state))")
@@ -759,7 +786,12 @@ actor PomodoroLiveActivityManager {
             lastAppliedEnabled = true
             lastAppliedRelevanceScore = nil
         case .unchanged:
-            break
+            // The live activity already shows this content;
+            // remember it so the next periodic sync does not
+            // send the same update again.
+            lastAppliedContent = content
+            lastAppliedEnabled = true
+            lastAppliedRelevanceScore = relevanceScore
         }
     }
 

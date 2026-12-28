@@ -2750,7 +2750,22 @@ enum PomodoroStore {
         recordsLock.lock()
         defer { recordsLock.unlock() }
         let data = mergedRecordDataLocked()
-        writeRecordData(data)
+        // Reading must not rewrite (and synchronize) both
+        // copies every time: the Pomodoro screen loads
+        // records on open and after each operation, and
+        // that write sat in front of the start button.
+        // Only re-align a copy that actually differs.
+        if decodeRecordData(from: localDefaults) != data {
+            StoredJSON.save(
+                data, key: recordsKey, defaults: localDefaults,
+                synchronize: true)
+        }
+        if sharedDefaults != nil,
+           decodeRecordData(from: sharedDefaults) != data {
+            StoredJSON.save(
+                data, key: recordsKey, defaults: sharedDefaults,
+                synchronize: true)
+        }
         return data.records
     }
 
@@ -2773,10 +2788,7 @@ enum PomodoroStore {
             known.insert(record.id)
             changed = true
         }
-        guard changed else {
-            writeRecordData(data)
-            return
-        }
+        guard changed else { return }
         data.records.sort {
             if $0.endedAt != $1.endedAt {
                 return $0.endedAt > $1.endedAt
@@ -2791,39 +2803,55 @@ enum PomodoroStore {
         #endif
     }
 
-    /// Deletes one record. The ID stays as a deleted marker
-    /// so a stale copy cannot bring it back; undo removes
-    /// the marker through `restoreRecord`.
-    static func deleteRecord(id: UUID) {
+    /// Deletes records. The IDs stay as deleted markers
+    /// so a stale copy cannot bring them back; undo removes
+    /// the markers through `restoreRecords`. One record and
+    /// the displayed set share this path.
+    static func deleteRecords(ids: [UUID]) {
+        let ids = Set(ids)
+        guard !ids.isEmpty else { return }
         recordsLock.lock()
         defer { recordsLock.unlock() }
         var data = mergedRecordDataLocked()
-        data.records.removeAll { $0.id == id }
-        if !data.deletedRecordIDs.contains(id) {
+        data.records.removeAll { ids.contains($0.id) }
+        for id in ids
+        where !data.deletedRecordIDs.contains(id) {
             data.deletedRecordIDs.append(id)
         }
         data.updatedAt = Date()
         writeRecordData(data)
     }
 
-    /// Undo of `deleteRecord`: the same record goes back in
-    /// and its deleted marker is removed.
-    static func restoreRecord(_ record: PomodoroRecord) {
+    static func deleteRecord(id: UUID) {
+        deleteRecords(ids: [id])
+    }
+
+    /// Undo of `deleteRecords`: the same records go back in
+    /// and their deleted markers are removed.
+    static func restoreRecords(_ records: [PomodoroRecord]) {
+        guard !records.isEmpty else { return }
         recordsLock.lock()
         defer { recordsLock.unlock() }
         var data = mergedRecordDataLocked()
-        data.deletedRecordIDs.removeAll { $0 == record.id }
-        if !data.records.contains(where: { $0.id == record.id }) {
+        let ids = Set(records.map(\.id))
+        data.deletedRecordIDs.removeAll { ids.contains($0) }
+        var known = Set(data.records.map(\.id))
+        for record in records where !known.contains(record.id) {
             data.records.append(record.normalized)
-            data.records.sort {
-                if $0.endedAt != $1.endedAt {
-                    return $0.endedAt > $1.endedAt
-                }
-                return $0.startedAt > $1.startedAt
+            known.insert(record.id)
+        }
+        data.records.sort {
+            if $0.endedAt != $1.endedAt {
+                return $0.endedAt > $1.endedAt
             }
+            return $0.startedAt > $1.startedAt
         }
         data.updatedAt = Date()
         writeRecordData(data)
+    }
+
+    static func restoreRecord(_ record: PomodoroRecord) {
+        restoreRecords([record])
     }
 
     /// Backup restore with 置換: the imported records become

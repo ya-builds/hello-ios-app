@@ -8542,18 +8542,16 @@ struct TaskDefinitionListView: View {
 
     // MARK: Past list
 
-    private var pastRange: ClosedRange<Date> {
-        let a = Calendar.current.startOfDay(for: pastRangeStart)
-        let b = Calendar.current.startOfDay(for: pastRangeEnd)
-        return min(a, b)...max(a, b)
+    private var pastRangeFilter: DateRangeFilter {
+        DateRangeFilter(first: pastRangeStart,
+                        second: pastRangeEnd)
     }
 
     private var pastCardsInRange: [TaskCardData] {
         pastCards.filter { card in
             guard let day = card.occurrence.finishedDay
             else { return false }
-            return pastRange.contains(
-                Calendar.current.startOfDay(for: day))
+            return pastRangeFilter.contains(day: day)
         }
     }
 
@@ -8661,15 +8659,8 @@ struct TaskDefinitionListView: View {
 
     private var pastFilterSection: some View {
         Section {
-            HStack(spacing: 4) {
-                DatePicker("", selection: $pastRangeStart,
-                           displayedComponents: .date)
-                    .labelsHidden()
-                Text("〜").foregroundStyle(.secondary)
-                DatePicker("", selection: $pastRangeEnd,
-                           displayedComponents: .date)
-                    .labelsHidden()
-                Spacer(minLength: 0)
+            DateRangeFilterRow(first: $pastRangeStart,
+                               second: $pastRangeEnd) {
                 Button {
                     withAnimation {
                         showsPastDetailConditions.toggle()

@@ -3161,14 +3161,14 @@ struct PomodoroLiveActivity: Widget {
         } dynamicIsland: { context in
             let pieces = PomodoroDynamicIslandPieces(state: context.state,
                                                      isStale: context.isStale)
-            let url = URL(string: "mainichi-chotto://pomodoro")
             return DynamicIsland {
                 DynamicIslandExpandedRegion(.leading) {
-                    destinationLink(url: url) { pieces.expandedLeading }
+                    pieces.expandedLeading
                 }
-                // Center/trailing stay plain: wrapping an
-                // empty region in a Link keeps a blank
-                // region, and taps follow widgetURL anyway.
+                // No Link wrappers in the island: taps
+                // follow widgetURL, and a Link region can
+                // keep a blank island instead of showing
+                // its content.
                 DynamicIslandExpandedRegion(.center) {
                     pieces.expandedCenter
                 }
@@ -3177,12 +3177,11 @@ struct PomodoroLiveActivity: Widget {
                 }
                 DynamicIslandExpandedRegion(.bottom) { pieces.expandedBottom }
             } compactLeading: {
-                destinationLink(
-                    url: pieces.compactLeadingIsEmpty ? nil : url) { pieces.compactLeading }
+                pieces.compactLeading
             } compactTrailing: {
                 pieces.compactTrailing
             } minimal: {
-                destinationLink(url: url) { pieces.minimal }
+                pieces.minimal
             }
             .keylineTint(Color(hex: context.state.accentHex))
         }
@@ -3211,16 +3210,14 @@ struct StartedEntryLiveActivity: Widget {
                 entryID: context.attributes.entryID,
                 kind: context.attributes.kind,
                 isStale: context.isStale)
-            let url = taskDestinationURL(
-                entryID: context.state.selectedEntryID
-                    ?? context.attributes.entryID)
             return DynamicIsland {
                 DynamicIslandExpandedRegion(.leading) {
-                    destinationLink(url: url) { pieces.expandedLeading }
+                    pieces.expandedLeading
                 }
-                // Center/trailing stay plain: wrapping an
-                // empty region in a Link keeps a blank
-                // region, and taps follow widgetURL anyway.
+                // No Link wrappers in the island: taps
+                // follow widgetURL, and a Link region can
+                // keep a blank island instead of showing
+                // its content.
                 DynamicIslandExpandedRegion(.center) {
                     pieces.expandedCenter
                 }
@@ -3229,12 +3226,11 @@ struct StartedEntryLiveActivity: Widget {
                 }
                 DynamicIslandExpandedRegion(.bottom) { pieces.expandedBottom }
             } compactLeading: {
-                destinationLink(
-                    url: pieces.compactLeadingIsEmpty ? nil : url) { pieces.compactLeading }
+                pieces.compactLeading
             } compactTrailing: {
                 pieces.compactTrailing
             } minimal: {
-                destinationLink(url: url) { pieces.minimal }
+                pieces.minimal
             }
             .keylineTint(Color(hex: context.state.accentHex))
         }
@@ -3255,15 +3251,14 @@ struct RemainingLiveActivity: Widget {
                     ?? URL(string: "mainichi-chotto://tag/%E3%81%99%E3%81%B9%E3%81%A6"))
         } dynamicIsland: { context in
             let pieces = RemainingDynamicIslandPieces(state: context.state)
-            let url = context.state.displayTasks.first
-                .flatMap { taskDestinationURL(entryID: $0.id) }
             return DynamicIsland {
                 DynamicIslandExpandedRegion(.leading) {
-                    destinationLink(url: url) { pieces.expandedLeading }
+                    pieces.expandedLeading
                 }
-                // Center/trailing stay plain: wrapping an
-                // empty region in a Link keeps a blank
-                // region, and taps follow widgetURL anyway.
+                // No Link wrappers in the island: taps
+                // follow widgetURL, and a Link region can
+                // keep a blank island instead of showing
+                // its content.
                 DynamicIslandExpandedRegion(.center) {
                     pieces.expandedCenter
                 }
@@ -3272,12 +3267,11 @@ struct RemainingLiveActivity: Widget {
                 }
                 DynamicIslandExpandedRegion(.bottom) { pieces.expandedBottom }
             } compactLeading: {
-                destinationLink(
-                    url: pieces.compactLeadingIsEmpty ? nil : url) { pieces.compactLeading }
+                pieces.compactLeading
             } compactTrailing: {
                 pieces.compactTrailing
             } minimal: {
-                destinationLink(url: url) { pieces.minimal }
+                pieces.minimal
             }
             .keylineTint(Color(hex: context.state.accentHex))
         }
