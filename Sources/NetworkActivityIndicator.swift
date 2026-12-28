@@ -111,6 +111,139 @@ final class NetworkActivityCenter: ObservableObject,
     }
 }
 
+
+/// Aggregate progress for update work: site checks plus
+/// novel prefetch episodes, counted as one total. Each
+/// update (a batch, one site, or a standalone prefetch)
+/// owns a session; the overlay shows the sum across
+/// sessions, so concurrent updates share one bar instead
+/// of each entrance inventing its own counting. The
+/// total is the planned work: when a novel has no next
+/// episode, fails, or was already saved, fewer episodes
+/// are fetched than planned and finishing the session
+/// completes the bar. New episodes never raise the
+/// total past the prefetch count chosen in settings.
+final class UpdateProgressCenter: ObservableObject,
+    @unchecked Sendable {
+    static let shared = UpdateProgressCenter()
+
+    /// Completed fraction across sessions, nil when no
+    /// update is running.
+    @Published private(set) var fraction: Double?
+
+    private struct Session {
+        var completed: Int
+        var total: Int
+    }
+    private let lock = NSLock()
+    private var sessions: [UUID: Session] = [:]
+    private var observers: [UUID: (Double?) -> Void] = [:]
+
+    private init() {}
+
+    var currentFraction: Double? {
+        lock.lock()
+        defer { lock.unlock() }
+        return aggregateLocked()
+    }
+
+    @discardableResult
+    func begin(total: Int) -> UUID {
+        let id = UUID()
+        lock.lock()
+        sessions[id] = Session(completed: 0, total: max(0, total))
+        lock.unlock()
+        publish()
+        return id
+    }
+
+    func update(_ id: UUID, completed: Int, total: Int) {
+        lock.lock()
+        guard sessions[id] != nil else {
+            lock.unlock()
+            return
+        }
+        sessions[id] = Session(
+            completed: max(0, completed),
+            total: max(0, total))
+        lock.unlock()
+        publish()
+    }
+
+    /// Completes the bar, then removes the session so
+    /// 100% is visible briefly instead of jumping from
+    /// partial progress straight to hidden when fewer
+    /// episodes were fetched than planned.
+    func finish(_ id: UUID) {
+        lock.lock()
+        guard var session = sessions[id] else {
+            lock.unlock()
+            return
+        }
+        session.completed = max(session.completed, session.total)
+        sessions[id] = session
+        lock.unlock()
+        publish()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+            [weak self] in
+            self?.remove(id)
+        }
+    }
+
+    func cancel(_ id: UUID) {
+        remove(id)
+    }
+
+    private func remove(_ id: UUID) {
+        lock.lock()
+        sessions[id] = nil
+        lock.unlock()
+        publish()
+    }
+
+    func addObserver(
+        _ observer: @escaping (Double?) -> Void
+    ) -> UUID {
+        let key = UUID()
+        lock.lock()
+        observers[key] = observer
+        lock.unlock()
+        return key
+    }
+
+    func removeObserver(_ key: UUID) {
+        lock.lock()
+        observers[key] = nil
+        lock.unlock()
+    }
+
+    private func aggregateLocked() -> Double? {
+        guard !sessions.isEmpty else { return nil }
+        let total = sessions.values.reduce(0) { $0 + $1.total }
+        guard total > 0 else { return 0 }
+        let completed = sessions.values.reduce(0) {
+            $0 + min($1.completed, $1.total)
+        }
+        return min(1, Double(completed) / Double(total))
+    }
+
+    private func publish() {
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            let current = currentFraction
+            if fraction != current {
+                fraction = current
+            }
+            lock.lock()
+            let callbacks = Array(observers.values)
+            lock.unlock()
+            for callback in callbacks {
+                callback(current)
+            }
+        }
+    }
+}
+
 /// One counted stretch of communication. Invalidating —
 /// or simply letting it go — ends the count, so a page
 /// controller that disappears mid-load cannot leave the
@@ -148,6 +281,7 @@ final class NetworkActivityToken {
 enum NetworkActivityOverlay {
     private static var window: PassthroughWindow?
     private static var observerKey: UUID?
+    private static var progressObserverKey: UUID?
     private static var sceneObserver: NSObjectProtocol?
     private static var installRetries = 0
 
@@ -201,6 +335,7 @@ enum NetworkActivityOverlay {
             return
         }
         let indicator = NetworkActivityBarView()
+        let progress = UpdateProgressBarView()
         let controller = UIViewController()
         // A clear background alone is not transparency:
         // views and windows are opaque by default, and an
@@ -211,18 +346,34 @@ enum NetworkActivityOverlay {
         controller.view.isOpaque = false
         controller.view.isUserInteractionEnabled = false
         controller.view.addSubview(indicator)
+        controller.view.addSubview(progress)
         indicator.translatesAutoresizingMaskIntoConstraints
             = false
+        progress.translatesAutoresizingMaskIntoConstraints
+            = false
+        // Right: level with the battery indicator, not
+        // above it. Left: below the clock, ending well
+        // before the Dynamic Island.
         NSLayoutConstraint.activate([
             indicator.topAnchor.constraint(
                 equalTo: controller.view.topAnchor,
-                constant: 7),
+                constant: 24),
             indicator.trailingAnchor.constraint(
                 equalTo: controller.view.trailingAnchor,
                 constant: -14),
             indicator.widthAnchor.constraint(
                 equalToConstant: 48),
             indicator.heightAnchor.constraint(
+                equalToConstant: 5),
+            progress.topAnchor.constraint(
+                equalTo: controller.view.topAnchor,
+                constant: 46),
+            progress.leadingAnchor.constraint(
+                equalTo: controller.view.leadingAnchor,
+                constant: 14),
+            progress.widthAnchor.constraint(
+                equalToConstant: 64),
+            progress.heightAnchor.constraint(
                 equalToConstant: 5),
         ])
         let overlay = PassthroughWindow(windowScene: scene)
@@ -245,6 +396,16 @@ enum NetworkActivityOverlay {
             }
         indicator.setActive(
             NetworkActivityCenter.shared.currentlyActive)
+        if let progressObserverKey {
+            UpdateProgressCenter.shared
+                .removeObserver(progressObserverKey)
+        }
+        progressObserverKey = UpdateProgressCenter.shared
+            .addObserver { [weak progress] fraction in
+                progress?.setFraction(fraction)
+            }
+        progress.setFraction(
+            UpdateProgressCenter.shared.currentFraction)
     }
 }
 
@@ -262,7 +423,7 @@ private final class PassthroughWindow: UIWindow {
 /// backgrounds and over the status-bar items it crosses.
 private final class NetworkActivityBarView: UIView {
     private let trackLayer = CALayer()
-    private let segmentLayer = CAGradientLayer()
+    private let segmentLayer = CALayer()
     private var active = false
 
     override init(frame: CGRect) {
@@ -289,12 +450,15 @@ private final class NetworkActivityBarView: UIView {
         trackLayer.cornerRadius = radius
         segmentLayer.frame = CGRect(
             x: 0, y: 0,
-            width: bounds.width * 0.45,
+            width: 14,
             height: bounds.height)
         segmentLayer.cornerRadius = radius
         layer.cornerRadius = radius
         layer.masksToBounds = true
-        if active { startAnimation() }
+        if active {
+            segmentLayer.removeAnimation(forKey: "travel")
+            startAnimation()
+        }
     }
 
     override func traitCollectionDidChange(
@@ -324,12 +488,7 @@ private final class NetworkActivityBarView: UIView {
     private func applyColours() {
         trackLayer.backgroundColor = UIColor
             .tertiaryLabel.withAlphaComponent(0.35).cgColor
-        let bright = UIColor.label.cgColor
-        let clear = UIColor.label
-            .withAlphaComponent(0).cgColor
-        segmentLayer.colors = [clear, bright, clear]
-        segmentLayer.startPoint = CGPoint(x: 0, y: 0.5)
-        segmentLayer.endPoint = CGPoint(x: 1, y: 0.5)
+        segmentLayer.backgroundColor = UIColor.label.cgColor
     }
 
     private func startAnimation() {
@@ -355,5 +514,86 @@ private final class NetworkActivityBarView: UIView {
         travel.timingFunction = CAMediaTimingFunction(
             name: .easeInEaseOut)
         segmentLayer.add(travel, forKey: "travel")
+    }
+}
+
+
+/// Left-top update progress: a visible outline (the
+/// maximum) with colour filling from the left as site
+/// checks and novel prefetch episodes complete.
+private final class UpdateProgressBarView: UIView {
+    private let trackLayer = CALayer()
+    private let fillLayer = CALayer()
+    private var fraction: Double?
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        backgroundColor = .clear
+        isOpaque = false
+        isUserInteractionEnabled = false
+        isAccessibilityElement = false
+        layer.addSublayer(trackLayer)
+        layer.addSublayer(fillLayer)
+        applyColours()
+        alpha = 0
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        let radius = bounds.height / 2
+        trackLayer.frame = bounds
+        trackLayer.cornerRadius = radius
+        trackLayer.borderWidth = 1
+        fillLayer.frame = fillFrame()
+        fillLayer.cornerRadius = radius
+        layer.cornerRadius = radius
+        layer.masksToBounds = true
+    }
+
+    override func traitCollectionDidChange(
+        _ previousTraitCollection: UITraitCollection?
+    ) {
+        super.traitCollectionDidChange(
+            previousTraitCollection)
+        applyColours()
+    }
+
+    func setFraction(_ newValue: Double?) {
+        fraction = newValue
+        guard let newValue else {
+            alpha = 0
+            return
+        }
+        alpha = 1
+        let target = fillFrame(fraction: newValue)
+        if UIAccessibility.isReduceMotionEnabled {
+            fillLayer.frame = target
+            return
+        }
+        CATransaction.begin()
+        CATransaction.setAnimationDuration(0.25)
+        fillLayer.frame = target
+        CATransaction.commit()
+    }
+
+    private func fillFrame(fraction: Double? = nil) -> CGRect {
+        let value = min(1, max(0, fraction ?? self.fraction ?? 0))
+        return CGRect(
+            x: 0, y: 0,
+            width: bounds.width * value,
+            height: bounds.height)
+    }
+
+    private func applyColours() {
+        trackLayer.backgroundColor = UIColor
+            .tertiaryLabel.withAlphaComponent(0.18).cgColor
+        trackLayer.borderColor = UIColor
+            .tertiaryLabel.withAlphaComponent(0.55).cgColor
+        fillLayer.backgroundColor = UIColor.label.cgColor
     }
 }

@@ -939,10 +939,18 @@ final class RemainingNotificationStore: ObservableObject {
 
     func refreshAuthorization() async {
         let current = await UNUserNotificationCenter.current().notificationSettings()
-        authorizationStatus = current.authorizationStatus
-        alertSetting = current.alertSetting
-        soundSetting = current.soundSetting
-        badgeSetting = current.badgeSetting
+        if authorizationStatus != current.authorizationStatus {
+            authorizationStatus = current.authorizationStatus
+        }
+        if alertSetting != current.alertSetting {
+            alertSetting = current.alertSetting
+        }
+        if soundSetting != current.soundSetting {
+            soundSetting = current.soundSetting
+        }
+        if badgeSetting != current.badgeSetting {
+            badgeSetting = current.badgeSetting
+        }
     }
 
     /// Requests full notification permission only for a fresh install's

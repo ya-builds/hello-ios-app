@@ -1019,7 +1019,9 @@ final class LinkStore: ObservableObject {
     }
 
     func setArchived(_ item: LinkItem, _ archived: Bool) {
-        guard let index = items.firstIndex(where: { $0.id == item.id }) else { return }
+        guard let index = items.firstIndex(where: { $0.id == item.id }),
+              (items[index].isArchived == true) != archived
+        else { return }
         items[index].isArchived = archived
     }
 
@@ -1160,12 +1162,16 @@ final class LinkStore: ObservableObject {
     }
 
     func setOptional(_ item: LinkItem, _ optional: Bool) {
-        guard let index = items.firstIndex(where: { $0.id == item.id }) else { return }
+        guard let index = items.firstIndex(where: { $0.id == item.id }),
+              (items[index].isOptional == true) != optional
+        else { return }
         items[index].isOptional = optional
     }
 
     func setUpdateExcluded(_ item: LinkItem, _ excluded: Bool) {
-        guard let index = items.firstIndex(where: { $0.id == item.id }) else { return }
+        guard let index = items.firstIndex(where: { $0.id == item.id }),
+              (items[index].isUpdateExcluded == true) != excluded
+        else { return }
         items[index].isUpdateExcluded = excluded
     }
 
@@ -1304,17 +1310,23 @@ final class LinkStore: ObservableObject {
     }
 
     func setLinkBroken(_ id: UUID, broken: Bool) {
-        guard let index = items.firstIndex(where: { $0.id == id }) else { return }
+        guard let index = items.firstIndex(where: { $0.id == id }),
+              (items[index].isLinkBroken == true) != broken
+        else { return }
         items[index].isLinkBroken = broken
     }
 
     func setCheckTiming(_ id: UUID, timing: String?) {
-        guard let index = items.firstIndex(where: { $0.id == id }) else { return }
+        guard let index = items.firstIndex(where: { $0.id == id }),
+              items[index].checkTiming != timing
+        else { return }
         items[index].checkTiming = timing
     }
 
     func setZoom(_ id: UUID, zoom: Double?) {
-        guard let index = items.firstIndex(where: { $0.id == id }) else { return }
+        guard let index = items.firstIndex(where: { $0.id == id }),
+              items[index].pageZoom != zoom
+        else { return }
         items[index].pageZoom = zoom
     }
 
@@ -3474,6 +3486,13 @@ struct ContentView: View {
     /// does not build all five forms; a visited tab stays
     /// built, keeping its state while switching.
     @State private var visitedSettingsTabs: Set<Int> = []
+    /// True while the settings sheet itself is presented.
+    /// Pushing a child screen (for example the Live Activity
+    /// 未完了 settings) makes the tab view disappear and
+    /// reappear; that must not reset the open headings,
+    /// visited tabs or scroll positions. Only dismissing
+    /// the settings sheet ends the session.
+    @State private var settingsSessionActive = false
     /// When the signing shortcut was run from settings, so the settings
     /// sheet can be brought back after returning from the Shortcuts app
     /// (including when this app was relaunched meanwhile).
@@ -3521,6 +3540,17 @@ struct ContentView: View {
     @State private var checkBatchQueue: [LinkItem] = []
     @State private var checkBatchDeadline: Date?
     @State private var checkBatchGeneration = 0
+    /// Top progress bar sessions: one for the batch
+    /// (sites + planned prefetch episodes), one per
+    /// individual update. Episode counts are planned
+    /// from settings; fewer may actually be fetched.
+    @State private var checkBatchProgressID: UUID?
+    @State private var checkBatchExpectedEpisodes = 0
+    @State private var checkBatchEpisodeDone: [UUID: Int] = [:]
+    @State private var checkBatchSiteDonePeak = 0
+    @State private var individualProgressIDs: [UUID: UUID] = [:]
+    @State private var individualExpectedEpisodes: [UUID: Int] = [:]
+    @State private var individualEpisodeDone: [UUID: Int] = [:]
     @State private var stoppedCheckIDs: Set<UUID> = []
     @State private var showingTodayRemainingOnly = false
     @State private var showingPomodoro = false
@@ -4686,7 +4716,11 @@ struct ContentView: View {
                                 })
             .preferredColorScheme(appearanceColorScheme)
         }
-        .sheet(isPresented: $showingSettings) { settingsSheet.preferredColorScheme(appearanceColorScheme) }
+        .sheet(isPresented: $showingSettings, onDismiss: {
+            settingsSessionActive = false
+            visitedSettingsTabs = []
+            expandedBehaviorSection = nil
+        }) { settingsSheet.preferredColorScheme(appearanceColorScheme) }
         .sheet(isPresented: presentedBinding($showingPomodoro, fromSettings: false)) { PomodoroView().preferredColorScheme(appearanceColorScheme) }
         .sheet(isPresented: presentedBinding($showingChangelog, fromSettings: false)) { ChangelogView().preferredColorScheme(appearanceColorScheme) }
         .sheet(isPresented: presentedBinding($showingCharacter, fromSettings: false)) { characterSheet.preferredColorScheme(appearanceColorScheme) }
@@ -8266,15 +8300,26 @@ struct ContentView: View {
             .onChange(of: settingsTab) { _, newTab in
                 visitedSettingsTabs.insert(newTab)
             }
-            .onDisappear {
-                visitedSettingsTabs = []
-            }
             .onAppear {
                 visitedSettingsTabs.insert(settingsTab)
-                expandedBehaviorSection = pendingHealthSettingsExpansion
-                    ? "health" : pendingBehaviorSettingsExpansion
+                // A child screen pushed over the tabs (or a
+                // sheet over settings) also makes this view
+                // reappear. Keep the open heading and the
+                // visited tabs then, so returning restores
+                // the list as it was, scroll included. A
+                // pending entrance (widget / health) still
+                // wins whenever it is set.
+                if pendingHealthSettingsExpansion
+                    || pendingBehaviorSettingsExpansion != nil {
+                    expandedBehaviorSection =
+                        pendingHealthSettingsExpansion
+                        ? "health" : pendingBehaviorSettingsExpansion
+                } else if !settingsSessionActive {
+                    expandedBehaviorSection = nil
+                }
                 pendingHealthSettingsExpansion = false
                 pendingBehaviorSettingsExpansion = nil
+                settingsSessionActive = true
             }
             .toolbar { ToolbarItem(placement: .cancellationAction) { Button("閉じる") { showingSettings = false } } }
         }
@@ -10475,6 +10520,47 @@ struct ContentView: View {
             targets: targets, skippedCount: skipped, manual: true)
     }
 
+    private func expectedPrefetchEpisodes(
+        _ items: [LinkItem]
+    ) -> Int {
+        items.filter { prefetchEligible($0) }.reduce(0) {
+            $0 + max(0, novelStore.domainSettings(for: $1)
+                .prefetchCount)
+        }
+    }
+
+    private func refreshCheckBatchProgress() {
+        guard let progressID = checkBatchProgressID else { return }
+        let siteDone: Int
+        if checkBatchPrefetchStarted {
+            siteDone = checkBatchItems.count
+        } else {
+            let checking = browserSession.checkingIDs
+                .intersection(checkAllIDs).count
+            siteDone = max(
+                checkBatchSiteDonePeak,
+                checkBatchItems.count
+                    - checkBatchQueue.count - checking)
+        }
+        checkBatchSiteDonePeak = max(
+            checkBatchSiteDonePeak, siteDone)
+        UpdateProgressCenter.shared.update(
+            progressID,
+            completed: siteDone
+                + checkBatchEpisodeDone.values.reduce(0, +),
+            total: checkBatchItems.count
+                + checkBatchExpectedEpisodes)
+    }
+
+    private func refreshIndividualProgress(_ itemID: UUID) {
+        guard let progressID = individualProgressIDs[itemID]
+        else { return }
+        UpdateProgressCenter.shared.update(
+            progressID,
+            completed: individualEpisodeDone[itemID] ?? 0,
+            total: 1 + (individualExpectedEpisodes[itemID] ?? 0))
+    }
+
     /// One update = site checks, then prefetch, then one
     /// re-notification at the very end (finishCheckBatch).
     /// Screen parameters cap how many checks run at once and
@@ -10499,6 +10585,14 @@ struct ContentView: View {
         checkBatchFreshIDs = []
         checkBatchCacheIDs = []
         successfulCheckIDs.subtract(checkAllIDs)
+        checkBatchExpectedEpisodes =
+            expectedPrefetchEpisodes(targets)
+        checkBatchEpisodeDone = [:]
+        checkBatchSiteDonePeak = 0
+        checkBatchProgressID = targets.isEmpty ? nil
+            : UpdateProgressCenter.shared.begin(
+                total: targets.count
+                    + checkBatchExpectedEpisodes)
         PageDiagnostic.record(
             "一括開始 種別=サイト更新 機会=\(manual ? "手動" : "自動")"
                 + " 対象=\(targets.count) 見送り=\(skippedCount)")
@@ -10522,6 +10616,7 @@ struct ContentView: View {
                 novelPrefetch.cancel(id)
                 browserSession.cancelCheck(id)
             }
+            refreshCheckBatchProgress()
             if browserSession.checkingIDs.isDisjoint(with: checkAllIDs) {
                 finishCheckBatch()
             }
@@ -10542,6 +10637,7 @@ struct ContentView: View {
             performCheck(
                 item, individual: false, manual: checkBatchManual)
         }
+        refreshCheckBatchProgress()
     }
 
     private func finishCheckBatch() {
@@ -10567,6 +10663,13 @@ struct ContentView: View {
             showCheckResult("更新 対象\(checkBatchTargetCount)・新規取得\(fresh)・キャッシュ\(cache)・失敗\(failed)・見送り\(checkBatchSkippedCount)")
         }
         successfulCheckIDs.subtract(checkAllIDs)
+        if let progressID = checkBatchProgressID {
+            UpdateProgressCenter.shared.finish(progressID)
+        }
+        checkBatchProgressID = nil
+        checkBatchExpectedEpisodes = 0
+        checkBatchEpisodeDone = [:]
+        checkBatchSiteDonePeak = 0
         checkAllIDs = []
         checkBatchItems = []
         checkBatchQueue = []
@@ -12206,6 +12309,12 @@ struct ContentView: View {
             individualCheckKinds[item.id] = nil
             successfulCheckIDs.remove(item.id)
             prefetchBodyFailureIDs.remove(item.id)
+            let expected = expectedPrefetchEpisodes([item])
+            individualExpectedEpisodes[item.id] = expected
+            individualEpisodeDone[item.id] = 0
+            individualProgressIDs[item.id] =
+                UpdateProgressCenter.shared.begin(
+                    total: 1 + expected)
         }
         if manual {
             manualCheckSiteIDs.insert(item.id)
@@ -12231,7 +12340,11 @@ struct ContentView: View {
                 if individual, !stoppedCheckIDs.contains(item.id),
                    prefetchEligible(item) {
                     let failed = await novelPrefetch.run(
-                        items: [item], mode: .screen)
+                        items: [item], mode: .screen
+                    ) { itemID, done, _ in
+                        individualEpisodeDone[itemID] = done
+                        refreshIndividualProgress(itemID)
+                    }
                     prefetchBodyFailureIDs.formUnion(failed)
                 }
                 browserSession.releaseChecking(item.id)
@@ -12265,6 +12378,18 @@ struct ContentView: View {
             if successfulCheckIDs.contains(id) { shouldHaptic = true }
             pendingIndividualCheckIDs.remove(id)
             successfulCheckIDs.remove(id)
+        }
+        for id in finishedIndividualIDs {
+            if let progressID = individualProgressIDs[id] {
+                if stoppedCheckIDs.contains(id) {
+                    UpdateProgressCenter.shared.cancel(progressID)
+                } else {
+                    UpdateProgressCenter.shared.finish(progressID)
+                }
+            }
+            individualProgressIDs[id] = nil
+            individualExpectedEpisodes[id] = nil
+            individualEpisodeDone[id] = nil
         }
         if !finishedIndividualIDs.isEmpty {
             // Prefetch that opened a page but could not
@@ -12322,6 +12447,7 @@ struct ContentView: View {
             }
             if !checkBatchPrefetchStarted, !prefetchItems.isEmpty {
                 checkBatchPrefetchStarted = true
+                refreshCheckBatchProgress()
                 for item in prefetchItems {
                     browserSession.retainChecking(item.id)
                 }
@@ -12329,7 +12455,11 @@ struct ContentView: View {
                 Task {
                     let failed = await novelPrefetch.run(
                         items: prefetchItems, mode: .screen,
-                        deadline: deadline)
+                        deadline: deadline
+                    ) { itemID, done, _ in
+                        checkBatchEpisodeDone[itemID] = done
+                        refreshCheckBatchProgress()
+                    }
                     prefetchBodyFailureIDs.formUnion(failed)
                     for item in prefetchItems {
                         browserSession.releaseChecking(item.id)
@@ -12340,6 +12470,7 @@ struct ContentView: View {
                 finishCheckBatch()
             }
         }
+        refreshCheckBatchProgress()
         if shouldHaptic {
             UINotificationFeedbackGenerator().notificationOccurred(.success)
         }
@@ -13545,6 +13676,7 @@ extension URL: @retroactive Identifiable { public var id: String { absoluteStrin
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("7.61", ["通信中表示と進捗バーを追加し、画面のチラチラと設定画面の開閉状態を直しました。"]),
         ("7.60", ["起動時に画面が黒くなる問題を直しました。"]),
         ("7.59", ["ポモドーロのプリセット・自動開始・環境音と、通信中表示を追加しました。"]),
         ("7.58", ["過去のタスク一覧と、タスクから新規作成・テンプレート保存できる入口を見直しました。"]),

@@ -3197,6 +3197,14 @@ final class NovelPrefetchCoordinator: ObservableObject {
     /// The update result counts these as failed; a plain
     /// fetch failure keeps its existing silent handling.
     private var bodyFailureIDs: Set<UUID> = []
+    /// Episode progress reporting for the top progress
+    /// bar. `progress` drops an item when it finishes,
+    /// so finished counts are kept aside until the run
+    /// ends; the reporter receives aggregate
+    /// (done, planned) across the run's works.
+    private var progressReporters: [UUID: (UUID, Int, Int) -> Void] = [:]
+    private var finishedProgressDone: [UUID: Int] = [:]
+    private var plannedProgressTotal: [UUID: Int] = [:]
 
     func cancel(_ id: UUID) { cancelledIDs.insert(id) }
     func cancelAll() { cancelledIDs.formUnion(runningIDs) }
@@ -3207,12 +3215,45 @@ final class NovelPrefetchCoordinator: ObservableObject {
     /// page as the saved body (see `bodyFailureIDs`).
     @discardableResult
     func run(items: [LinkItem], mode: UpdateMode = .screen,
-             deadline: Date? = nil) async -> Set<UUID> {
+             deadline: Date? = nil,
+             onProgress: ((UUID, Int, Int) -> Void)? = nil) async -> Set<UUID> {
         let parameters = TimeoutSettingsStore.parameters(for: mode)
         let deadline = deadline ?? Date().addingTimeInterval(
             TimeInterval(parameters.overallSeconds))
         let novels = items.filter { NovelStore.shared.isNovel($0) }
         guard !novels.isEmpty else { return [] }
+        // Planned episodes: the settings' prefetch count
+        // per work. Fewer may actually be fetched (no
+        // next episode, failure, already saved); the
+        // caller completing its session covers that.
+        // Without a caller session (Wi-Fi / background
+        // prefetch), this run owns a progress session.
+        let plannedTotal = novels.reduce(0) {
+            $0 + max(0, NovelStore.shared
+                .domainSettings(for: $1).prefetchCount)
+        }
+        let ownSessionID: UUID? = onProgress == nil
+            ? UpdateProgressCenter.shared.begin(total: plannedTotal)
+            : nil
+        var standaloneDone: [UUID: Int] = [:]
+        let reporter: (UUID, Int, Int) -> Void = onProgress
+            ?? { itemID, done, _ in
+                standaloneDone[itemID] = done
+                if let ownSessionID {
+                    UpdateProgressCenter.shared.update(
+                        ownSessionID,
+                        completed: standaloneDone.values
+                            .reduce(0, +),
+                        total: plannedTotal)
+                }
+            }
+        for item in novels {
+            progressReporters[item.id] = reporter
+            finishedProgressDone[item.id] = 0
+            plannedProgressTotal[item.id] = max(
+                0, NovelStore.shared
+                    .domainSettings(for: item).prefetchCount)
+        }
         PageDiagnostic.record(
             "一括開始 種別=先取り 機会=\(mode == .batch ? "裏処理" : "画面")"
                 + " 対象=\(novels.count)")
@@ -3248,11 +3289,29 @@ final class NovelPrefetchCoordinator: ObservableObject {
                 }
             }
         }
+        for item in novels {
+            progressReporters[item.id] = nil
+            finishedProgressDone[item.id] = nil
+            plannedProgressTotal[item.id] = nil
+        }
+        if let ownSessionID {
+            UpdateProgressCenter.shared.finish(ownSessionID)
+        }
         let failures = bodyFailureIDs.intersection(novels.map(\.id))
         PageDiagnostic.record(
             "一括終了 種別=先取り 機会=\(mode == .batch ? "裏処理" : "画面")"
                 + " 対象=\(novels.count) 失敗=\(failures.count)")
         return failures
+    }
+
+    /// Reports one work's episode progress; the
+    /// session owner sums these per item.
+    private func reportEpisodeProgress(_ itemID: UUID) {
+        guard let reporter = progressReporters[itemID] else { return }
+        let done = max(
+            finishedProgressDone[itemID] ?? 0,
+            progress[itemID]?.done ?? 0)
+        reporter(itemID, done, plannedProgressTotal[itemID] ?? 0)
     }
 
     private func prefetchOne(_ item: LinkItem, mode: UpdateMode,
@@ -3263,6 +3322,7 @@ final class NovelPrefetchCoordinator: ObservableObject {
         cancelledIDs.remove(item.id)
         runningIDs.insert(item.id)
         progress[item.id] = NovelPrefetchProgress(done: 0, total: settings.prefetchCount)
+        reportEpisodeProgress(item.id)
         // The reading position is held aside for the
         // whole run: fetching advances its own cursor
         // (a copy of the URL) along next links, and the
@@ -3277,7 +3337,11 @@ final class NovelPrefetchCoordinator: ObservableObject {
                 itemID: item.id, snapshot: positionSnapshot)
             store.noteSavedPagesChanged()
             runningIDs.remove(item.id)
+            finishedProgressDone[item.id] = max(
+                finishedProgressDone[item.id] ?? 0,
+                progress[item.id]?.done ?? 0)
             progress[item.id] = nil
+            reportEpisodeProgress(item.id)
         }
         // Refill the current page first when it is not saved
         // (for example after saved pages were cleared): without
@@ -3397,6 +3461,7 @@ final class NovelPrefetchCoordinator: ObservableObject {
             if loaded.statusCode == 304 { continue }
             done += 1
             progress[item.id] = NovelPrefetchProgress(done: done, total: settings.prefetchCount)
+            reportEpisodeProgress(item.id)
         }
     }
 
