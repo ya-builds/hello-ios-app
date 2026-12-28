@@ -20,7 +20,7 @@
       "version": "7.58",
       "buildVersion": "258",
       "versionDate": "2026-12-28T00:43:06Z",
-      "versionDescription": "毎日ちょっとずつ 7.58",
+      "versionDescription": "過去のタスク一覧と、タスクから新規作成・テンプレート保存できる入口を見直しました。",
       "downloadURL": "https://github.com/ya-builds/hello-ios-app/releases/download/v7.58/HelloApp.ipa",
       "size": 13063876,
       "versions": [
@@ -28,7 +28,7 @@
           "version": "7.58",
           "buildVersion": "258",
           "date": "2026-12-28T00:43:06Z",
-          "localizedDescription": "毎日ちょっとずつ 7.58",
+          "localizedDescription": "過去のタスク一覧と、タスクから新規作成・テンプレート保存できる入口を見直しました。",
           "downloadURL": "https://github.com/ya-builds/hello-ios-app/releases/download/v7.58/HelloApp.ipa",
           "size": 13063876,
           "sha256": "213218a76df3f9e548acc664fd0e76c96ef1f468f31897c26d65cc3e785c5771",
