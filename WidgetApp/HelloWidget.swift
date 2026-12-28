@@ -1982,32 +1982,7 @@ struct PomodoroWidgetView: View {
                         .offset(x: -14, y: 14)
                     }
                     VStack(alignment: .leading, spacing: family == .systemSmall ? 6 : 8) {
-                        SurfaceTitlePriorityRow(spacing: 5) {
-                          HStack(spacing: 5) {
-                            // Small: the tomato sits on the
-                            // outer frame's top-left corner
-                            // (overlay below), not beside the
-                            // time, so the card stays wide.
-                            if family != .systemSmall {
-                                TomatoIcon(size: 24 * iconAppliedScale)
-                            }
-                            if family != .systemSmall || state.phase != .idle {
-                                Text(state.phase.label)
-                                    .surfaceTitleClipped()
-                                    .font(family == .systemSmall ? .headline.weight(.bold) : .title3.weight(.semibold))
-                                    .lineLimit(1)
-                                    .minimumScaleFactor(0.8)
-                            }
-                          }
-                        } trailing: {
-                            if state.completedFocusCount > 0 {
-                                Text("\(state.completedFocusCount)回")
-                                    .font(family == .systemSmall ? .caption.weight(.bold) : .subheadline.weight(.bold))
-                                    .foregroundStyle(secondaryInkColor)
-                                    .lineLimit(1)
-                                    .fixedSize()
-                            }
-                        }
+                        headerRow
                         remainingView
                         actionButtons(compact: family == .systemSmall)
                     }
@@ -2017,13 +1992,6 @@ struct PomodoroWidgetView: View {
                 .background(theme.cardColor(darkAppearance: colorScheme == .dark).opacity(0.96), in: RoundedRectangle(cornerRadius: 18))
                 .overlay(RoundedRectangle(cornerRadius: 18).stroke(appColor.opacity(0.45), lineWidth: 1.5))
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
-                .overlay(alignment: .topLeading) {
-                    if family == .systemSmall {
-                        TomatoIcon(size: 22 * iconAppliedScale)
-                            .offset(x: -2, y: -2)
-                            .allowsHitTesting(false)
-                    }
-                }
             }
             }
         }
@@ -2048,6 +2016,58 @@ struct PomodoroWidgetView: View {
                     appColor.opacity(0.10)
                 }
             }
+        }
+    }
+
+    /// Small: the phase label sits beside the tomato at the
+    /// same height in one plain row. The tomato used to be
+    /// an overlay on the card's top-left corner while the
+    /// label lived in the title-priority row below it; that
+    /// row's height could collapse under the small widget's
+    /// height proposal, so the remaining time moved up over
+    /// the label. A plain row keeps its own height. The
+    /// count stays at the right edge, and the remaining
+    /// time and buttons below keep their places. Medium
+    /// keeps the title-priority row as before.
+    @ViewBuilder
+    private var headerRow: some View {
+        if family == .systemSmall {
+            HStack(spacing: 5) {
+                TomatoIcon(size: 22 * iconAppliedScale)
+                if state.phase != .idle {
+                    phaseLabel
+                }
+                Spacer()
+                completedCountLabel
+            }
+        } else {
+            SurfaceTitlePriorityRow(spacing: 5) {
+                HStack(spacing: 5) {
+                    TomatoIcon(size: 24 * iconAppliedScale)
+                    phaseLabel
+                }
+            } trailing: {
+                completedCountLabel
+            }
+        }
+    }
+
+    private var phaseLabel: some View {
+        Text(state.phase.label)
+            .surfaceTitleClipped()
+            .font(family == .systemSmall ? .headline.weight(.bold) : .title3.weight(.semibold))
+            .lineLimit(1)
+            .minimumScaleFactor(0.8)
+    }
+
+    @ViewBuilder
+    private var completedCountLabel: some View {
+        if state.completedFocusCount > 0 {
+            Text("\(state.completedFocusCount)回")
+                .font(family == .systemSmall ? .caption.weight(.bold) : .subheadline.weight(.bold))
+                .foregroundStyle(secondaryInkColor)
+                .lineLimit(1)
+                .fixedSize()
         }
     }
 
