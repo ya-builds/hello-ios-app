@@ -20,7 +20,7 @@
       "version": "7.66",
       "buildVersion": "266",
       "versionDate": "2026-12-28T05:43:57Z",
-      "versionDescription": "毎日ちょっとずつ 7.66",
+      "versionDescription": "ポモドーロの自動開始後の同期と、ウィジェット・Live Activity・通信中表示を見直しました。",
       "downloadURL": "https://github.com/ya-builds/hello-ios-app/releases/download/v7.66/HelloApp.ipa",
       "size": 13387940,
       "versions": [
@@ -28,7 +28,7 @@
           "version": "7.66",
           "buildVersion": "266",
           "date": "2026-12-28T05:43:57Z",
-          "localizedDescription": "毎日ちょっとずつ 7.66",
+          "localizedDescription": "ポモドーロの自動開始後の同期と、ウィジェット・Live Activity・通信中表示を見直しました。",
           "downloadURL": "https://github.com/ya-builds/hello-ios-app/releases/download/v7.66/HelloApp.ipa",
           "size": 13387940,
           "sha256": "5105e28c85bc5dacde8c5f0a55f45dbab1978cf478d4f1ec00fd065822841237",
