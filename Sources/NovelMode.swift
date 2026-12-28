@@ -3237,14 +3237,21 @@ final class NovelPrefetchCoordinator: ObservableObject {
     /// Returns the sites that failed to keep a fetched
     /// page as the saved body (see `bodyFailureIDs`).
     @discardableResult
-    func run(items: [LinkItem], mode: UpdateMode = .screen,
-             deadline: Date? = nil,
-             onProgress: ((UUID, Int, Int) -> Void)? = nil) async -> Set<UUID> {
+    func run(
+        items: [LinkItem], mode: UpdateMode = .screen,
+        deadline: Date? = nil,
+        diagnostic: BackgroundDiagnosticRun? = nil,
+        onProgress: ((UUID, Int, Int) -> Void)? = nil
+    ) async -> Set<UUID> {
         let parameters = TimeoutSettingsStore.parameters(for: mode)
         let deadline = deadline ?? Date().addingTimeInterval(
             TimeInterval(parameters.overallSeconds))
         let novels = items.filter { NovelStore.shared.isNovel($0) }
-        guard !novels.isEmpty else { return [] }
+        guard !novels.isEmpty else {
+            diagnostic?.stage(
+                "先取り", result: "対象0", counts: "対象=0")
+            return []
+        }
         // Planned episodes: the settings' prefetch count
         // per work. Fewer may actually be fetched (no
         // next episode, failure, already saved); the
@@ -3280,6 +3287,9 @@ final class NovelPrefetchCoordinator: ObservableObject {
         PageDiagnostic.record(
             "一括開始 種別=先取り 機会=\(mode == .batch ? "裏処理" : "画面")"
                 + " 対象=\(novels.count)")
+        diagnostic?.stage(
+            "先取り", result: "開始",
+            counts: "対象=\(novels.count)")
         bodyFailureIDs.subtract(novels.map(\.id))
         var hosts: [String] = []
         var byHost: [String: [LinkItem]] = [:]
@@ -3324,6 +3334,11 @@ final class NovelPrefetchCoordinator: ObservableObject {
         PageDiagnostic.record(
             "一括終了 種別=先取り 機会=\(mode == .batch ? "裏処理" : "画面")"
                 + " 対象=\(novels.count) 失敗=\(failures.count)")
+        diagnostic?.stage(
+            "先取り",
+            result: failures.isEmpty ? "成功" : "失敗",
+            reason: failures.isEmpty ? nil : "取得失敗",
+            counts: "対象=\(novels.count) 失敗=\(failures.count)")
         return failures
     }
 

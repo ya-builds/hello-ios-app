@@ -227,6 +227,9 @@ final class WeatherTaskStore: ObservableObject {
     @Published private(set) var state = WeatherTaskState()
     @Published private(set) var statusText: String?
     @Published private(set) var isChecking = false
+    /// Reason code for the latest check, for the background
+    /// diagnostic log. Codes only: no place names.
+    private(set) var lastCheckDiagnosticCode = "未実行"
     /// Screen or batch parameters for the fetch in flight.
     private var currentUpdateMode: UpdateMode = .screen
     @Published private(set) var locationPermissionNeeded = false
@@ -525,16 +528,31 @@ final class WeatherTaskStore: ObservableObject {
     /// feature on, changing the place, or tapping the settings
     /// button forces a check right away. A failed forecast creates
     /// nothing and is retried on the next open.
-    func check(boundary: DayBoundary, force: Bool = false,
-               askLocationPermission: Bool = false,
-               fromBackgroundShortcut: Bool = false,
-               createTask: (WeatherTaskKind, Date, String, String) -> Bool) async -> [String] {
-        guard state.enabled, !isChecking else { return [] }
+    func check(
+        boundary: DayBoundary, force: Bool = false,
+        askLocationPermission: Bool = false,
+        fromBackgroundShortcut: Bool = false,
+        diagnostic: BackgroundDiagnosticRun? = nil,
+        createTask: (WeatherTaskKind, Date, String, String) -> Bool
+    ) async -> [String] {
+        diagnostic?.stage("天気", result: "開始")
+        guard state.enabled, !isChecking else {
+            lastCheckDiagnosticCode = state.enabled
+                ? "実行中" : "機能オフ"
+            diagnostic?.skip(
+                stage: "天気", reason: lastCheckDiagnosticCode)
+            return []
+        }
         currentUpdateMode = fromBackgroundShortcut ? .batch : .screen
         let today = boundary.logicalDate(for: Date())
         let todayKey = Self.dayKey(today)
         if !force {
-            guard state.lastCheckedDayKey != todayKey else { return [] }
+            guard state.lastCheckedDayKey != todayKey else {
+                lastCheckDiagnosticCode = "確認済み"
+                diagnostic?.skip(
+                    stage: "天気", reason: lastCheckDiagnosticCode)
+                return []
+            }
             // Morning only when the app is opened: an umbrella task
             // first appearing in the evening would not help anyone.
             // The day-rollover Shortcut runs at the user's chosen
@@ -544,7 +562,12 @@ final class WeatherTaskStore: ObservableObject {
             // day checked.
             guard fromBackgroundShortcut
                     || Calendar.current.component(.hour, from: Date()) < 12
-            else { return [] }
+            else {
+                lastCheckDiagnosticCode = "午前でない"
+                diagnostic?.skip(
+                    stage: "天気", reason: lastCheckDiagnosticCode)
+                return []
+            }
         }
         isChecking = true
         defer { isChecking = false }
@@ -558,6 +581,9 @@ final class WeatherTaskStore: ObservableObject {
         var anyFailure = false
         guard !state.places.isEmpty else {
             statusText = "場所を登録してください"
+            lastCheckDiagnosticCode = "場所未登録"
+            diagnostic?.skip(
+                stage: "天気", reason: lastCheckDiagnosticCode)
             return []
         }
         statusText = nil
@@ -587,6 +613,10 @@ final class WeatherTaskStore: ObservableObject {
             // Nothing could be checked: do not mark the day done,
             // so the next open retries.
             if statusText == nil { statusText = "天気予報を取得できませんでした" }
+            lastCheckDiagnosticCode = "取得失敗"
+            diagnostic?.fail(
+                stage: "天気", reason: lastCheckDiagnosticCode,
+                counts: "場所=\(state.places.count) 作成=0")
             refreshPermissionFlag()
             return []
         }
@@ -623,6 +653,14 @@ final class WeatherTaskStore: ObservableObject {
         }.joined(separator: "／")
         state.lastSummary = summary
         statusText = summary
+        lastCheckDiagnosticCode = anyFailure
+            ? "一部取得失敗" : "成功"
+        diagnostic?.stage(
+            "天気",
+            result: anyFailure ? "失敗" : "成功",
+            reason: lastCheckDiagnosticCode,
+            counts: "場所=\(state.places.count)"
+                + " 確認=\(checked.count) 作成=\(messages.count)")
         refreshPermissionFlag()
         save()
         return messages

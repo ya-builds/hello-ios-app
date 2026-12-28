@@ -9,10 +9,40 @@ import WidgetKit
 /// widget are queued in the App Group and applied by ContentView on
 /// launch, foreground and state refresh, mirroring the Watch flow.
 enum PhoneWidgetSync {
-    static func publish(_ snapshot: PhoneWidgetSnapshot) {
-        if PhoneWidgetStore.saveSnapshot(snapshot) {
-            WidgetCenter.shared.reloadAllTimelines()
+    /// Returns whether the snapshot content changed (and a
+    /// timeline reload was requested). False also covers an
+    /// unavailable App Group, where nothing could be saved.
+    @discardableResult
+    static func publish(
+        _ snapshot: PhoneWidgetSnapshot,
+        diagnostic: BackgroundDiagnosticRun? = nil
+    ) -> Bool {
+        diagnostic?.stageStart("ウィジェット発行")
+        diagnostic?.stageStart("ウィジェット用データ保存")
+        let changed = PhoneWidgetStore.saveSnapshot(snapshot)
+        if PhoneWidgetStore.isAppGroupAvailable {
+            diagnostic?.stageEnd(
+                "ウィジェット用データ保存",
+                counts: "変化=\(changed ? 1 : 0)")
+        } else {
+            diagnostic?.fail(
+                stage: "ウィジェット用データ保存",
+                reason: "AppGroup不可")
         }
+        if changed {
+            diagnostic?.stageStart("WidgetKit再読み込み要求")
+            WidgetCenter.shared.reloadAllTimelines()
+            diagnostic?.stageEnd("WidgetKit再読み込み要求")
+        } else {
+            diagnostic?.skip(
+                stage: "WidgetKit再読み込み要求",
+                reason: PhoneWidgetStore.isAppGroupAvailable
+                    ? "変化なし" : "AppGroup不可")
+        }
+        diagnostic?.stageEnd(
+            "ウィジェット発行",
+            counts: "変化=\(changed ? 1 : 0)")
+        return changed
     }
 
     static func drainPendingActions() -> [PhoneWidgetAction] {

@@ -2555,13 +2555,18 @@ enum BrowserCookieSession {
             return try await URLSession.shared.data(for: request)
         }
 
+        let diagnostic = BackgroundDiagnosticRun.current
         let cookieStore = WKWebsiteDataStore.default().httpCookieStore
+        diagnostic?.stageStart("Cookie取得")
         let browserCookies: [HTTPCookie] =
             await withCheckedContinuation { continuation in
                 cookieStore.getAllCookies {
                     continuation.resume(returning: $0)
                 }
             }
+        diagnostic?.stageEnd(
+            "Cookie取得",
+            counts: "件数=\(browserCookies.count)")
 
         let configuration = URLSessionConfiguration.ephemeral
         configuration.httpShouldSetCookies = true
@@ -2582,18 +2587,28 @@ enum BrowserCookieSession {
             configuration: configuration,
             delegate: capture,
             delegateQueue: nil)
+        diagnostic?.stageStart("通信")
         do {
             let result = try await session.data(for: request)
+            diagnostic?.stageEnd("通信")
             session.finishTasksAndInvalidate()
+            diagnostic?.stageStart("Cookie書き戻し")
             await applyResponseCookies(
                 capture.cookies
                     + cookies(from: result.1),
                 to: cookieStore)
+            diagnostic?.stageEnd("Cookie書き戻し")
             return result
         } catch {
+            diagnostic?.fail(
+                stage: "通信",
+                reason: BackgroundDiagnostic
+                    .reasonCode(for: error))
             session.finishTasksAndInvalidate()
+            diagnostic?.stageStart("Cookie書き戻し")
             await applyResponseCookies(
                 capture.cookies, to: cookieStore)
+            diagnostic?.stageEnd("Cookie書き戻し")
             throw error
         }
     }
@@ -2731,10 +2746,21 @@ enum PageSaver {
         guard shouldSave(finalURL: pageURL, html: nil) else { return false }
         if let statusCode, statusCode >= 400 { return false }
         let token = token ?? PageArchiveStore.saveToken()
+        let diagnostic = BackgroundDiagnosticRun.current
+        diagnostic?.stageStart("Webアーカイブ作成")
         let data: Data? = await withCheckedContinuation { continuation in
             webView.createWebArchiveData { result in
                 continuation.resume(returning: try? result.get())
             }
+        }
+        if let data {
+            diagnostic?.stageEnd(
+                "Webアーカイブ作成",
+                counts: "バイト=\(data.count)")
+        } else {
+            diagnostic?.fail(
+                stage: "Webアーカイブ作成",
+                reason: "作成失敗")
         }
         guard let data, webView.url == pageURL, acceptResult() else {
             PageDiagnostic.record(
@@ -2825,6 +2851,10 @@ private final class PageLoader: NSObject, WKNavigationDelegate {
     private var networkToken: NetworkActivityToken?
     private var save = true
     private var acceptResult: () -> Bool = { true }
+    /// Captured at creation: a background run in flight
+    /// records this load's inner waits; a screen load
+    /// captures nil and records nothing.
+    private let diagnostic = BackgroundDiagnosticRun.current
 
     init(itemID: UUID, registeredURL: URL?,
          origin: PageArchiveStore.SaveOrigin) {
@@ -2857,6 +2887,7 @@ private final class PageLoader: NSObject, WKNavigationDelegate {
         var request = URLRequest(url: url, timeoutInterval: timeout)
         request.cachePolicy = .reloadIgnoringLocalCacheData
         networkToken = NetworkActivityToken()
+        diagnostic?.stageStart("画面外ページ読み込み")
         return await withCheckedContinuation { continuation in
             self.continuation = continuation
             webView.load(request)
@@ -2870,6 +2901,13 @@ private final class PageLoader: NSObject, WKNavigationDelegate {
     private func finish(_ page: PageSaver.LoadedPage?) {
         guard !finished else { return }
         finished = true
+        if page != nil {
+            diagnostic?.stageEnd("画面外ページ読み込み")
+        } else {
+            diagnostic?.fail(
+                stage: "画面外ページ読み込み",
+                reason: "失敗または時間切れ")
+        }
         networkToken?.invalidate()
         networkToken = nil
         webView?.stopLoading()
@@ -2906,11 +2944,13 @@ private final class PageLoader: NSObject, WKNavigationDelegate {
             return
         }
         let status = statusCode
+        diagnostic?.stageStart("JavaScript評価")
         webView.evaluateJavaScript(
             "document.documentElement ? document.documentElement.outerHTML : ''"
         ) { [weak self] result, _ in
             Task { @MainActor [weak self] in
                 guard let self, !self.finished else { return }
+                self.diagnostic?.stageEnd("JavaScript評価")
                 let html = result as? String ?? ""
                 guard PageSaver.shouldSave(finalURL: finalURL, html: html),
                       self.acceptResult() else {
@@ -2920,17 +2960,23 @@ private final class PageLoader: NSObject, WKNavigationDelegate {
                 var saveSucceeded = true
                 var savedState: PageArchiveStore.SavedPageState?
                 if self.save {
-                    saveSucceeded = await PageSaver.save(
+                    saveSucceeded = await BackgroundDiagnosticRun
+                        .$current.withValue(self.diagnostic) {
+                            await PageSaver.save(
                         webView: webView, itemID: self.itemID,
                         registeredURL: self.registeredURL,
                         pageURL: finalURL, statusCode: status,
                         etag: self.etag,
                         lastModified: self.lastModified,
                         token: self.saveToken, origin: self.origin,
-                        acceptResult: { [weak self] in
-                            guard let self, !self.finished else { return false }
-                            return self.acceptResult()
-                        })
+                                acceptResult: { [weak self] in
+                                    guard let self,
+                                          !self.finished else {
+                                        return false
+                                    }
+                                    return self.acceptResult()
+                                })
+                        }
                 }
                 if self.save, saveSucceeded {
                     savedState = PageArchiveStore.savedPageState(

@@ -95,11 +95,14 @@ enum BackgroundSiteChecker {
 
     static func run(tag: String?, minAgeHours: Int,
                     order: BackgroundSiteCheckOrder) async {
+        let diagnostic = BackgroundDiagnosticRun(
+            entrance: "サイト全更新")
         SiteCheckMarkStore.pruneStale()
         // Shared sites join the list here too, not only when the
         // app opens.
         let importedShared = await MainActor.run {
-            ShareSiteImporter.importInboxInBackground(linkStore: LinkStore())
+            ShareSiteImporter.importInboxInBackground(
+                linkStore: LinkStore(), diagnostic: diagnostic)
         }
         if importedShared {
             NotificationCenter.default.post(
@@ -189,9 +192,21 @@ enum BackgroundSiteChecker {
             $0.timing == .wifiOnly
         }
         let isWiFi = needsWiFiJudgement ? await currentIsWiFi() : false
+        var wifiSkippedCount = 0
         if needsWiFiJudgement, !isWiFi {
+            let beforeCount = targets.count
             targets.removeAll { effectiveTiming($0) == .wifiOnly }
+            wifiSkippedCount = beforeCount - targets.count
+            if wifiSkippedCount > 0 {
+                diagnostic.skip(
+                    stage: "Wi-Fi判定", reason: "Wi-Fiでない",
+                    counts: "見送り=\(wifiSkippedCount)")
+            }
         }
+        diagnostic.stage(
+            "対象選定",
+            result: targets.isEmpty ? "対象0" : "成功",
+            counts: "対象=\(targets.count) Wi-Fi見送り=\(wifiSkippedCount)")
 
         let deadline = now.addingTimeInterval(
             TimeInterval(parameters.overallSeconds))
@@ -202,27 +217,55 @@ enum BackgroundSiteChecker {
                 "一括終了 種別=裏全更新 機会=裏処理 対象=0")
             // No site to check, but queued saved pages due
             // at this update opportunity are still fetched.
-            await SavedPagePendingProcessor.process(
-                opportunity: .background(isWiFi: isWiFi),
-                mode: .batch, deadline: deadline, tag: tag)
+            await BackgroundDiagnosticRun.$current
+                .withValue(diagnostic) {
+                    await SavedPagePendingProcessor.process(
+                        opportunity: .background(isWiFi: isWiFi),
+                        mode: .batch, deadline: deadline, tag: tag,
+                        diagnostic: diagnostic)
+                }
+            diagnostic.finish(
+                counts: "対象=0 Wi-Fi見送り=\(wifiSkippedCount)")
             return
         }
         var index = 0
-        await withTaskGroup(of: Void.self) { group in
+        var checkedCount = 0
+        var checkFailedCount = 0
+        diagnostic.stage(
+            "サイト確認", result: "開始",
+            counts: "対象=\(targets.count)")
+        await withTaskGroup(of: Bool?.self) { group in
             func startNext() {
                 guard index < targets.count, Date() < deadline else { return }
                 let item = targets[index]
                 index += 1
                 group.addTask {
-                    await checkOne(item, deadline: deadline)
+                    await BackgroundDiagnosticRun.$current
+                        .withValue(diagnostic) {
+                            await checkOne(
+                                item, deadline: deadline)
+                        }
                 }
             }
             for _ in 0..<min(max(1, parameters.parallelCount),
                              targets.count) { startNext() }
-            while await group.next() != nil {
+            while let outcome = await group.next() {
+                if outcome == true {
+                    checkedCount += 1
+                } else {
+                    checkFailedCount += 1
+                }
                 startNext()
             }
         }
+        diagnostic.stage(
+            "サイト確認",
+            result: checkFailedCount > 0 ? "失敗" : "成功",
+            reason: checkFailedCount > 0
+                ? "通信失敗または時間切れ" : nil,
+            counts: "対象=\(targets.count) 開始=\(index)"
+                + " 成功=\(checkedCount) 失敗=\(checkFailedCount)"
+                + " 未開始=\(targets.count - index)")
         // Prefetch only after every update check has settled, in
         // registered (list) order, within the same time budget.
         let targetIDs = Set(targets.map(\.id))
@@ -235,8 +278,17 @@ enum BackgroundSiteChecker {
             }
         }
         if !prefetchItems.isEmpty, Date() < deadline {
-            await NovelPrefetchCoordinator.shared.run(
-                items: prefetchItems, mode: .batch, deadline: deadline)
+            await BackgroundDiagnosticRun.$current
+                .withValue(diagnostic) {
+                    await NovelPrefetchCoordinator.shared.run(
+                        items: prefetchItems, mode: .batch,
+                        deadline: deadline,
+                        diagnostic: diagnostic)
+                }
+        } else if !prefetchItems.isEmpty {
+            diagnostic.skip(
+                stage: "先取り", reason: "時間切れ",
+                counts: "対象=\(prefetchItems.count)")
         }
         // Queued saved pages due at this update opportunity
         // (常時, and Wi-Fi時のみ on Wi-Fi), within the same
@@ -244,12 +296,22 @@ enum BackgroundSiteChecker {
         // update and キャッシュ利用 entries for the site
         // to be opened, as on screen.
         if Date() < deadline {
-            await SavedPagePendingProcessor.process(
-                opportunity: .background(isWiFi: isWiFi),
-                mode: .batch, deadline: deadline, tag: tag)
+            await BackgroundDiagnosticRun.$current
+                .withValue(diagnostic) {
+                    await SavedPagePendingProcessor.process(
+                        opportunity: .background(isWiFi: isWiFi),
+                        mode: .batch, deadline: deadline, tag: tag,
+                        diagnostic: diagnostic)
+                }
+        } else {
+            diagnostic.skip(stage: "保存待ち", reason: "時間切れ")
         }
         PageDiagnostic.record(
             "一括終了 種別=裏全更新 機会=裏処理 対象=\(targets.count)"
+                + " 先取り対象=\(prefetchItems.count)")
+        diagnostic.finish(
+            counts: "対象=\(targets.count) 成功=\(checkedCount)"
+                + " 失敗=\(checkFailedCount)"
                 + " 先取り対象=\(prefetchItems.count)")
         NotificationCenter.default.post(
             name: Notification.Name("pocketLink.notificationsChanged"),
@@ -257,12 +319,14 @@ enum BackgroundSiteChecker {
         )
     }
 
-    private static func checkOne(_ item: LinkItem, deadline: Date) async {
-        guard SiteCheckMarkStore.claim(item.id) else { return }
+    private static func checkOne(
+        _ item: LinkItem, deadline: Date
+    ) async -> Bool? {
+        guard SiteCheckMarkStore.claim(item.id) else { return nil }
         defer { SiteCheckMarkStore.release(item.id) }
-        guard let url = item.url else { return }
+        guard let url = item.url else { return nil }
         let remaining = deadline.timeIntervalSinceNow
-        guard remaining > 1 else { return }
+        guard remaining > 1 else { return nil }
         let cap = min(perSiteTimeout, remaining)
 
         let outcome: Bool? = await withTaskGroup(of: Bool?.self) { group in
@@ -282,6 +346,7 @@ enum BackgroundSiteChecker {
         if outcome == nil {
             recordFailure(item.id)
         }
+        return outcome
     }
 
     /// Returns true when the site answered (broken or not), nil on
@@ -592,9 +657,14 @@ enum PendingActionApplier {
     /// Returns true when anything was applied.
     @discardableResult
     static func applyInBackground(
-        linkStore: LinkStore, taskStore: TaskStore
+        linkStore: LinkStore, taskStore: TaskStore,
+        diagnostic: BackgroundDiagnosticRun? = nil
     ) -> Bool {
-        guard !AppLockStore.currentConfig().enabled else { return false }
+        guard !AppLockStore.currentConfig().enabled else {
+            diagnostic?.skip(
+                stage: "操作反映", reason: "FaceIDロック")
+            return false
+        }
         var applied = false
         applied = applyWatchActions(
             WatchSyncManager.shared.drainPendingActions(),
@@ -606,6 +676,10 @@ enum PendingActionApplier {
             mode: .background,
             hooks: backgroundPointHooks(taskStore: taskStore))
             || applied
+        diagnostic?.stage(
+            "操作反映",
+            result: applied ? "成功" : "対象0",
+            counts: "反映=\(applied ? 1 : 0)")
         return applied
     }
 
@@ -960,7 +1034,11 @@ enum BackgroundDayRecordSaver {
 /// itself stays silent when no Watch app is installed.
 @MainActor
 enum BackgroundWatchPublisher {
-    static func publish(linkStore: LinkStore, taskStore: TaskStore) {
+    static func publish(
+        linkStore: LinkStore, taskStore: TaskStore,
+        diagnostic: BackgroundDiagnosticRun? = nil
+    ) {
+        diagnostic?.stageStart("Watch用データ作成")
         let defaults = UserDefaults.standard
         let todayOnly = AppSettings.string(
             .watchScope, defaults: defaults) == "today"
@@ -1011,6 +1089,10 @@ enum BackgroundWatchPublisher {
             }
             note.photoData = resized.jpegData(compressionQuality: 0.7)
         }
+        diagnostic?.stageEnd(
+            "Watch用データ作成",
+            counts: "件数=\(entries.count)")
+        diagnostic?.stageStart("Watch送信")
         WatchSyncManager.shared.activate()
         WatchSyncManager.shared.publish(WatchSnapshot(
             generatedAt: Date(),
@@ -1024,6 +1106,7 @@ enum BackgroundWatchPublisher {
             dayBoundaryMinutes: taskStore.dayBoundaryMinutes,
             dailyNote: note,
             hideTitles: AppLockStore.currentConfig().hidesWatchTitles))
+        diagnostic?.stageEnd("Watch送信")
     }
 }
 
@@ -1097,14 +1180,20 @@ enum WeatherTaskCreator {
 @MainActor
 enum ShareSiteImporter {
     @discardableResult
-    static func importInbox(linkStore: LinkStore,
-                            confirmation: Bool,
-                            lockEnabled: Bool) -> Bool {
+    static func importInbox(
+        linkStore: LinkStore,
+        confirmation: Bool,
+        lockEnabled: Bool,
+        diagnostic: BackgroundDiagnosticRun? = nil
+    ) -> Bool {
         let entries = ShareSiteStore.loadInbox()
         guard !entries.isEmpty else {
             publishCatalog(linkStore: linkStore,
                            confirmation: confirmation,
                            lockEnabled: lockEnabled)
+            diagnostic?.stage(
+                "共有取り込み", result: "対象0",
+                counts: "取り込み=0")
             return false
         }
         var known = Set(linkStore.items.map {
@@ -1130,6 +1219,10 @@ enum ShareSiteImporter {
         publishCatalog(linkStore: linkStore,
                        confirmation: confirmation,
                        lockEnabled: lockEnabled)
+        diagnostic?.stage(
+            "共有取り込み",
+            result: imported ? "成功" : "対象0",
+            counts: "取り込み=\(imported ? 1 : 0)")
         return imported
     }
 
@@ -1147,13 +1240,21 @@ enum ShareSiteImporter {
 
     /// Background entry: settings come from stored values.
     @discardableResult
-    static func importInboxInBackground(linkStore: LinkStore) -> Bool {
+    static func importInboxInBackground(
+        linkStore: LinkStore,
+        diagnostic: BackgroundDiagnosticRun? = nil
+    ) -> Bool {
         let lock = AppLockStore.currentConfig()
-        guard !lock.enabled else { return false }
+        guard !lock.enabled else {
+            diagnostic?.skip(
+                stage: "共有取り込み", reason: "FaceIDロック")
+            return false
+        }
         let confirmation = AppSettings.bool(.shareSiteConfirmation)
         return importInbox(linkStore: linkStore,
                            confirmation: confirmation,
-                           lockEnabled: lock.enabled)
+                           lockEnabled: lock.enabled,
+                           diagnostic: diagnostic)
     }
 }
 
@@ -1169,9 +1270,21 @@ enum ShareSiteImporter {
 /// screen update, day rollover, and after automatic cleanup.
 @MainActor
 enum BackgroundNotificationUpdater {
-    static func rebuild(linkStore: LinkStore,
-                        taskStore: TaskStore) async {
-        guard !StartupGuard.blocksDerivedRebuild else { return }
+    /// Returns false when stored data cannot be read and the
+    /// rebuild was skipped, so callers can record the skip.
+    @discardableResult
+    static func rebuild(
+        linkStore: LinkStore,
+        taskStore: TaskStore,
+        diagnostic: BackgroundDiagnosticRun? = nil
+    ) async -> Bool {
+        diagnostic?.stageStart("通知再予約")
+        guard !StartupGuard.blocksDerivedRebuild else {
+            diagnostic?.skip(
+                stage: "通知再予約",
+                reason: "保存データを読めない")
+            return false
+        }
         let notificationStore = RemainingNotificationStore()
         let reminderStore = ReminderStore()
         let context = RemainingNotificationContext(
@@ -1190,15 +1303,23 @@ enum BackgroundNotificationUpdater {
                 categories: linkStore.categories),
             dayBoundaryMinutes: taskStore.dayBoundaryMinutes
         )
-        await NotificationRebuilder.rebuild(
+        let rebuilt = await NotificationRebuilder.rebuild(
             notificationStore: notificationStore,
             reminderStore: reminderStore,
             context: context,
-            requestPermission: false)
+            requestPermission: false,
+            diagnostic: diagnostic)
         NotificationCenter.default.post(
             name: Notification.Name("pocketLink.notificationsChanged"),
             object: nil
         )
+        if rebuilt {
+            diagnostic?.stageEnd("通知再予約")
+        } else {
+            diagnostic?.skip(
+                stage: "通知再予約", reason: "中断")
+        }
+        return rebuilt
     }
 }
 
@@ -1217,22 +1338,35 @@ enum BackgroundHomeUpdater {
     /// refresh from the live stores, so this stays out of the way.
     static func runIfAppNotActive() async {
         guard UIApplication.shared.applicationState != .active else { return }
-        await run()
+        await run(caller: .backgroundEntrance)
     }
 
-    static func run() async {
-        guard !StartupGuard.blocksDerivedRebuild else { return }
+    static func run(
+        caller: BackgroundDiagnosticCaller = .backgroundEntrance
+    ) async {
+        let diagnostic = BackgroundDiagnosticRun(
+            entrance: "ホーム画面更新", caller: caller)
+        guard !StartupGuard.blocksDerivedRebuild else {
+            diagnostic.skip(
+                stage: "判定", reason: "保存データを読めない")
+            return
+        }
+        diagnostic.stage("判定")
         let linkStore = LinkStore()
         let taskStore = TaskStore(generateOnInit: false)
-        ShareSiteImporter.importInboxInBackground(linkStore: linkStore)
+        ShareSiteImporter.importInboxInBackground(
+            linkStore: linkStore, diagnostic: diagnostic)
         // Reflect widget / Watch taps first, then generate today's
         // occurrences, so everything below shows the latest state.
-        PendingActionApplier.applyInBackground(linkStore: linkStore,
-                                       taskStore: taskStore)
+        PendingActionApplier.applyInBackground(
+            linkStore: linkStore, taskStore: taskStore,
+            diagnostic: diagnostic)
         taskStore.generateOccurrencesEndingPomodoroIfNeeded()
+        diagnostic.stage("繰り返し生成")
         let defaults = UserDefaults.standard
 
         // Badge
+        diagnostic.stageStart("バッジ件数計算")
         let badgeCountMode = AppSettings.string(
             .badgeCountMode, defaults: defaults)
         let todayTags = BackgroundBadgeTargets.tags(
@@ -1252,8 +1386,26 @@ todayTags.includes(tags: item.tagNames)
             $0.isRemainingToday
                 && todayTags.includes(tag: $0.effective.tag)
         }.count
-        try? await UNUserNotificationCenter.current()
-            .setBadgeCount(siteCount + taskCount)
+        diagnostic.stageEnd(
+            "バッジ件数計算",
+            counts: "サイト=\(siteCount) タスク=\(taskCount)"
+                + " 件数=\(siteCount + taskCount)")
+        diagnostic.stageStart(
+            "バッジ設定",
+            counts: "件数=\(siteCount + taskCount)")
+        do {
+            try await UNUserNotificationCenter.current()
+                .setBadgeCount(siteCount + taskCount)
+            diagnostic.stageEnd(
+                "バッジ設定",
+                counts: "件数=\(siteCount + taskCount)")
+        } catch {
+            diagnostic.fail(
+                stage: "バッジ設定",
+                reason: BackgroundDiagnostic.reasonCode(for: error),
+                counts: "件数=\(siteCount + taskCount)")
+        }
+        diagnostic.stageStart("バッジ記録")
         SurfaceActionReconciler.recordBadge(
             count: siteCount + taskCount,
             entryIDs: badgeCountMode == "none" ? []
@@ -1270,13 +1422,19 @@ todayTags.includes(tags: item.tagNames)
                         && todayTags.includes(tag: $0.effective.tag)
                 }.map { "task-\($0.id.uuidString)" }
         )
+        diagnostic.stageEnd("バッジ記録")
 
         // Widget snapshot
-        publishWidgetSnapshot(linkStore: linkStore, taskStore: taskStore)
+        publishWidgetSnapshot(
+            linkStore: linkStore, taskStore: taskStore,
+            diagnostic: diagnostic)
 
         // Watch snapshot (silent when no Watch app is installed)
-        BackgroundWatchPublisher.publish(linkStore: linkStore,
-                                         taskStore: taskStore)
+        diagnostic.stageStart("Watch発行")
+        BackgroundWatchPublisher.publish(
+            linkStore: linkStore, taskStore: taskStore,
+            diagnostic: diagnostic)
+        diagnostic.stageEnd("Watch発行")
 
         // Live Activities. The Pomodoro reconciliation goes
         // through the one coordinator (current phase saved,
@@ -1286,18 +1444,29 @@ todayTags.includes(tags: item.tagNames)
         // carries the current Pomodoro state, so the
         // coordinator does not publish it again.
         RemainingNotificationSettings.migrateMasterEnabledIfNeeded()
+        diagnostic.stageStart("LiveActivity同期")
+        diagnostic.stageStart("LiveActivityポモドーロ同期")
         await PomodoroSyncCoordinator.reconcileAndWait(
             source: "背景ホーム画面更新", forceSync: true,
             publishWatch: false)
+        diagnostic.stageEnd("LiveActivityポモドーロ同期")
+        diagnostic.stageStart("LiveActivity開始中同期")
         await StartedEntryLiveActivityActionHandler.syncCurrentStoredAndWait()
+        diagnostic.stageEnd("LiveActivity開始中同期")
+        diagnostic.stageEnd("LiveActivity同期")
 
         // Notifications
         await BackgroundNotificationUpdater.rebuild(
-            linkStore: linkStore, taskStore: taskStore)
+            linkStore: linkStore, taskStore: taskStore,
+            diagnostic: diagnostic)
+        diagnostic.finish()
     }
 
-    private static func publishWidgetSnapshot(linkStore: LinkStore,
-                                              taskStore: TaskStore) {
+    private static func publishWidgetSnapshot(
+        linkStore: LinkStore, taskStore: TaskStore,
+        diagnostic: BackgroundDiagnosticRun? = nil
+    ) -> Bool {
+        diagnostic?.stageStart("ウィジェット用データ作成")
         let widgetPhoto = StoredJSON.loadStringEncoded(SurfacePhotoSettings.self, raw: AppSettings.string(.widgetPhotoSettings))?.normalized ?? SurfacePhotoSettings()
         let liveActivityPhoto = StoredJSON.loadStringEncoded(SurfacePhotoSettings.self, raw: AppSettings.string(.liveActivityPhotoSettings))?.normalized ?? SurfacePhotoSettings()
         SurfacePhotoLocalStore.syncToAppGroup(
@@ -1572,7 +1741,11 @@ todayTags.includes(tags: item.tagNames)
                 .effectiveWidgetDisplay.rawValue
         )
         snapshot.scarfColor = AppSettings.string(.bearScarfColor)
-        PhoneWidgetSync.publish(snapshot)
+        diagnostic?.stageEnd(
+            "ウィジェット用データ作成",
+            counts: "日数=\(snapshot.days.count)")
+        return PhoneWidgetSync.publish(
+            snapshot, diagnostic: diagnostic)
     }
 }
 
@@ -1586,6 +1759,10 @@ todayTags.includes(tags: item.tagNames)
 @MainActor
 final class BackupSettingsStore: ObservableObject {
     static let shared = BackupSettingsStore()
+
+    /// Generation counts offered for both the main backup
+    /// and the sync copy, so the two pickers cannot drift.
+    static let generationChoices = [1, 3, 5, 7, 14, 30, 60, 90]
 
     @Published private(set) var folderName: String?
     @Published var generations: Int {
@@ -2088,15 +2265,33 @@ final class BackupSettingsStore: ObservableObject {
     /// only the backup JSON and its catalogue inside.
     func run(
         respectWeekday: Bool,
-        forceIncludeSavedPages: Bool = false
+        forceIncludeSavedPages: Bool = false,
+        caller: BackgroundDiagnosticCaller = .screen
     ) async {
-        guard !isRunning else { return }
+        // The same backup process serves the screen button
+        // and the background entrance; only the background
+        // entrance records into the background log.
+        let diagnostic = BackgroundDiagnosticRun(
+            entrance: "バックアップ", caller: caller)
+        guard !isRunning else {
+            diagnostic.skip(stage: "判定", reason: "実行中")
+            return
+        }
         if respectWeekday {
-            guard isConfigured else { return }
+            guard isConfigured else {
+                diagnostic.skip(
+                    stage: "判定", reason: "保存先未設定")
+                return
+            }
             let today = Calendar.current.component(.weekday, from: Date())
-            guard weekdays.contains(today) else { return }
+            guard weekdays.contains(today) else {
+                diagnostic.skip(
+                    stage: "判定", reason: "対象曜日でない")
+                return
+            }
         }
         guard isConfigured else {
+            diagnostic.skip(stage: "判定", reason: "保存先未設定")
             recordError("保存先フォルダが未設定です。")
             return
         }
@@ -2104,12 +2299,15 @@ final class BackupSettingsStore: ObservableObject {
             // Never create a near-empty backup generation
             // (and prune an older good one) while centre
             // data cannot be read.
+            diagnostic.skip(
+                stage: "判定", reason: "保存データを読めない")
             if !respectWeekday {
                 recordError(
                     "保存データを読めていないため、バックアップを止めました。")
             }
             return
         }
+        diagnostic.stage("判定")
         isRunning = true
         defer { isRunning = false }
         let runDate = Date()
@@ -2124,6 +2322,9 @@ final class BackupSettingsStore: ObservableObject {
             // its site's registered URL for the restore
             // mapping.
             let linkData = CoreDatabase.loadLinkData()
+            diagnostic.stage(
+                "ZIP作成", result: "開始",
+                counts: "保存ページ含む=\(includeSavedPages ? 1 : 0)")
             let zipURL = try await CombinedBackupBuilder
                 .makeBackupZipFile(
                     includeSavedPages: includeSavedPages,
@@ -2134,6 +2335,8 @@ final class BackupSettingsStore: ObservableObject {
                                 + linkData
                                     .deletionPendingItems))
             defer { try? FileManager.default.removeItem(at: zipURL) }
+            diagnostic.stage("ZIP作成")
+            diagnostic.stage("書き込みと世代整理", result: "開始")
             try writeAndPrune(
                 zipURL: zipURL,
                 includeSavedPages: includeSavedPages,
@@ -2149,7 +2352,13 @@ final class BackupSettingsStore: ObservableObject {
                 lastSuccessAt!.timeIntervalSince1970,
                 forKey: "pocketLink.autoBackup.lastSuccessAt")
             UserDefaults.standard.removeObject(forKey: "pocketLink.autoBackup.lastError")
+            diagnostic.stage(
+                "書き込みと世代整理",
+                counts: "世代数=\(generations)")
         } catch {
+            diagnostic.fail(
+                stage: "ZIP作成/書き込み",
+                reason: BackgroundDiagnostic.reasonCode(for: error))
             recordError(error.localizedDescription)
             return
         }
@@ -2157,16 +2366,19 @@ final class BackupSettingsStore: ObservableObject {
         // so the old schedule does not fire before the app is
         // opened again. Only that one notification is rebuilt.
         await ReminderStore().rescheduleBackupReminder()
+        diagnostic.stage("リマインダー再予約")
         // Sync copy runs only after the main backup succeeded.
         // Its failure never turns the backup itself into a failure.
-        await runSyncCopyIfNeeded()
+        await runSyncCopyIfNeeded(diagnostic: diagnostic)
         // Automatic orphan cleanup also runs only after the
         // backup succeeded (manual and Shortcut alike, since
         // both come through here) and only when the setting is
         // on. It handles its own failures, so it can never turn
         // the backup itself into a failure.
         if cleanupAfterBackup {
+            diagnostic.stage("自動お掃除", result: "開始")
             OrphanCleanup.runAutomaticAfterBackupIfAllowed()
+            diagnostic.stage("自動お掃除")
             // Cleanup targets may have disappeared, so reminder
             // conditions are judged again. In the foreground
             // ContentView refreshes from its live stores;
@@ -2179,17 +2391,29 @@ final class BackupSettingsStore: ObservableObject {
             } else {
                 await BackgroundNotificationUpdater.rebuild(
                     linkStore: LinkStore(),
-                    taskStore: TaskStore(generateOnInit: false))
+                    taskStore: TaskStore(generateOnInit: false),
+                    diagnostic: diagnostic)
             }
         }
+        diagnostic.finish(
+            counts: "保存ページ含む=\(includeSavedPages ? 1 : 0)")
     }
 
-    private func runSyncCopyIfNeeded() async {
-        guard isSyncConfigured else { return }
-        if syncWifiOnly, await !BackgroundSiteChecker.currentIsWiFi() {
-            // Skipped this time; the next backup on Wi-Fi catches up.
+    private func runSyncCopyIfNeeded(
+        diagnostic: BackgroundDiagnosticRun
+    ) async {
+        guard isSyncConfigured else {
+            diagnostic.skip(
+                stage: "同期コピー", reason: "同期先未設定")
             return
         }
+        if syncWifiOnly, await !BackgroundSiteChecker.currentIsWiFi() {
+            // Skipped this time; the next backup on Wi-Fi catches up.
+            diagnostic.skip(
+                stage: "同期コピー", reason: "Wi-Fiでない")
+            return
+        }
+        diagnostic.stage("同期コピー", result: "開始")
         do {
             try syncCopy()
             lastSyncAt = Date()
@@ -2199,7 +2423,13 @@ final class BackupSettingsStore: ObservableObject {
                 forKey: "pocketLink.autoBackup.lastSyncAt")
             UserDefaults.standard.removeObject(
                 forKey: "pocketLink.autoBackup.lastSyncError")
+            diagnostic.stage(
+                "同期コピー",
+                counts: "世代数=\(effectiveSyncGenerations)")
         } catch {
+            diagnostic.fail(
+                stage: "同期コピー",
+                reason: BackgroundDiagnostic.reasonCode(for: error))
             recordSyncError(error.localizedDescription)
         }
     }
@@ -2815,7 +3045,9 @@ enum CombinedBackupBuilder {
             pointsRecordRetentionDays: AppSettings.int(.pointsRecordRetentionDays),
             backupSavedPagesFrequency: BackupSettingsStore.shared.savedPagesFrequency,
             backupSavedPagesEveryCount: BackupSettingsStore.shared.savedPagesEveryCount,
-            deletedTags: deletedTags
+            deletedTags: deletedTags,
+            backgroundDiagnosticEnabled:
+                AppSettings.bool(.backgroundDiagnosticEnabled)
         )
 
         // Today's record and past expired counts are recomputed
@@ -3087,7 +3319,10 @@ struct BackupSettingsSection: View {
                 }
             }
             Picker("世代数", selection: $store.generations) {
-                ForEach([1, 3, 5, 7, 14, 30], id: \.self) { count in
+                ForEach(
+                    BackupSettingsStore.generationChoices,
+                    id: \.self
+                ) { count in
                     Text("\(count)世代").tag(count)
                 }
             }
@@ -3201,7 +3436,10 @@ struct BackupSettingsSection: View {
                 }
                 Picker("同期コピーの世代数", selection: $store.syncGenerations) {
                     Text("本体と同じ").tag(0)
-                    ForEach([1, 3, 5, 7, 14, 30], id: \.self) { count in
+                    ForEach(
+                        BackupSettingsStore.generationChoices,
+                        id: \.self
+                    ) { count in
                         Text("\(count)世代").tag(count)
                     }
                 }
@@ -3343,35 +3581,57 @@ struct BackgroundShortcutGuideSection: View {
 @MainActor
 enum BackgroundDayRollover {
     static func run() async {
+        let diagnostic = BackgroundDiagnosticRun(
+            entrance: "日替わり処理")
+        if StartupGuard.blocksDerivedRebuild {
+            // Day rollover has no entrance guard of its own
+            // (existing behaviour); record the state so a
+            // later reader can tell data may have been empty.
+            diagnostic.stage(
+                "判定", result: "見送り",
+                reason: "保存データを読めない状態で継続")
+        } else {
+            diagnostic.stage("判定")
+        }
         let linkStore = LinkStore()
         let taskStore = TaskStore(generateOnInit: false)
         // 1. Reflect widget / Watch taps first, so a task done
         //    there is not treated as expired below. With Face ID
         //    lock on this stays queued until unlock, as in the
         //    foreground.
-        ShareSiteImporter.importInboxInBackground(linkStore: linkStore)
-        PendingActionApplier.applyInBackground(linkStore: linkStore,
-                                       taskStore: taskStore)
+        ShareSiteImporter.importInboxInBackground(
+            linkStore: linkStore, diagnostic: diagnostic)
+        PendingActionApplier.applyInBackground(
+            linkStore: linkStore, taskStore: taskStore,
+            diagnostic: diagnostic)
         // 2. Expire overdue tasks; a started one that expired
         //    stops the Pomodoro timer right away.
-        if taskStore.expireOverdueTasks() {
+        let expiredStarted = taskStore.expireOverdueTasks()
+        if expiredStarted {
             PomodoroStore.perform(action: "end")
         }
+        diagnostic.stage(
+            "期限切れ終了",
+            counts: "開始中終了=\(expiredStarted ? 1 : 0)")
         // 3. Finalise yesterday's record before today's tasks are
         //    created.
         BackgroundDayRecordSaver.saveYesterday(linkStore: linkStore,
                                                taskStore: taskStore)
+        diagnostic.stage("昨日の記録")
         // Settled point records past the retention setting.
         RewardPointsStore().pruneSettledAwards()
+        diagnostic.stage("ポイント整理")
         // 4. Create today's recurring tasks.
         taskStore.generateOccurrencesEndingPomodoroIfNeeded()
+        diagnostic.stage("繰り返し生成")
         // 5. Weather task check (once per day). A failed location
         //    or forecast fetch does not mark the day checked, so
         //    opening the app retries it.
         let weather = WeatherTaskStore()
-        _ = await weather.check(
+        await weather.check(
             boundary: DayBoundary(minutes: taskStore.dayBoundaryMinutes),
-            fromBackgroundShortcut: true
+            fromBackgroundShortcut: true,
+            diagnostic: diagnostic
         ) { kind, logicalDay, memo, title in
             WeatherTaskCreator.create(
                 kind: kind, logicalDay: logicalDay, memo: memo,
@@ -3386,9 +3646,12 @@ enum BackgroundDayRollover {
             .clearYesterdayDeliveredNotifications(
                 boundary: DayBoundary(
                     minutes: taskStore.dayBoundaryMinutes))
+        diagnostic.stage("配信済み通知削除")
         // 7. Rebuild notification reservations for the new day,
         // judging reminder conditions on the state just made.
         await BackgroundNotificationUpdater.rebuild(
-            linkStore: linkStore, taskStore: taskStore)
+            linkStore: linkStore, taskStore: taskStore,
+            diagnostic: diagnostic)
+        diagnostic.finish()
     }
 }

@@ -829,18 +829,26 @@ enum SavedPagePendingProcessor {
         opportunity: Opportunity,
         mode: UpdateMode = .screen,
         deadline: Date? = nil,
-        tag: String? = nil
+        tag: String? = nil,
+        diagnostic: BackgroundDiagnosticRun? = nil
     ) async {
         // One pass at a time; opportunities that arrive
         // during a pass are covered by the next trigger
         // (foreground, connectivity, open, manual update).
-        guard !isProcessing else { return }
+        guard !isProcessing else {
+            diagnostic?.skip(stage: "保存待ち", reason: "実行中")
+            return
+        }
         isProcessing = true
         defer { isProcessing = false }
         SavedPagePendingStore.pruneDeletedSites()
         let entries = SavedPagePendingStore.all()
             .sorted { $0.createdAt < $1.createdAt }
-        guard !entries.isEmpty else { return }
+        guard !entries.isEmpty else {
+            diagnostic?.stage(
+                "保存待ち", result: "対象0", counts: "対象=0")
+            return
+        }
         let opportunityLabel: String
         switch opportunity {
         case .connectivity: opportunityLabel = "接続復帰"
@@ -855,11 +863,22 @@ enum SavedPagePendingProcessor {
         PageDiagnostic.record(
             "一括開始 種別=保存待ち 機会=\(opportunityLabel)"
                 + " 対象=\(entries.count)")
+        diagnostic?.stage(
+            "保存待ち", result: "開始",
+            counts: "対象=\(entries.count)")
         defer {
             PageDiagnostic.record(
                 "一括終了 種別=保存待ち 機会=\(opportunityLabel)"
                     + " 対象=\(entries.count) 実行=\(attempted)"
                     + " 成功=\(succeededCount) 失敗=\(failedCount)"
+                    + " 見送り=\(skippedCount)")
+            diagnostic?.stage(
+                "保存待ち",
+                result: failedCount > 0 ? "失敗" : "成功",
+                reason: failedCount > 0 ? "取得失敗" : nil,
+                counts: "対象=\(entries.count) 実行=\(attempted)"
+                    + " 成功=\(succeededCount)"
+                    + " 失敗=\(failedCount)"
                     + " 見送り=\(skippedCount)")
         }
         let data = CoreDatabase.loadLinkData()

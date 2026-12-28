@@ -705,28 +705,51 @@ enum NotificationRebuilder {
         reminderStore: ReminderStore,
         context: RemainingNotificationContext,
         requestPermission: Bool,
+        diagnostic: BackgroundDiagnosticRun? = nil,
         shouldContinue: () -> Bool = { true }
     ) async -> Bool {
-        guard shouldContinue() else { return false }
+        guard shouldContinue() else {
+            diagnostic?.skip(stage: "通知再予約", reason: "中断")
+            return false
+        }
+        diagnostic?.stageStart("通知条件判定")
         reminderStore.updateConditionResults(
             context: context,
             notificationStore: notificationStore)
+        diagnostic?.stageEnd("通知条件判定")
+        diagnostic?.stageStart("通知予約確認")
         let pomodoroCount = await UNUserNotificationCenter.current()
             .pendingNotificationRequests()
             .filter { $0.identifier == "pomodoro.phaseEnd" }.count
+        diagnostic?.stageEnd(
+            "通知予約確認",
+            counts: "ポモドーロ予約=\(pomodoroCount)")
         let remainingBudget = max(
             0, 64 - reminderStore.estimatedPendingCount - pomodoroCount)
+        diagnostic?.stageStart(
+            "未完了通知予約",
+            counts: "上限=\(remainingBudget)")
         let scheduledRemaining = await notificationStore.schedule(
             context: context,
             budget: remainingBudget,
             requestPermission: requestPermission
         )
-        guard shouldContinue() else { return false }
+        diagnostic?.stageEnd(
+            "未完了通知予約",
+            counts: "予約=\(scheduledRemaining)")
+        guard shouldContinue() else {
+            diagnostic?.skip(stage: "通知再予約", reason: "中断")
+            return false
+        }
         reminderStore.pendingLimit = max(
             0, 64 - scheduledRemaining - pomodoroCount)
+        diagnostic?.stageStart(
+            "リマインダー予約",
+            counts: "上限=\(reminderStore.pendingLimit)")
         await reminderStore.scheduleAll(
             requestPermission: requestPermission
                 && notificationStore.masterEnabled)
+        diagnostic?.stageEnd("リマインダー予約")
         return true
     }
 }

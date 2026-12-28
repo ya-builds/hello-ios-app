@@ -406,7 +406,10 @@ struct TodayRemainingPocketLinkIntent: AppIntent {
     static var openAppWhenRun = false
 
     func perform() async throws -> some IntentResult & ReturnsValue<Int> & ProvidesDialog {
+        let diagnostic = BackgroundDiagnosticRun(
+            entrance: "今日の残り")
         let titles = await PocketLinkIntentData.todayRemainingTitles()
+        diagnostic.finish(counts: "件数=\(titles.count)")
         PocketLinkIntentData.notifyStoredDataChanged()
         guard !titles.isEmpty else {
             return .result(value: 0, dialog: "今日の残りはありません。")
@@ -500,7 +503,8 @@ struct BackupPocketLinkIntent: AppIntent {
     static var openAppWhenRun = false
 
     func perform() async throws -> some IntentResult {
-        await BackupSettingsStore.shared.run(respectWeekday: true)
+        await BackupSettingsStore.shared.run(
+            respectWeekday: true, caller: .backgroundEntrance)
         return .result()
     }
 }
@@ -511,6 +515,8 @@ struct StartPomodoroPocketLinkIntent: AppIntent {
     static var openAppWhenRun = false
 
     func perform() async throws -> some IntentResult {
+        let diagnostic = BackgroundDiagnosticRun(
+            entrance: "ポモドーロ開始")
         // Reconcile first: the stored phase may already have
         // auto-started into the next one while the app was
         // stopped, and every surface must see that before
@@ -518,20 +524,25 @@ struct StartPomodoroPocketLinkIntent: AppIntent {
         let state = await PomodoroSyncCoordinator
             .reconcileAndWait(source: "ショートカット", forceSync: true)
             .state
+        diagnostic.stage(
+            "状態調整", counts: "段階=\(state.phase.rawValue)")
         switch state.phase {
         case .idle, .awaitingFocus:
             await PomodoroSyncCoordinator.performAndWait(
                 action: "startFocus", source: "ショートカット")
+            diagnostic.stage("開始", counts: "種類=集中")
         case .awaitingBreak:
             // Continue with the next phase instead of doing nothing:
             // the focus session already finished.
             await PomodoroSyncCoordinator.performAndWait(
                 action: "startBreak", source: "ショートカット")
+            diagnostic.stage("開始", counts: "種類=休憩")
         case .focus, .breakTime, .longBreak:
             // Already running (or paused): the reconciliation
             // above already synced every surface.
-            break
+            diagnostic.skip(stage: "開始", reason: "実行中")
         }
+        diagnostic.finish()
         PocketLinkIntentData.notifyStoredDataChanged()
         return .result()
     }
@@ -543,13 +554,21 @@ struct EndPomodoroPocketLinkIntent: AppIntent {
     static var openAppWhenRun = false
 
     func perform() async throws -> some IntentResult {
+        let diagnostic = BackgroundDiagnosticRun(
+            entrance: "ポモドーロ終了")
         let state = await PomodoroSyncCoordinator
             .reconcileAndWait(source: "ショートカット", forceSync: true)
             .state
+        diagnostic.stage(
+            "状態調整", counts: "段階=\(state.phase.rawValue)")
         if state.phase != .idle {
             await PomodoroSyncCoordinator.performAndWait(
                 action: "end", source: "ショートカット")
+            diagnostic.stage("終了操作")
+        } else {
+            diagnostic.skip(stage: "終了操作", reason: "停止中")
         }
+        diagnostic.finish()
         PocketLinkIntentData.notifyStoredDataChanged()
         return .result()
     }

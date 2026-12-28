@@ -1746,6 +1746,11 @@ struct SettingsBackup: Codable {
     /// name revives the same tag. Optional so older backup
     /// files still decode; missing means none were recorded.
     var deletedTags: [CoreTagRecord]? = nil
+    /// Whether background-entrance runs record diagnostics.
+    /// Optional so older backup files still decode; missing
+    /// keeps the current value. The recorded lines
+    /// themselves never travel in a backup.
+    var backgroundDiagnosticEnabled: Bool? = nil
 
     enum CodingKeys: String, CodingKey {
         case displayMode, initialCategory, globalCheckTiming, sortMode,
@@ -1765,7 +1770,8 @@ struct SettingsBackup: Codable {
              backupIncludeCookies,
              backupCleanupAfterBackup, pointsRecordRetentionDays,
              backupSavedPagesFrequency,
-             backupSavedPagesEveryCount, deletedTags
+             backupSavedPagesEveryCount, deletedTags,
+             backgroundDiagnosticEnabled
     }
 }
 
@@ -2295,7 +2301,8 @@ extension SettingsBackup {
             pointsRecordRetentionDays: nil,
             backupSavedPagesFrequency: nil,
             backupSavedPagesEveryCount: nil,
-            deletedTags: nil)
+            deletedTags: nil,
+            backgroundDiagnosticEnabled: nil)
     }
 
     init(from decoder: Decoder) throws {
@@ -2469,6 +2476,9 @@ extension SettingsBackup {
         deletedTags = container.tolerantOptionalArray(
             CoreTagRecord.self, forKey: .deletedTags,
             label: "削除済みタグ")
+        backgroundDiagnosticEnabled = container.tolerantOptional(
+            Bool.self, forKey: .backgroundDiagnosticEnabled,
+            label: AppSettings.label(.backgroundDiagnosticEnabled))
     }
 }
 
@@ -3350,6 +3360,7 @@ struct ContentView: View {
     @AppStorage(AppSettings.key(.shortcutTaskAddAllowed)) private var shortcutTaskAddAllowed = AppSettings.defaultBool(.shortcutTaskAddAllowed)
     @AppStorage(AppSettings.key(.shortcutTaskAddConfirmation)) private var shortcutTaskAddConfirmation = AppSettings.defaultBool(.shortcutTaskAddConfirmation)
     @AppStorage(AppSettings.key(.shareSiteConfirmation)) private var shareSiteConfirmation = AppSettings.defaultBool(.shareSiteConfirmation)
+    @AppStorage(AppSettings.key(.backgroundDiagnosticEnabled)) private var backgroundDiagnosticEnabled = AppSettings.defaultBool(.backgroundDiagnosticEnabled)
     @AppStorage(AppSettings.key(.appLockEnabled)) private var appLockEnabled = AppSettings.defaultBool(.appLockEnabled)
     @AppStorage(AppSettings.key(.appLockDelayMinutes)) private var appLockDelayMinutes = AppSettings.defaultInt(.appLockDelayMinutes)
     @AppStorage(AppSettings.key(.appLockWidgetDisplay)) private var appLockWidgetDisplayRaw = AppSettings.defaultString(.appLockWidgetDisplay)
@@ -3540,6 +3551,7 @@ struct ContentView: View {
     @State private var showingResetSettingsConfirm = false
     @State private var pageDiagnosticText = ""
     @State private var pomodoroDiagnosticText = ""
+    @State private var backgroundDiagnosticText = ""
     @State private var showingBearName = false
     @State private var showingSettings = false
     @State private var settingsTab = 0
@@ -8496,11 +8508,15 @@ struct ContentView: View {
         DataDiagnosticResetSectionsView(
             pageDiagnosticText: pageDiagnosticText,
             pomodoroDiagnosticText: pomodoroDiagnosticText,
+            backgroundDiagnosticText: backgroundDiagnosticText,
+            backgroundDiagnosticEnabled: $backgroundDiagnosticEnabled,
             onClearDiagnostics: {
                 PageDiagnostic.clear()
                 PomodoroDiagnostic.clear()
+                BackgroundDiagnostic.clear()
                 pageDiagnosticText = PageDiagnostic.text
                 pomodoroDiagnosticText = PomodoroDiagnostic.text
+                backgroundDiagnosticText = BackgroundDiagnostic.text
             },
             onRebuildLiveActivities: { done in
                 refreshNotifications(
@@ -8508,6 +8524,8 @@ struct ContentView: View {
                 ) {
                     pageDiagnosticText = PageDiagnostic.text
                     pomodoroDiagnosticText = PomodoroDiagnostic.text
+                    backgroundDiagnosticText =
+                        BackgroundDiagnostic.text
                     done()
                 }
             },
@@ -8554,6 +8572,7 @@ struct ContentView: View {
     .onAppear {
         pageDiagnosticText = PageDiagnostic.text
         pomodoroDiagnosticText = PomodoroDiagnostic.text
+        backgroundDiagnosticText = BackgroundDiagnostic.text
         Task { await updateWebsiteDataSize() }
     }
     }
@@ -10570,6 +10589,8 @@ struct ContentView: View {
         shortcutTaskAddAllowed = AppSettings.resetBool(.shortcutTaskAddAllowed)
         shortcutTaskAddConfirmation = AppSettings.resetBool(.shortcutTaskAddConfirmation)
         shareSiteConfirmation = AppSettings.resetBool(.shareSiteConfirmation)
+        backgroundDiagnosticEnabled =
+            AppSettings.resetBool(.backgroundDiagnosticEnabled)
         appLockEnabled = AppSettings.resetBool(.appLockEnabled)
         appLockDelayMinutes = AppSettings.resetInt(.appLockDelayMinutes)
         appLockWidgetDisplayRaw = AppSettings.resetString(.appLockWidgetDisplay)
@@ -12228,6 +12249,11 @@ struct ContentView: View {
             // (no confirmation screen).
             shareSiteConfirmation = settings.shareSiteConfirmation
                 ?? AppSettings.defaultBool(.shareSiteConfirmation)
+            // Missing in an older backup keeps the current
+            // value; a written value restores as written.
+            if let enabled = settings.backgroundDiagnosticEnabled {
+                backgroundDiagnosticEnabled = enabled
+            }
             // Backup destination / generations / weekdays
             // and the sync copy travel with the settings;
             // fields the file does not carry keep the
@@ -13689,7 +13715,8 @@ struct ContentView: View {
                 "backupCleanupAfterBackup",
                 "pointsRecordRetentionDays",
                 "backupSavedPagesFrequency",
-                "backupSavedPagesEveryCount", "deletedTags"
+                "backupSavedPagesEveryCount", "deletedTags",
+                "backgroundDiagnosticEnabled"
             ]
             var pending: PendingBackup?
             if let object = raw as? [String: Any] {
@@ -14068,6 +14095,7 @@ extension URL: @retroactive Identifiable { public var id: String { absoluteStrin
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("7.78", ["バックアップの世代数に60世代と90世代を追加し、裏処理の診断記録を追加しました。"]),
         ("7.77", ["未完了通知ルールで通常の日と休みの日を分けられるようにし、通知ルールを複製できるようにしました。"]),
         ("7.76", ["0件のときの固定テキストの既定値を「完了」にしました。", "ロック画面の0件表示で、トマト・キャラクター・文言を同じ行に表示するようにしました。"]),
         ("7.75", ["再起動直後に保存データを読めない場合、読み直せるようにしました。", "データ確認画面のボタンを大きく離しました。", "使われていない表示用コピーを自動で整理するようにしました。", "横に並んだボタンが一緒に動く問題を直しました。", "ロック画面の0件表示とDynamic Islandの表示を見直しました。"]),
@@ -17408,6 +17436,8 @@ struct ReminderEditView: View {
 struct DataDiagnosticResetSectionsView: View {
     let pageDiagnosticText: String
     let pomodoroDiagnosticText: String
+    let backgroundDiagnosticText: String
+    @Binding var backgroundDiagnosticEnabled: Bool
     let onClearDiagnostics: () -> Void
     /// Manual Live Activity rebuild; the completion runs
     /// after the rebuild so the diagnostic can be re-read.
@@ -17425,6 +17455,8 @@ struct DataDiagnosticResetSectionsView: View {
     private var wholeDiagnosticText: String {
         pageDiagnosticText + "\n--- ポモドーロ ---\n"
             + pomodoroDiagnosticText
+            + "\n--- 裏処理 ---\n"
+            + backgroundDiagnosticText
             + "\n--- 版 ---\n"
             + WidgetExtensionRunDiagnostic.summaryText
     }
@@ -17432,6 +17464,7 @@ struct DataDiagnosticResetSectionsView: View {
     private var hasDiagnostic: Bool {
         pageDiagnosticText != "まだありません。"
             || pomodoroDiagnosticText != "まだありません。"
+            || backgroundDiagnosticText != "まだありません。"
     }
 
     var body: some View {
@@ -17442,6 +17475,12 @@ struct DataDiagnosticResetSectionsView: View {
             DiagnosticLinesView(
                 title: "ポモドーロ・Live Activity",
                 text: pomodoroDiagnosticText)
+            Toggle(
+                AppSettings.label(.backgroundDiagnosticEnabled),
+                isOn: $backgroundDiagnosticEnabled)
+            DiagnosticLinesView(
+                title: "裏処理",
+                text: backgroundDiagnosticText)
             VStack(alignment: .leading, spacing: 4) {
                 Text("版").font(.subheadline.weight(.semibold))
                 ForEach(
@@ -17504,7 +17543,7 @@ struct DataDiagnosticResetSectionsView: View {
             Button("やめる", role: .cancel) {}
             Button("消す", role: .destructive) { onClearDiagnostics() }
         } message: {
-            Text("サイト・保存ページとポモドーロ・Live Activityの診断を消します。タスクや保存ページは消えません。消した診断は戻せません。")
+            Text("サイト・保存ページとポモドーロ・Live Activityと裏処理の診断を消します。タスクや保存ページは消えません。消した診断は戻せません。")
         }
         Section("初期化") {
             // Adding the missing initial sites back deletes
