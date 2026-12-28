@@ -13771,7 +13771,7 @@ extension URL: @retroactive Identifiable { public var id: String { absoluteStrin
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
-        ("7.66", ["ポモドーロの自動開始後の同期と、ウィジェットの表示を見直しました。"]),
+        ("7.66", ["ポモドーロの自動開始後の同期と、ウィジェット・Live Activityの表示を見直しました。"]),
         ("7.65", ["長いタイトルの表示、Dynamic Islandの0件表示、ポモドーロのプリセット名と環境音を見直しました。"]),
         ("7.64", ["ポモドーロのプリセットと環境音、ウィジェットの操作とアイコン、日付なしタスク、大きい文字表示、タイトルの省略表示を見直しました。"]),
         ("7.63", ["通信中表示と進捗バーの幅と位置を直しました。"]),

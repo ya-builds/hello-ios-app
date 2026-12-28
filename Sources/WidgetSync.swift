@@ -1238,6 +1238,23 @@ struct LiveActivityLockSettingsRows: View {
             }
             .tint(.primary)
             .padding(.leading, 16)
+            Toggle("一時停止ボタンを表示",
+                   isOn: $settings.liveActivityShowsPause)
+                .padding(.leading, 16)
+            Picker("追加の操作",
+                   selection: $settings.liveActivityAdditionalAction) {
+                Text("なし").tag(PhoneWidgetAdditionalAction.none)
+                Text("今日はやらない")
+                    .tag(PhoneWidgetAdditionalAction.skip)
+                Text("明日にする")
+                    .tag(PhoneWidgetAdditionalAction.tomorrow)
+            }
+            .tint(.primary)
+            .padding(.leading, 16)
+            Text("再生と済み（肉球）は常に出ます。一時停止と追加の操作は、ロック画面とDynamic Islandの展開表示だけに効きます（小さい表示・最小表示にはボタンがありません）。サイトでは「明日にする」の代わりに「今日はやらない」が出て、日付なしタスクでは出ません。ウィジェットの長押し設定とは別です。")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .padding(.leading, 16)
             LockCharacterSizePicker(
                 selection: $settings.lockCharacterSize)
                 .padding(.leading, 16)
@@ -2283,13 +2300,15 @@ struct LiveActivityPreviewView: View {
                 tag: entry?.tags.first ?? "勉強",
                 startedAt: startedAt, estimateMinutes: 30,
                 deadlineAt: now.addingTimeInterval(3 * 3600),
-                scheduledStartAt: now.addingTimeInterval(-1800)),
+                scheduledStartAt: now.addingTimeInterval(-1800),
+                canPostponeToTomorrow: true),
             StartedEntryLiveActivityItem(
                 entryID: "task-preview-1", kind: "task",
                 title: "英単語", memo: "", tag: "勉強",
                 startedAt: now.addingTimeInterval(-600),
                 estimateMinutes: 20,
-                scheduledStartAt: now.addingTimeInterval(3600)),
+                scheduledStartAt: now.addingTimeInterval(3600),
+                canPostponeToTomorrow: true),
             StartedEntryLiveActivityItem(
                 entryID: "site-preview-2", kind: "site",
                 title: "散歩", memo: "", tag: "生活",
@@ -2331,7 +2350,11 @@ struct LiveActivityPreviewView: View {
             fixedText: settings.startedFixedText,
             rightFixedText: settings.startedRightFixedText,
             formatDoneCount: 3,
-            formatTargetCount: 8)
+            formatTargetCount: 8,
+            showsPauseButton:
+                settings.startedLiveActivityShowsPause,
+            additionalActionRaw: settings
+                .startedLiveActivityAdditionalAction.rawValue)
     }
 
     private var remainingState: RemainingLiveActivityAttributes.ContentState {
@@ -2367,7 +2390,8 @@ struct LiveActivityPreviewView: View {
                 startedAt: nil,
                 scheduledStartAt: start,
                 deadlineAt: index == 0
-                    ? now.addingTimeInterval(3 * 3600) : nil)
+                    ? now.addingTimeInterval(3 * 3600) : nil,
+                canPostponeToTomorrow: true)
         }
         let selection = RemainingLiveActivitySelection.select(
             pool: pool, settings: settings, now: now)
@@ -2415,7 +2439,11 @@ struct LiveActivityPreviewView: View {
             formatDoneCount: 3,
             formatTargetCount: 8,
             zeroDynamicIslandSettings:
-                settings.remainingZeroDynamicIsland)
+                settings.remainingZeroDynamicIsland,
+            showsPauseButton:
+                settings.remainingLiveActivityShowsPause,
+            additionalActionRaw: settings
+                .remainingLiveActivityAdditionalAction.rawValue)
     }
 
     // MARK: Layout

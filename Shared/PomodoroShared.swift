@@ -300,6 +300,9 @@ struct LiveActivityKindDisplaySettings: Equatable {
     var lockCharacterSize: RemainingLockCharacterSize
     /// Widget rows show the scheduled start time ("9:00").
     var widgetShowsTime: Bool
+    /// Live Activity row buttons for this kind.
+    var liveActivityShowsPause: Bool
+    var liveActivityAdditionalAction: PhoneWidgetAdditionalAction
     /// Lock Screen / expanded Dynamic Island content. The name
     /// is always present; the other items are independent.
     var displayContent: LiveActivityDisplayContent
@@ -825,6 +828,13 @@ struct PomodoroSettings: Codable, Equatable {
     /// Remaining-task widget rows show the start time. Off by
     /// default, matching the widget look before this setting.
     var remainingWidgetShowsTime: Bool = false
+    /// Live Activity row buttons (expanded Dynamic Island +
+    /// Lock Screen), judged like the widget's: pause opt-in,
+    /// one extra slot. App settings, so reset/backup include
+    /// them; not the widget long-press settings.
+    var remainingLiveActivityShowsPause: Bool = false
+    var remainingLiveActivityAdditionalAction:
+        PhoneWidgetAdditionalAction = .none
     /// Fixed text on the compact Dynamic Island left side for
     /// remaining tasks. Defaults 未完.
     var remainingFixedText: String = "未完"
@@ -853,6 +863,11 @@ struct PomodoroSettings: Codable, Equatable {
     var startedLockCharacterSize: RemainingLockCharacterSize = .standard
     /// Started-entry widget rows show the start time.
     var startedWidgetShowsTime: Bool = false
+    /// Started-entry counterparts of the Live Activity button
+    /// settings above, with separate values.
+    var startedLiveActivityShowsPause: Bool = false
+    var startedLiveActivityAdditionalAction:
+        PhoneWidgetAdditionalAction = .none
     /// Started-entry fixed text counterpart. Defaults 開始.
     var startedFixedText: String = "開始"
     /// Right-side fixed text for started entries. Empty by
@@ -913,6 +928,9 @@ struct PomodoroSettings: Codable, Equatable {
         remainingLockCharacterSize: RemainingLockCharacterSize = .standard,
         remainingOverdueColor: RemainingOverdueColor = .lightRed,
         remainingWidgetShowsTime: Bool = false,
+        remainingLiveActivityShowsPause: Bool = false,
+        remainingLiveActivityAdditionalAction:
+            PhoneWidgetAdditionalAction = .none,
         remainingFixedText: String = "未完",
         remainingRightFixedText: String = "",
         remainingZeroDynamicIsland:
@@ -926,6 +944,9 @@ struct PomodoroSettings: Codable, Equatable {
         startedLockButtonSize: RemainingLockButtonSize = .standard,
         startedLockCharacterSize: RemainingLockCharacterSize = .standard,
         startedWidgetShowsTime: Bool = false,
+        startedLiveActivityShowsPause: Bool = false,
+        startedLiveActivityAdditionalAction:
+            PhoneWidgetAdditionalAction = .none,
         startedFixedText: String = "開始",
         startedRightFixedText: String = "",
         startedDisplayContent: LiveActivityDisplayContent =
@@ -991,6 +1012,10 @@ struct PomodoroSettings: Codable, Equatable {
         self.remainingLockCharacterSize = remainingLockCharacterSize
         self.remainingOverdueColor = remainingOverdueColor
         self.remainingWidgetShowsTime = remainingWidgetShowsTime
+        self.remainingLiveActivityShowsPause =
+            remainingLiveActivityShowsPause
+        self.remainingLiveActivityAdditionalAction =
+            remainingLiveActivityAdditionalAction
         self.remainingFixedText = remainingFixedText
         self.remainingRightFixedText = remainingRightFixedText
         self.remainingZeroDynamicIsland = remainingZeroDynamicIsland
@@ -1002,6 +1027,10 @@ struct PomodoroSettings: Codable, Equatable {
         self.startedLockButtonSize = startedLockButtonSize
         self.startedLockCharacterSize = startedLockCharacterSize
         self.startedWidgetShowsTime = startedWidgetShowsTime
+        self.startedLiveActivityShowsPause =
+            startedLiveActivityShowsPause
+        self.startedLiveActivityAdditionalAction =
+            startedLiveActivityAdditionalAction
         self.startedFixedText = startedFixedText
         self.startedRightFixedText = startedRightFixedText
         self.startedDisplayContent = startedDisplayContent
@@ -1056,6 +1085,8 @@ struct PomodoroSettings: Codable, Equatable {
         case remainingLockCharacterSize
         case remainingOverdueColor
         case remainingWidgetShowsTime
+        case remainingLiveActivityShowsPause
+        case remainingLiveActivityAdditionalAction
         case remainingFixedText
         case remainingRightFixedText
         case remainingZeroDynamicIsland
@@ -1067,6 +1098,8 @@ struct PomodoroSettings: Codable, Equatable {
         case startedLockButtonSize
         case startedLockCharacterSize
         case startedWidgetShowsTime
+        case startedLiveActivityShowsPause
+        case startedLiveActivityAdditionalAction
         case startedFixedText
         case startedRightFixedText
         case startedDisplayContent
@@ -1281,6 +1314,17 @@ struct PomodoroSettings: Codable, Equatable {
         remainingWidgetShowsTime = try container.decodeIfPresent(
             Bool.self, forKey: .remainingWidgetShowsTime
         ) ?? false
+        // Absent in older settings/backups: pause hidden, no
+        // extra action. No conversion of existing data.
+        remainingLiveActivityShowsPause =
+            try container.decodeIfPresent(
+                Bool.self,
+                forKey: .remainingLiveActivityShowsPause) ?? false
+        remainingLiveActivityAdditionalAction =
+            try container.decodeIfPresent(
+                PhoneWidgetAdditionalAction.self,
+                forKey: .remainingLiveActivityAdditionalAction)
+            ?? .none
         // Absent in older settings/backups, and empty input
         // returns to the default: 未完.
         let decodedRemainingFixedText = try container.decodeIfPresent(
@@ -1343,6 +1387,15 @@ struct PomodoroSettings: Codable, Equatable {
         startedWidgetShowsTime = try container.decodeIfPresent(
             Bool.self, forKey: .startedWidgetShowsTime
         ) ?? false
+        startedLiveActivityShowsPause =
+            try container.decodeIfPresent(
+                Bool.self,
+                forKey: .startedLiveActivityShowsPause) ?? false
+        startedLiveActivityAdditionalAction =
+            try container.decodeIfPresent(
+                PhoneWidgetAdditionalAction.self,
+                forKey: .startedLiveActivityAdditionalAction)
+            ?? .none
         let decodedStartedFixedText = try container.decodeIfPresent(
             String.self, forKey: .startedFixedText
         ) ?? ""
@@ -1513,6 +1566,14 @@ struct PomodoroSettings: Codable, Equatable {
             forKey: .remainingWidgetShowsTime
         )
         try container.encode(
+            remainingLiveActivityShowsPause,
+            forKey: .remainingLiveActivityShowsPause
+        )
+        try container.encode(
+            remainingLiveActivityAdditionalAction,
+            forKey: .remainingLiveActivityAdditionalAction
+        )
+        try container.encode(
             remainingFixedText, forKey: .remainingFixedText
         )
         try container.encode(
@@ -1554,6 +1615,14 @@ struct PomodoroSettings: Codable, Equatable {
         try container.encode(
             startedWidgetShowsTime,
             forKey: .startedWidgetShowsTime
+        )
+        try container.encode(
+            startedLiveActivityShowsPause,
+            forKey: .startedLiveActivityShowsPause
+        )
+        try container.encode(
+            startedLiveActivityAdditionalAction,
+            forKey: .startedLiveActivityAdditionalAction
         )
         try container.encode(
             startedFixedText, forKey: .startedFixedText
@@ -1641,6 +1710,10 @@ struct PomodoroSettings: Codable, Equatable {
                 lockButtonSize: startedLockButtonSize,
                 lockCharacterSize: startedLockCharacterSize,
                 widgetShowsTime: startedWidgetShowsTime,
+                liveActivityShowsPause:
+                    startedLiveActivityShowsPause,
+                liveActivityAdditionalAction:
+                    startedLiveActivityAdditionalAction,
                 displayContent: startedDisplayContent,
                 fixedText: startedFixedText,
                 rightFixedText: startedRightFixedText)
@@ -1660,6 +1733,10 @@ struct PomodoroSettings: Codable, Equatable {
             startedLockButtonSize = newValue.lockButtonSize
             startedLockCharacterSize = newValue.lockCharacterSize
             startedWidgetShowsTime = newValue.widgetShowsTime
+            startedLiveActivityShowsPause =
+                newValue.liveActivityShowsPause
+            startedLiveActivityAdditionalAction =
+                newValue.liveActivityAdditionalAction
             startedDisplayContent = newValue.displayContent
             startedFixedText = newValue.fixedText
             startedRightFixedText = newValue.rightFixedText
@@ -1682,6 +1759,10 @@ struct PomodoroSettings: Codable, Equatable {
                 lockButtonSize: remainingLockButtonSize,
                 lockCharacterSize: remainingLockCharacterSize,
                 widgetShowsTime: remainingWidgetShowsTime,
+                liveActivityShowsPause:
+                    remainingLiveActivityShowsPause,
+                liveActivityAdditionalAction:
+                    remainingLiveActivityAdditionalAction,
                 displayContent: remainingDisplayContent,
                 fixedText: remainingFixedText,
                 rightFixedText: remainingRightFixedText)
@@ -1709,6 +1790,10 @@ struct PomodoroSettings: Codable, Equatable {
             remainingLockButtonSize = newValue.lockButtonSize
             remainingLockCharacterSize = newValue.lockCharacterSize
             remainingWidgetShowsTime = newValue.widgetShowsTime
+            remainingLiveActivityShowsPause =
+                newValue.liveActivityShowsPause
+            remainingLiveActivityAdditionalAction =
+                newValue.liveActivityAdditionalAction
             remainingDisplayContent = newValue.displayContent
             remainingFixedText = newValue.fixedText
             remainingRightFixedText = newValue.rightFixedText
@@ -1988,6 +2073,10 @@ struct PomodoroSettings: Codable, Equatable {
             remainingLockCharacterSize: remainingLockCharacterSize,
             remainingOverdueColor: remainingOverdueColor,
             remainingWidgetShowsTime: remainingWidgetShowsTime,
+            remainingLiveActivityShowsPause:
+                remainingLiveActivityShowsPause,
+            remainingLiveActivityAdditionalAction:
+                remainingLiveActivityAdditionalAction,
             remainingFixedText: remainingFixedText
                 .trimmingCharacters(in: .whitespacesAndNewlines)
                 .isEmpty ? "未完" : remainingFixedText,
@@ -2001,6 +2090,10 @@ struct PomodoroSettings: Codable, Equatable {
             startedLockButtonSize: startedLockButtonSize,
             startedLockCharacterSize: startedLockCharacterSize,
             startedWidgetShowsTime: startedWidgetShowsTime,
+            startedLiveActivityShowsPause:
+                startedLiveActivityShowsPause,
+            startedLiveActivityAdditionalAction:
+                startedLiveActivityAdditionalAction,
             startedFixedText: startedFixedText
                 .trimmingCharacters(in: .whitespacesAndNewlines)
                 .isEmpty ? "開始" : startedFixedText,

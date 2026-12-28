@@ -103,7 +103,7 @@ targets:
         CFBundleDisplayName: Mainichi Chotto
         CFBundleName: MainichiChotto
         CFBundleShortVersionString: "7.66"
-        CFBundleVersion: "265"
+        CFBundleVersion: "266"
         ALTAppGroups:
           - group.com.ya-builds.mainichi-chotto.widget
         NSSupportsLiveActivities: true
@@ -264,7 +264,7 @@ targets:
         CFBundleDisplayName: Mainichi Chotto
         CFBundleName: MainichiChotto
         CFBundleShortVersionString: "7.66"
-        CFBundleVersion: "265"
+        CFBundleVersion: "266"
         CFBundleIconName: AppIcon
         WKApplication: true
         WKCompanionAppBundleIdentifier: com.example.helloapp
@@ -300,7 +300,7 @@ targets:
         CFBundleDisplayName: Remaining Count
         CFBundleName: RemainingCount
         CFBundleShortVersionString: "7.66"
-        CFBundleVersion: "265"
+        CFBundleVersion: "266"
         NSExtension:
           NSExtensionPointIdentifier: com.apple.widgetkit-extension
     entitlements:
@@ -349,7 +349,7 @@ targets:
         CFBundleDisplayName: Mainichi Chotto
         CFBundleName: MainichiChotto
         CFBundleShortVersionString: "7.66"
-        CFBundleVersion: "265"
+        CFBundleVersion: "266"
         ALTAppGroups:
           - group.com.ya-builds.mainichi-chotto.widget
         NSExtension:
@@ -405,7 +405,7 @@ targets:
         NSFaceIDUsageDescription: 共有シートからサイトを追加するときに、本人かどうか確認するためにFace IDを使います。
         CFBundleName: MainichiChottoShare
         CFBundleShortVersionString: "7.66"
-        CFBundleVersion: "265"
+        CFBundleVersion: "266"
         ALTAppGroups:
           - group.com.ya-builds.mainichi-chotto.widget
         NSExtension:

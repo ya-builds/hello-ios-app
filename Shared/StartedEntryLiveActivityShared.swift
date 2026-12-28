@@ -81,6 +81,18 @@ struct StartedEntryLiveActivityAttributes: ActivityAttributes {
         /// %6 / %7 values. Optional for older activities.
         var formatDoneCount: Int? = nil
         var formatTargetCount: Int? = nil
+        /// Row buttons. Optional so activities started by an
+        /// older version decode; absent means pause hidden
+        /// and no extra action.
+        var showsPauseButton: Bool? = nil
+        var additionalActionRaw: String? = nil
+
+        var showsPause: Bool { showsPauseButton ?? false }
+
+        var additionalAction: PhoneWidgetAdditionalAction {
+            PhoneWidgetAdditionalAction(
+                rawValue: additionalActionRaw ?? "") ?? .none
+        }
 
         var effectiveFixedText: String {
             let text = fixedText ?? ""
@@ -206,6 +218,10 @@ struct StartedEntryLiveActivityItem: Codable, Hashable, Equatable, Identifiable 
     /// version decode.
     var deadlineAt: Date? = nil
     var scheduledStartAt: Date? = nil
+    /// Whether 明日にする may be offered (dated tasks only).
+    /// Optional so activities started by an older version
+    /// decode; absent means do not offer it.
+    var canPostponeToTomorrow: Bool? = nil
 
     var id: String { entryID }
 }
@@ -243,7 +259,7 @@ struct StartedEntryLiveActivityIntent: LiveActivityIntent {
         }
         // Sites cannot be paused (no button is shown for them;
         // this guards a stale activity still offering one).
-        guard !(action == "pause"
+        guard !((action == "pause" || action == "tomorrow")
                 && PhoneWidgetStore.isSiteEntry(entryID: entryID)) else {
             return .result()
         }
@@ -253,14 +269,9 @@ struct StartedEntryLiveActivityIntent: LiveActivityIntent {
             action: action
         )
         #else
-        PhoneWidgetStore.enqueueAction(
-            PhoneWidgetAction(
-                id: UUID(),
-                entryID: entryID,
-                action: action == "complete" ? "done" : action,
-                createdAt: Date()
-            )
-        )
+        PhoneWidgetStore.enqueueActionWithFeedback(
+            entryID: entryID,
+            action: action == "complete" ? "done" : action)
         await StartedEntryLiveActivityManager.shared.end(entryID: entryID)
         #endif
         WidgetCenter.shared.reloadAllTimelines()
@@ -568,7 +579,9 @@ actor StartedEntryLiveActivityManager {
                 startedAt: item.startedAt,
                 estimateMinutes: item.estimateMinutes,
                 deadlineAt: item.deadlineAt,
-                scheduledStartAt: item.scheduledStartAt)
+                scheduledStartAt: item.scheduledStartAt,
+                canPostponeToTomorrow:
+                    item.canPostponeToTomorrow)
         }
         let selectedNormalized = normalizedItems.first(
             where: { $0.entryID == selected.entryID }) ?? normalizedItems[0]
@@ -614,7 +627,11 @@ actor StartedEntryLiveActivityManager {
             formatDoneCount: formatDoneCount
                 ?? PhoneWidgetStore.todayFormatCounts()?.done,
             formatTargetCount: formatTargetCount
-                ?? PhoneWidgetStore.todayFormatCounts()?.target
+                ?? PhoneWidgetStore.todayFormatCounts()?.target,
+            showsPauseButton:
+                settings.startedLiveActivityShowsPause,
+            additionalActionRaw: settings
+                .startedLiveActivityAdditionalAction.rawValue
         )
         let relevanceScore = LiveActivityDynamicIslandPriority
             .startedScore(

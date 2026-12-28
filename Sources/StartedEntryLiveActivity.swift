@@ -20,6 +20,35 @@ enum StartedEntryLiveActivityActionHandler {
             await syncCurrentStoredAndWait()
             return
         }
+        // 明日にする has no notification-action counterpart;
+        // it goes through the same queue, feedback, undo,
+        // badge and notification adjustment as the widget
+        // button. Sites and dateless tasks never offer it;
+        // a stale button for one does nothing.
+        if action == "tomorrow" {
+            let snapshotEntry = PhoneWidgetStore.loadSnapshot()?
+                .day(for: date)?.entries
+                .first { $0.id == entryID }
+            guard entryID.hasPrefix("task-"),
+                  snapshotEntry?.canPostponeToTomorrow == true
+            else {
+                await syncCurrentStoredAndWait()
+                return
+            }
+            PhoneWidgetStore.enqueueActionWithFeedback(
+                entryID: entryID, action: action, at: date)
+            NotificationCenter.default.post(
+                name: Notification.Name(
+                    "pocketLink.notificationsChanged"),
+                object: nil)
+            WidgetCenter.shared.reloadAllTimelines()
+            // Applies the queued action and rebuilds badge,
+            // notifications, snapshot and Live Activities,
+            // the same after-effects as a widget tap.
+            await BackgroundHomeUpdater.run()
+            await syncCurrentStoredAndWait()
+            return
+        }
         var applied = false
         if entryID.hasPrefix("task-"),
            let occurrenceID = UUID(uuidString: String(entryID.dropFirst(5))) {
@@ -52,6 +81,14 @@ enum StartedEntryLiveActivityActionHandler {
             PhoneWidgetStore.markStarted(entryID: entryID, logicalDay: logicalDay, at: date)
         } else {
             PhoneWidgetStore.markActed(entryID: entryID, logicalDay: logicalDay, at: date)
+        }
+        // Same feedback row and undo as the widget button,
+        // without queueing the already-applied action again.
+        if action == "complete" || action == "skip" {
+            PhoneWidgetStore.saveActionFeedback(
+                entryID: entryID,
+                action: action == "complete" ? "done" : "skip",
+                at: date, logicalDay: logicalDay)
         }
         NotificationCenter.default.post(
             name: Notification.Name("pocketLink.notificationsChanged"),
@@ -162,7 +199,9 @@ enum StartedEntryLiveActivityActionHandler {
                         boundary: boundary),
                     deadlineAt: card.effective.deadlineDate(
                         effectiveDay: card.occurrence.effectiveDay,
-                        boundary: boundary)
+                        boundary: boundary),
+                    canPostponeToTomorrow:
+                        card.effective.hasScheduledDate
                 )
             }
         let waitingSites = linkStore.items.filter { item in
@@ -272,7 +311,9 @@ enum StartedEntryLiveActivityActionHandler {
                         boundary: boundary),
                     scheduledStartAt: card.effective.scheduledStartDate(
                         effectiveDay: card.occurrence.effectiveDay,
-                        boundary: boundary)
+                        boundary: boundary),
+                    canPostponeToTomorrow:
+                        card.effective.hasScheduledDate
                 )
             }
         let siteItems = linkStore.items

@@ -22,6 +22,14 @@ struct RemainingLiveActivityTask: Codable, Hashable, Identifiable {
     /// Deadline moment for this occurrence, when a deadline is
     /// set. Optional for the same reason.
     var deadlineAt: Date? = nil
+    /// Whether 明日にする may be offered (dated tasks only).
+    /// Optional so activities started by an older version
+    /// decode; absent means do not offer it.
+    var canPostponeToTomorrow: Bool? = nil
+
+    var kind: String {
+        id.hasPrefix("site-") ? "site" : "task"
+    }
 
     /// Past its start time or its deadline (either one). The
     /// list's play/pause icon colour uses this same judgement,
@@ -249,7 +257,9 @@ struct RemainingLiveActivitySelection {
                 estimateMinutes: entry.estimateMinutes,
                 startedAt: nil,
                 scheduledStartAt: entry.scheduledStartAt,
-                deadlineAt: entry.deadlineAt)
+                deadlineAt: entry.deadlineAt,
+                canPostponeToTomorrow:
+                    entry.canPostponeToTomorrow)
         }
         return (denominator, pool)
     }
@@ -374,6 +384,18 @@ struct RemainingLiveActivityAttributes: ActivityAttributes {
         /// zero as well.
         var zeroDynamicIslandSettings:
             RemainingZeroDynamicIslandSettings? = nil
+        /// Row buttons. Optional so activities started by an
+        /// older version decode; absent means pause hidden
+        /// and no extra action.
+        var showsPauseButton: Bool? = nil
+        var additionalActionRaw: String? = nil
+
+        var showsPause: Bool { showsPauseButton ?? false }
+
+        var additionalAction: PhoneWidgetAdditionalAction {
+            PhoneWidgetAdditionalAction(
+                rawValue: additionalActionRaw ?? "") ?? .none
+        }
 
         /// The list has nothing to show (including near mode
         /// with nothing near and 「出さない」). This, not the
@@ -706,7 +728,8 @@ actor RemainingLiveActivityManager {
                 estimateMinutes: $0.estimateMinutes,
                 startedAt: $0.startedAt,
                 scheduledStartAt: $0.scheduledStartAt,
-                deadlineAt: $0.deadlineAt
+                deadlineAt: $0.deadlineAt,
+                canPostponeToTomorrow: $0.canPostponeToTomorrow
             )
         }
         // The shown rows are the single source for the title
@@ -766,7 +789,11 @@ actor RemainingLiveActivityManager {
             formatTargetCount: formatTargetCount
                 ?? PhoneWidgetStore.todayFormatCounts()?.target,
             zeroDynamicIslandSettings:
-                settings.remainingZeroDynamicIsland
+                settings.remainingZeroDynamicIsland,
+            showsPauseButton:
+                settings.remainingLiveActivityShowsPause,
+            additionalActionRaw: settings
+                .remainingLiveActivityAdditionalAction.rawValue
         )
         let relevanceScore = LiveActivityDynamicIslandPriority
             .remainingScore(mode: settings.dynamicIslandPriorityMode)
@@ -831,7 +858,7 @@ struct RemainingTaskLiveActivityIntent: LiveActivityIntent {
         }
         // Sites cannot be paused (no button is shown for them;
         // this guards a stale activity still offering one).
-        guard !(action == "pause"
+        guard !((action == "pause" || action == "tomorrow")
                 && PhoneWidgetStore.isSiteEntry(entryID: entryID)) else {
             return .result()
         }
@@ -844,14 +871,8 @@ struct RemainingTaskLiveActivityIntent: LiveActivityIntent {
         let now = Date()
         let snapshot = PhoneWidgetStore.loadSnapshot()
         let day = snapshot?.day(for: now)
-        PhoneWidgetStore.enqueueAction(
-            PhoneWidgetAction(
-                id: UUID(),
-                entryID: entryID,
-                action: action,
-                createdAt: now
-            )
-        )
+        PhoneWidgetStore.enqueueActionWithFeedback(
+            entryID: entryID, action: action, at: now)
         if action == "start" {
             if let entry = day?.entries.first(where: { $0.id == entryID }) {
                 await StartedEntryLiveActivityManager.upsertAndWait(
@@ -864,12 +885,15 @@ struct RemainingTaskLiveActivityIntent: LiveActivityIntent {
                         startedAt: entry.startedAt ?? now,
                         estimateMinutes: entry.estimateMinutes,
                         deadlineAt: entry.deadlineAt,
-                        scheduledStartAt: entry.scheduledStartAt
+                        scheduledStartAt: entry.scheduledStartAt,
+                        canPostponeToTomorrow:
+                            entry.canPostponeToTomorrow
                     ),
                     enabled: PomodoroStore.loadSettings().effectiveStartedEntryLiveActivityEnabled
                 )
             }
-        } else if action == "done" || action == "skip" || action == "pause" {
+        } else if action == "done" || action == "skip"
+            || action == "pause" || action == "tomorrow" {
             await StartedEntryLiveActivityManager.shared.end(entryID: entryID)
         }
         if let (selection, staleDate) =

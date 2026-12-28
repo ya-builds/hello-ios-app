@@ -316,7 +316,7 @@ enum PhoneWidgetRowAction: String, Equatable {
 /// The one extra action a widget may add beside 再生・済み
 /// (and 一時停止), chosen in the widget's long-press
 /// configuration. なし is the default.
-enum PhoneWidgetAdditionalAction: String, Equatable {
+enum PhoneWidgetAdditionalAction: String, Codable, Equatable, CaseIterable {
     case none, skip, tomorrow
 
     /// The button this choice puts on one row, if any. A site
@@ -327,14 +327,26 @@ enum PhoneWidgetAdditionalAction: String, Equatable {
     /// instead of a substitute.
     func resolvedAction(for entry: PhoneWidgetEntry)
         -> PhoneWidgetRowAction? {
+        resolvedAction(
+            kind: entry.kind,
+            canPostponeToTomorrow: entry.canPostponeToTomorrow)
+    }
+
+    /// Same judgement for surfaces whose row is not a widget
+    /// snapshot entry (Live Activity rows): a site turns
+    /// 明日にする into 今日はやらない, and a task that cannot
+    /// be postponed (dateless, or unknown) gets no button.
+    func resolvedAction(
+        kind: String, canPostponeToTomorrow: Bool?
+    ) -> PhoneWidgetRowAction? {
         switch self {
         case .none:
             return nil
         case .skip:
             return .skip
         case .tomorrow:
-            if entry.kind == "site" { return .skip }
-            return entry.canPostponeToTomorrow == true
+            if kind == "site" { return .skip }
+            return canPostponeToTomorrow == true
                 ? .tomorrow : nil
         }
     }
@@ -362,6 +374,25 @@ func phoneWidgetRowButtons(
     showsPause: Bool,
     additional: PhoneWidgetAdditionalAction
 ) -> PhoneWidgetRowButtons {
+    phoneWidgetRowButtons(
+        kind: entry.kind,
+        canPostponeToTomorrow: entry.canPostponeToTomorrow,
+        started: started, displayOnly: displayOnly,
+        showsPause: showsPause, additional: additional)
+}
+
+/// The same button judgement for Live Activity rows, whose
+/// entry is not a widget snapshot entry. Order is always
+/// 再生・済み・一時停止・追加; sites get no play/pause and a
+/// started site shows 開始中 instead.
+func phoneWidgetRowButtons(
+    kind: String,
+    canPostponeToTomorrow: Bool?,
+    started: Bool,
+    displayOnly: Bool,
+    showsPause: Bool,
+    additional: PhoneWidgetAdditionalAction
+) -> PhoneWidgetRowButtons {
     // 表示のみ: no buttons at all; a started row still says so.
     guard !displayOnly else {
         return PhoneWidgetRowButtons(
@@ -371,12 +402,12 @@ func phoneWidgetRowButtons(
     // 再生 and 済み are always shown (outside 表示のみ).
     // Sites open from the row tap itself, so only tasks get
     // a start button; a started row has no play either.
-    if !started, entry.kind == "task" {
+    if !started, kind == "task" {
         slots.append(.action(.start))
     }
     slots.append(.action(.done))
     if started {
-        if entry.kind == "task", showsPause {
+        if kind == "task", showsPause {
             slots.append(.action(.pause))
         } else {
             // Sites cannot be paused, and a task with the
@@ -385,7 +416,9 @@ func phoneWidgetRowButtons(
             slots.append(.startedLabel)
         }
     }
-    if let extra = additional.resolvedAction(for: entry) {
+    if let extra = additional.resolvedAction(
+        kind: kind,
+        canPostponeToTomorrow: canPostponeToTomorrow) {
         slots.append(.action(extra))
     }
     return PhoneWidgetRowButtons(slots: slots)
@@ -1268,6 +1301,59 @@ enum PhoneWidgetStore {
                 feedbacks, key: feedbackKey, defaults: defaults)
         }
         defaults?.synchronize()
+    }
+
+    /// Queues one row action and, for done/skip/tomorrow,
+    /// leaves the same feedback row (message + undo for
+    /// about ten seconds) the home-screen widget shows.
+    /// Widget and Live Activity buttons share this entrance,
+    /// so feedback, undo and the queued operation cannot
+    /// drift apart. Returns the queued action's id.
+    @discardableResult
+    static func enqueueActionWithFeedback(
+        entryID: String, action: String, at now: Date = Date(),
+        logicalDay: Date? = nil
+    ) -> UUID {
+        let actionID = UUID()
+        enqueueAction(PhoneWidgetAction(
+            id: actionID, entryID: entryID, action: action,
+            createdAt: now))
+        saveActionFeedback(
+            id: actionID, entryID: entryID, action: action,
+            at: now, logicalDay: logicalDay)
+        return actionID
+    }
+
+    /// Leaves the widget feedback row for an action that was
+    /// applied directly (Live Activity buttons in the app
+    /// process), without queueing it again. Undo from that
+    /// row queues undoDone/undoSkip/undoTomorrow as usual.
+    static func saveActionFeedback(
+        id: UUID = UUID(), entryID: String, action: String,
+        at now: Date = Date(), logicalDay: Date? = nil
+    ) {
+        guard action == "done" || action == "skip"
+                || action == "tomorrow",
+              let snapshot = loadSnapshot() else {
+            return
+        }
+        let day = logicalDay.flatMap { wanted in
+            snapshot.days.first { $0.logicalDay == wanted }
+        } ?? snapshot.day(for: now)
+        guard let day,
+              var entry = day.entries.first(
+                where: { $0.id == entryID }) else {
+            return
+        }
+        if entry.startedAt == nil {
+            entry.startedAt = startedAt(
+                entryID: entryID, logicalDay: day.logicalDay)
+        }
+        saveFeedback(PhoneWidgetFeedback(
+            id: actionID, action: action,
+            logicalDay: day.logicalDay, entry: entry,
+            createdAt: now,
+            expiresAt: now.addingTimeInterval(10)))
     }
 
     static func saveFeedback(_ feedback: PhoneWidgetFeedback) {

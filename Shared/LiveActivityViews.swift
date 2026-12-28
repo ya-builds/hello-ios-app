@@ -428,6 +428,11 @@ struct LiveActivityCapsuleButton: View {
     let interactive: Bool
     var height: CGFloat = 40
     var fontSize: CGFloat? = nil
+    /// Row-action colour (teal/orange/green, or pale for the
+    /// extra action); nil keeps the theme ink, as the
+    /// Pomodoro button does.
+    var backgroundColor: Color? = nil
+    var foregroundColor: Color = .white
     let action: LiveActivityButtonAction
 
     var body: some View {
@@ -452,8 +457,9 @@ struct LiveActivityCapsuleButton: View {
             #endif
         }
         .buttonStyle(.plain)
-        .foregroundStyle(Color.white)
-        .background(Color(hex: inkHex), in: Capsule())
+        .foregroundStyle(foregroundColor)
+        .background(backgroundColor ?? Color(hex: inkHex),
+                    in: Capsule())
         .overlay(Capsule().stroke(Color.white.opacity(0.45), lineWidth: 1))
         .accessibilityLabel(title)
     }
@@ -903,18 +909,42 @@ struct StartedEntryLiveActivityButtons: View {
         state.items == nil ? kind : state.selectedItem.kind
     }
 
+    /// Same judgement as the widget rows: 済み always,
+    /// 一時停止 only when its setting is on (otherwise the
+    /// 開始中 label), one extra slot. Sites get no pause.
+    private var slots: [PhoneWidgetRowSlot] {
+        phoneWidgetRowButtons(
+            kind: effectiveKind,
+            canPostponeToTomorrow:
+                state.selectedItem.canPostponeToTomorrow,
+            started: true, displayOnly: false,
+            showsPause: state.showsPause,
+            additional: state.additionalAction).slots
+    }
+
+    /// Past the selected entry's estimate, pause takes the
+    /// started kind's 超過の色; 色なし keeps orange.
+    private var overdueColor: Color? {
+        let item = state.selectedItem
+        guard let estimate = item.estimateMinutes, estimate > 0,
+              item.startedAt.addingTimeInterval(
+                TimeInterval(estimate * 60)) <= Date(),
+              let hex = state.overdueColor.hex else { return nil }
+        return Color(hex: hex)
+    }
+
     var body: some View {
         if state.appLockDisplay == .show {
             HStack(spacing: 8) {
-                button(action: "complete", title: "完了", icon: "checkmark.circle.fill")
-                if effectiveKind == "task" {
-                    button(action: "pause", title: "一時停止", icon: "pause.fill")
-                } else {
-                    // Sites cannot be paused; the middle slot
-                    // says 開始中 instead of offering the button.
-                    startedLabel
+                ForEach(Array(slots.enumerated()),
+                        id: \.offset) { _, slot in
+                    switch slot {
+                    case .startedLabel:
+                        startedLabel
+                    case .action(let action):
+                        button(action: action)
+                    }
                 }
-                button(action: "skip", title: "今日はやらない", icon: "moon.fill")
             }
         }
     }
@@ -935,13 +965,27 @@ struct StartedEntryLiveActivityButtons: View {
             .accessibilityLabel("\(state.displayTitle(kind: effectiveKind))は開始中です")
     }
 
-    private func button(action: String, title: String, icon: String) -> some View {
-        LiveActivityCapsuleButton(
-            title: title, icon: icon, inkHex: state.inkHex,
+    private func button(action: PhoneWidgetRowAction) -> some View {
+        let title: String = switch action {
+        case .done: "済み"
+        case .pause: "一時停止"
+        case .skip: "今日はやらない"
+        case .tomorrow: "明日にする"
+        case .start: "開始"
+        }
+        // The handler's long-standing name for done.
+        let raw = action == .done ? "complete" : action.rawValue
+        let color = action.widgetColor(overdueColor: overdueColor)
+        return LiveActivityCapsuleButton(
+            title: title, icon: action.symbolName,
+            inkHex: state.inkHex,
             interactive: interactive, height: buttonHeight,
             fontSize: buttonFontSize,
-            action: .started(entryID: effectiveEntryID, action: action))
-            .accessibilityLabel("\(state.displayTitle(kind: effectiveKind))を\(title)")
+            // Extra action stays pale, like the widget.
+            backgroundColor: color ?? Color.white.opacity(0.18),
+            action: .started(entryID: effectiveEntryID, action: raw))
+            .accessibilityLabel(
+                "\(state.displayTitle(kind: effectiveKind))を\(action.accessibilityVerb)")
     }
 }
 
@@ -1538,8 +1582,9 @@ extension RemainingLiveActivityAttributes.ContentState {
     }
 }
 
-/// The next three incomplete tasks with start/pause, done (paw)
-/// and skip-today (footprints) buttons.
+/// The next three incomplete tasks with the widget's row
+/// buttons: 再生・済み always, 一時停止 and one extra action
+/// by setting.
 struct RemainingLiveActivityTaskRows: View {
     var state: RemainingLiveActivityAttributes.ContentState
     /// Foreground for the skip button: the computed Lock Screen
@@ -1724,25 +1769,32 @@ struct RemainingLiveActivityTaskRows: View {
                         if (task.id.hasPrefix("task-")
                             && !task.id.hasPrefix("task-future-"))
                             || task.id.hasPrefix("site-") {
-                            if task.startedAt != nil,
-                               task.id.hasPrefix("site-") {
-                                // Sites cannot be paused; say
-                                // 開始中 where the pause button
-                                // would sit.
-                                Text("開始中")
-                                    .font(.system(size: captionFontSize)
-                                        .weight(.bold))
-                                    .foregroundStyle(
-                                        overdueTextColor(task: task)
-                                            ?? skipForeground)
-                                    .lineLimit(1)
-                                    .fixedSize()
-                            } else {
-                                actionButton(task: task, index: index,
-                                             action: task.startedAt == nil ? "start" : "pause")
+                            ForEach(
+                                Array(rowSlots(task: task)
+                                    .enumerated()),
+                                id: \.offset) { _, slot in
+                                switch slot {
+                                case .startedLabel:
+                                    // Sites cannot be paused,
+                                    // and a hidden pause
+                                    // button still says the
+                                    // entry is running.
+                                    Text("開始中")
+                                        .font(.system(
+                                            size: captionFontSize)
+                                            .weight(.bold))
+                                        .foregroundStyle(
+                                            overdueTextColor(
+                                                task: task)
+                                                ?? skipForeground)
+                                        .lineLimit(1)
+                                        .fixedSize()
+                                case .action(let action):
+                                    actionButton(
+                                        task: task, index: index,
+                                        action: action)
+                                }
                             }
-                            actionButton(task: task, index: index, action: "done")
-                            actionButton(task: task, index: index, action: "skip")
                         }
                         }
                     }
@@ -1814,55 +1866,79 @@ struct RemainingLiveActivityTaskRows: View {
         return Color(hex: hex)
     }
 
-    private func actionButton(task: RemainingLiveActivityTask,
-                              index: Int, action: String) -> some View {
-        let isSkip = action == "skip"
-        let icon: String
-        let label: String
-        switch action {
-        case "start":
-            icon = "play.fill"
-            label = "\(displayTitle(task: task, index: index))を開始する"
-        case "pause":
-            icon = "pause.fill"
-            label = "\(displayTitle(task: task, index: index))を一時停止する"
-        case "done":
-            icon = "pawprint.fill"
-            label = "\(displayTitle(task: task, index: index))を済みにする"
-        default:
-            icon = "shoeprints.fill"
-            label = "\(displayTitle(task: task, index: index))を今日はやらない"
+    private func rowSlots(
+        task: RemainingLiveActivityTask
+    ) -> [PhoneWidgetRowSlot] {
+        phoneWidgetRowButtons(
+            kind: task.kind,
+            canPostponeToTomorrow: task.canPostponeToTomorrow,
+            started: task.startedAt != nil,
+            displayOnly: false,
+            showsPause: state.showsPause,
+            additional: state.additionalAction).slots
+    }
+
+    /// 超過の色 for play/pause: a waiting row past its start
+    /// or deadline, a started row only past its estimate,
+    /// matching the widget judgement.
+    private func buttonOverdueColor(
+        task: RemainingLiveActivityTask
+    ) -> Color? {
+        let overdue: Bool
+        if let startedAt = task.startedAt {
+            overdue = task.estimateMinutes.map {
+                $0 > 0 && startedAt.addingTimeInterval(
+                    TimeInterval($0 * 60)) <= Date()
+            } ?? false
+        } else {
+            overdue = task.isOverdue()
         }
+        guard overdue, let hex = state.overdueColor.hex
+        else { return nil }
+        return Color(hex: hex)
+    }
+
+    private func actionButton(task: RemainingLiveActivityTask,
+                              index: Int,
+                              action: PhoneWidgetRowAction)
+        -> some View {
+        let label = "\(displayTitle(task: task, index: index))を\(action.accessibilityVerb)"
+        let color = action.widgetColor(
+            overdueColor: buttonOverdueColor(task: task))
         return Group {
             #if MAIN_APP
-            buttonContent(icon: icon, label: label, isSkip: isSkip)
+            buttonContent(action: action, label: label,
+                          color: color)
             #else
             Button(intent: RemainingTaskLiveActivityIntent(
-                entryID: task.id, action: action
+                entryID: task.id, action: action.rawValue
             )) {
-                buttonContent(icon: icon, label: label, isSkip: isSkip)
+                buttonContent(action: action, label: label,
+                              color: color)
             }
             .buttonStyle(.plain)
             #endif
         }
     }
 
-    private func buttonContent(icon: String, label: String,
-                               isSkip: Bool) -> some View {
-        Image(systemName: icon)
+    private func buttonContent(action: PhoneWidgetRowAction,
+                               label: String,
+                               color: Color?) -> some View {
+        Image(systemName: action.symbolName)
             .font(.system(size: buttonIconSize, weight: .bold))
             .frame(width: buttonWidth, height: buttonHeight)
             .background(
-                isSkip
-                    ? Color(hex: state.inkHex).opacity(0.16)
-                    : Color(hex: state.accentHex),
+                // Extra action stays pale, like the widget;
+                // the theme accent is not used, so red themes
+                // do not read as overdue.
+                color ?? Color(hex: state.inkHex).opacity(0.16),
                 in: Capsule()
             )
             .overlay {
                 Capsule().stroke(Color.white.opacity(0.35), lineWidth: 1)
             }
             .contentShape(Capsule())
-            .foregroundStyle(isSkip ? skipForeground : Color.white)
+            .foregroundStyle(color == nil ? skipForeground : Color.white)
             .accessibilityLabel(label)
     }
 }

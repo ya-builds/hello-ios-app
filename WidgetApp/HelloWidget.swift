@@ -393,28 +393,12 @@ struct HelloWidgetActionIntent: AppIntent {
         }
         let logicalDay = Date(timeIntervalSince1970: logicalDayEpoch)
         let now = Date()
-        let actionID = UUID()
-        PhoneWidgetStore.enqueueAction(
-            PhoneWidgetAction(id: actionID, entryID: entryID, action: action,
-                              createdAt: now)
-        )
-        // Done/skip/tomorrow leaves a message with an undo
-        // button in the row's place for about ten seconds
-        // (home-screen widget).
-        if action == "done" || action == "skip"
-            || action == "tomorrow",
-           let snapshot = PhoneWidgetStore.loadSnapshot(),
-           let day = snapshot.days.first(where: { $0.logicalDay == logicalDay }),
-           var entry = day.entries.first(where: { $0.id == entryID }) {
-            if entry.startedAt == nil {
-                entry.startedAt = PhoneWidgetStore.startedAt(
-                    entryID: entryID, logicalDay: logicalDay)
-            }
-            PhoneWidgetStore.saveFeedback(PhoneWidgetFeedback(
-                id: actionID, action: action, logicalDay: logicalDay,
-                entry: entry, createdAt: now,
-                expiresAt: now.addingTimeInterval(10)))
-        }
+        // Queue + done/skip/tomorrow feedback (message and
+        // undo in the row's place), shared with the Live
+        // Activity buttons.
+        PhoneWidgetStore.enqueueActionWithFeedback(
+            entryID: entryID, action: action, at: now,
+            logicalDay: logicalDay)
         // Try to reflect the start/finish in a Live Activity straight
         // away. If iOS rejects starting one from the widget extension,
         // the app reconciles when it next opens or returns foreground.
@@ -432,7 +416,9 @@ struct HelloWidgetActionIntent: AppIntent {
                         startedAt: entry.startedAt ?? now,
                         estimateMinutes: entry.estimateMinutes,
                         deadlineAt: entry.deadlineAt,
-                        scheduledStartAt: entry.scheduledStartAt
+                        scheduledStartAt: entry.scheduledStartAt,
+                        canPostponeToTomorrow:
+                            entry.canPostponeToTomorrow
                     ),
                     enabled: PomodoroStore.loadSettings().effectiveStartedEntryLiveActivityEnabled
                 )
@@ -502,7 +488,9 @@ struct HelloWidgetUndoIntent: AppIntent {
                     startedAt: startedAt,
                     estimateMinutes: feedback.entry.estimateMinutes,
                     deadlineAt: feedback.entry.deadlineAt,
-                    scheduledStartAt: feedback.entry.scheduledStartAt
+                    scheduledStartAt: feedback.entry.scheduledStartAt,
+                    canPostponeToTomorrow:
+                        feedback.entry.canPostponeToTomorrow
                 ),
                 enabled: PomodoroStore.loadSettings().effectiveStartedEntryLiveActivityEnabled
             )
