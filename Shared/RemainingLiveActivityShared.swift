@@ -602,7 +602,8 @@ actor RemainingLiveActivityManager {
         formatTargetCount: Int? = nil,
         enabled: Bool,
         staleDate: Date? = nil,
-        displayContext: PomodoroLiveActivityDisplayContext? = nil
+        displayContext: PomodoroLiveActivityDisplayContext? = nil,
+        reassertPriorityOnForeground: Bool = false
     ) {
         Task {
             await shared.syncNow(
@@ -618,7 +619,9 @@ actor RemainingLiveActivityManager {
                 formatTargetCount: formatTargetCount,
                 enabled: enabled,
                 staleDate: staleDate,
-                displayContext: displayContext
+                displayContext: displayContext,
+                reassertPriorityOnForeground:
+                    reassertPriorityOnForeground
             )
         }
     }
@@ -668,7 +671,8 @@ actor RemainingLiveActivityManager {
         formatTargetCount: Int?,
         enabled: Bool,
         staleDate: Date?,
-        displayContext: PomodoroLiveActivityDisplayContext?
+        displayContext: PomodoroLiveActivityDisplayContext?,
+        reassertPriorityOnForeground: Bool = false
     ) async {
         await LiveActivitySyncGate.shared.acquire()
         await syncNowWhileLocked(
@@ -684,7 +688,9 @@ actor RemainingLiveActivityManager {
             formatTargetCount: formatTargetCount,
             enabled: enabled,
             staleDate: staleDate,
-            displayContext: displayContext
+            displayContext: displayContext,
+            reassertPriorityOnForeground:
+                reassertPriorityOnForeground
         )
         await LiveActivitySyncGate.shared.release()
     }
@@ -702,7 +708,8 @@ actor RemainingLiveActivityManager {
         formatTargetCount: Int?,
         enabled: Bool,
         staleDate: Date?,
-        displayContext: PomodoroLiveActivityDisplayContext?
+        displayContext: PomodoroLiveActivityDisplayContext?,
+        reassertPriorityOnForeground: Bool = false
     ) async {
         guard enabled else {
             lastAppliedRelevanceScore = nil
@@ -803,6 +810,13 @@ actor RemainingLiveActivityManager {
             staleDate: staleDate,
             relevanceScore: relevanceScore,
             lastAppliedRelevanceScore: lastAppliedRelevanceScore,
+            // Foreground return only: content can be unchanged
+            // while iOS has dropped this activity from the
+            // Dynamic Island (it stays on the Lock Screen).
+            // Re-asserting priority then, and only then,
+            // brings it back without re-sending on every sync.
+            refreshPriorityWhenUnchanged:
+                reassertPriorityOnForeground,
             recordApplied: { _ in
                 LiveActivityLastAppliedContent.remaining = content
             },

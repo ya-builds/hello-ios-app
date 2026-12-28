@@ -3279,6 +3279,7 @@ struct ContentView: View {
     @State private var refreshScheduled = false
     @State private var refreshRequestPermission = false
     @State private var refreshFirstLaunch = false
+    @State private var refreshReassertPriority = false
     @State private var refreshCompletions: [() -> Void] = []
     @State private var watchPublishScheduled = false
     /// Completions waiting for the notification rebuild;
@@ -4271,7 +4272,8 @@ struct ContentView: View {
                     reconcilePoints()
                     checkHealthSteps()
                     checkWeatherTasks()
-                    refreshNotifications()
+                    refreshNotifications(
+                        reassertPriorityOnForeground: true)
                     Task { await prefetchOnWiFi() }
                     processSavedPagePendingOnConnectivity()
                 }
@@ -6566,10 +6568,13 @@ struct ContentView: View {
     /// run-loop pass, so the synchronous half does not run
     /// two or three times behind one tap. Permission
     /// requests and completions are merged, never dropped.
-    private func refreshNotifications(requestPermission: Bool = false, firstLaunch: Bool = false, completion: (() -> Void)? = nil) {
+    private func refreshNotifications(requestPermission: Bool = false, firstLaunch: Bool = false, reassertPriorityOnForeground: Bool = false, completion: (() -> Void)? = nil) {
         refreshRequestPermission =
             refreshRequestPermission || requestPermission
         refreshFirstLaunch = refreshFirstLaunch || firstLaunch
+        refreshReassertPriority =
+            refreshReassertPriority
+            || reassertPriorityOnForeground
         if let completion {
             refreshCompletions.append(completion)
         }
@@ -6579,19 +6584,23 @@ struct ContentView: View {
             refreshScheduled = false
             let requestPermission = refreshRequestPermission
             let firstLaunch = refreshFirstLaunch
+            let reassertPriority = refreshReassertPriority
             let completions = refreshCompletions
             refreshRequestPermission = false
             refreshFirstLaunch = false
+            refreshReassertPriority = false
             refreshCompletions = []
             performRefreshNotifications(
                 requestPermission: requestPermission,
                 firstLaunch: firstLaunch,
+                reassertPriorityOnForeground: reassertPriority,
                 completions: completions)
         }
     }
 
     private func performRefreshNotifications(
         requestPermission: Bool, firstLaunch: Bool,
+        reassertPriorityOnForeground: Bool = false,
         completions: [() -> Void]
     ) {
         cleanDeliveredFinishedNotifications()
@@ -6665,7 +6674,9 @@ struct ContentView: View {
                 minutes: taskStore.dayBoundaryMinutes
             ).nextBoundary(after: Date()),
             remaining.nextChangeAt].compactMap { $0 }.min(),
-            displayContext: liveActivityContext
+            displayContext: liveActivityContext,
+            reassertPriorityOnForeground:
+                reassertPriorityOnForeground
         )
         notificationCompletions += completions
         notificationRefreshTask?.cancel()

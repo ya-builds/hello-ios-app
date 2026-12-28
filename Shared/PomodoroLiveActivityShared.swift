@@ -449,6 +449,7 @@ enum LiveActivityReconciler {
         lastAppliedRelevanceScore: Double?,
         needsUpdate: (Activity<Attributes>) -> Bool = { _ in false },
         refreshWhenUnchangedButCleaned: Bool = false,
+        refreshPriorityWhenUnchanged: Bool = false,
         recordApplied: (Activity<Attributes>) -> Void = { _ in },
         onCleared: () -> Void = {},
         onUnchanged: (Activity<Attributes>) -> Void = { _ in },
@@ -507,7 +508,9 @@ enum LiveActivityReconciler {
                 // Dynamic Island settings.
                 recordApplied(activity)
                 onUnchanged(activity)
-                if cleaned, refreshWhenUnchangedButCleaned {
+                if refreshPriorityWhenUnchanged
+                    || (cleaned
+                        && refreshWhenUnchangedButCleaned) {
                     await LiveActivityDynamicIslandPriority
                         .refreshAllWhileLocked()
                 }
