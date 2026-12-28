@@ -399,6 +399,29 @@ actor StartedEntryLiveActivityManager {
             enabled: enabled, displayContext: displayContext)
     }
 
+    /// Foreground-return variant: the caller already holds
+    /// `LiveActivitySyncGate` across all three Live Activity
+    /// syncs, so this must not acquire it again. Priority
+    /// re-assertion is deferred to the caller's single refresh
+    /// after all three syncs.
+    static func syncAndWaitWhileLocked(
+        items: [StartedEntryLiveActivityItem],
+        totalCount: Int? = nil,
+        formatDoneCount: Int? = nil,
+        formatTargetCount: Int? = nil,
+        enabled: Bool,
+        displayContext: PomodoroLiveActivityDisplayContext? = nil,
+        deferPriorityRefresh: Bool = false
+    ) async {
+        _ = await shared.applyWhileLocked(
+            items: items, totalCount: totalCount,
+            formatDoneCount: formatDoneCount,
+            formatTargetCount: formatTargetCount,
+            enabled: enabled,
+            displayContext: displayContext, explicitSelectedID: nil,
+            deferPriorityRefresh: deferPriorityRefresh)
+    }
+
     /// Removes one entry from the activity (complete / pause /
     /// skip from a widget before the app reconciles). The next
     /// remaining entry is shown; with none left the activity ends.
@@ -522,7 +545,8 @@ actor StartedEntryLiveActivityManager {
         formatTargetCount: Int?,
         enabled: Bool,
         displayContext: PomodoroLiveActivityDisplayContext?,
-        explicitSelectedID: String?
+        explicitSelectedID: String?,
+        deferPriorityRefresh: Bool = false
     ) async -> Bool {
         let activities = Activity<StartedEntryLiveActivityAttributes>.activities
         guard enabled, !items.isEmpty else {
@@ -532,6 +556,7 @@ actor StartedEntryLiveActivityManager {
             lastAppliedRelevanceScore = nil
             return await LiveActivityReconciler.endAll(
                 StartedEntryLiveActivityAttributes.self,
+                deferPriorityRefresh: deferPriorityRefresh,
                 onCleared: {
                     LiveActivityLastAppliedContent
                         .startedByEntryID = [:]
@@ -645,9 +670,12 @@ actor StartedEntryLiveActivityManager {
             relevanceScore: relevanceScore,
             lastAppliedRelevanceScore: lastAppliedRelevanceScore,
             refreshWhenUnchangedButCleaned: true,
+            deferPriorityRefresh: deferPriorityRefresh,
             recordApplied: { activity in
                 LiveActivityLastAppliedContent
-                    .startedByEntryID[activity.attributes.entryID] = content
+                    .startedByEntryID[activity.attributes.entryID] =
+                    .init(state: content,
+                          staleDate: content.estimateEndsAt)
             },
             onCleared: {
                 LiveActivityLastAppliedContent.startedByEntryID = [:]

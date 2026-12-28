@@ -71,6 +71,35 @@ enum PomodoroSyncCoordinator {
         return result
     }
 
+    /// Foreground-return variant: the caller already holds
+    /// `LiveActivitySyncGate` across all three Live Activity
+    /// syncs, so the Pomodoro sync must not acquire it again.
+    /// Everything else follows the same reconciliation path.
+    @discardableResult
+    static func reconcileAndWaitWhileLocked(
+        source: String = "その他",
+        forceSync: Bool = false,
+        settingsChanged: Bool = false,
+        displayContext: PomodoroLiveActivityDisplayContext? = nil,
+        publishWatch: Bool = true,
+        deferPriorityRefresh: Bool = false
+    ) async -> Result {
+        let result = reconcileNow(
+            source: source,
+            forceSync: forceSync,
+            settingsChanged: settingsChanged,
+            displayContext: displayContext,
+            publishWatch: publishWatch,
+            syncLiveActivity: false)
+        await PomodoroLiveActivityManager.syncAndWaitWhileLocked(
+            state: result.state,
+            settings: result.settings,
+            displayContext: displayContext,
+            source: source,
+            deferPriorityRefresh: deferPriorityRefresh)
+        return result
+    }
+
     /// Manual action plus awaited reconciliation, for widget,
     /// Live Activity and shortcut intents.
     @discardableResult

@@ -2518,13 +2518,17 @@ struct LiveActivityPreviewView: View {
     /// Measured like the real Lock Screen: iOS caps a Lock
     /// Screen Live Activity at about 160pt (the same cap
     /// the remaining-rows height budget is derived from),
-    /// and the content keeps its ideal height inside that
-    /// cap instead of being centred in a shorter list row
-    /// and clipped at the top, which is what happened
-    /// when switching the remaining preview to 直近0 /
-    /// 未完0. The row identity below also changes with
-    /// the preview state, so the list re-measures the row
-    /// height on every switch.
+    /// the card keeps that full height, and the content
+    /// keeps its ideal height centred vertically inside
+    /// it, as on the real Lock Screen. Centring (instead
+    /// of the earlier top alignment) keeps the 直近0 /
+    /// 未完0 header and tomato/character bar together in
+    /// the middle instead of leaving the gap below them;
+    /// the same centring applies to the Pomodoro and
+    /// started previews sharing this frame. The row
+    /// identity below also changes with the preview
+    /// state, so the list re-measures the row height on
+    /// every switch.
     private func lockPreview<Content: View>(
         backgroundHex: [String],
         @ViewBuilder content: () -> Content
@@ -2532,7 +2536,7 @@ struct LiveActivityPreviewView: View {
         content()
             .fixedSize(horizontal: false, vertical: true)
             .frame(maxWidth: .infinity, maxHeight: 160,
-                   alignment: .topLeading)
+                   alignment: .leading)
             .background(Color(hex: backgroundHex.last ?? "FFFFFF"))
             .clipShape(RoundedRectangle(cornerRadius: 24))
             .clipped()

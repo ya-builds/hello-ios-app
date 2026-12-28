@@ -277,9 +277,10 @@ enum LiveActivityDynamicIslandPriority {
             // Screen while the widget (timeline-driven)
             // already showed the new one. Skipping keeps
             // the relevance its own manager last set.
-            guard let state =
+            guard let entry =
                 LiveActivityLastAppliedContent.pomodoro
             else { continue }
+            let state = entry.state
             PomodoroDiagnostic.recordIfChanged(
                 key: "refreshAll",
                 "優先順位の再送 ポモドーロ=\(state.phaseRaw)"
@@ -287,7 +288,7 @@ enum LiveActivityDynamicIslandPriority {
                 + "/終了\(state.endsAt.map { ISO8601DateFormatter().string(from: $0) } ?? "なし")")
             await activity.update(ActivityContent(
                 state: state,
-                staleDate: activity.content.staleDate,
+                staleDate: entry.staleDate,
                 relevanceScore: pomodoroScore(
                     mode: mode,
                     phase: state.phase,
@@ -304,23 +305,23 @@ enum LiveActivityDynamicIslandPriority {
                 return $0.attributes.entryID < $1.attributes.entryID
             }
         for (rank, activity) in started.enumerated() {
-            guard let state = LiveActivityLastAppliedContent
+            guard let entry = LiveActivityLastAppliedContent
                 .startedByEntryID[activity.attributes.entryID]
             else { continue }
             await activity.update(ActivityContent(
-                state: state,
-                staleDate: activity.content.staleDate,
+                state: entry.state,
+                staleDate: entry.staleDate,
                 relevanceScore: startedScore(mode: mode, rank: rank)
             ))
         }
         for activity in Activity<RemainingLiveActivityAttributes>.activities
             where isLive(activity) {
-            guard let state =
+            guard let entry =
                 LiveActivityLastAppliedContent.remaining
             else { continue }
             await activity.update(ActivityContent(
-                state: state,
-                staleDate: activity.content.staleDate,
+                state: entry.state,
+                staleDate: entry.staleDate,
                 relevanceScore: remainingScore(mode: mode)
             ))
         }
@@ -328,18 +329,26 @@ enum LiveActivityDynamicIslandPriority {
 }
 
 /// The content each manager last applied to its activity.
-/// `activity.content.state` can still hold the previous state
-/// right after an update, so re-sending it (the relevance
-/// refresh below) would put the old display back — a changed
-/// name character limit or a paused Pomodoro looked unchanged.
-/// The refresh therefore re-sends the last applied content.
+/// `activity.content` can still hold the previous state and
+/// stale date right after an update, so re-sending it (the
+/// relevance refresh below) would put the old display or the
+/// old stale date back — a changed name character limit or a
+/// paused Pomodoro looked unchanged. The refresh therefore
+/// re-sends the last applied content and stale date together.
 /// All access happens under `LiveActivitySyncGate`, except the
 /// managers recording what they just applied inside the gate.
 enum LiveActivityLastAppliedContent {
-    static var pomodoro: PomodoroLiveActivityAttributes.ContentState?
+    struct Entry<State> {
+        var state: State
+        var staleDate: Date?
+    }
+
+    static var pomodoro:
+        Entry<PomodoroLiveActivityAttributes.ContentState>?
     static var startedByEntryID:
-        [String: StartedEntryLiveActivityAttributes.ContentState] = [:]
-    static var remaining: RemainingLiveActivityAttributes.ContentState?
+        [String: Entry<StartedEntryLiveActivityAttributes.ContentState>] = [:]
+    static var remaining:
+        Entry<RemainingLiveActivityAttributes.ContentState>?
 }
 
 /// Serialises Live Activity reconciliation across the three
@@ -424,6 +433,7 @@ enum LiveActivityReconciler {
     @discardableResult
     static func endAll<Attributes: ActivityAttributes>(
         _ attributes: Attributes.Type,
+        deferPriorityRefresh: Bool = false,
         onCleared: () -> Void = {}
     ) async -> Bool {
         let activities = Activity<Attributes>.activities
@@ -434,7 +444,7 @@ enum LiveActivityReconciler {
                 dismissalPolicy: .immediate)
         }
         onCleared()
-        if !activities.isEmpty {
+        if !activities.isEmpty, !deferPriorityRefresh {
             await LiveActivityDynamicIslandPriority
                 .refreshAllWhileLocked()
         }
@@ -449,7 +459,7 @@ enum LiveActivityReconciler {
         lastAppliedRelevanceScore: Double?,
         needsUpdate: (Activity<Attributes>) -> Bool = { _ in false },
         refreshWhenUnchangedButCleaned: Bool = false,
-        refreshPriorityWhenUnchanged: Bool = false,
+        deferPriorityRefresh: Bool = false,
         recordApplied: (Activity<Attributes>) -> Void = { _ in },
         onCleared: () -> Void = {},
         onUnchanged: (Activity<Attributes>) -> Void = { _ in },
@@ -508,9 +518,8 @@ enum LiveActivityReconciler {
                 // Dynamic Island settings.
                 recordApplied(activity)
                 onUnchanged(activity)
-                if refreshPriorityWhenUnchanged
-                    || (cleaned
-                        && refreshWhenUnchangedButCleaned) {
+                if !deferPriorityRefresh, cleaned,
+                   refreshWhenUnchangedButCleaned {
                     await LiveActivityDynamicIslandPriority
                         .refreshAllWhileLocked()
                 }
@@ -527,7 +536,8 @@ enum LiveActivityReconciler {
             // still showed the activity. Priority is only
             // re-asserted when relevance changed or an
             // ended/duplicate activity was cleaned up.
-            if cleaned
+            if !deferPriorityRefresh,
+               cleaned
                 || lastAppliedRelevanceScore != relevanceScore {
                 await LiveActivityDynamicIslandPriority
                     .refreshAllWhileLocked()
@@ -535,7 +545,7 @@ enum LiveActivityReconciler {
             return .updated
         }
         guard ActivityAuthorizationInfo().areActivitiesEnabled else {
-            if cleaned {
+            if cleaned, !deferPriorityRefresh {
                 await LiveActivityDynamicIslandPriority
                     .refreshAllWhileLocked()
             }
@@ -548,12 +558,14 @@ enum LiveActivityReconciler {
                 pushType: nil)
             recordApplied(activity)
             onStarted()
-            await LiveActivityDynamicIslandPriority
-                .refreshAllWhileLocked()
+            if !deferPriorityRefresh {
+                await LiveActivityDynamicIslandPriority
+                    .refreshAllWhileLocked()
+            }
             return .started
         } catch {
             onStartFailed(error)
-            if cleaned {
+            if cleaned, !deferPriorityRefresh {
                 await LiveActivityDynamicIslandPriority
                     .refreshAllWhileLocked()
             }
@@ -659,11 +671,33 @@ actor PomodoroLiveActivityManager {
         await LiveActivitySyncGate.shared.release()
     }
 
+    /// Foreground-return variant: the caller already holds
+    /// `LiveActivitySyncGate` across the Pomodoro, started-entry
+    /// and remaining syncs, so this must not acquire it again.
+    /// Priority re-assertion is deferred to the caller's single
+    /// refresh after all three syncs.
+    static func syncAndWaitWhileLocked(
+        state: PomodoroState,
+        settings: PomodoroSettings,
+        displayContext: PomodoroLiveActivityDisplayContext? = nil,
+        source: String = "その他",
+        deferPriorityRefresh: Bool = false
+    ) async {
+        await shared.syncNowWhileLocked(
+            state: state,
+            settings: settings,
+            displayContext: displayContext,
+            source: source,
+            deferPriorityRefresh: deferPriorityRefresh
+        )
+    }
+
     private func syncNowWhileLocked(
         state: PomodoroState,
         settings: PomodoroSettings,
         displayContext: PomodoroLiveActivityDisplayContext?,
-        source: String
+        source: String,
+        deferPriorityRefresh: Bool = false
     ) async {
         // The in-app screen syncs every second; log only operation
         // sources and actual changes so the log stays readable.
@@ -696,6 +730,7 @@ actor PomodoroLiveActivityManager {
             // priority order moves to the front automatically.
             await LiveActivityReconciler.endAll(
                 PomodoroLiveActivityAttributes.self,
+                deferPriorityRefresh: deferPriorityRefresh,
                 onCleared: {
                     LiveActivityLastAppliedContent.pomodoro = nil
                 })
@@ -750,8 +785,10 @@ actor PomodoroLiveActivityManager {
             relevanceScore: relevanceScore,
             lastAppliedRelevanceScore: lastAppliedRelevanceScore,
             needsUpdate: { _ in extraNeedsUpdate },
+            deferPriorityRefresh: deferPriorityRefresh,
             recordApplied: { _ in
-                LiveActivityLastAppliedContent.pomodoro = content
+                LiveActivityLastAppliedContent.pomodoro =
+                    .init(state: content, staleDate: staleDate)
             },
             onCleared: {
                 LiveActivityLastAppliedContent.pomodoro = nil

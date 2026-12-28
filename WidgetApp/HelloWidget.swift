@@ -1832,6 +1832,32 @@ private func resolvedIconAppliedScale(
             : resolvedFontSize(fontSize, snapshot: snapshot).scale)
 }
 
+/// Header shared by the small and medium Pomodoro widgets
+/// and StandBy: tomato, phase label, then the completed
+/// count at the right edge. This deliberately stays a
+/// plain row. The title-priority row could report a
+/// height below the tomato and label when the surface
+/// proposed too little height, leaving both overflowing
+/// the row; a plain row keeps its own height. The phase
+/// labels are short fixed words, so they do not need the
+/// priority row's run-behind-the-trailing-side behaviour.
+/// Each surface still supplies its existing tomato size,
+/// label and count styling.
+private struct PomodoroHeaderRow<Label: View, Count: View>: View {
+    var tomatoSize: CGFloat
+    @ViewBuilder var label: () -> Label
+    @ViewBuilder var completedCount: () -> Count
+
+    var body: some View {
+        HStack(spacing: 5) {
+            TomatoIcon(size: tomatoSize)
+            label()
+            Spacer()
+            completedCount()
+        }
+    }
+}
+
 struct PomodoroWidgetView: View {
     @Environment(\.widgetFamily) private var family
     @Environment(\.colorScheme) private var colorScheme
@@ -2019,36 +2045,22 @@ struct PomodoroWidgetView: View {
         }
     }
 
-    /// Small: the phase label sits beside the tomato at the
-    /// same height in one plain row. The tomato used to be
-    /// an overlay on the card's top-left corner while the
-    /// label lived in the title-priority row below it; that
-    /// row's height could collapse under the small widget's
-    /// height proposal, so the remaining time moved up over
-    /// the label. A plain row keeps its own height. The
-    /// count stays at the right edge, and the remaining
-    /// time and buttons below keep their places. Medium
-    /// keeps the title-priority row as before.
-    @ViewBuilder
+    /// The phase label sits beside the tomato at the same
+    /// height in one plain row on both home-screen sizes.
+    /// Small hides the label while idle, as before; medium
+    /// keeps its larger tomato and label. The count stays
+    /// at the right edge, and the remaining time and
+    /// buttons below keep their places.
     private var headerRow: some View {
-        if family == .systemSmall {
-            HStack(spacing: 5) {
-                TomatoIcon(size: 22 * iconAppliedScale)
-                if state.phase != .idle {
-                    phaseLabel
-                }
-                Spacer()
-                completedCountLabel
+        PomodoroHeaderRow(
+            tomatoSize: (family == .systemSmall ? 22 : 24)
+                * iconAppliedScale
+        ) {
+            if family != .systemSmall || state.phase != .idle {
+                phaseLabel
             }
-        } else {
-            SurfaceTitlePriorityRow(spacing: 5) {
-                HStack(spacing: 5) {
-                    TomatoIcon(size: 24 * iconAppliedScale)
-                    phaseLabel
-                }
-            } trailing: {
-                completedCountLabel
-            }
+        } completedCount: {
+            completedCountLabel
         }
     }
 
@@ -2939,15 +2951,12 @@ struct StandByWidgetView: View {
 
     private var pomodoroView: some View {
         VStack(spacing: 8) {
-            SurfaceTitlePriorityRow(spacing: 5) {
-              HStack(spacing: 5) {
-                TomatoIcon(size: 22)
+            PomodoroHeaderRow(tomatoSize: 22) {
                 Text(state.phase.label)
                     .surfaceTitleClipped()
                     .font(.headline.weight(.bold))
                     .lineLimit(1)
-              }
-            } trailing: {
+            } completedCount: {
                 if state.completedFocusCount > 0 {
                     Text("\(state.completedFocusCount)回")
                         .font(.caption.weight(.bold))

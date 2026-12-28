@@ -2135,6 +2135,34 @@ struct RemainingLiveActivityLockContent: View {
     }
 
     var body: some View {
+        Group {
+            if isZeroState {
+                // Zero state only: keep the header and the
+                // tomato/character bar together at their
+                // ideal height and centre the pair in the
+                // full card height the Lock Screen
+                // proposes. Without this the stack spreads
+                // the extra height between the two rows,
+                // leaving the header at the top, the
+                // character at the bottom and a large gap
+                // between them (seen on device for
+                // 直近0件). The settings preview centres
+                // the same way in its full-height frame.
+                contentStack
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxHeight: .infinity,
+                           alignment: .center)
+            } else {
+                contentStack
+            }
+        }
+        .foregroundStyle(liveActivityForeground(backgroundHex: state.backgroundHex,
+                                                photo: state.photo))
+        .background { LiveActivitySeasonalDecorations(backgroundHex: state.backgroundHex) }
+        .liveActivityPhotoBackground(state.photo)
+    }
+
+    private var contentStack: some View {
         VStack(spacing: 4) {
             if showsRows {
                 RemainingLiveActivityTaskRows(
@@ -2209,10 +2237,6 @@ struct RemainingLiveActivityLockContent: View {
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 6)
-        .foregroundStyle(liveActivityForeground(backgroundHex: state.backgroundHex,
-                                                photo: state.photo))
-        .background { LiveActivitySeasonalDecorations(backgroundHex: state.backgroundHex) }
-        .liveActivityPhotoBackground(state.photo)
     }
 
     /// Height of the tomato/character bar; a large

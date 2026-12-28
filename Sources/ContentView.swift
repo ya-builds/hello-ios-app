@@ -6626,58 +6626,123 @@ struct ContentView: View {
             appLockDisplayRaw: AppLockStore.currentConfig()
                 .effectiveWidgetDisplay.rawValue
         )
-        // One coordinator for the Pomodoro side: current
-        // phase saved, next-phase notification, ambient,
-        // Live Activity with this screen's appearance, and
-        // widget timelines force-reloaded when the phase
-        // rolled over while the app was away (the snapshot
-        // publish above cannot see that change). The full
-        // Watch snapshot was just published, so the
-        // coordinator does not publish it again.
-        PomodoroSyncCoordinator.reconcile(
-            source: "前面復帰",
-            displayContext: liveActivityContext,
-            publishWatch: false)
         let remaining = StartedEntryLiveActivityActionHandler.remainingSummary(
             linkStore: store,
             taskStore: taskStore,
             visibleCards: cards
         )
-        StartedEntryLiveActivityManager.sync(
-            items: StartedEntryLiveActivityActionHandler.startedItems(
-                linkStore: store,
-                taskStore: taskStore,
-                visibleCards: cards
-            ),
-            totalCount: remaining.count,
-            formatDoneCount: remaining.formatDoneCount,
-            formatTargetCount: remaining.formatTargetCount,
-            enabled: PomodoroStore.loadSettings().effectiveStartedEntryLiveActivityEnabled,
-            displayContext: liveActivityContext
+        let startedItems = StartedEntryLiveActivityActionHandler.startedItems(
+            linkStore: store,
+            taskStore: taskStore,
+            visibleCards: cards
         )
-        RemainingLiveActivityManager.sync(
-            remainingCount: remaining.count,
-            nextTitle: remaining.nextTitle,
-            nextTitles: remaining.nextTitles,
-            nextTasks: remaining.nextTasks,
-            nextTag: remaining.nextTag,
-            nearCount: remaining.nearCount,
-            selectionMode: remaining.mode,
-            nextTask: remaining.nextTask,
-            formatDoneCount: remaining.formatDoneCount,
-            formatTargetCount: remaining.formatTargetCount,
-            enabled: remaining.showsLiveActivity,
-            // Stale at the next logical day, or sooner when a
-            // task enters the near range / passes its start or
-            // deadline; the next existing sync recomputes.
-            staleDate: [DayBoundary(
-                minutes: taskStore.dayBoundaryMinutes
-            ).nextBoundary(after: Date()),
-            remaining.nextChangeAt].compactMap { $0 }.min(),
-            displayContext: liveActivityContext,
-            reassertPriorityOnForeground:
-                reassertPriorityOnForeground
-        )
+        let startedEnabled = PomodoroStore.loadSettings()
+            .effectiveStartedEntryLiveActivityEnabled
+        // Stale at the next logical day, or sooner when a
+        // task enters the near range / passes its start or
+        // deadline; the next existing sync recomputes.
+        let remainingStaleDate = [DayBoundary(
+            minutes: taskStore.dayBoundaryMinutes
+        ).nextBoundary(after: Date()),
+        remaining.nextChangeAt].compactMap { $0 }.min()
+        if reassertPriorityOnForeground {
+            // Foreground return only: sync Pomodoro, started
+            // entries and remaining tasks in that order while
+            // holding the gate, deferring every intermediate
+            // priority re-assertion, then re-assert Dynamic
+            // Island priority exactly once at the end. This
+            // covers remaining content that changed as well as
+            // content that did not: iOS may have dropped the
+            // activity from the Dynamic Island either way while
+            // it stayed on the Lock Screen. Ordinary syncs
+            // below keep their previous behaviour and do not
+            // re-send priority on every content update.
+            let remainingCount = remaining.count
+            let remainingNextTitle = remaining.nextTitle
+            let remainingNextTitles = remaining.nextTitles
+            let remainingNextTasks = remaining.nextTasks
+            let remainingNextTag = remaining.nextTag
+            let remainingNearCount = remaining.nearCount
+            let remainingMode = remaining.mode
+            let remainingNextTask = remaining.nextTask
+            let formatDoneCount = remaining.formatDoneCount
+            let formatTargetCount = remaining.formatTargetCount
+            let remainingEnabled = remaining.showsLiveActivity
+            Task {
+                await LiveActivitySyncGate.shared.acquire()
+                // One coordinator for the Pomodoro side: current
+                // phase saved, next-phase notification, ambient,
+                // Live Activity with this screen's appearance,
+                // and widget timelines force-reloaded when the
+                // phase rolled over while the app was away (the
+                // snapshot publish above cannot see that change).
+                // The full Watch snapshot was just published, so
+                // the coordinator does not publish it again.
+                await PomodoroSyncCoordinator
+                    .reconcileAndWaitWhileLocked(
+                        source: "前面復帰",
+                        displayContext: liveActivityContext,
+                        publishWatch: false,
+                        deferPriorityRefresh: true)
+                await StartedEntryLiveActivityManager
+                    .syncAndWaitWhileLocked(
+                        items: startedItems,
+                        totalCount: remainingCount,
+                        formatDoneCount: formatDoneCount,
+                        formatTargetCount: formatTargetCount,
+                        enabled: startedEnabled,
+                        displayContext: liveActivityContext,
+                        deferPriorityRefresh: true)
+                await RemainingLiveActivityManager
+                    .syncAndWaitWhileLocked(
+                        remainingCount: remainingCount,
+                        nextTitle: remainingNextTitle,
+                        nextTitles: remainingNextTitles,
+                        nextTasks: remainingNextTasks,
+                        nextTag: remainingNextTag,
+                        nearCount: remainingNearCount,
+                        selectionMode: remainingMode,
+                        nextTask: remainingNextTask,
+                        formatDoneCount: formatDoneCount,
+                        formatTargetCount: formatTargetCount,
+                        enabled: remainingEnabled,
+                        staleDate: remainingStaleDate,
+                        displayContext: liveActivityContext,
+                        deferPriorityRefresh: true)
+                await LiveActivityDynamicIslandPriority
+                    .refreshAllWhileLocked()
+                await LiveActivitySyncGate.shared.release()
+            }
+        } else {
+            // One coordinator for the Pomodoro side, as above.
+            PomodoroSyncCoordinator.reconcile(
+                source: "前面復帰",
+                displayContext: liveActivityContext,
+                publishWatch: false)
+            StartedEntryLiveActivityManager.sync(
+                items: startedItems,
+                totalCount: remaining.count,
+                formatDoneCount: remaining.formatDoneCount,
+                formatTargetCount: remaining.formatTargetCount,
+                enabled: startedEnabled,
+                displayContext: liveActivityContext
+            )
+            RemainingLiveActivityManager.sync(
+                remainingCount: remaining.count,
+                nextTitle: remaining.nextTitle,
+                nextTitles: remaining.nextTitles,
+                nextTasks: remaining.nextTasks,
+                nextTag: remaining.nextTag,
+                nearCount: remaining.nearCount,
+                selectionMode: remaining.mode,
+                nextTask: remaining.nextTask,
+                formatDoneCount: remaining.formatDoneCount,
+                formatTargetCount: remaining.formatTargetCount,
+                enabled: remaining.showsLiveActivity,
+                staleDate: remainingStaleDate,
+                displayContext: liveActivityContext
+            )
+        }
         notificationCompletions += completions
         notificationRefreshTask?.cancel()
         let context = RemainingNotificationContext(
@@ -13904,6 +13969,7 @@ extension URL: @retroactive Identifiable { public var id: String { absoluteStrin
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("7.72", ["直近0件・未完0件のロック画面と表示例で、文言とキャラクターを縦中央に表示するようにしました。", "アプリを前面に戻したときに、未完了表示がDynamic Islandへ戻るように見直しました。", "中サイズとスタンバイのポモドーロウィジェットで、トマトと段階名の表示を見直しました。"]),
         ("7.71", ["小さいポモドーロウィジェットの段階名と残り時間が重なる表示を直しました。"]),
         ("7.70", ["ポモドーロと開始中の残り時間・経過時間とボタンの表示、未完了表示の表示例とキャラクターの位置、ポモドーロ記録一覧とテンプレート欄を見直しました。"]),
         ("7.69", ["ポモドーロの残り時間とボタンの表示、未完了表示の右の数字と表示例、記録一覧の検索条件を見直し、操作が止まりにくくなるよう直しました。"]),
