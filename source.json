@@ -20,7 +20,7 @@
       "version": "7.64",
       "buildVersion": "264",
       "versionDate": "2026-12-28T04:26:45Z",
-      "versionDescription": "毎日ちょっとずつ 7.64",
+      "versionDescription": "ポモドーロのプリセットと環境音、ウィジェットの操作とアイコン、日付なしタスク、大きい文字表示、タイトルの省略表示を見直しました。",
       "downloadURL": "https://github.com/ya-builds/hello-ios-app/releases/download/v7.64/HelloApp.ipa",
       "size": 13326381,
       "versions": [
@@ -28,7 +28,7 @@
           "version": "7.64",
           "buildVersion": "264",
           "date": "2026-12-28T04:26:45Z",
-          "localizedDescription": "毎日ちょっとずつ 7.64",
+          "localizedDescription": "ポモドーロのプリセットと環境音、ウィジェットの操作とアイコン、日付なしタスク、大きい文字表示、タイトルの省略表示を見直しました。",
           "downloadURL": "https://github.com/ya-builds/hello-ios-app/releases/download/v7.64/HelloApp.ipa",
           "size": 13326381,
           "sha256": "901d9a28764bc1f491273a70906f890cffe0db8ef0ba2ec8712d44efe35fe5c0",
