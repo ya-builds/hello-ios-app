@@ -19,19 +19,19 @@
       "tintColor": "14B8A6",
       "version": "7.70",
       "buildVersion": "270",
-      "versionDate": "2026-12-28T08:11:05Z",
-      "versionDescription": "毎日ちょっとずつ 7.70",
+      "versionDate": "2026-12-28T08:14:52Z",
+      "versionDescription": "ポモドーロと開始中の残り時間・経過時間とボタンの表示、未完了表示の表示例とキャラクターの位置、ポモドーロ記録一覧とテンプレート欄を見直しました。",
       "downloadURL": "https://github.com/ya-builds/hello-ios-app/releases/download/v7.70/HelloApp.ipa",
-      "size": 13516223,
+      "size": 13536665,
       "versions": [
         {
           "version": "7.70",
           "buildVersion": "270",
-          "date": "2026-12-28T08:11:05Z",
-          "localizedDescription": "毎日ちょっとずつ 7.70",
+          "date": "2026-12-28T08:14:52Z",
+          "localizedDescription": "ポモドーロと開始中の残り時間・経過時間とボタンの表示、未完了表示の表示例とキャラクターの位置、ポモドーロ記録一覧とテンプレート欄を見直しました。",
           "downloadURL": "https://github.com/ya-builds/hello-ios-app/releases/download/v7.70/HelloApp.ipa",
-          "size": 13516223,
-          "sha256": "569127fde23a7e069143780a1f452a80c076529d600e8b669ac4a411b2a06317",
+          "size": 13536665,
+          "sha256": "44cb1c963b6482d1933ec345454999a41ba3674ed263bbd04d68c3254867effe",
           "minOSVersion": "17.0"
         }
       ],
