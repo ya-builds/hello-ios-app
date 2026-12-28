@@ -27,6 +27,11 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
         // The scene may not have existed at launch; the
         // overlay also installs itself on scene activation.
         NetworkActivityOverlay.installIfNeeded()
+        // Launch / foreground return: an auto-started phase
+        // is saved and synced to every surface here, even
+        // before (or without) the list screen refreshing.
+        PomodoroSyncCoordinator.reconcile(
+            source: "前面復帰", forceSync: true)
     }
 
     func application(_ application: UIApplication, performActionFor shortcutItem: UIApplicationShortcutItem, completionHandler: @escaping (Bool) -> Void) {
@@ -47,8 +52,11 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
 
     func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse) async {
         // Notification taps/actions reattach any Live Activity that
-        // iOS dismissed while the app was away.
-        await PomodoroLiveActivityManager.syncCurrentAndWait()
+        // iOS dismissed while the app was away, and reconcile
+        // an auto-started phase to every surface (widgets
+        // force-reloaded) through the one coordinator.
+        await PomodoroSyncCoordinator.reconcileAndWait(
+            source: "通知タップ", forceSync: true)
         await StartedEntryLiveActivityActionHandler.syncCurrentStoredAndWait()
         let userInfo = response.notification.request.content.userInfo
         // A plain tap that opens a screen in the app: remember

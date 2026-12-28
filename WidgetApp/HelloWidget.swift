@@ -216,6 +216,25 @@ enum WidgetIconSizeOption: String, AppEnum {
     }
 }
 
+/// Start-time display for one list widget, chosen in its
+/// long-press configuration. アプリの設定に従う is the
+/// default, so widgets already placed keep their current
+/// look; 表示する / 表示しない override the app-side
+/// remaining/started 時刻を表示 settings for this widget
+/// only. Like every long-press setting, this is outside
+/// settings reset and backup.
+enum WidgetTimeDisplayOption: String, AppEnum {
+    case automatic, show, hide
+    static var typeDisplayRepresentation =
+        TypeDisplayRepresentation(name: "時刻表示")
+    static var caseDisplayRepresentations:
+        [WidgetTimeDisplayOption: DisplayRepresentation] = [
+        .automatic: "アプリの設定に従う",
+        .show: "表示する",
+        .hide: "表示しない"
+    ]
+}
+
 /// The one extra action beside 再生・済み・一時停止, chosen
 /// per widget in its long-press configuration. なし is the
 /// default; a site turns 明日にする into 今日はやらない,
@@ -267,7 +286,7 @@ extension View {
 
 struct HelloWidgetConfigurationIntent: WidgetConfigurationIntent {
     static var title: LocalizedStringResource = "毎日ちょっとずつ"
-    static var description = IntentDescription("表示するタグ、背景、操作の仕方を選べます。再生と済みは常に表示され、一時停止と追加操作（今日はやらない／明日にする）はここで選べます。")
+    static var description = IntentDescription("表示するタグ、背景、操作の仕方、時刻表示を選べます。再生と済みは常に表示され、一時停止と追加操作（今日はやらない／明日にする）はここで選べます。")
 
     @Parameter(title: "表示するタグ")
     var tag: WidgetTagEntity?
@@ -304,8 +323,11 @@ struct HelloWidgetConfigurationIntent: WidgetConfigurationIntent {
     @Parameter(title: "一時停止を表示", default: false)
     var showsPause: Bool
 
-    @Parameter(title: "追加操作", default: .none)
+    @Parameter(title: "追加操作", default: WidgetAdditionalActionOption.none)
     var additionalAction: WidgetAdditionalActionOption
+
+    @Parameter(title: "時刻表示", default: .automatic)
+    var timeDisplay: WidgetTimeDisplayOption
 
     init() {}
 
@@ -323,6 +345,7 @@ struct HelloWidgetConfigurationIntent: WidgetConfigurationIntent {
             \.$iconSize
             \.$showsPause
             \.$additionalAction
+            \.$timeDisplay
         }
     }
 }
@@ -663,6 +686,7 @@ private struct ResolvedWidgetConfig {
     var iconSize: WidgetIconSizeOption
     var showsPause: Bool
     var additionalAction: PhoneWidgetAdditionalAction
+    var timeDisplay: WidgetTimeDisplayOption
 }
 
 private func resolveConfig(entry: HelloWidgetEntry, family: WidgetFamily) -> ResolvedWidgetConfig {
@@ -712,7 +736,8 @@ private func resolveConfig(entry: HelloWidgetEntry, family: WidgetFamily) -> Res
             appDefaultRaw: defaults.textColor),
         iconSize: config.iconSize,
         showsPause: config.showsPause,
-        additionalAction: config.additionalAction.shared
+        additionalAction: config.additionalAction.shared,
+        timeDisplay: config.timeDisplay
     )
 }
 
@@ -1068,7 +1093,7 @@ struct HelloWidgetView: View {
     private func homeView(day: PhoneWidgetDay?, entries: [PhoneWidgetEntry]) -> some View {
         let limit = family == .systemLarge ? 5 : 3
         let rows = homeRows(entry: entry, config: config).rows
-        return ZStack(alignment: .bottomTrailing) {
+        return ZStack(alignment: .bottomLeading) {
             VStack(alignment: .leading, spacing: family == .systemLarge ? 6 : 4) {
                 if config.tagDeleted {
                     Spacer()
@@ -1116,13 +1141,14 @@ struct HelloWidgetView: View {
                    alignment: .topLeading)
 
             if config.showCharacter, !rows.isEmpty, !config.tagDeleted {
-                // Like the Pomodoro widget: large in the bottom-right,
-                // faded so it sits behind the rows like a background
-                // and the titles and buttons stay readable. Drawn
-                // over the row cards because their near-opaque
-                // background would otherwise hide it almost entirely;
-                // at this opacity it reads as a backdrop, and it
-                // never intercepts taps.
+                // Like the Pomodoro widget: large in the
+                // bottom-left, away from the right-aligned
+                // time and buttons. Faded so it reads as a
+                // background and the titles stay readable;
+                // drawn over the row cards because their
+                // near-opaque background would otherwise hide
+                // it almost entirely. It never intercepts
+                // taps.
                 WidgetCharacterFace(characterID: entry.snapshot?.characterID ?? "bear",
                                     sleeping: false,
                                     size: family == .systemLarge ? 168 : 118,
@@ -1132,7 +1158,7 @@ struct HelloWidgetView: View {
                                     themeColorRaw: entry.snapshot?.themeColorRaw ?? "teal")
                     .opacity(0.22)
                     .allowsHitTesting(false)
-                    .offset(x: 18, y: 18)
+                    .offset(x: -18, y: 18)
             }
         }
     }
@@ -1290,8 +1316,21 @@ struct HelloWidgetView: View {
     }
 
     private func widgetShowsTime(started: Bool) -> Bool {
-        started ? kindSettings.startedWidgetShowsTime
-            : kindSettings.remainingWidgetShowsTime
+        // This widget's long-press 時刻表示 wins over the
+        // app-side remaining/started settings; the default
+        // follows those settings, so already-placed widgets
+        // do not change. Home and lock rectangular share
+        // this judgement through startTimeText.
+        switch config.timeDisplay {
+        case .automatic:
+            return started
+                ? kindSettings.startedWidgetShowsTime
+                : kindSettings.remainingWidgetShowsTime
+        case .show:
+            return true
+        case .hide:
+            return false
+        }
     }
 
     /// The chosen 超過の色 for an overdue row's name/time text,
@@ -1326,12 +1365,18 @@ struct HelloWidgetView: View {
         item: PhoneWidgetEntry, day: PhoneWidgetDay,
         action: PhoneWidgetRowAction
     ) -> some View {
-        // 再生・済み・一時停止 sit on the accent disc; the
-        // additional action (skip / tomorrow) on a pale one,
-        // as before. play.circle / pause.circle carry their
-        // own ring, so they are drawn larger than the paw to
-        // read at the same weight inside the disc.
+        // The disc colour matches the app list (play teal,
+        // pause orange, done paw green), with only play /
+        // pause taking the widget's 超過の色 while overdue.
+        // The additional action (skip / tomorrow) stays on
+        // a pale disc. play.circle / pause.circle carry
+        // their own ring, so they are drawn larger than the
+        // paw to read at the same weight inside the disc.
         let isAdditional = action == .skip || action == .tomorrow
+        let started = isStarted(item: item, day: day)
+        let discColor = action.widgetColor(
+            overdueColor: overdueTextColor(
+                item: item, started: started))
         let glyphSize: CGFloat
         switch action {
         case .start, .pause: glyphSize = 20
@@ -1343,9 +1388,8 @@ struct HelloWidgetView: View {
             logicalDay: day.logicalDay)) {
             ZStack {
                 Circle()
-                    .fill(isAdditional
-                          ? Color.white.opacity(0.9)
-                          : Color(hex: theme.accentHex))
+                    .fill(discColor
+                          ?? Color.white.opacity(0.9))
                 Image(systemName: action.symbolName)
                     .font(.system(
                         size: glyphSize * iconAppliedScale,
@@ -1505,7 +1549,14 @@ struct HelloWidgetView: View {
         // The capsule height stays fixed so the row does not
         // jump with the icon size; only the glyph scales.
         // calendar.badge.plus is detailed, so it is drawn a
-        // little larger than the others.
+        // little larger than the others. Glyph colours match
+        // the home screen and app list; additional actions
+        // stay pale.
+        let started = isStarted(item: item, day: day)
+        let glyphColor = action.widgetColor(
+            overdueColor: overdueTextColor(
+                item: item, started: started))
+            ?? Color.white.opacity(0.65)
         return Button(intent: HelloWidgetActionIntent(
             entryID: item.id, action: action.rawValue,
             logicalDay: day.logicalDay)) {
@@ -1514,6 +1565,7 @@ struct HelloWidgetView: View {
                     size: (action == .tomorrow ? 22 : 20)
                         * iconAppliedScale,
                     weight: .bold))
+                .foregroundStyle(glyphColor)
                 .frame(maxWidth: .infinity)
                 .frame(height: 36)
                 .background(Color.white.opacity(0.18),
@@ -1659,9 +1711,8 @@ struct PomodoroWidgetIntent: AppIntent {
             return .result()
         }
         PomodoroDiagnostic.record("ウィジェットボタン \(action) 受付")
-        _ = PomodoroStore.perform(action: action)
-        await PomodoroLiveActivityManager.syncCurrentAndWait(source: "ウィジェット経由")
-        WidgetCenter.shared.reloadAllTimelines()
+        await PomodoroSyncCoordinator.performAndWait(
+            action: action, source: "ウィジェット経由")
         return .result()
     }
 }
@@ -1731,7 +1782,16 @@ struct PomodoroWidgetProvider: AppIntentTimelineProvider {
         if entries.last.map({ $0.date < midnight }) ?? true {
             entries.append(makeEntry(at: midnight, configuration: configuration))
         }
-        return Timeline(entries: entries, policy: .after(midnight))
+        // When the pre-built phase entries run out before
+        // midnight (auto-start chaining through many phases),
+        // reload at the last pre-built phase end so the next
+        // phases are generated instead of showing a stale
+        // phase until midnight.
+        let reloadAt = cursor.state.phase.isRunningPhase
+            && cursor.state.pausedRemainingSeconds == nil
+            && entries.count > 8
+            ? min(midnight, cursor.date) : midnight
+        return Timeline(entries: entries, policy: .after(reloadAt))
     }
 
     private func makeEntry(at date: Date,
@@ -1915,7 +1975,7 @@ struct PomodoroWidgetView: View {
                         .frame(width: 104)
                 }
             default:
-                ZStack(alignment: .bottomTrailing) {
+                ZStack(alignment: .bottomLeading) {
                     // Character sits behind the text like a background,
                     // faded so the time and labels stay readable and
                     // never truncate beside it.
@@ -1931,15 +1991,18 @@ struct PomodoroWidgetView: View {
                         )
                         .opacity(0.22)
                         .allowsHitTesting(false)
-                        .offset(x: 14, y: 14)
+                        .offset(x: -14, y: 14)
                     }
                     VStack(alignment: .leading, spacing: family == .systemSmall ? 6 : 8) {
                         SurfaceTitlePriorityRow(spacing: 5) {
                           HStack(spacing: 5) {
-                            TomatoIcon(
-                                size: (family == .systemSmall
-                                       ? 22 : 24)
-                                    * iconAppliedScale)
+                            // Small: the tomato sits on the
+                            // outer frame's top-left corner
+                            // (overlay below), not beside the
+                            // time, so the card stays wide.
+                            if family != .systemSmall {
+                                TomatoIcon(size: 24 * iconAppliedScale)
+                            }
                             if family != .systemSmall || state.phase != .idle {
                                 Text(state.phase.label)
                                     .surfaceTitleClipped()
@@ -1966,6 +2029,13 @@ struct PomodoroWidgetView: View {
                 .background(theme.cardColor(darkAppearance: colorScheme == .dark).opacity(0.96), in: RoundedRectangle(cornerRadius: 18))
                 .overlay(RoundedRectangle(cornerRadius: 18).stroke(appColor.opacity(0.45), lineWidth: 1.5))
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+                .overlay(alignment: .topLeading) {
+                    if family == .systemSmall {
+                        TomatoIcon(size: 22 * iconAppliedScale)
+                            .offset(x: -2, y: -2)
+                            .allowsHitTesting(false)
+                    }
+                }
             }
             }
         }
@@ -2744,8 +2814,17 @@ struct StandByProvider: AppIntentTimelineProvider {
             groups: [boundaryDates, moments], limit: 64).map {
             makeEntry(at: $0, configuration: configuration)
         }
+        // Same rule as the Pomodoro widget: when the
+        // pre-built phase-end moments run out, reload at the
+        // last one instead of waiting for midnight.
+        var reloadAt = max(midnight, now.addingTimeInterval(900))
+        if moments.count == 8, let lastMoment = moments.last,
+           cursorState.phase.isRunningPhase,
+           cursorState.pausedRemainingSeconds == nil {
+            reloadAt = min(reloadAt, lastMoment)
+        }
         return Timeline(entries: entries,
-                        policy: .after(max(midnight, now.addingTimeInterval(900))))
+                        policy: .after(reloadAt))
     }
 
     private func makeEntry(at date: Date,

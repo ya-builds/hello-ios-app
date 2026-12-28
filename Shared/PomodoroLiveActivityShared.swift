@@ -95,14 +95,9 @@ struct PomodoroLiveActivityIntent: LiveActivityIntent {
             return .result()
         }
         PomodoroDiagnostic.record("LAボタン \(action) 受付")
-        _ = PomodoroStore.perform(action: action)
-        #if MAIN_APP
-        await MainActor.run { WatchSyncManager.shared.publishPomodoroUpdate() }
-        #endif
-        PomodoroDiagnostic.record("同期開始待ち LAボタン経由")
-        await PomodoroLiveActivityManager.syncCurrentAndWait(source: "LAボタン経由")
+        await PomodoroSyncCoordinator.performAndWait(
+            action: action, source: "LAボタン経由")
         PomodoroDiagnostic.record("LAボタン \(action) 完了")
-        WidgetCenter.shared.reloadAllTimelines()
         return .result()
     }
 }
@@ -593,6 +588,23 @@ actor PomodoroLiveActivityManager {
         await shared.syncNow(
             state: PomodoroStore.loadEffectiveState(),
             settings: PomodoroStore.loadSettings(),
+            displayContext: displayContext,
+            source: source
+        )
+    }
+
+    /// Awaited variant with an explicit state/settings pair,
+    /// for the sync coordinator, which has already calculated
+    /// the current phase.
+    static func syncAndWait(
+        state: PomodoroState,
+        settings: PomodoroSettings,
+        displayContext: PomodoroLiveActivityDisplayContext? = nil,
+        source: String = "その他"
+    ) async {
+        await shared.syncNow(
+            state: state,
+            settings: settings,
             displayContext: displayContext,
             source: source
         )

@@ -148,15 +148,13 @@ func updateLiveActivitySettings(
     mutate(&updated)
     updated = updated.normalized
     settings.wrappedValue = updated
+    // Saving reconciles the Pomodoro Live Activity, widget
+    // timelines, notification, ambient sound and Watch
+    // through the one coordinator, with the newest values.
     PomodoroStore.saveSettings(updated)
-    PomodoroLiveActivityManager.sync(
-        state: PomodoroStore.loadEffectiveState(),
-        settings: updated
-    )
     // Reconciles started entries and remaining tasks with the
     // new settings, so changes reach Dynamic Island at once.
     StartedEntryLiveActivityActionHandler.syncCurrentStored()
-    WidgetCenter.shared.reloadAllTimelines()
 }
 
 func liveActivitySettingsBinding<Value>(
@@ -1019,15 +1017,17 @@ struct RemainingStartedCommonRows: View {
 }
 
 /// ウィジェット section of one kind's set: the same item for
-/// both kinds, separate values. App settings only; the
-/// long-press widget configuration does not carry this.
+/// both kinds, separate values. A placed widget's
+/// long-press 時刻表示 can override this for that widget
+/// only; that long-press choice stays outside settings
+/// reset and backup.
 struct WidgetKindSettingsRows: View {
     var kind: RemainingStartedKind
     @Binding var showsTime: Bool
 
     var body: some View {
         Toggle("時刻を表示", isOn: $showsTime)
-        Text("開始時刻があるものは、名前の横に「9:00」のように出ます。開始時刻のないサイトもウィジェットには出ますが、直近の対象にはなりません。")
+        Text("開始時刻があるものは、名前の横に「9:00」のように出ます。期限は出ません。置いたウィジェットを長押ししたときの「時刻表示」で、そのウィジェットだけ表示する・表示しないに変えられます。長押しで変えた設定は、設定の初期化とバックアップの対象外です。開始時刻のないサイトもウィジェットには出ますが、直近の対象にはなりません。")
             .font(.caption)
             .foregroundStyle(.secondary)
     }
@@ -1119,8 +1119,15 @@ struct WidgetKindPreview: View {
                                         weight: .bold))
                                     .foregroundStyle(.white)
                                     .frame(width: 32, height: 32)
-                                    .background(Color.accentColor,
-                                                in: Circle())
+                                    .background(
+                                        action.widgetColor(
+                                            overdueColor:
+                                                index == 0
+                                                ? overdueColor
+                                                : nil)
+                                            ?? Color.white
+                                                .opacity(0.9),
+                                        in: Circle())
                                     .accessibilityLabel(
                                         "\(row.title)を\(action.accessibilityVerb)")
                             case .startedLabel:
@@ -1704,7 +1711,7 @@ struct PhoneWidgetSettingsSection: View {
     }
 
     private var preview: some View {
-        ZStack(alignment: .bottomTrailing) {
+        ZStack(alignment: .bottomLeading) {
             switch background {
             case "photo" where widgetPhoto.enabled:
                 if let photo = SurfacePhotoLocalStore.loadImage(.widget) {
@@ -1799,7 +1806,11 @@ struct PhoneWidgetSettingsSection: View {
                                                 height: 34
                                                     * previewIconScale)
                                             .background(
-                                                Color(hex: theme.accentHex),
+                                                action.widgetColor(
+                                                    overdueColor:
+                                                        previewOverdueColor(entry))
+                                                    ?? Color.white
+                                                        .opacity(0.9),
                                                 in: Circle())
                                             .accessibilityLabel(
                                                 "\(entry.title)を\(action.accessibilityVerb)")
@@ -1830,15 +1841,16 @@ struct PhoneWidgetSettingsSection: View {
             .environment(\.dynamicTypeSize, previewDynamicTypeSize)
 
             if showCharacter, !characterHidden, !previewEntries.isEmpty {
-                // Match the medium widget: large in the bottom-right,
-                // faded behind the rows like a background.
+                // Match the medium widget: large in the
+                // bottom-left, away from the right-aligned
+                // time and buttons, faded like a background.
                 CharacterPortrait(themeColor: Color(hex: theme.accentHex), happy: true,
                                   accessory: accessoryID, scarfColor: scarfColor,
                                   sleeping: false,
                                   character: characterID, size: 118)
                     .opacity(0.22)
                     .allowsHitTesting(false)
-                    .offset(x: 18, y: 18)
+                    .offset(x: -18, y: 18)
             }
         }
         .frame(height: 168)

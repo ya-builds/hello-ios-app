@@ -2348,6 +2348,14 @@ enum PomodoroStore {
         writeSettings(stamped, to: sharedDefaults)
         #if os(iOS)
         NotificationCenter.default.post(name: changedNotification, object: nil)
+        // Every settings entrance (Pomodoro screen, Live
+        // Activity settings, reset, backup restore) re-syncs
+        // through the one coordinator, so widget timelines
+        // and the Live Activity content snapshot are rebuilt
+        // with the newest auto-start values instead of
+        // keeping the previous ones.
+        PomodoroSyncCoordinator.reconcile(
+            source: "設定変更", settingsChanged: true)
         #endif
     }
 
@@ -2430,8 +2438,13 @@ enum PomodoroStore {
     }
 
     /// Applies a widget/app action string and returns the new state.
+    /// Unless `synchronize` is off (the coordinator's awaited
+    /// variant reconciles right after), the result is pushed
+    /// to every surface through the one coordinator, whichever
+    /// entrance the action came from.
     @discardableResult
-    static func perform(action: String, at date: Date = Date()) -> PomodoroState {
+    static func perform(action: String, at date: Date = Date(),
+                        synchronize: Bool = true) -> PomodoroState {
         let settings = loadSettings()
         var state = loadEffectiveState(at: date)
         let before = state
@@ -2466,12 +2479,13 @@ enum PomodoroStore {
             "操作 \(action) 前=\(PomodoroDiagnostic.summary(before))"
             + " 後=\(PomodoroDiagnostic.summary(result))"
             + (result.updatedAt > state.updatedAt ? " 保存済みの新しい状態を採用" : ""))
-        schedulePhaseEndNotification(for: result)
         #if os(iOS)
-        PomodoroDiagnostic.record("同期予約 操作経由 状態=\(PomodoroDiagnostic.summary(result))")
-        PomodoroLiveActivityManager.sync(
-            state: result, settings: settings, source: "操作経由")
+        if synchronize {
+            PomodoroSyncCoordinator.reconcile(
+                source: "操作経由", forceSync: true)
+        }
         #endif
+        _ = synchronize
         return result
     }
 

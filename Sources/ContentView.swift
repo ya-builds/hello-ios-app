@@ -4119,8 +4119,11 @@ struct ContentView: View {
             .onReceive(NotificationCenter.default.publisher(for: WatchSyncManager.actionReceivedNotification)) { _ in if !appLockGate.isLocked { applyPendingWatchActions() } }
             .onReceive(NotificationCenter.default.publisher(for: WatchSyncManager.snapshotRequestedNotification)) { _ in publishWatchSnapshot() }
             .onReceive(NotificationCenter.default.publisher(for: PomodoroStore.changedNotification)) { _ in
+                // State/settings saves already reconciled the
+                // Pomodoro surfaces through the coordinator;
+                // the list screen only republishes its full
+                // Watch snapshot (entries included) here.
                 publishWatchSnapshot()
-                PomodoroAmbientSoundPlayer.shared.syncCurrent()
             }
             .onReceive(NotificationCenter.default.publisher(for: OrphanCleanup.taskVersionsDeletedNotification)) { _ in
                 // Cleanup removed unused frozen versions from
@@ -6500,8 +6503,6 @@ struct ContentView: View {
 
     private func refreshNotifications(requestPermission: Bool = false, firstLaunch: Bool = false, completion: (() -> Void)? = nil) {
         cleanDeliveredFinishedNotifications()
-        PomodoroStore.schedulePhaseEndNotification(for: PomodoroStore.loadEffectiveState())
-        PomodoroAmbientSoundPlayer.shared.syncCurrent()
         publishWatchSnapshot()
         publishWidgetSnapshot()
         // Reconcile Live Activities with the current started entries
@@ -6520,7 +6521,18 @@ struct ContentView: View {
             appLockDisplayRaw: AppLockStore.currentConfig()
                 .effectiveWidgetDisplay.rawValue
         )
-        PomodoroLiveActivityManager.syncCurrent(displayContext: liveActivityContext)
+        // One coordinator for the Pomodoro side: current
+        // phase saved, next-phase notification, ambient,
+        // Live Activity with this screen's appearance, and
+        // widget timelines force-reloaded when the phase
+        // rolled over while the app was away (the snapshot
+        // publish above cannot see that change). The full
+        // Watch snapshot was just published, so the
+        // coordinator does not publish it again.
+        PomodoroSyncCoordinator.reconcile(
+            source: "前面復帰",
+            displayContext: liveActivityContext,
+            publishWatch: false)
         let remaining = StartedEntryLiveActivityActionHandler.remainingSummary(
             linkStore: store,
             taskStore: taskStore
@@ -11973,9 +11985,10 @@ struct ContentView: View {
                 futureRepeatPreviewDays =
                     FutureRepeatPreviewSettings.normalized(
                         behavior.futureRepeatPreviewDays)
+                // Saving reconciles Live Activity, widgets
+                // and Watch through the coordinator.
                 PomodoroStore.saveSettings(
                     behavior.pomodoro ?? PomodoroSettings())
-                WidgetCenter.shared.reloadAllTimelines()
                 // Missing in an older backup means off. A
                 // state carried as on is checked once after
                 // the restore (no permission is requested).
@@ -12020,7 +12033,6 @@ struct ContentView: View {
                 futureRepeatPreviewDays =
                     FutureRepeatPreviewSettings.defaultDays
                 PomodoroStore.saveSettings(PomodoroSettings())
-                WidgetCenter.shared.reloadAllTimelines()
                 healthSteps.importState(nil)
                 weatherTasks.importState(nil)
                 TimeoutSettingsStore.reset()
@@ -13759,6 +13771,7 @@ extension URL: @retroactive Identifiable { public var id: String { absoluteStrin
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("7.66", ["ポモドーロの自動開始後の同期と、ウィジェットの表示を見直しました。"]),
         ("7.65", ["長いタイトルの表示、Dynamic Islandの0件表示、ポモドーロのプリセット名と環境音を見直しました。"]),
         ("7.64", ["ポモドーロのプリセットと環境音、ウィジェットの操作とアイコン、日付なしタスク、大きい文字表示、タイトルの省略表示を見直しました。"]),
         ("7.63", ["通信中表示と進捗バーの幅と位置を直しました。"]),

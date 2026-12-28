@@ -1276,11 +1276,17 @@ todayTags.includes(tags: item.tagNames)
         BackgroundWatchPublisher.publish(linkStore: linkStore,
                                          taskStore: taskStore)
 
-        // Live Activities
+        // Live Activities. The Pomodoro reconciliation goes
+        // through the one coordinator (current phase saved,
+        // next-phase notification, ambient, Live Activity,
+        // widget timelines force-reloaded when the phase
+        // rolled over). The Watch snapshot above already
+        // carries the current Pomodoro state, so the
+        // coordinator does not publish it again.
         RemainingNotificationSettings.migrateMasterEnabledIfNeeded()
-        PomodoroStore.schedulePhaseEndNotification(
-            for: PomodoroStore.loadEffectiveState())
-        await PomodoroLiveActivityManager.syncCurrentAndWait()
+        await PomodoroSyncCoordinator.reconcileAndWait(
+            source: "背景ホーム画面更新", forceSync: true,
+            publishWatch: false)
         await StartedEntryLiveActivityActionHandler.syncCurrentStoredAndWait()
 
         // Notifications

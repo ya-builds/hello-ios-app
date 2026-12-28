@@ -72,6 +72,23 @@ private struct SurfaceTitleClippedModifier: ViewModifier {
     }
 }
 
+extension PhoneWidgetRowAction {
+    /// Widget action colour matching the app list: play is
+    /// teal, pause is orange, and the done paw is green.
+    /// Only play/pause take the widget's 超過の色 while
+    /// overdue; nil from the caller (not overdue, or 色なし)
+    /// keeps the usual colour. Additional actions return
+    /// nil so each surface can keep its pale treatment.
+    func widgetColor(overdueColor: Color?) -> Color? {
+        switch self {
+        case .start: return overdueColor ?? .teal
+        case .pause: return overdueColor ?? .orange
+        case .done: return .green
+        case .skip, .tomorrow: return nil
+        }
+    }
+}
+
 extension View {
     func surfaceTitleClipped() -> some View {
         modifier(SurfaceTitleClippedModifier())
@@ -101,8 +118,14 @@ private struct SurfaceTitlePriorityLayout: Layout {
         let width = proposal.width
             ?? (titleIdeal.width + gap + trailingSize.width)
         let titleWidth = max(0, width - gap - trailingSize.width)
+        // Measure the title at its ideal height. Offering
+        // the row's proposed height let a title whose only
+        // content is a fixed-size icon (the small Pomodoro
+        // widget at idle, where the phase label is hidden)
+        // collapse to no height inside its max-width frame,
+        // so the tomato vanished and the time moved up.
         let titleSize = title.sizeThatFits(
-            ProposedViewSize(width: titleWidth, height: proposal.height))
+            ProposedViewSize(width: titleWidth, height: nil))
         return CGSize(
             width: max(width, trailingSize.width),
             height: max(titleSize.height, trailingSize.height))
@@ -128,7 +151,7 @@ private struct SurfaceTitlePriorityLayout: Layout {
         let titleWidth = max(
             0, bounds.width - gap - trailingSize.width)
         let titleSize = title.sizeThatFits(
-            ProposedViewSize(width: titleWidth, height: bounds.height))
+            ProposedViewSize(width: titleWidth, height: nil))
         func yOffset(for height: CGFloat) -> CGFloat {
             alignment == .top
                 ? bounds.minY
@@ -137,7 +160,7 @@ private struct SurfaceTitlePriorityLayout: Layout {
         title.place(
             at: CGPoint(x: bounds.minX, y: yOffset(for: titleSize.height)),
             proposal: ProposedViewSize(
-                width: titleWidth, height: bounds.height))
+                width: titleWidth, height: titleSize.height))
         trailing.place(
             at: CGPoint(
                 x: bounds.maxX - trailingSize.width,
@@ -165,6 +188,7 @@ struct SurfaceTitlePriorityRow<Title: View, Trailing: View>: View {
         ) {
             title()
                 .frame(maxWidth: .infinity, alignment: .leading)
+                .fixedSize(horizontal: false, vertical: true)
             trailing()
         }
     }

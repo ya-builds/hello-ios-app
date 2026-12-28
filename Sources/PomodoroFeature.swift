@@ -12,39 +12,43 @@ final class PomodoroViewModel: ObservableObject {
     @Published private(set) var state: PomodoroState
 
     init() {
-        settings = PomodoroStore.loadSettings()
-        state = PomodoroStore.loadEffectiveState()
+        // Opening the screen is a reconciliation entrance:
+        // an auto-started phase is saved and synced to every
+        // surface, not only shown here.
+        let result = PomodoroSyncCoordinator.reconcile(
+            source: "ポモドーロ画面")
+        settings = result.settings
+        state = result.state
     }
 
     func refresh() {
-        settings = PomodoroStore.loadSettings()
-        let previous = state
-        state = PomodoroStore.loadEffectiveState()
-        // Only reschedule when the state actually changed; this runs
-        // every second while the screen is open, and deleting and
-        // re-adding the notification each time can race its firing.
-        if state != previous {
-            PomodoroStore.schedulePhaseEndNotification(for: state)
-        }
-        PomodoroAmbientSoundPlayer.shared.sync(
-            state: state, settings: settings)
+        // Runs every second while the screen is open. The
+        // coordinator only re-syncs when the phase actually
+        // changed, so the phase-end notification is not
+        // deleted and re-added each second (which could race
+        // its firing); the ambient player sync stays
+        // idempotent inside it.
+        let result = PomodoroSyncCoordinator.reconcile(
+            source: "ポモドーロ画面")
+        settings = result.settings
+        state = result.state
     }
 
     func updateSettings(_ newSettings: PomodoroSettings) {
         settings = newSettings.normalized
+        // Saving settings reconciles through the coordinator
+        // (notification, ambient, Live Activity, widgets,
+        // Watch). The started-entry activity keeps its own
+        // sync because its content is not Pomodoro's.
         PomodoroStore.saveSettings(settings)
-        PomodoroAmbientSoundPlayer.shared.sync(
-            state: state, settings: settings)
-        PomodoroLiveActivityManager.sync(state: state, settings: settings)
+        state = PomodoroStore.loadEffectiveState()
         StartedEntryLiveActivityActionHandler.syncCurrentStored()
-        WidgetCenter.shared.reloadAllTimelines()
     }
 
     func perform(_ action: String) {
+        // perform reconciles through the coordinator.
         state = PomodoroStore.perform(action: action)
-        PomodoroAmbientSoundPlayer.shared.sync(
-            state: state, settings: settings)
-        WidgetCenter.shared.reloadAllTimelines()
+        settings = PomodoroStore.loadSettings()
     }
 }
 
@@ -495,11 +499,11 @@ struct PomodoroView: View {
     }
 
     private func syncLiveActivity() {
-        PomodoroLiveActivityManager.sync(
-            state: model.state,
-            settings: model.settings,
-            displayContext: liveActivityDisplayContext
-        )
+        // Same coordinator, with this screen's appearance
+        // context for the Live Activity.
+        PomodoroSyncCoordinator.reconcile(
+            source: "ポモドーロ画面",
+            displayContext: liveActivityDisplayContext)
     }
 
     @ViewBuilder
@@ -747,15 +751,17 @@ final class PomodoroAmbientSoundPlayer {
                 start(settings.ambientSound)
             }
             if let endsAt = state.endsAt {
-                let workItem = DispatchWorkItem { [weak self] in
+                let workItem = DispatchWorkItem {
                     Task { @MainActor in
-                        guard let self else { return }
-                        let state = PomodoroStore.loadEffectiveState()
-                        PomodoroStore.schedulePhaseEndNotification(
-                            for: state)
-                        self.sync(
-                            state: state,
-                            settings: PomodoroStore.loadSettings())
+                        // The phase ended while the sound kept
+                        // the app alive in the background:
+                        // reconcile everything (next-phase
+                        // notification, ambient stop/restart,
+                        // Live Activity, widgets, Watch), not
+                        // only the sound.
+                        PomodoroSyncCoordinator.reconcile(
+                            source: "環境音の段階終了",
+                            forceSync: true)
                     }
                 }
                 phaseEndWorkItem = workItem

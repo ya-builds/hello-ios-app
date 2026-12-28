@@ -105,19 +105,46 @@ struct PomodoroProvider: TimelineProvider {
     }
 
     func getTimeline(in context: Context, completion: @escaping (Timeline<PomodoroEntry>) -> Void) {
-        let entry = currentEntry()
-        let state = entry.pomodoro?.state.effective(at: entry.date)
-        // Wake at the phase end so the face switches to the awaiting
-        // state; otherwise refresh periodically. The countdown text
-        // itself ticks every second without timeline reloads.
-        let next: Date
-        if let state, state.phase.isRunningPhase, !state.isPaused,
-           let endsAt = state.endsAt, endsAt > entry.date {
-            next = endsAt
-        } else {
-            next = entry.date.addingTimeInterval(15 * 60)
+        let now = Date()
+        let pomodoro = WatchSharedStore.loadSnapshot()?.pomodoro
+        var entries = [PomodoroEntry(date: now, pomodoro: pomodoro)]
+        // An entry at each phase end, following auto-start
+        // into the next phases with the settings the iPhone
+        // sent, the same pre-built switching as the iPhone
+        // widget. The countdown text itself ticks every
+        // second without timeline reloads.
+        if let pomodoro {
+            var cursor = pomodoro.state.effective(
+                at: now, settings: pomodoro.settings)
+            var cursorDate = now
+            for _ in 0..<8 {
+                guard cursor.phase.isRunningPhase, !cursor.isPaused,
+                      let endsAt = cursor.endsAt,
+                      endsAt > cursorDate else { break }
+                entries.append(PomodoroEntry(
+                    date: endsAt, pomodoro: pomodoro))
+                cursor = pomodoro.state.effective(
+                    at: endsAt, settings: pomodoro.settings)
+                cursorDate = endsAt
+            }
+            if entries.count > 1 {
+                // Reload at the last pre-built phase end when
+                // auto-start is still chaining, so further
+                // phases are generated; otherwise refresh
+                // periodically as before.
+                let last = entries[entries.count - 1].date
+                let next = cursor.phase.isRunningPhase
+                    && !cursor.isPaused
+                    ? last
+                    : last.addingTimeInterval(15 * 60)
+                completion(Timeline(entries: entries,
+                                    policy: .after(next)))
+                return
+            }
         }
-        completion(Timeline(entries: [entry], policy: .after(next)))
+        completion(Timeline(
+            entries: entries,
+            policy: .after(now.addingTimeInterval(15 * 60))))
     }
 
     private func currentEntry() -> PomodoroEntry {
@@ -131,7 +158,12 @@ struct PomodoroComplicationView: View {
     var entry: PomodoroEntry
 
     private var state: PomodoroState? {
-        entry.pomodoro?.state.effective(at: entry.date)
+        // The settings travel with the snapshot; without
+        // them an auto-started phase would show as
+        // 集中おわり / 休憩おわり here.
+        entry.pomodoro.map {
+            $0.state.effective(at: entry.date, settings: $0.settings)
+        }
     }
 
     private var phaseLabel: String {

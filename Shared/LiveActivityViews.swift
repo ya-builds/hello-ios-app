@@ -499,13 +499,18 @@ extension PomodoroLiveActivityAttributes.ContentState {
         ).effective(at: date, settings: settings)
     }
 
+    // The clock decides, not the stale flag: iOS may redraw
+    // the activity after the phase end without having marked
+    // it stale yet, and the label must already show the
+    // auto-started phase then. `isStale` stays in the
+    // signature for the previews that pass it.
     func effectivePhase(isStale: Bool) -> PomodoroPhase {
-        guard isStale else { return phase }
+        _ = isStale
         return effectiveState().phase
     }
 
     func effectiveCompletedCount(isStale: Bool) -> Int {
-        guard isStale else { return completedFocusCount }
+        _ = isStale
         return effectiveState().completedFocusCount
     }
 }
@@ -535,19 +540,14 @@ struct PomodoroLiveActivityTimer: View {
     var isStale: Bool = false
 
     var body: some View {
-        let effective = isStale ? state.effectiveState() : nil
-        if let effective, effective.phase.isRunningPhase,
+        let effective = state.effectiveState()
+        if effective.phase.isRunningPhase,
            !effective.isPaused, let endsAt = effective.endsAt,
            endsAt > Date() {
             Text(timerInterval: Date()...endsAt, countsDown: true)
                 .lineLimit(1)
                 .minimumScaleFactor(0.7)
-        } else if state.phase.isRunningPhase, !state.isPaused,
-           let endsAt = state.endsAt, endsAt > Date(), !isStale {
-            Text(timerInterval: Date()...endsAt, countsDown: true)
-                .lineLimit(1)
-                .minimumScaleFactor(0.7)
-        } else if let paused = state.pausedRemainingSeconds {
+        } else if let paused = effective.pausedRemainingSeconds {
             Text(PomodoroStore.formatRemaining(paused))
                 .lineLimit(1)
         } else {
@@ -605,6 +605,12 @@ struct PomodoroLiveActivityLockContent: View {
         state.lockCharacterSize.pointSize(standard: 54)
     }
 
+    /// Phase advanced by the clock with the auto-start
+    /// snapshot in the content, for the progress bar.
+    private var effectiveState: PomodoroState {
+        state.effectiveState()
+    }
+
     var body: some View {
         if state.appLockDisplay == .hide {
             HStack(spacing: 8) {
@@ -640,7 +646,7 @@ struct PomodoroLiveActivityLockContent: View {
                                 .font(.subheadline.weight(.semibold))
                                 .opacity(0.88)
                         }
-                        if state.isPaused {
+                        if effectiveState.isPaused {
                             Text("停止中")
                                 .font(.subheadline.weight(.semibold))
                                 .opacity(0.88)
@@ -653,13 +659,13 @@ struct PomodoroLiveActivityLockContent: View {
                         .lineLimit(1)
                         .fixedSize()
                 }
-                if let endsAt = state.endsAt,
-                   state.phase.isRunningPhase,
-                   !state.isPaused,
-                   endsAt > Date(), !isStale {
+                if let endsAt = effectiveState.endsAt,
+                   effectiveState.phase.isRunningPhase,
+                   !effectiveState.isPaused,
+                   endsAt > Date() {
                     ProgressView(
                         timerInterval: endsAt.addingTimeInterval(
-                            -TimeInterval(max(1, state.phaseDurationSeconds))
+                            -TimeInterval(max(1, effectiveState.phaseDurationSeconds))
                         )...endsAt,
                         countsDown: false
                     ) {

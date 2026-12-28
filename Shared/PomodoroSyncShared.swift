@@ -1,0 +1,153 @@
+#if os(iOS)
+import Foundation
+import WidgetKit
+
+/// The one Pomodoro reconciliation path.
+///
+/// Auto-start is calculated from the stored phase end and the
+/// current settings; no app code runs at the phase-end moment
+/// while the app is stopped. Every entrance that can run code
+/// therefore funnels through here: calculate the current phase,
+/// persist it when it changed, and then bring the phase-end
+/// notification, ambient sound, Live Activity, widget timelines
+/// and Watch copy to that same state. Display-only surfaces
+/// (widget timelines, the Live Activity content snapshot and
+/// the Watch complication) carry the settings they need to
+/// advance by the clock until one of these entrances runs.
+enum PomodoroSyncCoordinator {
+    struct Result {
+        var state: PomodoroState
+        var settings: PomodoroSettings
+        /// The stored phase had already rolled into another
+        /// phase (auto-started, or finished into an awaiting
+        /// state) when this reconciliation ran.
+        var changed: Bool
+    }
+
+    /// Fire-and-forget reconciliation for entrances that cannot
+    /// await (screens, settings saves, foreground return).
+    /// The Live Activity update is queued on its manager actor;
+    /// everything else happens before returning.
+    @discardableResult
+    static func reconcile(
+        source: String = "その他",
+        forceSync: Bool = false,
+        settingsChanged: Bool = false,
+        displayContext: PomodoroLiveActivityDisplayContext? = nil,
+        publishWatch: Bool = true
+    ) -> Result {
+        reconcileNow(
+            source: source,
+            forceSync: forceSync,
+            settingsChanged: settingsChanged,
+            displayContext: displayContext,
+            publishWatch: publishWatch,
+            syncLiveActivity: true)
+    }
+
+    /// Awaited reconciliation for intents and background work,
+    /// so the Live Activity update finishes before the process
+    /// may be stopped again.
+    @discardableResult
+    static func reconcileAndWait(
+        source: String = "その他",
+        forceSync: Bool = false,
+        settingsChanged: Bool = false,
+        displayContext: PomodoroLiveActivityDisplayContext? = nil,
+        publishWatch: Bool = true
+    ) async -> Result {
+        let result = reconcileNow(
+            source: source,
+            forceSync: forceSync,
+            settingsChanged: settingsChanged,
+            displayContext: displayContext,
+            publishWatch: publishWatch,
+            syncLiveActivity: false)
+        await PomodoroLiveActivityManager.syncAndWait(
+            state: result.state,
+            settings: result.settings,
+            displayContext: displayContext,
+            source: source)
+        return result
+    }
+
+    /// Manual action plus awaited reconciliation, for widget,
+    /// Live Activity and shortcut intents.
+    @discardableResult
+    static func performAndWait(
+        action: String,
+        source: String
+    ) async -> PomodoroState {
+        let state = PomodoroStore.perform(
+            action: action, synchronize: false)
+        await reconcileAndWait(source: source, forceSync: true)
+        return state
+    }
+
+    private static func reconcileNow(
+        source: String,
+        forceSync: Bool,
+        settingsChanged: Bool,
+        displayContext: PomodoroLiveActivityDisplayContext?,
+        publishWatch: Bool,
+        syncLiveActivity: Bool
+    ) -> Result {
+        let stored = PomodoroStore.loadState()
+        let settings = PomodoroStore.loadSettings()
+        // Persists the rolled-over phase (auto-started next
+        // phase, long break, or awaiting state) when the
+        // stored phase end has passed, chaining through as
+        // many phases as elapsed.
+        let state = PomodoroStore.loadEffectiveState()
+        let changed = state != stored
+        let shouldSync = changed || forceSync || settingsChanged
+        if changed {
+            PomodoroDiagnostic.record(
+                "自動開始同期 \(source) "
+                + "\(PomodoroDiagnostic.summary(stored)) → "
+                + PomodoroDiagnostic.summary(state))
+        }
+        if shouldSync {
+            // Exactly one phase-end notification: the current
+            // phase's. Future phases are not pre-scheduled.
+            PomodoroStore.schedulePhaseEndNotification(for: state)
+            // Force the reload even when the widget snapshot
+            // content is unchanged: the Pomodoro state and
+            // auto-start settings live outside that snapshot,
+            // so its change check cannot see this transition.
+            WidgetCenter.shared.reloadAllTimelines()
+        }
+        if syncLiveActivity,
+           shouldSync || displayContext != nil {
+            PomodoroLiveActivityManager.sync(
+                state: state,
+                settings: settings,
+                displayContext: displayContext,
+                source: source)
+        }
+        #if MAIN_APP
+        // Ambient sound and the Watch copy live in the app
+        // process. The player sync is idempotent and also
+        // (re)arms its phase-end work item, so it runs on
+        // every reconciliation, not only on changes; the
+        // Watch publish is limited to actual changes and
+        // explicit entrances.
+        let publishWatchNow = shouldSync && publishWatch
+        let syncAppSurfaces: @MainActor () -> Void = {
+            PomodoroAmbientSoundPlayer.shared.sync(
+                state: state, settings: settings)
+            if publishWatchNow {
+                WatchSyncManager.shared.publishPomodoroUpdate()
+            }
+        }
+        if Thread.isMainThread {
+            MainActor.assumeIsolated(syncAppSurfaces)
+        } else {
+            Task { @MainActor in syncAppSurfaces() }
+        }
+        #endif
+        return Result(state: state, settings: settings,
+                      changed: changed)
+    }
+}
+#endif

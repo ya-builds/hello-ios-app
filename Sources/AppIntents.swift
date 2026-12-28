@@ -511,23 +511,27 @@ struct StartPomodoroPocketLinkIntent: AppIntent {
     static var openAppWhenRun = false
 
     func perform() async throws -> some IntentResult {
-        let state = PomodoroStore.loadEffectiveState()
+        // Reconcile first: the stored phase may already have
+        // auto-started into the next one while the app was
+        // stopped, and every surface must see that before
+        // deciding whether there is anything to start.
+        let state = await PomodoroSyncCoordinator
+            .reconcileAndWait(source: "ショートカット", forceSync: true)
+            .state
         switch state.phase {
         case .idle, .awaitingFocus:
-            _ = PomodoroStore.perform(action: "startFocus")
+            await PomodoroSyncCoordinator.performAndWait(
+                action: "startFocus", source: "ショートカット")
         case .awaitingBreak:
             // Continue with the next phase instead of doing nothing:
             // the focus session already finished.
-            _ = PomodoroStore.perform(action: "startBreak")
+            await PomodoroSyncCoordinator.performAndWait(
+                action: "startBreak", source: "ショートカット")
         case .focus, .breakTime, .longBreak:
-            // Already running (or paused): leave it alone.
-            return .result()
+            // Already running (or paused): the reconciliation
+            // above already synced every surface.
+            break
         }
-        // Wait for the Live Activity update so it is not lost when
-        // this background process is stopped right after returning.
-        await MainActor.run { WatchSyncManager.shared.publishPomodoroUpdate() }
-        await PomodoroLiveActivityManager.syncCurrentAndWait()
-        WidgetCenter.shared.reloadAllTimelines()
         PocketLinkIntentData.notifyStoredDataChanged()
         return .result()
     }
@@ -539,14 +543,13 @@ struct EndPomodoroPocketLinkIntent: AppIntent {
     static var openAppWhenRun = false
 
     func perform() async throws -> some IntentResult {
-        let state = PomodoroStore.loadEffectiveState()
-        guard state.phase != .idle else {
-            return .result()
+        let state = await PomodoroSyncCoordinator
+            .reconcileAndWait(source: "ショートカット", forceSync: true)
+            .state
+        if state.phase != .idle {
+            await PomodoroSyncCoordinator.performAndWait(
+                action: "end", source: "ショートカット")
         }
-        _ = PomodoroStore.perform(action: "end")
-        await MainActor.run { WatchSyncManager.shared.publishPomodoroUpdate() }
-        await PomodoroLiveActivityManager.syncCurrentAndWait()
-        WidgetCenter.shared.reloadAllTimelines()
         PocketLinkIntentData.notifyStoredDataChanged()
         return .result()
     }
