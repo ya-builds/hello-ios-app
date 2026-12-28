@@ -20,7 +20,7 @@
       "version": "7.71",
       "buildVersion": "271",
       "versionDate": "2026-12-28T08:29:20Z",
-      "versionDescription": "毎日ちょっとずつ 7.71",
+      "versionDescription": "小さいポモドーロウィジェットの段階名と残り時間が重なる表示を直しました。",
       "downloadURL": "https://github.com/ya-builds/hello-ios-app/releases/download/v7.71/HelloApp.ipa",
       "size": 13540451,
       "versions": [
@@ -28,7 +28,7 @@
           "version": "7.71",
           "buildVersion": "271",
           "date": "2026-12-28T08:29:20Z",
-          "localizedDescription": "毎日ちょっとずつ 7.71",
+          "localizedDescription": "小さいポモドーロウィジェットの段階名と残り時間が重なる表示を直しました。",
           "downloadURL": "https://github.com/ya-builds/hello-ios-app/releases/download/v7.71/HelloApp.ipa",
           "size": 13540451,
           "sha256": "dfc4ffcd8b50547857ffdbd42b7926d82f43af6f34c04e450e0a96d1bdd27551",
