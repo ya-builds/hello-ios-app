@@ -115,8 +115,18 @@ private struct SurfaceTitlePriorityLayout: Layout {
         let trailingSize = trailing.sizeThatFits(.unspecified)
         let gap = trailingSize.width > 0 ? spacing : 0
         let titleIdeal = title.sizeThatFits(.unspecified)
+        // A title containing a max-width frame reports an
+        // infinite ideal width. Returning that (when the
+        // surface proposes no width, as the Dynamic Island
+        // expanded bottom region does) invalidates the
+        // whole island layout and it renders as an empty
+        // black bar, while the Lock Screen, which proposes
+        // a finite width, looked fine. Never return a
+        // non-finite size.
+        let finiteTitleWidth = titleIdeal.width.isFinite
+            ? titleIdeal.width : 0
         let width = proposal.width
-            ?? (titleIdeal.width + gap + trailingSize.width)
+            ?? (finiteTitleWidth + gap + trailingSize.width)
         let titleWidth = max(0, width - gap - trailingSize.width)
         // Measure the title at its ideal height. Offering
         // the row's proposed height let a title whose only
@@ -128,7 +138,10 @@ private struct SurfaceTitlePriorityLayout: Layout {
             ProposedViewSize(width: titleWidth, height: nil))
         return CGSize(
             width: max(width, trailingSize.width),
-            height: max(titleSize.height, trailingSize.height))
+            height: max(
+                titleSize.height.isFinite ? titleSize.height : 0,
+                trailingSize.height.isFinite
+                    ? trailingSize.height : 0))
     }
 
     func placeSubviews(
@@ -186,8 +199,11 @@ struct SurfaceTitlePriorityRow<Title: View, Trailing: View>: View {
         SurfaceTitlePriorityLayout(
             spacing: spacing, alignment: alignment
         ) {
+            // No max-width frame: the layout places the
+            // title with an explicit width, and a max-width
+            // frame makes its ideal width infinite (see
+            // the layout's finite guard).
             title()
-                .frame(maxWidth: .infinity, alignment: .leading)
                 .fixedSize(horizontal: false, vertical: true)
             trailing()
         }

@@ -354,10 +354,17 @@ enum NetworkActivityOverlay {
         // Island. Left: aligned with the left edge of
         // the clock, about the clock's width. Right:
         // from the Wi-Fi icon's left edge to the
-        // battery side, about two status icons wide.
+        // battery's right edge. On the measured device
+        // (402pt wide) the Wi-Fi icon starts 88pt from
+        // the right edge and the battery ends 48pt from
+        // it, so the bar is 40pt wide with a 48pt
+        // trailing margin. Narrowing the width alone
+        // (44pt, 14pt margin) left it starting at the
+        // battery instead.
         let barTop: CGFloat = 8
         let barWidth: CGFloat = 48
-        let indicatorWidth: CGFloat = 44
+        let indicatorWidth: CGFloat = 40
+        let indicatorTrailingMargin: CGFloat = 48
         let barHeight: CGFloat = 5
         NSLayoutConstraint.activate([
             indicator.topAnchor.constraint(
@@ -365,7 +372,7 @@ enum NetworkActivityOverlay {
                 constant: barTop),
             indicator.trailingAnchor.constraint(
                 equalTo: controller.view.trailingAnchor,
-                constant: -14),
+                constant: -indicatorTrailingMargin),
             indicator.widthAnchor.constraint(
                 equalToConstant: indicatorWidth),
             indicator.heightAnchor.constraint(

@@ -3166,11 +3166,14 @@ struct PomodoroLiveActivity: Widget {
                 DynamicIslandExpandedRegion(.leading) {
                     destinationLink(url: url) { pieces.expandedLeading }
                 }
+                // Center/trailing stay plain: wrapping an
+                // empty region in a Link keeps a blank
+                // region, and taps follow widgetURL anyway.
                 DynamicIslandExpandedRegion(.center) {
-                    destinationLink(url: url) { pieces.expandedCenter }
+                    pieces.expandedCenter
                 }
                 DynamicIslandExpandedRegion(.trailing) {
-                    destinationLink(url: url) { pieces.expandedTrailing }
+                    pieces.expandedTrailing
                 }
                 DynamicIslandExpandedRegion(.bottom) { pieces.expandedBottom }
             } compactLeading: {
@@ -3215,11 +3218,14 @@ struct StartedEntryLiveActivity: Widget {
                 DynamicIslandExpandedRegion(.leading) {
                     destinationLink(url: url) { pieces.expandedLeading }
                 }
+                // Center/trailing stay plain: wrapping an
+                // empty region in a Link keeps a blank
+                // region, and taps follow widgetURL anyway.
                 DynamicIslandExpandedRegion(.center) {
-                    destinationLink(url: url) { pieces.expandedCenter }
+                    pieces.expandedCenter
                 }
                 DynamicIslandExpandedRegion(.trailing) {
-                    destinationLink(url: url) { pieces.expandedTrailing }
+                    pieces.expandedTrailing
                 }
                 DynamicIslandExpandedRegion(.bottom) { pieces.expandedBottom }
             } compactLeading: {
@@ -3255,11 +3261,14 @@ struct RemainingLiveActivity: Widget {
                 DynamicIslandExpandedRegion(.leading) {
                     destinationLink(url: url) { pieces.expandedLeading }
                 }
+                // Center/trailing stay plain: wrapping an
+                // empty region in a Link keeps a blank
+                // region, and taps follow widgetURL anyway.
                 DynamicIslandExpandedRegion(.center) {
-                    destinationLink(url: url) { pieces.expandedCenter }
+                    pieces.expandedCenter
                 }
                 DynamicIslandExpandedRegion(.trailing) {
-                    destinationLink(url: url) { pieces.expandedTrailing }
+                    pieces.expandedTrailing
                 }
                 DynamicIslandExpandedRegion(.bottom) { pieces.expandedBottom }
             } compactLeading: {
