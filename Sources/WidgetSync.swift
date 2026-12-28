@@ -613,8 +613,9 @@ struct RemainingStartedLiveActivitySettingsScreen: View {
                 title: side == .left || side == .zeroLeft
                     ? "左側の固定テキスト" : "右側の固定テキスト",
                 text: fixedTextBinding(side),
-                defaultText: side == .left || side == .zeroLeft
-                    ? kind.defaultFixedText : nil,
+                defaultText: side == .zeroLeft
+                    ? "完了"
+                    : side == .left ? kind.defaultFixedText : nil,
                 values: LiveActivityDynamicIslandSettingsRows
                     .sampleValues(
                         kind: kind,
@@ -912,9 +913,17 @@ struct RemainingStartedKindSettingsSection: View {
                         .hasBeenCustomized {
                         // Start from the current normal items;
                         // this is the user's own switch, not a
-                        // conversion of existing settings.
+                        // conversion of existing settings. The
+                        // zero left fixed text keeps its own
+                        // initial value (完了 for new settings,
+                        // the saved value for existing ones)
+                        // instead of the normal 未完.
+                        let zeroFixedText =
+                            $0.remainingZeroDynamicIsland.fixedText
                         $0.remainingZeroDisplaySettings =
                             $0.remainingDisplaySettings
+                        $0.remainingZeroDynamicIsland.fixedText =
+                            zeroFixedText
                     }
                     $0.remainingZeroDynamicIsland.mode = mode
                 }
@@ -1524,7 +1533,8 @@ struct LiveActivityFixedTextAssistView: View {
     @Environment(\.dismiss) private var dismiss
     var title: String
     @Binding var text: String
-    /// 未完 / 開始 for the left side, nil for the right side.
+    /// 未完 / 開始 / 完了 (0件のとき) for the left side,
+    /// nil for the right side.
     var defaultText: String?
     var values: LiveActivityFixedTextValues
     @State private var draft: String
@@ -2571,12 +2581,12 @@ struct LiveActivityPreviewView: View {
     /// the remaining-rows height budget is derived from),
     /// the card keeps that full height, and the content
     /// keeps its ideal height centred vertically inside
-    /// it, as on the real Lock Screen. Centring (instead
-    /// of the earlier top alignment) keeps the 直近0 /
-    /// 未完0 header and tomato/character bar together in
-    /// the middle instead of leaving the gap below them;
-    /// the same centring applies to the Pomodoro and
-    /// started previews sharing this frame. The row
+    /// it, as on the real Lock Screen. The 直近0 / 未完0
+    /// sample fills the height instead, so its one-row
+    /// layout computes its own top margin from the full
+    /// 160pt, as on the real Lock Screen; the same
+    /// centring applies to the Pomodoro and started
+    /// previews sharing this frame. The row
     /// identity below also changes with the preview
     /// state, so the list re-measures the row height on
     /// every switch.

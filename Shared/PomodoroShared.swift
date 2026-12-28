@@ -174,16 +174,18 @@ enum RemainingZeroDynamicIslandMode: String, Codable, Equatable, CaseIterable {
 /// the normal remaining-task Dynamic Island settings, kept
 /// as one value so settings, backup, reset and Live Activity
 /// content cannot drop individual fields. Defaults match the
-/// normal defaults; switching to 個別に設定する in settings
-/// first copies the current normal values (see
-/// `hasBeenCustomized`).
+/// normal defaults except the left fixed text, which starts
+/// as 完了 at zero; switching to 個別に設定する in settings
+/// first copies the current normal values but keeps this
+/// fixed text (see `hasBeenCustomized`), so existing saved
+/// values are not replaced.
 struct RemainingZeroDynamicIslandSettings: Codable, Equatable, Hashable {
     var mode: RemainingZeroDynamicIslandMode = .followNormal
     var leadingItems: RemainingDynamicIslandLeadingItems = .default
     var nameCharacterLimit: Int = 6
     var rightDisplay: LiveActivityRightDisplay = .count
     var countDisplay: RemainingCountDisplay = .nearAndTotal
-    var fixedText: String = "未完"
+    var fixedText: String = "完了"
     var rightFixedText: String = ""
     /// True once the user has opened the custom values, so
     /// switching back and forth does not overwrite them with
@@ -2005,7 +2007,7 @@ struct PomodoroSettings: Codable, Equatable {
         if zeroIsland.fixedText
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .isEmpty {
-            zeroIsland.fixedText = "未完"
+            zeroIsland.fixedText = "完了"
         }
         // Presets: clamp each and drop duplicate ids. The
         // selected preset is never rewritten from the active

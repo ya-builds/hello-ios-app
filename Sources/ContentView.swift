@@ -14068,6 +14068,7 @@ extension URL: @retroactive Identifiable { public var id: String { absoluteStrin
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("7.76", ["0件のときの固定テキストの既定値を「完了」にしました。", "ロック画面の0件表示で、トマト・キャラクター・文言を同じ行に表示するようにしました。"]),
         ("7.75", ["再起動直後に保存データを読めない場合、読み直せるようにしました。", "データ確認画面のボタンを大きく離しました。", "使われていない表示用コピーを自動で整理するようにしました。", "横に並んだボタンが一緒に動く問題を直しました。", "ロック画面の0件表示とDynamic Islandの表示を見直しました。"]),
         ("7.74", ["ロック画面の0件表示で、文言とキャラクターを縦中央に表示するようにしました。", "診断からLive Activityを作り直せるようにしました。", "診断を消せるようにし、表示を見直しました。"]),
         ("7.73", ["アプリを前面に戻したときに、Dynamic Islandへ表示が戻るように見直しました。"]),

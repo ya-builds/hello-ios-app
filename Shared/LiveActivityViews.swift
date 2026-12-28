@@ -2248,11 +2248,7 @@ struct RemainingLiveActivityLockContent: View {
     }
 
     /// No rows to show (直近0件 with tasks remaining, or
-    /// 全0件): the header text stays centered where it is
-    /// and the character sits beside the tomato button
-    /// below, at the same place in both cases, instead of
-    /// beside the header where its position moved with
-    /// the header text's length.
+    /// 全0件).
     private var isZeroState: Bool {
         state.displayTasks.isEmpty
     }
@@ -2260,25 +2256,7 @@ struct RemainingLiveActivityLockContent: View {
     var body: some View {
         Group {
             if isZeroState {
-                // Zero state only: keep the header and the
-                // tomato/character bar together at their
-                // natural height and centre the pair in the
-                // full card height the Lock Screen
-                // proposes. The spacers make the centring
-                // explicit and put the extra card height
-                // above and below the pair; alignment alone
-                // left the header at the top and the
-                // character at the bottom on device
-                // (直近0件 and おしまい). The pair height is
-                // not fixed: fixing it to a computed height
-                // counted the character in both rows and
-                // split the pair apart inside the frame.
-                VStack(spacing: 0) {
-                    Spacer(minLength: 0)
-                    contentStack
-                    Spacer(minLength: 0)
-                }
-                .frame(maxHeight: .infinity)
+                zeroStateContent
             } else {
                 contentStack
             }
@@ -2287,6 +2265,67 @@ struct RemainingLiveActivityLockContent: View {
                                                 photo: state.photo))
         .background { LiveActivitySeasonalDecorations(backgroundHex: state.backgroundHex) }
         .liveActivityPhotoBackground(state.photo)
+    }
+
+    /// Zero state as one row split into columns, not two
+    /// rows: tomato at the left, character beside it, and
+    /// the header centred in the remaining column. The
+    /// row height is the tallest of the character (as
+    /// drawn, the existing bottom-bar height), the tomato
+    /// button (28, its existing label height) and the
+    /// header text size; with no character it is the
+    /// taller of the tomato button and the header. The
+    /// top margin is half the card height left over after
+    /// that row height, computed from the height the
+    /// Lock Screen (or the 160pt preview frame) proposes,
+    /// so the header cannot be squeezed into a separate
+    /// row above the character. Nothing is scaled down:
+    /// the character keeps its chosen size and place.
+    private var zeroStateContent: some View {
+        GeometryReader { geometry in
+            let rowHeight = max(
+                bottomBarHeight(standard: 42),
+                lockHeaderFontSize)
+            let topMargin = max(
+                0, (geometry.size.height - rowHeight) / 2)
+            HStack(spacing: 8) {
+                // Keep the tomato button's place (its label
+                // is 46x28) even while Pomodoro is running
+                // and no button shows, so the character
+                // beside it does not move to the left edge.
+                // A clear placeholder reserves the place
+                // explicitly; a frame on the empty button
+                // did not on device.
+                ZStack {
+                    Color.clear
+                    tomatoButton
+                }
+                .frame(width: 46, height: 28)
+                character(size: lockCharacterSize(standard: 42))
+                Spacer(minLength: 0)
+                headerText
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 14)
+            .frame(width: geometry.size.width,
+                   height: rowHeight)
+            .offset(y: topMargin)
+        }
+    }
+
+    private var tomatoButton: some View {
+        RemainingLiveActivityPomodoroButton(
+            state: state, interactive: interactive,
+            compactIcon: true,
+            previewShowsButton: previewShowsPomodoroButton)
+    }
+
+    private var headerText: some View {
+        Text(state.headerText)
+            .surfaceTitleClipped()
+            .font(.system(size: lockHeaderFontSize)
+                .weight(.semibold))
+            .lineLimit(1)
     }
 
     private var contentStack: some View {
@@ -2305,25 +2344,21 @@ struct RemainingLiveActivityLockContent: View {
                     heightBudget: 144 - bottomBarHeight(standard: 26)
                 )
                 HStack(spacing: 8) {
-                    RemainingLiveActivityPomodoroButton(
-                        state: state, interactive: interactive,
-                        compactIcon: true,
-                        previewShowsButton: previewShowsPomodoroButton)
+                    tomatoButton
                     Spacer(minLength: 4)
                     character(size: lockCharacterSize(standard: 26))
                 }
                 .frame(height: bottomBarHeight(standard: 26))
             } else {
+                // Rows hidden but tasks remaining: the
+                // character sits beside the header, as
+                // before. The zero state is the separate
+                // one-row layout above and never reaches
+                // this stack.
                 SurfaceTitlePriorityRow(spacing: 10) {
                     HStack(spacing: 10) {
-                        if !isZeroState {
-                            character(size: lockCharacterSize(standard: 42))
-                        }
-                        Text(state.headerText)
-                            .surfaceTitleClipped()
-                            .font(.system(size: lockHeaderFontSize)
-                                .weight(.semibold))
-                            .lineLimit(1)
+                        character(size: lockCharacterSize(standard: 42))
+                        headerText
                     }
                 } trailing: {
                     // No large count here: the header already
@@ -2332,49 +2367,13 @@ struct RemainingLiveActivityLockContent: View {
                     // number only duplicates it.
                     EmptyView()
                 }
-                // With rows hidden but tasks remaining, the
-                // character sits beside the header and the
-                // row keeps its height. In the zero state
-                // the character is in the bar below, so the
-                // header row is the text's natural height
-                // and the pair stays together.
-                .frame(height: isZeroState
-                       ? nil : headerHeightWithCharacter)
+                .frame(height: headerHeightWithCharacter)
                 HStack(spacing: 8) {
-                    if isZeroState {
-                        // Keep the tomato button's place
-                        // (its label is 46x28) even while
-                        // Pomodoro is running and no button
-                        // shows, so the character beside it
-                        // does not move to the left edge.
-                        // A clear placeholder reserves the
-                        // place explicitly; a frame on the
-                        // empty button did not on device.
-                        ZStack {
-                            Color.clear
-                            RemainingLiveActivityPomodoroButton(
-                                state: state,
-                                interactive: interactive,
-                                compactIcon: true,
-                                previewShowsButton:
-                                    previewShowsPomodoroButton)
-                        }
-                        .frame(width: 46, height: 28)
-                    } else {
-                        RemainingLiveActivityPomodoroButton(
-                            state: state, interactive: interactive,
-                            compactIcon: true,
-                            previewShowsButton:
-                                previewShowsPomodoroButton)
-                            .frame(height: 28)
-                    }
-                    if isZeroState {
-                        character(size: lockCharacterSize(standard: 42))
-                    }
+                    tomatoButton
+                        .frame(height: 28)
                     Spacer(minLength: 4)
                 }
-                .frame(height: isZeroState
-                       ? bottomBarHeight(standard: 42) : 28)
+                .frame(height: 28)
             }
         }
         .padding(.horizontal, 14)
