@@ -14068,6 +14068,7 @@ extension URL: @retroactive Identifiable { public var id: String { absoluteStrin
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("7.77", ["未完了通知ルールで通常の日と休みの日を分けられるようにし、通知ルールを複製できるようにしました。"]),
         ("7.76", ["0件のときの固定テキストの既定値を「完了」にしました。", "ロック画面の0件表示で、トマト・キャラクター・文言を同じ行に表示するようにしました。"]),
         ("7.75", ["再起動直後に保存データを読めない場合、読み直せるようにしました。", "データ確認画面のボタンを大きく離しました。", "使われていない表示用コピーを自動で整理するようにしました。", "横に並んだボタンが一緒に動く問題を直しました。", "ロック画面の0件表示とDynamic Islandの表示を見直しました。"]),
         ("7.74", ["ロック画面の0件表示で、文言とキャラクターを縦中央に表示するようにしました。", "診断からLive Activityを作り直せるようにしました。", "診断を消せるようにし、表示を見直しました。"]),
@@ -16984,12 +16985,30 @@ struct ReminderListView: View, Equatable {
                     ForEach(notificationStore.rules) { rule in
                         RemainingNotificationRuleRow(
                             rule: rule,
-                            isIndividualOverallRule: rule.id == notificationStore.individualOverallRuleID
+                            individualOverallLabel: notificationStore
+                                .individualOverallLabel(for: rule)
                         ) {
                             editingRule = rule
                         } onEnabledChanged: { enabled in
                             notificationStore.setRuleEnabled(rule, enabled: enabled)
                             onNotificationsChanged(enabled)
+                        }
+                        // Leading swipe duplicates the rule
+                        // (off, directly below). No full swipe
+                        // and no long-press menu, so it cannot
+                        // fight the long-press drag reorder,
+                        // the row tap, the toggle, or the
+                        // trailing swipe delete.
+                        .swipeActions(edge: .leading,
+                                      allowsFullSwipe: false) {
+                            Button {
+                                notificationStore.duplicateRule(rule)
+                                onNotificationsChanged(false)
+                            } label: {
+                                Label("複製",
+                                      systemImage: "plus.square.on.square")
+                            }
+                            .tint(.blue)
                         }
                     }
                     .onDelete { offsets in
@@ -17022,7 +17041,7 @@ struct ReminderListView: View, Equatable {
                 } header: {
                     Text("未完了通知")
                 } footer: {
-                    Text("残りがなくなると止まります。あとから追加した場合、今日の通知タイミングが残っていればその時刻に、残っていなければ追加した時点で通知します。")
+                    Text("残りがなくなると止まります。あとから追加した場合、今日の通知タイミングが残っていればその時刻に、残っていなければ追加した時点で通知します。ルールを右へスワイプすると複製できます。複製はオフで元の真下に入ります。")
                 }
 
                 Section("署名更新") {
