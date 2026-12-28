@@ -20,7 +20,7 @@
       "version": "7.61",
       "buildVersion": "261",
       "versionDate": "2026-12-28T01:54:21Z",
-      "versionDescription": "毎日ちょっとずつ 7.61",
+      "versionDescription": "通信中表示と進捗バーを追加し、画面のチラチラと設定画面の開閉状態を直しました。",
       "downloadURL": "https://github.com/ya-builds/hello-ios-app/releases/download/v7.61/HelloApp.ipa",
       "size": 13195901,
       "versions": [
@@ -28,7 +28,7 @@
           "version": "7.61",
           "buildVersion": "261",
           "date": "2026-12-28T01:54:21Z",
-          "localizedDescription": "毎日ちょっとずつ 7.61",
+          "localizedDescription": "通信中表示と進捗バーを追加し、画面のチラチラと設定画面の開閉状態を直しました。",
           "downloadURL": "https://github.com/ya-builds/hello-ios-app/releases/download/v7.61/HelloApp.ipa",
           "size": 13195901,
           "sha256": "1c64ebe0718372967b40762bed7f1f517ee4108aae7794c4115fb7aa83f566ca",
