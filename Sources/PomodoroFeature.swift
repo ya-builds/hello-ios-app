@@ -10,6 +10,7 @@ import WidgetKit
 final class PomodoroViewModel: ObservableObject {
     @Published private(set) var settings: PomodoroSettings
     @Published private(set) var state: PomodoroState
+    @Published private(set) var records: [PomodoroRecord] = []
 
     init() {
         // Opening the screen is a reconciliation entrance:
@@ -19,6 +20,7 @@ final class PomodoroViewModel: ObservableObject {
             source: "ポモドーロ画面")
         settings = result.settings
         state = result.state
+        records = PomodoroStore.loadRecords()
     }
 
     func refresh() {
@@ -30,8 +32,26 @@ final class PomodoroViewModel: ObservableObject {
         // idempotent inside it.
         let result = PomodoroSyncCoordinator.reconcile(
             source: "ポモドーロ画面")
+        let stateChanged = result.state != state
         settings = result.settings
         state = result.state
+        if stateChanged {
+            records = PomodoroStore.loadRecords()
+        }
+    }
+
+    func refreshRecords() {
+        records = PomodoroStore.loadRecords()
+    }
+
+    func deleteRecord(_ record: PomodoroRecord) {
+        PomodoroStore.deleteRecord(id: record.id)
+        records = PomodoroStore.loadRecords()
+    }
+
+    func restoreRecord(_ record: PomodoroRecord) {
+        PomodoroStore.restoreRecord(record)
+        records = PomodoroStore.loadRecords()
     }
 
     func updateSettings(_ newSettings: PomodoroSettings) {
@@ -49,6 +69,7 @@ final class PomodoroViewModel: ObservableObject {
         // perform reconciles through the coordinator.
         state = PomodoroStore.perform(action: action)
         settings = PomodoroStore.loadSettings()
+        records = PomodoroStore.loadRecords()
     }
 }
 
@@ -75,6 +96,7 @@ struct PomodoroView: View {
     @State private var deletingPreset: PomodoroPreset?
     @State private var presetNameText = ""
     @State private var previewingAmbient = false
+    @State private var showingRecords = false
 
     private var seasonalTheme: SeasonalThemeDefinition { rewardPoints.resolvedTheme }
     private var themeColor: Color {
@@ -400,6 +422,18 @@ struct PomodoroView: View {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("閉じる") { dismiss() }
                 }
+                ToolbarItem(placement: .primaryAction) {
+                    Button {
+                        model.refreshRecords()
+                        showingRecords = true
+                    } label: {
+                        Image(systemName: "list.bullet.rectangle")
+                    }
+                    .accessibilityLabel("記録一覧")
+                }
+            }
+            .sheet(isPresented: $showingRecords) {
+                PomodoroRecordListView(model: model)
             }
             .onAppear {
                 customFocusText = String(model.settings.focusMinutes)
@@ -693,6 +727,131 @@ struct PomodoroView: View {
         change(&settings)
         model.updateSettings(settings)
         customFocusText = String(model.settings.focusMinutes)
+    }
+}
+
+/// Finished Pomodoro steps, newest first, one step per row.
+/// Deleting is a left swipe with a five-second undo, the same
+/// shape as the other lists.
+struct PomodoroRecordListView: View {
+    @ObservedObject var model: PomodoroViewModel
+    @Environment(\.dismiss) private var dismiss
+    @State private var deletedRecord: PomodoroRecord?
+    @State private var undoToken = UUID()
+
+    var body: some View {
+        NavigationStack {
+            Group {
+                if model.records.isEmpty {
+                    VStack(spacing: 8) {
+                        Image(systemName: "list.bullet.rectangle")
+                            .font(.title2)
+                            .foregroundStyle(.secondary)
+                        Text("まだ記録がありません")
+                            .foregroundStyle(.secondary)
+                    }
+                    .frame(maxWidth: .infinity,
+                           maxHeight: .infinity)
+                } else {
+                    List {
+                        ForEach(model.records) { record in
+                            recordRow(record)
+                                .swipeActions(
+                                    edge: .trailing,
+                                    allowsFullSwipe: true
+                                ) {
+                                    Button(role: .destructive) {
+                                        delete(record)
+                                    } label: {
+                                        Label("削除",
+                                              systemImage: "trash")
+                                    }
+                                }
+                        }
+                    }
+                }
+            }
+            .navigationTitle("記録一覧")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("閉じる") { dismiss() }
+                }
+            }
+            .overlay(alignment: .bottom) {
+                if deletedRecord != nil {
+                    HStack(spacing: 12) {
+                        Text("記録を削除しました")
+                        Button("取り消す") { undoDelete() }
+                            .fontWeight(.semibold)
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 10)
+                    .background(.regularMaterial, in: Capsule())
+                    .shadow(radius: 4, y: 2)
+                    .padding(.bottom, 12)
+                }
+            }
+            .onAppear { model.refreshRecords() }
+        }
+    }
+
+    private func recordRow(_ record: PomodoroRecord) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text("\(dateRangeText(record))　\(record.phase.label) \(durationText(record.totalSeconds))")
+                .fixedSize(horizontal: false, vertical: true)
+            if record.pausedSeconds > 0 {
+                Text("うち\(durationText(record.pausedSeconds))一時停止")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .padding(.vertical, 2)
+    }
+
+    private func delete(_ record: PomodoroRecord) {
+        model.deleteRecord(record)
+        deletedRecord = record
+        let token = UUID()
+        undoToken = token
+        Task { @MainActor in
+            try? await Task.sleep(
+                nanoseconds: 5_000_000_000)
+            if undoToken == token {
+                deletedRecord = nil
+            }
+        }
+    }
+
+    private func undoDelete() {
+        guard let deletedRecord else { return }
+        model.restoreRecord(deletedRecord)
+        self.deletedRecord = nil
+        undoToken = UUID()
+    }
+
+    private func dateRangeText(_ record: PomodoroRecord) -> String {
+        let day = DateFormatter()
+        day.dateFormat = "M/d"
+        let time = DateFormatter()
+        time.dateFormat = "HH:mm"
+        let start = "\(day.string(from: record.startedAt)) \(time.string(from: record.startedAt))"
+        if Calendar.current.isDate(
+            record.startedAt, inSameDayAs: record.endedAt) {
+            return "\(start)〜\(time.string(from: record.endedAt))"
+        }
+        return "\(start)〜\(day.string(from: record.endedAt)) \(time.string(from: record.endedAt))"
+    }
+
+    private func durationText(_ seconds: Int) -> String {
+        let value = max(0, seconds)
+        if value >= 3600 {
+            return String(
+                format: "%d:%02d:%02d",
+                value / 3600, (value % 3600) / 60, value % 60)
+        }
+        return String(format: "%d:%02d", value / 60, value % 60)
     }
 }
 

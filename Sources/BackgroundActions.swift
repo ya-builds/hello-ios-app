@@ -2837,6 +2837,10 @@ enum CombinedBackupBuilder {
             dailyNotePhotoDataByDayKey: dailyNotePhotoData.isEmpty
                 ? nil : dailyNotePhotoData,
             doneHistory: doneHistory.isEmpty ? nil : doneHistory,
+            // Always written (empty included) so a replace
+            // restore can tell "no records" from an older
+            // backup that never recorded them.
+            pomodoroRecords: PomodoroStore.loadRecords(),
             siteStorage: siteStorage.isEmpty ? nil : siteStorage,
             cookies: cookies,
             // Sites inside their deletion-undo window travel

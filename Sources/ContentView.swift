@@ -1820,6 +1820,11 @@ struct CombinedBackup: Codable {
     /// so older backup files still decode; missing means the
     /// backup predates done history.
     var doneHistory: [DoneHistoryEntry]? = nil
+    /// Finished Pomodoro steps. Optional so older backup
+    /// files still decode; missing means the backup predates
+    /// Pomodoro records and restore leaves the current ones
+    /// alone. An empty array means recorded, none finished.
+    var pomodoroRecords: [PomodoroRecord]? = nil
     /// Held localStorage entries by origin (site records such as
     /// study history). Optional so older backup files still
     /// decode; missing means the backup predates the bridge.
@@ -1838,7 +1843,8 @@ struct CombinedBackup: Codable {
 
     enum CodingKeys: String, CodingKey {
         case links, settings, dayRecords, dailyNotePhotoDataByDayKey,
-             doneHistory, siteStorage, cookies, deletionPendingLinks
+             doneHistory, pomodoroRecords, siteStorage, cookies,
+             deletionPendingLinks
     }
 }
 
@@ -1918,6 +1924,8 @@ extension CombinedBackup {
             forKey: .dailyNotePhotoDataByDayKey)
         try container.encodeIfPresent(
             filled.doneHistory, forKey: .doneHistory)
+        try container.encodeIfPresent(
+            filled.pomodoroRecords, forKey: .pomodoroRecords)
         try container.encodeIfPresent(
             filled.siteStorage, forKey: .siteStorage)
         try container.encodeIfPresent(
@@ -2558,6 +2566,9 @@ extension CombinedBackup {
                 label: "今日の一言の写真")
         doneHistory = container.tolerantOptionalArray(
             DoneHistoryEntry.self, forKey: .doneHistory, label: "済み履歴")
+        pomodoroRecords = container.tolerantOptionalArray(
+            PomodoroRecord.self, forKey: .pomodoroRecords,
+            label: "ポモドーロ記録")
         siteStorage = container.tolerantOptionalDictionary(
             [String: String].self, forKey: .siteStorage,
             label: "サイトの記録")
@@ -2624,6 +2635,7 @@ struct PendingBackup: Identifiable {
     var dayRecords: [String: DayRecord]?
     var dailyNotePhotoDataByDayKey: [String: Data]? = nil
     var doneHistory: [DoneHistoryEntry]? = nil
+    var pomodoroRecords: [PomodoroRecord]? = nil
     var siteStorage: [String: [String: String]]? = nil
     var cookies: [BackupCookie]? = nil
     var deletionPendingLinks: [LinkItem]? = nil
@@ -2690,6 +2702,10 @@ struct PendingBackup: Identifiable {
         var historyIDs: Set<UUID> = []
         doneHistory = deduped(doneHistory, label: "済み履歴",
                               id: \.id, seen: &historyIDs)
+        var pomodoroRecordIDs: Set<UUID> = []
+        pomodoroRecords = deduped(
+            pomodoroRecords, label: "ポモドーロ記録",
+            id: \.id, seen: &pomodoroRecordIDs)
         if var settings {
             var reminderIDs: Set<UUID> = []
             settings.reminders = deduped(
@@ -10940,6 +10956,7 @@ struct ContentView: View {
             }
         }
         if backup.dayRecords != nil || backup.doneHistory != nil
+            || backup.pomodoroRecords != nil
             || backup.siteStorage != nil || backup.cookies != nil {
             let records = backup.dayRecords ?? [:]
             let conflicts = records.keys.filter { dayRecords[$0] != nil }.count
@@ -10948,7 +10965,7 @@ struct ContentView: View {
             let cookieText = backup.cookies.map {
                 "・Cookie \($0.count)件（ログイン状態）"
             } ?? ""
-            preview.recordText = "記録 \(records.count)日分（同じ日 \(conflicts)日）・一言 \(noteCount)日分・写真 \(photoCount)枚・済み履歴 \(backup.doneHistory?.count ?? 0)件・サイト記録 \(backup.siteStorage?.count ?? 0)サイト分\(cookieText)・統合後 \(Set(dayRecords.keys).union(records.keys).count)日分／置換後 \(records.count)日分"
+            preview.recordText = "記録 \(records.count)日分（同じ日 \(conflicts)日）・一言 \(noteCount)日分・写真 \(photoCount)枚・済み履歴 \(backup.doneHistory?.count ?? 0)件・ポモドーロ記録 \(backup.pomodoroRecords?.count ?? 0)件・サイト記録 \(backup.siteStorage?.count ?? 0)サイト分\(cookieText)・統合後 \(Set(dayRecords.keys).union(records.keys).count)日分／置換後 \(records.count)日分"
         }
         return preview
     }
@@ -11891,6 +11908,20 @@ struct ContentView: View {
                     DoneHistoryStore.merge(
                         currentDoneHistorySeedEntries(),
                         overwriteConflicts: false)
+                }
+            }
+            // Pomodoro records follow the records choice.
+            // A backup without the field predates them, so
+            // the current records stay; a written empty
+            // list clears them under 置換.
+            if let pomodoroRecords = backup.pomodoroRecords {
+                if options.records == .replace {
+                    PomodoroStore.replaceRecords(pomodoroRecords)
+                } else {
+                    PomodoroStore.mergeRecords(
+                        pomodoroRecords,
+                        overwriteConflicts:
+                            options.recordsConflict == .overwrite)
                 }
             }
             // Held site records follow the records choice:
@@ -13369,7 +13400,7 @@ struct ContentView: View {
             let combinedKeys: Set<String> = [
                 "links", "settings", "dayRecords",
                 "dailyNotePhotoDataByDayKey", "doneHistory",
-                "siteStorage", "cookies",
+                "pomodoroRecords", "siteStorage", "cookies",
                 "deletionPendingLinks"
             ]
             let settingsKeys: Set<String> = [
@@ -13412,6 +13443,7 @@ struct ContentView: View {
                             .isEmpty == false
                     let recordsWritten = !keys.isDisjoint(
                         with: ["dayRecords", "doneHistory",
+                               "pomodoroRecords",
                                "siteStorage", "cookies",
                                "dailyNotePhotoDataByDayKey"])
                     let pendingWritten =
@@ -13436,6 +13468,8 @@ struct ContentView: View {
                                 combined
                                     .dailyNotePhotoDataByDayKey,
                             doneHistory: combined.doneHistory,
+                            pomodoroRecords:
+                                combined.pomodoroRecords,
                             siteStorage: combined.siteStorage,
                             cookies: combined.cookies,
                             deletionPendingLinks:
@@ -13516,6 +13550,7 @@ struct ImportBackupView: View {
     }
     private var hasRecords: Bool {
         backup.dayRecords != nil || backup.doneHistory != nil
+            || backup.pomodoroRecords != nil
             || backup.siteStorage != nil
             || backup.cookies != nil
     }
@@ -13771,6 +13806,7 @@ extension URL: @retroactive Identifiable { public var id: String { absoluteStrin
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("7.67", ["ポモドーロの集中・休憩時間を記録できるようにしました。"]),
         ("7.66", ["ポモドーロの自動開始後の同期と、ウィジェット・Live Activity・通信中表示を見直しました。"]),
         ("7.65", ["長いタイトルの表示、Dynamic Islandの0件表示、ポモドーロのプリセット名と環境音を見直しました。"]),
         ("7.64", ["ポモドーロのプリセットと環境音、ウィジェットの操作とアイコン、日付なしタスク、大きい文字表示、タイトルの省略表示を見直しました。"]),

@@ -2133,10 +2133,38 @@ enum PomodoroPhase: String, Codable, Equatable {
     }
 }
 
+/// One finished Pomodoro step. `endedAt - startedAt` is the
+/// whole step, including any time spent in the awaiting-choice
+/// state; `pausedSeconds` is only the paused part of that total,
+/// never added on top of it.
+struct PomodoroRecord: Codable, Equatable, Identifiable {
+    var id: UUID
+    var phase: PomodoroPhase
+    var startedAt: Date
+    var endedAt: Date
+    var pausedSeconds: Int
+
+    var totalSeconds: Int {
+        max(0, Int(endedAt.timeIntervalSince(startedAt).rounded()))
+    }
+
+    var normalized: PomodoroRecord {
+        var copy = self
+        if copy.endedAt < copy.startedAt {
+            copy.endedAt = copy.startedAt
+        }
+        copy.pausedSeconds = min(
+            max(0, copy.pausedSeconds), copy.totalSeconds)
+        return copy
+    }
+}
+
 struct PomodoroState: Codable, Equatable {
     private enum CodingKeys: String, CodingKey {
         case phase, startedAt, endsAt, pausedRemainingSeconds
         case phaseDurationSeconds, completedFocusCount, updatedAt
+        case recordID, recordStartedAt, recordPausedSeconds
+        case recordPauseStartedAt, storedRecordPhase
     }
 
     /// Tolerant decode: a field added by a newer version must not
@@ -2158,6 +2186,20 @@ struct PomodoroState: Codable, Equatable {
             Int.self, forKey: .completedFocusCount) ?? 0
         updatedAt = try container.decodeIfPresent(
             Date.self, forKey: .updatedAt) ?? Date()
+        // Absent in a state saved before records existed. Such
+        // a step is not reconstructed from guesses: it simply
+        // has no record, and the next started step is the
+        // first one recorded.
+        recordID = try container.decodeIfPresent(
+            UUID.self, forKey: .recordID)
+        recordStartedAt = try container.decodeIfPresent(
+            Date.self, forKey: .recordStartedAt)
+        recordPausedSeconds = try container.decodeIfPresent(
+            Int.self, forKey: .recordPausedSeconds) ?? 0
+        recordPauseStartedAt = try container.decodeIfPresent(
+            Date.self, forKey: .recordPauseStartedAt)
+        storedRecordPhase = try container.decodeIfPresent(
+            PomodoroPhase.self, forKey: .storedRecordPhase)
     }
 
     init(
@@ -2167,7 +2209,12 @@ struct PomodoroState: Codable, Equatable {
         pausedRemainingSeconds: Int? = nil,
         phaseDurationSeconds: Int = 0,
         completedFocusCount: Int = 0,
-        updatedAt: Date = Date()
+        updatedAt: Date = Date(),
+        recordID: UUID? = nil,
+        recordStartedAt: Date? = nil,
+        recordPausedSeconds: Int = 0,
+        recordPauseStartedAt: Date? = nil,
+        storedRecordPhase: PomodoroPhase? = nil
     ) {
         self.phase = phase
         self.startedAt = startedAt
@@ -2176,6 +2223,11 @@ struct PomodoroState: Codable, Equatable {
         self.phaseDurationSeconds = phaseDurationSeconds
         self.completedFocusCount = completedFocusCount
         self.updatedAt = updatedAt
+        self.recordID = recordID
+        self.recordStartedAt = recordStartedAt
+        self.recordPausedSeconds = recordPausedSeconds
+        self.recordPauseStartedAt = recordPauseStartedAt
+        self.storedRecordPhase = storedRecordPhase
     }
 
     var phase: PomodoroPhase = .idle
@@ -2185,6 +2237,14 @@ struct PomodoroState: Codable, Equatable {
     var phaseDurationSeconds: Int = 0
     var completedFocusCount: Int = 0
     var updatedAt: Date = Date()
+    /// Identity and start of the step being recorded. These
+    /// survive pauses and the awaiting-choice state, unlike
+    /// `startedAt`, which is the current running segment.
+    var recordID: UUID?
+    var recordStartedAt: Date?
+    var recordPausedSeconds: Int = 0
+    var recordPauseStartedAt: Date?
+    var storedRecordPhase: PomodoroPhase?
 
     var isPaused: Bool { pausedRemainingSeconds != nil }
 
@@ -2210,23 +2270,45 @@ struct PomodoroState: Codable, Equatable {
         at date: Date = Date(),
         settings: PomodoroSettings = PomodoroSettings()
     ) -> PomodoroState {
+        effectiveWithRecords(at: date, settings: settings).state
+    }
+
+    /// The same clock calculation as `effective`, also
+    /// returning one record for every auto-started step that
+    /// elapsed. A step that stops in an awaiting-choice state
+    /// is not returned yet: its waiting time belongs to that
+    /// step, so it is finished only when the next step starts
+    /// or the session ends. Display-only callers use
+    /// `effective`; the store uses this and appends the
+    /// records idempotently by their stable IDs.
+    func effectiveWithRecords(
+        at date: Date = Date(),
+        settings: PomodoroSettings = PomodoroSettings()
+    ) -> (state: PomodoroState, records: [PomodoroRecord]) {
         var copy = self
+        var records: [PomodoroRecord] = []
         // Bounded chain: each step advances endsAt by at least
         // a minute, so this only guards pathological dates.
         for _ in 0..<10_000 {
             guard copy.phase.isRunningPhase, !copy.isPaused,
                   let endsAt = copy.endsAt, endsAt <= date else {
-                return copy
+                return (copy, records)
             }
             if copy.phase == .focus {
                 copy.completedFocusCount += 1
                 if settings.autoStartBreakAfterFocus {
+                    if let record = copy.finishedRecord(at: endsAt) {
+                        records.append(record)
+                    }
                     copy.startBreak(settings: settings, at: endsAt)
                     continue
                 }
                 copy.phase = .awaitingBreak
             } else {
                 if settings.autoStartFocusAfterBreak {
+                    if let record = copy.finishedRecord(at: endsAt) {
+                        records.append(record)
+                    }
                     copy.startFocus(settings: settings, at: endsAt)
                     continue
                 }
@@ -2236,9 +2318,44 @@ struct PomodoroState: Codable, Equatable {
             copy.endsAt = nil
             copy.pausedRemainingSeconds = nil
             copy.updatedAt = endsAt
-            return copy
+            return (copy, records)
         }
-        return copy
+        return (copy, records)
+    }
+
+    /// The record for the current step if it ended at `date`,
+    /// or nil when this step predates record keeping (its real
+    /// start and paused time are not known, so none is
+    /// invented). Awaiting states still belong to the step
+    /// that just ran: 集中おわり records as 集中, and
+    /// 休憩おわり as the break that ran. The exact break kind
+    /// is kept in `recordPhase` for that reason.
+    func finishedRecord(at date: Date) -> PomodoroRecord? {
+        guard let recordID, let recordStartedAt,
+              let recordPhase else { return nil }
+        var paused = max(0, recordPausedSeconds)
+        if let recordPauseStartedAt {
+            paused += max(
+                0, Int(date.timeIntervalSince(
+                    recordPauseStartedAt).rounded()))
+        }
+        return PomodoroRecord(
+            id: recordID,
+            phase: recordPhase,
+            startedAt: recordStartedAt,
+            endedAt: max(recordStartedAt, date),
+            pausedSeconds: paused).normalized
+    }
+
+    /// Running phase this step records as. Stored separately
+    /// from `phase` so an awaiting state does not lose
+    /// whether the break was a long break.
+    var recordPhase: PomodoroPhase? {
+        get {
+            if phase.isRunningPhase { return phase }
+            return storedRecordPhase
+        }
+        set { storedRecordPhase = newValue }
     }
 
     mutating func startFocus(settings: PomodoroSettings, at date: Date = Date()) {
@@ -2249,6 +2366,7 @@ struct PomodoroState: Codable, Equatable {
         endsAt = date.addingTimeInterval(TimeInterval(phaseDurationSeconds))
         pausedRemainingSeconds = nil
         updatedAt = date
+        beginRecord(phase: .focus, at: date)
     }
 
     mutating func startBreak(settings: PomodoroSettings, at date: Date = Date()) {
@@ -2261,6 +2379,17 @@ struct PomodoroState: Codable, Equatable {
         endsAt = date.addingTimeInterval(TimeInterval(phaseDurationSeconds))
         pausedRemainingSeconds = nil
         updatedAt = date
+        beginRecord(phase: phase, at: date)
+    }
+
+    private mutating func beginRecord(
+        phase: PomodoroPhase, at date: Date
+    ) {
+        recordID = UUID()
+        recordStartedAt = date
+        recordPausedSeconds = 0
+        recordPauseStartedAt = nil
+        storedRecordPhase = phase
     }
 
     mutating func pause(at date: Date = Date()) {
@@ -2270,10 +2399,19 @@ struct PomodoroState: Codable, Equatable {
         pausedRemainingSeconds = remainingSeconds(at: date)
         endsAt = nil
         updatedAt = date
+        if recordStartedAt != nil, recordPauseStartedAt == nil {
+            recordPauseStartedAt = date
+        }
     }
 
     mutating func resume(at date: Date = Date()) {
         guard phase.isRunningPhase, let remaining = pausedRemainingSeconds else { return }
+        if let recordPauseStartedAt {
+            recordPausedSeconds += max(
+                0, Int(date.timeIntervalSince(
+                    recordPauseStartedAt).rounded()))
+            self.recordPauseStartedAt = nil
+        }
         pausedRemainingSeconds = nil
         startedAt = date
         endsAt = date.addingTimeInterval(TimeInterval(max(1, remaining)))
@@ -2377,6 +2515,42 @@ enum PomodoroStore {
         AppSettings.key(.pomodoroSettings)
     }
     private static let stateKey = "pomodoro.state.v1"
+    private static let recordsKey = "pomodoro.records.v1"
+    private static let recordsLock = NSLock()
+
+    /// Finished-step records plus the IDs the user deleted.
+    /// The deleted IDs travel with the records so merging the
+    /// App Group and local copies (or replaying a transition
+    /// another entrance already applied) cannot resurrect a
+    /// deleted record. Nothing here expires by age or count.
+    private struct RecordStoreData: Codable, Equatable {
+        var records: [PomodoroRecord] = []
+        var deletedRecordIDs: [UUID] = []
+        var updatedAt: Date = Date()
+
+        private enum CodingKeys: String, CodingKey {
+            case records, deletedRecordIDs, updatedAt
+        }
+
+        init(records: [PomodoroRecord] = [],
+             deletedRecordIDs: [UUID] = [],
+             updatedAt: Date = Date()) {
+            self.records = records
+            self.deletedRecordIDs = deletedRecordIDs
+            self.updatedAt = updatedAt
+        }
+
+        init(from decoder: Decoder) throws {
+            let container = try decoder.container(
+                keyedBy: CodingKeys.self)
+            records = try container.decodeIfPresent(
+                [PomodoroRecord].self, forKey: .records) ?? []
+            deletedRecordIDs = try container.decodeIfPresent(
+                [UUID].self, forKey: .deletedRecordIDs) ?? []
+            updatedAt = try container.decodeIfPresent(
+                Date.self, forKey: .updatedAt) ?? Date()
+        }
+    }
 
     /// Shared storage when the App Group is actually granted.
     private static var sharedDefaults: UserDefaults? {
@@ -2511,14 +2685,225 @@ enum PomodoroStore {
         #endif
     }
 
+    private static func decodeRecordData(
+        from defaults: UserDefaults?
+    ) -> RecordStoreData? {
+        StoredJSON.load(
+            RecordStoreData.self, key: recordsKey,
+            defaults: defaults)
+    }
+
+    private static func writeRecordData(_ data: RecordStoreData) {
+        StoredJSON.save(
+            data, key: recordsKey, defaults: localDefaults,
+            synchronize: true)
+        StoredJSON.save(
+            data, key: recordsKey, defaults: sharedDefaults,
+            synchronize: true)
+    }
+
+    /// Union of the shared and local copies. Records are
+    /// keyed by their stable step ID, so the same transition
+    /// applied by two entrances is one record; deleted IDs
+    /// win over either copy.
+    private static func mergedRecordDataLocked() -> RecordStoreData {
+        let copies = [decodeRecordData(from: sharedDefaults),
+                      decodeRecordData(from: localDefaults)]
+            .compactMap { $0 }
+        var deleted = Set<UUID>()
+        var byID: [UUID: PomodoroRecord] = [:]
+        var updatedAt = Date.distantPast
+        for copy in copies {
+            deleted.formUnion(copy.deletedRecordIDs)
+            updatedAt = max(updatedAt, copy.updatedAt)
+            for record in copy.records {
+                let record = record.normalized
+                if let existing = byID[record.id] {
+                    // Same step from both copies: keep the
+                    // later-ending copy if they ever differ.
+                    if record.endedAt > existing.endedAt {
+                        byID[record.id] = record
+                    }
+                } else {
+                    byID[record.id] = record
+                }
+            }
+        }
+        let records = byID.values
+            .filter { !deleted.contains($0.id) }
+            .sorted {
+                if $0.endedAt != $1.endedAt {
+                    return $0.endedAt > $1.endedAt
+                }
+                return $0.startedAt > $1.startedAt
+            }
+        return RecordStoreData(
+            records: records,
+            deletedRecordIDs: Array(deleted),
+            updatedAt: updatedAt == .distantPast
+                ? Date() : updatedAt)
+    }
+
+    /// All finished-step records, newest first. Reading also
+    /// re-aligns the shared and local copies.
+    static func loadRecords() -> [PomodoroRecord] {
+        recordsLock.lock()
+        defer { recordsLock.unlock() }
+        let data = mergedRecordDataLocked()
+        writeRecordData(data)
+        return data.records
+    }
+
+    /// Appends finished steps, skipping IDs already recorded
+    /// or deleted. This is the one record-writing path: auto
+    /// transitions, manual next-step and end all come here.
+    static func appendRecords(_ newRecords: [PomodoroRecord]) {
+        guard !newRecords.isEmpty else { return }
+        recordsLock.lock()
+        defer { recordsLock.unlock() }
+        var data = mergedRecordDataLocked()
+        let deleted = Set(data.deletedRecordIDs)
+        var known = Set(data.records.map(\.id))
+        var changed = false
+        for record in newRecords {
+            let record = record.normalized
+            guard !deleted.contains(record.id),
+                  !known.contains(record.id) else { continue }
+            data.records.append(record)
+            known.insert(record.id)
+            changed = true
+        }
+        guard changed else {
+            writeRecordData(data)
+            return
+        }
+        data.records.sort {
+            if $0.endedAt != $1.endedAt {
+                return $0.endedAt > $1.endedAt
+            }
+            return $0.startedAt > $1.startedAt
+        }
+        data.updatedAt = Date()
+        writeRecordData(data)
+        #if os(iOS)
+        NotificationCenter.default.post(
+            name: changedNotification, object: nil)
+        #endif
+    }
+
+    /// Deletes one record. The ID stays as a deleted marker
+    /// so a stale copy cannot bring it back; undo removes
+    /// the marker through `restoreRecord`.
+    static func deleteRecord(id: UUID) {
+        recordsLock.lock()
+        defer { recordsLock.unlock() }
+        var data = mergedRecordDataLocked()
+        data.records.removeAll { $0.id == id }
+        if !data.deletedRecordIDs.contains(id) {
+            data.deletedRecordIDs.append(id)
+        }
+        data.updatedAt = Date()
+        writeRecordData(data)
+    }
+
+    /// Undo of `deleteRecord`: the same record goes back in
+    /// and its deleted marker is removed.
+    static func restoreRecord(_ record: PomodoroRecord) {
+        recordsLock.lock()
+        defer { recordsLock.unlock() }
+        var data = mergedRecordDataLocked()
+        data.deletedRecordIDs.removeAll { $0 == record.id }
+        if !data.records.contains(where: { $0.id == record.id }) {
+            data.records.append(record.normalized)
+            data.records.sort {
+                if $0.endedAt != $1.endedAt {
+                    return $0.endedAt > $1.endedAt
+                }
+                return $0.startedAt > $1.startedAt
+            }
+        }
+        data.updatedAt = Date()
+        writeRecordData(data)
+    }
+
+    /// Backup restore with 置換: the imported records become
+    /// the whole list. IDs that were here and are not in the
+    /// import stay deleted, so a stale shared copy cannot
+    /// resurrect them after the restore.
+    static func replaceRecords(_ imported: [PomodoroRecord]) {
+        recordsLock.lock()
+        defer { recordsLock.unlock() }
+        let current = mergedRecordDataLocked()
+        var seen = Set<UUID>()
+        let records = imported.map(\.normalized).filter {
+            seen.insert($0.id).inserted
+        }
+        let importedIDs = Set(records.map(\.id))
+        var deleted = Set(current.deletedRecordIDs)
+            .union(current.records.map(\.id))
+            .subtracting(importedIDs)
+        deleted.subtract(importedIDs)
+        writeRecordData(RecordStoreData(
+            records: records.sorted {
+                if $0.endedAt != $1.endedAt {
+                    return $0.endedAt > $1.endedAt
+                }
+                return $0.startedAt > $1.startedAt
+            },
+            deletedRecordIDs: Array(deleted),
+            updatedAt: Date()))
+    }
+
+    /// Backup restore with 統合: imported records are added;
+    /// a same-ID conflict keeps the current record unless
+    /// `overwriteConflicts`. Importing a record the user had
+    /// deleted brings it back, as an explicit restore should.
+    static func mergeRecords(
+        _ imported: [PomodoroRecord],
+        overwriteConflicts: Bool
+    ) {
+        recordsLock.lock()
+        defer { recordsLock.unlock() }
+        var data = mergedRecordDataLocked()
+        let importedIDs = Set(imported.map(\.id))
+        data.deletedRecordIDs.removeAll {
+            importedIDs.contains($0)
+        }
+        for record in imported {
+            let record = record.normalized
+            if let index = data.records.firstIndex(
+                where: { $0.id == record.id }) {
+                if overwriteConflicts {
+                    data.records[index] = record
+                }
+            } else {
+                data.records.append(record)
+            }
+        }
+        data.records.sort {
+            if $0.endedAt != $1.endedAt {
+                return $0.endedAt > $1.endedAt
+            }
+            return $0.startedAt > $1.startedAt
+        }
+        data.updatedAt = Date()
+        writeRecordData(data)
+    }
+
     /// Loads the state and persists a finished phase as awaiting the
     /// user's next choice.
     @discardableResult
     static func loadEffectiveState(at date: Date = Date()) -> PomodoroState {
         let stored = loadState()
-        let effective = stored.effective(
+        let transition = stored.effectiveWithRecords(
             at: date, settings: loadSettings())
+        let effective = transition.state
         if effective != stored {
+            // Record every auto-started step that elapsed,
+            // each with its own start/end, before persisting
+            // the rolled-over state. IDs are stable, so a
+            // second entrance replaying this adds nothing.
+            appendRecords(transition.records)
             saveState(effective)
             // If a newer state (for example a widget start) won the
             // race, show that instead of the finished phase.
@@ -2541,6 +2926,19 @@ enum PomodoroStore {
         let settings = loadSettings()
         var state = loadEffectiveState(at: date)
         let before = state
+        // Starting the next step or ending finishes the
+        // current step at this moment, including any
+        // awaiting-choice waiting time. Other actions
+        // (pause/resume) keep the same step open.
+        let finishesStep =
+            (action == "startFocus"
+                && state.phase == .awaitingFocus)
+            || (action == "startBreak"
+                && state.phase == .awaitingBreak)
+            || (action == "end" && state.phase != .idle)
+        if finishesStep, let record = state.finishedRecord(at: date) {
+            appendRecords([record])
+        }
         switch action {
         case "startFocus":
             if state.phase == .idle || state.phase == .awaitingFocus {
