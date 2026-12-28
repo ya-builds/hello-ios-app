@@ -2539,6 +2539,17 @@ import WebKit
 enum BrowserCookieSession {
     static func data(for request: URLRequest) async throws
         -> (Data, URLResponse) {
+        // Counted once here, so site checks, novel checks,
+        // prefetch validation and the background check all
+        // light the indicator through this one entrance.
+        try await NetworkActivityCenter.shared.withActivity {
+            try await performData(for: request)
+        }
+    }
+
+    private static func performData(
+        for request: URLRequest
+    ) async throws -> (Data, URLResponse) {
         guard let url = request.url,
               url.scheme == "http" || url.scheme == "https" else {
             return try await URLSession.shared.data(for: request)
@@ -2808,6 +2819,10 @@ private final class PageLoader: NSObject, WKNavigationDelegate {
     /// pages during the load discards the save at the end.
     private var saveToken: PageArchiveStore.SaveToken?
     private var finished = false
+    /// Counts this off-screen load as communicating until
+    /// the page itself has loaded; the local save after
+    /// that is not communication.
+    private var networkToken: NetworkActivityToken?
     private var save = true
     private var acceptResult: () -> Bool = { true }
 
@@ -2841,6 +2856,7 @@ private final class PageLoader: NSObject, WKNavigationDelegate {
         self.webView = webView
         var request = URLRequest(url: url, timeoutInterval: timeout)
         request.cachePolicy = .reloadIgnoringLocalCacheData
+        networkToken = NetworkActivityToken()
         return await withCheckedContinuation { continuation in
             self.continuation = continuation
             webView.load(request)
@@ -2854,6 +2870,8 @@ private final class PageLoader: NSObject, WKNavigationDelegate {
     private func finish(_ page: PageSaver.LoadedPage?) {
         guard !finished else { return }
         finished = true
+        networkToken?.invalidate()
+        networkToken = nil
         webView?.stopLoading()
         webView?.navigationDelegate = nil
         webView = nil
@@ -2875,6 +2893,10 @@ private final class PageLoader: NSObject, WKNavigationDelegate {
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        // The page has loaded; extracting and saving it
+        // from here is local work, not communication.
+        networkToken?.invalidate()
+        networkToken = nil
         guard let finalURL = webView.url else {
             finish(nil)
             return

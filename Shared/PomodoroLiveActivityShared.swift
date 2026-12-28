@@ -33,6 +33,17 @@ struct PomodoroLiveActivityAttributes: ActivityAttributes {
         /// same choices as the other kinds. Optional so activities
         /// started by an older version decode; absent is standard.
         var lockCharacterSizeRaw: String? = nil
+        /// Auto-start snapshot, so the activity can show the
+        /// phase an auto-start rolled into after the stale
+        /// date passes while the app is closed. Optional so
+        /// activities started by an older version decode;
+        /// absent means no auto-start.
+        var autoStartBreakAfterFocus: Bool? = nil
+        var autoStartFocusAfterBreak: Bool? = nil
+        var focusMinutes: Int? = nil
+        var breakMinutes: Int? = nil
+        var longBreakEvery: Int? = nil
+        var longBreakMinutes: Int? = nil
 
         var lockCharacterSize: RemainingLockCharacterSize {
             RemainingLockCharacterSize(
@@ -656,7 +667,15 @@ actor PomodoroLiveActivityManager {
                 ?? AppLockStore.surfaceConfig()
                     .effectiveWidgetDisplay.rawValue,
             lockCharacterSizeRaw:
-                settings.pomodoroLockCharacterSize.rawValue
+                settings.pomodoroLockCharacterSize.rawValue,
+            autoStartBreakAfterFocus:
+                settings.autoStartBreakAfterFocus,
+            autoStartFocusAfterBreak:
+                settings.autoStartFocusAfterBreak,
+            focusMinutes: settings.focusMinutes,
+            breakMinutes: settings.breakMinutes,
+            longBreakEvery: settings.longBreakEvery,
+            longBreakMinutes: settings.longBreakMinutes
         )
         let staleDate = state.phase.isRunningPhase && !state.isPaused
             ? state.endsAt

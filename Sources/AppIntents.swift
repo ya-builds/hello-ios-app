@@ -511,7 +511,7 @@ struct StartPomodoroPocketLinkIntent: AppIntent {
     static var openAppWhenRun = false
 
     func perform() async throws -> some IntentResult {
-        let state = PomodoroStore.loadState().effective()
+        let state = PomodoroStore.loadEffectiveState()
         switch state.phase {
         case .idle, .awaitingFocus:
             _ = PomodoroStore.perform(action: "startFocus")
@@ -539,7 +539,7 @@ struct EndPomodoroPocketLinkIntent: AppIntent {
     static var openAppWhenRun = false
 
     func perform() async throws -> some IntentResult {
-        let state = PomodoroStore.loadState().effective()
+        let state = PomodoroStore.loadEffectiveState()
         guard state.phase != .idle else {
             return .result()
         }

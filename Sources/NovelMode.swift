@@ -3939,6 +3939,9 @@ private final class NovelDomainConfirmationController:
 
     let webView: WKWebView
     private var didLoadInitialURL = false
+    /// This confirmation browser only ever loads from the
+    /// network, so its navigation counts as communication.
+    private var networkToken: NetworkActivityToken?
 
     override init() {
         let configuration = WKWebViewConfiguration()
@@ -3968,6 +3971,14 @@ private final class NovelDomainConfirmationController:
         canGoBack = webView.canGoBack
         canGoForward = webView.canGoForward
         isLoading = webView.isLoading
+        if webView.isLoading {
+            if networkToken == nil {
+                networkToken = NetworkActivityToken()
+            }
+        } else {
+            networkToken?.invalidate()
+            networkToken = nil
+        }
     }
 
     func webView(

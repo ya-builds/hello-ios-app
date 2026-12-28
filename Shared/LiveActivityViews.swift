@@ -474,17 +474,39 @@ struct LiveActivityCapsuleButton: View {
 extension PomodoroLiveActivityAttributes.ContentState {
     /// When the phase end passes while the app is closed, iOS marks
     /// the activity stale; show the awaiting-choice phase then.
+    /// The timer state advanced to `date` with the auto-start
+    /// snapshot carried in the content, the same transition
+    /// `PomodoroState.effective` applies in the app.
+    func effectiveState(at date: Date = Date()) -> PomodoroState {
+        var settings = PomodoroSettings()
+        settings.autoStartBreakAfterFocus =
+            autoStartBreakAfterFocus ?? false
+        settings.autoStartFocusAfterBreak =
+            autoStartFocusAfterBreak ?? false
+        settings.focusMinutes = focusMinutes ?? settings.focusMinutes
+        settings.breakMinutes = breakMinutes ?? settings.breakMinutes
+        settings.longBreakEvery =
+            longBreakEvery ?? settings.longBreakEvery
+        settings.longBreakMinutes =
+            longBreakMinutes ?? settings.longBreakMinutes
+        return PomodoroState(
+            phase: phase,
+            startedAt: startedAt,
+            endsAt: endsAt,
+            pausedRemainingSeconds: pausedRemainingSeconds,
+            phaseDurationSeconds: phaseDurationSeconds,
+            completedFocusCount: completedFocusCount
+        ).effective(at: date, settings: settings)
+    }
+
     func effectivePhase(isStale: Bool) -> PomodoroPhase {
         guard isStale else { return phase }
-        switch phase {
-        case .focus: return .awaitingBreak
-        case .breakTime, .longBreak: return .awaitingFocus
-        default: return phase
-        }
+        return effectiveState().phase
     }
 
     func effectiveCompletedCount(isStale: Bool) -> Int {
-        completedFocusCount + (isStale && phase == .focus ? 1 : 0)
+        guard isStale else { return completedFocusCount }
+        return effectiveState().completedFocusCount
     }
 }
 
@@ -513,7 +535,14 @@ struct PomodoroLiveActivityTimer: View {
     var isStale: Bool = false
 
     var body: some View {
-        if state.phase.isRunningPhase, !state.isPaused,
+        let effective = isStale ? state.effectiveState() : nil
+        if let effective, effective.phase.isRunningPhase,
+           !effective.isPaused, let endsAt = effective.endsAt,
+           endsAt > Date() {
+            Text(timerInterval: Date()...endsAt, countsDown: true)
+                .lineLimit(1)
+                .minimumScaleFactor(0.7)
+        } else if state.phase.isRunningPhase, !state.isPaused,
            let endsAt = state.endsAt, endsAt > Date(), !isStale {
             Text(timerInterval: Date()...endsAt, countsDown: true)
                 .lineLimit(1)
@@ -1845,7 +1874,7 @@ struct RemainingLiveActivityPomodoroButton: View {
             return previewShowsButton
                 ? ("startFocus", "ポモドーロ開始", "play.fill") : nil
         }
-        switch PomodoroStore.loadState().effective().phase {
+        switch PomodoroStore.loadState().effective(settings: PomodoroStore.loadSettings()).phase {
         case .idle, .awaitingFocus:
             return ("startFocus", "ポモドーロ開始", "play.fill")
         case .awaitingBreak:

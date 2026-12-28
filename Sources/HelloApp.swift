@@ -7,6 +7,7 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
         CoreDatabase.registerDayPeriodHandlers()
         RemainingNotificationSettings.prepareExistingUserFlag()
         WatchSyncManager.shared.activate()
+        NetworkActivityOverlay.installIfNeeded()
         RemainingNotificationActionHandler.registerCategories()
         UNUserNotificationCenter.current().delegate = self
         application.shortcutItems = [
@@ -20,6 +21,12 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
             return false
         }
         return true
+    }
+
+    func applicationDidBecomeActive(_ application: UIApplication) {
+        // The scene may not have existed at launch; the
+        // overlay also installs itself on scene activation.
+        NetworkActivityOverlay.installIfNeeded()
     }
 
     func application(_ application: UIApplication, performActionFor shortcutItem: UIApplicationShortcutItem, completionHandler: @escaping (Bool) -> Void) {

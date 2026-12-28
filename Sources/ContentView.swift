@@ -4075,7 +4075,10 @@ struct ContentView: View {
             .onReceive(NotificationCenter.default.publisher(for: Notification.Name("pocketLink.openRemainingList"))) { _ in if !appLockGate.isLocked { openPendingRemainingListIfNeeded() } }
             .onReceive(NotificationCenter.default.publisher(for: WatchSyncManager.actionReceivedNotification)) { _ in if !appLockGate.isLocked { applyPendingWatchActions() } }
             .onReceive(NotificationCenter.default.publisher(for: WatchSyncManager.snapshotRequestedNotification)) { _ in publishWatchSnapshot() }
-            .onReceive(NotificationCenter.default.publisher(for: PomodoroStore.changedNotification)) { _ in publishWatchSnapshot() }
+            .onReceive(NotificationCenter.default.publisher(for: PomodoroStore.changedNotification)) { _ in
+                publishWatchSnapshot()
+                PomodoroAmbientSoundPlayer.shared.syncCurrent()
+            }
             .onReceive(NotificationCenter.default.publisher(for: OrphanCleanup.taskVersionsDeletedNotification)) { _ in
                 // Cleanup removed unused frozen versions from
                 // the database directly. Re-read it now, at
@@ -6420,6 +6423,7 @@ struct ContentView: View {
     private func refreshNotifications(requestPermission: Bool = false, firstLaunch: Bool = false, completion: (() -> Void)? = nil) {
         cleanDeliveredFinishedNotifications()
         PomodoroStore.schedulePhaseEndNotification(for: PomodoroStore.loadEffectiveState())
+        PomodoroAmbientSoundPlayer.shared.syncCurrent()
         publishWatchSnapshot()
         publishWidgetSnapshot()
         // Reconcile Live Activities with the current started entries
@@ -10322,7 +10326,7 @@ struct ContentView: View {
             components.queryItems = [URLQueryItem(name: "t", value: String(Int(Date().timeIntervalSince1970)))]
             var request = URLRequest(url: components.url!)
             request.cachePolicy = .reloadIgnoringLocalCacheData
-            let (data, _) = try await URLSession.shared.data(for: request)
+            let (data, _) = try await NetworkActivityCenter.shared.data(for: request)
             guard let app = try JSONDecoder().decode(Source.self, from: data).apps.first else { return }
             let latestBuild = Int(app.buildVersion) ?? 0
             if latestBuild > currentBuild {
@@ -13541,6 +13545,7 @@ extension URL: @retroactive Identifiable { public var id: String { absoluteStrin
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("7.59", ["ポモドーロのプリセット・自動開始・環境音と、通信中表示を追加しました。"]),
         ("7.58", ["過去のタスク一覧と、タスクから新規作成・テンプレート保存できる入口を見直しました。"]),
         ("7.57", ["休みの日のカレンダー登録と、当日の区分変更時のタスク反映を直しました。"]),
         ("7.56", ["直近がないときのDynamic Island表示を直し、0件のときの表示を設定できるようにしました。"]),
@@ -15769,7 +15774,7 @@ struct LinkEditView: View {
         do {
             var request = URLRequest(url: url)
             request.timeoutInterval = TimeInterval(TimeoutSettingsStore.parameters(for: .screen).updateCheckSeconds)
-            let (data, _) = try await URLSession.shared.data(for: request)
+            let (data, _) = try await NetworkActivityCenter.shared.data(for: request)
             let html = String(decoding: data.prefix(200_000), as: UTF8.self)
             if let fetched = Self.extractTitle(from: html), !fetched.isEmpty {
                 draft.title = fetched
@@ -17287,6 +17292,23 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
         defer { autoCheckReloadInFlight = false }
         return autoCheckReloadInFlight
     }
+
+    /// Counts this page's network load for the indicator.
+    /// Saved-page (local) display and waiting for a novel
+    /// domain slot never start it: `isLoading` covers
+    /// both, so the count follows the navigation itself.
+    private var networkToken: NetworkActivityToken?
+
+    private func beginNetworkActivity() {
+        guard !loadedFromArchive, !offlineArchiveMode,
+              networkToken == nil else { return }
+        networkToken = NetworkActivityToken()
+    }
+
+    private func endNetworkActivity() {
+        networkToken?.invalidate()
+        networkToken = nil
+    }
     private var mainFrameStatusCode: Int?
     /// Checking-only pages must report a failed check as failed;
     /// only a page shown to the user falls back to its saved copy.
@@ -17632,6 +17654,7 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
     func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
         isLoading = true
         loadFailed = false
+        beginNetworkActivity()
     }
 
     func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction, decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
@@ -17770,6 +17793,7 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         endManualGate()
+        endNetworkActivity()
         isLoading = false
         loadFailed = false
         if unsavedResumeMessagePending {
@@ -17946,6 +17970,7 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
     /// staying in offline archive mode.
     @discardableResult
     func loadSavedPage(url: URL, ownerID: UUID? = nil) -> Bool {
+        endNetworkActivity()
         guard let saved = PageArchiveStore.load(
             itemID: ownerID ?? itemID, registeredURL: self.url,
             expectedURL: url)
@@ -18072,8 +18097,14 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
         // A cancelled navigation was superseded by a newer load; it
         // must not end the current check.
-        if (error as NSError).code == NSURLErrorCancelled { return }
+        if (error as NSError).code == NSURLErrorCancelled {
+            // Unless nothing replaced it (stopped by hand):
+            // then the communication really is over.
+            if !webView.isLoading { endNetworkActivity() }
+            return
+        }
         endManualGate()
+        endNetworkActivity()
         let nsError = error as NSError
         PageDiagnostic.record("表示失敗 error=" + nsError.domain + " " + String(nsError.code) + " 保存ページ読み込み中=" + String(loadedFromArchive))
         if Self.isConnectivityError(nsError.code),
@@ -18100,8 +18131,12 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
 
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
         let code = (error as NSError).code
-        if code == NSURLErrorCancelled { return }
+        if code == NSURLErrorCancelled {
+            if !webView.isLoading { endNetworkActivity() }
+            return
+        }
         endManualGate()
+        endNetworkActivity()
         PageDiagnostic.record("読み込み失敗 error=" + (error as NSError).domain + " " + String(code) + " 保存ページ読み込み中=" + String(loadedFromArchive))
         // A saved page that cannot load because there is no usable
         // network is shown from its main-resource HTML instead of

@@ -1,3 +1,4 @@
+import AVFoundation
 import Combine
 import SwiftUI
 import WidgetKit
@@ -25,11 +26,15 @@ final class PomodoroViewModel: ObservableObject {
         if state != previous {
             PomodoroStore.schedulePhaseEndNotification(for: state)
         }
+        PomodoroAmbientSoundPlayer.shared.sync(
+            state: state, settings: settings)
     }
 
     func updateSettings(_ newSettings: PomodoroSettings) {
         settings = newSettings.normalized
         PomodoroStore.saveSettings(settings)
+        PomodoroAmbientSoundPlayer.shared.sync(
+            state: state, settings: settings)
         PomodoroLiveActivityManager.sync(state: state, settings: settings)
         StartedEntryLiveActivityActionHandler.syncCurrentStored()
         WidgetCenter.shared.reloadAllTimelines()
@@ -37,6 +42,8 @@ final class PomodoroViewModel: ObservableObject {
 
     func perform(_ action: String) {
         state = PomodoroStore.perform(action: action)
+        PomodoroAmbientSoundPlayer.shared.sync(
+            state: state, settings: settings)
         WidgetCenter.shared.reloadAllTimelines()
     }
 }
@@ -53,6 +60,8 @@ struct PomodoroView: View {
     @AppStorage(AppSettings.key(.bearAccessory)) private var bearAccessory = AppSettings.defaultString(.bearAccessory)
     @AppStorage(AppSettings.key(.bearScarfColor)) private var bearScarfColorRaw = AppSettings.defaultString(.bearScarfColor)
     @State private var customFocusText = ""
+    @State private var renamingPreset: PomodoroPreset?
+    @State private var renameText = ""
 
     private var seasonalTheme: SeasonalThemeDefinition { rewardPoints.resolvedTheme }
     private var themeColor: Color {
@@ -220,6 +229,89 @@ struct PomodoroView: View {
                             value: binding(\.longBreakMinutes), in: 1...180)
                 }
                 .listRowBackground(cardColor)
+
+                Section("プリセット") {
+                    ForEach(model.settings.presets) { preset in
+                        Button {
+                            update { $0.selectPreset(preset) }
+                        } label: {
+                            HStack {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(preset.name)
+                                        .foregroundStyle(inkColor)
+                                        .lineLimit(1)
+                                    if preset.name != preset.defaultName {
+                                        Text(preset.defaultName)
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                            .lineLimit(1)
+                                    }
+                                }
+                                Spacer()
+                                if model.settings.selectedPresetID == preset.id {
+                                    Image(systemName: "checkmark")
+                                        .foregroundStyle(themeColor)
+                                }
+                            }
+                        }
+                        .contextMenu {
+                            Button {
+                                renameText = preset.name
+                                renamingPreset = preset
+                            } label: {
+                                Label("名前を変更", systemImage: "pencil")
+                            }
+                            Button(role: .destructive) {
+                                deletePreset(preset)
+                            } label: {
+                                Label("削除", systemImage: "trash")
+                            }
+                        }
+                    }
+                    .onDelete { offsets in
+                        let targets = offsets.map {
+                            model.settings.presets[$0]
+                        }
+                        for preset in targets {
+                            deletePreset(preset)
+                        }
+                    }
+                    Button {
+                        update { settings in
+                            let preset = PomodoroPreset(
+                                focusMinutes: settings.focusMinutes,
+                                breakMinutes: settings.breakMinutes,
+                                longBreakEvery: settings.longBreakEvery,
+                                longBreakMinutes: settings.longBreakMinutes)
+                            settings.presets.append(preset)
+                            settings.selectedPresetID = preset.id
+                        }
+                    } label: {
+                        Label("今の設定をプリセットに追加",
+                              systemImage: "plus")
+                    }
+                }
+                .listRowBackground(cardColor)
+
+                Section("自動開始") {
+                    Toggle("集中が終わったら休憩を始める",
+                           isOn: boolBinding(\.autoStartBreakAfterFocus))
+                    Toggle("休憩が終わったら集中を始める",
+                           isOn: boolBinding(\.autoStartFocusAfterBreak))
+                }
+                .listRowBackground(cardColor)
+
+                Section("環境音") {
+                    Picker("集中中の環境音", selection: ambientBinding) {
+                        ForEach(PomodoroAmbientSound.allCases, id: \.self) {
+                            Text($0.label).tag($0)
+                        }
+                    }
+                    Text("集中中だけ流れます。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                .listRowBackground(cardColor)
             }
             .scrollContentBackground(.hidden)
             .tint(themeColor)
@@ -245,6 +337,31 @@ struct PomodoroView: View {
             }
             .onChange(of: model.state) { _, _ in syncLiveActivity() }
             .onChange(of: model.settings) { _, _ in syncLiveActivity() }
+            .alert("プリセット名を変更",
+                   isPresented: Binding(
+                    get: { renamingPreset != nil },
+                    set: { if !$0 { renamingPreset = nil } })) {
+                TextField("名前", text: $renameText)
+                Button("保存") {
+                    if let preset = renamingPreset {
+                        let name = renameText.trimmingCharacters(
+                            in: .whitespacesAndNewlines)
+                        update { settings in
+                            if let index = settings.presets.firstIndex(
+                                where: { $0.id == preset.id }) {
+                                settings.presets[index].name =
+                                    name.isEmpty
+                                    ? settings.presets[index].defaultName
+                                    : name
+                            }
+                        }
+                    }
+                    renamingPreset = nil
+                }
+                Button("キャンセル", role: .cancel) {
+                    renamingPreset = nil
+                }
+            }
         }
     }
 
@@ -331,6 +448,33 @@ struct PomodoroView: View {
         }
     }
 
+    private func deletePreset(_ preset: PomodoroPreset) {
+        update { settings in
+            settings.presets.removeAll { $0.id == preset.id }
+            if settings.selectedPresetID == preset.id {
+                // Keep the active times as they are; the
+                // selection simply goes away.
+                settings.selectedPresetID = nil
+            }
+        }
+    }
+
+    private func boolBinding(
+        _ keyPath: WritableKeyPath<PomodoroSettings, Bool>
+    ) -> Binding<Bool> {
+        Binding(
+            get: { model.settings[keyPath: keyPath] },
+            set: { value in update { $0[keyPath: keyPath] = value } }
+        )
+    }
+
+    private var ambientBinding: Binding<PomodoroAmbientSound> {
+        Binding(
+            get: { model.settings.ambientSound },
+            set: { value in update { $0.ambientSound = value } }
+        )
+    }
+
     private func binding(_ keyPath: WritableKeyPath<PomodoroSettings, Int>) -> Binding<Int> {
         Binding(
             get: { model.settings[keyPath: keyPath] },
@@ -343,5 +487,169 @@ struct PomodoroView: View {
         change(&settings)
         model.updateSettings(settings)
         customFocusText = String(model.settings.focusMinutes)
+    }
+}
+
+/// Ambient sound for focus phases, synthesized from noise so
+/// no audio files (and no third-party recordings) are bundled:
+/// rain is softened white noise, waves are low noise with a
+/// slow swell, wind is band-shaped noise with a wandering
+/// level. Plays only while a focus phase is running and not
+/// paused. The playback audio session with mixWithOthers
+/// keeps it going in the background (UIBackgroundModes audio)
+/// without stopping other apps' audio; it does ignore the
+/// silent switch, like other background audio. A work item at
+/// the phase end re-syncs, so the sound stops (or follows an
+/// auto-started phase) even while the app stays backgrounded.
+/// After an auto-started focus that follows a break with no
+/// sound playing, the app may be suspended and the sound only
+/// resumes on the next foreground sync; the timer state
+/// itself still advances by the clock.
+@MainActor
+final class PomodoroAmbientSoundPlayer {
+    static let shared = PomodoroAmbientSoundPlayer()
+
+    private var engine: AVAudioEngine?
+    private var currentSound: PomodoroAmbientSound = .none
+    private var phaseEndWorkItem: DispatchWorkItem?
+
+    private init() {}
+
+    func sync(state: PomodoroState, settings: PomodoroSettings) {
+        let shouldPlay = settings.ambientSound != .none
+            && state.phase == .focus && !state.isPaused
+        phaseEndWorkItem?.cancel()
+        phaseEndWorkItem = nil
+        if shouldPlay {
+            if currentSound != settings.ambientSound
+                || engine?.isRunning != true {
+                start(settings.ambientSound)
+            }
+            if let endsAt = state.endsAt {
+                let workItem = DispatchWorkItem { [weak self] in
+                    Task { @MainActor in
+                        guard let self else { return }
+                        let state = PomodoroStore.loadEffectiveState()
+                        PomodoroStore.schedulePhaseEndNotification(
+                            for: state)
+                        self.sync(
+                            state: state,
+                            settings: PomodoroStore.loadSettings())
+                    }
+                }
+                phaseEndWorkItem = workItem
+                DispatchQueue.main.asyncAfter(
+                    deadline: .now()
+                        + max(0, endsAt.timeIntervalSinceNow) + 0.1,
+                    execute: workItem)
+            }
+        } else {
+            stop()
+        }
+    }
+
+    /// Re-reads the store and syncs; for entrances outside the
+    /// Pomodoro screen (launch, foreground, widget actions).
+    func syncCurrent() {
+        sync(
+            state: PomodoroStore.loadEffectiveState(),
+            settings: PomodoroStore.loadSettings())
+    }
+
+    private func start(_ sound: PomodoroAmbientSound) {
+        stop()
+        let session = AVAudioSession.sharedInstance()
+        do {
+            try session.setCategory(
+                .playback, mode: .default, options: [.mixWithOthers])
+            try session.setActive(true)
+        } catch {
+            return
+        }
+        let engine = AVAudioEngine()
+        let format = AVAudioFormat(
+            standardFormatWithSampleRate: 44_100, channels: 1)!
+        let generator = AmbientNoiseGenerator(sound: sound)
+        let source = AVAudioSourceNode { _, _, frameCount, audioBufferList in
+            let buffers = UnsafeMutableAudioBufferListPointer(audioBufferList)
+            for buffer in buffers {
+                guard let samples = buffer.mData?
+                    .assumingMemoryBound(to: Float.self) else { continue }
+                for frame in 0..<Int(frameCount) {
+                    samples[frame] = generator.nextSample()
+                }
+            }
+            return noErr
+        }
+        engine.attach(source)
+        engine.connect(source, to: engine.mainMixerNode, format: format)
+        engine.mainMixerNode.outputVolume = 0.5
+        do {
+            try engine.start()
+        } catch {
+            return
+        }
+        self.engine = engine
+        currentSound = sound
+    }
+
+    private func stop() {
+        engine?.stop()
+        engine = nil
+        currentSound = .none
+    }
+}
+
+/// Per-sample noise shaping for the ambient sounds. Called on
+/// the audio render thread; all state is plain values touched
+/// only there.
+private final class AmbientNoiseGenerator {
+    private let sound: PomodoroAmbientSound
+    private var lowPass: Float = 0
+    private var slowerLowPass: Float = 0
+    private var phase: Double = 0
+    private var randomState: UInt64 = 0x9E3779B97F4A7C15
+
+    init(sound: PomodoroAmbientSound) {
+        self.sound = sound
+    }
+
+    private func whiteNoise() -> Float {
+        // xorshift64*: deterministic, no allocation, no locking.
+        randomState ^= randomState >> 12
+        randomState ^= randomState << 25
+        randomState ^= randomState >> 27
+        let value = (randomState &* 0x2545F4914F6CDD1D) >> 40
+        return Float(value) / Float(1 << 23) - 1
+    }
+
+    func nextSample() -> Float {
+        let white = whiteNoise()
+        phase += 1.0 / 44_100.0
+        switch sound {
+        case .none:
+            return 0
+        case .rain:
+            // Softened hiss with a faint patter wobble.
+            lowPass += 0.18 * (white - lowPass)
+            let patter = 0.9 + 0.1 * Float(sin(phase * 2 * .pi * 0.7))
+            return lowPass * 0.55 * patter
+        case .waves:
+            // Deep noise swelling roughly every nine seconds.
+            lowPass += 0.012 * (white - lowPass)
+            slowerLowPass += 0.002 * (lowPass - slowerLowPass)
+            let swell = 0.45 + 0.55 * Float(
+                0.5 + 0.5 * sin(phase * 2 * .pi / 9 - .pi / 2))
+            return slowerLowPass * 28 * swell
+        case .wind:
+            // Band-shaped noise (difference of two low-passes)
+            // with a slow wandering level.
+            lowPass += 0.05 * (white - lowPass)
+            slowerLowPass += 0.004 * (white - slowerLowPass)
+            let wander = 0.55 + 0.45 * Float(
+                sin(phase * 2 * .pi * 0.07)
+                    * sin(phase * 2 * .pi * 0.023 + 1.3))
+            return (lowPass - slowerLowPass) * 1.6 * wander
+        }
     }
 }

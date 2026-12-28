@@ -824,7 +824,7 @@ final class WeatherTaskStore: ObservableObject {
         do {
             var request = URLRequest(url: url, timeoutInterval: TimeInterval(TimeoutSettingsStore.parameters(for: currentUpdateMode).weatherSeconds))
             request.cachePolicy = .reloadIgnoringLocalCacheData
-            let (data, response) = try await URLSession.shared.data(for: request)
+            let (data, response) = try await NetworkActivityCenter.shared.data(for: request)
             guard (response as? HTTPURLResponse)?.statusCode == 200,
                   let decoded = try? JSONDecoder().decode(Response.self, from: data) else { return [] }
             return decoded.results ?? []
@@ -870,7 +870,7 @@ final class WeatherTaskStore: ObservableObject {
             url: url,
             timeoutInterval: TimeInterval(TimeoutSettingsStore.parameters(for: currentUpdateMode).weatherSeconds))
         request.cachePolicy = .reloadIgnoringLocalCacheData
-        guard let (data, response) = try? await URLSession.shared.data(for: request),
+        guard let (data, response) = try? await NetworkActivityCenter.shared.data(for: request),
               (response as? HTTPURLResponse)?.statusCode == 200,
               let decoded = try? JSONDecoder().decode(JMAArea.self, from: data)
         else { return nil }
@@ -905,8 +905,16 @@ final class WeatherTaskStore: ObservableObject {
         if prefecture == nil || municipalities.isEmpty {
             let location = CLLocation(latitude: coordinate.latitude,
                                       longitude: coordinate.longitude)
-            let placemarks = try? await CLGeocoder().reverseGeocodeLocation(
-                location, preferredLocale: Locale(identifier: "ja_JP"))
+            // Reverse geocoding talks to Apple's service,
+            // so it counts as communication too.
+            let placemarks = try? await NetworkActivityCenter
+                .shared.withActivity {
+                    try await CLGeocoder()
+                        .reverseGeocodeLocation(
+                            location,
+                            preferredLocale: Locale(
+                                identifier: "ja_JP"))
+                }
             if let placemark = placemarks?.first {
                 if prefecture == nil {
                     prefecture = placemark.administrativeArea
@@ -1016,7 +1024,7 @@ final class WeatherTaskStore: ObservableObject {
             url: url,
             timeoutInterval: TimeInterval(TimeoutSettingsStore.parameters(for: currentUpdateMode).weatherSeconds))
         request.cachePolicy = .reloadIgnoringLocalCacheData
-        guard let (data, response) = try? await URLSession.shared.data(for: request),
+        guard let (data, response) = try? await NetworkActivityCenter.shared.data(for: request),
               (response as? HTTPURLResponse)?.statusCode == 200,
               let reports = try? JSONDecoder().decode([Report].self, from: data),
               let report = reports.first else { return nil }
@@ -1083,7 +1091,7 @@ final class WeatherTaskStore: ObservableObject {
         do {
             var request = URLRequest(url: url, timeoutInterval: TimeInterval(TimeoutSettingsStore.parameters(for: currentUpdateMode).weatherSeconds))
             request.cachePolicy = .reloadIgnoringLocalCacheData
-            let (data, response) = try await URLSession.shared.data(for: request)
+            let (data, response) = try await NetworkActivityCenter.shared.data(for: request)
             guard (response as? HTTPURLResponse)?.statusCode == 200,
                   let decoded = try? JSONDecoder().decode(Response.self, from: data),
                   let daily = decoded.daily,

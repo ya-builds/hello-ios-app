@@ -1513,9 +1513,16 @@ struct PomodoroWidgetProvider: AppIntentTimelineProvider {
                   in context: Context) async -> Timeline<PomodoroWidgetEntry> {
         let now = Date()
         var entries = [makeEntry(at: now, configuration: configuration)]
-        let state = entries[0].state
-        if let endsAt = state.endsAt, state.pausedRemainingSeconds == nil, endsAt > now {
-            entries.append(makeEntry(at: endsAt, configuration: configuration))
+        // An entry at each phase end, following auto-start
+        // into the next phases, so the label switches on time
+        // even if the app is never opened.
+        var cursor = entries[0]
+        for _ in 0..<8 {
+            guard let endsAt = cursor.state.endsAt,
+                  cursor.state.pausedRemainingSeconds == nil,
+                  endsAt > cursor.date else { break }
+            cursor = makeEntry(at: endsAt, configuration: configuration)
+            entries.append(cursor)
         }
         // Roll the inline date over at midnight.
         let midnight = Calendar.current.date(
@@ -1533,7 +1540,7 @@ struct PomodoroWidgetProvider: AppIntentTimelineProvider {
         // Do not persist here: entries are also built for future dates
         // (phase end, midnight), and persisting their effective state
         // would finish the timer early in the app.
-        let state = PomodoroStore.loadState().effective(at: date)
+        let state = PomodoroStore.loadState().effective(at: date, settings: settings)
         return PomodoroWidgetEntry(date: date, settings: settings, state: state,
                                    snapshot: PhoneWidgetStore.loadSnapshot(),
                                    isAppGroupAvailable: PomodoroStore.isAppGroupAvailable,
@@ -1564,7 +1571,7 @@ struct PomodoroWidgetView: View {
     @Environment(\.colorScheme) private var colorScheme
     var entry: PomodoroWidgetEntry
 
-    private var state: PomodoroState { entry.state.effective(at: entry.date) }
+    private var state: PomodoroState { entry.state.effective(at: entry.date, settings: entry.settings) }
 
     private var theme: SeasonalThemeDefinition {
         guard let snapshot = entry.snapshot else { return SeasonalThemeCatalog.spring }
@@ -2414,10 +2421,18 @@ struct StandByProvider: AppIntentTimelineProvider {
         let first = makeEntry(at: now, configuration: configuration)
         var boundaryDates = [now]
         var moments: [Date] = []
-        // Switch to the awaiting-choice display when the phase ends.
-        if let endsAt = first.state.endsAt,
-           first.state.pausedRemainingSeconds == nil, endsAt > now {
+        // Switch display at each phase end, following
+        // auto-start into the next phases.
+        var cursorState = first.state
+        var cursorDate = now
+        for _ in 0..<8 {
+            guard let endsAt = cursorState.endsAt,
+                  cursorState.pausedRemainingSeconds == nil,
+                  endsAt > cursorDate else { break }
             moments.append(endsAt)
+            cursorState = first.state.effective(
+                at: endsAt, settings: first.settings)
+            cursorDate = endsAt
         }
         // Remaining count and today's note roll over with the
         // logical day, even if the app is not opened in between.
@@ -2439,14 +2454,16 @@ struct StandByProvider: AppIntentTimelineProvider {
 
     private func makeEntry(at date: Date,
                            configuration: StandByConfigurationIntent) -> StandByEntry {
-        StandByEntry(
+        let settings = PomodoroStore.loadSettings()
+        return StandByEntry(
             date: date,
             configuration: configuration,
             snapshot: PhoneWidgetStore.loadSnapshot(),
-            settings: PomodoroStore.loadSettings(),
+            settings: settings,
             // Do not persist: future entries must not finish the
             // timer early in the app.
-            state: PomodoroStore.loadState().effective(at: date),
+            state: PomodoroStore.loadState().effective(
+                at: date, settings: settings),
             isAppGroupAvailable: PhoneWidgetAppGroup.isAvailable)
     }
 }
@@ -2467,7 +2484,7 @@ struct StandByWidgetView: View {
     /// for the other widgets.
     private var allowsActions: Bool { lockDisplay == .show }
 
-    private var state: PomodoroState { entry.state.effective(at: entry.date) }
+    private var state: PomodoroState { entry.state.effective(at: entry.date, settings: entry.settings) }
 
     private var theme: SeasonalThemeDefinition {
         guard let snapshot = entry.snapshot else { return SeasonalThemeCatalog.spring }

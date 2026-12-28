@@ -511,11 +511,143 @@ enum DynamicIslandPriorityMode: String, Codable, Equatable, CaseIterable {
     case remainingTasks
 }
 
+/// Ambient sound played only while a focus phase is running.
+/// `none` is the default. The sounds are synthesized in the app
+/// (see PomodoroAmbientSoundPlayer); no audio files are bundled.
+enum PomodoroAmbientSound: String, Codable, Equatable, CaseIterable {
+    case none
+    case rain
+    case waves
+    case wind
+
+    var label: String {
+        switch self {
+        case .none: return "なし"
+        case .rain: return "雨"
+        case .waves: return "波"
+        case .wind: return "風"
+        }
+    }
+}
+
+/// One registered Pomodoro time combination: focus, break, how
+/// many focus rounds before a long break, and the long break.
+/// The name defaults to the combination itself
+/// (「25分・5分・4回・15分」) and can be renamed freely; a name
+/// still equal to the old default follows later time edits.
+struct PomodoroPreset: Codable, Equatable, Identifiable {
+    var id: UUID = UUID()
+    var name: String
+    var focusMinutes: Int
+    var breakMinutes: Int
+    var longBreakEvery: Int
+    var longBreakMinutes: Int
+
+    init(
+        id: UUID = UUID(),
+        name: String? = nil,
+        focusMinutes: Int,
+        breakMinutes: Int,
+        longBreakEvery: Int,
+        longBreakMinutes: Int
+    ) {
+        self.id = id
+        self.focusMinutes = focusMinutes
+        self.breakMinutes = breakMinutes
+        self.longBreakEvery = longBreakEvery
+        self.longBreakMinutes = longBreakMinutes
+        self.name = name ?? Self.defaultName(
+            focusMinutes: focusMinutes,
+            breakMinutes: breakMinutes,
+            longBreakEvery: longBreakEvery,
+            longBreakMinutes: longBreakMinutes)
+    }
+
+    static func defaultName(
+        focusMinutes: Int, breakMinutes: Int,
+        longBreakEvery: Int, longBreakMinutes: Int
+    ) -> String {
+        "\(focusMinutes)分・\(breakMinutes)分"
+            + "・\(longBreakEvery)回・\(longBreakMinutes)分"
+    }
+
+    var defaultName: String {
+        Self.defaultName(
+            focusMinutes: focusMinutes,
+            breakMinutes: breakMinutes,
+            longBreakEvery: longBreakEvery,
+            longBreakMinutes: longBreakMinutes)
+    }
+
+    var normalized: PomodoroPreset {
+        var copy = self
+        copy.focusMinutes = min(max(focusMinutes, 1), 240)
+        copy.breakMinutes = min(max(breakMinutes, 1), 120)
+        copy.longBreakEvery = min(max(longBreakEvery, 1), 20)
+        copy.longBreakMinutes = min(max(longBreakMinutes, 1), 180)
+        if copy.name.trimmingCharacters(
+            in: .whitespacesAndNewlines).isEmpty {
+            copy.name = copy.defaultName
+        }
+        return copy
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, name, focusMinutes, breakMinutes
+        case longBreakEvery, longBreakMinutes
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decodeIfPresent(UUID.self, forKey: .id)
+            ?? UUID()
+        focusMinutes = try container.decodeIfPresent(
+            Int.self, forKey: .focusMinutes) ?? 25
+        breakMinutes = try container.decodeIfPresent(
+            Int.self, forKey: .breakMinutes) ?? 5
+        longBreakEvery = try container.decodeIfPresent(
+            Int.self, forKey: .longBreakEvery) ?? 4
+        longBreakMinutes = try container.decodeIfPresent(
+            Int.self, forKey: .longBreakMinutes) ?? 15
+        name = try container.decodeIfPresent(
+            String.self, forKey: .name)
+            ?? Self.defaultName(
+                focusMinutes: focusMinutes,
+                breakMinutes: breakMinutes,
+                longBreakEvery: longBreakEvery,
+                longBreakMinutes: longBreakMinutes)
+    }
+}
+
 struct PomodoroSettings: Codable, Equatable {
     var focusMinutes: Int = 25
     var breakMinutes: Int = 5
     var longBreakEvery: Int = 4
     var longBreakMinutes: Int = 15
+    /// Registered time combinations. The four values above stay
+    /// the active combination (older versions and the widget
+    /// read only those); selecting a preset copies its values
+    /// into them, and editing the times updates the selected
+    /// preset. Settings/backups saved before presets existed
+    /// get one preset made from the values they carry.
+    var presets: [PomodoroPreset] = [
+        PomodoroPreset(
+            id: PomodoroSettings.defaultPresetID,
+            focusMinutes: 25, breakMinutes: 5,
+            longBreakEvery: 4, longBreakMinutes: 15)
+    ]
+    var selectedPresetID: UUID? = PomodoroSettings.defaultPresetID
+
+    static let defaultPresetID = UUID(
+        uuidString: "00000000-0000-4000-8000-000000000001")!
+    /// Start the break automatically when a focus phase ends.
+    /// Separate from `autoStartFocusAfterBreak`; both default
+    /// off, keeping the previous awaiting-choice behaviour.
+    var autoStartBreakAfterFocus: Bool = false
+    /// Start the next focus automatically when a break ends.
+    var autoStartFocusAfterBreak: Bool = false
+    /// Ambient sound during focus only. Defaults to none.
+    var ambientSound: PomodoroAmbientSound = .none
     /// Master switch for every Live Activity kind. When off, no
     /// Live Activity is shown and any showing are ended; the
     /// per-kind switches below keep their values and take effect
@@ -657,6 +789,11 @@ struct PomodoroSettings: Codable, Equatable {
         breakMinutes: Int = 5,
         longBreakEvery: Int = 4,
         longBreakMinutes: Int = 15,
+        presets: [PomodoroPreset]? = nil,
+        selectedPresetID: UUID? = nil,
+        autoStartBreakAfterFocus: Bool = false,
+        autoStartFocusAfterBreak: Bool = false,
+        ambientSound: PomodoroAmbientSound = .none,
         allLiveActivitiesEnabled: Bool = true,
         pomodoroLiveActivityEnabled: Bool = true,
         startedEntryLiveActivityEnabled: Bool = true,
@@ -715,6 +852,23 @@ struct PomodoroSettings: Codable, Equatable {
         self.breakMinutes = breakMinutes
         self.longBreakEvery = longBreakEvery
         self.longBreakMinutes = longBreakMinutes
+        // No preset list passed: one preset from these values,
+        // selected. An explicitly empty list stays empty.
+        if let presets {
+            self.presets = presets
+            self.selectedPresetID = selectedPresetID
+        } else {
+            let preset = PomodoroPreset(
+                focusMinutes: focusMinutes,
+                breakMinutes: breakMinutes,
+                longBreakEvery: longBreakEvery,
+                longBreakMinutes: longBreakMinutes)
+            self.presets = [preset]
+            self.selectedPresetID = preset.id
+        }
+        self.autoStartBreakAfterFocus = autoStartBreakAfterFocus
+        self.autoStartFocusAfterBreak = autoStartFocusAfterBreak
+        self.ambientSound = ambientSound
         self.allLiveActivitiesEnabled = allLiveActivitiesEnabled
         self.pomodoroLiveActivityEnabled = pomodoroLiveActivityEnabled
         self.startedEntryLiveActivityEnabled = startedEntryLiveActivityEnabled
@@ -772,6 +926,11 @@ struct PomodoroSettings: Codable, Equatable {
         case breakMinutes
         case longBreakEvery
         case longBreakMinutes
+        case presets
+        case selectedPresetID
+        case autoStartBreakAfterFocus
+        case autoStartFocusAfterBreak
+        case ambientSound
         case allLiveActivitiesEnabled
         case pomodoroLiveActivityEnabled
         case startedEntryLiveActivityEnabled
@@ -833,6 +992,33 @@ struct PomodoroSettings: Codable, Equatable {
         breakMinutes = try container.decodeIfPresent(Int.self, forKey: .breakMinutes) ?? 5
         longBreakEvery = try container.decodeIfPresent(Int.self, forKey: .longBreakEvery) ?? 4
         longBreakMinutes = try container.decodeIfPresent(Int.self, forKey: .longBreakMinutes) ?? 15
+        // Presets. Absent in settings/backups saved before
+        // presets existed: the current combination becomes the
+        // first preset, selected (the approved conversion). A
+        // present-but-empty list stays empty.
+        if container.contains(.presets) {
+            presets = ((try? container.decodeIfPresent(
+                [PomodoroPreset].self, forKey: .presets)) ?? nil) ?? []
+            selectedPresetID = try container.decodeIfPresent(
+                UUID.self, forKey: .selectedPresetID)
+        } else {
+            let preset = PomodoroPreset(
+                focusMinutes: focusMinutes,
+                breakMinutes: breakMinutes,
+                longBreakEvery: longBreakEvery,
+                longBreakMinutes: longBreakMinutes)
+            presets = [preset]
+            selectedPresetID = preset.id
+        }
+        // Absent in older settings/backups: both auto-starts
+        // off, no ambient sound, as before.
+        autoStartBreakAfterFocus = try container.decodeIfPresent(
+            Bool.self, forKey: .autoStartBreakAfterFocus) ?? false
+        autoStartFocusAfterBreak = try container.decodeIfPresent(
+            Bool.self, forKey: .autoStartFocusAfterBreak) ?? false
+        ambientSound = try container.decodeIfPresent(
+            String.self, forKey: .ambientSound)
+            .flatMap(PomodoroAmbientSound.init(rawValue:)) ?? .none
         // Settings and backups saved before Live Activities existed
         // have no value here; the feature defaults to on. The legacy
         // combined switch controlled both Pomodoro and started
@@ -1088,6 +1274,16 @@ struct PomodoroSettings: Codable, Equatable {
         try container.encode(breakMinutes, forKey: .breakMinutes)
         try container.encode(longBreakEvery, forKey: .longBreakEvery)
         try container.encode(longBreakMinutes, forKey: .longBreakMinutes)
+        try container.encode(presets, forKey: .presets)
+        try container.encodeIfPresent(
+            selectedPresetID, forKey: .selectedPresetID)
+        try container.encode(
+            autoStartBreakAfterFocus,
+            forKey: .autoStartBreakAfterFocus)
+        try container.encode(
+            autoStartFocusAfterBreak,
+            forKey: .autoStartFocusAfterBreak)
+        try container.encode(ambientSound, forKey: .ambientSound)
         try container.encode(
             allLiveActivitiesEnabled,
             forKey: .allLiveActivitiesEnabled
@@ -1457,6 +1653,19 @@ struct PomodoroSettings: Codable, Equatable {
         }
     }
 
+    var selectedPreset: PomodoroPreset? {
+        presets.first { $0.id == selectedPresetID }
+    }
+
+    /// Applies a preset's combination as the active values.
+    mutating func selectPreset(_ preset: PomodoroPreset) {
+        focusMinutes = preset.focusMinutes
+        breakMinutes = preset.breakMinutes
+        longBreakEvery = preset.longBreakEvery
+        longBreakMinutes = preset.longBreakMinutes
+        selectedPresetID = preset.id
+    }
+
     var normalized: PomodoroSettings {
         // Both sides of the compact Dynamic Island may be empty
         // (Lock Screen only); keep restored values as they are.
@@ -1491,11 +1700,49 @@ struct PomodoroSettings: Codable, Equatable {
             .isEmpty {
             zeroIsland.fixedText = "未完"
         }
+        // Presets: clamp each, drop duplicate ids, and keep
+        // the selected preset in step with the active values,
+        // so editing the times edits the selected preset. A
+        // name still equal to its old default follows the new
+        // combination; a renamed preset keeps its name. An
+        // unknown selected id becomes no selection rather
+        // than overwriting another preset.
+        let activeFocus = min(max(focusMinutes, 1), 240)
+        let activeBreak = min(max(breakMinutes, 1), 120)
+        let activeEvery = min(max(longBreakEvery, 1), 20)
+        let activeLong = min(max(longBreakMinutes, 1), 180)
+        var seenPresetIDs: Set<UUID> = []
+        var normalizedPresets: [PomodoroPreset] = []
+        for preset in presets where seenPresetIDs.insert(preset.id).inserted {
+            normalizedPresets.append(preset.normalized)
+        }
+        var normalizedSelectedID = selectedPresetID
+        if let selectedID = normalizedSelectedID,
+           let index = normalizedPresets.firstIndex(
+               where: { $0.id == selectedID }) {
+            var preset = normalizedPresets[index]
+            let oldDefaultName = preset.defaultName
+            preset.focusMinutes = activeFocus
+            preset.breakMinutes = activeBreak
+            preset.longBreakEvery = activeEvery
+            preset.longBreakMinutes = activeLong
+            if preset.name == oldDefaultName {
+                preset.name = preset.defaultName
+            }
+            normalizedPresets[index] = preset
+        } else if normalizedSelectedID != nil {
+            normalizedSelectedID = nil
+        }
         return PomodoroSettings(
-            focusMinutes: min(max(focusMinutes, 1), 240),
-            breakMinutes: min(max(breakMinutes, 1), 120),
-            longBreakEvery: min(max(longBreakEvery, 1), 20),
-            longBreakMinutes: min(max(longBreakMinutes, 1), 180),
+            focusMinutes: activeFocus,
+            breakMinutes: activeBreak,
+            longBreakEvery: activeEvery,
+            longBreakMinutes: activeLong,
+            presets: normalizedPresets,
+            selectedPresetID: normalizedSelectedID,
+            autoStartBreakAfterFocus: autoStartBreakAfterFocus,
+            autoStartFocusAfterBreak: autoStartFocusAfterBreak,
+            ambientSound: ambientSound,
             allLiveActivitiesEnabled: allLiveActivitiesEnabled,
             pomodoroLiveActivityEnabled: pomodoroLiveActivityEnabled,
             startedEntryLiveActivityEnabled: startedEntryLiveActivityEnabled,
@@ -1650,22 +1897,45 @@ struct PomodoroState: Codable, Equatable {
     /// The state as it should be displayed at `date`. A running phase
     /// whose end has passed becomes an awaiting-choice state; the
     /// caller decides whether to persist that transition.
-    func effective(at date: Date = Date()) -> PomodoroState {
-        guard phase.isRunningPhase, !isPaused,
-              let endsAt, endsAt <= date else {
-            return self
-        }
+    /// With auto-start on, a finished phase rolls straight
+    /// into the next one starting at the previous phase's end,
+    /// chaining through as many phases as have elapsed while
+    /// the app was closed. With it off, the phase ends in the
+    /// awaiting-choice state as before. Callers that only
+    /// display the state should pass the real settings, or an
+    /// auto-started phase would show as awaiting.
+    func effective(
+        at date: Date = Date(),
+        settings: PomodoroSettings = PomodoroSettings()
+    ) -> PomodoroState {
         var copy = self
-        if phase == .focus {
-            copy.completedFocusCount += 1
-            copy.phase = .awaitingBreak
-        } else {
-            copy.phase = .awaitingFocus
+        // Bounded chain: each step advances endsAt by at least
+        // a minute, so this only guards pathological dates.
+        for _ in 0..<10_000 {
+            guard copy.phase.isRunningPhase, !copy.isPaused,
+                  let endsAt = copy.endsAt, endsAt <= date else {
+                return copy
+            }
+            if copy.phase == .focus {
+                copy.completedFocusCount += 1
+                if settings.autoStartBreakAfterFocus {
+                    copy.startBreak(settings: settings, at: endsAt)
+                    continue
+                }
+                copy.phase = .awaitingBreak
+            } else {
+                if settings.autoStartFocusAfterBreak {
+                    copy.startFocus(settings: settings, at: endsAt)
+                    continue
+                }
+                copy.phase = .awaitingFocus
+            }
+            copy.startedAt = nil
+            copy.endsAt = nil
+            copy.pausedRemainingSeconds = nil
+            copy.updatedAt = endsAt
+            return copy
         }
-        copy.startedAt = nil
-        copy.endsAt = nil
-        copy.pausedRemainingSeconds = nil
-        copy.updatedAt = endsAt
         return copy
     }
 
@@ -1936,7 +2206,8 @@ enum PomodoroStore {
     @discardableResult
     static func loadEffectiveState(at date: Date = Date()) -> PomodoroState {
         let stored = loadState()
-        let effective = stored.effective(at: date)
+        let effective = stored.effective(
+            at: date, settings: loadSettings())
         if effective != stored {
             saveState(effective)
             // If a newer state (for example a widget start) won the
@@ -2027,9 +2298,16 @@ enum PomodoroStore {
             content.body = "お知らせがあります"
         } else {
             content.title = "ポモドーロ"
-            content.body = state.phase == .focus
-                ? "集中が終わりました。休憩する？"
-                : "休憩が終わりました。始める？"
+            let settings = loadSettings()
+            if state.phase == .focus {
+                content.body = settings.autoStartBreakAfterFocus
+                    ? "集中が終わりました。休憩を始めます。"
+                    : "集中が終わりました。休憩する？"
+            } else {
+                content.body = settings.autoStartFocusAfterBreak
+                    ? "休憩が終わりました。集中を始めます。"
+                    : "休憩が終わりました。始める？"
+            }
         }
         content.sound = .default
         content.categoryIdentifier = "pomodoro.phaseEnd"

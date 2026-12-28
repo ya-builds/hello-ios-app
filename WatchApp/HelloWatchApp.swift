@@ -113,7 +113,7 @@ final class WatchStore: NSObject, ObservableObject {
     func sendPomodoro(action: String) {
         guard var current = snapshot, let pomodoro = current.pomodoro else { return }
         let now = Date()
-        var state = pomodoro.state.effective(at: now)
+        var state = pomodoro.state.effective(at: now, settings: pomodoro.settings)
         let baseUpdatedAt = state.updatedAt
         switch action {
         case "startFocus":
@@ -521,7 +521,7 @@ struct WatchPomodoroRow: View {
             HStack(spacing: 6) {
                 TomatoIcon(size: 18)
                 if let pomodoro = store.pomodoro {
-                    let state = pomodoro.state.effective(at: context.date)
+                    let state = pomodoro.state.effective(at: context.date, settings: pomodoro.settings)
                     Text(state.isPaused ? "\(state.phase.label)・停止中" : state.phase.label)
                         .lineLimit(1)
                     Spacer()
@@ -545,7 +545,7 @@ struct WatchPomodoroTimeText: View {
     var now: Date = Date()
 
     var body: some View {
-        let state = pomodoro.state.effective(at: now)
+        let state = pomodoro.state.effective(at: now, settings: pomodoro.settings)
         if state.phase.isRunningPhase, !state.isPaused, let endsAt = state.endsAt {
             Text(timerInterval: now...max(now, endsAt), countsDown: true)
         } else if state.phase.isRunningPhase {
@@ -566,7 +566,7 @@ struct WatchPomodoroView: View {
             VStack(spacing: 10) {
                 if let pomodoro = store.pomodoro {
                     TimelineView(.periodic(from: .now, by: 1)) { context in
-                        let state = pomodoro.state.effective(at: context.date)
+                        let state = pomodoro.state.effective(at: context.date, settings: pomodoro.settings)
                         VStack(spacing: 10) {
                             PomodoroTomatoLabel(
                                 text: state.isPaused ? "\(state.phase.label)・停止中" : state.phase.label,
