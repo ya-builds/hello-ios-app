@@ -351,23 +351,26 @@ enum NetworkActivityOverlay {
             = false
         progress.translatesAutoresizingMaskIntoConstraints
             = false
-        // Right: level with the battery indicator, not
-        // above it. Left: below the clock, ending well
-        // before the Dynamic Island.
+        // Both bars sit above the clock and status icons
+        // at the same height, clear of the Dynamic
+        // Island. Left: about the width of the clock.
+        // Right: its left edge starts around the Wi-Fi
+        // icon, so the travelling segment crosses above
+        // the icons instead of covering the battery.
         NSLayoutConstraint.activate([
             indicator.topAnchor.constraint(
                 equalTo: controller.view.topAnchor,
-                constant: 24),
+                constant: 8),
             indicator.trailingAnchor.constraint(
                 equalTo: controller.view.trailingAnchor,
                 constant: -14),
             indicator.widthAnchor.constraint(
-                equalToConstant: 48),
+                equalToConstant: 78),
             indicator.heightAnchor.constraint(
                 equalToConstant: 5),
             progress.topAnchor.constraint(
                 equalTo: controller.view.topAnchor,
-                constant: 46),
+                constant: 8),
             progress.leadingAnchor.constraint(
                 equalTo: controller.view.leadingAnchor,
                 constant: 14),
