@@ -20,7 +20,7 @@
       "version": "7.68",
       "buildVersion": "268",
       "versionDate": "2026-12-28T06:42:40Z",
-      "versionDescription": "毎日ちょっとずつ 7.68",
+      "versionDescription": "Dynamic Islandとポモドーロの表示を見直しました。",
       "downloadURL": "https://github.com/ya-builds/hello-ios-app/releases/download/v7.68/HelloApp.ipa",
       "size": 13476333,
       "versions": [
@@ -28,7 +28,7 @@
           "version": "7.68",
           "buildVersion": "268",
           "date": "2026-12-28T06:42:40Z",
-          "localizedDescription": "毎日ちょっとずつ 7.68",
+          "localizedDescription": "Dynamic Islandとポモドーロの表示を見直しました。",
           "downloadURL": "https://github.com/ya-builds/hello-ios-app/releases/download/v7.68/HelloApp.ipa",
           "size": 13476333,
           "sha256": "d4e17e2e00ba679acd9f438546312b6814e368968d1cbb8bc3370242bc4927f3",
