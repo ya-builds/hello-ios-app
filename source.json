@@ -20,7 +20,7 @@
       "version": "7.69",
       "buildVersion": "269",
       "versionDate": "2026-12-28T07:19:35Z",
-      "versionDescription": "毎日ちょっとずつ 7.69",
+      "versionDescription": "ポモドーロの残り時間とボタンの表示、未完了表示の右の数字と表示例、記録一覧の検索条件を見直し、操作が止まりにくくなるよう直しました。",
       "downloadURL": "https://github.com/ya-builds/hello-ios-app/releases/download/v7.69/HelloApp.ipa",
       "size": 13498016,
       "versions": [
@@ -28,7 +28,7 @@
           "version": "7.69",
           "buildVersion": "269",
           "date": "2026-12-28T07:19:35Z",
-          "localizedDescription": "毎日ちょっとずつ 7.69",
+          "localizedDescription": "ポモドーロの残り時間とボタンの表示、未完了表示の右の数字と表示例、記録一覧の検索条件を見直し、操作が止まりにくくなるよう直しました。",
           "downloadURL": "https://github.com/ya-builds/hello-ios-app/releases/download/v7.69/HelloApp.ipa",
           "size": 13498016,
           "sha256": "29b65042f3988cc8e496626bfa1666bb90c45a7a1d3d090dcf4bb190f75359fc",
