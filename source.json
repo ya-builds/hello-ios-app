@@ -20,7 +20,7 @@
       "version": "7.67",
       "buildVersion": "267",
       "versionDate": "2026-12-28T06:15:03Z",
-      "versionDescription": "毎日ちょっとずつ 7.67",
+      "versionDescription": "ポモドーロの集中・休憩時間の記録と、通信中表示・Dynamic Island展開表示を見直しました。",
       "downloadURL": "https://github.com/ya-builds/hello-ios-app/releases/download/v7.67/HelloApp.ipa",
       "size": 13459236,
       "versions": [
@@ -28,7 +28,7 @@
           "version": "7.67",
           "buildVersion": "267",
           "date": "2026-12-28T06:15:03Z",
-          "localizedDescription": "毎日ちょっとずつ 7.67",
+          "localizedDescription": "ポモドーロの集中・休憩時間の記録と、通信中表示・Dynamic Island展開表示を見直しました。",
           "downloadURL": "https://github.com/ya-builds/hello-ios-app/releases/download/v7.67/HelloApp.ipa",
           "size": 13459236,
           "sha256": "021c01fe0e53db221360a5e280acb44f00c5e8743c7c21acd5bae94542ec5af6",
