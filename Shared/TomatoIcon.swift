@@ -8,7 +8,13 @@ import SwiftUI
 /// novel titles and URLs keep their usual truncation.
 extension View {
     func surfaceTitleClipped() -> some View {
-        truncationMode(.clip)
+        ViewThatFits(in: .horizontal) {
+            lineLimit(1)
+            lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .clipped()
+        }
     }
 }
 
