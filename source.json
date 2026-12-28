@@ -20,7 +20,7 @@
       "version": "7.73",
       "buildVersion": "273",
       "versionDate": "2026-12-28T09:57:14Z",
-      "versionDescription": "毎日ちょっとずつ 7.73",
+      "versionDescription": "アプリを前面に戻したときに、Dynamic Islandへ表示が戻るように見直しました。",
       "downloadURL": "https://github.com/ya-builds/hello-ios-app/releases/download/v7.73/HelloApp.ipa",
       "size": 13588684,
       "versions": [
@@ -28,7 +28,7 @@
           "version": "7.73",
           "buildVersion": "273",
           "date": "2026-12-28T09:57:14Z",
-          "localizedDescription": "毎日ちょっとずつ 7.73",
+          "localizedDescription": "アプリを前面に戻したときに、Dynamic Islandへ表示が戻るように見直しました。",
           "downloadURL": "https://github.com/ya-builds/hello-ios-app/releases/download/v7.73/HelloApp.ipa",
           "size": 13588684,
           "sha256": "b37725c6e22679e5a41039fcf04bfe53e25b0b58200bd5c5cf503fe664f478df",
