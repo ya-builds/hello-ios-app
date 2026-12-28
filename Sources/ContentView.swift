@@ -3280,6 +3280,7 @@ struct ContentView: View {
     @State private var refreshRequestPermission = false
     @State private var refreshFirstLaunch = false
     @State private var refreshReassertPriority = false
+    @State private var refreshRebuildLiveActivities = false
     @State private var refreshCompletions: [() -> Void] = []
     @State private var watchPublishScheduled = false
     /// Completions waiting for the notification rebuild;
@@ -3537,7 +3538,8 @@ struct ContentView: View {
     @State private var showingWebsiteDataClearConfirm = false
     @State private var showingSavedPageClearConfirm = false
     @State private var showingResetSettingsConfirm = false
-    @State private var lastDiagnosticText = ""
+    @State private var pageDiagnosticText = ""
+    @State private var pomodoroDiagnosticText = ""
     @State private var showingBearName = false
     @State private var showingSettings = false
     @State private var settingsTab = 0
@@ -6568,13 +6570,16 @@ struct ContentView: View {
     /// run-loop pass, so the synchronous half does not run
     /// two or three times behind one tap. Permission
     /// requests and completions are merged, never dropped.
-    private func refreshNotifications(requestPermission: Bool = false, firstLaunch: Bool = false, reassertPriorityOnForeground: Bool = false, completion: (() -> Void)? = nil) {
+    private func refreshNotifications(requestPermission: Bool = false, firstLaunch: Bool = false, reassertPriorityOnForeground: Bool = false, rebuildLiveActivities: Bool = false, completion: (() -> Void)? = nil) {
         refreshRequestPermission =
             refreshRequestPermission || requestPermission
         refreshFirstLaunch = refreshFirstLaunch || firstLaunch
         refreshReassertPriority =
             refreshReassertPriority
             || reassertPriorityOnForeground
+        refreshRebuildLiveActivities =
+            refreshRebuildLiveActivities
+            || rebuildLiveActivities
         if let completion {
             refreshCompletions.append(completion)
         }
@@ -6585,15 +6590,19 @@ struct ContentView: View {
             let requestPermission = refreshRequestPermission
             let firstLaunch = refreshFirstLaunch
             let reassertPriority = refreshReassertPriority
+            let rebuildLiveActivities =
+                refreshRebuildLiveActivities
             let completions = refreshCompletions
             refreshRequestPermission = false
             refreshFirstLaunch = false
             refreshReassertPriority = false
+            refreshRebuildLiveActivities = false
             refreshCompletions = []
             performRefreshNotifications(
                 requestPermission: requestPermission,
                 firstLaunch: firstLaunch,
                 reassertPriorityOnForeground: reassertPriority,
+                rebuildLiveActivities: rebuildLiveActivities,
                 completions: completions)
         }
     }
@@ -6601,6 +6610,7 @@ struct ContentView: View {
     private func performRefreshNotifications(
         requestPermission: Bool, firstLaunch: Bool,
         reassertPriorityOnForeground: Bool = false,
+        rebuildLiveActivities: Bool = false,
         completions: [() -> Void]
     ) {
         cleanDeliveredFinishedNotifications()
@@ -6645,8 +6655,10 @@ struct ContentView: View {
             minutes: taskStore.dayBoundaryMinutes
         ).nextBoundary(after: Date()),
         remaining.nextChangeAt].compactMap { $0 }.min()
-        if reassertPriorityOnForeground {
-            // Foreground return only: sync Pomodoro, started
+        if reassertPriorityOnForeground || rebuildLiveActivities {
+            // Foreground return (and the manual Live Activity
+            // rebuild from Settings -> Data -> 診断, which
+            // reuses this same sequence): sync Pomodoro, started
             // entries and remaining tasks in that order while
             // holding the gate, deferring every intermediate
             // priority re-assertion, then re-assert Dynamic
@@ -6668,8 +6680,55 @@ struct ContentView: View {
             let formatDoneCount = remaining.formatDoneCount
             let formatTargetCount = remaining.formatTargetCount
             let remainingEnabled = remaining.showsLiveActivity
+            let liveActivityCompletions = rebuildLiveActivities
+                ? completions : []
             Task {
                 await LiveActivitySyncGate.shared.acquire()
+                if rebuildLiveActivities {
+                    // Manual rebuild only: end all three kinds
+                    // while holding the gate, then let the
+                    // ordinary syncs below recreate whichever
+                    // kinds are enabled and non-empty, in the
+                    // foreground, through the same managers and
+                    // last-applied records as a foreground
+                    // return. Disabled / empty / unauthorised
+                    // kinds stay ended and record their reason.
+                    LiveActivityDynamicIslandPriority
+                        .isManualRebuildInProgress = true
+                    PomodoroDiagnostic.record(
+                        "LA作り直し開始"
+                        + " 回数=\(PomodoroDiagnostic.nextCount(key: "liveActivityManualRebuild"))"
+                        + " 実前面=\(LiveActivityDynamicIslandPriority.foregroundSummary)"
+                        + " 許可=\(LiveActivityDynamicIslandPriority.activitiesEnabledSummary)"
+                        + " 前=[\(LiveActivityDynamicIslandPriority.snapshotSummary())]")
+                    await LiveActivityReconciler.endAll(
+                        PomodoroLiveActivityAttributes.self,
+                        diagnosticLabel: "ポモドーロ",
+                        deferPriorityRefresh: true,
+                        onCleared: {
+                            LiveActivityLastAppliedContent
+                                .pomodoro = nil
+                        })
+                    await LiveActivityReconciler.endAll(
+                        StartedEntryLiveActivityAttributes.self,
+                        diagnosticLabel: "開始中",
+                        deferPriorityRefresh: true,
+                        onCleared: {
+                            LiveActivityLastAppliedContent
+                                .startedByEntryID = [:]
+                        })
+                    await LiveActivityReconciler.endAll(
+                        RemainingLiveActivityAttributes.self,
+                        diagnosticLabel: "未完了",
+                        deferPriorityRefresh: true,
+                        onCleared: {
+                            LiveActivityLastAppliedContent
+                                .remaining = nil
+                        })
+                    PomodoroDiagnostic.record(
+                        "LA作り直し終了後"
+                        + " [\(LiveActivityDynamicIslandPriority.snapshotSummary())]")
+                }
                 // One coordinator for the Pomodoro side: current
                 // phase saved, next-phase notification, ambient,
                 // Live Activity with this screen's appearance,
@@ -6680,7 +6739,8 @@ struct ContentView: View {
                 // the coordinator does not publish it again.
                 await PomodoroSyncCoordinator
                     .reconcileAndWaitWhileLocked(
-                        source: "前面復帰",
+                        source: rebuildLiveActivities
+                            ? "作り直し" : "前面復帰",
                         displayContext: liveActivityContext,
                         publishWatch: false,
                         deferPriorityRefresh: true)
@@ -6710,8 +6770,25 @@ struct ContentView: View {
                         displayContext: liveActivityContext,
                         deferPriorityRefresh: true)
                 await LiveActivityDynamicIslandPriority
-                    .refreshAllWhileLocked(foregroundReassert: true)
+                    .refreshAllWhileLocked(
+                        foregroundReassert: true,
+                        manualRebuild: rebuildLiveActivities)
+                if rebuildLiveActivities {
+                    PomodoroDiagnostic.record(
+                        "LA作り直し後"
+                        + " 実前面=\(LiveActivityDynamicIslandPriority.foregroundSummary)"
+                        + " [\(LiveActivityDynamicIslandPriority.snapshotSummary())]")
+                    LiveActivityDynamicIslandPriority
+                        .isManualRebuildInProgress = false
+                }
                 await LiveActivitySyncGate.shared.release()
+                if !liveActivityCompletions.isEmpty {
+                    await MainActor.run {
+                        for completion in liveActivityCompletions {
+                            completion()
+                        }
+                    }
+                }
             }
         } else {
             // One coordinator for the Pomodoro side, as above.
@@ -6743,7 +6820,12 @@ struct ContentView: View {
                 displayContext: liveActivityContext
             )
         }
-        notificationCompletions += completions
+        // A manual rebuild's completions run after the Live
+        // Activity sequence above, not after the notification
+        // rebuild, so the diagnostic text can be re-read then.
+        if !rebuildLiveActivities {
+            notificationCompletions += completions
+        }
         notificationRefreshTask?.cancel()
         let context = RemainingNotificationContext(
             items: store.items,
@@ -8412,7 +8494,23 @@ struct ContentView: View {
             Button(role: .destructive) { clearWebCache() } label: { Label("キャッシュ掃除", systemImage: "trash") }
         }
         DataDiagnosticResetSectionsView(
-            diagnosticText: lastDiagnosticText,
+            pageDiagnosticText: pageDiagnosticText,
+            pomodoroDiagnosticText: pomodoroDiagnosticText,
+            onClearDiagnostics: {
+                PageDiagnostic.clear()
+                PomodoroDiagnostic.clear()
+                pageDiagnosticText = PageDiagnostic.text
+                pomodoroDiagnosticText = PomodoroDiagnostic.text
+            },
+            onRebuildLiveActivities: { done in
+                refreshNotifications(
+                    rebuildLiveActivities: true
+                ) {
+                    pageDiagnosticText = PageDiagnostic.text
+                    pomodoroDiagnosticText = PomodoroDiagnostic.text
+                    done()
+                }
+            },
             onAddInitialSites: { addMissingInitialSites() },
             onAddInitialNotificationRules: {
                 addMissingInitialNotificationRules()
@@ -8454,8 +8552,8 @@ struct ContentView: View {
         Text("次の設定が初期値に戻ります。表示・動作（表示形式、最初に表示するタグ、取得条件、並び替え、起動時、アプリの文字サイズ、サイトの文字サイズ、標準のバッジ対象と対象の日、通常の日／休みの日期間、休暇の予定名と登録先カレンダー（カレンダー側に入れた予定は消えません）、スワイプ左右を入れ替え、済み・やらないの表示、自動更新・保存、繰り返しの作成予定を表示、サイト設定の並び替えと絞り込み）、キャラクター・テーマ色・テーマ選択と特別背景・背景画像（写真も削除されます）・アプリアイコン、ウィジェット／Live Activity／Dynamic Island（ウィジェットの文字サイズ・色を含む新しいウィジェットの初期値、背景写真も削除されます）、Apple Watch、ポモドーロ、ヘルスケア、天気タスク、未完了通知ルール、日替わり処理で昨日分の通知を消す設定、リマインダー、署名通知とバックアップ通知、自動バックアップ（保存先・世代・曜日、保存ページを含める頻度・回数、Cookieを含めるかどうか、バックアップ後に自動お掃除）と同期コピー先、タイムアウト、タグ色・タグバー非表示・タグ表示順、日替わり時刻、小説モードの文字サイズと小説ドメイン設定を含む小説モード設定、タスク追加許可、共有シート追加の確認画面、Face IDロック。\n消えないもの: 登録サイト、タスク、済み記録・スタンプ、ポイント・解放、各サイトの記録（保存ページや小説の続き位置も消えません）、長押しで個別に変えたウィジェット設定（初期化とバックアップの対象外です）。")
     }
     .onAppear {
-        lastDiagnosticText = PageDiagnostic.text
-            + "\n--- ポモドーロ ---\n" + PomodoroDiagnostic.text
+        pageDiagnosticText = PageDiagnostic.text
+        pomodoroDiagnosticText = PomodoroDiagnostic.text
         Task { await updateWebsiteDataSize() }
     }
     }
@@ -13969,6 +14067,7 @@ extension URL: @retroactive Identifiable { public var id: String { absoluteStrin
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("7.74", ["ロック画面の0件表示で、文言とキャラクターを縦中央に表示するようにしました。", "診断からLive Activityを作り直せるようにしました。", "診断を消せるようにし、表示を見直しました。"]),
         ("7.73", ["アプリを前面に戻したときに、Dynamic Islandへ表示が戻るように見直しました。"]),
         ("7.72", ["直近0件・未完0件のロック画面と表示例で、文言とキャラクターを縦中央に表示するようにしました。", "アプリを前面に戻したときに、未完了表示がDynamic Islandへ戻るように見直しました。", "中サイズとスタンバイのポモドーロウィジェットで、トマトと段階名の表示を見直しました。"]),
         ("7.71", ["小さいポモドーロウィジェットの段階名と残り時間が重なる表示を直しました。"]),
@@ -17283,50 +17382,88 @@ struct ReminderEditView: View {
 /// Diagnostic + reset sections of Settings -> Data, split out of
 /// ContentView to keep type checking fast.
 struct DataDiagnosticResetSectionsView: View {
-    let diagnosticText: String
+    let pageDiagnosticText: String
+    let pomodoroDiagnosticText: String
+    let onClearDiagnostics: () -> Void
+    /// Manual Live Activity rebuild; the completion runs
+    /// after the rebuild so the diagnostic can be re-read.
+    let onRebuildLiveActivities: (@escaping () -> Void) -> Void
     let onAddInitialSites: () -> Void
     let onAddInitialNotificationRules: () -> Void
     let onResetSettings: () -> Void
-    @State private var diagnosticExpanded = false
     @State private var diagnosticCopied = false
     @State private var diagnosticCopyToken = UUID()
+    @State private var showingClearConfirm = false
+    @State private var rebuildingLiveActivities = false
+
+    /// Whole diagnostic for copying, in the same combined
+    /// shape as before so a pasted log reads the same way.
+    private var wholeDiagnosticText: String {
+        pageDiagnosticText + "\n--- ポモドーロ ---\n"
+            + pomodoroDiagnosticText
+    }
+
+    private var hasDiagnostic: Bool {
+        pageDiagnosticText != "まだありません。"
+            || pomodoroDiagnosticText != "まだありません。"
+    }
 
     var body: some View {
         Section("診断") {
-            HStack(alignment: .top, spacing: 8) {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(diagnosticText.isEmpty ? "まだありません。" : diagnosticText)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(diagnosticExpanded ? nil : 1)
-                        .truncationMode(.tail)
-                    if diagnosticCopied {
-                        Label("コピーしました", systemImage: "checkmark.circle.fill")
-                            .font(.caption2)
-                            .foregroundStyle(.green)
+            DiagnosticLinesView(
+                title: "サイト・保存ページ",
+                text: pageDiagnosticText)
+            DiagnosticLinesView(
+                title: "ポモドーロ・Live Activity",
+                text: pomodoroDiagnosticText)
+            HStack(spacing: 12) {
+                Button {
+                    UIPasteboard.general.string = wholeDiagnosticText
+                    diagnosticCopied = true
+                    let token = UUID()
+                    diagnosticCopyToken = token
+                    Task {
+                        try? await Task.sleep(for: .seconds(2))
+                        if diagnosticCopyToken == token {
+                            diagnosticCopied = false
+                        }
                     }
+                } label: {
+                    Label("全体をコピー", systemImage: "doc.on.doc")
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                Image(systemName: diagnosticExpanded ? "chevron.up" : "chevron.down")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(.secondary)
-            }
-            .contentShape(Rectangle())
-            .onTapGesture { withAnimation { diagnosticExpanded.toggle() } }
-            .onLongPressGesture(minimumDuration: 0.5) {
-                UIPasteboard.general.string = diagnosticText.isEmpty ? "まだありません。" : diagnosticText
-                diagnosticCopied = true
-                let token = UUID()
-                diagnosticCopyToken = token
-                Task {
-                    try? await Task.sleep(for: .seconds(2))
-                    if diagnosticCopyToken == token {
-                        diagnosticCopied = false
-                    }
+                Spacer()
+                Button(role: .destructive) {
+                    showingClearConfirm = true
+                } label: {
+                    Label("診断を消す", systemImage: "trash")
                 }
+                .disabled(!hasDiagnostic)
             }
-            .accessibilityLabel(diagnosticExpanded ? "診断を閉じる" : "診断を広げる")
-            .accessibilityHint("長押しで診断をコピー")
+            if diagnosticCopied {
+                Label("全体をコピーしました",
+                      systemImage: "checkmark.circle.fill")
+                    .font(.caption2)
+                    .foregroundStyle(.green)
+            }
+            Button {
+                rebuildingLiveActivities = true
+                onRebuildLiveActivities {
+                    rebuildingLiveActivities = false
+                }
+            } label: {
+                Label("Live Activityを作り直す",
+                      systemImage: "arrow.clockwise")
+            }
+            .disabled(rebuildingLiveActivities)
+            Text("ロック画面表示が一度消えて戻ることがあります。")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+        .alert("診断を消しますか？", isPresented: $showingClearConfirm) {
+            Button("やめる", role: .cancel) {}
+            Button("消す", role: .destructive) { onClearDiagnostics() }
+        } message: {
+            Text("サイト・保存ページとポモドーロ・Live Activityの診断を消します。タスクや保存ページは消えません。消した診断は戻せません。")
         }
         Section("初期化") {
             // Adding the missing initial sites back deletes
@@ -17338,6 +17475,65 @@ struct DataDiagnosticResetSectionsView: View {
     }
 }
 
+/// One diagnostic kind, shown newest first a few lines at a
+/// time so opening Settings -> Data does not lay out the
+/// whole log (up to 100 long lines) at once.
+private struct DiagnosticLinesView: View {
+    let title: String
+    let text: String
+    @State private var expanded = false
+
+    /// Lines shown before expanding: enough to see the
+    /// latest events of each kind while keeping the whole
+    /// section to ten rows at most.
+    private static let collapsedLineCount = 5
+
+    private var lines: [String] {
+        if text.isEmpty || text == "まだありません。" { return [] }
+        return text.split(separator: "\n").map(String.init).reversed()
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 8) {
+                Text(title).font(.subheadline.weight(.semibold))
+                Spacer()
+                Text("\(lines.count)件")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            if lines.isEmpty {
+                Text("まだありません。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            } else {
+                let shown = expanded
+                    ? lines
+                    : Array(lines.prefix(Self.collapsedLineCount))
+                ForEach(Array(shown.enumerated()), id: \.offset) { _, line in
+                    Text(line)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                if lines.count > Self.collapsedLineCount {
+                    Button {
+                        withAnimation { expanded.toggle() }
+                    } label: {
+                        Label(
+                            expanded
+                                ? "新しい\(Self.collapsedLineCount)件だけ"
+                                : "すべて表示（\(lines.count)件）",
+                            systemImage: expanded
+                                ? "chevron.up" : "chevron.down")
+                            .font(.caption)
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Last page-load diagnostic, kept on-device only so a blank saved
 /// page can be explained from Settings -> Data. Newest last.
 enum PageDiagnostic {
@@ -17345,6 +17541,13 @@ enum PageDiagnostic {
     private static let key = "pocketLink.lastPageDiagnostic"
     static var text: String {
         UserDefaults.standard.string(forKey: key) ?? "まだありません。"
+    }
+    /// Manual clear from Settings -> Data. Only the
+    /// diagnostic log itself is removed.
+    static func clear() {
+        lock.lock()
+        defer { lock.unlock() }
+        UserDefaults.standard.removeObject(forKey: key)
     }
     static func record(_ line: String) {
         lock.lock()

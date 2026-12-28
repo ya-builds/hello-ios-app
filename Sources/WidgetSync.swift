@@ -274,6 +274,10 @@ struct LiveActivityPreviewRow: View {
     var overduePreview: Bool = false
     /// Remaining preview sample state (通常／超過／直近0／未完0).
     var remainingPreviewMode: RemainingPreviewMode = .normal
+    /// Remaining Lock Screen preview only: show the tomato
+    /// button, or hide it as while Pomodoro is running.
+    /// Preview state only; never saved.
+    var remainingPreviewShowsPomodoroButton: Bool = true
 
     var body: some View {
         LiveActivityPreviewView(
@@ -282,6 +286,8 @@ struct LiveActivityPreviewRow: View {
             settings: settings,
             overduePreview: overduePreview,
             remainingPreviewMode: remainingPreviewMode,
+            remainingPreviewShowsPomodoroButton:
+                remainingPreviewShowsPomodoroButton,
             theme: theme,
             characterID: characterID,
             showsCharacter: showsCharacter,
@@ -293,7 +299,8 @@ struct LiveActivityPreviewRow: View {
             // instead of keeping the previous height and
             // clipping the content.
             .id("\(kind)-\(surface)-\(overduePreview)"
-                + "-\(remainingPreviewMode)")
+                + "-\(remainingPreviewMode)"
+                + "-\(remainingPreviewShowsPomodoroButton)")
             .listRowInsets(EdgeInsets(top: 8, leading: 12,
                                       bottom: 8, trailing: 12))
     }
@@ -649,6 +656,10 @@ struct RemainingStartedKindSettingsSection: View {
         RemainingPreviewMode = .normal
     @State private var islandRemainingPreviewMode:
         RemainingPreviewMode = .normal
+    /// Tomato button in the remaining Lock Screen zero
+    /// preview: shown, or hidden as while Pomodoro runs.
+    /// Preview state only; never saved.
+    @State private var lockRemainingPreviewShowsPomodoroButton = true
     @State private var widgetOverduePreview = false
 
     private var isEnabled: Bool {
@@ -754,6 +765,26 @@ struct RemainingStartedKindSettingsSection: View {
         }
     }
 
+    /// トマトあり／なし switch for the remaining Lock
+    /// Screen zero preview, so the Pomodoro-running state
+    /// (no tomato button, its place kept beside the
+    /// character) can be seen in settings as on device.
+    private func remainingPreviewTomatoPicker(
+        _ selection: Binding<Bool>
+    ) -> some View {
+        HStack(spacing: 8) {
+            Text("トマト")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            Picker("トマト", selection: selection) {
+                Text("あり").tag(true)
+                Text("なし（実行中）").tag(false)
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+        }
+    }
+
     @ViewBuilder
     private var headerAndCommonRows: some View {
         LiveActivitySectionHeader(
@@ -776,6 +807,11 @@ struct RemainingStartedKindSettingsSection: View {
             if kind == .remaining {
                 remainingPreviewStatePicker(
                     $lockRemainingPreviewMode)
+                if lockRemainingPreviewMode
+                    .hasNoDisplayContent {
+                    remainingPreviewTomatoPicker(
+                        $lockRemainingPreviewShowsPomodoroButton)
+                }
             } else {
                 previewStatePicker($lockOverduePreview)
             }
@@ -788,7 +824,9 @@ struct RemainingStartedKindSettingsSection: View {
                 photo: liveActivityPhoto,
                 previewEntries: previewEntries,
                 overduePreview: lockOverduePreview,
-                remainingPreviewMode: lockRemainingPreviewMode)
+                remainingPreviewMode: lockRemainingPreviewMode,
+                remainingPreviewShowsPomodoroButton:
+                    lockRemainingPreviewShowsPomodoroButton)
         }
         LiveActivityLockSettingsRows(
             kind: kind, settings: kindDisplayBinding)
@@ -2226,6 +2264,8 @@ struct LiveActivityPreviewView: View {
     let settings: PomodoroSettings
     var overduePreview: Bool = false
     var remainingPreviewMode: RemainingPreviewMode = .normal
+    /// Remaining Lock Screen preview only; see the row.
+    var remainingPreviewShowsPomodoroButton: Bool = true
     let theme: SeasonalThemeDefinition
     let characterID: String
     let showsCharacter: Bool
@@ -2279,10 +2319,21 @@ struct LiveActivityPreviewView: View {
     private var remainingPreview: some View {
         previewBlock {
             if surface == .lockScreen {
-                lockPreview(backgroundHex: remainingState.backgroundHex) {
+                // Zero samples fill the preview height
+                // without the frame centring them, so the
+                // preview shows the content's own vertical
+                // centring as on the real Lock Screen
+                // instead of hiding a failure behind the
+                // frame. Normal samples keep the centred
+                // frame as before.
+                lockPreview(
+                    backgroundHex: remainingState.backgroundHex,
+                    fillsHeight:
+                        remainingPreviewMode.hasNoDisplayContent) {
                     RemainingLiveActivityLockContent(
                         state: remainingState, interactive: false,
-                        previewShowsPomodoroButton: true)
+                        previewShowsPomodoroButton:
+                            remainingPreviewShowsPomodoroButton)
                 }
             } else {
                 islandPreview(pieces: IslandPreviewPieces(
@@ -2531,12 +2582,21 @@ struct LiveActivityPreviewView: View {
     /// every switch.
     private func lockPreview<Content: View>(
         backgroundHex: [String],
+        fillsHeight: Bool = false,
         @ViewBuilder content: () -> Content
     ) -> some View {
         content()
-            .fixedSize(horizontal: false, vertical: true)
-            .frame(maxWidth: .infinity, maxHeight: 160,
-                   alignment: .leading)
+            // Filling content (the remaining zero sample)
+            // keeps the full preview height and centres
+            // itself; other content keeps its ideal height
+            // centred by the frame, as before.
+            .fixedSize(horizontal: false,
+                       vertical: !fillsHeight)
+            .frame(maxWidth: .infinity,
+                   minHeight: fillsHeight ? 160 : nil,
+                   maxHeight: 160,
+                   alignment: fillsHeight
+                       ? .topLeading : .leading)
             .background(Color(hex: backgroundHex.last ?? "FFFFFF"))
             .clipShape(RoundedRectangle(cornerRadius: 24))
             .clipped()

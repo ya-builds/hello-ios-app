@@ -2,6 +2,9 @@
 import ActivityKit
 import AppIntents
 import Foundation
+#if MAIN_APP
+import UIKit
+#endif
 import WidgetKit
 
 /// Live Activity for the independent Pomodoro timer. The activity is
@@ -307,6 +310,145 @@ enum LiveActivityDynamicIslandPriority {
             + (date <= Date() ? "(過去)" : "")
     }
 
+    static func staleSummaryForDiagnostic(_ date: Date) -> String {
+        staleSummary(date)
+    }
+
+    /// Short activity identifier for diagnostics. Activity IDs
+    /// are system-generated and carry no title or URL; only a
+    /// prefix is recorded so a rebuilt activity can be told
+    /// apart from the one it replaced.
+    static func shortID(_ id: String) -> String {
+        String(id.prefix(8))
+    }
+
+    static var activitiesEnabledSummary: String {
+        ActivityAuthorizationInfo().areActivitiesEnabled
+            ? "あり" : "なし"
+    }
+
+    /// Whether this process is actually in the foreground.
+    /// Widget-extension processes cannot tell, and say so.
+    static var foregroundSummary: String {
+        #if MAIN_APP
+        switch UIApplication.shared.applicationState {
+        case .active: return "あり"
+        case .inactive: return "inactive"
+        case .background: return "なし"
+        @unknown default: return "不明"
+        }
+        #else
+        return "拡張"
+        #endif
+    }
+
+    // Compact Dynamic Island emptiness, derived from the same
+    // content the views render. Fixed-text contents themselves
+    // are never recorded, only whether they are empty.
+    static func pomodoroCompactSummary(
+        _ state: PomodoroLiveActivityAttributes.ContentState
+    ) -> String {
+        "形式=\(state.dynamicIslandDisplay.rawValue)"
+            + "/左空=\(state.dynamicIslandDisplay == .timeOnly ? "あり" : "なし")"
+            + "/右空=\(state.dynamicIslandDisplay == .iconOnly ? "あり" : "なし")"
+    }
+
+    static func startedCompactSummary(
+        _ state: StartedEntryLiveActivityAttributes.ContentState
+    ) -> String {
+        let leftEmpty = state.leadingItems.isEmpty
+            || (state.leadingItems == [.fixedText]
+                && state.appLockDisplay == .hide)
+        let rightEmpty = state.appLockDisplay != .hide
+            && (state.rightDisplay == .none
+                || (state.rightDisplay == .fixedText
+                    && (state.rightFixedText ?? "").isEmpty))
+        return "左=[\(state.leadingItems.rawNames.joined(separator: ","))]"
+            + "/左空=\(leftEmpty ? "あり" : "なし")"
+            + "/右=\(state.rightDisplay.rawValue)"
+            + "/右空=\(rightEmpty ? "あり" : "なし")"
+    }
+
+    static func remainingCompactSummary(
+        _ state: RemainingLiveActivityAttributes.ContentState
+    ) -> String {
+        let items = state.effectiveLeadingItems
+        let leftEmpty = items.isEmpty
+            || (items == [.fixedText]
+                && state.appLockDisplay == .hide)
+        let right = state.effectiveRightDisplay
+        let rightEmpty = state.appLockDisplay != .hide
+            && (right == .none
+                || (right == .time
+                    && state.displayTasks
+                        .compactMap(\.scheduledStartAt).isEmpty)
+                || (right == .fixedText
+                    && (state.effectiveRightFixedText ?? "").isEmpty))
+        return "左=[\(items.rawNames.joined(separator: ","))]"
+            + "/左空=\(leftEmpty ? "あり" : "なし")"
+            + "/右=\(right.rawValue)"
+            + "/右空=\(rightEmpty ? "あり" : "なし")"
+            + "/0件個別=\(state.usesZeroDynamicIslandSettings ? "あり" : "なし")"
+    }
+
+    /// One-line snapshot of all three kinds for the manual
+    /// rebuild diagnostic: counts, states, short IDs, score,
+    /// stale date and compact emptiness. No personal data.
+    /// Callers must hold `LiveActivitySyncGate`.
+    static func snapshotSummary() -> String {
+        let mode = PomodoroStore.loadSettings()
+            .dynamicIslandPriorityMode
+        var parts: [String] = []
+        let pomodoro =
+            Activity<PomodoroLiveActivityAttributes>.activities
+        var pomodoroPart =
+            "ポモドーロ[\(stateSummary(pomodoro))]"
+        for activity in pomodoro {
+            let state = activity.content.state
+            pomodoroPart += " id=\(shortID(activity.id))"
+                + "/score\(Int(pomodoroScore(mode: mode, phase: state.phase, isPaused: state.isPaused)))"
+                + "/stale\(staleSummary(activity.content.staleDate))"
+                + "/\(pomodoroCompactSummary(state))"
+        }
+        parts.append(pomodoroPart)
+        let started =
+            Activity<StartedEntryLiveActivityAttributes>.activities
+        var startedPart = "開始中[\(stateSummary(started))]"
+        for (rank, activity) in started.enumerated() {
+            startedPart += " id=\(shortID(activity.id))"
+                + "/score\(Int(startedScore(mode: mode, rank: rank)))"
+                + "/stale\(staleSummary(activity.content.staleDate))"
+                + "/\(startedCompactSummary(activity.content.state))"
+        }
+        parts.append(startedPart)
+        let remaining =
+            Activity<RemainingLiveActivityAttributes>.activities
+        var remainingPart = "未完了[\(stateSummary(remaining))]"
+        for activity in remaining {
+            remainingPart += " id=\(shortID(activity.id))"
+                + "/score\(Int(remainingScore(mode: mode)))"
+                + "/stale\(staleSummary(activity.content.staleDate))"
+                + "/\(remainingCompactSummary(activity.content.state))"
+        }
+        parts.append(remainingPart)
+        return parts.joined(separator: " ")
+    }
+
+    /// True only while the manual rebuild sequence holds
+    /// `LiveActivitySyncGate`. Diagnostic lines that are
+    /// normally suppressed when identical are recorded
+    /// anyway during a rebuild, so the reason a kind did
+    /// not come back is always in the log for that rebuild.
+    static var isManualRebuildInProgress = false
+
+    static func recordRebuildAware(key: String, _ line: String) {
+        if isManualRebuildInProgress {
+            PomodoroDiagnostic.record(line + " 作り直し中")
+        } else {
+            PomodoroDiagnostic.recordIfChanged(key: key, line)
+        }
+    }
+
     /// Re-asserts existing activities' relevance so iOS re-picks
     /// the compact presentation instead of keeping whichever
     /// activity happened to be updated last. Callers must hold
@@ -324,7 +466,8 @@ enum LiveActivityDynamicIslandPriority {
     /// previously left the island blank. Other entrances keep
     /// the previous all-kinds re-send unchanged.
     static func refreshAllWhileLocked(
-        foregroundReassert: Bool = false
+        foregroundReassert: Bool = false,
+        manualRebuild: Bool = false
     ) async {
         let mode = PomodoroStore.loadSettings().dynamicIslandPriorityMode
         let kindOrder = order(for: mode)
@@ -355,8 +498,10 @@ enum LiveActivityDynamicIslandPriority {
                 phase: state.phase,
                 isPaused: state.isPaused)
             pomodoroDiagnostic +=
-                " score\(Int(score))"
+                " id=\(shortID(activity.id))"
+                + "/score\(Int(score))"
                 + "/stale\(staleSummary(entry.staleDate))"
+                + "/\(pomodoroCompactSummary(state))"
             jobs.append(RefreshJob(
                 kind: .pomodoro,
                 label: "ポモドーロ",
@@ -396,8 +541,10 @@ enum LiveActivityDynamicIslandPriority {
             }
             let score = startedScore(mode: mode, rank: rank)
             startedDiagnostic +=
-                " score\(Int(score))"
+                " id=\(shortID(activity.id))"
+                + "/score\(Int(score))"
                 + "/stale\(staleSummary(entry.staleDate))"
+                + "/\(startedCompactSummary(entry.state))"
             jobs.append(RefreshJob(
                 kind: .startedEntry,
                 label: "開始中",
@@ -429,8 +576,10 @@ enum LiveActivityDynamicIslandPriority {
             }
             let score = remainingScore(mode: mode)
             remainingDiagnostic +=
-                " score\(Int(score))"
+                " id=\(shortID(activity.id))"
+                + "/score\(Int(score))"
                 + "/stale\(staleSummary(entry.staleDate))"
+                + "/\(remainingCompactSummary(entry.state))"
             jobs.append(RefreshJob(
                 kind: .remainingTasks,
                 label: "未完了",
@@ -482,15 +631,36 @@ enum LiveActivityDynamicIslandPriority {
             sent.append(job.label)
         }
 
-        PomodoroDiagnostic.recordIfChanged(
-            key: "liveActivityRefresh",
-            "LA再送 \(foregroundReassert ? "前面復帰" : "通常")"
+        let refreshCount = PomodoroDiagnostic.nextCount(
+            key: "liveActivityRefresh")
+        let foregroundCount = foregroundReassert && !manualRebuild
+            ? PomodoroDiagnostic.nextCount(
+                key: "liveActivityForegroundRefresh")
+            : nil
+        let comparison =
+            "LA再送 \(manualRebuild ? "作り直し" : foregroundReassert ? "前面復帰" : "通常")"
             + " 優先=\(mode.rawValue)"
             + " 前面=\(frontKind.map(kindLabel) ?? "なし")"
+            + " 実前面=\(foregroundSummary)"
             + " 許可=\(ActivityAuthorizationInfo().areActivitiesEnabled ? "あり" : "なし")"
             + " 送信=[\(sent.joined(separator: ","))]"
             + " 見送り=[\(skipped.joined(separator: ","))]"
-            + " " + diagnostics.joined(separator: " "))
+            + " " + diagnostics.joined(separator: " ")
+        let line = comparison
+            + " 再送回数=\(refreshCount)"
+            + (foregroundCount.map {
+                " 前面復帰回数=\($0)" } ?? "")
+        if foregroundReassert || manualRebuild {
+            // Foreground returns are recorded every time, with
+            // their count, so a missing line can no longer be
+            // mistaken for a skipped re-assertion. The log
+            // itself stays capped at its usual line limit.
+            PomodoroDiagnostic.record(line)
+        } else {
+            PomodoroDiagnostic.recordIfChanged(
+                key: "liveActivityRefresh",
+                comparison: comparison, line)
+        }
     }
 }
 
@@ -616,9 +786,10 @@ enum LiveActivityReconciler {
         }
         onCleared()
         if !activities.isEmpty {
-            PomodoroDiagnostic.recordIfChanged(
+            LiveActivityDynamicIslandPriority.recordRebuildAware(
                 key: "laEndAll-\(diagnosticLabel)",
-                "LA終了 \(diagnosticLabel) 件数\(activities.count)")
+                "LA終了 \(diagnosticLabel) 件数\(activities.count)"
+                + " id=[\(activities.map { LiveActivityDynamicIslandPriority.shortID($0.id) }.joined(separator: ","))]")
         }
         if !activities.isEmpty, !deferPriorityRefresh {
             await LiveActivityDynamicIslandPriority
@@ -634,6 +805,7 @@ enum LiveActivityReconciler {
         staleDate: Date?,
         relevanceScore: Double,
         lastAppliedRelevanceScore: Double?,
+        diagnosticDetail: String = "",
         needsUpdate: (Activity<Attributes>) -> Bool = { _ in false },
         refreshWhenUnchangedButCleaned: Bool = false,
         deferPriorityRefresh: Bool = false,
@@ -671,6 +843,25 @@ enum LiveActivityReconciler {
             state: content,
             staleDate: staleDate,
             relevanceScore: relevanceScore)
+        // One outcome line per kind (開始 / 更新 / 見送り /
+        // 失敗), with the short activity ID, score, stale
+        // date and the manager's compact-emptiness detail.
+        // Identical repeats are suppressed by key; a rebuilt
+        // activity has a new ID, so it always shows.
+        func recordOutcome(
+            _ outcome: String, activityID: String?
+        ) {
+            LiveActivityDynamicIslandPriority.recordRebuildAware(
+                key: "laOutcome-\(diagnosticLabel)",
+                "LA結果 \(diagnosticLabel) \(outcome)"
+                + " id=\(activityID.map(LiveActivityDynamicIslandPriority.shortID) ?? "なし")"
+                + "/score\(Int(relevanceScore))"
+                + "/stale\(staleDate.map { LiveActivityDynamicIslandPriority.staleSummaryForDiagnostic($0) } ?? "なし")"
+                + (diagnosticDetail.isEmpty
+                    ? "" : " " + diagnosticDetail)
+                + " 実前面=\(LiveActivityDynamicIslandPriority.foregroundSummary)"
+                + " 許可=\(ActivityAuthorizationInfo().areActivitiesEnabled ? "あり" : "なし")")
+        }
         if let activity = liveActivities.first {
             // Each kind has one activity; end duplicates.
             for duplicate in liveActivities.dropFirst() {
@@ -708,6 +899,7 @@ enum LiveActivityReconciler {
                 // back a non-empty list or old 0件のとき
                 // Dynamic Island settings.
                 recordApplied(activity)
+                recordOutcome("見送り=同一内容", activityID: activity.id)
                 onUnchanged(activity)
                 if !deferPriorityRefresh, cleaned,
                    refreshWhenUnchangedButCleaned {
@@ -719,6 +911,7 @@ enum LiveActivityReconciler {
             onWillUpdate(activity)
             await activity.update(activityContent)
             recordApplied(activity)
+            recordOutcome("更新", activityID: activity.id)
             // A content-only update does not change which
             // kind is in front. Re-sending every activity
             // after each one flooded ActivityKit (the
@@ -736,7 +929,8 @@ enum LiveActivityReconciler {
             return .updated
         }
         guard ActivityAuthorizationInfo().areActivitiesEnabled else {
-            PomodoroDiagnostic.recordIfChanged(
+            recordOutcome("開始見送り=許可なし", activityID: nil)
+            LiveActivityDynamicIslandPriority.recordRebuildAware(
                 key: "laNotAuthorized-\(diagnosticLabel)",
                 "LA開始見送り \(diagnosticLabel) 許可なし"
                 + " 全\(activities.count)件")
@@ -752,6 +946,7 @@ enum LiveActivityReconciler {
                 content: activityContent,
                 pushType: nil)
             recordApplied(activity)
+            recordOutcome("開始", activityID: activity.id)
             onStarted()
             if !deferPriorityRefresh {
                 await LiveActivityDynamicIslandPriority
@@ -761,7 +956,10 @@ enum LiveActivityReconciler {
         } catch {
             // Domain/code only: no titles or URLs in diagnostics.
             let nsError = error as NSError
-            PomodoroDiagnostic.recordIfChanged(
+            recordOutcome(
+                "開始失敗=\(nsError.domain)/\(nsError.code)",
+                activityID: nil)
+            LiveActivityDynamicIslandPriority.recordRebuildAware(
                 key: "laStartFailed-\(diagnosticLabel)",
                 "LA開始失敗 \(diagnosticLabel)"
                 + " \(nsError.domain)/\(nsError.code)"
@@ -924,7 +1122,7 @@ actor PomodoroLiveActivityManager {
             lastAppliedEnabled = settings.effectivePomodoroLiveActivityEnabled
             lastAppliedRelevanceScore = nil
             let activities = Activity<PomodoroLiveActivityAttributes>.activities
-            PomodoroDiagnostic.recordIfChanged(
+            LiveActivityDynamicIslandPriority.recordRebuildAware(
                 key: "laDisabled-pomodoro",
                 "LA無効/待機 ポモドーロ"
                 + " 有効=\(settings.effectivePomodoroLiveActivityEnabled ? "あり" : "なし")"
@@ -994,6 +1192,8 @@ actor PomodoroLiveActivityManager {
             staleDate: staleDate,
             relevanceScore: relevanceScore,
             lastAppliedRelevanceScore: lastAppliedRelevanceScore,
+            diagnosticDetail: LiveActivityDynamicIslandPriority
+                .pomodoroCompactSummary(content),
             needsUpdate: { _ in extraNeedsUpdate },
             deferPriorityRefresh: deferPriorityRefresh,
             recordApplied: { _ in

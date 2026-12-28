@@ -746,7 +746,7 @@ actor RemainingLiveActivityManager {
         deferPriorityRefresh: Bool = false
     ) async {
         guard enabled else {
-            PomodoroDiagnostic.recordIfChanged(
+            LiveActivityDynamicIslandPriority.recordRebuildAware(
                 key: "laDisabled-remaining",
                 "LA無効 未完了"
                 + " Activity\(Activity<RemainingLiveActivityAttributes>.activities.count)件")
@@ -851,6 +851,8 @@ actor RemainingLiveActivityManager {
             staleDate: staleDate,
             relevanceScore: relevanceScore,
             lastAppliedRelevanceScore: lastAppliedRelevanceScore,
+            diagnosticDetail: LiveActivityDynamicIslandPriority
+                .remainingCompactSummary(content),
             deferPriorityRefresh: deferPriorityRefresh,
             recordApplied: { _ in
                 LiveActivityLastAppliedContent.remaining =

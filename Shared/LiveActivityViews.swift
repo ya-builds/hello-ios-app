@@ -2141,17 +2141,19 @@ struct RemainingLiveActivityLockContent: View {
                 // tomato/character bar together at their
                 // ideal height and centre the pair in the
                 // full card height the Lock Screen
-                // proposes. Without this the stack spreads
-                // the extra height between the two rows,
-                // leaving the header at the top, the
-                // character at the bottom and a large gap
-                // between them (seen on device for
-                // 直近0件). The settings preview centres
-                // the same way in its full-height frame.
-                contentStack
-                    .fixedSize(horizontal: false, vertical: true)
-                    .frame(maxHeight: .infinity,
-                           alignment: .center)
+                // proposes. The spacers make the centring
+                // explicit and the fixed pair height keeps
+                // the extra card height outside the pair;
+                // alignment alone left the header at the
+                // top and the character at the bottom on
+                // device (直近0件 and おしまい).
+                VStack(spacing: 0) {
+                    Spacer(minLength: 0)
+                    contentStack
+                        .frame(height: zeroContentHeight)
+                    Spacer(minLength: 0)
+                }
+                .frame(maxHeight: .infinity)
             } else {
                 contentStack
             }
@@ -2215,17 +2217,33 @@ struct RemainingLiveActivityLockContent: View {
                 // 直近0 / 未完0.
                 .frame(height: zeroHeaderHeight)
                 HStack(spacing: 8) {
-                    RemainingLiveActivityPomodoroButton(
-                        state: state, interactive: interactive,
-                        compactIcon: true,
-                        previewShowsButton: previewShowsPomodoroButton)
+                    if isZeroState {
                         // Keep the tomato button's place
                         // (its label is 46x28) even while
                         // Pomodoro is running and no button
                         // shows, so the character beside it
-                        // does not move.
-                        .frame(width: isZeroState ? 46 : nil,
-                               height: 28)
+                        // does not move to the left edge.
+                        // A clear placeholder reserves the
+                        // place explicitly; a frame on the
+                        // empty button did not on device.
+                        ZStack {
+                            Color.clear
+                            RemainingLiveActivityPomodoroButton(
+                                state: state,
+                                interactive: interactive,
+                                compactIcon: true,
+                                previewShowsButton:
+                                    previewShowsPomodoroButton)
+                        }
+                        .frame(width: 46, height: 28)
+                    } else {
+                        RemainingLiveActivityPomodoroButton(
+                            state: state, interactive: interactive,
+                            compactIcon: true,
+                            previewShowsButton:
+                                previewShowsPomodoroButton)
+                            .frame(height: 28)
+                    }
                     if isZeroState {
                         character(size: lockCharacterSize(standard: 42))
                     }
@@ -2255,6 +2273,20 @@ struct RemainingLiveActivityLockContent: View {
     private var zeroHeaderHeight: CGFloat {
         max(lockCharacterSize(standard: 42) * 1.1,
             lockHeaderFontSize)
+    }
+
+    /// Ideal height of the zero-state pair: the header row,
+    /// the stack spacing (4), the tomato/character bar and
+    /// the vertical padding (6 top and bottom), all values
+    /// the content stack already uses. Fixing the pair to
+    /// this height keeps the card's extra height in the
+    /// spacers above and below instead of between the rows.
+    /// A large character or text size grows the pair through
+    /// the same terms; if it ever exceeds the card height
+    /// the spacers shrink to nothing first.
+    private var zeroContentHeight: CGFloat {
+        zeroHeaderHeight + 4
+            + bottomBarHeight(standard: 42) + 12
     }
 
     private var lockHeaderFontSize: CGFloat {

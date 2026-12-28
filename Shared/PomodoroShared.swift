@@ -2478,15 +2478,54 @@ enum PomodoroDiagnostic {
         }
     }
 
+    /// Manual clear from Settings -> Data. Removes the log
+    /// body from every store (App Group and local) and the
+    /// process-local same-line suppression memory, so the
+    /// same line can be recorded again right away. The
+    /// sequence number is kept so new lines are not confused
+    /// with cleared ones.
+    static func clear() {
+        lock.lock()
+        defer { lock.unlock() }
+        for store in stores {
+            store.removeObject(forKey: key)
+            store.synchronize()
+        }
+        lastLineByKey.removeAll()
+    }
+
     private static var lastLineByKey: [String: String] = [:]
+    private static var countByKey: [String: Int] = [:]
+
+    /// Process-local execution count for one diagnostic kind.
+    /// Counts are not saved as a setting and restart with the
+    /// process; they only tell repeated executions apart in
+    /// the capped diagnostic log.
+    static func nextCount(key: String) -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        let count = (countByKey[key] ?? 0) + 1
+        countByKey[key] = count
+        return count
+    }
 
     /// Records only when the line differs from the previous one
     /// for the same key, so repeated relevance re-sends do not
     /// push operation lines out of the log.
     static func recordIfChanged(key: String, _ line: String) {
+        recordIfChanged(key: key, comparison: line, line)
+    }
+
+    /// Same as above, but the comparison text can exclude an
+    /// execution count: the count stays visible in the newest
+    /// recorded line without making every identical execution
+    /// add another line.
+    static func recordIfChanged(
+        key: String, comparison: String, _ line: String
+    ) {
         lock.lock()
-        let changed = lastLineByKey[key] != line
-        if changed { lastLineByKey[key] = line }
+        let changed = lastLineByKey[key] != comparison
+        if changed { lastLineByKey[key] = comparison }
         lock.unlock()
         if changed { record(line) }
     }

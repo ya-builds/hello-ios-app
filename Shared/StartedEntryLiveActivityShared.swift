@@ -550,7 +550,7 @@ actor StartedEntryLiveActivityManager {
     ) async -> Bool {
         let activities = Activity<StartedEntryLiveActivityAttributes>.activities
         guard enabled, !items.isEmpty else {
-            PomodoroDiagnostic.recordIfChanged(
+            LiveActivityDynamicIslandPriority.recordRebuildAware(
                 key: "laDisabled-started",
                 "LA無効/空 開始中 有効=\(enabled ? "あり" : "なし")"
                 + " 項目\(items.count)件"
@@ -676,6 +676,8 @@ actor StartedEntryLiveActivityManager {
             staleDate: content.estimateEndsAt,
             relevanceScore: relevanceScore,
             lastAppliedRelevanceScore: lastAppliedRelevanceScore,
+            diagnosticDetail: LiveActivityDynamicIslandPriority
+                .startedCompactSummary(content),
             refreshWhenUnchangedButCleaned: true,
             deferPriorityRefresh: deferPriorityRefresh,
             recordApplied: { activity in
