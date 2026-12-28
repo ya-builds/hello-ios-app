@@ -14,6 +14,11 @@ import UIKit
 /// after each save/import.
 enum DailyNotePhotoStore {
     private static let cache = NSCache<NSString, UIImage>()
+    /// Resized JPEG copies by file name + longest side.
+    /// File names are fresh UUIDs on every photo change,
+    /// so a cached copy can never be a stale photo.
+    private static let resizedCache =
+        NSCache<NSString, NSData>()
 
     private static var directory: URL {
         let base = FileManager.default.urls(for: .applicationSupportDirectory,
@@ -58,6 +63,35 @@ enum DailyNotePhotoStore {
         return image
     }
 
+    /// Small JPEG copy for surfaces without a shared file
+    /// (the Watch snapshot), resized once per photo and
+    /// reused while the photo is unchanged.
+    static func resizedJPEGData(
+        fileName: String, maxSide: CGFloat,
+        compressionQuality: CGFloat
+    ) -> Data? {
+        let key = "\(fileName)|\(maxSide)" as NSString
+        if let cached = resizedCache.object(forKey: key) {
+            return cached as Data
+        }
+        guard let image = loadImage(fileName: fileName)
+        else { return nil }
+        let scale = min(
+            1, maxSide / max(image.size.width, image.size.height))
+        let target = CGSize(
+            width: max(1, image.size.width * scale),
+            height: max(1, image.size.height * scale))
+        let renderer = UIGraphicsImageRenderer(size: target)
+        let resized = renderer.image { _ in
+            image.draw(in: CGRect(origin: .zero, size: target))
+        }
+        guard let data = resized.jpegData(
+            compressionQuality: compressionQuality)
+        else { return nil }
+        resizedCache.setObject(data as NSData, forKey: key)
+        return data
+    }
+
     /// Deletes every stored photo file that no day record
     /// references, so removed photos do not leave files behind.
     static func pruneUnreferenced(referenced: Set<String>) {
@@ -65,6 +99,9 @@ enum DailyNotePhotoStore {
             at: directory, includingPropertiesForKeys: nil)) ?? []
         for file in files where !referenced.contains(file.lastPathComponent) {
             cache.removeObject(forKey: file.lastPathComponent as NSString)
+            // Resized copies are keyed with a suffix; the
+            // cache is small and evicts on its own, and a
+            // pruned file name is never reused.
             try? FileManager.default.removeItem(at: file)
         }
     }

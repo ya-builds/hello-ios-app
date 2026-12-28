@@ -141,7 +141,11 @@ struct PomodoroLiveActivityDisplayContext: Equatable {
             inkHex: theme.inkHex,
             backgroundHex: theme.backgroundHex,
             photo: snapshot.defaults.liveActivityPhoto ?? SurfacePhotoSettings(),
-            appLockDisplayRaw: snapshot.appLockDisplayRaw
+            // Current lock setting, not the snapshot's copy:
+            // a stale snapshot value kept the buttons hidden
+            // after the setting was changed back.
+            appLockDisplayRaw: AppLockStore.surfaceConfig()
+                .effectiveWidgetDisplay.rawValue
         )
     }
 
@@ -712,9 +716,9 @@ actor PomodoroLiveActivityManager {
             photo: context.photo,
             dynamicIslandDisplayRaw:
                 settings.pomodoroDynamicIslandDisplay.rawValue,
-            appLockDisplayRaw: context.appLockDisplayRaw
-                ?? AppLockStore.surfaceConfig()
-                    .effectiveWidgetDisplay.rawValue,
+            // Always the current setting (see fromSnapshot).
+            appLockDisplayRaw: AppLockStore.surfaceConfig()
+                .effectiveWidgetDisplay.rawValue,
             lockCharacterSizeRaw:
                 settings.pomodoroLockCharacterSize.rawValue,
             autoStartBreakAfterFocus:

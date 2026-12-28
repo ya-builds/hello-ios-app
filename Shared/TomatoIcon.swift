@@ -112,7 +112,19 @@ private struct SurfaceTitlePriorityLayout: Layout {
         guard subviews.count == 2 else { return .zero }
         let title = subviews[0]
         let trailing = subviews[1]
-        let trailingIdeal = trailing.sizeThatFits(.unspecified)
+        var trailingIdeal = trailing.sizeThatFits(.unspecified)
+        if !trailingIdeal.width.isFinite
+            || !trailingIdeal.height.isFinite {
+            // A trailing side with no finite ideal size
+            // (a timer-interval text) is measured again
+            // inside the proposed width instead of being
+            // dropped to width zero and vanishing.
+            let offered = proposal.width.flatMap {
+                $0.isFinite ? max(0, $0) : nil
+            }
+            trailingIdeal = trailing.sizeThatFits(
+                ProposedViewSize(width: offered, height: nil))
+        }
         let trailingSize = CGSize(
             width: trailingIdeal.width.isFinite
                 ? trailingIdeal.width : 0,
@@ -167,7 +179,12 @@ private struct SurfaceTitlePriorityLayout: Layout {
         guard subviews.count == 2 else { return }
         let title = subviews[0]
         let trailing = subviews[1]
-        let trailingIdeal = trailing.sizeThatFits(.unspecified)
+        var trailingIdeal = trailing.sizeThatFits(.unspecified)
+        if !trailingIdeal.width.isFinite {
+            trailingIdeal = trailing.sizeThatFits(
+                ProposedViewSize(
+                    width: max(0, bounds.width), height: nil))
+        }
         let trailingWidth = min(
             trailingIdeal.width.isFinite
                 ? max(0, trailingIdeal.width) : 0,

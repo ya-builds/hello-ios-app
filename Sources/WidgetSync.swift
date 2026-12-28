@@ -103,7 +103,7 @@ enum SurfacePhotoLocalStore {
                     == settings.normalized
                 && FileManager.default.fileExists(
                     atPath: fileURL(kind).path)
-                    == (SurfacePhotoStore.loadImageData(kind) != nil)
+                    == SurfacePhotoStore.hasImageData(kind)
             ok = SurfacePhotoStore.saveSettings(settings, for: kind) && ok
             if !alreadyShared {
                 ok = SurfacePhotoStore.saveImageData(
@@ -235,6 +235,32 @@ struct LiveActivitySubheading: View {
     }
 }
 
+/// Sample state for the remaining preview, shared by the
+/// Lock Screen and Dynamic Island previews so both can show
+/// the two zero cases side by side: near-none-but-remaining
+/// and nothing remaining at all. Preview only; never saved.
+enum RemainingPreviewMode: CaseIterable {
+    case normal
+    case overdue
+    case nearZero
+    case allZero
+
+    var label: String {
+        switch self {
+        case .normal: return "通常"
+        case .overdue: return "超過"
+        case .nearZero: return "直近0"
+        case .allZero: return "未完0"
+        }
+    }
+
+    /// Nothing in the list, so the 0件のとき Dynamic Island
+    /// settings apply in the preview, as they do for real.
+    var hasNoDisplayContent: Bool {
+        self == .nearZero || self == .allZero
+    }
+}
+
 /// One Live Activity / Dynamic Island preview row.
 struct LiveActivityPreviewRow: View {
     let kind: LiveActivityPreviewView.Kind
@@ -246,9 +272,8 @@ struct LiveActivityPreviewRow: View {
     let photo: SurfacePhotoSettings
     let previewEntries: [PhoneWidgetEntry]
     var overduePreview: Bool = false
-    /// Remaining Dynamic Island preview with nothing to show,
-    /// so the 0件のとき settings can be seen.
-    var zeroPreview: Bool = false
+    /// Remaining preview sample state (通常／超過／直近0／未完0).
+    var remainingPreviewMode: RemainingPreviewMode = .normal
 
     var body: some View {
         LiveActivityPreviewView(
@@ -256,7 +281,7 @@ struct LiveActivityPreviewRow: View {
             surface: surface,
             settings: settings,
             overduePreview: overduePreview,
-            zeroPreview: zeroPreview,
+            remainingPreviewMode: remainingPreviewMode,
             theme: theme,
             characterID: characterID,
             showsCharacter: showsCharacter,
@@ -613,7 +638,10 @@ struct RemainingStartedKindSettingsSection: View {
     // splits the whole screen.
     @State private var lockOverduePreview = false
     @State private var islandOverduePreview = false
-    @State private var islandZeroPreview = false
+    @State private var lockRemainingPreviewMode:
+        RemainingPreviewMode = .normal
+    @State private var islandRemainingPreviewMode:
+        RemainingPreviewMode = .normal
     @State private var widgetOverduePreview = false
 
     private var isEnabled: Bool {
@@ -698,6 +726,27 @@ struct RemainingStartedKindSettingsSection: View {
         }
     }
 
+    /// 通常／超過／直近0／未完0 switch for the remaining
+    /// preview, shared by the Lock Screen and Dynamic Island
+    /// previews so the two zero cases read the same in both.
+    private func remainingPreviewStatePicker(
+        _ selection: Binding<RemainingPreviewMode>
+    ) -> some View {
+        HStack(spacing: 8) {
+            Text("表示例")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            Picker("表示例", selection: selection) {
+                ForEach(RemainingPreviewMode.allCases,
+                        id: \.self) { mode in
+                    Text(mode.label).tag(mode)
+                }
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+        }
+    }
+
     @ViewBuilder
     private var headerAndCommonRows: some View {
         LiveActivitySectionHeader(
@@ -717,7 +766,12 @@ struct RemainingStartedKindSettingsSection: View {
     private var lockScreenRows: some View {
         LiveActivitySubheading(title: "ロック画面・Live Activity")
         if isEnabled {
-            previewStatePicker($lockOverduePreview)
+            if kind == .remaining {
+                remainingPreviewStatePicker(
+                    $lockRemainingPreviewMode)
+            } else {
+                previewStatePicker($lockOverduePreview)
+            }
             LiveActivityPreviewRow(
                 kind: kind.previewKind,
                 settings: pomodoroSettings,
@@ -726,7 +780,8 @@ struct RemainingStartedKindSettingsSection: View {
                 showsCharacter: showsCharacter,
                 photo: liveActivityPhoto,
                 previewEntries: previewEntries,
-                overduePreview: lockOverduePreview)
+                overduePreview: lockOverduePreview,
+                remainingPreviewMode: lockRemainingPreviewMode)
         }
         LiveActivityLockSettingsRows(
             kind: kind, settings: kindDisplayBinding)
@@ -739,18 +794,8 @@ struct RemainingStartedKindSettingsSection: View {
             title: "Dynamic Island（小さい表示）")
         if isEnabled {
             if kind == .remaining {
-                HStack(spacing: 8) {
-                    Text("表示例")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    Picker("表示例", selection: islandPreviewMode) {
-                        Text("通常").tag(0)
-                        Text("超過").tag(1)
-                        Text("0件").tag(2)
-                    }
-                    .pickerStyle(.segmented)
-                    .labelsHidden()
-                }
+                remainingPreviewStatePicker(
+                    $islandRemainingPreviewMode)
             } else {
                 previewStatePicker($islandOverduePreview)
             }
@@ -763,10 +808,8 @@ struct RemainingStartedKindSettingsSection: View {
                 showsCharacter: showsCharacter,
                 photo: liveActivityPhoto,
                 previewEntries: previewEntries,
-                overduePreview: islandOverduePreview
-                    && !islandZeroPreview,
-                zeroPreview: kind == .remaining
-                    && islandZeroPreview)
+                overduePreview: islandOverduePreview,
+                remainingPreviewMode: islandRemainingPreviewMode)
         }
         LiveActivityDynamicIslandSettingsRows(
             settings: kindDisplayBinding,
@@ -777,18 +820,6 @@ struct RemainingStartedKindSettingsSection: View {
         if kind == .remaining {
             zeroDynamicIslandRows
         }
-    }
-
-    private var islandPreviewMode: Binding<Int> {
-        Binding(
-            get: {
-                islandZeroPreview ? 2
-                    : (islandOverduePreview ? 1 : 0)
-            },
-            set: { mode in
-                islandZeroPreview = mode == 2
-                islandOverduePreview = mode == 1
-            })
     }
 
     /// 0件のとき Dynamic Island rows (remaining only): follow
@@ -2187,7 +2218,7 @@ struct LiveActivityPreviewView: View {
     var surface: LiveActivitySettingsSurface = .lockScreen
     let settings: PomodoroSettings
     var overduePreview: Bool = false
-    var zeroPreview: Bool = false
+    var remainingPreviewMode: RemainingPreviewMode = .normal
     let theme: SeasonalThemeDefinition
     let characterID: String
     let showsCharacter: Bool
@@ -2281,6 +2312,11 @@ struct LiveActivityPreviewView: View {
             backgroundHex: theme.backgroundHex,
             photo: photo,
             dynamicIslandDisplayRaw: settings.pomodoroDynamicIslandDisplay.rawValue,
+            // Same lock-display condition as the real
+            // activity, so the preview cannot show buttons
+            // the real one hides (or the reverse).
+            appLockDisplayRaw: AppLockStore.currentConfig()
+                .effectiveWidgetDisplay.rawValue,
             lockCharacterSizeRaw:
                 settings.pomodoroLockCharacterSize.rawValue)
     }
@@ -2376,7 +2412,8 @@ struct LiveActivityPreviewView: View {
             switch index {
             case 0:
                 start = now.addingTimeInterval(
-                    overduePreview ? -1800 : 1800)
+                    remainingPreviewMode == .overdue
+                        ? -1800 : 1800)
             case 1: start = now.addingTimeInterval(range / 2)
             default: start = now.addingTimeInterval(range * 2)
             }
@@ -2395,14 +2432,20 @@ struct LiveActivityPreviewView: View {
         }
         let selection = RemainingLiveActivitySelection.select(
             pool: pool, settings: settings, now: now)
-        // 0件 sample: nothing in the list, so the zero
-        // Dynamic Island settings show in the preview.
+        // Zero samples: nothing in the list, so the zero
+        // Dynamic Island settings show in the preview in
+        // both cases, as they do for real. 直近0 keeps the
+        // sample pool as the remaining total and forces near
+        // mode for the sample, even when the user picks
+        // 上から1件; 未完0 has nothing remaining at all.
+        let zeroSample = remainingPreviewMode.hasNoDisplayContent
         return .init(
-            remainingCount: zeroPreview ? 0 : selection.totalCount,
-            nextTitle: zeroPreview ? "" : selection.nextTitle,
-            nextTitles: zeroPreview ? [] : selection.nextTitles,
-            nextTasks: zeroPreview ? [] : selection.displayTasks,
-            nextTag: zeroPreview ? "" : selection.nextTag,
+            remainingCount: remainingPreviewMode == .allZero
+                ? 0 : selection.totalCount,
+            nextTitle: zeroSample ? "" : selection.nextTitle,
+            nextTitles: zeroSample ? [] : selection.nextTitles,
+            nextTasks: zeroSample ? [] : selection.displayTasks,
+            nextTag: zeroSample ? "" : selection.nextTag,
             characterID: characterID,
             showsCharacter: showsCharacter,
             themeSymbol: theme.symbol,
@@ -2414,8 +2457,10 @@ struct LiveActivityPreviewView: View {
             showsTaskNames: settings.liveActivityShowsTaskNames,
             dynamicIslandNameCharacterLimit:
                 settings.remainingNameCharacterLimit,
-            nearCount: zeroPreview ? 0 : selection.nearCount,
-            selectionModeRaw: selection.mode.rawValue,
+            nearCount: zeroSample ? 0 : selection.nearCount,
+            selectionModeRaw: remainingPreviewMode == .nearZero
+                ? RemainingTaskSelectionMode.near.rawValue
+                : selection.mode.rawValue,
             countDisplayRaw: settings.remainingIslandCountDisplay.rawValue,
             leadingDisplayRaw: settings
                 .remainingDynamicIslandLeadingItems
@@ -2432,9 +2477,9 @@ struct LiveActivityPreviewView: View {
             fixedText: settings.remainingFixedText,
             rightDisplayRaw: settings.remainingRightDisplay.rawValue,
             rightFixedText: settings.remainingRightFixedText,
-            nextTaskTitle: zeroPreview
+            nextTaskTitle: zeroSample
                 ? nil : selection.nextTask?.title,
-            nextTaskStartAt: zeroPreview
+            nextTaskStartAt: zeroSample
                 ? nil : selection.nextTask?.scheduledStartAt,
             formatDoneCount: 3,
             formatTargetCount: 8,

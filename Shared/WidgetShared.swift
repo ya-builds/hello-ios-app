@@ -1502,6 +1502,13 @@ enum SurfacePhotoStore {
         return try? Data(contentsOf: url)
     }
 
+    /// Existence only, without reading the whole photo:
+    /// the publish path checks this on every snapshot.
+    static func hasImageData(_ kind: SurfacePhotoKind) -> Bool {
+        guard let url = fileURL(kind) else { return false }
+        return FileManager.default.fileExists(atPath: url.path)
+    }
+
     @discardableResult
     static func saveImageData(_ data: Data?, for kind: SurfacePhotoKind) -> Bool {
         guard let url = fileURL(kind) else { return false }
@@ -1536,6 +1543,11 @@ enum DailyNoteWidgetPhotoStore {
     static func loadImageData() -> Data? {
         guard let url = fileURL else { return nil }
         return try? Data(contentsOf: url)
+    }
+
+    static func hasImageData() -> Bool {
+        guard let url = fileURL else { return false }
+        return FileManager.default.fileExists(atPath: url.path)
     }
 
     @discardableResult

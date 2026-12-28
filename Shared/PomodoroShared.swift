@@ -2654,15 +2654,32 @@ enum PomodoroStore {
     }
 
     static func loadStoredState() -> PomodoroState? {
-        guard let state = newestStoredState() else { return nil }
+        // Decode each copy once and compare in memory,
+        // instead of decoding again for the alignment
+        // check below.
+        let shared = decodeState(from: sharedDefaults)
+        let local = decodeState(from: localDefaults)
+        let state: PomodoroState?
+        switch (shared, local) {
+        case let (shared?, local?):
+            state = shared.updatedAt >= local.updatedAt
+                ? shared : local
+        case let (shared?, nil):
+            state = shared
+        case let (nil, local?):
+            state = local
+        case (nil, nil):
+            state = nil
+        }
+        guard let state else { return nil }
         // Keep both copies aligned with the newest state. In
         // particular, a session started in the app while sharing was
         // unavailable is copied to the App Group once it is granted,
         // and a widget-started session is mirrored back locally.
-        if decodeState(from: localDefaults) != state {
+        if local != state {
             writeState(state, to: localDefaults)
         }
-        if sharedDefaults != nil, decodeState(from: sharedDefaults) != state {
+        if sharedDefaults != nil, shared != state {
             writeState(state, to: sharedDefaults)
         }
         return state
@@ -2672,17 +2689,26 @@ enum PomodoroStore {
         loadStoredState() ?? PomodoroState()
     }
 
-    static func saveState(_ state: PomodoroState) {
+    /// Saves unless a newer state is already stored, and
+    /// returns the state that stands afterwards, so
+    /// callers do not decode the stored copies again to
+    /// find out which one won.
+    @discardableResult
+    static func saveState(_ state: PomodoroState) -> PomodoroState {
         // Never let an older state overwrite a newer one. In
         // particular, persisting a finished phase (whose updatedAt is
         // the phase end) must not clobber a focus session the widget
         // started after that moment.
-        if let stored = newestStoredState(), stored.updatedAt > state.updatedAt { return }
+        if let stored = newestStoredState(),
+           stored.updatedAt > state.updatedAt {
+            return stored
+        }
         writeState(state, to: localDefaults)
         writeState(state, to: sharedDefaults)
         #if os(iOS)
         NotificationCenter.default.post(name: changedNotification, object: nil)
         #endif
+        return state
     }
 
     private static func decodeRecordData(
@@ -2706,10 +2732,21 @@ enum PomodoroStore {
     /// keyed by their stable step ID, so the same transition
     /// applied by two entrances is one record; deleted IDs
     /// win over either copy.
-    private static func mergedRecordDataLocked() -> RecordStoreData {
-        let copies = [decodeRecordData(from: sharedDefaults),
-                      decodeRecordData(from: localDefaults)]
-            .compactMap { $0 }
+    private static func mergedRecordDataLocked()
+        -> RecordStoreData {
+        mergedRecordDataWithCopiesLocked().merged
+    }
+
+    /// Merged records plus the two stored copies as
+    /// decoded, so alignment checks compare in memory
+    /// instead of decoding both copies a second time.
+    private static func mergedRecordDataWithCopiesLocked()
+        -> (merged: RecordStoreData,
+            shared: RecordStoreData?,
+            local: RecordStoreData?) {
+        let sharedCopy = decodeRecordData(from: sharedDefaults)
+        let localCopy = decodeRecordData(from: localDefaults)
+        let copies = [sharedCopy, localCopy].compactMap { $0 }
         var deleted = Set<UUID>()
         var byID: [UUID: PomodoroRecord] = [:]
         var updatedAt = Date.distantPast
@@ -2737,11 +2774,12 @@ enum PomodoroStore {
                 }
                 return $0.startedAt > $1.startedAt
             }
-        return RecordStoreData(
+        return (merged: RecordStoreData(
             records: records,
             deletedRecordIDs: Array(deleted),
             updatedAt: updatedAt == .distantPast
-                ? Date() : updatedAt)
+                ? Date() : updatedAt),
+            shared: sharedCopy, local: localCopy)
     }
 
     /// All finished-step records, newest first. Reading also
@@ -2749,19 +2787,20 @@ enum PomodoroStore {
     static func loadRecords() -> [PomodoroRecord] {
         recordsLock.lock()
         defer { recordsLock.unlock() }
-        let data = mergedRecordDataLocked()
+        let (data, sharedCopy, localCopy) =
+            mergedRecordDataWithCopiesLocked()
         // Reading must not rewrite (and synchronize) both
         // copies every time: the Pomodoro screen loads
         // records on open and after each operation, and
         // that write sat in front of the start button.
-        // Only re-align a copy that actually differs.
-        if decodeRecordData(from: localDefaults) != data {
+        // Only re-align a copy that actually differs,
+        // comparing the copies already decoded above.
+        if localCopy != data {
             StoredJSON.save(
                 data, key: recordsKey, defaults: localDefaults,
                 synchronize: true)
         }
-        if sharedDefaults != nil,
-           decodeRecordData(from: sharedDefaults) != data {
+        if sharedDefaults != nil, sharedCopy != data {
             StoredJSON.save(
                 data, key: recordsKey, defaults: sharedDefaults,
                 synchronize: true)
@@ -2922,9 +2961,22 @@ enum PomodoroStore {
     /// user's next choice.
     @discardableResult
     static func loadEffectiveState(at date: Date = Date()) -> PomodoroState {
-        let stored = loadState()
+        loadEffectiveState(
+            stored: loadState(), settings: loadSettings(),
+            at: date)
+    }
+
+    /// Same as `loadEffectiveState(at:)`, reusing the
+    /// state/settings the caller already loaded instead
+    /// of decoding both copies again.
+    @discardableResult
+    static func loadEffectiveState(
+        stored: PomodoroState,
+        settings: PomodoroSettings,
+        at date: Date = Date()
+    ) -> PomodoroState {
         let transition = stored.effectiveWithRecords(
-            at: date, settings: loadSettings())
+            at: date, settings: settings)
         let effective = transition.state
         if effective != stored {
             // Record every auto-started step that elapsed,
@@ -2932,13 +2984,10 @@ enum PomodoroStore {
             // the rolled-over state. IDs are stable, so a
             // second entrance replaying this adds nothing.
             appendRecords(transition.records)
-            saveState(effective)
-            // If a newer state (for example a widget start) won the
-            // race, show that instead of the finished phase.
-            if let current = loadStoredState(),
-               current.updatedAt > effective.updatedAt {
-                return current
-            }
+            // If a newer state (for example a widget start)
+            // won the race, saveState returns that instead
+            // of the finished phase.
+            return saveState(effective)
         }
         return effective
     }
@@ -2991,9 +3040,7 @@ enum PomodoroStore {
         default:
             break
         }
-        saveState(state)
-        let saved = loadStoredState()
-        let result = (saved?.updatedAt ?? .distantPast) > state.updatedAt ? saved! : state
+        let result = saveState(state)
         PomodoroDiagnostic.record(
             "操作 \(action) 前=\(PomodoroDiagnostic.summary(before))"
             + " 後=\(PomodoroDiagnostic.summary(result))"

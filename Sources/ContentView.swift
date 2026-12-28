@@ -1039,30 +1039,39 @@ final class LinkStore: ObservableObject {
            DayBoundary.isSameLogicalDay(existing, date), existing <= date {
             return
         }
-        items[index].startedAt = date
-        items[index].doneAt = nil
-        items[index].skippedAt = nil
+        // One assignment, so one publish and one save
+        // (same shape as markChecked).
+        var updated = items[index]
+        updated.startedAt = date
+        updated.doneAt = nil
+        updated.skippedAt = nil
+        items[index] = updated
         DoneHistoryStore.remove(kind: .site, sourceID: item.id,
                                 logicalDay: DayBoundary.operationLogicalDay(at: date))
     }
 
     func setDoneToday(_ item: LinkItem, _ done: Bool, at date: Date = Date()) {
         guard let index = items.firstIndex(where: { $0.id == item.id }) else { return }
+        // One assignment, so one publish and one save
+        // (same shape as markChecked).
+        var updated = items[index]
         if done {
-            if let startedAt = items[index].startedAt,
+            if let startedAt = updated.startedAt,
                DayBoundary.isSameLogicalDay(startedAt, date), date >= startedAt {
-                items[index].lastActualSeconds = Int(date.timeIntervalSince(startedAt))
+                updated.lastActualSeconds = Int(date.timeIntervalSince(startedAt))
             }
-            items[index].doneAt = date
-            items[index].doneLogicalDay =
+            updated.doneAt = date
+            updated.doneLogicalDay =
                 DayBoundary.operationLogicalDay(at: date)
-            items[index].skippedAt = nil
-            items[index].startedAt = nil
+            updated.skippedAt = nil
+            updated.startedAt = nil
+            items[index] = updated
             DoneHistoryStore.record(kind: .site, sourceID: item.id,
-                                    name: items[index].title, at: date)
+                                    name: updated.title, at: date)
         } else {
-            items[index].doneAt = nil
-            items[index].doneLogicalDay = nil
+            updated.doneAt = nil
+            updated.doneLogicalDay = nil
+            items[index] = updated
             DoneHistoryStore.remove(kind: .site, sourceID: item.id,
                                     logicalDay: DayBoundary.operationLogicalDay(at: date))
         }
@@ -1080,22 +1089,29 @@ final class LinkStore: ObservableObject {
               date >= startedAt else {
             return false
         }
-        items[index].lastActualSeconds = Int(date.timeIntervalSince(startedAt))
-        items[index].startedAt = nil
+        var updated = items[index]
+        updated.lastActualSeconds = Int(date.timeIntervalSince(startedAt))
+        updated.startedAt = nil
+        items[index] = updated
         return true
     }
 
     func setSkippedToday(_ item: LinkItem, _ skipped: Bool, at date: Date = Date()) {
         guard let index = items.firstIndex(where: { $0.id == item.id }) else { return }
+        // One assignment, so one publish and one save
+        // (same shape as markChecked).
+        var updated = items[index]
         if skipped {
-            items[index].skippedAt = date
-            items[index].doneAt = nil
-            items[index].doneLogicalDay = nil
-            items[index].startedAt = nil
+            updated.skippedAt = date
+            updated.doneAt = nil
+            updated.doneLogicalDay = nil
+            updated.startedAt = nil
+            items[index] = updated
             DoneHistoryStore.remove(kind: .site, sourceID: item.id,
                                     logicalDay: DayBoundary.operationLogicalDay(at: date))
         } else {
-            items[index].skippedAt = nil
+            updated.skippedAt = nil
+            items[index] = updated
         }
     }
 
@@ -3255,6 +3271,20 @@ struct ContentView: View {
     @State private var pendingLockedURL: URL?
     @State private var linkAddAuthInProgress = false
     @State private var notificationRefreshTask: Task<Void, Never>?
+    /// Coalescing state for `refreshNotifications`: calls
+    /// arriving in the same run-loop turn (an explicit
+    /// call plus the change observers for the same
+    /// operation) run the update set once, with the
+    /// merged flags and every completion kept.
+    @State private var refreshScheduled = false
+    @State private var refreshRequestPermission = false
+    @State private var refreshFirstLaunch = false
+    @State private var refreshCompletions: [() -> Void] = []
+    @State private var watchPublishScheduled = false
+    /// Completions waiting for the notification rebuild;
+    /// kept across a superseding refresh so none is lost
+    /// when the previous rebuild is cancelled.
+    @State private var notificationCompletions: [() -> Void] = []
     @ObservedObject private var novelStore = NovelStore.shared
     @ObservedObject private var novelPrefetch = NovelPrefetchCoordinator.shared
     @State private var showingReminders = false
@@ -4139,11 +4169,18 @@ struct ContentView: View {
                 // Pomodoro surfaces through the coordinator;
                 // the list screen only republishes its full
                 // Watch snapshot (entries included) here.
-                // Defer it: this notification is posted
-                // synchronously inside the Pomodoro start
-                // operation, and building the full snapshot
-                // there froze the Pomodoro screen.
-                Task { @MainActor in publishWatchSnapshot() }
+                // Defer and coalesce it: this notification
+                // is posted synchronously (several times)
+                // inside the Pomodoro start operation, and
+                // building the full snapshot there froze
+                // the Pomodoro screen. This full snapshot is
+                // the one Watch route for Pomodoro changes.
+                guard !watchPublishScheduled else { return }
+                watchPublishScheduled = true
+                Task { @MainActor in
+                    watchPublishScheduled = false
+                    publishWatchSnapshot()
+                }
             }
             .onReceive(NotificationCenter.default.publisher(for: OrphanCleanup.taskVersionsDeletedNotification)) { _ in
                 // Cleanup removed unused frozen versions from
@@ -5429,17 +5466,12 @@ struct ContentView: View {
     private var watchDailyNoteSnapshot: DailyNoteDisplaySnapshot {
         let logicalToday = DayBoundary.logicalDate(for: Date())
         var note = dailyNoteDisplaySnapshot(logicalToday: logicalToday)
-        if let fileName = note.photoFileName,
-           let image = DailyNotePhotoStore.loadImage(fileName: fileName) {
-            let maxSide: CGFloat = 240
-            let scale = min(1, maxSide / max(image.size.width, image.size.height))
-            let target = CGSize(width: max(1, image.size.width * scale),
-                                height: max(1, image.size.height * scale))
-            let renderer = UIGraphicsImageRenderer(size: target)
-            let resized = renderer.image { _ in
-                image.draw(in: CGRect(origin: .zero, size: target))
-            }
-            note.photoData = resized.jpegData(compressionQuality: 0.7)
+        if let fileName = note.photoFileName {
+            // Resized once per photo, then reused while
+            // the photo is unchanged.
+            note.photoData = DailyNotePhotoStore.resizedJPEGData(
+                fileName: fileName, maxSide: 240,
+                compressionQuality: 0.7)
         }
         return note
     }
@@ -5820,7 +5852,7 @@ struct ContentView: View {
         let existing = PhoneWidgetStore.loadSnapshot()?.dailyNote
         if existing?.logicalDay == note.logicalDay,
            existing?.photoFileName == note.photoFileName,
-           note.photoFileName == nil || DailyNoteWidgetPhotoStore.loadImageData() != nil {
+           note.photoFileName == nil || DailyNoteWidgetPhotoStore.hasImageData() {
             return
         }
         guard let fileName = note.photoFileName,
@@ -5964,6 +5996,7 @@ struct ContentView: View {
                             to: logicalToday) ?? logicalToday
             : Date.distantPast
         var awards: [(key: String, points: Int)] = []
+        var revocations: [(key: String, points: Int)] = []
         for item in store.items {
             guard let doneAt = item.doneAt,
                   doneAt >= activatedAt else { continue }
@@ -6077,27 +6110,31 @@ struct ContentView: View {
                 // State no longer all-finished (reopened,
                 // un-done): the bonus goes back, and redoing
                 // it pays again.
-                rewardPoints.revoke(
+                revocations.append((
                     key: "\(Self.dayKey(forLogicalDay: day))|allDone",
-                    points: 2)
+                    points: 2))
             }
         }
         rewardPoints.awardAll(awards)
         // Reopened / un-done completions give their point
         // back through the same ledger, whenever it happens
-        // (not only inside the undo window).
+        // (not only inside the undo window). Collected and
+        // revoked in one batch, like the awards above, so
+        // the ledger is re-read once instead of once per
+        // unfinished task / site.
         for occurrence in taskStore.occurrences
         where occurrence.status != .completed
             && occurrence.status != .deleted {
-            rewardPoints.revoke(
+            revocations.append((
                 key: "task-\(occurrence.id.uuidString)|done",
-                points: 1)
+                points: 1))
         }
         for item in store.items where !item.isDoneToday {
-            rewardPoints.revoke(
+            revocations.append((
                 key: "\(Self.dayKey(forLogicalDay: logicalToday))|site-\(item.id.uuidString)|done",
-                points: 1)
+                points: 1))
         }
+        rewardPoints.revokeAll(revocations)
     }
 
     private func openWidgetURL(_ url: URL) {
@@ -6521,8 +6558,47 @@ struct ContentView: View {
         }
     }
 
+    /// Entry point for the whole update set (Watch and
+    /// widget snapshots, Live Activities, notification
+    /// rebuild). Several entrances fire for one operation
+    /// (the button, then the change observers); calls in
+    /// the same turn are merged and run once on the next
+    /// run-loop pass, so the synchronous half does not run
+    /// two or three times behind one tap. Permission
+    /// requests and completions are merged, never dropped.
     private func refreshNotifications(requestPermission: Bool = false, firstLaunch: Bool = false, completion: (() -> Void)? = nil) {
+        refreshRequestPermission =
+            refreshRequestPermission || requestPermission
+        refreshFirstLaunch = refreshFirstLaunch || firstLaunch
+        if let completion {
+            refreshCompletions.append(completion)
+        }
+        guard !refreshScheduled else { return }
+        refreshScheduled = true
+        Task { @MainActor in
+            refreshScheduled = false
+            let requestPermission = refreshRequestPermission
+            let firstLaunch = refreshFirstLaunch
+            let completions = refreshCompletions
+            refreshRequestPermission = false
+            refreshFirstLaunch = false
+            refreshCompletions = []
+            performRefreshNotifications(
+                requestPermission: requestPermission,
+                firstLaunch: firstLaunch,
+                completions: completions)
+        }
+    }
+
+    private func performRefreshNotifications(
+        requestPermission: Bool, firstLaunch: Bool,
+        completions: [() -> Void]
+    ) {
         cleanDeliveredFinishedNotifications()
+        // One visible-cards calculation for the Live
+        // Activity summaries and the notification context
+        // below, instead of one per consumer.
+        let cards = taskStore.visibleCards()
         publishWatchSnapshot()
         publishWidgetSnapshot()
         // Reconcile Live Activities with the current started entries
@@ -6555,12 +6631,14 @@ struct ContentView: View {
             publishWatch: false)
         let remaining = StartedEntryLiveActivityActionHandler.remainingSummary(
             linkStore: store,
-            taskStore: taskStore
+            taskStore: taskStore,
+            visibleCards: cards
         )
         StartedEntryLiveActivityManager.sync(
             items: StartedEntryLiveActivityActionHandler.startedItems(
                 linkStore: store,
-                taskStore: taskStore
+                taskStore: taskStore,
+                visibleCards: cards
             ),
             totalCount: remaining.count,
             formatDoneCount: remaining.formatDoneCount,
@@ -6589,13 +6667,14 @@ struct ContentView: View {
             remaining.nextChangeAt].compactMap { $0 }.min(),
             displayContext: liveActivityContext
         )
+        notificationCompletions += completions
         notificationRefreshTask?.cancel()
         let context = RemainingNotificationContext(
             items: store.items,
             badgeWeekdaysByTag: badgeWeekdaysByTag,
             badgeDaySelectionsByTag: badgeDaySelectionsByTag,
             dayPeriodOverrides: dayPeriods,
-            taskCards: taskStore.visibleCards(),
+            taskCards: cards,
             taskDefinitions: taskStore.definitions,
             displayDefinitionsByOccurrenceID:
                 taskStore.displayDefinitionsByOccurrenceID(),
@@ -6619,7 +6698,11 @@ struct ContentView: View {
                 shouldContinue: { !Task.isCancelled })
             guard completed else { return }
             await notificationStore.refreshAuthorization()
-            await MainActor.run { completion?() }
+            await MainActor.run {
+                let waiting = notificationCompletions
+                notificationCompletions = []
+                for completion in waiting { completion() }
+            }
         }
     }
 
@@ -13810,6 +13893,7 @@ extension URL: @retroactive Identifiable { public var id: String { absoluteStrin
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("7.69", ["ポモドーロの残り時間とボタンの表示、未完了表示の右の数字と表示例、記録一覧の検索条件を見直し、操作が止まりにくくなるよう直しました。"]),
         ("7.68", ["Dynamic Islandとポモドーロの表示を見直しました。"]),
         ("7.67", ["ポモドーロの集中・休憩時間の記録と、通信中表示・Dynamic Island展開表示を見直しました。"]),
         ("7.66", ["ポモドーロの自動開始後の同期と、ウィジェット・Live Activity・通信中表示を見直しました。"]),

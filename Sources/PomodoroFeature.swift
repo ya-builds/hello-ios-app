@@ -40,8 +40,17 @@ final class PomodoroViewModel: ObservableObject {
             settings = result.settings
         }
         if result.state != state {
+            // Records only grow when a phase rolls over;
+            // a state change without a phase / count change
+            // (pause, resume) does not re-read them all.
+            let mayHaveRecorded =
+                result.state.phase != state.phase
+                || result.state.completedFocusCount
+                    != state.completedFocusCount
             state = result.state
-            records = PomodoroStore.loadRecords()
+            if mayHaveRecorded {
+                records = PomodoroStore.loadRecords()
+            }
         }
     }
 
@@ -73,12 +82,20 @@ final class PomodoroViewModel: ObservableObject {
 
     func perform(_ action: String) {
         // perform reconciles through the coordinator.
+        // Settings do not change here (the per-second
+        // refresh picks up outside changes), and records
+        // only grow when a step finishes, so starting,
+        // pausing and resuming do not re-read them all.
+        let mayRecord = action == "end"
+            || action == "startBreak"
+            || (action == "startFocus"
+                && state.phase == .awaitingFocus)
         let newState = PomodoroStore.perform(action: action)
         if newState != state { state = newState }
-        let newSettings = PomodoroStore.loadSettings()
-        if newSettings != settings { settings = newSettings }
-        let newRecords = PomodoroStore.loadRecords()
-        if newRecords != records { records = newRecords }
+        if mayRecord {
+            let newRecords = PomodoroStore.loadRecords()
+            if newRecords != records { records = newRecords }
+        }
     }
 }
 
@@ -106,6 +123,13 @@ struct PomodoroView: View {
     @State private var presetNameText = ""
     @State private var previewingAmbient = false
     @State private var showingRecords = false
+    /// Last appearance context this screen synced with.
+    /// State/settings changes are already reconciled by
+    /// the coordinator inside the operation, so this
+    /// screen only re-syncs when the appearance it adds
+    /// (character, theme, photo, lock display) changes.
+    @State private var lastSyncedContext:
+        PomodoroLiveActivityDisplayContext?
 
     private var seasonalTheme: SeasonalThemeDefinition { rewardPoints.resolvedTheme }
     private var themeColor: Color {
@@ -471,8 +495,11 @@ struct PomodoroView: View {
                 // work behind the start button.
                 model.refresh()
             }
-            .onChange(of: model.state) { _, _ in syncLiveActivity() }
-            .onChange(of: model.settings) { _, _ in syncLiveActivity() }
+            // Appearance changes only: state/settings are
+            // reconciled by the operation itself.
+            .onChange(of: liveActivityDisplayContext) {
+                _, _ in syncLiveActivity()
+            }
             .alert("プリセットを追加",
                    isPresented: $addingPreset) {
                 TextField("名前", text: $presetNameText)
@@ -546,10 +573,15 @@ struct PomodoroView: View {
 
     private func syncLiveActivity() {
         // Same coordinator, with this screen's appearance
-        // context for the Live Activity.
+        // context for the Live Activity. Skipped when the
+        // context is unchanged: the operation itself has
+        // already reconciled the state.
+        let context = liveActivityDisplayContext
+        guard context != lastSyncedContext else { return }
+        lastSyncedContext = context
         PomodoroSyncCoordinator.reconcile(
             source: "ポモドーロ画面",
-            displayContext: liveActivityDisplayContext)
+            displayContext: context)
     }
 
     @ViewBuilder
@@ -761,6 +793,23 @@ struct PomodoroRecordListView: View {
     @State private var rangeEnd: Date =
         DateRangeFilter.lastSevenDays(endingOn: Date()).second
     @State private var selectedPhases: Set<PomodoroPhase> = []
+    /// Condition area starts folded to one summary line
+    /// every opening; the open state is not saved.
+    @State private var showsConditions = false
+
+    private var conditionSummary: (range: String, phases: String) {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "M/d"
+        let range = "\(formatter.string(from: rangeStart))"
+            + "〜\(formatter.string(from: rangeEnd))"
+        let phases = selectedPhases.isEmpty
+            ? "全ステップ"
+            : [PomodoroPhase.focus, .breakTime, .longBreak]
+                .filter { selectedPhases.contains($0) }
+                .map(\.label)
+                .joined(separator: "/")
+        return (range, phases)
+    }
 
     private var filteredRecords: [PomodoroRecord] {
         let filter = DateRangeFilter(
@@ -776,6 +825,39 @@ struct PomodoroRecordListView: View {
         NavigationStack {
             List {
                 Section {
+                    Button {
+                        showsConditions.toggle()
+                    } label: {
+                        HStack(spacing: 6) {
+                            Text(conditionSummary.range)
+                                .lineLimit(1)
+                                .fixedSize(
+                                    horizontal: true,
+                                    vertical: false)
+                            Text("・\(conditionSummary.phases)")
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                            Spacer(minLength: 0)
+                            Text("\(filteredRecords.count)件")
+                                .lineLimit(1)
+                                .fixedSize(
+                                    horizontal: true,
+                                    vertical: false)
+                            Image(systemName: showsConditions
+                                  ? "chevron.up"
+                                  : "chevron.down")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.secondary)
+                        }
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(
+                        "検索条件 \(conditionSummary.range) \(conditionSummary.phases) \(filteredRecords.count)件")
+                    .accessibilityHint(showsConditions
+                        ? "タップで条件を閉じる"
+                        : "タップで条件を開く")
+                    if showsConditions {
                     DateRangeFilterRow(first: $rangeStart,
                                        second: $rangeEnd)
                     HStack(spacing: 6) {
@@ -829,6 +911,7 @@ struct PomodoroRecordListView: View {
                         .lineLimit(1)
                         .disabled(filteredRecords.isEmpty)
                     }
+                    }
                 }
                 if filteredRecords.isEmpty {
                     Section {
@@ -863,10 +946,13 @@ struct PomodoroRecordListView: View {
                     Button("閉じる") { dismiss() }
                 }
             }
-            .confirmationDialog(
+            // Alert, not confirmationDialog: the dialog
+            // form dropped the cancel button on device
+            // (only the delete button showed), while an
+            // alert always shows both.
+            .alert(
                 "表示中の記録を全部消しますか？",
-                isPresented: $showsDeleteDisplayedConfirmation,
-                titleVisibility: .visible
+                isPresented: $showsDeleteDisplayedConfirmation
             ) {
                 Button("\(filteredRecords.count)件を削除",
                        role: .destructive) {

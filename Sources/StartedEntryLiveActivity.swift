@@ -169,7 +169,8 @@ enum StartedEntryLiveActivityActionHandler {
     static func remainingSummary(
         linkStore: LinkStore,
         taskStore: TaskStore,
-        now: Date = Date()
+        now: Date = Date(),
+        visibleCards: [TaskCardData]? = nil
     ) -> (count: Int, poolCount: Int, showsLiveActivity: Bool,
           nextTitle: String,
           nextTitles: [String],
@@ -180,10 +181,12 @@ enum StartedEntryLiveActivityActionHandler {
           formatDoneCount: Int, formatTargetCount: Int) {
         let boundary = DayBoundary(minutes: taskStore.dayBoundaryMinutes)
         let logicalToday = boundary.logicalDate(for: now)
-        let cards = taskStore.visibleCards().filter {
-            $0.isRemainingToday
-                && linkStore.isShownInAll(tags: [$0.effective.tag])
-        }
+        let cards = (visibleCards ?? taskStore.visibleCards())
+            .filter {
+                $0.isRemainingToday
+                    && linkStore.isShownInAll(
+                        tags: [$0.effective.tag])
+            }
         var pool = cards
             .filter { $0.occurrence.startedAt == nil }
             .map { card in
@@ -263,7 +266,8 @@ enum StartedEntryLiveActivityActionHandler {
         let todayRecord = DayRecordRefresher.refreshed(
             existing: storedDayRecords,
             items: linkStore.items,
-            taskCards: taskStore.targetCards(),
+            // targetCards is the same set as visibleCards.
+            taskCards: visibleCards ?? taskStore.targetCards(),
             occurrences: taskStore.occurrences,
             badgeTags: BackgroundBadgeTargets.tags(on: logicalToday),
             now: now
@@ -287,11 +291,12 @@ enum StartedEntryLiveActivityActionHandler {
 
     static func startedItems(
         linkStore: LinkStore,
-        taskStore: TaskStore
+        taskStore: TaskStore,
+        visibleCards: [TaskCardData]? = nil
     ) -> [StartedEntryLiveActivityItem] {
         let boundary = DayBoundary(minutes: taskStore.dayBoundaryMinutes)
         let logicalToday = boundary.logicalDate(for: Date())
-        let taskItems = taskStore.visibleCards()
+        let taskItems = (visibleCards ?? taskStore.visibleCards())
             .filter {
                 $0.isRemainingToday && $0.occurrence.startedAt != nil
                     && linkStore.isShownInAll(

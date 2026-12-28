@@ -98,7 +98,8 @@ enum PomodoroSyncCoordinator {
         // phase, long break, or awaiting state) when the
         // stored phase end has passed, chaining through as
         // many phases as elapsed.
-        let state = PomodoroStore.loadEffectiveState()
+        let state = PomodoroStore.loadEffectiveState(
+            stored: stored, settings: settings)
         let changed = state != stored
         let shouldSync = changed || forceSync || settingsChanged
         if changed {
@@ -126,25 +127,27 @@ enum PomodoroSyncCoordinator {
                 source: source)
         }
         #if MAIN_APP
-        // Ambient sound and the Watch copy live in the app
-        // process. The player sync is idempotent and also
-        // (re)arms its phase-end work item, so it runs on
-        // every reconciliation, not only on changes; the
-        // Watch publish is limited to actual changes and
-        // explicit entrances.
-        let publishWatchNow = shouldSync && publishWatch
+        // Ambient sound lives in the app process. The
+        // player sync is idempotent and also (re)arms its
+        // phase-end work item, so it runs on every
+        // reconciliation, not only on changes.
+        // The Watch copy is published only as the full
+        // snapshot (ContentView's changed-notification
+        // path, coalesced there), not also by republishing
+        // the last snapshot here: two routes sent the same
+        // timer twice after every operation. `publishWatch`
+        // stays in the signature for callers that already
+        // published the full snapshot themselves.
+        _ = publishWatch
         let syncAppSurfaces: @MainActor () -> Void = {
             PomodoroAmbientSoundPlayer.shared.sync(
                 state: state, settings: settings)
-            if publishWatchNow {
-                WatchSyncManager.shared.publishPomodoroUpdate()
-            }
         }
         // Always defer: ambient-sound start (audio session
-        // activation) and the Watch publish must not block
-        // the tap that started the phase or the screen
-        // update that shows it. They still run immediately
-        // after, on the main actor, in order.
+        // activation) must not block the tap that started
+        // the phase or the screen update that shows it.
+        // It still runs immediately after, on the main
+        // actor, in order.
         Task { @MainActor in syncAppSurfaces() }
         #endif
         return Result(state: state, settings: settings,

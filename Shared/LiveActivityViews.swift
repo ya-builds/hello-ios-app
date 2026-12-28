@@ -545,14 +545,44 @@ struct PomodoroLiveActivityTimer: View {
     var state: PomodoroLiveActivityAttributes.ContentState
     var isStale: Bool = false
 
+    /// Remaining time as the timer-interval text shows
+    /// it, hours included, for the hidden width copy.
+    private static func remainingText(seconds: Int) -> String {
+        let value = max(0, seconds)
+        if value >= 3600 {
+            return String(
+                format: "%d:%02d:%02d",
+                value / 3600, (value % 3600) / 60, value % 60)
+        }
+        return PomodoroStore.formatRemaining(value)
+    }
+
     var body: some View {
         let effective = state.effectiveState()
         if effective.phase.isRunningPhase,
            !effective.isPaused, let endsAt = effective.endsAt,
            endsAt > Date() {
-            Text(timerInterval: Date()...endsAt, countsDown: true)
-                .lineLimit(1)
-                .minimumScaleFactor(0.7)
+            // A timer-interval text has no finite ideal
+            // width: measured without a proposed width it
+            // can come back non-finite and be placed at
+            // width zero (the running timer vanished on
+            // the Lock Screen and in the expanded island,
+            // while the paused plain text showed). The
+            // hidden copy of the same remaining time, in
+            // the same font, gives it the finite width of
+            // its own text; no fixed width is introduced.
+            ZStack(alignment: .trailing) {
+                Text(Self.remainingText(
+                    seconds: Int(
+                        endsAt.timeIntervalSinceNow.rounded())))
+                    .lineLimit(1)
+                    .hidden()
+                    .accessibilityHidden(true)
+                Text(timerInterval: Date()...endsAt,
+                     countsDown: true)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.7)
+            }
         } else if let paused = effective.pausedRemainingSeconds {
             Text(PomodoroStore.formatRemaining(paused))
                 .lineLimit(1)
@@ -567,6 +597,10 @@ struct PomodoroLiveActivityButtons: View {
     var state: PomodoroLiveActivityAttributes.ContentState
     var isStale: Bool = false
     var interactive: Bool = true
+    /// Button height, shrunk by the Lock Screen content
+    /// when the character is large (see its height
+    /// budget). The expanded island keeps the standard.
+    var height: CGFloat = 40
 
     var body: some View {
         if state.appLockDisplay == .show {
@@ -593,7 +627,8 @@ struct PomodoroLiveActivityButtons: View {
     private func button(action: String, title: String, icon: String) -> some View {
         LiveActivityCapsuleButton(
             title: title, icon: icon, inkHex: state.inkHex,
-            interactive: interactive, action: .pomodoro(action))
+            interactive: interactive, height: height,
+            action: .pomodoro(action))
     }
 }
 
@@ -609,6 +644,22 @@ struct PomodoroLiveActivityLockContent: View {
     /// tomato fallback) entirely.
     private var characterSize: CGFloat {
         state.lockCharacterSize.pointSize(standard: 54)
+    }
+
+    /// Height budget, the same idea as the remaining-tasks
+    /// rows: the standard character fits the Lock Screen
+    /// cap as before (scale 1, unchanged), and a larger
+    /// character shrinks the spacing, padding, timer and
+    /// buttons in proportion so the buttons are not
+    /// clipped off the bottom. Derived from the existing
+    /// metrics only; no new size values.
+    private var heightScale: CGFloat {
+        let standard: CGFloat = 54
+        let fixed: CGFloat = 14 + 14 + 10 + 10 + 40
+        let needed = fixed + max(characterSize, standard)
+        let standardNeeded = fixed + standard
+        guard needed > standardNeeded else { return 1 }
+        return standardNeeded / needed
     }
 
     /// Phase advanced by the clock with the auto-start
@@ -632,7 +683,7 @@ struct PomodoroLiveActivityLockContent: View {
             .background { LiveActivitySeasonalDecorations(backgroundHex: state.backgroundHex) }
             .liveActivityPhotoBackground(state.photo)
         } else {
-            VStack(spacing: 10) {
+            VStack(spacing: 10 * heightScale) {
                 SurfaceTitlePriorityRow(spacing: 12) {
                   HStack(spacing: 12) {
                     if characterSize > 0 {
@@ -646,7 +697,6 @@ struct PomodoroLiveActivityLockContent: View {
                             iconSize: 24)
                             .font(.title3.weight(.semibold))
                             .lineLimit(1)
-                            .surfaceTitleClipped()
                         if state.effectiveCompletedCount(isStale: isStale) > 0 {
                             Text("\(state.effectiveCompletedCount(isStale: isStale))回終わり")
                                 .font(.subheadline.weight(.semibold))
@@ -661,7 +711,7 @@ struct PomodoroLiveActivityLockContent: View {
                   }
                 } trailing: {
                     PomodoroLiveActivityTimer(state: state, isStale: isStale)
-                        .font(.system(size: 42, weight: .bold, design: .rounded).monospacedDigit())
+                        .font(.system(size: 42 * heightScale, weight: .bold, design: .rounded).monospacedDigit())
                         .lineLimit(1)
                         .fixedSize()
                 }
@@ -681,10 +731,12 @@ struct PomodoroLiveActivityLockContent: View {
                     }
                     .tint(Color(hex: state.accentHex))
                 }
-                PomodoroLiveActivityButtons(state: state, isStale: isStale,
-                                            interactive: interactive)
+                PomodoroLiveActivityButtons(
+                    state: state, isStale: isStale,
+                    interactive: interactive,
+                    height: 40 * heightScale)
             }
-            .padding(14)
+            .padding(14 * heightScale)
             .foregroundStyle(liveActivityForeground(backgroundHex: state.backgroundHex,
                                                     photo: state.photo))
             .background { LiveActivitySeasonalDecorations(backgroundHex: state.backgroundHex) }
@@ -711,7 +763,6 @@ struct PomodoroDynamicIslandPieces {
                 iconSize: 22)
                 .font(.title3.weight(.semibold))
                 .lineLimit(1)
-                .surfaceTitleClipped()
             if state.effectiveCompletedCount(isStale: isStale) > 0 {
                 Text("\(state.effectiveCompletedCount(isStale: isStale))回終わり")
                     .font(.caption)
@@ -2062,12 +2113,11 @@ struct RemainingLiveActivityLockContent: View {
                             .lineLimit(1)
                     }
                 } trailing: {
-                    if state.appLockDisplay != .hide {
-                        Text("\(state.headlineCount)")
-                            .font(.system(size: 34, weight: .bold, design: .rounded).monospacedDigit())
-                            .lineLimit(1)
-                            .fixedSize()
-                    }
+                    // No large count here: the header already
+                    // spells out the counts (直近0件／全4件,
+                    // おしまい, 件数だけ表示), so a second
+                    // number only duplicates it.
+                    EmptyView()
                 }
                 HStack(spacing: 8) {
                     RemainingLiveActivityPomodoroButton(

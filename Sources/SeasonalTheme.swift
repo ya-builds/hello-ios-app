@@ -403,6 +403,29 @@ final class RewardPointsStore: ObservableObject {
 
     func hasAwarded(key: String) -> Bool { awardedKeys.contains(key) }
 
+    /// Batch form of `revoke`, mirroring `awardAll`: the
+    /// centre state is re-read once (not once per candidate),
+    /// keys that were never awarded are skipped, and the
+    /// balance / ledger are persisted once when something
+    /// was actually revoked. Keys, amounts and the
+    /// below-zero meaning are the same as `revoke`.
+    func revokeAll(_ revocations: [(key: String, points: Int)]) {
+        guard !revocations.isEmpty else { return }
+        refreshCentreState()
+        var changed = false
+        for revocation in revocations
+        where awardedKeys.contains(revocation.key) {
+            awardedKeys.remove(revocation.key)
+            let given = awardedPointsByKey
+                .removeValue(forKey: revocation.key)
+                ?? revocation.points
+            awardedAtByKey.removeValue(forKey: revocation.key)
+            balance -= given
+            changed = true
+        }
+        if changed { persist() }
+    }
+
     /// Takes back an award (widget undo of an applied done), so the
     /// balance and the once-only key both return to before. Redoing
     /// the completion afterwards awards again, netting the same.
