@@ -520,18 +520,25 @@ struct WatchPomodoroRow: View {
 
     var body: some View {
         TimelineView(.periodic(from: .now, by: 1)) { context in
-            HStack(spacing: 6) {
-                TomatoIcon(size: 18)
-                if let pomodoro = store.pomodoro {
-                    let state = pomodoro.state.effective(at: context.date, settings: pomodoro.settings)
-                    Text(state.isPaused ? "\(state.phase.label)・停止中" : state.phase.label)
-                        .lineLimit(1)
-                        .surfaceTitleClipped()
-                    Spacer()
+            if let pomodoro = store.pomodoro {
+                let state = pomodoro.state.effective(at: context.date, settings: pomodoro.settings)
+                SurfaceTitlePriorityRow(spacing: 6) {
+                    HStack(spacing: 6) {
+                        TomatoIcon(size: 18)
+                        Text(state.isPaused ? "\(state.phase.label)・停止中" : state.phase.label)
+                            .lineLimit(1)
+                            .surfaceTitleClipped()
+                    }
+                } trailing: {
                     WatchPomodoroTimeText(pomodoro: pomodoro, now: context.date)
                         .font(.body.weight(.semibold))
                         .monospacedDigit()
-                } else {
+                        .lineLimit(1)
+                        .fixedSize()
+                }
+            } else {
+                HStack(spacing: 6) {
+                    TomatoIcon(size: 18)
                     Text("ポモドーロ")
                     Spacer()
                     Text("同期待ち")
@@ -689,27 +696,34 @@ struct WatchHealthStepsRow: View {
         let health = store.snapshot?.healthSteps
         let boundary = store.snapshot?.dayBoundaryMinutes ?? 0
         let isCurrent = health?.isCurrent(at: Date(), dayBoundaryMinutes: boundary) ?? false
-        HStack(spacing: 6) {
+        SurfaceTitlePriorityRow(spacing: 6) {
+          HStack(spacing: 6) {
             Image(systemName: "figure.walk")
                 .foregroundStyle(.green)
             Text(health?.periodTitle ?? "今日の歩数")
                 .lineLimit(1)
                 .surfaceTitleClipped()
-            Spacer()
+          }
+        } trailing: {
             if let health, health.enabled, isCurrent, let steps = health.steps {
                 Text("\(steps.formatted())歩")
                     .font(.body.weight(.semibold))
                     .monospacedDigit()
                     .lineLimit(1)
                     .minimumScaleFactor(0.75)
+                    .fixedSize()
             } else if health?.enabled == true, !isCurrent {
                 Text("更新待ち")
                     .font(.caption2)
                     .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .fixedSize()
             } else {
                 Text("連携オフ")
                     .font(.caption2)
                     .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .fixedSize()
             }
         }
     }

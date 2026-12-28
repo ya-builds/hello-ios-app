@@ -486,6 +486,16 @@ enum LiveActivityReconciler {
                     || activity.activityState == .stale
                     || activity.content.staleDate != staleDate
                     || needsUpdate(activity) else {
+                // The activity already shows this content
+                // (possibly applied by another process, for
+                // example the widget extension). Record it as
+                // the last applied content anyway: otherwise
+                // this process keeps an older value and the
+                // priority refresh re-sends that stale content
+                // over the current display, which could bring
+                // back a non-empty list or old 0件のとき
+                // Dynamic Island settings.
+                recordApplied(activity)
                 onUnchanged(activity)
                 if cleaned, refreshWhenUnchangedButCleaned {
                     await LiveActivityDynamicIslandPriority

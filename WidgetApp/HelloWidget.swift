@@ -1175,36 +1175,26 @@ struct HelloWidgetView: View {
     }
 
     private func homeRow(item: PhoneWidgetEntry, day: PhoneWidgetDay?) -> some View {
-        HStack(spacing: family == .systemLarge ? 7 : 5) {
+        // The title runs to the row's trailing edge behind
+        // the right-aligned time and action buttons; the
+        // shared priority row masks the covered part.
+        SurfaceTitlePriorityRow(
+            spacing: family == .systemLarge ? 7 : 5
+        ) {
             // A task row opens that task's screen; a site row
             // keeps the widget-wide tag destination. The action
             // buttons stay outside the link.
             destinationLink(url: taskDestinationURL(entryID: item.id)) {
                 VStack(alignment: .leading, spacing: 1) {
-                    HStack(spacing: 5) {
-                        Text(item.title)
-                            .surfaceTitleClipped()
-                            .font(.headline.weight(.semibold))
-                            .foregroundStyle(
-                                overdueTextColor(
-                                    item: item,
-                                    started: isStarted(item: item, day: day))
-                                    ?? rowTextColor)
-                            .lineLimit(1)
-                        if let timeText = startTimeText(
-                            item: item,
-                            started: isStarted(item: item, day: day)) {
-                            Text(timeText)
-                                .font(.subheadline.weight(.semibold))
-                                .foregroundStyle(
-                                    overdueTextColor(
-                                        item: item,
-                                        started: isStarted(item: item, day: day))
-                                        ?? secondaryTextColor(rowTextColor.opacity(0.85)))
-                                .lineLimit(1)
-                                .fixedSize()
-                        }
-                    }
+                    Text(item.title)
+                        .surfaceTitleClipped()
+                        .font(.headline.weight(.semibold))
+                        .foregroundStyle(
+                            overdueTextColor(
+                                item: item,
+                                started: isStarted(item: item, day: day))
+                                ?? rowTextColor)
+                        .lineLimit(1)
                     if !item.memo.isEmpty {
                         Text(item.memo)
                             .font(.caption)
@@ -1214,37 +1204,53 @@ struct HelloWidgetView: View {
                 }
                 .contentShape(Rectangle())
             }
-            Spacer(minLength: 4)
-            // Right-aligned action icons in the order
-            // 再生、済み、一時停止、追加, judged by the one
-            // shared rule (phoneWidgetRowButtons) the lock
-            // screen and the settings preview also use.
-            // Hidden icons give their width to the title.
-            if let day {
-                let buttons = phoneWidgetRowButtons(
-                    entry: item,
-                    started: isStarted(item: item, day: day),
-                    displayOnly: config.actionMode == "displayOnly",
-                    showsPause: config.showsPause,
-                    additional: config.additionalAction)
-                ForEach(Array(buttons.slots.enumerated()),
-                        id: \.offset) { _, slot in
-                    switch slot {
-                    case .action(let action):
-                        actionButton(item: item, day: day,
-                                     action: action)
-                    case .startedLabel:
-                        Text("開始中")
-                            .font(.caption.weight(.bold))
-                            .foregroundStyle(textColor(.teal))
-                            .lineLimit(1)
-                            .fixedSize()
-                    }
+        } trailing: {
+            HStack(spacing: family == .systemLarge ? 7 : 5) {
+                if let timeText = startTimeText(
+                    item: item,
+                    started: isStarted(item: item, day: day)) {
+                    Text(timeText)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(
+                            overdueTextColor(
+                                item: item,
+                                started: isStarted(item: item, day: day))
+                                ?? secondaryTextColor(rowTextColor.opacity(0.85)))
+                        .lineLimit(1)
+                        .fixedSize()
                 }
-            } else if isStarted(item: item, day: day) {
-                Text("開始中")
-                    .font(.caption.weight(.bold))
-                    .foregroundStyle(textColor(.teal))
+                // Right-aligned action icons in the order
+                // 再生、済み、一時停止、追加, judged by the one
+                // shared rule (phoneWidgetRowButtons) the lock
+                // screen and the settings preview also use.
+                if let day {
+                    let buttons = phoneWidgetRowButtons(
+                        entry: item,
+                        started: isStarted(item: item, day: day),
+                        displayOnly: config.actionMode == "displayOnly",
+                        showsPause: config.showsPause,
+                        additional: config.additionalAction)
+                    ForEach(Array(buttons.slots.enumerated()),
+                            id: \.offset) { _, slot in
+                        switch slot {
+                        case .action(let action):
+                            actionButton(item: item, day: day,
+                                         action: action)
+                        case .startedLabel:
+                            Text("開始中")
+                                .font(.caption.weight(.bold))
+                                .foregroundStyle(textColor(.teal))
+                                .lineLimit(1)
+                                .fixedSize()
+                        }
+                    }
+                } else if isStarted(item: item, day: day) {
+                    Text("開始中")
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(textColor(.teal))
+                        .lineLimit(1)
+                        .fixedSize()
+                }
             }
         }
         .padding(.horizontal, family == .systemLarge ? 8 : 6)
@@ -1396,13 +1402,13 @@ struct HelloWidgetView: View {
                 }
                 Spacer(minLength: 0)
             } else {
-                HStack(spacing: 4) {
-                    Image(systemName: "pawprint.fill")
-                        .font(.system(size: 15 * iconAppliedScale,
-                                      weight: .bold))
-                    destinationLink(
-                        url: taskDestinationURL(entryID: entries[0].id)) {
-                        HStack(spacing: 5) {
+                SurfaceTitlePriorityRow(spacing: 4) {
+                    HStack(spacing: 4) {
+                        Image(systemName: "pawprint.fill")
+                            .font(.system(size: 15 * iconAppliedScale,
+                                          weight: .bold))
+                        destinationLink(
+                            url: taskDestinationURL(entryID: entries[0].id)) {
                             Text(entries[0].title)
                                 .surfaceTitleClipped()
                                 .font(.headline.weight(.semibold))
@@ -1413,26 +1419,29 @@ struct HelloWidgetView: View {
                                         ?? Color.primary)
                                 .lineLimit(1)
                                 .minimumScaleFactor(0.8)
-                            if let timeText = startTimeText(
-                                item: entries[0],
-                                started: isStarted(item: entries[0], day: day)) {
-                                Text(timeText)
-                                    .font(.subheadline.weight(.semibold))
-                                    .foregroundStyle(
-                                        overdueTextColor(
-                                            item: entries[0],
-                                            started: isStarted(item: entries[0], day: day))
-                                            ?? Color.secondary)
-                                    .lineLimit(1)
-                                    .fixedSize()
-                            }
+                                .contentShape(Rectangle())
                         }
-                        .contentShape(Rectangle())
                     }
-                    Spacer(minLength: 4)
-                    Text("\(config.tag) 残り\(entries.count)件")
-                        .font(.caption.weight(.semibold))
-                        .lineLimit(1)
+                } trailing: {
+                    HStack(spacing: 4) {
+                        if let timeText = startTimeText(
+                            item: entries[0],
+                            started: isStarted(item: entries[0], day: day)) {
+                            Text(timeText)
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(
+                                    overdueTextColor(
+                                        item: entries[0],
+                                        started: isStarted(item: entries[0], day: day))
+                                        ?? Color.secondary)
+                                .lineLimit(1)
+                                .fixedSize()
+                        }
+                        Text("\(config.tag) 残り\(entries.count)件")
+                            .font(.caption.weight(.semibold))
+                            .lineLimit(1)
+                            .fixedSize()
+                    }
                 }
                 if let day, let first = entries.first {
                     // Same judgement and order as the home
@@ -1891,7 +1900,7 @@ struct PomodoroWidgetView: View {
                     }
                 }
             case .accessoryRectangular:
-                HStack(spacing: 8) {
+                SurfaceTitlePriorityRow(spacing: 8) {
                     VStack(alignment: .leading, spacing: 1) {
                         PomodoroTomatoLabel(
                             text: state.phase.label,
@@ -1901,7 +1910,7 @@ struct PomodoroWidgetView: View {
                         accessoryRemainingText
                             .font(.title2.monospacedDigit().weight(.bold))
                     }
-                    Spacer(minLength: 4)
+                } trailing: {
                     actionButtons(compact: true)
                         .frame(width: 104)
                 }
@@ -1925,7 +1934,8 @@ struct PomodoroWidgetView: View {
                         .offset(x: 14, y: 14)
                     }
                     VStack(alignment: .leading, spacing: family == .systemSmall ? 6 : 8) {
-                        HStack(spacing: 5) {
+                        SurfaceTitlePriorityRow(spacing: 5) {
+                          HStack(spacing: 5) {
                             TomatoIcon(
                                 size: (family == .systemSmall
                                        ? 22 : 24)
@@ -1937,12 +1947,14 @@ struct PomodoroWidgetView: View {
                                     .lineLimit(1)
                                     .minimumScaleFactor(0.8)
                             }
-                            Spacer(minLength: 2)
+                          }
+                        } trailing: {
                             if state.completedFocusCount > 0 {
                                 Text("\(state.completedFocusCount)回")
                                     .font(family == .systemSmall ? .caption.weight(.bold) : .subheadline.weight(.bold))
                                     .foregroundStyle(secondaryInkColor)
                                     .lineLimit(1)
+                                    .fixedSize()
                             }
                         }
                         remainingView
@@ -2840,16 +2852,21 @@ struct StandByWidgetView: View {
 
     private var pomodoroView: some View {
         VStack(spacing: 8) {
-            HStack(spacing: 5) {
+            SurfaceTitlePriorityRow(spacing: 5) {
+              HStack(spacing: 5) {
                 TomatoIcon(size: 22)
                 Text(state.phase.label)
                     .surfaceTitleClipped()
                     .font(.headline.weight(.bold))
                     .lineLimit(1)
+              }
+            } trailing: {
                 if state.completedFocusCount > 0 {
                     Text("\(state.completedFocusCount)回")
                         .font(.caption.weight(.bold))
                         .opacity(0.72)
+                        .lineLimit(1)
+                        .fixedSize()
                 }
             }
             remainingTimeView

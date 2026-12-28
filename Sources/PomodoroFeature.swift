@@ -357,6 +357,14 @@ struct PomodoroView: View {
                                 Text($0.label).tag($0)
                             }
                         }
+                        // The preview button beside the picker
+                        // makes the automatic style a menu.
+                        // With this many sounds, that menu can
+                        // open around a lower choice such as
+                        // campfire and leave the first choices
+                        // unreachable. A pushed list always
+                        // scrolls back to 「なし」.
+                        .pickerStyle(.navigationLink)
                         Button {
                             toggleAmbientPreview()
                         } label: {
@@ -419,22 +427,24 @@ struct PomodoroView: View {
                    isPresented: $addingPreset) {
                 TextField("名前", text: $presetNameText)
                 Button("追加") {
-                    let name = presetNameText
-                        .trimmingCharacters(
-                            in: .whitespacesAndNewlines)
                     var addedID: UUID?
                     update { settings in
-                        let preset = settings.presetFromCurrent(
-                            name: name.isEmpty ? nil : name)
-                        settings.presets.append(preset)
-                        settings.selectedPresetID = preset.id
-                        addedID = preset.id
+                        addedID = settings
+                            .addPresetFromCurrent(
+                                name: presetNameText)?.id
                     }
-                    pendingPresetID = addedID
+                    if let addedID {
+                        pendingPresetID = addedID
+                    }
                 }
+                .disabled(addingPresetNameHasConflict)
                 Button("キャンセル", role: .cancel) {}
             } message: {
-                Text("今の時間・自動開始・環境音を登録します。")
+                if addingPresetNameHasConflict {
+                    Text("同じ名前のプリセットがあります。別の名前を入力してください。")
+                } else {
+                    Text("今の時間・自動開始・環境音を登録します。")
+                }
             }
             .alert("プリセットを修正",
                    isPresented: Binding(
@@ -443,30 +453,24 @@ struct PomodoroView: View {
                 TextField("名前", text: $presetNameText)
                 Button("保存") {
                     if let preset = editingPreset {
-                        let name = presetNameText
-                            .trimmingCharacters(
-                                in: .whitespacesAndNewlines)
                         update { settings in
-                            if let index = settings.presets
-                                .firstIndex(
-                                    where: { $0.id == preset.id }) {
-                                settings.presets[index] =
-                                    settings.presetFromCurrent(
-                                        id: preset.id,
-                                        name: name.isEmpty
-                                            ? nil : name)
-                                settings.selectedPresetID =
-                                    preset.id
-                            }
+                            settings.updatePresetFromCurrent(
+                                id: preset.id,
+                                name: presetNameText)
                         }
                     }
                     editingPreset = nil
                 }
+                .disabled(editingPresetNameHasConflict)
                 Button("キャンセル", role: .cancel) {
                     editingPreset = nil
                 }
             } message: {
-                Text("今の時間・自動開始・環境音で上書きします。")
+                if editingPresetNameHasConflict {
+                    Text("同じ名前のプリセットがあります。別の名前を入力してください。")
+                } else {
+                    Text("今の時間・自動開始・環境音で上書きします。")
+                }
             }
             .confirmationDialog(
                 "プリセットを削除しますか？",
@@ -578,6 +582,16 @@ struct PomodoroView: View {
             $0.id == pendingPresetID
         } ?? model.settings.selectedPreset
             ?? model.settings.presets.first
+    }
+
+    private var addingPresetNameHasConflict: Bool {
+        model.settings.hasPresetNameConflict(presetNameText)
+    }
+
+    private var editingPresetNameHasConflict: Bool {
+        guard let editingPreset else { return false }
+        return model.settings.hasPresetNameConflict(
+            presetNameText, editingPresetID: editingPreset.id)
     }
 
     private var presetCaption: String {
@@ -827,22 +841,68 @@ final class PomodoroAmbientSoundPlayer {
     }
 }
 
-/// Per-sample noise shaping for the ambient sounds. Called on
+/// Per-sample synthesis for the ambient sounds. Called on
 /// the audio render thread; all state is plain values touched
-/// only there.
+/// only there. Each sound is built from a quiet bed plus the
+/// events that identify it (droplets, birds, crackles,
+/// clinks, page turns), so the choices do not collapse into
+/// the same filtered-noise wash at different volumes.
 private final class AmbientNoiseGenerator {
     private let sound: PomodoroAmbientSound
-    private var lowPass: Float = 0
-    private var slowerLowPass: Float = 0
-    private var murmurLowPass: Float = 0
-    private var murmurSlower: Float = 0
-    private var impulse: Float = 0
-    private var clinkPhase: Double = 0
-    private var clinkLevel: Float = 0
-    private var clinkFrequency: Double = 2_400
-    private var swishLevel: Float = 0
     private var phase: Double = 0
     private var randomState: UInt64 = 0x9E3779B97F4A7C15
+
+    // Filter state for the main bed of each sound.
+    private var lowPass: Float = 0
+    private var slowerLowPass: Float = 0
+    private var rainLowPass: Float = 0
+    private var murmurLowPass: Float = 0
+    private var murmurSlower: Float = 0
+    private var pageLowPass: Float = 0
+    private var pageSlower: Float = 0
+    private var crackleLowPass: Float = 0
+
+    // Event scheduling. Countdowns are in samples; the first
+    // identifying event of each sound is scheduled soon after
+    // starting so a preview is recognisable straight away.
+    private var dropletCountdown = 900
+    private var dropletLevel: Float = 0
+    private var dropletPhase: Double = 0
+    private var dropletFrequency: Double = 2_600
+
+    private var bubbleCountdown = 4_000
+    private var bubbleLevel: Float = 0
+    private var bubblePhase: Double = 0
+    private var bubbleFrequency: Double = 620
+
+    private var birdCountdown = 14_000
+    private var birdGapCountdown = 0
+    private var birdNotesRemaining = 0
+    private var birdElapsed: Double = -1
+    private var birdDuration: Double = 0.14
+    private var birdPhase: Double = 0
+    private var birdBaseFrequency: Double = 2_800
+    private var birdSweep: Double = 0.3
+
+    private var crackleCountdown = 2_200
+    private var crackleLevel: Float = 0
+
+    private var clinkCountdown = 38_000
+    private var clinkLevel: Float = 0
+    private var clinkPhase: Double = 0
+    private var clinkFrequency: Double = 2_600
+
+    private var pageCountdown = 48_000
+    private var pageElapsed: Double = -1
+    private var pageDuration: Double = 0.6
+    private var thumpLevel: Float = 0
+    private var thumpPhase: Double = 0
+
+    private var syllableCountdown = 0
+    private var syllableLevel: Float = 0.4
+    private var syllableTarget: Float = 0.4
+    private var voicePhase: Double = 0
+    private var voiceFrequency: Double = 135
 
     init(sound: PomodoroAmbientSound) {
         self.sound = sound
@@ -857,56 +917,240 @@ private final class AmbientNoiseGenerator {
         return Float(value) / Float(1 << 23) - 1
     }
 
-    /// A second, decorrelated noise value for event
-    /// triggers, derived from the same generator state.
-    private func triggerNoise() -> Float {
-        whiteNoise()
+    private func randomUnit() -> Double {
+        Double(whiteNoise() + 1) / 2
     }
 
+    private func randomBetween(
+        _ lower: Double, _ upper: Double
+    ) -> Double {
+        lower + (upper - lower) * randomUnit()
+    }
+
+    private func countdown(
+        _ lowerSeconds: Double, _ upperSeconds: Double
+    ) -> Int {
+        Int(randomBetween(lowerSeconds, upperSeconds) * 44_100)
+    }
+
+    /// Rain: a very soft hiss under frequent tiny droplet
+    /// ticks, rather than a continuous roar.
     private func rainSample(_ white: Float) -> Float {
-        lowPass += 0.18 * (white - lowPass)
-        let patter = 0.9 + 0.1 * Float(sin(phase * 2 * .pi * 0.7))
-        return lowPass * 0.55 * patter
+        rainLowPass += 0.16 * (white - rainLowPass)
+        let hiss = white - rainLowPass
+
+        dropletCountdown -= 1
+        if dropletCountdown <= 0 {
+            dropletCountdown = countdown(0.004, 0.045)
+            dropletLevel = Float(randomBetween(0.012, 0.045))
+            dropletFrequency = randomBetween(1_700, 4_300)
+            dropletPhase = 0
+        }
+        var droplet: Float = 0
+        if dropletLevel > 0.0004 {
+            dropletPhase += dropletFrequency / 44_100
+            droplet = dropletLevel
+                * Float(sin(dropletPhase * 2 * .pi))
+            dropletLevel *= 0.9981
+        }
+        return hiss * 0.026 + rainLowPass * 0.09 + droplet
     }
 
+    /// Wind: band-shaped noise whose level wanders in slow
+    /// gusts, with quieter gaps between them.
     private func windSample(_ white: Float) -> Float {
-        lowPass += 0.05 * (white - lowPass)
+        lowPass += 0.04 * (white - lowPass)
         slowerLowPass += 0.004 * (white - slowerLowPass)
-        let wander = 0.55 + 0.45 * Float(
-            sin(phase * 2 * .pi * 0.07)
+        let gust = 0.35 + 0.65 * Float(
+            0.5 + 0.5 * sin(phase * 2 * .pi * 0.07)
                 * sin(phase * 2 * .pi * 0.023 + 1.3))
-        return (lowPass - slowerLowPass) * 1.6 * wander
+        return (lowPass - slowerLowPass) * 1.05 * gust
     }
 
-    /// Cafe murmur: slow, voice-band shaped noise with a
-    /// wandering level and occasional soft clinks. No
-    /// actual voices are synthesized; it reads as distant
-    /// bustle. `liveliness` raises the level, the wander
-    /// speed and how often clinks happen.
+    /// Stream: brighter moving water with small bubbling
+    /// blips, distinct from rain's droplet ticks.
+    private func streamSample(_ white: Float) -> Float {
+        lowPass += 0.11 * (white - lowPass)
+        slowerLowPass += 0.01 * (white - slowerLowPass)
+        let ripple = 0.72 + 0.28 * Float(
+            sin(phase * 2 * .pi * 1.7)
+                * sin(phase * 2 * .pi * 0.43 + 2.1))
+
+        bubbleCountdown -= 1
+        if bubbleCountdown <= 0 {
+            bubbleCountdown = countdown(0.07, 0.34)
+            bubbleLevel = Float(randomBetween(0.018, 0.042))
+            bubbleFrequency = randomBetween(520, 940)
+            bubblePhase = 0
+        }
+        var bubble: Float = 0
+        if bubbleLevel > 0.0004 {
+            bubblePhase += bubbleFrequency / 44_100
+            bubble = bubbleLevel
+                * Float(sin(bubblePhase * 2 * .pi))
+            bubbleFrequency *= 0.99982
+            bubbleLevel *= 0.9987
+        }
+        return (lowPass - slowerLowPass) * 0.62 * ripple
+            + bubble
+    }
+
+    private func startBirdNote() {
+        birdElapsed = 0
+        birdDuration = randomBetween(0.09, 0.19)
+        birdBaseFrequency = randomBetween(2_350, 3_450)
+        birdSweep = randomBetween(-0.22, 0.38)
+        birdPhase = 0
+    }
+
+    /// Birdsong: short phrases of two to four swept notes,
+    /// separated by pauses. The phase is integrated from the
+    /// changing frequency so each note is a clean chirp.
+    private func birdSample() -> Float {
+        if birdElapsed >= 0 {
+            birdElapsed += 1.0 / 44_100.0
+            if birdElapsed >= birdDuration {
+                birdElapsed = -1
+                if birdNotesRemaining > 1 {
+                    birdNotesRemaining -= 1
+                    birdGapCountdown = countdown(0.06, 0.16)
+                } else {
+                    birdNotesRemaining = 0
+                    birdCountdown = countdown(1.3, 3.4)
+                }
+                return 0
+            }
+            let progress = birdElapsed / birdDuration
+            let envelope = Float(sin(progress * .pi))
+            let frequency = birdBaseFrequency
+                * (1 + birdSweep * sin(progress * .pi))
+            birdPhase += frequency / 44_100
+            return 0.052 * envelope * envelope
+                * Float(sin(birdPhase * 2 * .pi))
+        }
+        if birdGapCountdown > 0 {
+            birdGapCountdown -= 1
+            if birdGapCountdown == 0 {
+                startBirdNote()
+            }
+            return 0
+        }
+        birdCountdown -= 1
+        if birdCountdown <= 0 {
+            birdNotesRemaining = 2 + Int(randomUnit() * 3)
+            startBirdNote()
+        }
+        return 0
+    }
+
+    /// Cafe murmur: voice-band noise broken into syllable-like
+    /// bursts, a faint low voice hum, and occasional soft
+    /// cup or dish clinks. `liveliness` raises the burst
+    /// level and how often clinks happen.
     private func cafeSample(
         _ white: Float, liveliness: Float
     ) -> Float {
-        murmurLowPass += 0.03 * (white - murmurLowPass)
-        murmurSlower += 0.003 * (white - murmurSlower)
-        let wanderSpeed = 0.11 + 0.10 * Double(liveliness)
-        let wander = 0.65 + 0.35 * Float(
-            sin(phase * 2 * .pi * wanderSpeed)
-                * sin(phase * 2 * .pi * 0.041 + 0.7))
+        murmurLowPass += 0.025 * (white - murmurLowPass)
+        murmurSlower += 0.004 * (white - murmurSlower)
+
+        syllableCountdown -= 1
+        if syllableCountdown <= 0 {
+            syllableCountdown = countdown(0.11, 0.42)
+            syllableTarget = Float(randomBetween(
+                0.12, 0.55 + 0.45 * Double(liveliness)))
+            voiceFrequency = randomBetween(105, 185)
+        }
+        syllableLevel += 0.0016
+            * (syllableTarget - syllableLevel)
+        voicePhase += voiceFrequency / 44_100
+
+        let wander = 0.72 + 0.28 * Float(
+            sin(phase * 2 * .pi * 0.09)
+                * sin(phase * 2 * .pi * 0.037 + 0.7))
         var sample = (murmurLowPass - murmurSlower)
-            * (1.5 + 0.9 * liveliness) * wander
-        // Occasional cup/dish clink: a short decaying sine.
-        if clinkLevel < 0.001,
-           triggerNoise() > 0.99994 - 0.00004 * liveliness {
-            clinkLevel = 0.10 + 0.06 * liveliness
-            clinkFrequency = 1_800
-                + Double(abs(triggerNoise())) * 2_200
+            * (1.05 + 0.75 * liveliness)
+            * (0.30 + 0.70 * syllableLevel) * wander
+        sample += 0.007 * syllableLevel
+            * Float(sin(voicePhase * 2 * .pi))
+
+        clinkCountdown -= 1
+        if clinkCountdown <= 0 {
+            let spacing = randomBetween(2.4, 6.5)
+                / (0.55 + Double(liveliness))
+            clinkCountdown = Int(spacing * 44_100)
+            clinkLevel = 0.032 + 0.026 * liveliness
+            clinkFrequency = randomBetween(1_900, 4_200)
             clinkPhase = 0
         }
-        if clinkLevel >= 0.001 {
+        if clinkLevel > 0.0004 {
             clinkPhase += clinkFrequency / 44_100
-            sample += clinkLevel
-                * Float(sin(clinkPhase * 2 * .pi))
-            clinkLevel *= 0.99955
+            sample += clinkLevel * Float(
+                sin(clinkPhase * 2 * .pi)
+                    + 0.35 * sin(clinkPhase * 4 * .pi))
+            clinkLevel *= 0.99935
+        }
+        return sample
+    }
+
+    /// Campfire: a low, quiet rumble under frequent small
+    /// crackles and occasional softer pops. Pop levels are
+    /// capped well below the overall output limit.
+    private func campfireSample(_ white: Float) -> Float {
+        lowPass += 0.006 * (white - lowPass)
+        let flicker = 0.78 + 0.22 * Float(
+            sin(phase * 2 * .pi * 0.31)
+                * sin(phase * 2 * .pi * 0.13 + 1.1))
+
+        crackleCountdown -= 1
+        if crackleCountdown <= 0 {
+            crackleCountdown = countdown(0.012, 0.24)
+            let strength = randomUnit()
+            crackleLevel = Float(
+                0.015 + 0.15 * strength * strength)
+        }
+        crackleLowPass += 0.35 * (white - crackleLowPass)
+        let crackle = crackleLevel * crackleLowPass * 1.35
+        crackleLevel *= 0.9965
+
+        return lowPass * 1.15 * flicker + crackle
+    }
+
+    /// Library: near-silence, a faint room tone, and a page
+    /// turning every few seconds, ending in a soft thump.
+    private func librarySample(_ white: Float) -> Float {
+        lowPass += 0.008 * (white - lowPass)
+        var sample = lowPass * 0.34
+
+        if pageElapsed >= 0 {
+            pageElapsed += 1.0 / 44_100.0
+            if pageElapsed >= pageDuration {
+                pageElapsed = -1
+                pageCountdown = countdown(3.8, 7.5)
+                thumpLevel = 0.026
+                thumpPhase = 0
+            } else {
+                let progress = pageElapsed / pageDuration
+                let envelope = Float(sin(progress * .pi))
+                let coefficient = Float(0.035 + 0.11 * progress)
+                pageLowPass += coefficient
+                    * (white - pageLowPass)
+                pageSlower += 0.006 * (white - pageSlower)
+                sample += (pageLowPass - pageSlower)
+                    * 0.72 * envelope * envelope
+            }
+        } else {
+            pageCountdown -= 1
+            if pageCountdown <= 0 {
+                pageElapsed = 0
+                pageDuration = randomBetween(0.45, 0.75)
+            }
+        }
+
+        if thumpLevel > 0.0004 {
+            thumpPhase += 96.0 / 44_100.0
+            sample += thumpLevel
+                * Float(sin(thumpPhase * 2 * .pi))
+            thumpLevel *= 0.9992
         }
         return sample
     }
@@ -919,81 +1163,44 @@ private final class AmbientNoiseGenerator {
         case .none:
             sample = 0
         case .rain:
-            // Softened hiss with a faint patter wobble.
             sample = rainSample(white)
         case .waves:
-            // Deep noise swelling roughly every nine seconds.
-            lowPass += 0.012 * (white - lowPass)
-            slowerLowPass += 0.002 * (lowPass - slowerLowPass)
-            let swell = 0.45 + 0.55 * Float(
-                0.5 + 0.5 * sin(phase * 2 * .pi / 9 - .pi / 2))
-            sample = slowerLowPass * 28 * swell
+            // A slow swell that rises, breaks with a little
+            // hiss at the crest, then retreats to near-quiet.
+            lowPass += 0.02 * (white - lowPass)
+            slowerLowPass += 0.01 * (white - slowerLowPass)
+            let cycle = 0.5 + 0.5 * sin(
+                phase * 2 * .pi / 8.0 - .pi / 2)
+            let swell = Float(0.06 + 0.94 * pow(cycle, 1.7))
+            let crestHiss = (white - slowerLowPass)
+                * 0.020 * Float(pow(cycle, 3))
+            sample = lowPass * 2.15 * swell + crestHiss
         case .wind:
-            // Band-shaped noise with a slow wandering level.
             sample = windSample(white)
         case .stream:
-            // Brighter, bubbling water: band noise whose
-            // level ripples faster than rain.
-            lowPass += 0.09 * (white - lowPass)
-            slowerLowPass += 0.008 * (white - slowerLowPass)
-            let ripple = 0.75 + 0.25 * Float(
-                sin(phase * 2 * .pi * 1.7)
-                    * sin(phase * 2 * .pi * 0.43 + 2.1))
-            sample = (lowPass - slowerLowPass) * 1.15 * ripple
+            sample = streamSample(white)
         case .forest:
-            // Soft wind under occasional bird chirps: short
-            // sine sweeps in a repeating, sparse pattern.
-            var value = windSample(white) * 0.45
-            let cycle = phase.truncatingRemainder(
-                dividingBy: 7.3)
-            if cycle < 0.55 {
-                let chirpTime = cycle
-                    .truncatingRemainder(dividingBy: 0.18)
-                if chirpTime < 0.11 {
-                    let envelope = Float(
-                        sin(chirpTime / 0.11 * .pi))
-                    let frequency = 2_600
-                        + 900 * sin(chirpTime / 0.11 * .pi)
-                    value += 0.045 * envelope * Float(
-                        sin(phase * 2 * .pi * frequency))
-                }
-            }
-            sample = value
+            // Soft leaves under clear, sparse birdsong.
+            lowPass += 0.05 * (white - lowPass)
+            let leaves = (white - lowPass) * 0.016
+                * (0.7 + 0.3 * Float(
+                    sin(phase * 2 * .pi * 0.11 + 0.4)))
+            sample = leaves + birdSample()
         case .whiteNoise:
-            sample = white * 0.22
+            sample = white * 0.18
         case .campfire:
-            // Low rumble with random crackle impulses.
-            lowPass += 0.008 * (white - lowPass)
-            if triggerNoise() > 0.99982 {
-                impulse = 0.35
-                    + 0.4 * abs(triggerNoise())
-            }
-            impulse *= 0.996
-            let crackle = impulse * white
-            let flicker = 0.8 + 0.2 * Float(
-                sin(phase * 2 * .pi * 0.31)
-                    * sin(phase * 2 * .pi * 0.13 + 1.1))
-            sample = lowPass * 9 * flicker + crackle * 0.5
+            sample = campfireSample(white)
         case .cafe:
             sample = cafeSample(white, liveliness: 0.35)
         case .rainyCafe:
-            // Rain on the window over a quieter murmur.
-            sample = rainSample(white) * 0.75
-                + cafeSample(white, liveliness: 0.2) * 0.8
+            // Droplets on the window over a quieter murmur.
+            sample = rainSample(white) * 0.82
+                + cafeSample(white, liveliness: 0.18) * 0.72
         case .library:
-            // Near-silence: faint room tone and an
-            // occasional soft page swish.
-            lowPass += 0.01 * (white - lowPass)
-            if swishLevel < 0.001, triggerNoise() > 0.99997 {
-                swishLevel = 0.16
-            }
-            swishLevel *= 0.99988
-            slowerLowPass += 0.06 * (white - slowerLowPass)
-            sample = lowPass * 2.2
-                + slowerLowPass * swishLevel
+            sample = librarySample(white)
         case .livelyCafe:
             sample = cafeSample(white, liveliness: 1)
         }
-        return min(0.9, max(-0.9, sample))
+        return min(0.85, max(-0.85, sample))
     }
 }

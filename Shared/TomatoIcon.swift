@@ -6,14 +6,166 @@ import SwiftUI
 /// where it runs out, so the characters that do fit keep
 /// their full width beside the icons. App list/card titles,
 /// novel titles and URLs keep their usual truncation.
+///
+/// The custom layout is the important part. A plain
+/// `fixedSize` text reports its full ideal width to the
+/// enclosing stack, so a long title can push the time and
+/// buttons off the surface and lose its own left edge.
+/// This layout instead accepts the width it is offered,
+/// keeps the title's left edge at the offered origin, and
+/// lets the container clip the overflow on the right.
+private struct SurfaceTitleClippedLayout: Layout {
+    var lineLimit: Int
+
+    func sizeThatFits(
+        proposal: ProposedViewSize,
+        subviews: Subviews,
+        cache: inout ()
+    ) -> CGSize {
+        guard let title = subviews.first else { return .zero }
+        let ideal = title.sizeThatFits(.unspecified)
+        let offeredWidth = proposal.width ?? ideal.width
+        let width = min(max(offeredWidth, 0), ideal.width)
+        guard lineLimit > 1 else {
+            return CGSize(width: width, height: ideal.height)
+        }
+        let wrapped = title.sizeThatFits(
+            ProposedViewSize(width: width, height: nil))
+        return CGSize(
+            width: width,
+            height: min(wrapped.height, ideal.height * CGFloat(lineLimit)))
+    }
+
+    func placeSubviews(
+        in bounds: CGRect,
+        proposal: ProposedViewSize,
+        subviews: Subviews,
+        cache: inout ()
+    ) {
+        guard let title = subviews.first else { return }
+        if lineLimit > 1 {
+            title.place(
+                at: bounds.origin,
+                proposal: ProposedViewSize(width: bounds.width, height: nil))
+        } else {
+            // Offer no width limit so the text keeps its full
+            // character widths; the container clips it at the
+            // right edge instead of truncating with an ellipsis.
+            title.place(at: bounds.origin, proposal: .unspecified)
+        }
+    }
+}
+
+private struct SurfaceTitleClippedModifier: ViewModifier {
+    @Environment(\.lineLimit) private var environmentLineLimit
+
+    func body(content: Content) -> some View {
+        SurfaceTitleClippedLayout(
+            lineLimit: max(environmentLineLimit ?? 1, 1)
+        ) {
+            content.lineLimit(nil)
+        }
+        .clipped()
+        // The time, count and buttons beside a title keep
+        // their width first; the title takes what remains.
+        .layoutPriority(-1)
+    }
+}
+
 extension View {
     func surfaceTitleClipped() -> some View {
-        ViewThatFits(in: .horizontal) {
-            lineLimit(1)
-            lineLimit(1)
-                .fixedSize(horizontal: true, vertical: false)
+        modifier(SurfaceTitleClippedModifier())
+    }
+}
+
+/// Layout for `SurfaceTitlePriorityRow`. Measuring the
+/// trailing side and clipping the title happen in the same
+/// layout pass, so static surfaces (widgets and Live
+/// Activity) do not depend on a preference/state update
+/// arriving before the snapshot is taken.
+private struct SurfaceTitlePriorityLayout: Layout {
+    var spacing: CGFloat
+    var alignment: VerticalAlignment
+
+    func sizeThatFits(
+        proposal: ProposedViewSize,
+        subviews: Subviews,
+        cache: inout ()
+    ) -> CGSize {
+        guard subviews.count == 2 else { return .zero }
+        let title = subviews[0]
+        let trailing = subviews[1]
+        let trailingSize = trailing.sizeThatFits(.unspecified)
+        let gap = trailingSize.width > 0 ? spacing : 0
+        let titleIdeal = title.sizeThatFits(.unspecified)
+        let width = proposal.width
+            ?? (titleIdeal.width + gap + trailingSize.width)
+        let titleWidth = max(0, width - gap - trailingSize.width)
+        let titleSize = title.sizeThatFits(
+            ProposedViewSize(width: titleWidth, height: proposal.height))
+        return CGSize(
+            width: max(width, trailingSize.width),
+            height: max(titleSize.height, trailingSize.height))
+    }
+
+    func placeSubviews(
+        in bounds: CGRect,
+        proposal: ProposedViewSize,
+        subviews: Subviews,
+        cache: inout ()
+    ) {
+        guard subviews.count == 2 else { return }
+        let title = subviews[0]
+        let trailing = subviews[1]
+        let trailingSize = trailing.sizeThatFits(.unspecified)
+        let gap = trailingSize.width > 0 ? spacing : 0
+        // The title is offered the full surface width minus
+        // the priority trailing side. Visually this is the
+        // title running behind the time/count/buttons with
+        // the overlapped part hidden: no background band is
+        // drawn, so photo and seasonal backgrounds stay
+        // continuous, and the title's left edge never moves.
+        let titleWidth = max(
+            0, bounds.width - gap - trailingSize.width)
+        let titleSize = title.sizeThatFits(
+            ProposedViewSize(width: titleWidth, height: bounds.height))
+        func yOffset(for height: CGFloat) -> CGFloat {
+            alignment == .top
+                ? bounds.minY
+                : bounds.minY + (bounds.height - height) / 2
+        }
+        title.place(
+            at: CGPoint(x: bounds.minX, y: yOffset(for: titleSize.height)),
+            proposal: ProposedViewSize(
+                width: titleWidth, height: bounds.height))
+        trailing.place(
+            at: CGPoint(
+                x: bounds.maxX - trailingSize.width,
+                y: yOffset(for: trailingSize.height)),
+            proposal: .unspecified)
+    }
+}
+
+/// A row whose title runs to the trailing edge of the
+/// surface, behind the right-aligned time, count or
+/// buttons. The trailing side has priority and the part
+/// of the title underneath it is hidden rather than
+/// covered with a background band, so photo and seasonal
+/// backgrounds stay continuous. The title's left edge is
+/// never moved.
+struct SurfaceTitlePriorityRow<Title: View, Trailing: View>: View {
+    var spacing: CGFloat
+    var alignment: VerticalAlignment = .center
+    @ViewBuilder var title: () -> Title
+    @ViewBuilder var trailing: () -> Trailing
+
+    var body: some View {
+        SurfaceTitlePriorityLayout(
+            spacing: spacing, alignment: alignment
+        ) {
+            title()
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .clipped()
+            trailing()
         }
     }
 }

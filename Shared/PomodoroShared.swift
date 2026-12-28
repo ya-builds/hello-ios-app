@@ -548,9 +548,10 @@ enum PomodoroAmbientSound: String, Codable, Equatable, CaseIterable {
 
 /// One registered Pomodoro combination: focus, break, how
 /// many focus rounds before a long break, the long break,
-/// the two auto-start switches and the ambient sound. The
-/// name defaults to the time combination itself
-/// (「25分・5分・4回・15分」) and can be renamed freely.
+/// the two auto-start switches and the ambient sound. A
+/// user-added preset's name defaults to the time combination
+/// itself (「25分・5分・4回・15分」); the initial preset is
+/// 「基本設定」. Either can be renamed freely.
 /// Editing the active values never edits a preset; a preset
 /// changes only through its explicit edit action, and it
 /// takes effect only through its explicit apply action.
@@ -681,18 +682,49 @@ struct PomodoroSettings: Codable, Equatable {
     /// preset. Settings/backups saved before presets existed
     /// get one preset made from the values they carry.
     var presets: [PomodoroPreset] = [
-        PomodoroPreset(
-            id: PomodoroSettings.defaultPresetID,
+        PomodoroSettings.initialPreset(
             focusMinutes: 25, breakMinutes: 5,
             longBreakEvery: 4, longBreakMinutes: 15,
             autoStartBreakAfterFocus: false,
             autoStartFocusAfterBreak: false,
-            ambientSound: .none)
+            ambientSound: PomodoroAmbientSound.none)
     ]
     var selectedPresetID: UUID? = PomodoroSettings.defaultPresetID
 
     static let defaultPresetID = UUID(
         uuidString: "00000000-0000-4000-8000-000000000001")!
+
+    /// Name of the preset created for a new/reset settings
+    /// value (and when an older settings/backup value has no
+    /// preset list yet). Existing presets are never renamed
+    /// to this; a restored preset keeps its saved name.
+    static let initialPresetName = "基本設定"
+
+    /// The one initial-preset construction, shared by the
+    /// new/reset default, the memberwise initializer's
+    /// no-preset-list case and decoding a value saved before
+    /// presets existed. The deterministic id keeps the
+    /// shared and local copies identical on every load.
+    static func initialPreset(
+        focusMinutes: Int,
+        breakMinutes: Int,
+        longBreakEvery: Int,
+        longBreakMinutes: Int,
+        autoStartBreakAfterFocus: Bool? = nil,
+        autoStartFocusAfterBreak: Bool? = nil,
+        ambientSound: PomodoroAmbientSound? = nil
+    ) -> PomodoroPreset {
+        PomodoroPreset(
+            id: defaultPresetID,
+            name: initialPresetName,
+            focusMinutes: focusMinutes,
+            breakMinutes: breakMinutes,
+            longBreakEvery: longBreakEvery,
+            longBreakMinutes: longBreakMinutes,
+            autoStartBreakAfterFocus: autoStartBreakAfterFocus,
+            autoStartFocusAfterBreak: autoStartFocusAfterBreak,
+            ambientSound: ambientSound)
+    }
     /// Start the break automatically when a focus phase ends.
     /// Separate from `autoStartFocusAfterBreak`; both default
     /// off, keeping the previous awaiting-choice behaviour.
@@ -911,13 +943,7 @@ struct PomodoroSettings: Codable, Equatable {
             self.presets = presets
             self.selectedPresetID = selectedPresetID
         } else {
-            // Deterministic id: a fresh random id on
-            // every decode would make the shared and
-            // local copies differ on every load, so
-            // loadSettings would rewrite (and
-            // synchronize) a copy every time it ran.
-            let preset = PomodoroPreset(
-                id: PomodoroSettings.defaultPresetID,
+            let preset = PomodoroSettings.initialPreset(
                 focusMinutes: focusMinutes,
                 breakMinutes: breakMinutes,
                 longBreakEvery: longBreakEvery,
@@ -1065,13 +1091,7 @@ struct PomodoroSettings: Codable, Equatable {
             selectedPresetID = try container.decodeIfPresent(
                 UUID.self, forKey: .selectedPresetID)
         } else {
-            // Deterministic id: a fresh random id on
-            // every decode would make the shared and
-            // local copies differ on every load, so
-            // loadSettings would rewrite (and
-            // synchronize) a copy every time it ran.
-            let preset = PomodoroPreset(
-                id: PomodoroSettings.defaultPresetID,
+            let preset = PomodoroSettings.initialPreset(
                 focusMinutes: focusMinutes,
                 breakMinutes: breakMinutes,
                 longBreakEvery: longBreakEvery,
@@ -1772,6 +1792,81 @@ struct PomodoroSettings: Codable, Equatable {
             autoStartBreakAfterFocus: autoStartBreakAfterFocus,
             autoStartFocusAfterBreak: autoStartFocusAfterBreak,
             ambientSound: ambientSound)
+    }
+
+    private static func normalizedPresetName(
+        _ name: String
+    ) -> String {
+        name.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// The name an add/edit save would store: surrounding
+    /// whitespace is removed, and an empty field falls back
+    /// to the current time combination, as before.
+    func presetNameToSave(_ rawName: String) -> String {
+        let name = Self.normalizedPresetName(rawName)
+        return name.isEmpty
+            ? presetFromCurrent().defaultName
+            : name
+    }
+
+    /// Whether saving `rawName` would newly duplicate
+    /// another preset's name. Names already duplicated in
+    /// restored or older data are left alone: editing one
+    /// of them without changing its name stays allowed, so
+    /// only a name change into another preset's name (or a
+    /// new preset reusing an existing name) conflicts.
+    func hasPresetNameConflict(
+        _ rawName: String,
+        editingPresetID: UUID? = nil
+    ) -> Bool {
+        let name = presetNameToSave(rawName)
+        if let editingPresetID,
+           let original = presets.first(
+               where: { $0.id == editingPresetID }),
+           Self.normalizedPresetName(original.name) == name {
+            return false
+        }
+        return presets.contains {
+            $0.id != editingPresetID
+                && Self.normalizedPresetName($0.name) == name
+        }
+    }
+
+    /// Adds the active combination as a preset unless its
+    /// name would duplicate an existing preset's name.
+    @discardableResult
+    mutating func addPresetFromCurrent(
+        name rawName: String
+    ) -> PomodoroPreset? {
+        guard !hasPresetNameConflict(rawName) else {
+            return nil
+        }
+        let preset = presetFromCurrent(
+            name: presetNameToSave(rawName))
+        presets.append(preset)
+        selectedPresetID = preset.id
+        return preset
+    }
+
+    /// Overwrites a preset with the active combination
+    /// unless the save would newly duplicate another
+    /// preset's name.
+    @discardableResult
+    mutating func updatePresetFromCurrent(
+        id: UUID,
+        name rawName: String
+    ) -> Bool {
+        guard let index = presets.firstIndex(
+            where: { $0.id == id }),
+              !hasPresetNameConflict(
+                  rawName, editingPresetID: id) else {
+            return false
+        }
+        presets[index] = presetFromCurrent(
+            id: id, name: presetNameToSave(rawName))
+        selectedPresetID = id
+        return true
     }
 
     /// Whether the active values still match the selected

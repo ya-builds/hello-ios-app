@@ -161,11 +161,16 @@ struct PomodoroComplicationView: View {
     var body: some View {
         switch family {
         case .accessoryInline:
-            HStack(spacing: 4) {
-                Image(systemName: "timer")
-                Text(phaseLabel)
-                    .surfaceTitleClipped()
+            SurfaceTitlePriorityRow(spacing: 4) {
+                HStack(spacing: 4) {
+                    Image(systemName: "timer")
+                    Text(phaseLabel)
+                        .surfaceTitleClipped()
+                }
+            } trailing: {
                 timeText.monospacedDigit()
+                    .lineLimit(1)
+                    .fixedSize()
             }
         case .accessoryRectangular:
             VStack(alignment: .leading, spacing: 2) {

@@ -1070,7 +1070,7 @@ struct WidgetKindPreview: View {
         VStack(alignment: .leading, spacing: 4) {
             ForEach(Array(rows.enumerated()), id: \.offset) {
                 index, row in
-                HStack(spacing: 5) {
+                SurfaceTitlePriorityRow(spacing: 5) {
                     Text(row.title)
                         .surfaceTitleClipped()
                         .font(.headline.weight(.semibold))
@@ -1078,57 +1078,58 @@ struct WidgetKindPreview: View {
                             index == 0 ? (overdueColor ?? .primary)
                                 : .primary)
                         .lineLimit(1)
-                        .truncationMode(.tail)
-                    if showsTime, let time = row.time {
-                        Text(time)
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(
-                                index == 0
-                                    ? (overdueColor ?? .secondary)
-                                    : .secondary)
-                            .lineLimit(1)
-                            .fixedSize()
-                    }
-                    Spacer(minLength: 4)
-                    // The widget's default buttons, judged by
-                    // the shared rule: 再生・済み always, and
-                    // a started row shows 開始中 because
-                    // 一時停止 starts hidden in the
-                    // long-press settings.
-                    let buttons = phoneWidgetRowButtons(
-                        entry: PhoneWidgetEntry(
-                            id: "task-preview", kind: "task",
-                            title: row.title, memo: "",
-                            tags: [], isOptional: false,
-                            isTodayTarget: true,
-                            isOptionalTodayScope: false,
-                            sortIndex: index),
-                        started: kind == .started,
-                        displayOnly: false,
-                        showsPause: false,
-                        additional: .none)
-                    ForEach(Array(buttons.slots.enumerated()),
-                            id: \.offset) { _, slot in
-                        switch slot {
-                        case .action(let action):
-                            Image(systemName: action.symbolName)
-                                .font(.system(
-                                    size: action == .start
-                                        || action == .pause
-                                        ? 19 : 17,
-                                    weight: .bold))
-                                .foregroundStyle(.white)
-                                .frame(width: 32, height: 32)
-                                .background(Color.accentColor,
-                                            in: Circle())
-                                .accessibilityLabel(
-                                    "\(row.title)を\(action.accessibilityVerb)")
-                        case .startedLabel:
-                            Text("開始中")
-                                .font(.caption.weight(.bold))
-                                .foregroundStyle(.teal)
+                } trailing: {
+                    HStack(spacing: 5) {
+                        if showsTime, let time = row.time {
+                            Text(time)
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(
+                                    index == 0
+                                        ? (overdueColor ?? .secondary)
+                                        : .secondary)
                                 .lineLimit(1)
                                 .fixedSize()
+                        }
+                        // The widget's default buttons, judged by
+                        // the shared rule: 再生・済み always, and
+                        // a started row shows 開始中 because
+                        // 一時停止 starts hidden in the
+                        // long-press settings.
+                        let buttons = phoneWidgetRowButtons(
+                            entry: PhoneWidgetEntry(
+                                id: "task-preview", kind: "task",
+                                title: row.title, memo: "",
+                                tags: [], isOptional: false,
+                                isTodayTarget: true,
+                                isOptionalTodayScope: false,
+                                sortIndex: index),
+                            started: kind == .started,
+                            displayOnly: false,
+                            showsPause: false,
+                            additional: .none)
+                        ForEach(Array(buttons.slots.enumerated()),
+                                id: \.offset) { _, slot in
+                            switch slot {
+                            case .action(let action):
+                                Image(systemName: action.symbolName)
+                                    .font(.system(
+                                        size: action == .start
+                                            || action == .pause
+                                            ? 19 : 17,
+                                        weight: .bold))
+                                    .foregroundStyle(.white)
+                                    .frame(width: 32, height: 32)
+                                    .background(Color.accentColor,
+                                                in: Circle())
+                                    .accessibilityLabel(
+                                        "\(row.title)を\(action.accessibilityVerb)")
+                            case .startedLabel:
+                                Text("開始中")
+                                    .font(.caption.weight(.bold))
+                                    .foregroundStyle(.teal)
+                                    .lineLimit(1)
+                                    .fixedSize()
+                            }
                         }
                     }
                 }
@@ -1743,74 +1744,74 @@ struct PhoneWidgetSettingsSection: View {
                     .frame(maxHeight: .infinity)
                 } else {
                     ForEach(Array(orderedPreviewEntries.prefix(3)), id: \.id) { entry in
-                        HStack(spacing: 5) {
+                        SurfaceTitlePriorityRow(spacing: 5) {
                             VStack(alignment: .leading, spacing: 1) {
-                                HStack(spacing: 5) {
-                                    Text(entry.title).font(.headline.weight(.semibold)).lineLimit(1)
-                                        .surfaceTitleClipped()
-                                        .foregroundStyle(previewOverdueColor(entry) ?? previewRowTextColor)
-                                    if let timeText = previewTimeText(entry) {
-                                        Text(timeText)
-                                            .font(.subheadline.weight(.semibold))
-                                            .foregroundStyle(previewOverdueColor(entry) ?? previewRowTextColor.opacity(0.85))
-                                            .lineLimit(1)
-                                            .fixedSize()
-                                    }
-                                }
+                                Text(entry.title).font(.headline.weight(.semibold)).lineLimit(1)
+                                    .surfaceTitleClipped()
+                                    .foregroundStyle(previewOverdueColor(entry) ?? previewRowTextColor)
                                 if !entry.memo.isEmpty {
                                     Text(entry.memo).font(.caption)
                                         .foregroundStyle(previewSecondaryTextColor(showRowBackground ? theme.palette(darkAppearance: false).secondary : previewRowTextColor.opacity(0.85)))
                                         .lineLimit(1)
                                 }
                             }
-                            Spacer(minLength: 4)
-                            // Match the widget's default icons
-                            // and order, judged by the shared
-                            // rule: 再生・済み always, 一時停止
-                            // hidden and no additional action
-                            // until the long-press settings say
-                            // otherwise. Icon size follows the
-                            // font size, as 自動 does; the
-                            // character behind does not scale.
-                            let buttons = phoneWidgetRowButtons(
-                                entry: entry,
-                                started: entry.startedAt != nil,
-                                displayOnly:
-                                    homeActionMode == "displayOnly",
-                                showsPause: false,
-                                additional: .none)
-                            ForEach(
-                                Array(buttons.slots.enumerated()),
-                                id: \.offset) { _, slot in
-                                switch slot {
-                                case .action(let action):
-                                    Image(
-                                        systemName: action.symbolName)
-                                        .font(.system(
-                                            size: (action == .start
-                                                   || action == .pause
-                                                   ? 20 : 18)
-                                                * previewIconScale,
-                                            weight: .bold))
-                                        .foregroundStyle(.white)
-                                        .frame(
-                                            width: 34
-                                                * previewIconScale,
-                                            height: 34
-                                                * previewIconScale)
-                                        .background(
-                                            Color(hex: theme.accentHex),
-                                            in: Circle())
-                                        .accessibilityLabel(
-                                            "\(entry.title)を\(action.accessibilityVerb)")
-                                case .startedLabel:
-                                    Text("開始中")
-                                        .font(.caption.weight(.bold))
-                                        .foregroundStyle(
-                                            resolvedPreviewTextColor(
-                                                .teal))
+                        } trailing: {
+                            HStack(spacing: 5) {
+                                if let timeText = previewTimeText(entry) {
+                                    Text(timeText)
+                                        .font(.subheadline.weight(.semibold))
+                                        .foregroundStyle(previewOverdueColor(entry) ?? previewRowTextColor.opacity(0.85))
                                         .lineLimit(1)
                                         .fixedSize()
+                                }
+                                // Match the widget's default icons
+                                // and order, judged by the shared
+                                // rule: 再生・済み always, 一時停止
+                                // hidden and no additional action
+                                // until the long-press settings say
+                                // otherwise. Icon size follows the
+                                // font size, as 自動 does; the
+                                // character behind does not scale.
+                                let buttons = phoneWidgetRowButtons(
+                                    entry: entry,
+                                    started: entry.startedAt != nil,
+                                    displayOnly:
+                                        homeActionMode == "displayOnly",
+                                    showsPause: false,
+                                    additional: .none)
+                                ForEach(
+                                    Array(buttons.slots.enumerated()),
+                                    id: \.offset) { _, slot in
+                                    switch slot {
+                                    case .action(let action):
+                                        Image(
+                                            systemName: action.symbolName)
+                                            .font(.system(
+                                                size: (action == .start
+                                                       || action == .pause
+                                                       ? 20 : 18)
+                                                    * previewIconScale,
+                                                weight: .bold))
+                                            .foregroundStyle(.white)
+                                            .frame(
+                                                width: 34
+                                                    * previewIconScale,
+                                                height: 34
+                                                    * previewIconScale)
+                                            .background(
+                                                Color(hex: theme.accentHex),
+                                                in: Circle())
+                                            .accessibilityLabel(
+                                                "\(entry.title)を\(action.accessibilityVerb)")
+                                    case .startedLabel:
+                                        Text("開始中")
+                                            .font(.caption.weight(.bold))
+                                            .foregroundStyle(
+                                                resolvedPreviewTextColor(
+                                                    .teal))
+                                            .lineLimit(1)
+                                            .fixedSize()
+                                    }
                                 }
                             }
                         }

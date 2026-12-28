@@ -13759,6 +13759,7 @@ extension URL: @retroactive Identifiable { public var id: String { absoluteStrin
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("7.65", ["長いタイトルの表示、Dynamic Islandの0件表示、ポモドーロのプリセット名と環境音を見直しました。"]),
         ("7.64", ["ポモドーロのプリセットと環境音、ウィジェットの操作とアイコン、日付なしタスク、大きい文字表示、タイトルの省略表示を見直しました。"]),
         ("7.63", ["通信中表示と進捗バーの幅と位置を直しました。"]),
         ("7.62", ["通信中表示と進捗バーの位置を直しました。"]),
@@ -18692,6 +18693,8 @@ struct BrowserView: View {
                         }
                         .disabled(session.openedIDs.count < 2 || sequenceRemaining > 0)
                         .accessibilityLabel("前のサイト")
+                        .fixedSize()
+                        .layoutPriority(1)
                         Button {
                             showingSiteTitle = true
                         } label: {
@@ -18724,6 +18727,8 @@ struct BrowserView: View {
                         }
                         .disabled(session.openedIDs.count < 2 || sequenceRemaining > 0)
                         .accessibilityLabel("次のサイト")
+                        .fixedSize()
+                        .layoutPriority(1)
                     }
                 }
                 ToolbarItemGroup(placement: .topBarTrailing) {

@@ -621,7 +621,8 @@ struct PomodoroLiveActivityLockContent: View {
             .liveActivityPhotoBackground(state.photo)
         } else {
             VStack(spacing: 10) {
-                HStack(spacing: 12) {
+                SurfaceTitlePriorityRow(spacing: 12) {
+                  HStack(spacing: 12) {
                     if characterSize > 0 {
                         PomodoroLiveActivityCharacter(
                             state: state, isStale: isStale,
@@ -645,9 +646,12 @@ struct PomodoroLiveActivityLockContent: View {
                                 .opacity(0.88)
                         }
                     }
-                    Spacer(minLength: 8)
+                  }
+                } trailing: {
                     PomodoroLiveActivityTimer(state: state, isStale: isStale)
                         .font(.system(size: 42, weight: .bold, design: .rounded).monospacedDigit())
+                        .lineLimit(1)
+                        .fixedSize()
                 }
                 if let endsAt = state.endsAt,
                    state.phase.isRunningPhase,
@@ -1008,7 +1012,8 @@ struct StartedEntryLiveActivityLockContent: View {
 
     var body: some View {
         VStack(spacing: 10) {
-            HStack(alignment: .top, spacing: 12) {
+            SurfaceTitlePriorityRow(spacing: 12, alignment: .top) {
+              HStack(alignment: .top, spacing: 12) {
                 if characterSize > 0 {
                     StartedEntryLiveActivityCharacter(
                         state: state, kind: effectiveKind,
@@ -1047,7 +1052,8 @@ struct StartedEntryLiveActivityLockContent: View {
                             .truncationMode(.tail)
                     }
                 }
-                Spacer(minLength: 4)
+              }
+            } trailing: {
                 if showsTimerColumn {
                     VStack(alignment: .trailing, spacing: 2) {
                         if showsTimer {
@@ -1670,14 +1676,14 @@ struct RemainingLiveActivityTaskRows: View {
             VStack(spacing: rowSpacing) {
                 ForEach(Array(shownTasks.enumerated()),
                         id: \.element.id) { index, task in
-                    HStack(spacing: 6) {
+                    SurfaceTitlePriorityRow(spacing: 6) {
                         // No 超過 badge: it took the width the
                         // name needs. An overdue row takes the
                         // chosen 超過の色 on its text instead, on
                         // the Lock Screen and in the expanded
-                        // island alike. The time is fixed at the
-                        // right; the name truncates before it, and
-                        // tag/estimate/memo give up width first.
+                        // island alike. The title runs behind
+                        // the right-aligned captions, time and
+                        // buttons, which stay in front.
                         Text(displayTitle(task: task, index: index))
                             .font(.system(size: titleFontSize)
                                 .weight(.semibold))
@@ -1686,15 +1692,15 @@ struct RemainingLiveActivityTaskRows: View {
                                     ?? skipForeground)
                             .lineLimit(1)
                             .surfaceTitleClipped()
-                            .layoutPriority(2)
                             .accessibilityLabel(
                                 task.isOverdue()
                                     ? "\(displayTitle(task: task, index: index))、超過しています"
                                     : displayTitle(task: task, index: index))
+                    } trailing: {
+                        HStack(spacing: 6) {
                         captionText(tagText(task: task), task: task)
                         captionText(estimateText(task: task), task: task)
                         captionText(memoText(task: task), task: task)
-                        Spacer(minLength: 4)
                         if state.displayContent.contains(.time),
                            let startText = startTimeText(task: task) {
                             Text(startText)
@@ -1731,6 +1737,7 @@ struct RemainingLiveActivityTaskRows: View {
                             }
                             actionButton(task: task, index: index, action: "done")
                             actionButton(task: task, index: index, action: "skip")
+                        }
                         }
                     }
                     .frame(height: baseRowHeight * scale)
@@ -1963,17 +1970,21 @@ struct RemainingLiveActivityLockContent: View {
                 }
                 .frame(height: bottomBarHeight)
             } else {
-                HStack(spacing: 10) {
-                    character(size: lockCharacterSize(standard: 42))
-                    Text(state.headerText)
-                        .surfaceTitleClipped()
-                        .font(.system(size: lockHeaderFontSize)
-                            .weight(.semibold))
-                        .lineLimit(1)
-                    Spacer(minLength: 4)
+                SurfaceTitlePriorityRow(spacing: 10) {
+                    HStack(spacing: 10) {
+                        character(size: lockCharacterSize(standard: 42))
+                        Text(state.headerText)
+                            .surfaceTitleClipped()
+                            .font(.system(size: lockHeaderFontSize)
+                                .weight(.semibold))
+                            .lineLimit(1)
+                    }
+                } trailing: {
                     if state.appLockDisplay != .hide {
                         Text("\(state.headlineCount)")
                             .font(.system(size: 34, weight: .bold, design: .rounded).monospacedDigit())
+                            .lineLimit(1)
+                            .fixedSize()
                     }
                 }
                 HStack(spacing: 8) {

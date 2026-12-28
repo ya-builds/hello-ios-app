@@ -709,19 +709,21 @@ actor RemainingLiveActivityManager {
                 deadlineAt: $0.deadlineAt
             )
         }
-        let normalizedTitles = normalizedTasks.isEmpty
-            ? Array(
-                (nextTitles.isEmpty ? [nextTitle] : nextTitles)
-                    .filter { !$0.isEmpty }
-                    .prefix(min(max(settings.remainingLockRowCount, 1), 5))
-            ).map { String($0.prefix(160)) }
-            : normalizedTasks.map(\.title)
+        // The shown rows are the single source for the title
+        // fields. When nothing is shown, do not resurrect a
+        // caller-supplied title/tag/next task: `displayTasks`
+        // falls back to `nextTitle` for older activities, so
+        // a stale title here would make the list look
+        // non-empty and the 0件のとき Dynamic Island settings
+        // would never apply.
+        let normalizedTitles = normalizedTasks.map(\.title)
         let content = RemainingLiveActivityAttributes.ContentState(
             remainingCount: max(0, remainingCount),
-            nextTitle: normalizedTitles.first ?? String(nextTitle.prefix(160)),
+            nextTitle: normalizedTitles.first ?? "",
             nextTitles: normalizedTitles,
             nextTasks: normalizedTasks,
-            nextTag: String(nextTag.prefix(60)),
+            nextTag: normalizedTasks.isEmpty
+                ? "" : String(nextTag.prefix(60)),
             characterID: context.characterID,
             showsCharacter: context.showsCharacter,
             themeSymbol: context.themeSymbol,
@@ -755,8 +757,10 @@ actor RemainingLiveActivityManager {
             fixedText: settings.remainingFixedText,
             rightDisplayRaw: settings.remainingRightDisplay.rawValue,
             rightFixedText: settings.remainingRightFixedText,
-            nextTaskTitle: nextTask.map { String($0.title.prefix(160)) },
-            nextTaskStartAt: nextTask?.scheduledStartAt,
+            nextTaskTitle: normalizedTasks.isEmpty
+                ? nil : nextTask.map { String($0.title.prefix(160)) },
+            nextTaskStartAt: normalizedTasks.isEmpty
+                ? nil : nextTask?.scheduledStartAt,
             formatDoneCount: formatDoneCount
                 ?? PhoneWidgetStore.todayFormatCounts()?.done,
             formatTargetCount: formatTargetCount
