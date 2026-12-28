@@ -20,7 +20,7 @@
       "version": "7.76",
       "buildVersion": "276",
       "versionDate": "2026-12-28T11:38:23Z",
-      "versionDescription": "毎日ちょっとずつ 7.76",
+      "versionDescription": "0件のときの固定テキストの既定値を「完了」にしました。\nロック画面の0件表示で、トマト・キャラクター・文言を同じ行に表示するようにしました。",
       "downloadURL": "https://github.com/ya-builds/hello-ios-app/releases/download/v7.76/HelloApp.ipa",
       "size": 13662334,
       "versions": [
@@ -28,7 +28,7 @@
           "version": "7.76",
           "buildVersion": "276",
           "date": "2026-12-28T11:38:23Z",
-          "localizedDescription": "毎日ちょっとずつ 7.76",
+          "localizedDescription": "0件のときの固定テキストの既定値を「完了」にしました。\nロック画面の0件表示で、トマト・キャラクター・文言を同じ行に表示するようにしました。",
           "downloadURL": "https://github.com/ya-builds/hello-ios-app/releases/download/v7.76/HelloApp.ipa",
           "size": 13662334,
           "sha256": "b9f0bd9660c40d3629bfb3fb32285f31a662e004b027db8e17c32d478373b440",
