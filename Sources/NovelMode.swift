@@ -237,6 +237,27 @@ struct NovelDomainSettings: Codable, Equatable {
     /// /book/<id>/<page>, so the wording and the
     /// domain-carrying pattern together (AND) pick
     /// them out.
+    /// アルファポリス initial value: the pager links
+    /// read 前の話 / 次の話 and point at
+    /// /novel/<author>/<work>/episode/<id>.
+    static func alphapolisInitial() -> NovelDomainSettings {
+        var settings = NovelDomainSettings()
+        settings.previousWording = [
+            NovelWording(text: "前の話"),
+        ]
+        settings.nextWording = [
+            NovelWording(text: "次の話"),
+        ]
+        settings.contentsPreviousWording =
+            settings.previousWording
+        settings.contentsNextWording =
+            settings.nextWording
+        settings.episodeRegexPatterns = [
+            #"^https://www\.alphapolis\.co\.jp/novel/[0-9]+/[0-9]+/episode/[0-9]+/?$"#,
+        ]
+        return settings
+    }
+
     static func berrysCafeInitial() -> NovelDomainSettings {
         var settings = NovelDomainSettings()
         settings.previousWording = [
@@ -401,6 +422,8 @@ struct NovelSettings: Codable, Equatable {
         ("ncode.syosetu.com", NovelDomainSettings.initial()),
         ("berrys-cafe.jp",
          NovelDomainSettings.berrysCafeInitial()),
+        ("alphapolis.co.jp",
+         NovelDomainSettings.alphapolisInitial()),
     ]
 
     init() {

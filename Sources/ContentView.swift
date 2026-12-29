@@ -14309,6 +14309,9 @@ extension URL: @retroactive Identifiable { public var id: String { absoluteStrin
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("7.93", [
+            "アルファポリスを小説の初期ドメインに追加しました。",
+        ]),
         ("7.92", [
             "小説ページ正規表現に、ドメインを含むURL全体も書けるようにしました。",
             "ベリーズカフェを小説の初期ドメインに追加しました。",
