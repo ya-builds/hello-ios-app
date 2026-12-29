@@ -247,11 +247,19 @@ struct BackgroundDiagnosticRun {
             elapsed: elapsed, reason: reason, counts: counts)
     }
 
-    func finish(counts: String? = nil) {
+    func finish(counts: String? = nil, deadline: Date? = nil) {
         guard isEnabled else { return }
+        // A run that was suspended past its whole-update
+        // deadline and only resumed when the app came to
+        // the foreground did not succeed in the background,
+        // even though its remaining code ran to the end.
+        let timedOut = deadline.map { Date() >= $0 } ?? false
         BackgroundDiagnostic.record(
-            entrance: entrance, stage: "終了", result: "成功",
-            elapsed: elapsed, counts: counts)
+            entrance: entrance, stage: "終了",
+            result: timedOut ? "時間切れ" : "成功",
+            elapsed: elapsed,
+            reason: timedOut ? "全体期限超過" : nil,
+            counts: counts)
     }
 
     func skip(stage: String, reason: String, counts: String? = nil) {

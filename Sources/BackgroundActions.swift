@@ -225,7 +225,8 @@ enum BackgroundSiteChecker {
                         diagnostic: diagnostic)
                 }
             diagnostic.finish(
-                counts: "対象=0 Wi-Fi見送り=\(wifiSkippedCount)")
+                counts: "対象=0 Wi-Fi見送り=\(wifiSkippedCount)",
+                deadline: deadline)
             return
         }
         var index = 0
@@ -260,9 +261,13 @@ enum BackgroundSiteChecker {
         }
         diagnostic.stage(
             "サイト確認",
-            result: checkFailedCount > 0 ? "失敗" : "成功",
-            reason: checkFailedCount > 0
-                ? "通信失敗または時間切れ" : nil,
+            result: index < targets.count
+                ? "時間切れ"
+                : (checkFailedCount > 0 ? "失敗" : "成功"),
+            reason: index < targets.count
+                ? "全体期限超過"
+                : (checkFailedCount > 0
+                    ? "通信失敗または時間切れ" : nil),
             counts: "対象=\(targets.count) 開始=\(index)"
                 + " 成功=\(checkedCount) 失敗=\(checkFailedCount)"
                 + " 未開始=\(targets.count - index)")
@@ -312,7 +317,8 @@ enum BackgroundSiteChecker {
         diagnostic.finish(
             counts: "対象=\(targets.count) 成功=\(checkedCount)"
                 + " 失敗=\(checkFailedCount)"
-                + " 先取り対象=\(prefetchItems.count)")
+                + " 先取り対象=\(prefetchItems.count)",
+            deadline: deadline)
         NotificationCenter.default.post(
             name: Notification.Name("pocketLink.notificationsChanged"),
             object: nil
@@ -325,13 +331,13 @@ enum BackgroundSiteChecker {
         guard SiteCheckMarkStore.claim(item.id) else { return nil }
         defer { SiteCheckMarkStore.release(item.id) }
         guard let url = item.url else { return nil }
-        let remaining = deadline.timeIntervalSinceNow
-        guard remaining > 1 else { return nil }
-        let cap = min(perSiteTimeout, remaining)
+        guard let cap = UpdateDeadline.timeout(
+            configured: perSiteTimeout,
+            deadline: deadline), cap > 1 else { return nil }
 
         let outcome: Bool? = await withTaskGroup(of: Bool?.self) { group in
             group.addTask {
-                await performCheck(item: item, url: url)
+                await performCheck(item: item, url: url, deadline: deadline)
             }
             group.addTask {
                 try? await Task.sleep(for: .seconds(cap))
@@ -353,7 +359,9 @@ enum BackgroundSiteChecker {
     /// a network failure. Only check-result fields are written, and
     /// the latest stored items are re-read right before saving so
     /// foreground state (opened / read progress) is never clobbered.
-    private static func performCheck(item: LinkItem, url: URL) async -> Bool? {
+    private static func performCheck(
+        item: LinkItem, url: URL, deadline: Date
+    ) async -> Bool? {
         let isNovel = await MainActor.run { NovelStore.shared.isNovel(item) }
         // Saved pages are not checked again, the same
         // rule as the screen check: the last-page rule
@@ -379,7 +387,7 @@ enum BackgroundSiteChecker {
             clearFailure(item.id)
             if isNovel {
                 await NovelStore.shared.checkNextEpisode(
-                    item, mode: .batch)
+                    item, mode: .batch, deadline: deadline)
             }
             return true
         }
@@ -390,7 +398,7 @@ enum BackgroundSiteChecker {
             }
             gateToken = await NovelDomainGate.acquire(
                 host: host, settings: settings, priority: .update,
-                mode: .batch)
+                mode: .batch, deadline: deadline)
             guard gateToken != nil else { return nil }
         }
         defer {
@@ -398,7 +406,10 @@ enum BackgroundSiteChecker {
                 NovelDomainGate.release(host: host, token: gateToken)
             }
         }
-        var request = URLRequest(url: url, timeoutInterval: perSiteTimeout)
+        guard let headTimeout = UpdateDeadline.timeout(
+            configured: perSiteTimeout,
+            deadline: deadline) else { return nil }
+        var request = URLRequest(url: url, timeoutInterval: headTimeout)
         request.httpMethod = "HEAD"
         request.cachePolicy = .reloadIgnoringLocalCacheData
         var statusCode: Int?
@@ -406,7 +417,10 @@ enum BackgroundSiteChecker {
            let http = response as? HTTPURLResponse {
             statusCode = http.statusCode
             if http.statusCode == 405 || http.statusCode == 501 {
-                var getRequest = URLRequest(url: url, timeoutInterval: perSiteTimeout)
+                guard let getTimeout = UpdateDeadline.timeout(
+                    configured: perSiteTimeout,
+                    deadline: deadline) else { return nil }
+                var getRequest = URLRequest(url: url, timeoutInterval: getTimeout)
                 getRequest.httpMethod = "GET"
                 getRequest.cachePolicy = .reloadIgnoringLocalCacheData
                 if let (_, getResponse) = try? await BrowserCookieSession.data(for: getRequest),
@@ -422,7 +436,10 @@ enum BackgroundSiteChecker {
         clearFailure(item.id)
         // Novel next-episode state is part of the check result.
         if isNovel {
-            await NovelStore.shared.checkNextEpisode(item, mode: .batch)
+            await NovelStore.shared.checkNextEpisode(
+                item, mode: .batch, deadline: deadline,
+                heldGateHost: url.host,
+                heldGateToken: gateToken)
         }
         return true
     }
@@ -3085,7 +3102,15 @@ enum CombinedBackupBuilder {
                 holidayCalendarName:
                     HolidayCalendarSettings.destinationID.isEmpty
                     ? nil
-                    : HolidayCalendarSettings.destinationName
+                    : HolidayCalendarSettings.destinationName,
+                // 過ごし方ごとの通知開始時刻 in its stored
+                // form; empty (every kind 「いつも通り」) is
+                // written as absent, which restores the same.
+                dayKindNotificationStarts: {
+                    let raw = AppSettings.string(
+                        .dayKindNotificationStarts)
+                    return raw.isEmpty ? nil : raw
+                }()
             ),
             tasks: taskBackup,
             notifications: NotificationBackup(

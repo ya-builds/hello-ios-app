@@ -543,3 +543,159 @@ enum DayTypeCalendar {
         return Int(base) - (year - 1980) / 4
     }
 }
+
+/// 過ごし方ごとの通知開始時刻: one optional start time per
+/// 過ごし方 (DayKind). A kind with no entry is 「いつも通り」
+/// (unfinished-item notifications start as their rules say);
+/// a kind with an entry holds those notifications back until
+/// that time on days of that kind. Only the unfinished-item
+/// notifications are held: 時報, reminders, the signing-expiry
+/// notice and the Pomodoro phase-end notice never read this.
+///
+/// The stored form is a JSON object from the kind's raw value
+/// to minutes after midnight, defined once in AppSettings
+/// (.dayKindNotificationStarts). Keeping it keyed by kind —
+/// instead of one setting per kind — means a future
+/// user-added 過ごし方 carries the same row without a new
+/// setting. Nothing is registered automatically: an install
+/// that never opens the row keeps the empty value, which is
+/// 「いつも通り」 for every kind.
+enum DayKindNotificationStartStore {
+    /// Every kind that has a start time set. Kinds missing
+    /// from the result are 「いつも通り」. Unknown kinds and
+    /// out-of-range minutes in the stored value are dropped,
+    /// so a broken value can only ever mean 「いつも通り」,
+    /// never a wrong hold.
+    static func load() -> [DayKind: Int] {
+        parse(AppSettings.string(.dayKindNotificationStarts))
+            ?? [:]
+    }
+
+    /// Parses the stored form. Nil means the value is not a
+    /// readable map at all (the restore preview reports it
+    /// as unreadable); an empty string is the initial value
+    /// and parses to no entries.
+    static func parse(_ raw: String) -> [DayKind: Int]? {
+        if raw.isEmpty { return [:] }
+        guard let data = raw.data(using: .utf8),
+              let decoded = try? JSONDecoder().decode(
+                [String: Int].self, from: data) else {
+            return nil
+        }
+        var result: [DayKind: Int] = [:]
+        for (key, minutes) in decoded {
+            guard (0...1439).contains(minutes) else {
+                return nil
+            }
+            // A kind this version does not know (a backup
+            // from a version with user-added 過ごし方) is
+            // left out of the judgement here; restore keeps
+            // the stored value as written, so the entry is
+            // not lost.
+            if let kind = DayKind(rawValue: key) {
+                result[kind] = minutes
+            }
+        }
+        return result
+    }
+
+    /// Sets one kind's start time; nil returns that kind to
+    /// 「いつも通り」. Other entries — including kinds this
+    /// version does not know — keep their values.
+    static func set(minutes: Int?, for kind: DayKind) {
+        let current = AppSettings.string(
+            .dayKindNotificationStarts)
+        var byKey: [String: Int] = [:]
+        if let data = current.data(using: .utf8),
+           let decoded = try? JSONDecoder().decode(
+            [String: Int].self, from: data) {
+            byKey = decoded.filter {
+                (0...1439).contains($0.value)
+            }
+        }
+        if let minutes, (0...1439).contains(minutes) {
+            byKey[kind.rawValue] = minutes
+        } else {
+            byKey[kind.rawValue] = nil
+        }
+        let raw: String
+        if byKey.isEmpty {
+            raw = ""
+        } else {
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.sortedKeys]
+            raw = (try? encoder.encode(byKey))
+                .flatMap { String(data: $0, encoding: .utf8) }
+                ?? ""
+        }
+        AppSettings.set(.string(raw),
+                        for: .dayKindNotificationStarts)
+    }
+
+    /// Every kind back to 「いつも通り」 (設定の初期化 and a
+    /// restore whose file does not carry the setting).
+    static func reset() {
+        AppSettings.set(
+            .string(AppSettings.resetString(
+                .dayKindNotificationStarts)),
+            for: .dayKindNotificationStarts)
+    }
+
+    /// Applies a restored stored value as written; a missing
+    /// or unreadable value means 「いつも通り」 for every kind,
+    /// which is how a backup from before this setting
+    /// restores.
+    static func restore(raw: String?) {
+        guard let raw, parse(raw) != nil else {
+            reset()
+            return
+        }
+        AppSettings.set(.string(raw),
+                        for: .dayKindNotificationStarts)
+    }
+
+    /// The moment before which unfinished-item notifications
+    /// for `logicalDay` must not ring, or nil when that day
+    /// is 「いつも通り」. The kind is judged on the logical
+    /// day, so before 日替わり時刻 the previous day's kind
+    /// still applies — the same judgement 時報 makes. A start
+    /// time earlier than 日替わり時刻 is already past when
+    /// the logical day begins, so it holds nothing back:
+    /// that is 「いつも通り」 in effect, not a hold until the
+    /// small hours at the logical day's end.
+    static func floorDate(
+        logicalDay: Date,
+        overrides: [DayPeriodOverride],
+        boundary: DayBoundary,
+        starts: [DayKind: Int]
+    ) -> Date? {
+        let kind = DayTypeCalendar.kind(
+            for: logicalDay, overrides: overrides)
+        guard let minutes = starts[kind],
+              minutes >= boundary.minutes else {
+            return nil
+        }
+        let calendar = Calendar.current
+        let start = calendar.startOfDay(for: logicalDay)
+        return calendar.date(
+            byAdding: .minute, value: minutes, to: start)
+    }
+
+    /// A chain's effective start: its own start, held back
+    /// to the day's floor when the floor is later. The two
+    /// times are never added together; the later one wins.
+    static func delayedStart(
+        _ start: Date,
+        logicalDay: Date,
+        overrides: [DayPeriodOverride],
+        boundary: DayBoundary,
+        starts: [DayKind: Int]
+    ) -> Date {
+        guard let floor = floorDate(
+            logicalDay: logicalDay, overrides: overrides,
+            boundary: boundary, starts: starts) else {
+            return start
+        }
+        return max(start, floor)
+    }
+}

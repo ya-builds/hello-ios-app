@@ -9,6 +9,23 @@ enum UpdateMode: String, Codable {
     case batch
 }
 
+/// The one place that combines a per-process timeout with
+/// the whole update's deadline. The deadline always wins:
+/// a process that starts near the end of a background run
+/// gets only the time left, and no new load starts once
+/// the deadline has passed.
+enum UpdateDeadline {
+    static func timeout(
+        configured: TimeInterval, deadline: Date?
+    ) -> TimeInterval? {
+        guard configured > 0 else { return nil }
+        guard let deadline else { return configured }
+        let remaining = deadline.timeIntervalSinceNow
+        guard remaining > 0 else { return nil }
+        return min(configured, remaining)
+    }
+}
+
 /// Timeout / parallelism parameters for one update mode, in
 /// seconds (parallel is a count). Every value is user-editable
 /// in 設定→動作→基本動作→タイムアウト.

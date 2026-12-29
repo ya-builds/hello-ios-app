@@ -39,6 +39,9 @@ struct DayPeriodManagementView: View {
     var onChange: ([DayPeriodOverride], [DayPeriodOverride])
         -> DayPeriodTaskReflectionPlan? = { _, _ in nil }
     var onReflectTasks: (DayPeriodTaskReflectionPlan) -> Void = { _ in }
+    /// Called after a 通知開始時刻 row is saved, so the
+    /// caller can rebuild the notification reservations.
+    var onNotificationStartChange: () -> Void = {}
 
     @State private var editingID: UUID?
     @State private var kind: DayKind = .rest
@@ -62,6 +65,11 @@ struct DayPeriodManagementView: View {
     @State private var eventTitleDraft =
         HolidayCalendarSettings.eventTitle
     @FocusState private var eventTitleFocused: Bool
+    /// 過ごし方ごとの通知開始時刻 as shown on this screen; a
+    /// kind with no entry reads 「いつも通り」.
+    @State private var notificationStarts:
+        [DayKind: Int] = DayKindNotificationStartStore.load()
+    @State private var editingStartKind: DayKind?
 
     init(periods: Binding<[DayPeriodOverride]>,
          themeColor: Color = .teal,
@@ -69,11 +77,13 @@ struct DayPeriodManagementView: View {
                               [DayPeriodOverride])
             -> DayPeriodTaskReflectionPlan? = { _, _ in nil },
          onReflectTasks: @escaping (DayPeriodTaskReflectionPlan)
-            -> Void = { _ in }) {
+            -> Void = { _ in },
+         onNotificationStartChange: @escaping () -> Void = {}) {
         _periods = periods
         self.themeColor = themeColor
         self.onChange = onChange
         self.onReflectTasks = onReflectTasks
+        self.onNotificationStartChange = onNotificationStartChange
         let calendar = Calendar.current
         let today = DayBoundary.logicalDate(for: Date())
         _startDay = State(initialValue: today)
@@ -224,6 +234,50 @@ struct DayPeriodManagementView: View {
         }
     }
 
+    /// 過ごし方ごとの通知開始時刻: one row per 過ごし方, so a
+    /// future user-added 過ごし方 carries the same row. The
+    /// value is 「いつも通り」 or a time; tapping a row opens
+    /// the editor. This setting lives only here, never also
+    /// on the notification settings screen.
+    @ViewBuilder
+    private var notificationStartSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            ForEach(DayKind.allCases) { kind in
+                Button {
+                    editingStartKind = kind
+                } label: {
+                    HStack(spacing: 8) {
+                        Text("\(kind.label)の通知開始時刻")
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
+                        Spacer(minLength: 8)
+                        Text(notificationStarts[kind].map {
+                            String(format: "%d:%02d",
+                                   $0 / 60, $0 % 60)
+                        } ?? "いつも通り")
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                        Image(systemName: "chevron.right")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(
+                    "\(kind.label)の通知開始時刻、\(notificationStarts[kind].map { String(format: "%d時%02d分", $0 / 60, $0 % 60) } ?? "いつも通り")。タップで選ぶ")
+            }
+
+            Text("未完了通知だけをその時刻まで止めます。時報とリマインダーは今まで通りです。")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(12)
+        .background(Color.secondary.opacity(0.08),
+                    in: RoundedRectangle(cornerRadius: 10))
+    }
+
     @ViewBuilder
     private var holidayCalendarSection: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -329,6 +383,8 @@ struct DayPeriodManagementView: View {
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                         .frame(maxWidth: .infinity, alignment: .leading)
+
+                    notificationStartSection
 
                     holidayCalendarSection
 
@@ -499,9 +555,23 @@ struct DayPeriodManagementView: View {
             }
             .onDisappear { commitEventTitle() }
             .onAppear {
+                notificationStarts =
+                    DayKindNotificationStartStore.load()
                 eventTitleDraft = HolidayCalendarSettings.eventTitle
                 destinationStatus = HolidayCalendarService.shared
                     .destinationStatus()
+            }
+            .sheet(item: $editingStartKind) { kind in
+                DayKindNotificationStartEditor(
+                    kind: kind,
+                    minutes: notificationStarts[kind]
+                ) { minutes in
+                    DayKindNotificationStartStore.set(
+                        minutes: minutes, for: kind)
+                    notificationStarts =
+                        DayKindNotificationStartStore.load()
+                    onNotificationStartChange()
+                }
             }
             .sheet(isPresented: $showingCalendarPicker) {
                 HolidayCalendarPickerView(
@@ -676,5 +746,77 @@ struct SwipeToDeleteRow<Content: View>: View {
                     }
                 }
         )
+    }
+}
+
+/// Editor for one 過ごし方's 通知開始時刻: 「いつも通り」 or a
+/// time, picked with the same hour-and-minute picker the
+/// other time settings use. Nothing is saved until 保存;
+/// when no time is stored yet the picker starts at the
+/// current time, which is only the picker's starting point,
+/// not a chosen value.
+struct DayKindNotificationStartEditor: View {
+    @Environment(\.dismiss) private var dismiss
+
+    var kind: DayKind
+    var onSave: (Int?) -> Void
+
+    @State private var specifiesTime: Bool
+    @State private var time: Date
+
+    init(kind: DayKind, minutes: Int?,
+         onSave: @escaping (Int?) -> Void) {
+        self.kind = kind
+        self.onSave = onSave
+        _specifiesTime = State(initialValue: minutes != nil)
+        let calendar = Calendar.current
+        _time = State(initialValue: minutes.flatMap {
+            calendar.date(
+                bySettingHour: $0 / 60, minute: $0 % 60,
+                second: 0, of: Date())
+        } ?? Date())
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    Picker("通知開始時刻",
+                           selection: $specifiesTime) {
+                        Text("いつも通り").tag(false)
+                        Text("時刻を指定").tag(true)
+                    }
+                    .pickerStyle(.segmented)
+                    if specifiesTime {
+                        DatePicker(
+                            "通知開始時刻", selection: $time,
+                            displayedComponents: .hourAndMinute)
+                    }
+                } footer: {
+                    Text("\(kind.label)の未完了通知だけを、指定した時刻まで止めます。時報とリマインダーは今まで通りです。日替わり時刻より前の時刻は「いつも通り」と同じです。")
+                }
+            }
+            .navigationTitle("\(kind.label)の通知開始時刻")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("キャンセル") { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("保存") {
+                        if specifiesTime {
+                            let parts = Calendar.current
+                                .dateComponents(
+                                    [.hour, .minute], from: time)
+                            onSave((parts.hour ?? 0) * 60
+                                   + (parts.minute ?? 0))
+                        } else {
+                            onSave(nil)
+                        }
+                        dismiss()
+                    }
+                }
+            }
+        }
     }
 }

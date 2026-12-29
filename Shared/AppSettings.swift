@@ -28,7 +28,7 @@ enum AppSettingID: String, CaseIterable {
     case siteSettingsSort, swipeSwapped, hideEmptyTags
     case dayBoundaryMinutes, dayPeriods
     case holidayCalendarEventTitle, holidayCalendarID
-    case holidayCalendarName
+    case holidayCalendarName, dayKindNotificationStarts
     // Permissions / share sheet / Face ID lock
     case linkTaskAddAllowed, linkTaskAddConfirmation
     case shortcutTaskAddAllowed, shortcutTaskAddConfirmation
@@ -467,7 +467,12 @@ enum AppSettings {
               label: "休暇の登録先カレンダー名",
               defaultsKey: "pocketLink.holidayCalendar.calendarName",
               defaultValue: .string(""), backup: .included,
-              note: "名前だけバックアップ。リストアで選び直す")
+              note: "名前だけバックアップ。リストアで選び直す"),
+        .init(id: .dayKindNotificationStarts,
+              label: "過ごし方ごとの通知開始時刻",
+              defaultsKey: "pocketLink.dayKindNotificationStarts",
+              defaultValue: .string(""), backup: .included,
+              note: "過ごし方（DayKindのrawValue）から真夜中からの分へのJSON。入っていない過ごし方は「いつも通り」。空は全部「いつも通り」。未完了通知だけをその時刻まで止める")
 
     ]
 

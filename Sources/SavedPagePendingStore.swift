@@ -922,6 +922,7 @@ enum SavedPagePendingProcessor {
         var succeededCount = 0
         var failedCount = 0
         var skippedCount = 0
+        var timedOut = false
         PageDiagnostic.record(
             "一括開始 種別=保存待ち 機会=\(opportunityLabel)"
                 + " 対象=\(entries.count)")
@@ -936,8 +937,12 @@ enum SavedPagePendingProcessor {
                     + " 見送り=\(skippedCount)")
             diagnostic?.stage(
                 "保存待ち",
-                result: failedCount > 0 ? "失敗" : "成功",
-                reason: failedCount > 0 ? "取得失敗" : nil,
+                result: timedOut
+                    ? "時間切れ"
+                    : (failedCount > 0 ? "失敗" : "成功"),
+                reason: timedOut
+                    ? "全体期限超過"
+                    : (failedCount > 0 ? "取得失敗" : nil),
                 counts: "対象=\(entries.count) 実行=\(attempted)"
                     + " 成功=\(succeededCount)"
                     + " 失敗=\(failedCount)"
@@ -950,13 +955,16 @@ enum SavedPagePendingProcessor {
         let globalTiming = CheckTiming(
             rawValue: AppSettings.string(
                 .checkTiming, defaults: .standard)) ?? .always
-        let timeout = TimeInterval(
+        let configuredTimeout = TimeInterval(
             TimeoutSettingsStore.parameters(for: mode)
                 .prefetchSeconds)
 
         for entry in entries {
             if Task.isCancelled { return }
-            if let deadline, Date() >= deadline { return }
+            if let deadline, Date() >= deadline {
+                timedOut = true
+                return
+            }
             guard !inFlightIDs.contains(entry.id),
                   let url = entry.url,
                   let site = data.items.first(
@@ -996,15 +1004,29 @@ enum SavedPagePendingProcessor {
                 skippedCount += 1
                 continue
             }
+            guard let timeout = UpdateDeadline.timeout(
+                configured: configuredTimeout,
+                deadline: deadline) else {
+                timedOut = true
+                return
+            }
             attempted += 1
             inFlightIDs.insert(entry.id)
             let succeeded = await fetch(
                 entry: entry, site: site, url: url,
-                timeout: timeout, mode: mode)
+                timeout: timeout, mode: mode,
+                deadline: deadline)
             inFlightIDs.remove(entry.id)
             if succeeded {
                 succeededCount += 1
                 SavedPagePendingStore.remove(id: entry.id)
+            } else if let deadline, Date() >= deadline {
+                // Cut off by the whole update's deadline,
+                // not by the site: leave the entry for the
+                // next run without counting a failure.
+                skippedCount += 1
+                timedOut = true
+                return
             } else {
                 failedCount += 1
                 SavedPagePendingStore.recordFailure(id: entry.id)
@@ -1059,7 +1081,8 @@ enum SavedPagePendingProcessor {
 
     private static func fetch(
         entry: SavedPagePendingEntry, site: LinkItem,
-        url: URL, timeout: TimeInterval, mode: UpdateMode
+        url: URL, timeout: TimeInterval, mode: UpdateMode,
+        deadline: Date?
     ) async -> Bool {
         // Novel pages take a domain slot like an update
         // check, so pending fetches share the domain's
@@ -1073,7 +1096,8 @@ enum SavedPagePendingProcessor {
                 .domainSettings(forHost: host)
             gateToken = await NovelDomainGate.acquire(
                 host: host, settings: settings,
-                priority: .update, mode: mode)
+                priority: .update, mode: mode,
+                deadline: deadline)
             guard gateToken != nil else { return false }
             gateHost = host
         }
@@ -1083,9 +1107,12 @@ enum SavedPagePendingProcessor {
                     host: gateHost, token: gateToken)
             }
         }
+        guard let remainingTimeout = UpdateDeadline.timeout(
+            configured: timeout,
+            deadline: deadline) else { return false }
         let outcome = await AutoPageFetcher.fetchAndSave(
             itemID: site.id, registeredURL: site.url,
-            url: url, timeout: timeout, origin: .pending,
+            url: url, timeout: remainingTimeout, origin: .pending,
             acceptResult: {
                 guard let gateHost else { return true }
                 return NovelDomainGate.isLeaseValid(

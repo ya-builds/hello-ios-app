@@ -694,6 +694,15 @@ struct RemainingNotificationContext {
     var tagOrder: [String] = []
     /// Minutes after midnight at which the logical day rolls over.
     var dayBoundaryMinutes: Int = 0
+    /// 過ごし方ごとの通知開始時刻: the start time each 過ごし方
+    /// holds unfinished-item notifications back to. A kind
+    /// with no entry is 「いつも通り」. Read from the stored
+    /// setting when the context is built, so the app entrance
+    /// and the background entrance judge the same way without
+    /// either passing it separately. 時報 and reminders never
+    /// read this.
+    var dayKindNotificationStarts: [DayKind: Int] =
+        DayKindNotificationStartStore.load()
 }
 
 /// Rebuilds every local notification within iOS's 64
@@ -1306,6 +1315,33 @@ final class RemainingNotificationStore: ObservableObject {
         candidateGroups += taskTimingCandidateGroups(context: context, now: now, limit: regularBudget, decisions: chainDecisions)
         candidateGroups += siteTimingCandidateGroups(context: context, now: now, limit: regularBudget)
         candidateGroups = mergeCompletionCandidates(groups: candidateGroups)
+        // 過ごし方ごとの通知開始時刻, final check: a chain
+        // that started on an earlier logical day and repeats
+        // past 日替わり時刻 (止めるまで／完了するまで, with no
+        // next chain to replace it) must not ring in the held
+        // morning either. The day a candidate rings in is
+        // judged by its logical day, so repeats before
+        // 日替わり時刻 still belong to the previous day and
+        // ring as before, and repeats resume from the floor.
+        // Chains that start on the held day itself are
+        // already delayed at generation; this only removes
+        // what generation could not see. A preserved
+        // 「あとで知らせる」 reservation is the user's own
+        // explicit choice and is not held here.
+        let boundary = DayBoundary(
+            minutes: context.dayBoundaryMinutes)
+        candidateGroups = candidateGroups.map { group in
+            group.filter { candidate in
+                guard let floor = notificationFloor(
+                    logicalDay: boundary.logicalDate(
+                        for: candidate.date),
+                    context: context,
+                    boundary: boundary) else {
+                    return true
+                }
+                return candidate.date >= floor
+            }
+        }.filter { !$0.isEmpty }
         let selected = allocate(groups: candidateGroups, budget: regularBudget, now: now)
 
         var scheduled = preservedSnoozes.count
@@ -1961,9 +1997,17 @@ final class RemainingNotificationStore: ObservableObject {
                       chainBoundary: Date,
                       remaining: Bool,
                       isCurrentLogicalDay: Bool = false,
+                      heldStart: Date? = nil,
                       allRemainingCreatedAfter: (Date) -> Bool) -> ChainInfo {
             let previous = states[key]
-            let effectiveStart = previous?.revivalStartAt ?? chainStart
+            // 過ごし方ごとの通知開始時刻: checkpoints are
+            // counted from the held start, so nothing before
+            // the floor counts as a passed checkpoint and no
+            // immediate notification is forced before it.
+            // The chain's identity stays its own start.
+            let heldStart = heldStart ?? chainStart
+            let effectiveStart = max(
+                previous?.revivalStartAt ?? heldStart, heldStart)
             let checkpoints = checkpointInfo(rule: rule, chainStart: effectiveStart, boundary: chainBoundary, now: now)
             var revivalEligible = false
             var started = false
@@ -2005,7 +2049,7 @@ final class RemainingNotificationStore: ObservableObject {
             let deliveredKey =
                 "\(rule.id.uuidString)|\(Int(chainStart.timeIntervalSince1970))"
             let forceImmediate = remaining
-                && isCurrentLogicalDay && chainStart <= now
+                && isCurrentLogicalDay && heldStart <= now
                 && now <= chainBoundary
                 && previous?.started != true
                 && previous?.revivalUsed != true
@@ -2115,6 +2159,18 @@ final class RemainingNotificationStore: ObservableObject {
                     ).filter { $0 > start }
                     if let nextStart = nextStarts.min() {
                         chainBoundary = min(chainBoundary, nextStart.addingTimeInterval(-1))
+                        // A next occurrence held by its day's
+                        // 通知開始時刻 also stops this chain at
+                        // the end of its own logical day, so it
+                        // does not repeat into the held morning.
+                        if let cap = heldMorningCap(
+                            nextChainStart: nextStart,
+                            nextLogicalDay: boundary.logicalDate(
+                                for: nextStart),
+                            context: context,
+                            boundary: boundary) {
+                            chainBoundary = min(chainBoundary, cap)
+                        }
                     }
                     if card.effective.autoExpires,
                        let deadline = card.effective.deadlineDate(
@@ -2130,6 +2186,9 @@ final class RemainingNotificationStore: ObservableObject {
                         chainBoundary: chainBoundary,
                         remaining: card.isPending,
                         isCurrentLogicalDay: effectiveDay == logicalToday,
+                        heldStart: delayedChainStart(
+                            start, logicalDay: effectiveDay,
+                            context: context, boundary: boundary),
                         allRemainingCreatedAfter: { createdAt > $0 }
                     ))
                 }
@@ -2162,8 +2221,15 @@ final class RemainingNotificationStore: ObservableObject {
             }
             guard !isStopped(rule, chainStart: current.start) else { continue }
             var chainBoundary = chainBoundaryDate(rule: rule, scheduledDay: current.logicalDay, boundary: boundary)
-            if let nextStart = chains.map(\.start).filter({ $0 > current.start }).min() {
-                chainBoundary = min(chainBoundary, nextStart.addingTimeInterval(-1))
+            if let next = chains.filter({ $0.start > current.start })
+                .min(by: { $0.start < $1.start }) {
+                chainBoundary = min(chainBoundary, next.start.addingTimeInterval(-1))
+                if let cap = heldMorningCap(
+                    nextChainStart: next.start,
+                    nextLogicalDay: next.logicalDay,
+                    context: context, boundary: boundary) {
+                    chainBoundary = min(chainBoundary, cap)
+                }
             }
             let remaining = hasRemaining(rule: rule, logicalDay: current.logicalDay, context: context, now: now)
             let scopedRemainingItems = scopedItems(rule: rule, logicalDay: current.logicalDay, context: context)
@@ -2182,6 +2248,9 @@ final class RemainingNotificationStore: ObservableObject {
                 chainBoundary: chainBoundary,
                 remaining: remaining,
                 isCurrentLogicalDay: current.logicalDay == logicalToday,
+                heldStart: delayedChainStart(
+                    current.start, logicalDay: current.logicalDay,
+                    context: context, boundary: boundary),
                 allRemainingCreatedAfter: { checkpoint in
                     let itemDates = scopedRemainingItems.map { $0.createdAt ?? .distantPast }
                     let taskDates = scopedRemainingTasks.map(\.definition.createdAt)
@@ -2292,8 +2361,27 @@ final class RemainingNotificationStore: ObservableObject {
                 // chain begins. An occurrence exactly at that time belongs
                 // to the new chain only.
                 chainBoundary = min(chainBoundary, nextStart.addingTimeInterval(-1))
+                // A next chain held by its day's 通知開始時刻
+                // also stops this chain at the end of its own
+                // logical day, so it does not repeat into the
+                // held morning.
+                if let cap = heldMorningCap(
+                    nextChainStart: nextStart,
+                    nextLogicalDay: chains[index + 1].logicalDay,
+                    context: context, boundary: boundary) {
+                    chainBoundary = min(chainBoundary, cap)
+                }
             }
             let decision = decisions[Self.chainStateKey(rule: rule, logicalDay: chain.logicalDay, chainStart: chain.start)]
+            // 過ごし方ごとの通知開始時刻: ringing starts at
+            // the later of the rule's start and the day's
+            // floor. A revival start recorded before the
+            // floor was set does not ring before it either;
+            // an immediate date before the floor is dropped
+            // in favour of the floor itself.
+            let heldStart = delayedChainStart(
+                chain.start, logicalDay: chain.logicalDay,
+                context: context, boundary: boundary)
             appendChainCandidates(
                 rule: rule,
                 chainStart: chain.start,
@@ -2301,8 +2389,12 @@ final class RemainingNotificationStore: ObservableObject {
                 now: now,
                 perChainLimit: limit,
                 initialCount: decision?.checksUsed,
-                immediateDate: decision?.immediateDate,
-                scheduleStart: decision?.scheduleStart,
+                immediateDate: decision?.immediateDate.flatMap {
+                    $0 >= heldStart ? $0 : nil
+                },
+                scheduleStart: max(
+                    decision?.scheduleStart ?? heldStart,
+                    heldStart),
                 logicalDay: chain.logicalDay,
                 into: &result
             )
@@ -2568,8 +2660,9 @@ final class RemainingNotificationStore: ObservableObject {
             for chain in badgeChains {
                 // The next occurrence replaces this chain
                 // even when its day belongs to another rule.
-                let nextStart = sortedChains
-                    .first { $0.start > chain.start }?.start
+                let nextChain = sortedChains
+                    .first { $0.start > chain.start }
+                let nextStart = nextChain?.start
                 // "当日中" is judged by the day the occurrence
                 // belongs to now (effectiveDay), not its original
                 // scheduled day: an occurrence postponed to today
@@ -2586,8 +2679,18 @@ final class RemainingNotificationStore: ObservableObject {
                     scheduledDay: chain.effectiveDay,
                     boundary: boundary
                 )
-                if let nextStart {
-                    chainBoundary = min(chainBoundary, nextStart.addingTimeInterval(-1))
+                if let nextChain {
+                    chainBoundary = min(chainBoundary, nextChain.start.addingTimeInterval(-1))
+                    // A next occurrence held by its day's
+                    // 通知開始時刻 also stops this chain at
+                    // the end of its own logical day, so it
+                    // does not repeat into the held morning.
+                    if let cap = heldMorningCap(
+                        nextChainStart: nextChain.start,
+                        nextLogicalDay: nextChain.effectiveDay,
+                        context: context, boundary: boundary) {
+                        chainBoundary = min(chainBoundary, cap)
+                    }
                 }
                 if chain.effective.autoExpires,
                    let deadline = chain.effective.deadlineDate(
@@ -2613,6 +2716,10 @@ final class RemainingNotificationStore: ObservableObject {
                         occurrenceID: chain.occurrenceID,
                         definitionID: chain.definition.id,
                         scheduledDay: chain.scheduledDay,
+                        heldUntil: notificationFloor(
+                            logicalDay: chain.effectiveDay,
+                            context: context,
+                            boundary: boundary),
                         into: &result
                     )
                 } else {
@@ -2626,6 +2733,12 @@ final class RemainingNotificationStore: ObservableObject {
                         continue
                     }
                     let decision = decisions[Self.taskChainStateKey(rule: rule, definitionID: chain.definition.id, scheduledDay: chain.scheduledDay, chainStart: chain.start)]
+                    // 開始時刻ちょうどの個別通知も未完了通知
+                    // として、その日の通知開始時刻まで止める。
+                    let heldStart = delayedChainStart(
+                        chain.start,
+                        logicalDay: chain.effectiveDay,
+                        context: context, boundary: boundary)
                     appendChainCandidates(
                         rule: rule,
                         chainStart: chain.start,
@@ -2633,8 +2746,13 @@ final class RemainingNotificationStore: ObservableObject {
                         now: now,
                         perChainLimit: limit,
                         initialCount: decision?.checksUsed,
-                        immediateDate: decision?.immediateDate,
-                        scheduleStart: decision?.scheduleStart,
+                        immediateDate: decision?.immediateDate
+                            .flatMap {
+                                $0 >= heldStart ? $0 : nil
+                            },
+                        scheduleStart: max(
+                            decision?.scheduleStart ?? heldStart,
+                            heldStart),
                         occurrenceID: chain.occurrenceID,
                         definitionID: chain.definition.id,
                         scheduledDay: chain.scheduledDay,
@@ -2746,6 +2864,9 @@ final class RemainingNotificationStore: ObservableObject {
                     occurrenceID: nil,
                     definitionID: nil,
                     scheduledDay: nil,
+                    heldUntil: notificationFloor(
+                        logicalDay: logicalToday,
+                        context: context, boundary: boundary),
                     into: &result
                 )
             } else if let startHour = item.startHour, let startMinute = item.startMinute {
@@ -2772,6 +2893,17 @@ final class RemainingNotificationStore: ObservableObject {
                         let nextStart = boundary.notificationStart(
                             scheduledDay: nextDay, hour: startHour, minute: startMinute)
                         chainBoundary = min(chainBoundary, nextStart.addingTimeInterval(-1))
+                        // A next day held by its 通知開始時刻
+                        // also stops this chain at the end of
+                        // its own logical day, so it does not
+                        // repeat into the held morning.
+                        if let cap = heldMorningCap(
+                            nextChainStart: nextStart,
+                            nextLogicalDay: nextDay,
+                            context: context,
+                            boundary: boundary) {
+                            chainBoundary = min(chainBoundary, cap)
+                        }
                     }
                     if rule.stopMode == .sameDay, logicalDay < logicalToday {
                         continue
@@ -2803,6 +2935,10 @@ final class RemainingNotificationStore: ObservableObject {
                             occurrenceID: nil,
                             definitionID: nil,
                             scheduledDay: nil,
+                            heldUntil: notificationFloor(
+                                logicalDay: logicalDay,
+                                context: context,
+                                boundary: boundary),
                             into: &result
                         )
                     } else if logicalDay >= logicalToday {
@@ -2815,6 +2951,14 @@ final class RemainingNotificationStore: ObservableObject {
                             boundary: chainBoundary,
                             now: now,
                             perChainLimit: limit,
+                            // 開始時刻ちょうどの個別通知も
+                            // 未完了通知として、その日の
+                            // 通知開始時刻まで止める。
+                            scheduleStart: delayedChainStart(
+                                scheduledStart,
+                                logicalDay: logicalDay,
+                                context: context,
+                                boundary: boundary),
                             bodyText: "\(item.title)の時間です",
                             notificationKind: "siteTiming",
                             phase: "start",
@@ -2843,6 +2987,12 @@ final class RemainingNotificationStore: ObservableObject {
     /// does not repeat). If the first check is already past when the
     /// app applies a late widget/Watch start, one immediate check is
     /// scheduled and recorded so refreshes do not repeat it.
+    /// `heldUntil` is the day's 通知開始時刻: a completion
+    /// check is an unfinished-item notification too, so its
+    /// first check is held to the floor and repeats are
+    /// measured from there, exactly like a start chain. A
+    /// floor past the boundary (the rule's 終了時刻 included)
+    /// means no check that day.
     private func appendCompletionCandidates(
         rule: RemainingNotificationRule,
         startedAt: Date,
@@ -2857,16 +3007,20 @@ final class RemainingNotificationStore: ObservableObject {
         occurrenceID: UUID?,
         definitionID: UUID?,
         scheduledDay: Date?,
+        heldUntil: Date? = nil,
         into result: inout [Candidate]
     ) {
         let interval = rule.repeatInterval
-        let firstDate: Date?
+        let firstCheck: Date?
         if let estimateMinutes {
-            firstDate = startedAt.addingTimeInterval(TimeInterval(max(1, estimateMinutes) * 60))
+            firstCheck = startedAt.addingTimeInterval(TimeInterval(max(1, estimateMinutes) * 60))
         } else if let interval {
-            firstDate = startedAt.addingTimeInterval(interval)
+            firstCheck = startedAt.addingTimeInterval(interval)
         } else {
-            firstDate = nil
+            firstCheck = nil
+        }
+        let firstDate = firstCheck.map {
+            max($0, heldUntil ?? $0)
         }
         guard let firstDate, firstDate <= boundary, limit > 0 else { return }
         let maxCount = rule.maxCount ?? Int.max
@@ -3010,6 +3164,75 @@ final class RemainingNotificationStore: ObservableObject {
         // silently suppress an unrelated task/site chain that
         // happens to start at the aggregate rule's time.
         return settings.stoppedChains["\(rule.id.uuidString)|\(entryID)|\(phase)"] != nil
+    }
+
+    /// 過ごし方ごとの通知開始時刻: the moment before which
+    /// unfinished-item notifications for `logicalDay` must
+    /// not ring, or nil when that day is 「いつも通り」. Every
+    /// unfinished-item candidate path (まとめ, task start,
+    /// site start, 完了確認) judges through here, so the
+    /// hold cannot leak through one entrance. 時報 and
+    /// reminders are built elsewhere and never ask.
+    private func notificationFloor(
+        logicalDay: Date,
+        context: RemainingNotificationContext,
+        boundary: DayBoundary
+    ) -> Date? {
+        DayKindNotificationStartStore.floorDate(
+            logicalDay: logicalDay,
+            overrides: context.dayPeriodOverrides,
+            boundary: boundary,
+            starts: context.dayKindNotificationStarts)
+    }
+
+    /// A chain's effective start under the day's floor: the
+    /// later of the chain's own start and the floor, never
+    /// the two added together. The chain keeps its own start
+    /// as its identity (stop records, delivered keys, snooze
+    /// bookkeeping); only the ringing moves. Repeats and the
+    /// maximum count are measured from the effective start,
+    /// so checkpoints before the floor neither ring nor
+    /// consume the count, and a chain whose boundary (the
+    /// rule's 終了時刻 included) is before the floor produces
+    /// no candidates that day.
+    private func delayedChainStart(
+        _ start: Date,
+        logicalDay: Date,
+        context: RemainingNotificationContext,
+        boundary: DayBoundary
+    ) -> Date {
+        DayKindNotificationStartStore.delayedStart(
+            start, logicalDay: logicalDay,
+            overrides: context.dayPeriodOverrides,
+            boundary: boundary,
+            starts: context.dayKindNotificationStarts)
+    }
+
+    /// Where a chain that continues past its own logical day
+    /// (止めるまで／完了するまで) must stop when the next
+    /// chain is held back by its day's floor. Without this,
+    /// yesterday's chain would keep repeating into the held
+    /// morning until the next chain's own start time. The
+    /// held day itself starts at 日替わり時刻, so the older
+    /// chain stops at the end of its own logical day and
+    /// the morning stays quiet until the floor, when the
+    /// next chain rings. Nil when the next chain is not
+    /// held, leaving the usual next-start cap in charge.
+    private func heldMorningCap(
+        nextChainStart: Date,
+        nextLogicalDay: Date,
+        context: RemainingNotificationContext,
+        boundary: DayBoundary
+    ) -> Date? {
+        guard delayedChainStart(
+            nextChainStart, logicalDay: nextLogicalDay,
+            context: context, boundary: boundary)
+            > nextChainStart else {
+            return nil
+        }
+        return boundary.actualStart(
+            ofLogicalDay: nextLogicalDay)
+            .addingTimeInterval(-1)
     }
 
     private func chainBoundaryDate(rule: RemainingNotificationRule, scheduledDay: Date, boundary: DayBoundary) -> Date {

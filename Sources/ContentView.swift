@@ -1678,6 +1678,13 @@ struct BehaviorBackup: Codable {
     /// initial title and no destination.
     var holidayCalendarEventTitle: String? = nil
     var holidayCalendarName: String? = nil
+    /// 過ごし方ごとの通知開始時刻, in its stored form (a JSON
+    /// map from 過ごし方 to minutes after midnight; a kind
+    /// with no entry is 「いつも通り」). Optional so older
+    /// backups still decode; missing means every kind is
+    /// 「いつも通り」, unlike 日替わり時刻, whose missing
+    /// value keeps the current one.
+    var dayKindNotificationStarts: String? = nil
 
     enum CodingKeys: String, CodingKey {
         case siteSettingsSort, watchScope, watchIncludeOptional,
@@ -1685,7 +1692,8 @@ struct BehaviorBackup: Codable {
              wifiPrefetch, futureRepeatPreviewEnabled,
              futureRepeatPreviewDays, pomodoro, health, weather,
              timeouts, dayBoundaryMinutes,
-             holidayCalendarEventTitle, holidayCalendarName
+             holidayCalendarEventTitle, holidayCalendarName,
+             dayKindNotificationStarts
     }
 }
 
@@ -2265,6 +2273,20 @@ extension BehaviorBackup {
         holidayCalendarName = container.tolerantOptional(
             String.self, forKey: .holidayCalendarName,
             label: AppSettings.label(.holidayCalendarName))
+        dayKindNotificationStarts = container.tolerantOptional(
+            String.self, forKey: .dayKindNotificationStarts,
+            label: AppSettings.label(
+                .dayKindNotificationStarts))
+        if let starts = dayKindNotificationStarts,
+           DayKindNotificationStartStore.parse(starts) == nil {
+            // Not a readable map: drop this item alone
+            // (every kind returns to 「いつも通り」) and say
+            // so in the restore preview, instead of applying
+            // a value nothing can judge.
+            decoder.decodeIssues?.recordUnreadable(
+                AppSettings.label(.dayKindNotificationStarts))
+            dayKindNotificationStarts = nil
+        }
     }
 }
 
@@ -3045,13 +3067,20 @@ extension PendingBackup {
                     computed.append(AppSettings.label(
                         .holidayCalendarEventTitle))
                 }
+                if behavior.dayKindNotificationStarts == nil {
+                    // A backup from before this setting
+                    // restores every 過ごし方 to 「いつも通り」.
+                    computed.append(AppSettings.label(
+                        .dayKindNotificationStarts))
+                }
             } else {
                 computed.append(contentsOf: [
                     "動作設定", "ポモドーロ設定（終了時の知らせを除く）",
                     AppSettings.label(.healthSteps),
                     AppSettings.label(.weatherTasks),
                     AppSettings.label(.timeoutSettings),
-                    AppSettings.label(.holidayCalendarEventTitle)
+                    AppSettings.label(.holidayCalendarEventTitle),
+                    AppSettings.label(.dayKindNotificationStarts)
                 ])
             }
             if settings.globalPageZoom == nil {
@@ -3359,7 +3388,8 @@ extension PendingBackup {
                 AppSettings.label(.weatherTasks),
                 AppSettings.label(.timeoutSettings),
                 AppSettings.label(.holidayCalendarEventTitle),
-                AppSettings.label(.holidayCalendarName)
+                AppSettings.label(.holidayCalendarName),
+                AppSettings.label(.dayKindNotificationStarts)
             ]
             if appearanceLabels.contains(label) {
                 return options.appearanceAndBehavior
@@ -7998,6 +8028,9 @@ struct ContentView: View {
             onReflectTasks: { plan in
                 taskStore.applyDayPeriodTaskReflection(plan)
                 refreshAfterDayPeriodChange()
+            },
+            onNotificationStartChange: {
+                refreshNotifications()
             })
         .preferredColorScheme(appearanceColorScheme)
     }
@@ -8762,7 +8795,7 @@ struct ContentView: View {
             }
         }
     } message: {
-        Text("次の設定が初期値に戻ります。表示・動作（表示形式、最初に表示するタグ、取得条件、並び替え、起動時、アプリの文字サイズ、サイトの文字サイズ、標準のバッジ対象と過ごし方、過ごし方の期間、休暇の予定名と登録先カレンダー（カレンダー側に入れた予定は消えません）、スワイプ左右を入れ替え、済み・やらないの表示、自動更新・保存、繰り返しの作成予定を表示、サイト設定の並び替えと絞り込み）、キャラクター・テーマ色・テーマ選択と特別背景・背景画像（写真も削除されます）・アプリアイコン、ウィジェット／Live Activity／Dynamic Island（ウィジェットの文字サイズ・色を含む新しいウィジェットの初期値、背景写真も削除されます）、Apple Watch、ポモドーロ（プリセットも消えます）、ヘルスケア、天気、未完了通知ルール、時報（全部消えます）、日替わり処理で昨日分の通知を消す設定、リマインダー（全部消えます）、署名通知とバックアップ通知、自動バックアップ（保存先・世代・曜日、保存ページを含める頻度・回数、Cookieを含めるかどうか、バックアップ後に自動お掃除）と同期コピー先、タイムアウト、タグ色・タグバー非表示・タグ表示順、日替わり時刻、小説モードの文字サイズと小説ドメイン設定を含む小説モード設定、タスク追加許可、共有シート追加の確認画面、Face IDロック。\n消えないもの: 登録サイト、タスク、済み記録・スタンプ、ポイント・解放、各サイトの記録（保存ページや小説の続き位置も消えません）、長押しで個別に変えたウィジェット設定（初期化とバックアップの対象外です）、ダウンロード済みのポモドーロ環境音。")
+        Text("次の設定が初期値に戻ります。表示・動作（表示形式、最初に表示するタグ、取得条件、並び替え、起動時、アプリの文字サイズ、サイトの文字サイズ、標準のバッジ対象と過ごし方、過ごし方の期間、過ごし方ごとの通知開始時刻、休暇の予定名と登録先カレンダー（カレンダー側に入れた予定は消えません）、スワイプ左右を入れ替え、済み・やらないの表示、自動更新・保存、繰り返しの作成予定を表示、サイト設定の並び替えと絞り込み）、キャラクター・テーマ色・テーマ選択と特別背景・背景画像（写真も削除されます）・アプリアイコン、ウィジェット／Live Activity／Dynamic Island（ウィジェットの文字サイズ・色を含む新しいウィジェットの初期値、背景写真も削除されます）、Apple Watch、ポモドーロ（プリセットも消えます）、ヘルスケア、天気、未完了通知ルール、時報（全部消えます）、日替わり処理で昨日分の通知を消す設定、リマインダー（全部消えます）、署名通知とバックアップ通知、自動バックアップ（保存先・世代・曜日、保存ページを含める頻度・回数、Cookieを含めるかどうか、バックアップ後に自動お掃除）と同期コピー先、タイムアウト、タグ色・タグバー非表示・タグ表示順、日替わり時刻、小説モードの文字サイズと小説ドメイン設定を含む小説モード設定、タスク追加許可、共有シート追加の確認画面、Face IDロック。\n消えないもの: 登録サイト、タスク、済み記録・スタンプ、ポイント・解放、各サイトの記録（保存ページや小説の続き位置も消えません）、長押しで個別に変えたウィジェット設定（初期化とバックアップの対象外です）、ダウンロード済みのポモドーロ環境音。")
     }
     .onAppear {
         pageDiagnosticText = PageDiagnostic.text
@@ -10800,6 +10833,9 @@ struct ContentView: View {
                 .holidayCalendarEventTitle)),
             for: .holidayCalendarEventTitle)
         HolidayCalendarSettings.clearDestination()
+        // 過ごし方ごとの通知開始時刻 returns to 「いつも通り」
+        // for every kind.
+        DayKindNotificationStartStore.reset()
         badgeCountModeRaw = AppSettings.resetString(.badgeCountMode)
         siteSettingsSortRaw = AppSettings.resetString(.siteSettingsSort)
         siteTimingFilterRaw = "all"
@@ -12648,6 +12684,11 @@ struct ContentView: View {
                 } else {
                     HolidayCalendarSettings.clearDestination()
                 }
+                // Missing in an older backup means every
+                // 過ごし方 is 「いつも通り」; a written value
+                // is restored as written.
+                DayKindNotificationStartStore.restore(
+                    raw: behavior.dayKindNotificationStarts)
             } else {
                 // No behaviour settings in the file: every
                 // behaviour item returns to its initial value.
@@ -12685,6 +12726,7 @@ struct ContentView: View {
                         .holidayCalendarEventTitle)),
                     for: .holidayCalendarEventTitle)
                 HolidayCalendarSettings.clearDestination()
+                DayKindNotificationStartStore.reset()
             }
             if initialCategory != "すべて", initialCategory != "なし",
                !deletedTagNames.contains(initialCategory) {
@@ -14447,6 +14489,7 @@ extension URL: @retroactive Identifiable { public var id: String { absoluteStrin
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("7.98", ["過ごし方ごとに、未完了通知を始める時刻を設定できるようにしました。サイト更新が時間切れになる問題を直しました。"]),
         ("7.97", ["小説画面を見直しました。"]),
         ("7.96", [
             "小説画面の話数表示をすっきりさせました。ポモドーロの環境音は、実録音をダウンロードして使う形にしました。ダウンロードしていない環境音は選択できず、選択中の環境音が未ダウンロードのときは鳴らないだけで、ダウンロードすれば鳴るようになります。",

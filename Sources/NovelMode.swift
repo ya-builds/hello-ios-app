@@ -2754,8 +2754,15 @@ final class NovelStore: ObservableObject {
     /// that holds extracted text is fetched and saved
     /// again, so its text is re-extracted and updated
     /// with it.
-    func checkNextEpisode(_ item: LinkItem, mode: UpdateMode = .screen) async {
-        let timeout = TimeInterval(TimeoutSettingsStore.parameters(for: mode).nextEpisodeSeconds)
+    func checkNextEpisode(
+        _ item: LinkItem, mode: UpdateMode = .screen,
+        deadline: Date? = nil,
+        heldGateHost: String? = nil,
+        heldGateToken: String? = nil
+    ) async {
+        let configuredTimeout = TimeInterval(
+            TimeoutSettingsStore.parameters(for: mode)
+                .nextEpisodeSeconds)
         guard isNovel(item), let progress = progress(for: item),
               let readingURL = URL(string: progress.urlString),
               !isContentsURL(readingURL, for: item) else { return }
@@ -2812,11 +2819,32 @@ final class NovelStore: ObservableObject {
             return
         }
         let gateHost = fetchURL.host ?? ""
+        // A caller that already holds this host's slot (the
+        // background site check) hands it over instead of
+        // letting this check queue behind itself: with a
+        // simultaneous-access limit of one, acquiring the
+        // same slot again would wait for its own release.
+        // The caller keeps ownership and releases it.
+        let usesHeldGate = heldGateToken != nil
+            && heldGateHost?.lowercased() == gateHost.lowercased()
+            && NovelDomainGate.isLeaseValid(
+                host: gateHost, token: heldGateToken)
         let gateSettings = domainSettings(forHost: gateHost)
-        let gateToken = await NovelDomainGate.acquire(
-            host: gateHost, settings: gateSettings, priority: .update,
-            mode: mode)
-        defer { NovelDomainGate.release(host: gateHost, token: gateToken) }
+        let gateToken: String?
+        if usesHeldGate {
+            gateToken = heldGateToken
+        } else {
+            gateToken = await NovelDomainGate.acquire(
+                host: gateHost, settings: gateSettings,
+                priority: .update, mode: mode,
+                deadline: deadline)
+        }
+        defer {
+            if !usesHeldGate {
+                NovelDomainGate.release(
+                    host: gateHost, token: gateToken)
+            }
+        }
         guard gateToken != nil else { return }
         // Unchanged first: the metadata file's
         // validators answer without fetching the body.
@@ -2824,9 +2852,11 @@ final class NovelStore: ObservableObject {
             for: item, url: fetchURL)
         if validators.etag != nil
             || validators.lastModified != nil,
+           let unchangedTimeout = UpdateDeadline.timeout(
+            configured: configuredTimeout, deadline: deadline),
            await NovelUnchangedCheck.isUnchanged(
             url: fetchURL, validators: validators,
-            timeout: timeout) {
+            timeout: unchangedTimeout) {
             apply(savedNext != nil)
             return
         }
@@ -2839,6 +2869,9 @@ final class NovelStore: ObservableObject {
             // path, which re-extracts and updates the
             // held text. A login-looking result keeps
             // the previous page and text untouched.
+            guard let timeout = UpdateDeadline.timeout(
+                configured: configuredTimeout,
+                deadline: deadline) else { return }
             let outcome = await AutoPageFetcher
                 .fetchAndSave(
                     itemID: item.id,
@@ -2860,6 +2893,9 @@ final class NovelStore: ObservableObject {
             }
             return
         }
+        guard let timeout = UpdateDeadline.timeout(
+            configured: configuredTimeout,
+            deadline: deadline) else { return }
         var request = URLRequest(url: fetchURL)
         request.cachePolicy = .reloadRevalidatingCacheData
         request.timeoutInterval = timeout
@@ -5001,10 +5037,14 @@ enum NovelDomainGate {
 
     /// Waits for a slot on the host. Manual opens register as
     /// waiting first, and prefetch yields to them. Returns the
-    /// lease token to pass to release, or nil when cancelled.
+    /// lease token to pass to release, or nil when cancelled
+    /// or when the whole update's deadline passes while
+    /// waiting: waiting for a slot is part of the update, so
+    /// it must not carry a background run past its deadline.
     static func acquire(host: String, settings: NovelDomainSettings,
                         priority: NovelFetchPriority,
-                        mode: UpdateMode = .screen) async -> String? {
+                        mode: UpdateMode = .screen,
+                        deadline: Date? = nil) async -> String? {
         let leaseSeconds = TimeInterval(
             TimeoutSettingsStore.parameters(for: mode).domainLeaseSeconds)
         let host = host.lowercased()
@@ -5028,6 +5068,7 @@ enum NovelDomainGate {
             }
         }
         while !Task.isCancelled {
+            if let deadline, Date() >= deadline { return nil }
             let now = Date()
             lock.lock()
             var states = loadLocked()
@@ -5216,10 +5257,15 @@ final class NovelPrefetchCoordinator: ObservableObject {
         PageDiagnostic.record(
             "一括終了 種別=先取り 機会=\(mode == .batch ? "裏処理" : "画面")"
                 + " 対象=\(novels.count) 失敗=\(failures.count)")
+        let timedOut = Date() >= deadline
         diagnostic?.stage(
             "先取り",
-            result: failures.isEmpty ? "成功" : "失敗",
-            reason: failures.isEmpty ? nil : "取得失敗",
+            result: timedOut
+                ? "時間切れ"
+                : (failures.isEmpty ? "成功" : "失敗"),
+            reason: timedOut
+                ? "全体期限超過"
+                : (failures.isEmpty ? nil : "取得失敗"),
             counts: "対象=\(novels.count) 失敗=\(failures.count)")
         return failures
     }
@@ -5303,7 +5349,8 @@ final class NovelPrefetchCoordinator: ObservableObject {
                pageURL: basis) {
             guard let refilled = await fetchAndSave(
                 basis, item: item, host: host,
-                settings: settings, mode: mode)
+                settings: settings, mode: mode,
+                deadline: deadline)
             else { return }
             store.recordEpisodeLinks(
                 itemID: item.id, current: refilled.finalURL,
@@ -5337,8 +5384,10 @@ final class NovelPrefetchCoordinator: ObservableObject {
             if Date() >= deadline { return }
             while manualPauseCount > 0 {
                 if cancelledIDs.contains(item.id) { return }
+                if Date() >= deadline { return }
                 try? await Task.sleep(for: .milliseconds(250))
             }
+            if Date() >= deadline { return }
             guard let base = fetchCursorURL else { return }
             let baseKey = PageArchiveStore
                 .normalizedPageKey(base)
@@ -5346,7 +5395,8 @@ final class NovelPrefetchCoordinator: ObservableObject {
             else { return }
             guard let next = await candidateNext(
                     after: base, item: item, host: host,
-                    settings: settings, mode: mode) else { return }
+                    settings: settings, mode: mode,
+                    deadline: deadline) else { return }
             // Already saved: follow its next link onward
             // without consuming the prefetch count, so a
             // run that starts before already-saved pages
@@ -5362,7 +5412,7 @@ final class NovelPrefetchCoordinator: ObservableObject {
             }
             guard let loaded = await fetchAndSave(
                 next, item: item, host: host, settings: settings,
-                mode: mode) else { return }
+                mode: mode, deadline: deadline) else { return }
             // The prefetched page's relations join the
             // chain, so its position is decided by the
             // chain, not by when it was saved.
@@ -5416,7 +5466,8 @@ final class NovelPrefetchCoordinator: ObservableObject {
     /// fetched by hand or a next link is recorded.
     private func candidateNext(after base: URL, item: LinkItem, host: String,
                                settings: NovelDomainSettings,
-                               mode: UpdateMode) async -> URL? {
+                               mode: UpdateMode,
+                               deadline: Date) async -> URL? {
         let store = NovelStore.shared
         if store.isContentsURL(base, for: item) {
             return nil
@@ -5440,7 +5491,7 @@ final class NovelPrefetchCoordinator: ObservableObject {
         }
         guard let loaded = await fetchPage(
             base, item: item, host: host, settings: settings,
-            mode: mode, save: false,
+            mode: mode, deadline: deadline, save: false,
             bypassUnchangedCheck: savedCopyUnreadable)
         else { return nil }
         guard let next = NovelLinkDetector.nextURL(fromHTML: loaded.html, currentURL: base, item: item, store: store)
@@ -5452,9 +5503,10 @@ final class NovelPrefetchCoordinator: ObservableObject {
 
     private func fetchAndSave(_ url: URL, item: LinkItem, host: String,
                               settings: NovelDomainSettings,
-                              mode: UpdateMode) async -> PageSaver.LoadedPage? {
+                              mode: UpdateMode,
+                              deadline: Date) async -> PageSaver.LoadedPage? {
         await fetchPage(url, item: item, host: host, settings: settings,
-                        mode: mode, save: true)
+                        mode: mode, deadline: deadline, save: true)
     }
 
     /// One gated load through the shared page saver: the page is
@@ -5477,6 +5529,7 @@ final class NovelPrefetchCoordinator: ObservableObject {
     private func fetchPage(_ url: URL, item: LinkItem, host: String,
                            settings: NovelDomainSettings,
                            mode: UpdateMode,
+                           deadline: Date,
                            save: Bool,
                            bypassUnchangedCheck: Bool = false) async -> PageSaver.LoadedPage? {
         // Skipped saved page: hand back the held copy
@@ -5492,10 +5545,14 @@ final class NovelPrefetchCoordinator: ObservableObject {
         let parameters = TimeoutSettingsStore.parameters(for: mode)
         guard let token = await NovelDomainGate.acquire(
             host: host, settings: settings, priority: .prefetch,
-            mode: mode) else { return nil }
+            mode: mode, deadline: deadline) else { return nil }
         defer { NovelDomainGate.release(host: host, token: token) }
         if cancelledIDs.contains(item.id) { return nil }
-        let timeout = TimeInterval(parameters.prefetchSeconds)
+        let configuredTimeout = TimeInterval(
+            parameters.prefetchSeconds)
+        guard var timeout = UpdateDeadline.timeout(
+            configured: configuredTimeout,
+            deadline: deadline) else { return nil }
         // Unchanged check first, so a saved page that has not
         // changed is not loaded and saved all over again.
         // Validators may sit under a same-URL registration,
@@ -5529,6 +5586,13 @@ final class NovelPrefetchCoordinator: ObservableObject {
             guard NovelDomainGate.isLeaseValid(host: host, token: token)
             else { return nil }
         }
+        // The unchanged check may have used part of the
+        // remaining time; the load itself gets only what
+        // is left, not a fresh per-page timeout.
+        guard let remainingTimeout = UpdateDeadline.timeout(
+            configured: configuredTimeout,
+            deadline: deadline) else { return nil }
+        timeout = remainingTimeout
         if save {
             let outcome = await AutoPageFetcher.fetchAndSave(
                 itemID: item.id, registeredURL: item.url,
