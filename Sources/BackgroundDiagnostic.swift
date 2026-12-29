@@ -20,8 +20,11 @@ import UIKit
 /// state) and marks the trigger as indistinguishable instead of
 /// guessing.
 ///
-/// Like the other diagnostics this is device-local only: it is
-/// not part of settings reset and is not included in backups.
+/// The lines themselves are not part of settings reset.
+/// They travel in a backup only when recording is on and
+/// the user left "診断記録をバックアップに含める" on
+/// (its default); restoring merges them with the lines
+/// already on the device instead of replacing them.
 enum BackgroundDiagnostic {
     private static let key = "pocketLink.backgroundDiagnostic.v1"
 
@@ -31,6 +34,56 @@ enum BackgroundDiagnostic {
     /// clears the diagnostics.
     static var isRecordingEnabled: Bool {
         AppSettings.bool(.backgroundDiagnosticEnabled)
+    }
+
+    /// Whether recorded lines travel in a backup (default
+    /// on). Meaningful only while recording is on; the
+    /// settings screen shows the switch only then.
+    static var isIncludedInBackup: Bool {
+        AppSettings.bool(.backgroundDiagnosticIncludeInBackup)
+    }
+
+    /// Lines to write into a backup, or nil when they must
+    /// not travel (recording off, or inclusion off). An
+    /// empty array means inclusion is on but nothing has
+    /// been recorded yet, which restore tells apart from
+    /// a backup that never carried the lines.
+    static var backupLines: [String]? {
+        guard isRecordingEnabled, isIncludedInBackup else {
+            return nil
+        }
+        lock.lock()
+        defer { lock.unlock() }
+        return storedLinesLocked()
+    }
+
+    /// Merge lines restored from a backup with the lines
+    /// already on this device. Nothing already recorded is
+    /// deleted: identical lines are de-duplicated, the
+    /// merged log is ordered by its timestamp prefix, and
+    /// only the newest `maxLines` are kept, the same cap
+    /// recording itself applies.
+    static func mergeRestoredLines(_ restored: [String]) {
+        guard !restored.isEmpty else { return }
+        lock.lock()
+        defer { lock.unlock() }
+        var seen = Set<String>()
+        var merged: [String] = []
+        for line in storedLinesLocked() + restored
+        where !line.isEmpty && seen.insert(line).inserted {
+            merged.append(line)
+        }
+        merged.sort()
+        if merged.count > maxLines {
+            merged.removeFirst(merged.count - maxLines)
+        }
+        UserDefaults.standard.set(
+            merged.joined(separator: "\n"), forKey: key)
+    }
+
+    private static func storedLinesLocked() -> [String] {
+        (UserDefaults.standard.string(forKey: key) ?? "")
+            .split(separator: "\n").map(String.init)
     }
     private static let maxLines = 200
     private static let lock = NSLock()
@@ -106,8 +159,7 @@ enum BackgroundDiagnostic {
     private static func appendLine(_ line: String) {
         lock.lock()
         defer { lock.unlock() }
-        var lines = (UserDefaults.standard.string(forKey: key) ?? "")
-            .split(separator: "\n").map(String.init)
+        var lines = storedLinesLocked()
         lines.append(line)
         if lines.count > maxLines {
             lines.removeFirst(lines.count - maxLines)
@@ -173,14 +225,14 @@ struct BackgroundDiagnosticRun {
         Date().timeIntervalSince(startedAt)
     }
 
-    func stageStart(_ stage: String, counts: String? = nil) {
-        stage(stage, result: "開始", counts: counts)
+    func stageStart(_ stageName: String, counts: String? = nil) {
+        stage(stageName, result: "開始", counts: counts)
     }
 
     func stageEnd(
-        _ stage: String, counts: String? = nil
+        _ stageName: String, counts: String? = nil
     ) {
-        stage(stage, result: "終了", counts: counts)
+        stage(stageName, result: "終了", counts: counts)
     }
 
     func stage(

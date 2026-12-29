@@ -1748,9 +1748,18 @@ struct SettingsBackup: Codable {
     var deletedTags: [CoreTagRecord]? = nil
     /// Whether background-entrance runs record diagnostics.
     /// Optional so older backup files still decode; missing
-    /// keeps the current value. The recorded lines
-    /// themselves never travel in a backup.
+    /// keeps the current value.
     var backgroundDiagnosticEnabled: Bool? = nil
+    /// Whether recorded diagnostic lines travel in a
+    /// backup. Optional so older backup files still
+    /// decode; missing keeps the current value.
+    var backgroundDiagnosticIncludeInBackup: Bool? = nil
+    /// Recorded diagnostic lines, present only when the
+    /// exporting device had recording on and inclusion on.
+    /// Optional so older backup files still decode;
+    /// missing (or empty) keeps this device's lines, and
+    /// present lines are merged, never replacing them.
+    var backgroundDiagnosticLines: [String]? = nil
 
     enum CodingKeys: String, CodingKey {
         case displayMode, initialCategory, globalCheckTiming, sortMode,
@@ -1771,7 +1780,9 @@ struct SettingsBackup: Codable {
              backupCleanupAfterBackup, pointsRecordRetentionDays,
              backupSavedPagesFrequency,
              backupSavedPagesEveryCount, deletedTags,
-             backgroundDiagnosticEnabled
+             backgroundDiagnosticEnabled,
+             backgroundDiagnosticIncludeInBackup,
+             backgroundDiagnosticLines
     }
 }
 
@@ -2302,7 +2313,9 @@ extension SettingsBackup {
             backupSavedPagesFrequency: nil,
             backupSavedPagesEveryCount: nil,
             deletedTags: nil,
-            backgroundDiagnosticEnabled: nil)
+            backgroundDiagnosticEnabled: nil,
+            backgroundDiagnosticIncludeInBackup: nil,
+            backgroundDiagnosticLines: nil)
     }
 
     init(from decoder: Decoder) throws {
@@ -2479,6 +2492,16 @@ extension SettingsBackup {
         backgroundDiagnosticEnabled = container.tolerantOptional(
             Bool.self, forKey: .backgroundDiagnosticEnabled,
             label: AppSettings.label(.backgroundDiagnosticEnabled))
+        backgroundDiagnosticIncludeInBackup =
+            container.tolerantOptional(
+                Bool.self,
+                forKey: .backgroundDiagnosticIncludeInBackup,
+                label: AppSettings.label(
+                    .backgroundDiagnosticIncludeInBackup))
+        backgroundDiagnosticLines =
+            container.tolerantOptionalArray(
+                String.self, forKey: .backgroundDiagnosticLines,
+                label: "裏処理の診断記録")
     }
 }
 
@@ -3361,6 +3384,7 @@ struct ContentView: View {
     @AppStorage(AppSettings.key(.shortcutTaskAddConfirmation)) private var shortcutTaskAddConfirmation = AppSettings.defaultBool(.shortcutTaskAddConfirmation)
     @AppStorage(AppSettings.key(.shareSiteConfirmation)) private var shareSiteConfirmation = AppSettings.defaultBool(.shareSiteConfirmation)
     @AppStorage(AppSettings.key(.backgroundDiagnosticEnabled)) private var backgroundDiagnosticEnabled = AppSettings.defaultBool(.backgroundDiagnosticEnabled)
+    @AppStorage(AppSettings.key(.backgroundDiagnosticIncludeInBackup)) private var backgroundDiagnosticIncludeInBackup = AppSettings.defaultBool(.backgroundDiagnosticIncludeInBackup)
     @AppStorage(AppSettings.key(.appLockEnabled)) private var appLockEnabled = AppSettings.defaultBool(.appLockEnabled)
     @AppStorage(AppSettings.key(.appLockDelayMinutes)) private var appLockDelayMinutes = AppSettings.defaultInt(.appLockDelayMinutes)
     @AppStorage(AppSettings.key(.appLockWidgetDisplay)) private var appLockWidgetDisplayRaw = AppSettings.defaultString(.appLockWidgetDisplay)
@@ -8510,6 +8534,8 @@ struct ContentView: View {
             pomodoroDiagnosticText: pomodoroDiagnosticText,
             backgroundDiagnosticText: backgroundDiagnosticText,
             backgroundDiagnosticEnabled: $backgroundDiagnosticEnabled,
+            backgroundDiagnosticIncludeInBackup:
+                $backgroundDiagnosticIncludeInBackup,
             onClearDiagnostics: {
                 PageDiagnostic.clear()
                 PomodoroDiagnostic.clear()
@@ -10591,6 +10617,9 @@ struct ContentView: View {
         shareSiteConfirmation = AppSettings.resetBool(.shareSiteConfirmation)
         backgroundDiagnosticEnabled =
             AppSettings.resetBool(.backgroundDiagnosticEnabled)
+        backgroundDiagnosticIncludeInBackup =
+            AppSettings.resetBool(
+                .backgroundDiagnosticIncludeInBackup)
         appLockEnabled = AppSettings.resetBool(.appLockEnabled)
         appLockDelayMinutes = AppSettings.resetInt(.appLockDelayMinutes)
         appLockWidgetDisplayRaw = AppSettings.resetString(.appLockWidgetDisplay)
@@ -12254,6 +12283,17 @@ struct ContentView: View {
             if let enabled = settings.backgroundDiagnosticEnabled {
                 backgroundDiagnosticEnabled = enabled
             }
+            if let include =
+                settings.backgroundDiagnosticIncludeInBackup {
+                backgroundDiagnosticIncludeInBackup = include
+            }
+            // Lines merge with what is already recorded;
+            // a backup without lines deletes nothing.
+            if let lines = settings.backgroundDiagnosticLines {
+                BackgroundDiagnostic.mergeRestoredLines(lines)
+                backgroundDiagnosticText =
+                    BackgroundDiagnostic.text
+            }
             // Backup destination / generations / weekdays
             // and the sync copy travel with the settings;
             // fields the file does not carry keep the
@@ -13716,7 +13756,9 @@ struct ContentView: View {
                 "pointsRecordRetentionDays",
                 "backupSavedPagesFrequency",
                 "backupSavedPagesEveryCount", "deletedTags",
-                "backgroundDiagnosticEnabled"
+                "backgroundDiagnosticEnabled",
+                "backgroundDiagnosticIncludeInBackup",
+                "backgroundDiagnosticLines"
             ]
             var pending: PendingBackup?
             if let object = raw as? [String: Any] {
@@ -17438,6 +17480,7 @@ struct DataDiagnosticResetSectionsView: View {
     let pomodoroDiagnosticText: String
     let backgroundDiagnosticText: String
     @Binding var backgroundDiagnosticEnabled: Bool
+    @Binding var backgroundDiagnosticIncludeInBackup: Bool
     let onClearDiagnostics: () -> Void
     /// Manual Live Activity rebuild; the completion runs
     /// after the rebuild so the diagnostic can be re-read.
@@ -17478,6 +17521,12 @@ struct DataDiagnosticResetSectionsView: View {
             Toggle(
                 AppSettings.label(.backgroundDiagnosticEnabled),
                 isOn: $backgroundDiagnosticEnabled)
+            if backgroundDiagnosticEnabled {
+                Toggle(
+                    AppSettings.label(
+                        .backgroundDiagnosticIncludeInBackup),
+                    isOn: $backgroundDiagnosticIncludeInBackup)
+            }
             DiagnosticLinesView(
                 title: "裏処理",
                 text: backgroundDiagnosticText)

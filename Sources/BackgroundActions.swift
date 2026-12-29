@@ -3047,7 +3047,14 @@ enum CombinedBackupBuilder {
             backupSavedPagesEveryCount: BackupSettingsStore.shared.savedPagesEveryCount,
             deletedTags: deletedTags,
             backgroundDiagnosticEnabled:
-                AppSettings.bool(.backgroundDiagnosticEnabled)
+                AppSettings.bool(.backgroundDiagnosticEnabled),
+            backgroundDiagnosticIncludeInBackup:
+                AppSettings.bool(
+                    .backgroundDiagnosticIncludeInBackup),
+            // Lines travel only when recording and
+            // inclusion are both on; nil otherwise.
+            backgroundDiagnosticLines:
+                BackgroundDiagnostic.backupLines
         )
 
         // Today's record and past expired counts are recomputed

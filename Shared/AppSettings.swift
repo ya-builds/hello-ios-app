@@ -75,6 +75,7 @@ enum AppSettingID: String, CaseIterable {
     case autoBackupSavedPagesEveryCount
     case pointsRecordRetentionDays
     case backgroundDiagnosticEnabled
+    case backgroundDiagnosticIncludeInBackup
     // Structured groups (fields owned by their types)
     case pomodoroSettings, novelSettings, healthSteps
     case weatherTasks, timeoutSettings, themeSettings
@@ -873,7 +874,13 @@ enum AppSettings {
               label: "裏処理の診断を記録する",
               defaultsKey: "pocketLink.backgroundDiagnostic.enabled",
               defaultValue: .bool(true), backup: .included,
-              note: "既定値はオン。オフでも既存の記録は消えない")
+              note: "既定値はオン。オフでも既存の記録は消えない"),
+        .init(id: .backgroundDiagnosticIncludeInBackup,
+              label: "診断記録をバックアップに含める",
+              defaultsKey:
+                "pocketLink.backgroundDiagnostic.includeInBackup",
+              defaultValue: .bool(true), backup: .included,
+              note: "既定値はオン。記録がオンのときだけ表示")
 
     ]
 
