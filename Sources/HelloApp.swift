@@ -9,6 +9,7 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
         WatchSyncManager.shared.activate()
         NetworkActivityOverlay.installIfNeeded()
         RemainingNotificationActionHandler.registerCategories()
+        DiagnosticRecordingStore.mirrorCurrentValue()
         UNUserNotificationCenter.current().delegate = self
         application.shortcutItems = [
             UIApplicationShortcutItem(type: "todayRemaining", localizedTitle: "今日の残り", localizedSubtitle: nil, icon: UIApplicationShortcutIcon(systemImageName: "pawprint.fill")),

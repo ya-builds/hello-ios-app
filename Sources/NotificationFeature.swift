@@ -280,6 +280,34 @@ struct RemainingNotificationRule: Identifiable, Codable, Equatable {
         }
     }
 
+    /// Date of checkpoint `index` (zero-based, counted from
+    /// the chain start) after a snooze resumed the chain at
+    /// `resumeDate`, where the resume notification itself is
+    /// checkpoint `resumeIndex`. Gaps keep following the
+    /// rule's interval mode and checkpoint count, so an
+    /// additive chain does not restart its growing gaps;
+    /// checkpoints that would have rung while snoozed are
+    /// simply not in this sequence and do not consume the
+    /// maximum count.
+    func resumedCheckpointDate(
+        resumeDate: Date, resumeIndex: Int, index: Int
+    ) -> Date? {
+        guard let interval = repeatInterval,
+              resumeIndex >= 0, index >= resumeIndex else {
+            return nil
+        }
+        let offset: TimeInterval
+        switch effectiveIntervalMode {
+        case .fixed:
+            offset = interval * TimeInterval(index - resumeIndex)
+        case .additive:
+            offset = interval * TimeInterval(
+                index * (index + 1)
+                    - resumeIndex * (resumeIndex + 1)) / 2
+        }
+        return resumeDate.addingTimeInterval(offset)
+    }
+
     /// Number of checkpoints at or before `date` in a chain starting
     /// at `start`. Zero when the chain has not started yet.
     func checkpointCount(start: Date, through date: Date) -> Int {
@@ -416,6 +444,42 @@ struct RemainingNotificationChainState: Codable, Equatable {
     var revivalStartAt: Date? = nil
 }
 
+/// One pressed 「あとで知らせる」: the pressed target's
+/// repeats pause until `resumeAt`, the snooze notification
+/// rings then, and repeats resume from there. Runtime
+/// state like the stop records: it is not in a backup, and
+/// a settings reset or replace-restore clears it with the
+/// other runtime state. `desiredResumeAt` is the pressed
+/// time plus the snooze setting; `resumeAt` is the later
+/// of that and the day's 通知開始時刻, recomputed on every
+/// rebuild so delaying the start time after pressing still
+/// holds the snooze back. `checksUsedBeforeResume` counts
+/// the notifications already counted before the resume
+/// (the pressed one included); the resume notification
+/// itself is the next count.
+struct RemainingNotificationSnoozeState: Codable, Equatable {
+    var ruleID: String
+    var kind: String?
+    var phase: String?
+    var entryID: String?
+    var entryIDs: [String] = []
+    var occurrenceID: String?
+    var definitionID: String? = nil
+    var scheduledDay: Date? = nil
+    var chainStart: Date
+    var logicalDay: Date?
+    var pressedAt: Date
+    var desiredResumeAt: Date
+    var resumeAt: Date
+    var checksUsedBeforeResume: Int
+    /// The pressed notification's userInfo, kept so the
+    /// preserved-snooze eligibility judgement (target still
+    /// remaining, rule still applying) runs unchanged for
+    /// a state whose request already delivered or was
+    /// dropped by the budget.
+    var userInfo: [String: String] = [:]
+}
+
 struct RemainingNotificationSettings: Codable, Equatable {
     /// Legacy location of the notification master switch.
     /// The one current value lives in `NotificationMasterStore`
@@ -449,6 +513,11 @@ struct RemainingNotificationSettings: Codable, Equatable {
     /// settings reset — the list starts empty and the user
     /// adds times.
     var storedTimeSignals: [TimeSignal]? = nil
+    /// Pressed 「あとで知らせる」 pauses, keyed by target
+    /// (see `RemainingNotificationActionHandler.snoozeKey`).
+    /// Optional so settings saved by older versions decode
+    /// as no pauses.
+    var snoozeStates: [String: RemainingNotificationSnoozeState]? = nil
 
     var timeSignals: [TimeSignal] {
         get { storedTimeSignals ?? [] }
@@ -1025,6 +1094,7 @@ final class RemainingNotificationStore: ObservableObject {
         updated.stoppedChains = [:]
         updated.stoppedRuleIDs = []
         updated.chainStates = nil
+        updated.snoozeStates = nil
         updated.didRequestFirstLaunchPermission = settings.didRequestFirstLaunchPermission
         if updated.storedTimeSignals == nil {
             // An old backup has no time signals: keep the
@@ -1209,6 +1279,15 @@ final class RemainingNotificationStore: ObservableObject {
         settings.chainStates = settings.chainStates?.filter {
             !$0.key.hasPrefix("\(ruleID)|")
         }
+        // Saving or re-enabling the rule also ends its
+        // snooze pauses, like its stops.
+        if let states = settings.snoozeStates {
+            let kept = states.filter {
+                $0.value.ruleID != ruleID
+            }
+            settings.snoozeStates = kept.isEmpty
+                ? nil : kept
+        }
     }
 
     func deleteRule(_ rule: RemainingNotificationRule) {
@@ -1232,6 +1311,13 @@ final class RemainingNotificationStore: ObservableObject {
         updated.rules[index].isEnabled = enabled
         if enabled {
             clearStopped(forRuleID: rule.id.uuidString, in: &updated)
+        } else if let states = updated.snoozeStates {
+            // A disabled rule's pauses do not revive when
+            // it is enabled again later.
+            let kept = states.filter {
+                $0.value.ruleID != rule.id.uuidString
+            }
+            updated.snoozeStates = kept.isEmpty ? nil : kept
         }
         settings = updated
     }
@@ -1310,16 +1396,27 @@ final class RemainingNotificationStore: ObservableObject {
         let center = UNUserNotificationCenter.current()
         let pending = await center.pendingNotificationRequests()
         guard generation == scheduleGeneration else { return 0 }
-        let remainingPending = pending.filter { $0.identifier.hasPrefix("remaining.") }
+        var remainingPending = pending.filter { $0.identifier.hasPrefix("remaining.") }
 
         let canNotify = masterEnabled
             && (authorizationStatus == .authorized || authorizationStatus == .provisional || authorizationStatus == .ephemeral)
         guard canNotify, budget > 0 else {
             center.removePendingNotificationRequests(withIdentifiers: remainingPending.map(\.identifier))
+            if settings.snoozeStates != nil {
+                settings.snoozeStates = nil
+            }
             return 0
         }
 
         let now = Date()
+        // 「あとで知らせる」 follows a 通知開始時刻 delayed
+        // after it was pressed, and pauses whose target is
+        // no longer remaining are dropped, before anything
+        // is preserved or generated from them.
+        remainingPending = await adjustedSnoozeRequests(
+            remainingPending, context: context, now: now)
+        guard generation == scheduleGeneration else { return 0 }
+        pruneSnoozeStates(context: context, now: now)
         // Snoozes count in the 64 budget too: keep the nearest
         // ones when they alone would exceed it.
         let preservedSnoozes = Array(remainingPending.filter {
@@ -1377,8 +1474,8 @@ final class RemainingNotificationStore: ObservableObject {
         // Chains that start on the held day itself are
         // already delayed at generation; this only removes
         // what generation could not see. A preserved
-        // 「あとで知らせる」 reservation is the user's own
-        // explicit choice and is not held here.
+        // 「あとで知らせる」 reservation is held the same
+        // way above, before this filter runs.
         let boundary = DayBoundary(
             minutes: context.dayBoundaryMinutes)
         candidateGroups = candidateGroups.map { group in
@@ -1406,28 +1503,12 @@ final class RemainingNotificationStore: ObservableObject {
                     ? "開始時刻です" : "未完了があります")
                 : (candidate.bodyText ?? candidate.taskText ?? candidate.rule.bodyText)
             content.sound = .default
-            let isTask = candidate.occurrenceID != nil
-            if candidate.notificationKind == "aggregate" {
-                content.categoryIdentifier = candidate.rule.intervalMinutes == nil
-                    ? RemainingNotificationActionHandler.aggregateOnceCategoryID
-                    : RemainingNotificationActionHandler.aggregateRepeatCategoryID
-            } else if candidate.phase == "start" {
-                content.categoryIdentifier = candidate.rule.intervalMinutes == nil
-                    ? RemainingNotificationActionHandler.startOnceCategoryID
-                    : RemainingNotificationActionHandler.startRepeatCategoryID
-            } else if candidate.phase == "completion" && !isTask {
-                content.categoryIdentifier = candidate.rule.intervalMinutes == nil
-                    ? RemainingNotificationActionHandler.siteCompletionOnceCategoryID
-                    : RemainingNotificationActionHandler.siteCompletionRepeatCategoryID
-            } else if candidate.phase == "completion" || isTask {
-                content.categoryIdentifier = candidate.rule.intervalMinutes == nil
-                    ? RemainingNotificationActionHandler.taskOnceCategoryID
-                    : RemainingNotificationActionHandler.taskRepeatCategoryID
-            } else {
-                content.categoryIdentifier = candidate.rule.intervalMinutes == nil
-                    ? RemainingNotificationActionHandler.onceCategoryID
-                    : RemainingNotificationActionHandler.repeatCategoryID
-            }
+            content.categoryIdentifier =
+                RemainingNotificationActionHandler.categoryID(
+                    kind: candidate.notificationKind,
+                    phase: candidate.phase,
+                    intervalMinutes:
+                        candidate.rule.intervalMinutes)
             var userInfo: [String: String] = [
                 "kind": candidate.notificationKind,
                 "ruleID": candidate.rule.id.uuidString,
@@ -1449,6 +1530,29 @@ final class RemainingNotificationStore: ObservableObject {
                 userInfo["occurrenceID"] = occurrenceID.uuidString
                 userInfo["definitionID"] = definitionID.uuidString
                 userInfo["scheduledDay"] = String(scheduledDay.timeIntervalSince1970)
+            }
+            // How many notifications this chain has counted
+            // including this one, and the repeat interval
+            // this candidate was generated with (a merged
+            // completion aggregate carries the shortest of
+            // its entries): a pressed 「あとで知らせる」
+            // resumes the count and the repeat from here
+            // instead of recounting from the chain start.
+            if let checksUsedAfter = candidate.checksUsedAfter {
+                userInfo["checksUsedAfter"] =
+                    String(checksUsedAfter)
+            }
+            if !candidate.entryChecksUsedAfter.isEmpty {
+                userInfo["entryChecksUsedAfter"] =
+                    candidate.entryChecksUsedAfter
+                        .sorted { $0.key < $1.key }
+                        .map { "\($0.key):\($0.value)" }
+                        .joined(separator: ",")
+            }
+            if let intervalMinutes =
+                candidate.rule.intervalMinutes {
+                userInfo["intervalMinutes"] =
+                    String(intervalMinutes)
             }
             content.userInfo = userInfo
             let components = Calendar.current.dateComponents([.year, .month, .day, .hour, .minute, .second], from: candidate.date)
@@ -1510,6 +1614,13 @@ final class RemainingNotificationStore: ObservableObject {
         var entryIDs: [String] = []
         var logicalDay: Date? = nil
         var immediateKeys: [String] = []
+        /// Notifications counted in this chain including
+        /// this candidate, for a pressed 「あとで知らせる」.
+        var checksUsedAfter: Int? = nil
+        /// The same count per entry, for a merged
+        /// completion aggregate whose entries resume
+        /// separately.
+        var entryChecksUsedAfter: [String: Int] = [:]
 
         var key: String {
             "\(rule.id.uuidString)|\(notificationKind)|\(phase ?? "-")|\(entryID ?? occurrenceID?.uuidString ?? "-")|\(entryIDs.joined(separator: ","))|\(chainStart.timeIntervalSince1970)|\(date.timeIntervalSince1970)"
@@ -1746,6 +1857,200 @@ final class RemainingNotificationStore: ObservableObject {
         }
     }
 
+    /// The resume moment for a snooze desired at
+    /// `desiredResumeAt`: the later of that moment and the
+    /// 通知開始時刻 of the logical day it falls in. The one
+    /// floor judgement every snooze path uses — pressing,
+    /// and re-reserving after the start time was delayed.
+    nonisolated static func snoozeResumeDate(
+        desiredResumeAt: Date,
+        context: RemainingNotificationContext
+    ) -> Date {
+        let boundary = DayBoundary(
+            minutes: context.dayBoundaryMinutes)
+        let logicalDay = boundary.logicalDate(
+            for: desiredResumeAt)
+        guard let floor = DayKindNotificationStartStore
+            .floorDate(
+                logicalDay: logicalDay,
+                overrides: context.dayPeriodOverrides,
+                boundary: boundary,
+                starts: context.dayKindNotificationStarts)
+        else { return desiredResumeAt }
+        return max(desiredResumeAt, floor)
+    }
+
+    /// Holds pending 「あとで知らせる」 reservations to the
+    /// current 通知開始時刻: delaying the start time after
+    /// pressing moves the reservation (and the pause's
+    /// resume) later; moving it earlier never moves the
+    /// reservation earlier than the pressed snooze time.
+    /// A reservation made before pauses were recorded gets
+    /// its state here, so its repeats pause the same way.
+    private func adjustedSnoozeRequests(
+        _ requests: [UNNotificationRequest],
+        context: RemainingNotificationContext,
+        now: Date
+    ) async -> [UNNotificationRequest] {
+        var states = settings.snoozeStates ?? [:]
+        var result: [UNNotificationRequest] = []
+        var changed = false
+        for request in requests {
+            guard request.identifier
+                .hasPrefix("remaining.snooze.") else {
+                result.append(request)
+                continue
+            }
+            let userInfo = RemainingNotificationActionHandler
+                .stringUserInfo(request.content.userInfo)
+            let keys = RemainingNotificationActionHandler
+                .snoozeKeys(userInfo: userInfo)
+            let fireDate = NotificationBudget.fireDate(
+                of: request)
+            var desired = keys.compactMap {
+                states[$0]?.desiredResumeAt
+            }.first ?? fireDate
+            if desired <= now, fireDate > now {
+                desired = fireDate
+            }
+            let resume = max(
+                Self.snoozeResumeDate(
+                    desiredResumeAt: desired,
+                    context: context),
+                fireDate > now ? fireDate : desired)
+            for key in keys {
+                if var state = states[key] {
+                    if state.resumeAt != resume
+                        || state.desiredResumeAt != desired {
+                        state.resumeAt = resume
+                        state.desiredResumeAt = desired
+                        states[key] = state
+                        changed = true
+                    }
+                } else if let state =
+                    RemainingNotificationActionHandler
+                        .snoozeState(
+                            userInfo: userInfo,
+                            key: key,
+                            pressedAt: desired.addingTimeInterval(
+                                -TimeInterval(
+                                    max(1, settings.snoozeMinutes)
+                                        * 60)),
+                            desiredResumeAt: desired,
+                            resumeAt: resume,
+                            rules: settings.rules,
+                            now: now) {
+                    states[key] = state
+                    changed = true
+                }
+            }
+            if resume > fireDate, resume > now,
+               let content = request.content.mutableCopy()
+                   as? UNMutableNotificationContent {
+                var info = userInfo
+                info["snoozeResumeAt"] =
+                    String(resume.timeIntervalSince1970)
+                content.userInfo = info
+                let components = Calendar.current
+                    .dateComponents(
+                        [.year, .month, .day,
+                         .hour, .minute, .second],
+                        from: resume)
+                let adjusted = UNNotificationRequest(
+                    identifier: request.identifier,
+                    content: content,
+                    trigger: UNCalendarNotificationTrigger(
+                        dateMatching: components,
+                        repeats: false))
+                // Same identifier: adding replaces the
+                // earlier reservation in its budget slot.
+                try? await UNUserNotificationCenter.current()
+                    .add(adjusted)
+                result.append(adjusted)
+            } else {
+                result.append(request)
+            }
+        }
+        if changed {
+            settings.snoozeStates = states.isEmpty
+                ? nil : states
+        }
+        return result
+    }
+
+    /// Drops snooze pauses whose target is no longer
+    /// remaining (completed, skipped, started, rule
+    /// disabled or stopped), judged by the same eligibility
+    /// as a preserved snooze reservation, so reopening the
+    /// target later is a revival, not a resumed pause.
+    private func pruneSnoozeStates(
+        context: RemainingNotificationContext, now: Date
+    ) {
+        guard var states = settings.snoozeStates,
+              !states.isEmpty else { return }
+        let cutoff = now.addingTimeInterval(
+            -400 * 24 * 60 * 60)
+        states = states.filter { key, state in
+            guard state.pressedAt >= cutoff,
+                  let rule = settings.rules.first(where: {
+                      $0.id.uuidString == state.ruleID
+                  }),
+                  rule.isEnabled,
+                  !settings.stoppedRuleIDs
+                      .contains(state.ruleID) else {
+                return false
+            }
+            if key.hasPrefix("aggregateEntry|"),
+               let entryID = state.entryIDs.first {
+                return rule.individualEnabled
+                    && isCompletionEntryRemaining(
+                        entryID: entryID, context: context)
+            }
+            let probe = UNNotificationRequest(
+                identifier: "remaining.snooze.probe",
+                content: {
+                    let content =
+                        UNMutableNotificationContent()
+                    content.userInfo = state.userInfo
+                    return content
+                }(),
+                trigger: nil)
+            return isPreservedSnooze(
+                probe, context: context, now: now)
+        }
+        if states != settings.snoozeStates {
+            settings.snoozeStates = states.isEmpty
+                ? nil : states
+        }
+    }
+
+    /// Whether one completion-check entry is still started
+    /// and remaining: the judgement a merged aggregate
+    /// snooze and its per-entry pauses share.
+    private func isCompletionEntryRemaining(
+        entryID: String,
+        context: RemainingNotificationContext
+    ) -> Bool {
+        if entryID.hasPrefix("site-"),
+           let itemID = UUID(
+               uuidString: String(entryID.dropFirst(5))),
+           let item = context.items.first(
+               where: { $0.id == itemID }) {
+            return item.isStartedToday
+                && !item.isDoneToday && !item.isSkippedToday
+        }
+        if entryID.hasPrefix("task-"),
+           let occurrenceID = UUID(
+               uuidString: String(entryID.dropFirst(5))) {
+            return context.taskCards.contains {
+                $0.id == occurrenceID
+                    && $0.isRemainingToday
+                    && $0.occurrence.startedAt != nil
+            }
+        }
+        return false
+    }
+
     /// Whether a pending "あとで知らせる" reservation should survive a
     /// reschedule. Remaining snoozes survive while the rule still has
     /// remaining items/tasks; task snoozes survive only while that exact
@@ -1870,19 +2175,9 @@ final class RemainingNotificationStore: ObservableObject {
             guard rule.individualEnabled else { return false }
             let entryIDs = (userInfo["entryIDs"] as? String ?? "")
                 .split(separator: ",").map(String.init)
-            return entryIDs.contains { entryID in
-                if entryID.hasPrefix("site-"),
-                   let itemID = UUID(uuidString: String(entryID.dropFirst(5))),
-                   let item = context.items.first(where: { $0.id == itemID }) {
-                    return item.isStartedToday && !item.isDoneToday && !item.isSkippedToday
-                }
-                if entryID.hasPrefix("task-"),
-                   let occurrenceID = UUID(uuidString: String(entryID.dropFirst(5))) {
-                    return context.taskCards.contains {
-                        $0.id == occurrenceID && $0.isRemainingToday && $0.occurrence.startedAt != nil
-                    }
-                }
-                return false
+            return entryIDs.contains {
+                isCompletionEntryRemaining(
+                    entryID: $0, context: context)
             }
         }
         if let chainStartText = userInfo["chainStart"] as? String,
@@ -2446,6 +2741,8 @@ final class RemainingNotificationStore: ObservableObject {
                 scheduleStart: max(
                     decision?.scheduleStart ?? heldStart,
                     heldStart),
+                snooze: snoozeState(
+                    rule: rule, chainStart: chain.start),
                 logicalDay: chain.logicalDay,
                 into: &result
             )
@@ -2804,6 +3101,12 @@ final class RemainingNotificationStore: ObservableObject {
                         scheduleStart: max(
                             decision?.scheduleStart ?? heldStart,
                             heldStart),
+                        snooze: snoozeState(
+                            rule: rule, entryID: entryID,
+                            phase: "start",
+                            chainStart: chain.start,
+                            definitionID: chain.definition.id,
+                            scheduledDay: chain.scheduledDay),
                         occurrenceID: chain.occurrenceID,
                         definitionID: chain.definition.id,
                         scheduledDay: chain.scheduledDay,
@@ -3010,6 +3313,10 @@ final class RemainingNotificationStore: ObservableObject {
                                 logicalDay: logicalDay,
                                 context: context,
                                 boundary: boundary),
+                            snooze: snoozeState(
+                                rule: rule, entryID: entryID,
+                                phase: "start",
+                                chainStart: scheduledStart),
                             bodyText: "\(item.title)の時間です",
                             notificationKind: "siteTiming",
                             phase: "start",
@@ -3077,7 +3384,11 @@ final class RemainingNotificationStore: ObservableObject {
         let maxCount = rule.maxCount ?? Int.max
         guard maxCount > 0 else { return }
 
-        func makeCandidate(date: Date, isFirst: Bool, immediateKey: String? = nil) -> Candidate {
+        func makeCandidate(
+            date: Date, isFirst: Bool,
+            immediateKey: String? = nil,
+            checksUsedAfter: Int
+        ) -> Candidate {
             Candidate(
                 rule: rule,
                 chainStart: firstDate,
@@ -3092,8 +3403,60 @@ final class RemainingNotificationStore: ObservableObject {
                 phase: "completion",
                 entryID: entryID,
                 logicalDay: logicalDay,
-                immediateKeys: immediateKey.map { [$0] } ?? []
+                immediateKeys: immediateKey.map { [$0] } ?? [],
+                checksUsedAfter: checksUsedAfter
             )
+        }
+
+        if let snooze = snoozeState(
+            rule: rule, entryID: entryID,
+            phase: "completion", chainStart: firstDate,
+            definitionID: definitionID,
+            scheduledDay: scheduledDay) {
+            // 「あとで知らせる」 pressed on this entry's
+            // completion check (directly, or through a
+            // merged aggregate): pause until the resume
+            // time, then resume at the rule's interval,
+            // counting the resume notification and not
+            // the paused checkpoints. A resume past the
+            // boundary leaves that one snooze notification
+            // as the last of the chain.
+            guard rule.intervalMinutes != nil,
+                  snooze.resumeAt <= boundary else { return }
+            let resumeIndex = snooze.checksUsedBeforeResume
+            var count = resumeIndex + 1
+            var index = resumeIndex + 1
+            guard count < maxCount,
+                  var date = rule.resumedCheckpointDate(
+                    resumeDate: snooze.resumeAt,
+                    resumeIndex: resumeIndex,
+                    index: index) else { return }
+            let threshold = now.addingTimeInterval(1)
+            while date <= threshold, count < maxCount {
+                count += 1
+                index += 1
+                guard let next = rule.resumedCheckpointDate(
+                    resumeDate: snooze.resumeAt,
+                    resumeIndex: resumeIndex,
+                    index: index) else { return }
+                date = next
+            }
+            var generated = 0
+            while date <= boundary, count < maxCount,
+                  generated < limit {
+                result.append(makeCandidate(
+                    date: date, isFirst: generated == 0,
+                    checksUsedAfter: count + 1))
+                generated += 1
+                count += 1
+                index += 1
+                guard let next = rule.resumedCheckpointDate(
+                    resumeDate: snooze.resumeAt,
+                    resumeIndex: resumeIndex,
+                    index: index) else { break }
+                date = next
+            }
+            return
         }
 
         var generated = 0
@@ -3102,7 +3465,9 @@ final class RemainingNotificationStore: ObservableObject {
             var count = 0
             var index = 0
             while date <= boundary, count < maxCount, generated < limit {
-                result.append(makeCandidate(date: date, isFirst: generated == 0))
+                result.append(makeCandidate(
+                    date: date, isFirst: generated == 0,
+                    checksUsedAfter: count + 1))
                 generated += 1
                 count += 1
                 guard let gap = rule.gapAfterCheckpoint(index: index) else { break }
@@ -3131,14 +3496,18 @@ final class RemainingNotificationStore: ObservableObject {
         let immediateRecorded = settings.chainStates?[immediateKey]?.started == true
         if !immediateRecorded, now <= boundary {
             result.append(makeCandidate(
-                date: now.addingTimeInterval(2), isFirst: true, immediateKey: immediateKey))
+                date: now.addingTimeInterval(2), isFirst: true,
+                immediateKey: immediateKey,
+                checksUsedAfter: pastCount))
             generated += 1
         }
         if var date = nextDate {
             var count = pastCount
             var index = nextIndex
             while date <= boundary, count < maxCount, generated < limit {
-                result.append(makeCandidate(date: date, isFirst: generated == 0))
+                result.append(makeCandidate(
+                    date: date, isFirst: generated == 0,
+                    checksUsedAfter: count + 1))
                 generated += 1
                 count += 1
                 guard let gap = rule.gapAfterCheckpoint(index: index) else { break }
@@ -3198,13 +3567,117 @@ final class RemainingNotificationStore: ObservableObject {
                 phase: "completion",
                 entryIDs: cluster.compactMap(\.entryID),
                 logicalDay: first.logicalDay,
-                immediateKeys: Array(Set(cluster.flatMap { $0.immediateKeys })).sorted()
+                immediateKeys: Array(Set(cluster.flatMap { $0.immediateKeys })).sorted(),
+                checksUsedAfter: cluster.compactMap(
+                    \.checksUsedAfter).max(),
+                entryChecksUsedAfter: Dictionary(
+                    uniqueKeysWithValues: cluster.compactMap {
+                        candidate in
+                        candidate.entryID.flatMap { entryID in
+                            candidate.checksUsedAfter.map {
+                                (entryID, $0)
+                            }
+                        }
+                    })
             ))
         }
         if !aggregates.isEmpty {
             result.append(aggregates.sorted { $0.date < $1.date })
         }
         return result
+    }
+
+    /// The pressed 「あとで知らせる」 pause for a まとめ
+    /// chain, if any. The key shape is defined once in
+    /// `RemainingNotificationActionHandler.snoozeKeys`.
+    private func snoozeState(
+        rule: RemainingNotificationRule, chainStart: Date
+    ) -> RemainingNotificationSnoozeState? {
+        if let exact = settings.snoozeStates?[
+            RemainingNotificationActionHandler
+                .remainingSnoozeKey(
+                    ruleID: rule.id.uuidString,
+                    chainStart: chainStart)] {
+            return exact
+        }
+        // A snooze held to the next day's 通知開始時刻 can
+        // outlast its own chain: the next chain of the same
+        // rule is the same target, so it stays paused until
+        // the resume, and the resume notification counts as
+        // that chain's first. Other rules are untouched.
+        guard let carried = settings.snoozeStates?.values
+            .filter({
+                $0.ruleID == rule.id.uuidString
+                    && $0.kind == "remaining"
+                    && $0.chainStart < chainStart
+                    && $0.resumeAt > chainStart
+            })
+            .max(by: { $0.pressedAt < $1.pressedAt })
+        else { return nil }
+        var adjusted = carried
+        adjusted.checksUsedBeforeResume = 0
+        return adjusted
+    }
+
+    /// The pressed 「あとで知らせる」 pause for one entry's
+    /// start/completion chain, pressed directly or through
+    /// a merged completion aggregate. An aggregate pause
+    /// carries the aggregate's chain start (the earliest
+    /// entry's first check), so it matches an entry whose
+    /// own first check is within the merge window of the
+    /// press; a later, newly started chain for the same
+    /// entry does not match.
+    private func snoozeState(
+        rule: RemainingNotificationRule, entryID: String,
+        phase: String, chainStart: Date,
+        definitionID: UUID? = nil,
+        scheduledDay: Date? = nil
+    ) -> RemainingNotificationSnoozeState? {
+        if let exact = settings.snoozeStates?[
+            RemainingNotificationActionHandler
+                .entrySnoozeKey(
+                    ruleID: rule.id.uuidString,
+                    entryID: entryID, phase: phase,
+                    chainStart: chainStart)] {
+            return exact
+        }
+        // The same target under a different assigned rule
+        // (a tag rule added since), or a task occurrence
+        // that only existed as a placeholder when its
+        // notification was reserved: the pause follows the
+        // target, and repeats resume under the current
+        // rule.
+        if let sameTarget = settings.snoozeStates?.values
+            .filter({ state in
+                guard state.phase == phase,
+                      abs(state.chainStart
+                          .timeIntervalSince(chainStart)) < 1
+                else { return false }
+                if state.entryID == entryID {
+                    return true
+                }
+                guard let definitionID, let scheduledDay,
+                      state.definitionID
+                          == definitionID.uuidString,
+                      let stateDay = state.scheduledDay else {
+                    return false
+                }
+                return Calendar.current.isDate(
+                    stateDay, inSameDayAs: scheduledDay)
+            })
+            .max(by: { $0.pressedAt < $1.pressedAt }) {
+            return sameTarget
+        }
+        guard phase == "completion",
+              let aggregate = settings.snoozeStates?[
+                RemainingNotificationActionHandler
+                    .aggregateEntrySnoozeKey(entryID: entryID)],
+              aggregate.entryIDs.contains(entryID),
+              chainStart <= aggregate.pressedAt
+                .addingTimeInterval(5 * 60) else {
+            return nil
+        }
+        return aggregate
     }
 
     private func isStoppedTiming(_ rule: RemainingNotificationRule, entryID: String, phase: String, chainStart: Date) -> Bool {
@@ -3315,6 +3788,7 @@ final class RemainingNotificationStore: ObservableObject {
         initialCount: Int? = nil,
         immediateDate: Date? = nil,
         scheduleStart: Date? = nil,
+        snooze: RemainingNotificationSnoozeState? = nil,
         occurrenceID: UUID? = nil,
         definitionID: UUID? = nil,
         scheduledDay: Date? = nil,
@@ -3329,6 +3803,81 @@ final class RemainingNotificationStore: ObservableObject {
         let maxCount = rule.maxCount ?? Int.max
         guard maxCount > 0, perChainLimit > 0 else { return }
         let threshold = now.addingTimeInterval(1)
+
+        func makeCandidate(
+            date: Date, isFirst: Bool, checksUsedAfter: Int
+        ) -> Candidate {
+            Candidate(
+                rule: rule,
+                chainStart: chainStart,
+                date: date,
+                occurrenceID: occurrenceID,
+                definitionID: definitionID,
+                scheduledDay: scheduledDay,
+                taskText: taskText,
+                isChainFirst: isFirst,
+                bodyText: bodyText,
+                notificationKind: notificationKind,
+                phase: phase,
+                entryID: entryID,
+                logicalDay: logicalDay,
+                checksUsedAfter: checksUsedAfter
+            )
+        }
+
+        if let snooze {
+            // 「あとで知らせる」 pressed on this chain: the
+            // repeats pause until the resume time, the
+            // snooze notification itself rings then (the
+            // preserved reservation, not a candidate here),
+            // and repeats resume from there at the rule's
+            // interval. The resume notification counts
+            // toward the maximum; checkpoints that would
+            // have rung while paused do not. A resume past
+            // the boundary (the rule's 終了時刻 included)
+            // produces no candidates: that one snooze
+            // notification is the last of the chain. A
+            // revival immediate date does not break the
+            // pause either.
+            guard rule.intervalMinutes != nil,
+                  snooze.resumeAt <= boundary else { return }
+            let resumeIndex = snooze.checksUsedBeforeResume
+            var count = resumeIndex + 1
+            var index = resumeIndex + 1
+            guard count < maxCount,
+                  var date = rule.resumedCheckpointDate(
+                    resumeDate: snooze.resumeAt,
+                    resumeIndex: resumeIndex,
+                    index: index) else { return }
+            // Skip resumed checkpoints already past, counting
+            // them: they rang (or were reserved) after the
+            // resume, unlike the paused ones.
+            while date <= threshold, count < maxCount {
+                count += 1
+                index += 1
+                guard let next = rule.resumedCheckpointDate(
+                    resumeDate: snooze.resumeAt,
+                    resumeIndex: resumeIndex,
+                    index: index) else { return }
+                date = next
+            }
+            var generated = 0
+            while date <= boundary, count < maxCount,
+                  generated < perChainLimit {
+                result.append(makeCandidate(
+                    date: date, isFirst: generated == 0,
+                    checksUsedAfter: count + 1))
+                generated += 1
+                count += 1
+                index += 1
+                guard let next = rule.resumedCheckpointDate(
+                    resumeDate: snooze.resumeAt,
+                    resumeIndex: resumeIndex,
+                    index: index) else { break }
+                date = next
+            }
+            return
+        }
         if let immediateDate {
             // Revival after remaining items returned from zero when no
             // checkpoint remains today. This becomes the new start, so
@@ -3338,21 +3887,9 @@ final class RemainingNotificationStore: ObservableObject {
             var index = 0
             var generated = 0
             while date <= boundary, count < maxCount, generated < perChainLimit {
-                result.append(Candidate(
-                    rule: rule,
-                    chainStart: chainStart,
-                    date: date,
-                    occurrenceID: occurrenceID,
-                    definitionID: definitionID,
-                    scheduledDay: scheduledDay,
-                    taskText: taskText,
-                    isChainFirst: generated == 0,
-                    bodyText: bodyText,
-                    notificationKind: notificationKind,
-                    phase: phase,
-                    entryID: entryID,
-                    logicalDay: logicalDay
-                ))
+                result.append(makeCandidate(
+                    date: date, isFirst: generated == 0,
+                    checksUsedAfter: count + 1))
                 generated += 1
                 count += 1
                 guard let gap = rule.gapAfterCheckpoint(index: index) else { break }
@@ -3383,21 +3920,9 @@ final class RemainingNotificationStore: ObservableObject {
             }
             var generated = 0
             while date <= boundary, count < maxCount, generated < perChainLimit {
-                result.append(Candidate(
-                    rule: rule,
-                    chainStart: chainStart,
-                    date: date,
-                    occurrenceID: occurrenceID,
-                    definitionID: definitionID,
-                    scheduledDay: scheduledDay,
-                    taskText: taskText,
-                    isChainFirst: generated == 0,
-                    bodyText: bodyText,
-                    notificationKind: notificationKind,
-                    phase: phase,
-                    entryID: entryID,
-                    logicalDay: logicalDay
-                ))
+                result.append(makeCandidate(
+                    date: date, isFirst: generated == 0,
+                    checksUsedAfter: count + 1))
                 generated += 1
                 count += 1
                 guard let gap = rule.gapAfterCheckpoint(index: index) else { break }
@@ -3405,21 +3930,10 @@ final class RemainingNotificationStore: ObservableObject {
                 index += 1
             }
         } else if (initialCount ?? 0) < maxCount, (scheduleStart ?? chainStart) > threshold, (scheduleStart ?? chainStart) <= boundary {
-            result.append(Candidate(
-                rule: rule,
-                chainStart: chainStart,
+            result.append(makeCandidate(
                 date: scheduleStart ?? chainStart,
-                occurrenceID: occurrenceID,
-                definitionID: definitionID,
-                scheduledDay: scheduledDay,
-                taskText: taskText,
-                isChainFirst: true,
-                bodyText: bodyText,
-                notificationKind: notificationKind,
-                phase: phase,
-                entryID: entryID,
-                logicalDay: logicalDay
-            ))
+                isFirst: true,
+                checksUsedAfter: (initialCount ?? 0) + 1))
         }
     }
 
@@ -3782,6 +4296,201 @@ enum RemainingNotificationActionHandler {
     static let completeActionID = "task.complete"
     static let skipActionID = "task.skip"
 
+    /// The category for one unfinished-item notification:
+    /// kind and phase decide the actions, and whether the
+    /// rule repeats decides once/repeat. Every category
+    /// carries 「あとで知らせる」; on a repeating chain it
+    /// pauses that target's repeats until the snooze time
+    /// and resumes them from there, while 「この通知を
+    /// 止める」 stops the chain for the day / until
+    /// completed. Scheduling and the snooze handler judge
+    /// through here so a snoozed notification keeps the
+    /// same actions as the one that was pressed.
+    static func categoryID(
+        kind: String?, phase: String?,
+        intervalMinutes: Int?
+    ) -> String {
+        let repeats = intervalMinutes != nil
+        if kind == "aggregate" {
+            return repeats
+                ? aggregateRepeatCategoryID
+                : aggregateOnceCategoryID
+        }
+        if phase == "start" {
+            return repeats
+                ? startRepeatCategoryID : startOnceCategoryID
+        }
+        if kind == "siteTiming" {
+            return repeats
+                ? siteCompletionRepeatCategoryID
+                : siteCompletionOnceCategoryID
+        }
+        if kind == "task" {
+            return repeats
+                ? taskRepeatCategoryID : taskOnceCategoryID
+        }
+        return repeats ? repeatCategoryID : onceCategoryID
+    }
+
+    static func stringUserInfo(
+        _ userInfo: [AnyHashable: Any]
+    ) -> [String: String] {
+        var result: [String: String] = [:]
+        for (key, value) in userInfo {
+            if let key = key as? String,
+               let value = value as? String {
+                result[key] = value
+            }
+        }
+        return result
+    }
+
+    // Snooze pause keys, defined once here: candidate
+    // generation, the press handler and the stop handler
+    // all name a paused target the same way.
+    static func remainingSnoozeKey(
+        ruleID: String, chainStart: Date
+    ) -> String {
+        "\(ruleID)|remaining|\(Int(chainStart.timeIntervalSince1970))"
+    }
+
+    static func entrySnoozeKey(
+        ruleID: String, entryID: String, phase: String,
+        chainStart: Date
+    ) -> String {
+        "\(ruleID)|entry|\(entryID)|\(phase)|\(Int(chainStart.timeIntervalSince1970))"
+    }
+
+    static func aggregateEntrySnoozeKey(
+        entryID: String
+    ) -> String {
+        "aggregateEntry|\(entryID)|completion"
+    }
+
+    /// Every pause key a notification's userInfo names: one
+    /// per entry for a merged completion aggregate, one
+    /// for an individual entry, one for a まとめ chain.
+    static func snoozeKeys(
+        userInfo: [String: String]
+    ) -> [String] {
+        guard let ruleID = userInfo["ruleID"] else {
+            return []
+        }
+        let chainStart = Date(
+            timeIntervalSince1970:
+                Double(userInfo["chainStart"] ?? "") ?? 0)
+        if let entryIDs = userInfo["entryIDs"],
+           !entryIDs.isEmpty {
+            return entryIDs.split(separator: ",")
+                .map(String.init)
+                .map { aggregateEntrySnoozeKey(entryID: $0) }
+        }
+        if let entryID = userInfo["entryID"],
+           !entryID.isEmpty,
+           let phase = userInfo["phase"] {
+            return [entrySnoozeKey(
+                ruleID: ruleID, entryID: entryID,
+                phase: phase, chainStart: chainStart)]
+        }
+        if userInfo["kind"] == "task",
+           let occurrenceID = userInfo["occurrenceID"] {
+            return [entrySnoozeKey(
+                ruleID: ruleID,
+                entryID: "task-\(occurrenceID)",
+                phase: userInfo["phase"] ?? "start",
+                chainStart: chainStart)]
+        }
+        return [remainingSnoozeKey(
+            ruleID: ruleID, chainStart: chainStart)]
+    }
+
+    /// Builds the pause state for one key from a pressed
+    /// (or preserved) notification. The counted
+    /// notifications come from the candidate's own record;
+    /// a notification reserved before that record existed
+    /// is estimated from its chain start, capped by the
+    /// rule's maximum.
+    static func snoozeState(
+        userInfo: [String: String],
+        key: String,
+        pressedAt: Date,
+        desiredResumeAt: Date,
+        resumeAt: Date,
+        rules: [RemainingNotificationRule],
+        now: Date
+    ) -> RemainingNotificationSnoozeState? {
+        guard let ruleID = userInfo["ruleID"] else {
+            return nil
+        }
+        let chainStart = Date(
+            timeIntervalSince1970:
+                Double(userInfo["chainStart"] ?? "") ?? 0)
+        let entryIDs = (userInfo["entryIDs"] ?? "")
+            .split(separator: ",").map(String.init)
+        let entryID = userInfo["entryID"]
+        let keyEntryID: String?
+        if key.hasPrefix("aggregateEntry|") {
+            keyEntryID = entryIDs.first {
+                aggregateEntrySnoozeKey(entryID: $0) == key
+            }
+        } else {
+            keyEntryID = entryID
+        }
+        let checksUsed: Int
+        if let keyEntryID,
+           let recorded = entryChecksUsed(
+               userInfo: userInfo, entryID: keyEntryID) {
+            checksUsed = recorded
+        } else if let recorded =
+            Int(userInfo["checksUsedAfter"] ?? "") {
+            checksUsed = recorded
+        } else if let rule = rules.first(where: {
+            $0.id.uuidString == ruleID
+        }) {
+            let counted = rule.checkpointCount(
+                start: chainStart, through: now)
+            checksUsed = min(
+                max(counted, 1), rule.maxCount ?? Int.max)
+        } else {
+            checksUsed = 1
+        }
+        return RemainingNotificationSnoozeState(
+            ruleID: ruleID,
+            kind: userInfo["kind"],
+            phase: userInfo["phase"],
+            entryID: keyEntryID,
+            entryIDs: key.hasPrefix("aggregateEntry|")
+                ? (keyEntryID.map { [$0] } ?? [])
+                : entryIDs,
+            occurrenceID: userInfo["occurrenceID"],
+            definitionID: userInfo["definitionID"],
+            scheduledDay: Double(userInfo["scheduledDay"] ?? "")
+                .map { Date(timeIntervalSince1970: $0) },
+            chainStart: chainStart,
+            logicalDay: Double(userInfo["logicalDay"] ?? "")
+                .map { Date(timeIntervalSince1970: $0) },
+            pressedAt: pressedAt,
+            desiredResumeAt: desiredResumeAt,
+            resumeAt: resumeAt,
+            checksUsedBeforeResume: max(0, checksUsed),
+            userInfo: userInfo)
+    }
+
+    private static func entryChecksUsed(
+        userInfo: [String: String], entryID: String
+    ) -> Int? {
+        for part in (userInfo["entryChecksUsedAfter"] ?? "")
+            .split(separator: ",") {
+            let pair = part.split(
+                separator: ":", maxSplits: 1)
+            if pair.count == 2,
+               String(pair[0]) == entryID {
+                return Int(pair[1])
+            }
+        }
+        return nil
+    }
+
     static func registerCategories() {
         let stop = UNNotificationAction(identifier: stopActionID, title: "この通知を止める", options: [])
         let snooze = UNNotificationAction(identifier: snoozeActionID, title: "あとで知らせる", options: [])
@@ -3791,7 +4500,7 @@ enum RemainingNotificationActionHandler {
         let pause = UNNotificationAction(identifier: pauseActionID, title: "一時停止", options: [])
         let repeatCategory = UNNotificationCategory(
             identifier: repeatCategoryID,
-            actions: [stop],
+            actions: [stop, snooze],
             intentIdentifiers: [],
             options: []
         )
@@ -3803,7 +4512,7 @@ enum RemainingNotificationActionHandler {
         )
         let taskRepeatCategory = UNNotificationCategory(
             identifier: taskRepeatCategoryID,
-            actions: [pause, complete, skip, stop],
+            actions: [pause, complete, skip, stop, snooze],
             intentIdentifiers: [],
             options: []
         )
@@ -3815,7 +4524,7 @@ enum RemainingNotificationActionHandler {
         )
         let startRepeatCategory = UNNotificationCategory(
             identifier: startRepeatCategoryID,
-            actions: [start, skip, stop],
+            actions: [start, skip, stop, snooze],
             intentIdentifiers: [],
             options: []
         )
@@ -3827,7 +4536,7 @@ enum RemainingNotificationActionHandler {
         )
         let siteCompletionRepeatCategory = UNNotificationCategory(
             identifier: siteCompletionRepeatCategoryID,
-            actions: [complete, skip, stop],
+            actions: [complete, skip, stop, snooze],
             intentIdentifiers: [],
             options: []
         )
@@ -3839,7 +4548,7 @@ enum RemainingNotificationActionHandler {
         )
         let aggregateRepeatCategory = UNNotificationCategory(
             identifier: aggregateRepeatCategoryID,
-            actions: [stop],
+            actions: [stop, snooze],
             intentIdentifiers: [],
             options: []
         )
@@ -3874,6 +4583,13 @@ enum RemainingNotificationActionHandler {
             for entryID in entryIDsText.split(separator: ",").map(String.init) {
                 settings.stoppedChains["\(ruleID)|\(entryID)|completion"] = chainStartValue
             }
+            // Stopping also ends any snooze pause on the
+            // same targets: a pause must not revive a
+            // stopped chain.
+            clearSnoozeStates(
+                in: &settings,
+                keys: snoozeKeys(
+                    userInfo: stringUserInfo(userInfo)))
             settings.save()
             finishStop {
                 await removePendingTimingNotificationsAndWait(
@@ -3884,6 +4600,10 @@ enum RemainingNotificationActionHandler {
         if let entryID = userInfo["entryID"] as? String, !entryID.isEmpty,
            let phase = userInfo["phase"] as? String {
             settings.stoppedChains["\(ruleID)|\(entryID)|\(phase)"] = chainStartValue
+            clearSnoozeStates(
+                in: &settings,
+                keys: snoozeKeys(
+                    userInfo: stringUserInfo(userInfo)))
             settings.save()
             finishStop {
                 await removePendingTimingNotificationsAndWait(
@@ -3900,6 +4620,10 @@ enum RemainingNotificationActionHandler {
             // so settings saved by older versions keep their meaning.
             let chainStart = Double(userInfo["chainStart"] as? String ?? "") ?? Date().timeIntervalSince1970
             settings.stoppedChains["\(ruleID)|task|\(occurrenceID)"] = chainStart
+            clearSnoozeStates(
+                in: &settings,
+                keys: snoozeKeys(
+                    userInfo: stringUserInfo(userInfo)))
             settings.save()
             finishStop {
                 await removePendingTaskNotificationsAndWait(
@@ -3919,6 +4643,16 @@ enum RemainingNotificationActionHandler {
                 settings.stoppedRuleIDs.append(ruleID)
             }
         }
+        switch stopMode {
+        case .sameDay:
+            clearSnoozeStates(
+                in: &settings,
+                keys: snoozeKeys(
+                    userInfo: stringUserInfo(userInfo)))
+        case .untilStoppedOrCompleted:
+            clearSnoozeStates(
+                in: &settings, ruleID: ruleID)
+        }
         settings.save()
 
         finishStop {
@@ -3928,6 +4662,30 @@ enum RemainingNotificationActionHandler {
                 $0.hasPrefix("remaining.\(ruleID).") || $0.hasPrefix("remaining.snooze.\(ruleID)")
             })
         }
+    }
+
+    static func clearSnoozeStates(
+        in settings: inout RemainingNotificationSettings,
+        keys: [String]
+    ) {
+        guard var states = settings.snoozeStates else {
+            return
+        }
+        for key in keys {
+            states[key] = nil
+        }
+        settings.snoozeStates = states.isEmpty ? nil : states
+    }
+
+    static func clearSnoozeStates(
+        in settings: inout RemainingNotificationSettings,
+        ruleID: String
+    ) {
+        guard var states = settings.snoozeStates else {
+            return
+        }
+        states = states.filter { $0.value.ruleID != ruleID }
+        settings.snoozeStates = states.isEmpty ? nil : states
     }
 
     /// After a stop, rebuilds the notifications straight away
@@ -3963,7 +4721,8 @@ enum RemainingNotificationActionHandler {
     }
 
     static func removePendingTaskNotificationsAndWait(
-        userInfo: [AnyHashable: Any]
+        userInfo: [AnyHashable: Any],
+        includeSnoozes: Bool = true
     ) async {
         guard let ruleID = userInfo["ruleID"] as? String,
               let occurrenceID = userInfo["occurrenceID"] as? String else { return }
@@ -3972,6 +4731,10 @@ enum RemainingNotificationActionHandler {
         let center = UNUserNotificationCenter.current()
         let pending = await center.pendingNotificationRequests()
         center.removePendingNotificationRequests(withIdentifiers: pending.filter { request in
+            if !includeSnoozes,
+               request.identifier.hasPrefix("remaining.snooze.") {
+                return false
+            }
             if request.identifier.hasPrefix("remaining.\(ruleID).task.\(occurrenceID).")
                 || request.identifier == "remaining.snooze.\(ruleID).task.\(occurrenceID)" {
                 return true
@@ -3999,7 +4762,8 @@ enum RemainingNotificationActionHandler {
     }
 
     static func removePendingTimingNotificationsAndWait(
-        userInfo: [AnyHashable: Any]
+        userInfo: [AnyHashable: Any],
+        includeSnoozes: Bool = true
     ) async {
         let entryIDs: [String]
         if let text = userInfo["entryIDs"] as? String, !text.isEmpty {
@@ -4013,6 +4777,10 @@ enum RemainingNotificationActionHandler {
         let center = UNUserNotificationCenter.current()
         let pending = await center.pendingNotificationRequests()
         center.removePendingNotificationRequests(withIdentifiers: pending.filter { request in
+            if !includeSnoozes,
+               request.identifier.hasPrefix("remaining.snooze.") {
+                return false
+            }
             let info = request.content.userInfo
             if let infoEntryIDs = info["entryIDs"] as? String {
                 let ids = infoEntryIDs.split(separator: ",").map(String.init)
@@ -4031,48 +4799,158 @@ enum RemainingNotificationActionHandler {
         }
     }
 
+    /// 「あとで知らせる」: reserve the same notification at
+    /// the later of the snooze setting from now and that
+    /// day's 通知開始時刻, pause only the pressed target's
+    /// repeats until then, and let them resume from there
+    /// (candidate generation reads the pause state). Other
+    /// tasks and other rules keep notifying. The pending
+    /// repeats of the pressed target are removed here so
+    /// none rings before the rebuild; the rebuild (screen
+    /// or background entrance) reserves the resumed
+    /// repeats and refills the budget.
     static func handleSnooze(content: UNNotificationContent, userInfo: [AnyHashable: Any]) async {
         guard let ruleID = userInfo["ruleID"] as? String,
-              let settings = RemainingNotificationSettings.load(),
+              var settings = RemainingNotificationSettings.load(),
               settings.effectiveMasterEnabled else { return }
-        let kind = userInfo["kind"] as? String
+        let now = Date()
+        let info = stringUserInfo(userInfo)
+        let kind = info["kind"]
         let isTask = kind == "task"
+        let rule = settings.rules.first {
+            $0.id.uuidString == ruleID
+        }
+        let intervalMinutes = Int(info["intervalMinutes"] ?? "")
+            ?? rule?.intervalMinutes
+        let desiredResumeAt = now.addingTimeInterval(
+            TimeInterval(max(1, settings.snoozeMinutes) * 60))
+        let context = RemainingNotificationContext(
+            items: [],
+            dayPeriodOverrides: DayPeriodStore.load(),
+            dayBoundaryMinutes: DayBoundary.currentMinutes)
+        let resumeAt = RemainingNotificationStore
+            .snoozeResumeDate(
+                desiredResumeAt: desiredResumeAt,
+                context: context)
+        let keys = snoozeKeys(userInfo: info)
+        var states = settings.snoozeStates ?? [:]
+        var newStates: [String: RemainingNotificationSnoozeState] = [:]
+        for key in keys {
+            if let state = snoozeState(
+                userInfo: info, key: key, pressedAt: now,
+                desiredResumeAt: desiredResumeAt,
+                resumeAt: resumeAt,
+                rules: settings.rules, now: now) {
+                states[key] = state
+                newStates[key] = state
+            }
+        }
+        settings.snoozeStates = states.isEmpty ? nil : states
+        settings.save()
+
         let snoozed = UNMutableNotificationContent()
         snoozed.title = content.title
         snoozed.body = content.body
         snoozed.sound = .default
-        if kind == "aggregate" {
-            snoozed.categoryIdentifier = aggregateOnceCategoryID
-        } else if userInfo["phase"] as? String == "start" {
-            snoozed.categoryIdentifier = startOnceCategoryID
-        } else {
-            snoozed.categoryIdentifier = isTask
-                ? taskOnceCategoryID
-                : (kind == "siteTiming" ? siteCompletionOnceCategoryID : onceCategoryID)
+        snoozed.categoryIdentifier = categoryID(
+            kind: kind, phase: info["phase"],
+            intervalMinutes: intervalMinutes)
+        var snoozedInfo = info
+        snoozedInfo["snoozeResumeAt"] =
+            String(resumeAt.timeIntervalSince1970)
+        if let intervalMinutes {
+            snoozedInfo["intervalMinutes"] =
+                String(intervalMinutes)
         }
-        snoozed.userInfo = userInfo
-        let trigger = UNTimeIntervalNotificationTrigger(
-            timeInterval: TimeInterval(max(1, settings.snoozeMinutes) * 60),
-            repeats: false
-        )
+        // The resume notification itself counts toward the
+        // maximum, so pressing it again resumes the count
+        // from there.
+        if let checks = newStates.values
+            .map(\.checksUsedBeforeResume).max() {
+            snoozedInfo["checksUsedAfter"] = String(checks + 1)
+        }
+        if !newStates.isEmpty,
+           info["entryIDs"] != nil {
+            snoozedInfo["entryChecksUsedAfter"] = newStates
+                .values
+                .compactMap { state in
+                    state.entryID.map {
+                        "\($0):\(state.checksUsedBeforeResume + 1)"
+                    }
+                }
+                .sorted()
+                .joined(separator: ",")
+        }
+        snoozed.userInfo = snoozedInfo
+        let components = Calendar.current.dateComponents(
+            [.year, .month, .day, .hour, .minute, .second],
+            from: resumeAt)
+        let trigger = UNCalendarNotificationTrigger(
+            dateMatching: components, repeats: false)
         // A task snooze is identified per occurrence so several tasks under
         // one rule do not overwrite each other's snooze reservation.
         let identifier: String
-        if let entryID = userInfo["entryID"] as? String, !entryID.isEmpty {
-            identifier = "remaining.snooze.\(ruleID).entry.\(entryID).\(userInfo["phase"] as? String ?? "start")"
-        } else if let entryIDs = userInfo["entryIDs"] as? String, !entryIDs.isEmpty {
+        if let entryID = info["entryID"], !entryID.isEmpty {
+            identifier = "remaining.snooze.\(ruleID).entry.\(entryID).\(info["phase"] ?? "start")"
+        } else if let entryIDs = info["entryIDs"], !entryIDs.isEmpty {
             identifier = "remaining.snooze.\(ruleID).aggregate.\(entryIDs)"
-        } else if isTask, let occurrenceID = userInfo["occurrenceID"] as? String {
+        } else if isTask, let occurrenceID = info["occurrenceID"] {
             identifier = "remaining.snooze.\(ruleID).task.\(occurrenceID)"
         } else {
             identifier = "remaining.snooze.\(ruleID)"
         }
-        await NotificationBudget.add(
+        let added = await NotificationBudget.add(
             UNNotificationRequest(identifier: identifier, content: snoozed, trigger: trigger)
         )
+        guard added else {
+            // No resume notification could be reserved:
+            // do not leave the repeats paused with nothing
+            // to resume them.
+            if var current = RemainingNotificationSettings.load() {
+                var currentStates = current.snoozeStates ?? [:]
+                for (key, state) in newStates
+                where currentStates[key]?.pressedAt
+                    == state.pressedAt {
+                    currentStates[key] = nil
+                }
+                current.snoozeStates = currentStates.isEmpty
+                    ? nil : currentStates
+                current.save()
+            }
+            return
+        }
+        // Remove the pressed target's pending repeats (not
+        // the snooze just reserved, not other targets).
+        if info["entryIDs"] != nil || info["entryID"] != nil {
+            await removePendingTimingNotificationsAndWait(
+                userInfo: userInfo, includeSnoozes: false)
+        } else if isTask {
+            await removePendingTaskNotificationsAndWait(
+                userInfo: userInfo, includeSnoozes: false)
+        } else {
+            let center = UNUserNotificationCenter.current()
+            let pending = await center
+                .pendingNotificationRequests()
+            center.removePendingNotificationRequests(
+                withIdentifiers: pending.filter { request in
+                    guard !request.identifier.hasPrefix(
+                        "remaining.snooze.") else {
+                        return false
+                    }
+                    let requestInfo =
+                        request.content.userInfo
+                    return requestInfo["kind"] as? String
+                        == "remaining"
+                        && requestInfo["ruleID"] as? String
+                            == ruleID
+                        && requestInfo["chainStart"] as? String
+                            == info["chainStart"]
+                }.map(\.identifier))
+        }
         await MainActor.run {
             NotificationCenter.default.post(name: Notification.Name("pocketLink.notificationsChanged"), object: nil)
         }
+        await BackgroundHomeUpdater.runIfAppNotActive()
     }
 }
 

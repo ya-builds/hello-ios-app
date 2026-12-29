@@ -1885,6 +1885,10 @@ struct SettingsBackup: Codable {
     /// name revives the same tag. Optional so older backup
     /// files still decode; missing means none were recorded.
     var deletedTags: [CoreTagRecord]? = nil
+    /// Whether diagnostics are recorded at all (the overall
+    /// switch). Optional so older backup files still decode;
+    /// missing keeps the current value.
+    var diagnosticEnabled: Bool? = nil
     /// Whether background-entrance runs record diagnostics.
     /// Optional so older backup files still decode; missing
     /// keeps the current value.
@@ -1920,7 +1924,7 @@ struct SettingsBackup: Codable {
              backupCleanupAfterBackup, pointsRecordRetentionDays,
              backupSavedPagesFrequency,
              backupSavedPagesEveryCount, deletedTags,
-             backgroundDiagnosticEnabled,
+             diagnosticEnabled, backgroundDiagnosticEnabled,
              backgroundDiagnosticIncludeInBackup,
              backgroundDiagnosticLines
     }
@@ -2488,6 +2492,7 @@ extension SettingsBackup {
             backupSavedPagesFrequency: nil,
             backupSavedPagesEveryCount: nil,
             deletedTags: nil,
+            diagnosticEnabled: nil,
             backgroundDiagnosticEnabled: nil,
             backgroundDiagnosticIncludeInBackup: nil,
             backgroundDiagnosticLines: nil)
@@ -2669,6 +2674,9 @@ extension SettingsBackup {
         deletedTags = container.tolerantOptionalArray(
             CoreTagRecord.self, forKey: .deletedTags,
             label: "削除済みタグ")
+        diagnosticEnabled = container.tolerantOptional(
+            Bool.self, forKey: .diagnosticEnabled,
+            label: AppSettings.label(.diagnosticEnabled))
         backgroundDiagnosticEnabled = container.tolerantOptional(
             Bool.self, forKey: .backgroundDiagnosticEnabled,
             label: AppSettings.label(.backgroundDiagnosticEnabled))
@@ -3602,6 +3610,7 @@ struct ContentView: View {
     @AppStorage(AppSettings.key(.shortcutTaskAddAllowed)) private var shortcutTaskAddAllowed = AppSettings.defaultBool(.shortcutTaskAddAllowed)
     @AppStorage(AppSettings.key(.shortcutTaskAddConfirmation)) private var shortcutTaskAddConfirmation = AppSettings.defaultBool(.shortcutTaskAddConfirmation)
     @AppStorage(AppSettings.key(.shareSiteConfirmation)) private var shareSiteConfirmation = AppSettings.defaultBool(.shareSiteConfirmation)
+    @AppStorage(AppSettings.key(.diagnosticEnabled)) private var diagnosticEnabled = AppSettings.defaultBool(.diagnosticEnabled)
     @AppStorage(AppSettings.key(.backgroundDiagnosticEnabled)) private var backgroundDiagnosticEnabled = AppSettings.defaultBool(.backgroundDiagnosticEnabled)
     @AppStorage(AppSettings.key(.backgroundDiagnosticIncludeInBackup)) private var backgroundDiagnosticIncludeInBackup = AppSettings.defaultBool(.backgroundDiagnosticIncludeInBackup)
     @AppStorage(AppSettings.key(.appLockEnabled)) private var appLockEnabled = AppSettings.defaultBool(.appLockEnabled)
@@ -8866,6 +8875,7 @@ struct ContentView: View {
             pageDiagnosticText: pageDiagnosticText,
             pomodoroDiagnosticText: pomodoroDiagnosticText,
             backgroundDiagnosticText: backgroundDiagnosticText,
+            diagnosticEnabled: $diagnosticEnabled,
             backgroundDiagnosticEnabled: $backgroundDiagnosticEnabled,
             backgroundDiagnosticIncludeInBackup:
                 $backgroundDiagnosticIncludeInBackup,
@@ -8926,7 +8936,7 @@ struct ContentView: View {
             }
         }
     } message: {
-        Text("次の設定が初期値に戻ります。表示・動作（表示形式、最初に表示するタグ、取得条件、並び替え、起動時、アプリの文字サイズ、サイトの文字サイズ、標準のバッジ対象とタグごとの過ごし方、過ごし方の期間、過ごし方ごとの通知開始時刻、休みの日の予定名と登録先カレンダー（カレンダー側に入れた予定は消えません）、スワイプ左右を入れ替え、済み・やらないの表示、自動更新・保存、繰り返しの作成予定を表示、サイト設定の並び替えと絞り込み）、キャラクター・テーマ色・テーマ選択と特別背景・背景画像（写真も削除されます）・アプリアイコン、ウィジェット／Live Activity／Dynamic Island（ウィジェットの文字サイズ・色を含む新しいウィジェットの初期値、背景写真も削除されます）、Apple Watch、ポモドーロ（プリセットも消えます）、ヘルスケア、天気、未完了通知ルール、時報（全部消えます）、日替わり処理で昨日分の通知を消す設定、リマインダー（全部消えます）、署名通知とバックアップ通知、自動バックアップ（保存先・世代・曜日、保存ページを含める頻度・回数、Cookieを含めるかどうか、バックアップ後に自動お掃除）と同期コピー先、タイムアウト、タグ色・タグバー非表示・タグ表示順、日替わり時刻、小説モードの文字サイズと小説ドメイン設定を含む小説モード設定、タスク追加許可、共有シート追加の確認画面、Face IDロック。\n消えないもの: 過ごし方（名前・色・印と、増やした過ごし方の登録先カレンダー・予定名）、登録サイト、タスク、済み記録・スタンプ、ポイント・解放、各サイトの記録（保存ページや小説の続き位置も消えません）、長押しで個別に変えたウィジェット設定（初期化とバックアップの対象外です）、ダウンロード済みのポモドーロ環境音。")
+        Text("次の設定が初期値に戻ります。表示・動作（表示形式、最初に表示するタグ、取得条件、並び替え、起動時、アプリの文字サイズ、サイトの文字サイズ、標準のバッジ対象とタグごとの過ごし方、過ごし方の期間、過ごし方ごとの通知開始時刻、休みの日の予定名と登録先カレンダー（カレンダー側に入れた予定は消えません）、スワイプ左右を入れ替え、済み・やらないの表示、自動更新・保存、繰り返しの作成予定を表示、サイト設定の並び替えと絞り込み）、キャラクター・テーマ色・テーマ選択と特別背景・背景画像（写真も削除されます）・アプリアイコン、ウィジェット／Live Activity／Dynamic Island（ウィジェットの文字サイズ・色を含む新しいウィジェットの初期値、背景写真も削除されます）、Apple Watch、ポモドーロ（プリセットも消えます）、ヘルスケア、天気、未完了通知ルール、時報（全部消えます）、日替わり処理で昨日分の通知を消す設定、リマインダー（全部消えます）、署名通知とバックアップ通知、自動バックアップ（保存先・世代・曜日、保存ページを含める頻度・回数、Cookieを含めるかどうか、バックアップ後に自動お掃除）と同期コピー先、診断の記録（全体と裏処理、バックアップに含めるかどうか）、タイムアウト、タグ色・タグバー非表示・タグ表示順、日替わり時刻、小説モードの文字サイズと小説ドメイン設定を含む小説モード設定、タスク追加許可、共有シート追加の確認画面、Face IDロック。\n消えないもの: 過ごし方（名前・色・印と、増やした過ごし方の登録先カレンダー・予定名）、登録サイト、タスク、済み記録・スタンプ、ポイント・解放、各サイトの記録（保存ページや小説の続き位置も消えません）、長押しで個別に変えたウィジェット設定（初期化とバックアップの対象外です）、ダウンロード済みのポモドーロ環境音。")
     }
     .onAppear {
         pageDiagnosticText = PageDiagnostic.text
@@ -10982,6 +10992,9 @@ struct ContentView: View {
         shortcutTaskAddAllowed = AppSettings.resetBool(.shortcutTaskAddAllowed)
         shortcutTaskAddConfirmation = AppSettings.resetBool(.shortcutTaskAddConfirmation)
         shareSiteConfirmation = AppSettings.resetBool(.shareSiteConfirmation)
+        diagnosticEnabled =
+            AppSettings.resetBool(.diagnosticEnabled)
+        DiagnosticRecordingStore.mirrorCurrentValue()
         backgroundDiagnosticEnabled =
             AppSettings.resetBool(.backgroundDiagnosticEnabled)
         backgroundDiagnosticIncludeInBackup =
@@ -12757,6 +12770,10 @@ struct ContentView: View {
                 ?? AppSettings.defaultBool(.shareSiteConfirmation)
             // Missing in an older backup keeps the current
             // value; a written value restores as written.
+            if let enabled = settings.diagnosticEnabled {
+                diagnosticEnabled = enabled
+                DiagnosticRecordingStore.mirrorCurrentValue()
+            }
             if let enabled = settings.backgroundDiagnosticEnabled {
                 backgroundDiagnosticEnabled = enabled
             }
@@ -14301,6 +14318,7 @@ struct ContentView: View {
                 "pointsRecordRetentionDays",
                 "backupSavedPagesFrequency",
                 "backupSavedPagesEveryCount", "deletedTags",
+                "diagnosticEnabled",
                 "backgroundDiagnosticEnabled",
                 "backgroundDiagnosticIncludeInBackup",
                 "backgroundDiagnosticLines"
@@ -14682,6 +14700,7 @@ extension URL: @retroactive Identifiable { public var id: String { absoluteStrin
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("7.100", ["あとで知らせる通知と、診断の記録を見直しました。"]),
         ("7.99", ["過ごし方を増やせるようにしました。"]),
         ("7.98", ["過ごし方ごとに、未完了通知を始める時刻を設定できるようにしました。サイト更新が時間切れになる問題を直しました。"]),
         ("7.97", ["小説画面を見直しました。"]),
@@ -18388,6 +18407,7 @@ struct DataDiagnosticResetSectionsView: View {
     let pageDiagnosticText: String
     let pomodoroDiagnosticText: String
     let backgroundDiagnosticText: String
+    @Binding var diagnosticEnabled: Bool
     @Binding var backgroundDiagnosticEnabled: Bool
     @Binding var backgroundDiagnosticIncludeInBackup: Bool
     let onClearDiagnostics: () -> Void
@@ -18422,6 +18442,13 @@ struct DataDiagnosticResetSectionsView: View {
     var body: some View {
         Section {
             DisclosureGroup("診断", isExpanded: $diagnosticExpanded) {
+                Toggle(
+                    AppSettings.label(.diagnosticEnabled),
+                    isOn: $diagnosticEnabled)
+                    .onChange(of: diagnosticEnabled) { _, _ in
+                        DiagnosticRecordingStore
+                            .mirrorCurrentValue()
+                    }
                 DiagnosticLinesView(
                     title: "サイト・保存ページ",
                     text: pageDiagnosticText)
@@ -18431,7 +18458,8 @@ struct DataDiagnosticResetSectionsView: View {
                 Toggle(
                     AppSettings.label(.backgroundDiagnosticEnabled),
                     isOn: $backgroundDiagnosticEnabled)
-                if backgroundDiagnosticEnabled {
+                if diagnosticEnabled
+                    && backgroundDiagnosticEnabled {
                     Toggle(
                         AppSettings.label(
                             .backgroundDiagnosticIncludeInBackup),
@@ -18590,6 +18618,7 @@ enum PageDiagnostic {
         UserDefaults.standard.removeObject(forKey: key)
     }
     static func record(_ line: String) {
+        guard DiagnosticRecordingStore.isEnabled else { return }
         lock.lock()
         defer { lock.unlock() }
         let formatter = DateFormatter()

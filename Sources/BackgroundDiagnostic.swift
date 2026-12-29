@@ -7,6 +7,10 @@ import UIKit
 /// failure leaves a trace: which entrance ran, which stage it
 /// reached, and why a stage was skipped or failed.
 ///
+/// The overall 「診断を記録する」 switch stops this log
+/// too; with it on, the existing 「裏処理の診断を記録する」
+/// switch decides this log alone. The overall switch wins.
+///
 /// Lines carry only the date/time, entrance name, stage name,
 /// result, elapsed time, a reason code, counts, the app state
 /// and whether protected data was readable. Site names, titles,
@@ -21,7 +25,8 @@ import UIKit
 /// guessing.
 ///
 /// The lines themselves are not part of settings reset.
-/// They travel in a backup only when recording is on and
+/// They travel in a backup only when overall recording,
+/// background recording and
 /// the user left "診断記録をバックアップに含める" on
 /// (its default); restoring merges them with the lines
 /// already on the device instead of replacing them.
@@ -33,18 +38,22 @@ enum BackgroundDiagnostic {
     /// lines; lines already recorded stay until the user
     /// clears the diagnostics.
     static var isRecordingEnabled: Bool {
-        AppSettings.bool(.backgroundDiagnosticEnabled)
+        DiagnosticRecordingStore.isEnabled
+            && AppSettings.bool(.backgroundDiagnosticEnabled)
     }
 
     /// Whether recorded lines travel in a backup (default
-    /// on). Meaningful only while recording is on; the
-    /// settings screen shows the switch only then.
+    /// on). Meaningful only while overall and background
+    /// recording are both on; the settings screen shows
+    /// the switch only then, and `backupLines` judges the
+    /// same way.
     static var isIncludedInBackup: Bool {
         AppSettings.bool(.backgroundDiagnosticIncludeInBackup)
     }
 
     /// Lines to write into a backup, or nil when they must
-    /// not travel (recording off, or inclusion off). An
+    /// not travel (overall or background recording off, or
+    /// inclusion off). An
     /// empty array means inclusion is on but nothing has
     /// been recorded yet, which restore tells apart from
     /// a backup that never carried the lines.
@@ -114,6 +123,7 @@ enum BackgroundDiagnostic {
         reason: String? = nil,
         counts: String? = nil
     ) {
+        guard isRecordingEnabled else { return }
         let formatter = DateFormatter()
         formatter.dateFormat = "yyyy-MM-dd HH:mm:ss"
         formatter.locale = Locale(identifier: "en_US_POSIX")

@@ -3156,13 +3156,16 @@ enum CombinedBackupBuilder {
             backupSavedPagesFrequency: BackupSettingsStore.shared.savedPagesFrequency,
             backupSavedPagesEveryCount: BackupSettingsStore.shared.savedPagesEveryCount,
             deletedTags: deletedTags,
+            diagnosticEnabled:
+                AppSettings.bool(.diagnosticEnabled),
             backgroundDiagnosticEnabled:
                 AppSettings.bool(.backgroundDiagnosticEnabled),
             backgroundDiagnosticIncludeInBackup:
                 AppSettings.bool(
                     .backgroundDiagnosticIncludeInBackup),
-            // Lines travel only when recording and
-            // inclusion are both on; nil otherwise.
+            // Lines travel only when overall recording,
+            // background recording and inclusion are all
+            // on; nil otherwise.
             backgroundDiagnosticLines:
                 BackgroundDiagnostic.backupLines
         )

@@ -2642,6 +2642,7 @@ enum PomodoroDiagnostic {
     }
 
     static func record(_ line: String) {
+        guard DiagnosticRecordingStore.isEnabled else { return }
         lock.lock()
         defer { lock.unlock() }
         let formatter = DateFormatter()
@@ -2710,6 +2711,7 @@ enum PomodoroDiagnostic {
     static func recordIfChanged(
         key: String, comparison: String, _ line: String
     ) {
+        guard DiagnosticRecordingStore.isEnabled else { return }
         lock.lock()
         let changed = lastLineByKey[key] != comparison
         if changed { lastLineByKey[key] = comparison }
