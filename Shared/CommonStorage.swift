@@ -46,8 +46,23 @@ enum AppGroupResolver {
         // groups this process was actually signed with
         // and use one whose container is reachable, so
         // direct iloader installs link up the same way.
-        let signed = signedAppGroups()
-        let reachable = signed.filter {
+        var candidates = signedAppGroups()
+        // iloader-style signers register the group as
+        // group.<bundle id> (the bundle id itself may
+        // carry a team suffix). Try those shapes too;
+        // only a reachable container is ever used.
+        if let bundleID = Bundle.main.bundleIdentifier {
+            candidates.append("group.\(bundleID)")
+            let parts = bundleID.split(separator: ".")
+            if parts.count > 3 {
+                candidates.append(
+                    "group."
+                        + parts.dropLast()
+                            .joined(separator: "."))
+            }
+        }
+        candidates.append(fallbackID)
+        let reachable = candidates.filter {
             FileManager.default.containerURL(
                 forSecurityApplicationGroupIdentifier: $0)
                 != nil
@@ -64,6 +79,24 @@ enum AppGroupResolver {
     /// through the Security framework's task API. Empty
     /// when the API is unavailable or no group was
     /// granted; callers then use the fallback ID.
+    /// For the settings diagnostic: what this process
+    /// was signed with, so a signer that strips the
+    /// group can be told apart from a name mismatch.
+    static var signedGroupsDiagnostic: String {
+        let signed = signedAppGroups()
+        let alt = (Bundle.main.object(
+            forInfoDictionaryKey: "ALTAppGroups")
+            as? [String]) ?? []
+        return "署名App Group: "
+            + (signed.isEmpty
+                ? "なし" : signed.joined(separator: ", "))
+            + " / ALTAppGroups: "
+            + (alt.isEmpty
+                ? "なし" : alt.joined(separator: ", "))
+            + " / Bundle ID: "
+            + (Bundle.main.bundleIdentifier ?? "不明")
+    }
+
     private static func signedAppGroups() -> [String] {
         guard let task = SecTaskCreateFromSelf(nil),
               let value = SecTaskCopyValueForEntitlement(

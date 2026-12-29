@@ -1768,6 +1768,10 @@ struct PhoneWidgetSettingsSection: View {
                       systemImage: "exclamationmark.triangle.fill")
                     .font(.caption)
                     .foregroundStyle(.orange)
+                Text(AppGroupResolver.signedGroupsDiagnostic)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .textSelection(.enabled)
             } else if let snapshot = PhoneWidgetStore.loadSnapshot() {
                 Label("共有できています（\(snapshot.days.first?.entries.count ?? 0)件・\(snapshot.generatedAt.formatted(date: .omitted, time: .shortened))更新）",
                       systemImage: "checkmark.circle.fill")

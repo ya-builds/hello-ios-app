@@ -14309,6 +14309,9 @@ extension URL: @retroactive Identifiable { public var id: String { absoluteStrin
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("7.90", [
+            "iloaderでIPAを直接入れた場合でも、ウィジェットやポモドーロ、共有シートからの追加が連動するようにしました。",
+        ]),
         ("7.89", [
             "iloaderでIPAを直接入れた場合でも、ウィジェットやポモドーロ、共有シートからの追加が連動するようにしました。",
         ]),
