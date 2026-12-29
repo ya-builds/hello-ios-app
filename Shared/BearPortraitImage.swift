@@ -260,23 +260,40 @@ enum BearPortraitImage {
         if let cached = resizedCache.object(forKey: key) {
             return cached
         }
-        let format = UIGraphicsImageRendererFormat()
-        format.scale = pixelScale
-        format.opaque = false
-        let renderer = UIGraphicsImageRenderer(
-            size: targetSize, format: format)
-        let resized = renderer.image { _ in
-            // Aspect-fit, centred, matching the scaledToFit
-            // the views apply to the original.
-            let scale = min(targetSize.width / image.size.width,
-                            targetSize.height / image.size.height)
-            let fitted = CGSize(width: image.size.width * scale,
-                                height: image.size.height * scale)
-            image.draw(in: CGRect(
-                x: (targetSize.width - fitted.width) / 2,
-                y: (targetSize.height - fitted.height) / 2,
-                width: fitted.width, height: fitted.height))
+        // CoreGraphics instead of UIGraphicsImageRenderer:
+        // this file is shared with the Watch targets, where
+        // UIGraphicsImageRenderer is unavailable.
+        guard let cgImage = image.cgImage,
+              let context = CGContext(
+                data: nil,
+                width: Int(targetPixels.width),
+                height: Int(targetPixels.height),
+                bitsPerComponent: 8,
+                bytesPerRow: 0,
+                space: CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+        else { return image }
+        context.interpolationQuality = .high
+        // Aspect-fit, centred, matching the scaledToFit
+        // the views apply to the original.
+        let scale = min(targetPixels.width / originalPixels.width,
+                        targetPixels.height / originalPixels.height)
+        let fitted = CGSize(width: originalPixels.width * scale,
+                            height: originalPixels.height * scale)
+        // Flip vertically so the portrait is not upside down
+        // in the Quartz coordinate system.
+        context.translateBy(x: 0, y: targetPixels.height)
+        context.scaleBy(x: 1, y: -1)
+        context.draw(cgImage, in: CGRect(
+            x: (targetPixels.width - fitted.width) / 2,
+            y: (targetPixels.height - fitted.height) / 2,
+            width: fitted.width, height: fitted.height))
+        guard let resizedCGImage = context.makeImage() else {
+            return image
         }
+        let resized = UIImage(cgImage: resizedCGImage,
+                              scale: pixelScale,
+                              orientation: .up)
         resizedCache.setObject(resized, forKey: key)
         return resized
     }
