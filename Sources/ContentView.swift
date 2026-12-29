@@ -14303,6 +14303,7 @@ extension URL: @retroactive Identifiable { public var id: String { absoluteStrin
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("7.85", ["通知設定で、時報をリマインダーの下へ移動しました。", "時報とポモドーロ終了音で選べる音に、長いチャイム・鳩時計・木琴・ピアノ・電子音・柱時計・オルゴール・小鳥を追加しました。", "小説の目次前へ・次へ文言を設定できるようにし、目次を表示している間のページ送りに使うようにしました。"]),
         ("7.84", ["小説画面でサイトメニューがチラチラし、「このサイトを閉じる」が反応しにくくなる問題を直しました。", "前へ・次へ判定でidとclassも使えるようにし、カクヨムと小説家になろうの前へ・次へリンクを初期文言へ追加しました。"]),
         ("7.83", ["前へ・次へ文言ごとに完全一致・前方一致・後方一致・部分一致を選べるようにし、優先順位の並び替えと文言のクリアもできるようにしました。"]),
         ("7.82", ["ポモドーロの集中終了・休憩終了ごとに、知らせ方と音を選べるようにしました。", "通知設定に時報を追加し、時刻ごとに対象の日・鳴らし方・音・メモを設定できるようにしました。", "タスク用タグの未完了通知ルールが、一覧で通常ルールのように表示される問題を直しました。", "小説サイトの追加・編集画面を本文と目次に分け、基準ページURLと目次URLが分かるようにしました。", "小説ドメイン設定の前へ・次へ文言と小説ページ正規表現を、閉じられるようにしました。"]),
@@ -17519,54 +17520,6 @@ struct ReminderListView: View, Equatable {
                     Text("残りがなくなると止まります。あとから追加した場合、今日の通知タイミングが残っていればその時刻に、残っていなければ追加した時点で通知します。ルールを右へスワイプすると複製できます。複製はオフで元の真下に入ります。")
                 }
 
-                Section {
-                    if notificationStore.timeSignals.isEmpty {
-                        Text("下のボタンから追加できます。")
-                            .foregroundStyle(.secondary)
-                    }
-                    ForEach(TimeSignal.sorted(
-                        notificationStore.timeSignals)) { signal in
-                        TimeSignalRow(signal: signal) {
-                            editingTimeSignal = signal
-                        } onToggle: { enabled in
-                            notificationStore.setTimeSignalEnabled(
-                                id: signal.id, enabled: enabled)
-                            onNotificationsChanged(enabled)
-                        }
-                        // Leading swipe duplicates, the same
-                        // operation as a remaining-notification
-                        // rule: every setting copied, the copy
-                        // off and directly below the original.
-                        .swipeActions(edge: .leading,
-                                      allowsFullSwipe: false) {
-                            Button {
-                                notificationStore
-                                    .duplicateTimeSignal(id: signal.id)
-                                onNotificationsChanged(false)
-                            } label: {
-                                Label("複製",
-                                      systemImage: "plus.square.on.square")
-                            }
-                            .tint(.blue)
-                        }
-                        .swipeActions(edge: .trailing,
-                                      allowsFullSwipe: false) {
-                            Button(role: .destructive) {
-                                deletingTimeSignal = signal
-                            } label: {
-                                Label("削除", systemImage: "trash")
-                            }
-                        }
-                    }
-                    Button { showingAddTimeSignal = true } label: {
-                        Label("時報を追加", systemImage: "plus")
-                    }
-                } header: {
-                    Text("時報")
-                } footer: {
-                    Text("決めた時刻に音で知らせます。同じ時刻の時報を複数登録でき、時刻順（同じ時刻では対象の日順）に並びます。右へスワイプすると複製できます。複製はオフで元の真下に入ります。「音だけ鳴らす」と通常通知は通知全体スイッチに従い、音だけはアプリが止められていると鳴らないことがあります。「マナーモードでも音源を鳴らす」は通知全体がオフでも鳴り、アラーム表示と停止ボタンが出て、止めるまで繰り返されることがあります。日替わり時刻より前の時報は、前日分の通常の日／休みの日で判定します。")
-                }
-
                 Section("署名更新") {
                     HStack {
                         VStack(alignment: .leading, spacing: 3) {
@@ -17644,6 +17597,54 @@ struct ReminderListView: View, Equatable {
                     Button { showingAdd = true } label: {
                         Label("リマインダーを追加", systemImage: "plus")
                     }
+                }
+
+                Section {
+                    if notificationStore.timeSignals.isEmpty {
+                        Text("下のボタンから追加できます。")
+                            .foregroundStyle(.secondary)
+                    }
+                    ForEach(TimeSignal.sorted(
+                        notificationStore.timeSignals)) { signal in
+                        TimeSignalRow(signal: signal) {
+                            editingTimeSignal = signal
+                        } onToggle: { enabled in
+                            notificationStore.setTimeSignalEnabled(
+                                id: signal.id, enabled: enabled)
+                            onNotificationsChanged(enabled)
+                        }
+                        // Leading swipe duplicates, the same
+                        // operation as a remaining-notification
+                        // rule: every setting copied, the copy
+                        // off and directly below the original.
+                        .swipeActions(edge: .leading,
+                                      allowsFullSwipe: false) {
+                            Button {
+                                notificationStore
+                                    .duplicateTimeSignal(id: signal.id)
+                                onNotificationsChanged(false)
+                            } label: {
+                                Label("複製",
+                                      systemImage: "plus.square.on.square")
+                            }
+                            .tint(.blue)
+                        }
+                        .swipeActions(edge: .trailing,
+                                      allowsFullSwipe: false) {
+                            Button(role: .destructive) {
+                                deletingTimeSignal = signal
+                            } label: {
+                                Label("削除", systemImage: "trash")
+                            }
+                        }
+                    }
+                    Button { showingAddTimeSignal = true } label: {
+                        Label("時報を追加", systemImage: "plus")
+                    }
+                } header: {
+                    Text("時報")
+                } footer: {
+                    Text("決めた時刻に音で知らせます。同じ時刻の時報を複数登録でき、時刻順（同じ時刻では対象の日順）に並びます。右へスワイプすると複製できます。複製はオフで元の真下に入ります。「音だけ鳴らす」と通常通知は通知全体スイッチに従い、音だけはアプリが止められていると鳴らないことがあります。「マナーモードでも音源を鳴らす」は通知全体がオフでも鳴り、アラーム表示と停止ボタンが出て、止めるまで繰り返されることがあります。日替わり時刻より前の時報は、前日分の通常の日／休みの日で判定します。")
                 }
 
                 Section {

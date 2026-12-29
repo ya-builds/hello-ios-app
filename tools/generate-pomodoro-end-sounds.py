@@ -60,6 +60,11 @@ def write_caf(path, samples):
 
 bell_partials = [(1, 1.0), (2.0, 0.55), (2.74, 0.32), (3.76, 0.18), (5.4, 0.08)]
 soft_partials = [(1, 1.0), (2.0, 0.25), (3.0, 0.08)]
+# Breathy partials for the cuckoo, odd harmonics for the
+# electronic beep, a low bell for the grandfather clock.
+cuckoo_partials = [(1, 1.0), (2.0, 0.18), (3.0, 0.05)]
+electronic_partials = [(1, 1.0), (3.0, 0.30), (5.0, 0.12)]
+clock_partials = [(1, 1.0), (2.02, 0.45), (2.74, 0.28), (3.76, 0.14)]
 
 sounds = {
     # Standard: one clear ding.
@@ -80,6 +85,59 @@ sounds = {
     "pomodoro-end-soft.caf": (
         [tone(587.3, 0.0, 1.6, 0.8, soft_partials, 1.8),
          tone(880.0, 0.5, 2.0, 0.8, soft_partials, 1.5)], 2.6),
+    # Long chime: the full school chime phrase
+    # (E5 C5 D5 G4), played twice, slower than `chime`.
+    "announcement-long-chime.caf": (
+        [tone(659.3, 0.0, 1.3, 0.85, soft_partials, 2.2),
+         tone(523.3, 0.75, 1.3, 0.85, soft_partials, 2.2),
+         tone(587.3, 1.50, 1.3, 0.85, soft_partials, 2.2),
+         tone(392.0, 2.25, 1.8, 0.85, soft_partials, 1.7),
+         tone(659.3, 3.35, 1.3, 0.85, soft_partials, 2.2),
+         tone(523.3, 4.10, 1.3, 0.85, soft_partials, 2.2),
+         tone(587.3, 4.85, 1.3, 0.85, soft_partials, 2.2),
+         tone(392.0, 5.60, 2.2, 0.85, soft_partials, 1.4)], 8.0),
+    # Cuckoo: a descending minor third, twice.
+    "announcement-cuckoo.caf": (
+        [tone(739.99, 0.0, 0.42, 0.9, cuckoo_partials, 5.0),
+         tone(587.33, 0.34, 0.62, 0.9, cuckoo_partials, 4.2),
+         tone(739.99, 1.05, 0.42, 0.9, cuckoo_partials, 5.0),
+         tone(587.33, 1.39, 0.80, 0.9, cuckoo_partials, 3.6)], 2.4),
+    # Xylophone: bright notes climbing up.
+    "announcement-xylophone.caf": (
+        [tone(523.25, 0.0, 0.7, 0.85, bell_partials, 6.0),
+         tone(659.25, 0.18, 0.7, 0.85, bell_partials, 6.0),
+         tone(783.99, 0.36, 0.7, 0.85, bell_partials, 6.0),
+         tone(1046.5, 0.54, 1.1, 0.9, bell_partials, 4.5)], 1.9),
+    # Piano: one soft chord left to ring.
+    "announcement-piano.caf": (
+        [tone(261.63, 0.0, 3.6, 0.75, soft_partials, 1.25),
+         tone(329.63, 0.0, 3.6, 0.70, soft_partials, 1.35),
+         tone(392.0, 0.0, 3.6, 0.70, soft_partials, 1.45),
+         tone(523.25, 0.0, 3.6, 0.65, soft_partials, 1.55)], 4.0),
+    # Electronic: two short beeps.
+    "announcement-electronic.caf": (
+        [tone(1567.98, 0.0, 0.16, 0.8, electronic_partials, 14.0),
+         tone(1567.98, 0.26, 0.22, 0.8, electronic_partials, 11.0)], 0.7),
+    # Grandfather clock: two low strikes.
+    "announcement-grandfather-clock.caf": (
+        [tone(196.0, 0.0, 2.0, 0.95, clock_partials, 1.9),
+         tone(196.0, 1.15, 2.6, 0.95, clock_partials, 1.55)], 4.0),
+    # Music box: a short high melody.
+    "announcement-music-box.caf": (
+        [tone(1046.5, 0.0, 1.0, 0.8, bell_partials, 3.6),
+         tone(1318.5, 0.32, 1.0, 0.8, bell_partials, 3.6),
+         tone(1568.0, 0.64, 1.0, 0.8, bell_partials, 3.6),
+         tone(1318.5, 0.96, 1.0, 0.8, bell_partials, 3.6),
+         tone(1760.0, 1.28, 1.2, 0.8, bell_partials, 3.2),
+         tone(1568.0, 1.72, 1.6, 0.8, bell_partials, 2.8)], 3.6),
+    # Bird: quick chirps up and down.
+    "announcement-bird.caf": (
+        [tone(2637.0, 0.0, 0.14, 0.75, cuckoo_partials, 16.0),
+         tone(3135.96, 0.11, 0.14, 0.75, cuckoo_partials, 16.0),
+         tone(3520.0, 0.22, 0.16, 0.75, cuckoo_partials, 14.0),
+         tone(3135.96, 0.42, 0.14, 0.75, cuckoo_partials, 16.0),
+         tone(2637.0, 0.53, 0.14, 0.75, cuckoo_partials, 16.0),
+         tone(3135.96, 0.72, 0.20, 0.75, cuckoo_partials, 12.0)], 1.2),
 }
 
 for name, (notes, total) in sounds.items():

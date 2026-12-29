@@ -43,6 +43,14 @@ enum AnnouncementSound: String, Codable, Equatable, CaseIterable {
     case chime
     case bell
     case softTone
+    case longChime
+    case cuckoo
+    case xylophone
+    case piano
+    case electronic
+    case grandfatherClock
+    case musicBox
+    case bird
 
     var label: String {
         switch self {
@@ -50,6 +58,14 @@ enum AnnouncementSound: String, Codable, Equatable, CaseIterable {
         case .chime: return "チャイム"
         case .bell: return "ベル"
         case .softTone: return "やさしい音"
+        case .longChime: return "長いチャイム"
+        case .cuckoo: return "鳩時計"
+        case .xylophone: return "木琴"
+        case .piano: return "ピアノ"
+        case .electronic: return "電子音"
+        case .grandfatherClock: return "柱時計"
+        case .musicBox: return "オルゴール"
+        case .bird: return "小鳥"
         }
     }
 
@@ -62,6 +78,15 @@ enum AnnouncementSound: String, Codable, Equatable, CaseIterable {
         case .chime: return "pomodoro-end-chime.caf"
         case .bell: return "pomodoro-end-bell.caf"
         case .softTone: return "pomodoro-end-soft.caf"
+        case .longChime: return "announcement-long-chime.caf"
+        case .cuckoo: return "announcement-cuckoo.caf"
+        case .xylophone: return "announcement-xylophone.caf"
+        case .piano: return "announcement-piano.caf"
+        case .electronic: return "announcement-electronic.caf"
+        case .grandfatherClock:
+            return "announcement-grandfather-clock.caf"
+        case .musicBox: return "announcement-music-box.caf"
+        case .bird: return "announcement-bird.caf"
         }
     }
 }

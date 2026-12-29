@@ -170,6 +170,16 @@ struct NovelDomainSettings: Codable, Equatable {
     /// initial wordings, for its initial domains.
     var previousWording: [NovelWording] = []
     var nextWording: [NovelWording] = []
+    /// The same, for paging inside the contents
+    /// (目次) while it is shown. Kept separate from the
+    /// episode wordings so a contents pager link is
+    /// never mistaken for the next episode, and an
+    /// episode link is never used to page the
+    /// contents. Empty by default, like the episode
+    /// wordings; the initial set enters only through
+    /// the explicit registration button or a reset.
+    var contentsPreviousWording: [NovelWording] = []
+    var contentsNextWording: [NovelWording] = []
     /// Optional patterns a previous/next link target must
     /// match (partial match against path + query). When
     /// several are registered, matching any one is enough;
@@ -216,6 +226,9 @@ struct NovelDomainSettings: Codable, Equatable {
         var settings = NovelDomainSettings()
         settings.previousWording = initialPreviousWording
         settings.nextWording = initialNextWording
+        settings.contentsPreviousWording =
+            initialPreviousWording
+        settings.contentsNextWording = initialNextWording
         return settings
     }
 
@@ -229,7 +242,7 @@ struct NovelDomainSettings: Codable, Equatable {
         }
     }
 
-    enum CodingKeys: String, CodingKey { case maxConcurrent, waitSeconds, prefetchCount, prefetchBasis, autoUpdateIntervalMinutes, previousWording, nextWording, episodeRegexPatterns }
+    enum CodingKeys: String, CodingKey { case maxConcurrent, waitSeconds, prefetchCount, prefetchBasis, autoUpdateIntervalMinutes, previousWording, nextWording, contentsPreviousWording, contentsNextWording, episodeRegexPatterns }
     init(from decoder: Decoder) throws {
         _ = decoder.decodeIssues
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -285,6 +298,14 @@ struct NovelDomainSettings: Codable, Equatable {
         nextWording = c.tolerantArray(
             NovelWording.self, forKey: .nextWording,
             label: "小説ドメイン別設定（次へ文言）")
+        contentsPreviousWording = c.tolerantArray(
+            NovelWording.self,
+            forKey: .contentsPreviousWording,
+            label: "小説ドメイン別設定（目次前へ文言）")
+        contentsNextWording = c.tolerantArray(
+            NovelWording.self,
+            forKey: .contentsNextWording,
+            label: "小説ドメイン別設定（目次次へ文言）")
         episodeRegexPatterns = c.tolerantArray(
             String.self, forKey: .episodeRegexPatterns,
             label: "小説ドメイン別設定（小説ページ正規表現）")
@@ -318,6 +339,10 @@ struct NovelDomainSettings: Codable, Equatable {
         }
         previousWording = uniqueIdentities(previousWording)
         nextWording = uniqueIdentities(nextWording)
+        contentsPreviousWording =
+            uniqueIdentities(contentsPreviousWording)
+        contentsNextWording =
+            uniqueIdentities(contentsNextWording)
     }
 }
 
@@ -540,6 +565,20 @@ struct NovelLinkSet: Equatable {
     var previousElementClass: String? = nil
     var nextElementID: String? = nil
     var nextElementClass: String? = nil
+    /// Contents paging links, judged with the contents
+    /// wordings while the contents is shown. Separate
+    /// from previous/next so paging the contents never
+    /// moves the reading position.
+    var contentsPrevious: URL? = nil
+    var contentsNext: URL? = nil
+    var contentsPreviousReason: String? = nil
+    var contentsNextReason: String? = nil
+    var contentsPreviousText: String? = nil
+    var contentsNextText: String? = nil
+    var contentsPreviousElementID: String? = nil
+    var contentsPreviousElementClass: String? = nil
+    var contentsNextElementID: String? = nil
+    var contentsNextElementClass: String? = nil
     /// Every link seen on the page with how it was
     /// judged, for the judgement check screen.
     var inspectedLinks: [NovelInspectedLink] = []
@@ -586,6 +625,16 @@ struct NovelLinkInspection: Equatable {
     var previousElementClass: String?
     var nextElementID: String?
     var nextElementClass: String?
+    var contentsPreviousText: String?
+    var contentsPreviousURL: URL?
+    var contentsPreviousReason: String?
+    var contentsNextText: String?
+    var contentsNextURL: URL?
+    var contentsNextReason: String?
+    var contentsPreviousElementID: String?
+    var contentsPreviousElementClass: String?
+    var contentsNextElementID: String?
+    var contentsNextElementClass: String?
     var nonCandidateLinks: [NovelInspectedLink] = []
 }
 
@@ -1494,34 +1543,53 @@ final class NovelStore: ObservableObject {
         domainSettings(forHost: item.url?.host)
     }
 
-    /// Registers the initial previous/next wordings for
-    /// one domain. Only ever called from the explicit
-    /// button on the settings screen (shown while the
-    /// wordings are empty); nothing registers them
-    /// automatically for an existing user.
+    /// Registers the initial wordings for one domain,
+    /// filling only the lists that are still empty, so
+    /// wordings the user already registered (episode
+    /// or contents) are never overwritten. Only ever
+    /// called from the explicit button on the settings
+    /// screen; nothing registers them automatically
+    /// for an existing user.
     func registerInitialWording(forDomain domain: String) {
         updateSettings { all in
             var next = all.domainSettings[domain]
                 ?? NovelDomainSettings()
-            next.previousWording =
-                NovelDomainSettings.initialPreviousWording
-            next.nextWording =
-                NovelDomainSettings.initialNextWording
+            if next.previousWording.allSatisfy(\.isEmpty) {
+                next.previousWording =
+                    NovelDomainSettings.initialPreviousWording
+            }
+            if next.nextWording.allSatisfy(\.isEmpty) {
+                next.nextWording =
+                    NovelDomainSettings.initialNextWording
+            }
+            if next.contentsPreviousWording
+                .allSatisfy(\.isEmpty) {
+                next.contentsPreviousWording =
+                    NovelDomainSettings.initialPreviousWording
+            }
+            if next.contentsNextWording
+                .allSatisfy(\.isEmpty) {
+                next.contentsNextWording =
+                    NovelDomainSettings.initialNextWording
+            }
             all.domainSettings[domain] = next
         }
     }
 
-    /// Clears both wording lists of one domain. Only
-    /// ever called from the explicit clear button
-    /// (after its confirmation) on the settings
-    /// screen; clearing is what makes the initial
-    /// wordings registrable again.
+    /// Clears every wording list of one domain
+    /// (episode and contents). Only ever called from
+    /// the explicit clear button (after its
+    /// confirmation) on the settings screen; clearing
+    /// is what makes the initial wordings registrable
+    /// again.
     func clearWording(forDomain domain: String) {
         updateSettings { all in
             var next = all.domainSettings[domain]
                 ?? NovelDomainSettings()
             next.previousWording = []
             next.nextWording = []
+            next.contentsPreviousWording = []
+            next.contentsNextWording = []
             all.domainSettings[domain] = next
         }
     }
@@ -1535,6 +1603,7 @@ final class NovelStore: ObservableObject {
     @discardableResult
     func addWording(
         _ wording: String, isNext: Bool,
+        isContents: Bool = false,
         matchKind: NovelWordingMatchKind = .exact,
         forHost host: String?
     ) -> Bool {
@@ -1547,18 +1616,20 @@ final class NovelStore: ObservableObject {
                 ?? NovelDomainSettings()
             let entry = NovelWording(
                 text: text, matchKind: matchKind)
-            if isNext {
-                if !next.nextWording.contains(where: {
-                    $0.trimmedText == text
-                        && $0.matchKind == matchKind
-                }) {
-                    next.nextWording.append(entry)
-                }
-            } else if !next.previousWording.contains(where: {
+            let keyPath: WritableKeyPath<
+                NovelDomainSettings, [NovelWording]> =
+                isContents
+                ? (isNext
+                    ? \.contentsNextWording
+                    : \.contentsPreviousWording)
+                : (isNext
+                    ? \.nextWording
+                    : \.previousWording)
+            if !next[keyPath: keyPath].contains(where: {
                 $0.trimmedText == text
                     && $0.matchKind == matchKind
             }) {
-                next.previousWording.append(entry)
+                next[keyPath: keyPath].append(entry)
             }
             all.domainSettings[domain] = next
         }
@@ -2185,6 +2256,13 @@ enum NovelLinkDetector {
         var isRel: Bool = false
         var wordingIndex: Int = Int.max
         var pageIndex: Int = 0
+        /// The same judgement with the contents
+        /// wordings, for paging inside the contents.
+        var contentsKind: Kind? = nil
+        var contentsReason: String? = nil
+        var contentsIsCandidate: Bool = false
+        var contentsIsRel: Bool = false
+        var contentsWordingIndex: Int = Int.max
     }
 
     /// Judges every link of a page. Previous/next are
@@ -2213,6 +2291,12 @@ enum NovelLinkDetector {
             .filter { !$0.isEmpty }
         let nextWordings = settings.nextWording
             .filter { !$0.isEmpty }
+        let contentsPreviousWordings =
+            settings.contentsPreviousWording
+                .filter { !$0.isEmpty }
+        let contentsNextWordings =
+            settings.contentsNextWording
+                .filter { !$0.isEmpty }
         /// The topmost wording entry matching this link,
         /// with its position in the list (that position
         /// is the priority) and which judgement material
@@ -2271,130 +2355,166 @@ enum NovelLinkDetector {
                 rel: rawLink.rel, url: rawLink.url)
             let text = link.text
             let label = link.label
-            func candidate(
-                _ kind: Kind?, _ reason: String?,
-                _ decision: String, _ isCandidate: Bool,
-                isRel: Bool = false,
-                wordingIndex: Int = Int.max
-            ) -> Candidate {
-                Candidate(
+            guard store.matchesDomain(link.url) else {
+                judged.append(Candidate(
                     text: text, label: label,
                     elementID: link.elementID,
                     elementClass: link.elementClass,
-                    url: link.url,
-                    kind: kind, reason: reason,
-                    decision: decision,
-                    isCandidate: isCandidate,
-                    isRel: isRel,
-                    wordingIndex: wordingIndex,
-                    pageIndex: pageIndex)
-            }
-            guard store.matchesDomain(link.url) else {
-                judged.append(candidate(
-                    nil, nil, "小説ドメイン外のため候補外", false))
+                    url: link.url, kind: nil, reason: nil,
+                    decision: "小説ドメイン外のため候補外",
+                    isCandidate: false,
+                    pageIndex: pageIndex))
                 continue
             }
             if isSamePage(link.url, currentURL) {
-                judged.append(candidate(
-                    nil, nil, "同じページのため候補外", false))
-                continue
-            }
-            if isRegisteredContents(link.url) {
-                judged.append(candidate(
-                    nil, nil, "目次ページのため候補外", false))
+                judged.append(Candidate(
+                    text: text, label: label,
+                    elementID: link.elementID,
+                    elementClass: link.elementClass,
+                    url: link.url, kind: nil, reason: nil,
+                    decision: "同じページのため候補外",
+                    isCandidate: false,
+                    pageIndex: pageIndex))
                 continue
             }
             let relTokens = link.rel.lowercased()
                 .split(separator: " ").map(String.init)
-            var kind: Kind?
-            var reason: String?
-            var isRel = false
-            var wordingIndex = Int.max
-            if relTokens.contains("next") {
-                kind = .next
-                reason = "rel=\"next\""
-                isRel = true
-            } else if relTokens.contains("prev")
-                        || relTokens.contains("previous") {
-                kind = .previous
-                reason = "rel=\"prev\""
-                isRel = true
-            } else {
-                // Wordings are checked in list order
-                // from the top; the first match in each
-                // direction is that link's wording for
-                // the direction. A link matching both
-                // directions belongs to the direction
-                // whose matching wording sits higher
-                // (next wins a tie, as before).
+            /// One direction judgement from one wording
+            /// pair: rel first, then the wordings in
+            /// list order from the top. A link matching
+            /// both directions belongs to the direction
+            /// whose matching wording sits higher (next
+            /// wins a tie, as before). Used for both the
+            /// episode wordings and the contents
+            /// wordings, so the two never drift apart.
+            func direction(
+                previousWordings: [NovelWording],
+                nextWordings: [NovelWording],
+                previousLabel: String,
+                nextLabel: String
+            ) -> (kind: Kind?, reason: String?,
+                  isRel: Bool, wordingIndex: Int) {
+                if relTokens.contains("next") {
+                    return (.next, "rel=\"next\"",
+                            true, Int.max)
+                }
+                if relTokens.contains("prev")
+                    || relTokens.contains("previous") {
+                    return (.previous, "rel=\"prev\"",
+                            true, Int.max)
+                }
                 let nextMatch = firstMatch(
                     in: nextWordings, link: link)
                 let previousMatch = firstMatch(
                     in: previousWordings, link: link)
                 func wordingReason(
-                    _ direction: String,
+                    _ label: String,
                     _ match: (index: Int,
                               entry: NovelWording,
                               material: String)
                 ) -> String {
-                    "\(direction)文言「\(match.entry.trimmedText)」に\(match.entry.matchKind.label)（判定材料：\(match.material)）"
+                    "\(label)文言「\(match.entry.trimmedText)」に\(match.entry.matchKind.label)（判定材料：\(match.material)）"
                 }
                 switch (nextMatch, previousMatch) {
                 case let (next?, previous?)
                     where previous.index < next.index:
-                    kind = .previous
-                    wordingIndex = previous.index
-                    reason = wordingReason(
-                        "前へ", previous)
+                    return (.previous,
+                            wordingReason(
+                                previousLabel, previous),
+                            false, previous.index)
                 case let (next?, _):
-                    kind = .next
-                    wordingIndex = next.index
-                    reason = wordingReason("次へ", next)
+                    return (.next,
+                            wordingReason(
+                                nextLabel, next),
+                            false, next.index)
                 case let (nil, previous?):
-                    kind = .previous
-                    wordingIndex = previous.index
-                    reason = wordingReason(
-                        "前へ", previous)
+                    return (.previous,
+                            wordingReason(
+                                previousLabel, previous),
+                            false, previous.index)
                 case (nil, nil):
-                    break
+                    return (nil, nil, false, Int.max)
                 }
             }
-            guard let kind else {
-                judged.append(candidate(
-                    nil, nil, "前へ・次へ文言にもrelにも一致しないため候補外",
-                    false))
-                continue
+            let episode = direction(
+                previousWordings: previousWordings,
+                nextWordings: nextWordings,
+                previousLabel: "前へ", nextLabel: "次へ")
+            let contents = direction(
+                previousWordings: contentsPreviousWordings,
+                nextWordings: contentsNextWordings,
+                previousLabel: "目次前へ",
+                nextLabel: "目次次へ")
+            // Episode candidacy, as before: a registered
+            // contents page and contents pagination are
+            // never episode links (a registered pattern
+            // matching the target rescues a genuine
+            // episode link on the contents path), and a
+            // target matching no registered pattern is
+            // passed over.
+            var episodeDecision: String
+            var episodeCandidate = false
+            if isRegisteredContents(link.url) {
+                episodeDecision = "目次ページのため候補外"
+            } else if episode.kind == nil {
+                episodeDecision =
+                    "前へ・次へ文言にもrelにも一致しないため候補外"
+            } else if browsingContents,
+                      sharesContentsPath(link.url),
+                      patterns.isEmpty
+                        || !matchesPatterns(link.url) {
+                episodeDecision =
+                    "目次ページ送りのため小説の前へ・次へとして扱わない"
+            } else if !matchesPatterns(link.url) {
+                episodeDecision =
+                    "文言は一致したが、リンク先が小説ページ正規表現に当たらないため候補外"
+            } else {
+                episodeDecision = "候補"
+                episodeCandidate = true
             }
-            if browsingContents,
-               sharesContentsPath(link.url),
-               patterns.isEmpty
-                    || !matchesPatterns(link.url) {
-                // Contents pagination: even a "next"
-                // wording here moves within the contents,
-                // never to the next episode. A registered
-                // pattern matching the target rescues a
-                // genuine episode link on the same path.
-                judged.append(candidate(
-                    nil, reason,
-                    "目次ページ送りのため小説の前へ・次へとして扱わない",
-                    false,
-                    isRel: isRel,
-                    wordingIndex: wordingIndex))
-                continue
+            // Contents candidacy, only while browsing
+            // the contents: the contents wordings decide,
+            // and the target must stay inside the
+            // contents (a registered contents page, or
+            // the same path with a different query, as
+            // contents pagination links are). The href
+            // is used exactly as the page carries it;
+            // no query parameter is ever assembled. The
+            // episode regex does not filter contents
+            // paging.
+            var contentsCandidate = false
+            if browsingContents, contents.kind != nil,
+               isRegisteredContents(link.url)
+                || sharesContentsPath(link.url) {
+                contentsCandidate = true
             }
-            if !matchesPatterns(link.url) {
-                judged.append(candidate(
-                    kind, reason,
-                    "文言は一致したが、リンク先が小説ページ正規表現に当たらないため候補外",
-                    false,
-                    isRel: isRel,
-                    wordingIndex: wordingIndex))
-                continue
+            let decision: String
+            if episodeCandidate, contentsCandidate {
+                decision = "候補（本文・目次）"
+            } else if contentsCandidate {
+                decision = "目次候補（\(episodeDecision)）"
+            } else {
+                decision = episodeDecision
             }
-            judged.append(candidate(
-                kind, reason, "候補", true,
-                isRel: isRel,
-                wordingIndex: wordingIndex))
+            judged.append(Candidate(
+                text: text, label: label,
+                elementID: link.elementID,
+                elementClass: link.elementClass,
+                url: link.url,
+                kind: episode.kind,
+                reason: episode.reason,
+                decision: decision,
+                isCandidate: episodeCandidate
+                    || contentsCandidate,
+                isRel: episode.isRel,
+                wordingIndex: episode.wordingIndex,
+                pageIndex: pageIndex,
+                contentsKind: contents.kind,
+                contentsReason: contents.reason,
+                contentsIsCandidate: contentsCandidate,
+                contentsIsRel: contents.isRel,
+                contentsWordingIndex:
+                    contents.wordingIndex))
         }
         // Choosing priority: rel first, then the
         // wording list order from the top (the first
@@ -2411,18 +2531,47 @@ enum NovelLinkDetector {
         }
         let previous = choose(.previous)
         let next = choose(.next)
+        func chooseContents(_ kind: Kind) -> Candidate? {
+            judged.filter {
+                $0.contentsIsCandidate
+                    && $0.contentsKind == kind
+            }.min {
+                ($0.contentsIsRel ? 0 : 1,
+                 $0.contentsWordingIndex, $0.pageIndex)
+                    < ($1.contentsIsRel ? 0 : 1,
+                       $1.contentsWordingIndex,
+                       $1.pageIndex)
+            }
+        }
+        let contentsPrevious = chooseContents(.previous)
+        let contentsNext = chooseContents(.next)
         let inspected = judged.map { entry in
             var decision = entry.decision
             if entry.isCandidate {
+                var parts: [String] = []
                 if let previous,
                    entry.pageIndex == previous.pageIndex {
-                    decision = "前へとして選択（\(entry.reason ?? "")）"
+                    parts.append(
+                        "前へとして選択（\(entry.reason ?? "")）")
                 } else if let next,
                           entry.pageIndex == next.pageIndex {
-                    decision = "次へとして選択（\(entry.reason ?? "")）"
-                } else {
-                    decision = "候補だが別のリンクが選ばれた（\(entry.reason ?? "")）"
+                    parts.append(
+                        "次へとして選択（\(entry.reason ?? "")）")
                 }
+                if let contentsPrevious,
+                   entry.pageIndex
+                    == contentsPrevious.pageIndex {
+                    parts.append(
+                        "目次前へとして選択（\(entry.contentsReason ?? "")）")
+                } else if let contentsNext,
+                          entry.pageIndex
+                            == contentsNext.pageIndex {
+                    parts.append(
+                        "目次次へとして選択（\(entry.contentsReason ?? "")）")
+                }
+                decision = parts.isEmpty
+                    ? "候補だが別のリンクが選ばれた（\(entry.reason ?? entry.contentsReason ?? "")）"
+                    : parts.joined(separator: "／")
             }
             return NovelInspectedLink(
                 text: entry.text, label: entry.label,
@@ -2445,6 +2594,26 @@ enum NovelLinkDetector {
             previousElementClass: previous?.elementClass,
             nextElementID: next?.elementID,
             nextElementClass: next?.elementClass,
+            contentsPrevious: contentsPrevious?.url,
+            contentsNext: contentsNext?.url,
+            contentsPreviousReason:
+                contentsPrevious?.contentsReason,
+            contentsNextReason:
+                contentsNext?.contentsReason,
+            contentsPreviousText: contentsPrevious.map {
+                $0.text.isEmpty ? $0.label : $0.text
+            },
+            contentsNextText: contentsNext.map {
+                $0.text.isEmpty ? $0.label : $0.text
+            },
+            contentsPreviousElementID:
+                contentsPrevious?.elementID,
+            contentsPreviousElementClass:
+                contentsPrevious?.elementClass,
+            contentsNextElementID:
+                contentsNext?.elementID,
+            contentsNextElementClass:
+                contentsNext?.elementClass,
             inspectedLinks: inspected)
         // Episode-page judgement: the contents page is
         // not one. The base page, the reading position, a
@@ -2499,8 +2668,7 @@ enum NovelLinkDetector {
                 || store.derivedEpisode(
                     itemID: item.id, url: currentURL) != nil
             result.isEpisodePage = contentsPathPage
-                ? (strongKnown || patternMatch
-                    || hasCandidate)
+                ? (strongKnown || patternMatch)
                 : (known || patternMatch || hasCandidate)
         } else {
             result.isEpisodePage =
@@ -2662,6 +2830,23 @@ enum NovelLinkDetector {
                 links.previousElementClass,
             nextElementID: links.nextElementID,
             nextElementClass: links.nextElementClass,
+            contentsPreviousText:
+                links.contentsPreviousText,
+            contentsPreviousURL: links.contentsPrevious,
+            contentsPreviousReason:
+                links.contentsPreviousReason,
+            contentsNextText: links.contentsNextText,
+            contentsNextURL: links.contentsNext,
+            contentsNextReason:
+                links.contentsNextReason,
+            contentsPreviousElementID:
+                links.contentsPreviousElementID,
+            contentsPreviousElementClass:
+                links.contentsPreviousElementClass,
+            contentsNextElementID:
+                links.contentsNextElementID,
+            contentsNextElementClass:
+                links.contentsNextElementClass,
             // Wording-less links are shown too (as
             // 「（文言なし）」): hiding them made it
             // impossible to tell whether a next link was
@@ -2779,17 +2964,21 @@ final class NovelBrowserController: ObservableObject {
     }
     var contentsURL: URL? { contentsURLs.first }
     var canGoContents: Bool { !contentsURLs.isEmpty }
-    /// Whether the bar's 前へ/次へ can move: registered
-    /// contents pages while browsing the contents,
-    /// episode links otherwise.
+    /// Whether the bar's 前へ/次へ can move: while
+    /// browsing the contents, the contents paging link
+    /// judged on the shown page, or the registered
+    /// contents pages in order when no such link was
+    /// judged; episode links otherwise.
     var canGoPrevious: Bool {
         isBrowsingContents
-            ? contentsIndex > 0
+            ? links.contentsPrevious != nil
+                || contentsIndex > 0
             : links.previous != nil
     }
     var canGoNext: Bool {
         isBrowsingContents
-            ? contentsIndex < contentsURLs.count - 1
+            ? links.contentsNext != nil
+                || contentsIndex < contentsURLs.count - 1
             : links.next != nil
     }
     /// Judgement material of the page being shown, for
@@ -2953,14 +3142,14 @@ final class NovelBrowserController: ObservableObject {
 
     func goNext() {
         if isBrowsingContents {
-            goContentsPage(by: 1)
+            goContentsLink(links.contentsNext, by: 1)
             return
         }
         if navigate(to: links.next) { returnTarget = nil }
     }
     func goPrevious() {
         if isBrowsingContents {
-            goContentsPage(by: -1)
+            goContentsLink(links.contentsPrevious, by: -1)
             return
         }
         // Leaving the base page backwards shifts the
@@ -2984,9 +3173,31 @@ final class NovelBrowserController: ObservableObject {
         }
     }
 
+    /// Pages inside the contents: the paging link
+    /// judged on the shown page first (its href used
+    /// exactly as carried), and the registered
+    /// contents pages in order only when no such link
+    /// was judged. Nothing here updates the reading
+    /// position, total or prefetch basis.
+    private func goContentsLink(
+        _ url: URL?, by offset: Int
+    ) {
+        if let url {
+            if navigate(to: url, force: true) {
+                isBrowsingContents = true
+                if let item,
+                   let index = NovelStore.shared
+                    .contentsIndex(of: url, for: item) {
+                    contentsIndex = index
+                }
+            }
+            return
+        }
+        goContentsPage(by: offset)
+    }
+
     /// Switches the registered contents pages in
-    /// registration order. Nothing here updates the
-    /// reading position, total or prefetch basis.
+    /// registration order.
     private func goContentsPage(by offset: Int) {
         let urls = contentsURLs
         let destination = contentsIndex + offset
@@ -3200,8 +3411,11 @@ final class NovelBrowserController: ObservableObject {
             return
         }
 
-        if !isBrowsingContents, isDetermined,
-           links.previous == nil || links.next == nil,
+        if isDetermined,
+           isBrowsingContents
+            ? links.contentsPrevious == nil
+                || links.contentsNext == nil
+            : links.previous == nil || links.next == nil,
            rescanAttempts < 4,
            Date().timeIntervalSince(lastRescanAt) >= 1 {
             rescanAttempts += 1
@@ -3509,7 +3723,11 @@ final class NovelBrowserController: ObservableObject {
     }
 
     private func updateAutoAdvance(page: WebPage, settings: NovelSettings) {
-        guard isAutoRunning, isDetermined, links.isEpisodePage, links.next != nil else {
+        guard isAutoRunning, isDetermined,
+              isBrowsingContents
+                ? canGoNext
+                : links.isEpisodePage && links.next != nil
+        else {
             countdown = nil
             setRemainingSeconds(nil)
             return
@@ -4580,7 +4798,7 @@ struct NovelSettingsSection: View {
                 domainToDelete = nil
             }
         } message: {
-            Text("このドメインの小説ドメイン別設定（同時アクセス・待ち時間・先取り・自動更新間隔・前へ文言・次へ文言・小説ページ正規表現）も消えます。登録サイト・保存ページ・続き位置は消えません。再登録すると初期値から始まり、前へ文言・次へ文言・正規表現は空欄になります。")
+            Text("このドメインの小説ドメイン別設定（同時アクセス・待ち時間・先取り・自動更新間隔・前へ文言・次へ文言・目次前へ文言・目次次へ文言・小説ページ正規表現）も消えます。登録サイト・保存ページ・続き位置は消えません。再登録すると初期値から始まり、文言と正規表現は空欄になります。")
         }
     }
 
@@ -4610,11 +4828,16 @@ struct NovelDomainSettingsView: View {
     @State private var confirmationSite: LinkItem?
     @State private var previousWordings: [NovelWording] = []
     @State private var nextWordings: [NovelWording] = []
+    @State private var contentsPreviousWordings:
+        [NovelWording] = []
+    @State private var contentsNextWordings:
+        [NovelWording] = []
     @State private var regexText = ""
     @State private var wordingLoaded = false
     @State private var confirmingInitialWording = false
     @State private var confirmingClearWording = false
     @State private var wordingExpanded = false
+    @State private var contentsWordingExpanded = false
     @State private var regexExpanded = false
 
     private var settings: NovelDomainSettings {
@@ -4636,18 +4859,42 @@ struct NovelDomainSettingsView: View {
         }.count
     }
 
-    /// Whether both wording lists are empty, judging
-    /// the edited rows once they are loaded. This is
-    /// what offers the initial wordings and hides the
-    /// clear button.
-    private var wordingsAreEmpty: Bool {
+    private var contentsWordingCount: Int {
         if wordingLoaded {
-            return previousWordings.allSatisfy { $0.isEmpty }
-                && nextWordings.allSatisfy { $0.isEmpty }
+            return contentsPreviousWordings
+                .filter { !$0.isEmpty }.count
+                + contentsNextWordings
+                    .filter { !$0.isEmpty }.count
         }
-        return settings.previousWording.allSatisfy {
-            $0.isEmpty
-        } && settings.nextWording.allSatisfy { $0.isEmpty }
+        return settings.contentsPreviousWording.filter {
+            !$0.isEmpty
+        }.count + settings.contentsNextWording.filter {
+            !$0.isEmpty
+        }.count
+    }
+
+    /// Whether any wording list (episode or contents)
+    /// is still empty, judging the edited rows once
+    /// they are loaded. This offers the initial
+    /// wordings, which fill only the empty lists.
+    private var anyWordingListEmpty: Bool {
+        let lists = wordingLoaded
+            ? [previousWordings, nextWordings,
+               contentsPreviousWordings,
+               contentsNextWordings]
+            : [settings.previousWording,
+               settings.nextWording,
+               settings.contentsPreviousWording,
+               settings.contentsNextWording]
+        return lists.contains {
+            $0.allSatisfy { $0.isEmpty }
+        }
+    }
+
+    /// Whether any wording is registered at all. This
+    /// offers clearing every list.
+    private var anyWordingRegistered: Bool {
+        wordingCount > 0 || contentsWordingCount > 0
     }
 
     private var regexCount: Int {
@@ -4866,23 +5113,47 @@ struct NovelDomainSettingsView: View {
                             "前へ・次へ文言",
                             count: wordingCount)
                     }
-                    // Outside the disclosure group, so the
-                    // buttons stay visible while the
-                    // wording rows are collapsed.
-                    if wordingsAreEmpty {
+                } footer: {
+                    Text("本文の前へ・次へ判定に使います。文言は上から順に判定し、最初に一致した文言のリンクを使います。一致の種類は完全一致・前方一致・後方一致・部分一致から選べます。文言はそのままの文字として扱うため、「*」も普通の文字です。登録されていない文言では判定しません（rel=\"prev\"／\"next\"は文言より優先します）。サブドメインにもこの設定が引き継がれます。")
+                }
+                Section {
+                    DisclosureGroup(
+                        isExpanded:
+                            $contentsWordingExpanded
+                    ) {
+                        wordingList(
+                            title: "目次次へ文言",
+                            entries:
+                                $contentsNextWordings)
+                        wordingList(
+                            title: "目次前へ文言",
+                            entries:
+                                $contentsPreviousWordings)
+                    } label: {
+                        collapsibleHeading(
+                            "目次前へ・次へ文言",
+                            count: contentsWordingCount)
+                    }
+                    // Outside the disclosure groups, so
+                    // the buttons stay visible while the
+                    // wording rows are collapsed. The
+                    // initial wordings fill only the
+                    // lists that are still empty.
+                    if anyWordingListEmpty {
                         Button("初期文言を登録") {
                             confirmingInitialWording = true
                         }
-                    } else {
+                    }
+                    if anyWordingRegistered {
                         Button(
-                            "前へ・次へ文言をクリア",
+                            "本文・目次の文言をクリア",
                             role: .destructive
                         ) {
                             confirmingClearWording = true
                         }
                     }
                 } footer: {
-                    Text("文言は上から順に判定し、最初に一致した文言のリンクを使います。一致の種類は完全一致・前方一致・後方一致・部分一致から選べます。文言はそのままの文字として扱うため、「*」も普通の文字です。登録されていない文言では判定しません（rel=\"prev\"／\"next\"は文言より優先します）。サブドメインにもこの設定が引き継がれます。")
+                    Text("目次を表示している間のページ送りに使います。本文の文言とは別に判定し、リンク先はページ内のリンクをそのまま使います。目次用のリンクが見つからないときは、登録した目次ページの順番で切り替えます。")
                 }
                 Section {
                     DisclosureGroup(
@@ -4914,6 +5185,10 @@ struct NovelDomainSettingsView: View {
                 wordingLoaded = true
                 previousWordings = settings.previousWording
                 nextWordings = settings.nextWording
+                contentsPreviousWordings =
+                    settings.contentsPreviousWording
+                contentsNextWordings =
+                    settings.contentsNextWording
                 regexText = settings.episodeRegexPatterns
                     .joined(separator: "\n")
             }
@@ -4931,27 +5206,33 @@ struct NovelDomainSettingsView: View {
                     previousWordings = registered
                         .previousWording
                     nextWordings = registered.nextWording
+                    contentsPreviousWordings = registered
+                        .contentsPreviousWording
+                    contentsNextWordings = registered
+                        .contentsNextWording
                 }
                 Button("キャンセル", role: .cancel) {}
             } message: {
-                Text("前へ文言と次へ文言に、カクヨムと小説家になろうの前へ・次へリンクのid・classを、部分一致で登録します。登録したあとは自由に編集できます。")
+                Text("空になっている文言の一覧（本文の前へ・次へ、目次の前へ・次へ）に、カクヨムと小説家になろうの前へ・次へリンクのid・classを、部分一致で登録します。すでに登録されている文言はそのまま残ります。登録したあとは自由に編集できます。")
             }
             .confirmationDialog(
-                "前へ・次へ文言をクリアしますか？",
+                "本文・目次の文言をクリアしますか？",
                 isPresented: $confirmingClearWording,
                 titleVisibility: .visible
             ) {
                 Button(
-                    "前へ・次へ文言をクリア",
+                    "本文・目次の文言をクリア",
                     role: .destructive
                 ) {
                     store.clearWording(forDomain: domain)
                     previousWordings = []
                     nextWordings = []
+                    contentsPreviousWordings = []
+                    contentsNextWordings = []
                 }
                 Button("キャンセル", role: .cancel) {}
             } message: {
-                Text("このドメインの前へ文言と次へ文言を両方とも空にします。クリアしたあと、初期文言を登録できます。")
+                Text("このドメインの本文の前へ・次へ文言と、目次の前へ・次へ文言を全部空にします。クリアしたあと、初期文言を登録できます。")
             }
             .navigationTitle(domain)
             .navigationBarTitleDisplayMode(.inline)
@@ -5003,9 +5284,16 @@ struct NovelDomainSettingsView: View {
         }
         let previous = cleaned(previousWordings)
         let next = cleaned(nextWordings)
+        let contentsPrevious =
+            cleaned(contentsPreviousWordings)
+        let contentsNext = cleaned(contentsNextWordings)
         let patterns = lines(regexText)
         guard previous != settings.previousWording
                 || next != settings.nextWording
+                || contentsPrevious
+                    != settings.contentsPreviousWording
+                || contentsNext
+                    != settings.contentsNextWording
                 || patterns != settings.episodeRegexPatterns
         else { return }
         store.updateSettings { all in
@@ -5013,6 +5301,9 @@ struct NovelDomainSettingsView: View {
                 ?? NovelDomainSettings()
             updated.previousWording = previous
             updated.nextWording = next
+            updated.contentsPreviousWording =
+                contentsPrevious
+            updated.contentsNextWording = contentsNext
             updated.episodeRegexPatterns = patterns
             all.domainSettings[domain] = updated
         }
@@ -5072,6 +5363,34 @@ struct NovelLinkJudgementView: View {
                     elementClass:
                         inspection.nextElementClass)
             }
+            if controller.isBrowsingContents
+                || inspection.contentsPreviousURL != nil
+                || inspection.contentsNextURL != nil {
+                Section("選ばれた目次リンク") {
+                    judgementRow(
+                        title: "目次前へ",
+                        text: inspection
+                            .contentsPreviousText,
+                        url: inspection
+                            .contentsPreviousURL,
+                        reason: inspection
+                            .contentsPreviousReason,
+                        elementID: inspection
+                            .contentsPreviousElementID,
+                        elementClass: inspection
+                            .contentsPreviousElementClass)
+                    judgementRow(
+                        title: "目次次へ",
+                        text: inspection.contentsNextText,
+                        url: inspection.contentsNextURL,
+                        reason: inspection
+                            .contentsNextReason,
+                        elementID: inspection
+                            .contentsNextElementID,
+                        elementClass: inspection
+                            .contentsNextElementClass)
+                }
+            }
             Section {
                 ForEach(inspection.nonCandidateLinks) { link in
                     Button {
@@ -5121,7 +5440,7 @@ struct NovelLinkJudgementView: View {
             } header: {
                 Text("候補に当たらなかったリンク")
             } footer: {
-                Text("文言をタップすると、前へ文言または次へ文言としてドメイン設定へ追加できます。")
+                Text("文言をタップすると、本文の前へ・次へ文言、または目次の前へ・次へ文言としてドメイン設定へ追加できます。")
             }
             if let addedMessage {
                 Section {
@@ -5172,6 +5491,22 @@ struct NovelLinkJudgementView: View {
                             NovelLinkDetector
                                 .trimmedWording(wordingText)
                                 .isEmpty)
+                        Button("目次次へ文言に追加") {
+                            add(isNext: true,
+                                isContents: true)
+                        }
+                        .disabled(
+                            NovelLinkDetector
+                                .trimmedWording(wordingText)
+                                .isEmpty)
+                        Button("目次前へ文言に追加") {
+                            add(isNext: false,
+                                isContents: true)
+                        }
+                        .disabled(
+                            NovelLinkDetector
+                                .trimmedWording(wordingText)
+                                .isEmpty)
                     }
                 }
                 .navigationTitle("文言を追加")
@@ -5189,15 +5524,18 @@ struct NovelLinkJudgementView: View {
         }
     }
 
-    private func add(isNext: Bool) {
+    private func add(
+        isNext: Bool, isContents: Bool = false
+    ) {
         let wording = NovelLinkDetector
             .trimmedWording(wordingText)
         let host = controller.currentPageURL?.host
             ?? item.url?.host
         if store.addWording(
             wording, isNext: isNext,
+            isContents: isContents,
             matchKind: matchKind, forHost: host) {
-            addedMessage = "「\(wording)」を\(isNext ? "次へ" : "前へ")文言（\(matchKind.label)）に追加しました。"
+            addedMessage = "「\(wording)」を\(isContents ? "目次" : "")\(isNext ? "次へ" : "前へ")文言（\(matchKind.label)）に追加しました。"
         } else {
             addedMessage = "追加できませんでした。小説ドメインに登録されているサイトで開いてください。"
         }
