@@ -487,7 +487,7 @@ struct DayPeriodManagementView: View {
                 }
                 .padding()
             }
-            .navigationTitle("通常の日／休みの日")
+            .navigationTitle("過ごし方")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {

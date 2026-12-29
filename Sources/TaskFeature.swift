@@ -6056,7 +6056,7 @@ struct RepeatScheduleEditorView: View {
             }
             if schedule.kind == .normalDays
                 || schedule.kind == .restDays {
-                Text("通常の日／休みの日は、土日・祝日と設定→動作→基本動作で登録した期間で決まります。平日・土日は曜日のみです。")
+                Text("過ごし方は、土日・祝日と設定→動作→基本動作で登録した期間で決まります。平日・土日は曜日のみです。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -6084,12 +6084,12 @@ struct RepeatScheduleEditorView: View {
                             ? "\(schedule.intervalValue)か月ごと通常の日の\(schedule.monthDay)日目"
                             : "通常の日の\(schedule.monthDay)日目",
                         value: $schedule.monthDay, in: 1...31)
-                Text("通常の日／休みの日は、土日・祝日と設定→動作→基本動作で登録した期間で決まります。その月にその日目がない月は出ません。")
+                Text("過ごし方は、土日・祝日と設定→動作→基本動作で登録した期間で決まります。その月にその日目がない月は出ません。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
             if schedule.kind == .monthlyLastNormalDay {
-                Text("通常の日／休みの日は、土日・祝日と設定→動作→基本動作で登録した期間で決まります。")
+                Text("過ごし方は、土日・祝日と設定→動作→基本動作で登録した期間で決まります。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }

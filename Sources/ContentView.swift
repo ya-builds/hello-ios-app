@@ -7888,7 +7888,7 @@ struct ContentView: View {
                         taskStore.setDayBoundaryMinutes((parts.hour ?? 0) * 60 + (parts.minute ?? 0))
                     }
                 ), displayedComponents: .hourAndMinute)
-                Button { showingDayPeriods = true } label: { Label("通常の日／休みの日", systemImage: "calendar.badge.clock") }
+                Button { showingDayPeriods = true } label: { Label("過ごし方", systemImage: "calendar.badge.clock") }
                 Button { showingAppLockSettings = true } label: { Label("Face IDロック", systemImage: "faceid") }
                 Button { showingReminders = true } label: { Label("通知設定", systemImage: "bell") }
                 Button { showingPomodoro = true } label: { Label { Text("ポモドーロ") } icon: { TomatoIcon(size: 20) } }
@@ -7965,8 +7965,8 @@ struct ContentView: View {
                 .tint(.primary)
                 .pickerStyle(.menu)
                 Text(storedBadgeWeekdaysByTag == nil && storedBadgeDaySelectionsByTag == nil
-                     ? "バッジ件数と「今日は済み」の対象です。任意サイトは入りません。対象の日はタグタブで設定できます。"
-                     : "タグタブで対象の日を設定しているため、そちらが優先されます。標準に戻すにはタグタブで対象の日の設定をやめてください。")
+                     ? "バッジ件数と「今日は済み」の対象です。任意サイトは入りません。過ごし方はタグタブで設定できます。"
+                     : "タグタブで過ごし方を設定しているため、そちらが優先されます。標準に戻すにはタグタブで過ごし方の設定をやめてください。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -8083,13 +8083,13 @@ struct ContentView: View {
                     badgeWeekdaysByTagRaw = ""
                     badgeDaySelectionsByTagRaw = ""
                 } label: {
-                    Label("対象の日の設定をやめて標準に戻す", systemImage: "arrow.uturn.backward")
+                    Label("過ごし方の設定をやめて標準に戻す", systemImage: "arrow.uturn.backward")
                 }
             }
         } header: {
             Text("タグとバッジ対象")
         } footer: {
-            Text("行を押すとタグ編集が開きます。ドラッグで並び替えられます。順番はタグバーに反映されます。各タグの下に、今日は済みの対象が出ます。「すべてと連動」のタグは「すべて」の対象の日をそのまま使います。通常の日／休みの日は土日・祝日と設定→動作→基本動作で登録した期間で決まり、平日・土日は曜日のみです。ここで設定すると、標準のバッジ対象よりこの設定が優先されます。任意サイトは入りません。")
+            Text("行を押すとタグ編集が開きます。ドラッグで並び替えられます。順番はタグバーに反映されます。各タグの下に、今日は済みの対象が出ます。「すべてと連動」のタグは「すべて」の過ごし方をそのまま使います。過ごし方は土日・祝日と設定→動作→基本動作で登録した期間で決まり、平日・土日は曜日のみです。ここで設定すると、標準のバッジ対象よりこの設定が優先されます。任意サイトは入りません。")
         }
     }
     .environment(\.editMode, .constant(.active))
@@ -8319,7 +8319,7 @@ struct ContentView: View {
                     Toggle("対象にする", isOn: Binding(
                         get: { selection.isTargetEnabled },
                         set: { setBadgeTargetEnabled(tag: category, on: $0) }))
-                    Picker("対象の日", selection: Binding(
+                    Picker("過ごし方", selection: Binding(
                         get: { selection.kind },
                         set: { setBadgeSelectionKind(tag: category, kind: $0) })) {
                         ForEach(DaySelectionKind.allCases.filter {
@@ -8354,7 +8354,7 @@ struct ContentView: View {
                 } header: {
                     Text("バッジ・今日は済み")
                 } footer: {
-                    Text("対象をオフにしても対象の日の設定は残ります。")
+                    Text("対象をオフにしても過ごし方の設定は残ります。")
                 }
                 if !isPseudo {
                     Section {
@@ -8762,7 +8762,7 @@ struct ContentView: View {
             }
         }
     } message: {
-        Text("次の設定が初期値に戻ります。表示・動作（表示形式、最初に表示するタグ、取得条件、並び替え、起動時、アプリの文字サイズ、サイトの文字サイズ、標準のバッジ対象と対象の日、通常の日／休みの日期間、休暇の予定名と登録先カレンダー（カレンダー側に入れた予定は消えません）、スワイプ左右を入れ替え、済み・やらないの表示、自動更新・保存、繰り返しの作成予定を表示、サイト設定の並び替えと絞り込み）、キャラクター・テーマ色・テーマ選択と特別背景・背景画像（写真も削除されます）・アプリアイコン、ウィジェット／Live Activity／Dynamic Island（ウィジェットの文字サイズ・色を含む新しいウィジェットの初期値、背景写真も削除されます）、Apple Watch、ポモドーロ（プリセットも消えます）、ヘルスケア、天気、未完了通知ルール、時報（全部消えます）、日替わり処理で昨日分の通知を消す設定、リマインダー（全部消えます）、署名通知とバックアップ通知、自動バックアップ（保存先・世代・曜日、保存ページを含める頻度・回数、Cookieを含めるかどうか、バックアップ後に自動お掃除）と同期コピー先、タイムアウト、タグ色・タグバー非表示・タグ表示順、日替わり時刻、小説モードの文字サイズと小説ドメイン設定を含む小説モード設定、タスク追加許可、共有シート追加の確認画面、Face IDロック。\n消えないもの: 登録サイト、タスク、済み記録・スタンプ、ポイント・解放、各サイトの記録（保存ページや小説の続き位置も消えません）、長押しで個別に変えたウィジェット設定（初期化とバックアップの対象外です）、ダウンロード済みのポモドーロ環境音。")
+        Text("次の設定が初期値に戻ります。表示・動作（表示形式、最初に表示するタグ、取得条件、並び替え、起動時、アプリの文字サイズ、サイトの文字サイズ、標準のバッジ対象と過ごし方、過ごし方の期間、休暇の予定名と登録先カレンダー（カレンダー側に入れた予定は消えません）、スワイプ左右を入れ替え、済み・やらないの表示、自動更新・保存、繰り返しの作成予定を表示、サイト設定の並び替えと絞り込み）、キャラクター・テーマ色・テーマ選択と特別背景・背景画像（写真も削除されます）・アプリアイコン、ウィジェット／Live Activity／Dynamic Island（ウィジェットの文字サイズ・色を含む新しいウィジェットの初期値、背景写真も削除されます）、Apple Watch、ポモドーロ（プリセットも消えます）、ヘルスケア、天気、未完了通知ルール、時報（全部消えます）、日替わり処理で昨日分の通知を消す設定、リマインダー（全部消えます）、署名通知とバックアップ通知、自動バックアップ（保存先・世代・曜日、保存ページを含める頻度・回数、Cookieを含めるかどうか、バックアップ後に自動お掃除）と同期コピー先、タイムアウト、タグ色・タグバー非表示・タグ表示順、日替わり時刻、小説モードの文字サイズと小説ドメイン設定を含む小説モード設定、タスク追加許可、共有シート追加の確認画面、Face IDロック。\n消えないもの: 登録サイト、タスク、済み記録・スタンプ、ポイント・解放、各サイトの記録（保存ページや小説の続き位置も消えません）、長押しで個別に変えたウィジェット設定（初期化とバックアップの対象外です）、ダウンロード済みのポモドーロ環境音。")
     }
     .onAppear {
         pageDiagnosticText = PageDiagnostic.text
@@ -17839,7 +17839,7 @@ struct ReminderListView: View, Equatable {
                 } header: {
                     Text("時報")
                 } footer: {
-                    Text("決めた時刻に音で知らせます。同じ時刻の時報を複数登録でき、時刻順（同じ時刻では対象の日順）に並びます。右へスワイプすると複製できます。複製はオフで元の真下に入ります。「音だけ鳴らす」と通常通知は通知全体スイッチに従い、音だけはアプリが止められていると鳴らないことがあります。「マナーモードでも音源を鳴らす」は通知全体がオフでも鳴り、アラーム表示と停止ボタンが出て、止めるまで繰り返されることがあります。日替わり時刻より前の時報は、前日分の通常の日／休みの日で判定します。")
+                    Text("決めた時刻に音で知らせます。同じ時刻の時報を複数登録でき、時刻順（同じ時刻では過ごし方順）に並びます。右へスワイプすると複製できます。複製はオフで元の真下に入ります。「音だけ鳴らす」と通常通知は通知全体スイッチに従い、音だけはアプリが止められていると鳴らないことがあります。「マナーモードでも音源を鳴らす」は通知全体がオフでも鳴り、アラーム表示と停止ボタンが出て、止めるまで繰り返されることがあります。日替わり時刻より前の時報は、前日分の過ごし方で判定します。")
                 }
 
                 Section {

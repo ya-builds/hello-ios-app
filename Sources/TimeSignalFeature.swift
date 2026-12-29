@@ -138,7 +138,7 @@ extension TimeSignal {
         targetDay = container.tolerantOptional(
             RemainingNotificationTargetDay.self,
             forKey: .targetDay,
-            label: "時報の対象の日") ?? .unspecified
+            label: "時報の過ごし方") ?? .unspecified
         announcement = container.tolerant(
             AnnouncementSettings.self,
             forKey: .announcement,
@@ -617,7 +617,7 @@ struct TimeSignalEditView: View {
                                     parts.minute ?? draft.minute
                             }),
                         displayedComponents: .hourAndMinute)
-                    Picker("対象の日", selection: $draft.targetDay) {
+                    Picker("過ごし方", selection: $draft.targetDay) {
                         ForEach(
                             RemainingNotificationTargetDay.allCases
                         ) { day in
@@ -627,7 +627,7 @@ struct TimeSignalEditView: View {
                     TextField("メモ（空なら「時報」）",
                               text: $draft.memo)
                 } footer: {
-                    Text("同じ時刻の時報を複数登録できます。対象の日は、通常の日／休みの日の登録と祝日・曜日で決まります。")
+                    Text("同じ時刻の時報を複数登録できます。過ごし方は、過ごし方の登録と祝日・曜日で決まります。")
                 }
                 Section {
                     AnnouncementSettingsRows(

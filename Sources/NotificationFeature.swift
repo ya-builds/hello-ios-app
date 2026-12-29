@@ -352,7 +352,7 @@ extension RemainingNotificationRule {
         // reported as missing a field it never had.
         targetDay = container.tolerantOptional(
             RemainingNotificationTargetDay.self, forKey: .targetDay,
-            label: "未完了通知ルールの対象の日") ?? .unspecified
+            label: "未完了通知ルールの過ごし方") ?? .unspecified
     }
 }
 
@@ -3926,7 +3926,7 @@ struct RemainingNotificationRuleEditView: View {
                         Text("なし").tag("なし")
                     }
                     .tint(.primary)
-                    Picker("対象の日", selection: $targetDay) {
+                    Picker("過ごし方", selection: $targetDay) {
                         ForEach(RemainingNotificationTargetDay.allCases) { value in
                             Text(value.label).tag(value)
                         }

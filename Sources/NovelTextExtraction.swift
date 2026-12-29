@@ -1054,10 +1054,8 @@ enum NovelBodyExtractionService {
               store.registeredDomain(
                 forHost: pageURL.host) != nil
         else { return }
-        if let contentsURL = store.registration(
-                for: itemID)?.contentsURL,
-           PageArchiveStore.normalizedURLKey(contentsURL)
-            == PageArchiveStore.normalizedURLKey(pageURL) {
+        if let item = store.registration(for: itemID),
+           store.isContentsURL(pageURL, for: item) {
             return
         }
         let seconds = store.domainSettings(
@@ -1078,9 +1076,7 @@ enum NovelBodyExtractionService {
                 forHost: pageURL.host) != nil
         else { return Prepared() }
         let item = store.registration(for: itemID)
-        if let contentsURL = item?.contentsURL,
-           PageArchiveStore.normalizedURLKey(contentsURL)
-            == PageArchiveStore.normalizedURLKey(pageURL) {
+        if let item, store.isContentsURL(pageURL, for: item) {
             return Prepared()
         }
         guard let html = PageArchiveStore

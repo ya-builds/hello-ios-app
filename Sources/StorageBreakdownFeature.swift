@@ -407,7 +407,7 @@ enum StorageBreakdownScanner {
             "point_awards": "ポイント付与記録",
             "health_awards": "ヘルスケア付与記録",
             "reminders": "リマインダー",
-            "day_periods": "通常の日／休みの日期間",
+            "day_periods": "過ごし方の期間",
             "meta": "管理情報"
         ]
         let tableCounts = CoreDatabase.tableRowCounts().map {
