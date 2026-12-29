@@ -20,7 +20,7 @@
       "version": "7.85",
       "buildVersion": "285",
       "versionDate": "2026-12-29T06:56:11Z",
-      "versionDescription": "毎日ちょっとずつ 7.85",
+      "versionDescription": "通知設定で、時報をリマインダーの下へ移動しました。\n時報とポモドーロ終了音で選べる音に、長いチャイム・鳩時計・木琴・ピアノ・電子音・柱時計・オルゴール・小鳥を追加しました。\n小説の目次前へ・次へ文言を設定できるようにし、目次を表示している間のページ送りに使うようにしました。",
       "downloadURL": "https://github.com/ya-builds/hello-ios-app/releases/download/v7.85/HelloApp.ipa",
       "size": 16766346,
       "versions": [
@@ -28,7 +28,7 @@
           "version": "7.85",
           "buildVersion": "285",
           "date": "2026-12-29T06:56:11Z",
-          "localizedDescription": "毎日ちょっとずつ 7.85",
+          "localizedDescription": "通知設定で、時報をリマインダーの下へ移動しました。\n時報とポモドーロ終了音で選べる音に、長いチャイム・鳩時計・木琴・ピアノ・電子音・柱時計・オルゴール・小鳥を追加しました。\n小説の目次前へ・次へ文言を設定できるようにし、目次を表示している間のページ送りに使うようにしました。",
           "downloadURL": "https://github.com/ya-builds/hello-ios-app/releases/download/v7.85/HelloApp.ipa",
           "size": 16766346,
           "sha256": "10b5365fa2082946486b0947b34c11683a10cb5dfc0a9ab42bd24c44004119b8",
