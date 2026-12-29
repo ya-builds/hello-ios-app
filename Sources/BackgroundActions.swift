@@ -3032,7 +3032,8 @@ enum CombinedBackupBuilder {
                 backupMinute: reminderStore.backupMinute,
                 clearYesterdayDeliveredNotifications:
                     notificationSettings
-                        .clearsYesterdayDeliveredNotifications
+                        .clearsYesterdayDeliveredNotifications,
+                timeSignals: notificationSettings.timeSignals
             ),
             taskAddPermissions: TaskAddPermissionBackup(
                 linkAllowed: AppSettings.bool(.linkTaskAddAllowed),

@@ -1,5 +1,7 @@
 import Foundation
 #if os(iOS)
+import AlarmKit
+import SwiftUI
 import UserNotifications
 #endif
 
@@ -578,6 +580,12 @@ struct PomodoroPreset: Codable, Equatable, Identifiable {
     var autoStartBreakAfterFocus: Bool?
     var autoStartFocusAfterBreak: Bool?
     var ambientSound: PomodoroAmbientSound?
+    /// Phase-end announcement choices, optional for the
+    /// same reason as the fields above: a preset saved
+    /// before they were part of a preset does not specify
+    /// them, so applying it leaves the current choices.
+    var focusEndAlert: PomodoroEndAlertSettings?
+    var breakEndAlert: PomodoroEndAlertSettings?
 
     init(
         id: UUID = UUID(),
@@ -588,7 +596,9 @@ struct PomodoroPreset: Codable, Equatable, Identifiable {
         longBreakMinutes: Int,
         autoStartBreakAfterFocus: Bool? = nil,
         autoStartFocusAfterBreak: Bool? = nil,
-        ambientSound: PomodoroAmbientSound? = nil
+        ambientSound: PomodoroAmbientSound? = nil,
+        focusEndAlert: PomodoroEndAlertSettings? = nil,
+        breakEndAlert: PomodoroEndAlertSettings? = nil
     ) {
         self.id = id
         self.focusMinutes = focusMinutes
@@ -598,6 +608,8 @@ struct PomodoroPreset: Codable, Equatable, Identifiable {
         self.autoStartBreakAfterFocus = autoStartBreakAfterFocus
         self.autoStartFocusAfterBreak = autoStartFocusAfterBreak
         self.ambientSound = ambientSound
+        self.focusEndAlert = focusEndAlert
+        self.breakEndAlert = breakEndAlert
         self.name = name ?? Self.defaultName(
             focusMinutes: focusMinutes,
             breakMinutes: breakMinutes,
@@ -640,6 +652,8 @@ struct PomodoroPreset: Codable, Equatable, Identifiable {
         case autoStartBreakAfterFocus
         case autoStartFocusAfterBreak
         case ambientSound
+        case focusEndAlert
+        case breakEndAlert
     }
 
     init(from decoder: Decoder) throws {
@@ -672,6 +686,10 @@ struct PomodoroPreset: Codable, Equatable, Identifiable {
         ambientSound = try container.decodeIfPresent(
             String.self, forKey: .ambientSound)
             .flatMap(PomodoroAmbientSound.init(rawValue:))
+        focusEndAlert = try container.decodeIfPresent(
+            PomodoroEndAlertSettings.self, forKey: .focusEndAlert)
+        breakEndAlert = try container.decodeIfPresent(
+            PomodoroEndAlertSettings.self, forKey: .breakEndAlert)
     }
 }
 
@@ -692,7 +710,9 @@ struct PomodoroSettings: Codable, Equatable {
             longBreakEvery: 4, longBreakMinutes: 15,
             autoStartBreakAfterFocus: false,
             autoStartFocusAfterBreak: false,
-            ambientSound: PomodoroAmbientSound.none)
+            ambientSound: PomodoroAmbientSound.none,
+            focusEndAlert: .default,
+            breakEndAlert: .default)
     ]
     var selectedPresetID: UUID? = PomodoroSettings.defaultPresetID
 
@@ -717,7 +737,9 @@ struct PomodoroSettings: Codable, Equatable {
         longBreakMinutes: Int,
         autoStartBreakAfterFocus: Bool? = nil,
         autoStartFocusAfterBreak: Bool? = nil,
-        ambientSound: PomodoroAmbientSound? = nil
+        ambientSound: PomodoroAmbientSound? = nil,
+        focusEndAlert: PomodoroEndAlertSettings? = nil,
+        breakEndAlert: PomodoroEndAlertSettings? = nil
     ) -> PomodoroPreset {
         PomodoroPreset(
             id: defaultPresetID,
@@ -728,7 +750,9 @@ struct PomodoroSettings: Codable, Equatable {
             longBreakMinutes: longBreakMinutes,
             autoStartBreakAfterFocus: autoStartBreakAfterFocus,
             autoStartFocusAfterBreak: autoStartFocusAfterBreak,
-            ambientSound: ambientSound)
+            ambientSound: ambientSound,
+            focusEndAlert: focusEndAlert,
+            breakEndAlert: breakEndAlert)
     }
     /// Start the break automatically when a focus phase ends.
     /// Separate from `autoStartFocusAfterBreak`; both default
@@ -738,6 +762,34 @@ struct PomodoroSettings: Codable, Equatable {
     var autoStartFocusAfterBreak: Bool = false
     /// Ambient sound during focus only. Defaults to none.
     var ambientSound: PomodoroAmbientSound = .none
+    /// How the end of a focus phase / a break announces
+    /// itself. Optional only so a value saved before this
+    /// setting existed (an older settings value or backup)
+    /// can be told apart from a chosen one: absent reads
+    /// as the default through `effectiveFocusEndAlert` /
+    /// `effectiveBreakEndAlert`, and restoring such a
+    /// backup keeps the current choices instead of
+    /// resetting them. Encoding always writes the
+    /// effective values, so a new backup carries them.
+    var focusEndAlert: PomodoroEndAlertSettings? = .default
+    var breakEndAlert: PomodoroEndAlertSettings? = .default
+
+    var effectiveFocusEndAlert: PomodoroEndAlertSettings {
+        focusEndAlert ?? .default
+    }
+
+    var effectiveBreakEndAlert: PomodoroEndAlertSettings {
+        breakEndAlert ?? .default
+    }
+
+    /// The announcement choice for a running phase: focus
+    /// uses the focus-end choice, both breaks use the
+    /// break-end choice.
+    func endAlert(for phase: PomodoroPhase)
+        -> PomodoroEndAlertSettings {
+        phase == .focus
+            ? effectiveFocusEndAlert : effectiveBreakEndAlert
+    }
     /// Master switch for every Live Activity kind. When off, no
     /// Live Activity is shown and any showing are ended; the
     /// per-kind switches below keep their values and take effect
@@ -903,6 +955,8 @@ struct PomodoroSettings: Codable, Equatable {
         autoStartBreakAfterFocus: Bool = false,
         autoStartFocusAfterBreak: Bool = false,
         ambientSound: PomodoroAmbientSound = .none,
+        focusEndAlert: PomodoroEndAlertSettings? = .default,
+        breakEndAlert: PomodoroEndAlertSettings? = .default,
         allLiveActivitiesEnabled: Bool = true,
         pomodoroLiveActivityEnabled: Bool = true,
         startedEntryLiveActivityEnabled: Bool = true,
@@ -981,13 +1035,17 @@ struct PomodoroSettings: Codable, Equatable {
                 longBreakMinutes: longBreakMinutes,
                 autoStartBreakAfterFocus: autoStartBreakAfterFocus,
                 autoStartFocusAfterBreak: autoStartFocusAfterBreak,
-                ambientSound: ambientSound)
+                ambientSound: ambientSound,
+                focusEndAlert: focusEndAlert,
+                breakEndAlert: breakEndAlert)
             self.presets = [preset]
             self.selectedPresetID = preset.id
         }
         self.autoStartBreakAfterFocus = autoStartBreakAfterFocus
         self.autoStartFocusAfterBreak = autoStartFocusAfterBreak
         self.ambientSound = ambientSound
+        self.focusEndAlert = focusEndAlert
+        self.breakEndAlert = breakEndAlert
         self.allLiveActivitiesEnabled = allLiveActivitiesEnabled
         self.pomodoroLiveActivityEnabled = pomodoroLiveActivityEnabled
         self.startedEntryLiveActivityEnabled = startedEntryLiveActivityEnabled
@@ -1060,6 +1118,8 @@ struct PomodoroSettings: Codable, Equatable {
         case autoStartBreakAfterFocus
         case autoStartFocusAfterBreak
         case ambientSound
+        case focusEndAlert
+        case breakEndAlert
         case allLiveActivitiesEnabled
         case pomodoroLiveActivityEnabled
         case startedEntryLiveActivityEnabled
@@ -1154,6 +1214,15 @@ struct PomodoroSettings: Codable, Equatable {
         ambientSound = try container.decodeIfPresent(
             String.self, forKey: .ambientSound)
             .flatMap(PomodoroAmbientSound.init(rawValue:)) ?? .none
+        // Absent in older settings/backups: nil, which
+        // reads as the default (normal notification,
+        // standard sound) and lets a restore keep the
+        // current choices. Never converted to the alarm
+        // mode on its own.
+        focusEndAlert = try container.decodeIfPresent(
+            PomodoroEndAlertSettings.self, forKey: .focusEndAlert)
+        breakEndAlert = try container.decodeIfPresent(
+            PomodoroEndAlertSettings.self, forKey: .breakEndAlert)
         if !hadPresets, presets.count == 1 {
             // The first preset made above is the current
             // combination, auto-start and ambient included.
@@ -1162,6 +1231,8 @@ struct PomodoroSettings: Codable, Equatable {
             presets[0].autoStartFocusAfterBreak =
                 autoStartFocusAfterBreak
             presets[0].ambientSound = ambientSound
+            presets[0].focusEndAlert = focusEndAlert
+            presets[0].breakEndAlert = breakEndAlert
         }
         // Settings and backups saved before Live Activities existed
         // have no value here; the feature defaults to on. The legacy
@@ -1454,6 +1525,13 @@ struct PomodoroSettings: Codable, Equatable {
             autoStartFocusAfterBreak,
             forKey: .autoStartFocusAfterBreak)
         try container.encode(ambientSound, forKey: .ambientSound)
+        // Always the effective values: a backup made now
+        // carries the choices even if they were never
+        // changed from the default.
+        try container.encode(
+            effectiveFocusEndAlert, forKey: .focusEndAlert)
+        try container.encode(
+            effectiveBreakEndAlert, forKey: .breakEndAlert)
         try container.encode(
             allLiveActivitiesEnabled,
             forKey: .allLiveActivitiesEnabled
@@ -1881,6 +1959,12 @@ struct PomodoroSettings: Codable, Equatable {
         if let value = preset.ambientSound {
             ambientSound = value
         }
+        if let value = preset.focusEndAlert {
+            focusEndAlert = value
+        }
+        if let value = preset.breakEndAlert {
+            breakEndAlert = value
+        }
         selectedPresetID = preset.id
     }
 
@@ -1899,7 +1983,32 @@ struct PomodoroSettings: Codable, Equatable {
             longBreakMinutes: longBreakMinutes,
             autoStartBreakAfterFocus: autoStartBreakAfterFocus,
             autoStartFocusAfterBreak: autoStartFocusAfterBreak,
-            ambientSound: ambientSound)
+            ambientSound: ambientSound,
+            focusEndAlert: effectiveFocusEndAlert,
+            breakEndAlert: effectiveBreakEndAlert)
+    }
+
+    /// Settings restored from a backup, keeping the
+    /// current phase-end choices wherever the backup does
+    /// not carry them (a backup made before this setting
+    /// existed, or one with no Pomodoro settings at all).
+    /// Everything else follows the backup as before,
+    /// including returning to the initial values when the
+    /// backup carries no Pomodoro settings.
+    static func restored(
+        from backup: PomodoroSettings?,
+        keepingEndAlertsFrom current: PomodoroSettings
+    ) -> PomodoroSettings {
+        var restored = backup ?? PomodoroSettings()
+        if restored.focusEndAlert == nil {
+            restored.focusEndAlert =
+                current.effectiveFocusEndAlert
+        }
+        if restored.breakEndAlert == nil {
+            restored.breakEndAlert =
+                current.effectiveBreakEndAlert
+        }
+        return restored
     }
 
     private static func normalizedPresetName(
@@ -1994,6 +2103,12 @@ struct PomodoroSettings: Codable, Equatable {
                     == autoStartFocusAfterBreak)
             && (preset.ambientSound == nil
                 || preset.ambientSound == ambientSound)
+            && (preset.focusEndAlert == nil
+                || preset.focusEndAlert
+                    == effectiveFocusEndAlert)
+            && (preset.breakEndAlert == nil
+                || preset.breakEndAlert
+                    == effectiveBreakEndAlert)
     }
 
     var normalized: PomodoroSettings {
@@ -2060,6 +2175,8 @@ struct PomodoroSettings: Codable, Equatable {
             autoStartBreakAfterFocus: autoStartBreakAfterFocus,
             autoStartFocusAfterBreak: autoStartFocusAfterBreak,
             ambientSound: ambientSound,
+            focusEndAlert: focusEndAlert,
+            breakEndAlert: breakEndAlert,
             allLiveActivitiesEnabled: allLiveActivitiesEnabled,
             pomodoroLiveActivityEnabled: pomodoroLiveActivityEnabled,
             startedEntryLiveActivityEnabled: startedEntryLiveActivityEnabled,
@@ -3124,52 +3241,374 @@ enum PomodoroStore {
         return String(format: "%d:%02d", value / 60, value % 60)
     }
 
-    /// Schedules (or cancels) the single phase-end notification. The
-    /// widget extension calls this too, so starting from the widget
-    /// does not depend on the app being opened before the phase ends.
-    static func schedulePhaseEndNotification(for state: PomodoroState) {
-        #if os(iOS)
-        let center = UNUserNotificationCenter.current()
-        // The one notification master switch, the same value
-        // remaining-item notifications and reminders read.
-        // Never set counts as on, as before.
-        let notificationEnabled = NotificationMasterStore.currentValue()
-        if notificationEnabled == false {
-            center.removePendingNotificationRequests(withIdentifiers: ["pomodoro.phaseEnd"])
-            return
+    /// Identifier of the single phase-end notification.
+    /// The notification list / clear-all code keeps this
+    /// one so a running timer still announces its end.
+    static let phaseEndNotificationID = "pomodoro.phaseEnd"
+
+    #if os(iOS)
+    /// Signature of the phase-end announcement last
+    /// reserved by this process, so the coordinator can
+    /// re-run the reservation on every reconciliation
+    /// (settings change, notification master change,
+    /// foreground return) without deleting and re-adding
+    /// the same reservation every second. A changed
+    /// signature cancels the previous reservation first,
+    /// whichever kind it was, so the four announcement
+    /// kinds never stack.
+    private static var lastEndAlertSignature: String?
+    private static var endAlertGeneration = 0
+    private static let endAlertLock = NSLock()
+    /// The AlarmKit alarm last reserved, and when it
+    /// fires, kept in the App Group (mirrored locally)
+    /// so a pause or end from the widget extension can
+    /// cancel an alarm the app reserved, and the other
+    /// way round. An alarm whose time has passed is
+    /// alerting (or already stopped by the user) and is
+    /// never cancelled by a later reconciliation: only
+    /// the user stops it. Each phase end gets its own
+    /// alarm ID, so an auto-started next phase can reserve
+    /// its alarm without cancelling the one still ringing.
+    private static let scheduledEndAlarmKey =
+        "pomodoro.endAlarm.v1"
+
+    private static var endAlarmStores: [UserDefaults] {
+        var stores: [UserDefaults] = []
+        if Bundle.main.bundleURL.pathExtension != "appex" {
+            stores.append(.standard)
         }
-        let identifier = "pomodoro.phaseEnd"
-        center.removePendingNotificationRequests(withIdentifiers: [identifier])
-        guard state.phase.isRunningPhase, !state.isPaused,
-              let endsAt = state.endsAt, endsAt > Date() else {
-            return
+        if let shared = PhoneWidgetAppGroup.defaults {
+            stores.append(shared)
         }
-        let content = UNMutableNotificationContent()
-        // Face ID lock, 内容を隠す: generic text only.
-        if AppLockStore.surfaceConfig().hidesNotificationContent {
-            content.title = "毎日ちょっとずつ"
-            content.body = "お知らせがあります"
-        } else {
-            content.title = "ポモドーロ"
-            let settings = loadSettings()
-            if state.phase == .focus {
-                content.body = settings.autoStartBreakAfterFocus
-                    ? "集中が終わりました。休憩を始めます。"
-                    : "集中が終わりました。休憩する？"
-            } else {
-                content.body = settings.autoStartFocusAfterBreak
-                    ? "休憩が終わりました。集中を始めます。"
-                    : "休憩が終わりました。始める？"
+        return stores
+    }
+
+    private static func loadScheduledEndAlarms()
+        -> [(id: UUID, date: Date)] {
+        for store in endAlarmStores {
+            guard let raw = store.string(
+                forKey: scheduledEndAlarmKey) else { continue }
+            return raw.split(separator: ";").compactMap { entry in
+                let parts = entry.split(separator: "|")
+                guard parts.count == 2,
+                      let id = UUID(
+                        uuidString: String(parts[0])),
+                      let seconds = TimeInterval(parts[1])
+                else { return nil }
+                return (id, Date(timeIntervalSince1970: seconds))
             }
         }
-        content.sound = .default
-        content.categoryIdentifier = "pomodoro.phaseEnd"
-        content.userInfo = ["kind": "pomodoro"]
-        let components = Calendar.current.dateComponents(
-            [.year, .month, .day, .hour, .minute, .second], from: endsAt)
-        let trigger = UNCalendarNotificationTrigger(dateMatching: components, repeats: false)
-        let request = UNNotificationRequest(identifier: identifier, content: content, trigger: trigger)
-        Task { await NotificationBudget.add(request) }
+        return []
+    }
+
+    private static func saveScheduledEndAlarms(
+        _ alarms: [(id: UUID, date: Date)]
+    ) {
+        for store in endAlarmStores {
+            if alarms.isEmpty {
+                store.removeObject(forKey: scheduledEndAlarmKey)
+            } else {
+                store.set(
+                    alarms.map {
+                        "\($0.id.uuidString)|\($0.date.timeIntervalSince1970)"
+                    }.joined(separator: ";"),
+                    forKey: scheduledEndAlarmKey)
+            }
+        }
+    }
+
+    private static func endAlarmID(
+        phase: PomodoroPhase, endsAt: Date
+    ) -> UUID {
+        let seconds = UInt64(
+            max(0, Int64(endsAt.timeIntervalSince1970)))
+        let phaseBits: UInt64 = phase == .focus ? 1 : 2
+        let tail = (phaseBits << 40) | (seconds & 0xFF_FFFF_FFFF)
+        return UUID(uuidString: String(
+            format: "00000000-0000-4000-8000-%012llx", tail))!
+    }
+    #endif
+
+    /// Reserves (or cancels) the single phase-end
+    /// announcement for the current phase, in whichever
+    /// kind the settings choose for that phase end:
+    /// nothing, sound only (played by the app itself, so
+    /// nothing is reserved here), a normal notification
+    /// with the chosen sound, or an AlarmKit alarm that
+    /// rings even in silent mode. This is the one
+    /// reservation path: start, pause, resume, end,
+    /// auto-start, settings and preset changes, the
+    /// notification master switch and widget / Watch /
+    /// shortcut entrances all funnel through the
+    /// coordinator into here. The widget extension calls
+    /// this too, so starting from the widget does not
+    /// depend on the app being opened before the phase
+    /// ends; an alarm that could not be reserved from
+    /// the extension (for example before authorization)
+    /// is retried on the next reconciliation instead of
+    /// falling back to a normal notification.
+    static func schedulePhaseEndAlert(for state: PomodoroState) {
+        #if os(iOS)
+        let settings = loadSettings()
+        // The one notification master switch, the same
+        // value remaining-item notifications and reminders
+        // read. Never set counts as on, as before. It
+        // governs the sound-only and normal-notification
+        // kinds; the alarm kind rings even when it is off.
+        let masterEnabled =
+            NotificationMasterStore.currentValue() ?? true
+        let hidesContent =
+            AppLockStore.surfaceConfig().hidesNotificationContent
+
+        // The current phase end, plus the next phase end
+        // when auto-start will roll into it: reserving
+        // only the current one would leave the next
+        // phase's end silent whenever no entrance
+        // reconciles in between (the app stopped, the
+        // alarm only stopped, the notification ignored).
+        // Sound-only cannot be pre-reserved either way;
+        // it rings from the app process at each end.
+        struct Announcement {
+            var phase: PomodoroPhase
+            var endsAt: Date
+            var alert: PomodoroEndAlertSettings
+            var isNext: Bool
+        }
+        var announcements: [Announcement] = []
+        if state.phase.isRunningPhase, !state.isPaused,
+           let endsAt = state.endsAt, endsAt > Date() {
+            announcements.append(Announcement(
+                phase: state.phase, endsAt: endsAt,
+                alert: settings.endAlert(for: state.phase),
+                isNext: false))
+            let autoStarts = state.phase == .focus
+                ? settings.autoStartBreakAfterFocus
+                : settings.autoStartFocusAfterBreak
+            if autoStarts {
+                let nextPhase: PomodoroPhase
+                let nextMinutes: Int
+                if state.phase == .focus {
+                    let completed =
+                        state.completedFocusCount + 1
+                    let isLong = completed > 0
+                        && completed
+                            % settings.longBreakEvery == 0
+                    nextPhase = isLong ? .longBreak : .breakTime
+                    nextMinutes = isLong
+                        ? settings.longBreakMinutes
+                        : settings.breakMinutes
+                } else {
+                    nextPhase = .focus
+                    nextMinutes = settings.focusMinutes
+                }
+                announcements.append(Announcement(
+                    phase: nextPhase,
+                    endsAt: endsAt.addingTimeInterval(
+                        TimeInterval(nextMinutes * 60)),
+                    alert: settings.endAlert(for: nextPhase),
+                    isNext: true))
+            }
+        }
+
+        let signature = ([
+            state.phase.rawValue,
+            masterEnabled ? "masterOn" : "masterOff",
+            hidesContent ? "hidden" : "shown",
+            settings.autoStartBreakAfterFocus ? "ab" : "-",
+            settings.autoStartFocusAfterBreak ? "af" : "-",
+        ] + announcements.map {
+            "\($0.phase.rawValue)@\(Int64($0.endsAt.timeIntervalSince1970))"
+                + ":\($0.alert.mode.rawValue)"
+                + ":\($0.alert.sound.rawValue)"
+                + ($0.isNext ? ":next" : "")
+        }).joined(separator: "|")
+
+        endAlertLock.lock()
+        if signature == lastEndAlertSignature {
+            endAlertLock.unlock()
+            return
+        }
+        endAlertGeneration += 1
+        let generation = endAlertGeneration
+        let previousAlarms = loadScheduledEndAlarms()
+        // Optimistic for the kinds that reserve
+        // synchronously; an alarm that fails to reserve
+        // clears this again so it is retried.
+        lastEndAlertSignature = signature
+        endAlertLock.unlock()
+
+        let desiredAlarmIDs = Set(announcements
+            .filter { $0.alert.mode == .alarm }
+            .map { endAlarmID(phase: $0.phase, endsAt: $0.endsAt) })
+        let center = UNUserNotificationCenter.current()
+        center.removePendingNotificationRequests(
+            withIdentifiers: [
+                phaseEndNotificationID,
+                phaseEndNotificationID + ".next",
+            ])
+        if #available(iOS 26.0, *) {
+            for previous in previousAlarms
+            where previous.date > Date()
+                && !desiredAlarmIDs.contains(previous.id) {
+                // Not fired yet and no longer wanted. An
+                // alarm whose time has passed is left for
+                // the user to stop, and one still wanted
+                // (the pre-reserved next phase, now
+                // current) is kept as it stands.
+                AnnouncementAlarmScheduler.cancel(id: previous.id)
+            }
+        }
+        saveScheduledEndAlarms(previousAlarms.filter {
+            desiredAlarmIDs.contains($0.id) && $0.date > Date()
+        })
+
+        for announcement in announcements {
+            switch announcement.alert.mode {
+            case .none, .soundOnly:
+                // Nothing to reserve. Sound-only is played
+                // by the app process at the phase end
+                // while it is alive; if the app has been
+                // stopped, nothing rings and no
+                // notification is substituted.
+                continue
+            case .notification:
+                guard masterEnabled else { continue }
+                let content = UNMutableNotificationContent()
+                // Face ID lock, 内容を隠す: generic text only.
+                if hidesContent {
+                    content.title = "毎日ちょっとずつ"
+                    content.body = "お知らせがあります"
+                } else {
+                    content.title = "ポモドーロ"
+                    if announcement.phase == .focus {
+                        content.body =
+                            settings.autoStartBreakAfterFocus
+                            ? "集中が終わりました。休憩を始めます。"
+                            : "集中が終わりました。休憩する？"
+                    } else {
+                        content.body =
+                            settings.autoStartFocusAfterBreak
+                            ? "休憩が終わりました。集中を始めます。"
+                            : "休憩が終わりました。始める？"
+                    }
+                }
+                content.sound =
+                    announcement.alert.sound.notificationSound
+                content.categoryIdentifier = "pomodoro.phaseEnd"
+                content.userInfo = ["kind": "pomodoro"]
+                let components = Calendar.current.dateComponents(
+                    [.year, .month, .day, .hour, .minute, .second],
+                    from: announcement.endsAt)
+                let trigger = UNCalendarNotificationTrigger(
+                    dateMatching: components, repeats: false)
+                let request = UNNotificationRequest(
+                    identifier: announcement.isNext
+                        ? phaseEndNotificationID + ".next"
+                        : phaseEndNotificationID,
+                    content: content, trigger: trigger)
+                Task { await NotificationBudget.add(request) }
+            case .alarm:
+                // Rings even when the notification master
+                // switch is off. Without AlarmKit (before
+                // iOS 26) or without authorization nothing
+                // is reserved and no normal notification
+                // is substituted; the settings screen
+                // says so.
+                guard #available(iOS 26.0, *) else {
+                    PomodoroDiagnostic.record(
+                        "終了アラーム予約不可 iOS26未満")
+                    clearEndAlertSignature(
+                        generation: generation)
+                    continue
+                }
+                let alarmID = endAlarmID(
+                    phase: announcement.phase,
+                    endsAt: announcement.endsAt)
+                if previousAlarms.contains(
+                    where: { $0.id == alarmID }) {
+                    // Already reserved (pre-reserved as
+                    // the next phase, or by another
+                    // process): keep it as it stands.
+                    continue
+                }
+                let title = hidesContent
+                    ? "毎日ちょっとずつ"
+                    : (announcement.phase == .focus
+                        ? "集中が終わりました"
+                        : "休憩が終わりました")
+                let sound = announcement.alert.sound
+                let endsAt = announcement.endsAt
+                Task {
+                    let scheduled = await scheduleEndAlarm(
+                        id: alarmID, at: endsAt,
+                        title: title, sound: sound)
+                    endAlertLock.lock()
+                    let isCurrent =
+                        generation == endAlertGeneration
+                    if scheduled, isCurrent {
+                        var alarms = loadScheduledEndAlarms()
+                        if !alarms.contains(
+                            where: { $0.id == alarmID }) {
+                            alarms.append((alarmID, endsAt))
+                            saveScheduledEndAlarms(alarms)
+                        }
+                    } else if !scheduled, isCurrent {
+                        // Retry on the next reconciliation
+                        // (for example after authorization
+                        // is granted in the app).
+                        lastEndAlertSignature = nil
+                    }
+                    endAlertLock.unlock()
+                    if scheduled, !isCurrent,
+                       endsAt > Date() {
+                        // Superseded while reserving.
+                        AnnouncementAlarmScheduler.cancel(
+                            id: alarmID)
+                    }
+                }
+            }
+        }
         #endif
     }
+
+    #if os(iOS)
+    private static func clearEndAlertSignature(
+        generation: Int
+    ) {
+        endAlertLock.lock()
+        if generation == endAlertGeneration {
+            lastEndAlertSignature = nil
+        }
+        endAlertLock.unlock()
+    }
+
+    /// Reserves the AlarmKit alarm through the shared
+    /// announcement path (the same one the time signals
+    /// use), recording the outcome for diagnostics.
+    @available(iOS 26.0, *)
+    private static func scheduleEndAlarm(
+        id: UUID, at endsAt: Date,
+        title: String, sound: PomodoroEndSound
+    ) async -> Bool {
+        let scheduled = await AnnouncementAlarmScheduler.schedule(
+            id: id, at: endsAt, title: title, sound: sound)
+        PomodoroDiagnostic.record(
+            scheduled ? "終了アラーム予約" : "終了アラーム未許可")
+        return scheduled
+    }
+
+    /// Asks for AlarmKit authorization from the settings
+    /// screen when the alarm kind is chosen.
+    @discardableResult
+    static func requestEndAlarmAuthorization() async -> Bool {
+        await AnnouncementAlarmScheduler.requestAuthorization()
+    }
+
+    /// Whether the alarm kind can currently ring, for
+    /// the settings note. Nil before iOS 26.
+    static var endAlarmAuthorizationGranted: Bool? {
+        AnnouncementAlarmScheduler.authorizationGranted
+    }
+    #endif
 }
+

@@ -122,6 +122,11 @@ struct PomodoroView: View {
     @State private var deletingPreset: PomodoroPreset?
     @State private var presetNameText = ""
     @State private var previewingAmbient = false
+    /// Whether AlarmKit may currently schedule, for the
+    /// note under the phase-end announcement choices.
+    /// Nil before iOS 26, where the alarm kind cannot
+    /// ring at all.
+    @State private var endAlarmAuthorized: Bool?
     @State private var showingRecords = false
     /// Last appearance context this screen synced with.
     /// State/settings changes are already reconciled by
@@ -407,6 +412,33 @@ struct PomodoroView: View {
                 }
                 .listRowBackground(cardColor)
 
+                Section("終了時の知らせ") {
+                    endAlertRows(
+                        title: "集中が終わったとき",
+                        soundTitle: "集中終了の音",
+                        alert: model.settings
+                            .effectiveFocusEndAlert,
+                        keyPath: \.focusEndAlert)
+                    endAlertRows(
+                        title: "休憩が終わったとき",
+                        soundTitle: "休憩終了の音",
+                        alert: model.settings
+                            .effectiveBreakEndAlert,
+                        keyPath: \.breakEndAlert)
+                    Text("音だけ鳴らすは、アプリが動いているときだけ鳴ります。アプリが止められていると鳴らないことがあります。通常通知と音だけ鳴らすは通知全体スイッチに従い、マナーモードでも音源を鳴らすは通知全体がオフでも鳴ります。マナーモードでも鳴らす場合はアラーム表示と停止ボタンが出て、止めるまで音が繰り返されることがあります。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    if model.settings.effectiveFocusEndAlert.mode
+                            == .alarm
+                        || model.settings.effectiveBreakEndAlert.mode
+                            == .alarm {
+                        Text(endAlarmNote)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .listRowBackground(cardColor)
+
                 Section("環境音") {
                     HStack(spacing: 8) {
                         Picker("集中中の環境音",
@@ -476,6 +508,8 @@ struct PomodoroView: View {
                         ?? model.settings.presets.first?.id
                 }
                 model.refresh()
+                endAlarmAuthorized = PomodoroStore
+                    .endAlarmAuthorizationGranted
                 syncLiveActivity()
             }
             .onDisappear {
@@ -520,7 +554,7 @@ struct PomodoroView: View {
                 if addingPresetNameHasConflict {
                     Text("同じ名前のプリセットがあります。別の名前を入力してください。")
                 } else {
-                    Text("今の時間・自動開始・環境音を登録します。")
+                    Text("今の時間・自動開始・環境音・終了時の知らせを登録します。")
                 }
             }
             .alert("プリセットを修正",
@@ -546,7 +580,7 @@ struct PomodoroView: View {
                 if editingPresetNameHasConflict {
                     Text("同じ名前のプリセットがあります。別の名前を入力してください。")
                 } else {
-                    Text("今の時間・自動開始・環境音で上書きします。")
+                    Text("今の時間・自動開始・環境音・終了時の知らせで上書きします。")
                 }
             }
             .confirmationDialog(
@@ -687,7 +721,7 @@ struct PomodoroView: View {
         if !model.settings.activeValuesMatchSelectedPreset {
             return "今の設定はプリセットと違います。修正で上書きできます。"
         }
-        return "時間・自動開始・環境音の組み合わせです。"
+        return "時間・自動開始・環境音・終了時の知らせの組み合わせです。"
     }
 
     private func presetIconButton(
@@ -705,6 +739,52 @@ struct PomodoroView: View {
         .foregroundStyle(destructive ? Color.red : themeColor)
         .disabled(disabled)
         .accessibilityLabel(label)
+    }
+
+    /// The two rows for one phase end, through the
+    /// shared announcement rows the time-signal editor
+    /// also uses.
+    @ViewBuilder
+    private func endAlertRows(
+        title: String,
+        soundTitle: String,
+        alert: PomodoroEndAlertSettings,
+        keyPath: WritableKeyPath<
+            PomodoroSettings, PomodoroEndAlertSettings?>
+    ) -> some View {
+        AnnouncementSettingsRows(
+            title: title,
+            soundTitle: soundTitle,
+            alert: Binding(
+                get: {
+                    model.settings[keyPath: keyPath] ?? .default
+                },
+                set: { newValue in
+                    update { settings in
+                        settings[keyPath: keyPath] = newValue
+                    }
+                }),
+            onModeChanged: { mode in
+                if mode == .alarm {
+                    // Ask at choosing time, so the prompt
+                    // does not first appear at a phase end.
+                    Task { @MainActor in
+                        endAlarmAuthorized = await PomodoroStore
+                            .requestEndAlarmAuthorization()
+                        // Authorization may have just been
+                        // granted for a running phase whose
+                        // alarm could not be reserved yet.
+                        PomodoroSyncCoordinator.reconcile(
+                            source: "終了アラーム許可",
+                            forceSync: true)
+                    }
+                }
+            })
+    }
+
+    private var endAlarmNote: String {
+        AnnouncementAlarmScheduler.authorizationNote(
+            granted: endAlarmAuthorized)
     }
 
     private func toggleAmbientPreview() {
@@ -1110,6 +1190,13 @@ final class PomodoroAmbientSoundPlayer {
     private var startingSound: PomodoroAmbientSound = .none
     private var startGeneration = 0
     private var phaseEndWorkItem: DispatchWorkItem?
+    /// Players for announcement sounds (the sound-only
+    /// kind and the settings preview). Separate from the
+    /// ambient engine so they can ring over the ambient
+    /// sound instead of replacing it, and kept as a list
+    /// so several time signals at the same time each
+    /// ring instead of replacing one another.
+    private var announcementSoundPlayers: [AVAudioPlayer] = []
     /// A sound being previewed from the settings row. It
     /// plays outside a focus phase until stopped, the
     /// screen closes, or a running focus phase takes over
@@ -1125,43 +1212,104 @@ final class PomodoroAmbientSoundPlayer {
             previewSound = .none
         } else if previewSound != .none {
             // A preview is playing on purpose; the periodic
-            // sync must not stop it.
+            // sync must not stop it. The phase-end work
+            // item below is still armed.
             if currentSound != previewSound
                 || engine?.isRunning != true {
                 start(previewSound)
             }
+            armPhaseEndWorkItem(state: state)
             return
         }
-        phaseEndWorkItem?.cancel()
-        phaseEndWorkItem = nil
         if shouldPlay {
             if currentSound != settings.ambientSound
                 || engine?.isRunning != true {
                 start(settings.ambientSound)
             }
-            if let endsAt = state.endsAt {
-                let workItem = DispatchWorkItem {
-                    Task { @MainActor in
-                        // The phase ended while the sound kept
-                        // the app alive in the background:
-                        // reconcile everything (next-phase
-                        // notification, ambient stop/restart,
-                        // Live Activity, widgets, Watch), not
-                        // only the sound.
-                        PomodoroSyncCoordinator.reconcile(
-                            source: "環境音の段階終了",
-                            forceSync: true)
-                    }
-                }
-                phaseEndWorkItem = workItem
-                DispatchQueue.main.asyncAfter(
-                    deadline: .now()
-                        + max(0, endsAt.timeIntervalSinceNow) + 0.1,
-                    execute: workItem)
-            }
         } else {
             stop()
         }
+        armPhaseEndWorkItem(state: state)
+    }
+
+    /// Arms the one phase-end work item for a running
+    /// phase, whichever announcement kind is chosen: at
+    /// the phase end it plays the sound-only kind (the
+    /// only kind with no system reservation) and then
+    /// reconciles everything (next-phase announcement,
+    /// ambient stop/restart, Live Activity, widgets,
+    /// Watch). It only fires while this process is alive
+    /// (foreground, or kept alive by the ambient sound);
+    /// no silent audio is played to keep the app alive,
+    /// so a stopped app simply does not ring, with no
+    /// notification substituted.
+    private func armPhaseEndWorkItem(state: PomodoroState) {
+        phaseEndWorkItem?.cancel()
+        phaseEndWorkItem = nil
+        guard state.phase.isRunningPhase, !state.isPaused,
+              let endsAt = state.endsAt,
+              endsAt > Date() else { return }
+        let phase = state.phase
+        let workItem = DispatchWorkItem {
+            Task { @MainActor in
+                PomodoroAmbientSoundPlayer.shared
+                    .phaseEndReached(phase: phase, endsAt: endsAt)
+            }
+        }
+        phaseEndWorkItem = workItem
+        DispatchQueue.main.asyncAfter(
+            deadline: .now()
+                + max(0, endsAt.timeIntervalSinceNow) + 0.1,
+            execute: workItem)
+    }
+
+    private func phaseEndReached(
+        phase: PomodoroPhase, endsAt: Date
+    ) {
+        // Play only for the phase this work item was
+        // armed for, and only near its end: a work item
+        // delayed past a suspension must not ring late
+        // for a phase that ended long ago, and a phase
+        // that was paused, ended or replaced in the
+        // meantime must not ring at all.
+        let stored = PomodoroStore.loadState()
+        let settings = PomodoroStore.loadSettings()
+        let alert = settings.endAlert(for: phase)
+        let masterEnabled =
+            NotificationMasterStore.currentValue() ?? true
+        if stored.phase == phase,
+           let storedEndsAt = stored.endsAt,
+           abs(storedEndsAt.timeIntervalSince(endsAt)) < 1,
+           Date().timeIntervalSince(endsAt) < 10,
+           alert.mode == .soundOnly, masterEnabled {
+            playAnnouncementSound(alert.sound)
+        }
+        PomodoroSyncCoordinator.reconcile(
+            source: "段階終了", forceSync: true)
+    }
+
+    /// Plays an announcement sound now. Used by the
+    /// sound-only kind (Pomodoro phase end and time
+    /// signals) and by the settings preview, so every
+    /// entrance rings identically. The playback session
+    /// mixes with other audio (and with the ambient
+    /// sound) and ignores the silent switch, like the
+    /// ambient sound.
+    func playAnnouncementSound(_ sound: AnnouncementSound) {
+        let file = sound.fileName as NSString
+        guard let url = Bundle.main.url(
+            forResource: file.deletingPathExtension,
+            withExtension: file.pathExtension),
+              let player = try? AVAudioPlayer(contentsOf: url)
+        else { return }
+        let session = AVAudioSession.sharedInstance()
+        try? session.setCategory(
+            .playback, mode: .default,
+            options: [.mixWithOthers])
+        try? session.setActive(true)
+        announcementSoundPlayers.removeAll { !$0.isPlaying }
+        announcementSoundPlayers.append(player)
+        player.play()
     }
 
     /// Plays a sound for preview from the ambient row,

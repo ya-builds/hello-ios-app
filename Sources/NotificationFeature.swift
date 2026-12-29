@@ -390,6 +390,19 @@ struct RemainingNotificationSettings: Codable, Equatable {
     /// by older versions still decode; missing means off, which
     /// is also the initial value for every install.
     var clearYesterdayDeliveredNotifications: Bool? = nil
+    /// Time signals （時報）, stored with the notification
+    /// settings they are edited and rebuilt with. Optional
+    /// so settings saved before the feature decode as no
+    /// time signals; nothing is registered automatically
+    /// for an existing install, a fresh install or a
+    /// settings reset — the list starts empty and the user
+    /// adds times.
+    var storedTimeSignals: [TimeSignal]? = nil
+
+    var timeSignals: [TimeSignal] {
+        get { storedTimeSignals ?? [] }
+        set { storedTimeSignals = newValue }
+    }
 
     var clearsYesterdayDeliveredNotifications: Bool {
         clearYesterdayDeliveredNotifications ?? false
@@ -622,7 +635,9 @@ enum DeliveredNotificationCleaner {
             let identifier = notification.request.identifier
             return identifier.hasPrefix("remaining.")
                 || identifier.hasPrefix("reminder.")
-                || identifier == "pomodoro.phaseEnd"
+                || identifier.hasPrefix(
+                    TimeSignalScheduler.notificationIDPrefix)
+                || identifier.hasPrefix(PomodoroStore.phaseEndNotificationID)
         }.map { $0.request.identifier }
         if !identifiers.isEmpty {
             center.removeDeliveredNotifications(
@@ -720,12 +735,37 @@ enum NotificationRebuilder {
         diagnostic?.stageStart("通知予約確認")
         let pomodoroCount = await UNUserNotificationCenter.current()
             .pendingNotificationRequests()
-            .filter { $0.identifier == "pomodoro.phaseEnd" }.count
+            .filter { $0.identifier.hasPrefix(PomodoroStore.phaseEndNotificationID) }.count
         diagnostic?.stageEnd(
             "通知予約確認",
             counts: "ポモドーロ予約=\(pomodoroCount)")
+        // Time signals reserve after the reminders /
+        // signing / backup estimate and the Pomodoro phase
+        // end, before the remaining-item notifications:
+        // a fixed clock time cannot be delayed, while the
+        // remaining-item chains repeat and are the kind
+        // the budget may drop. Their normal notifications
+        // only take the next 48 hours (see
+        // TimeSignalScheduler), so they cannot starve the
+        // chains of the whole budget.
+        diagnostic?.stageStart("時報予約")
+        let scheduledTimeSignals = await TimeSignalScheduler.rebuild(
+            signals: notificationStore.timeSignals,
+            masterEnabled: notificationStore.masterEnabled,
+            hidesContent: AppLockStore.currentConfig()
+                .hidesNotificationContent,
+            overrides: context.dayPeriodOverrides,
+            boundaryMinutes: context.dayBoundaryMinutes,
+            notificationBudget: max(
+                0, 64 - reminderStore.estimatedPendingCount
+                    - pomodoroCount),
+            requestPermission: requestPermission)
+        diagnostic?.stageEnd(
+            "時報予約",
+            counts: "予約=\(scheduledTimeSignals)")
         let remainingBudget = max(
-            0, 64 - reminderStore.estimatedPendingCount - pomodoroCount)
+            0, 64 - reminderStore.estimatedPendingCount
+                - pomodoroCount - scheduledTimeSignals)
         diagnostic?.stageStart(
             "未完了通知予約",
             counts: "上限=\(remainingBudget)")
@@ -742,7 +782,8 @@ enum NotificationRebuilder {
             return false
         }
         reminderStore.pendingLimit = max(
-            0, 64 - scheduledRemaining - pomodoroCount)
+            0, 64 - scheduledRemaining - pomodoroCount
+                - scheduledTimeSignals)
         diagnostic?.stageStart(
             "リマインダー予約",
             counts: "上限=\(reminderStore.pendingLimit)")
@@ -791,6 +832,7 @@ final class RemainingNotificationStore: ObservableObject {
     /// remaining-item notifications, reminders and Pomodoro.
     var masterEnabled: Bool { settings.effectiveMasterEnabled }
     var rules: [RemainingNotificationRule] { settings.rules }
+    var timeSignals: [TimeSignal] { settings.timeSignals }
     var snoozeMinutes: Int { settings.snoozeMinutes }
     var clearsYesterdayDeliveredNotifications: Bool {
         settings.clearsYesterdayDeliveredNotifications
@@ -886,6 +928,13 @@ final class RemainingNotificationStore: ObservableObject {
         var initial = RemainingNotificationSettings.initial(purpose: purpose)
         initial.didRequestFirstLaunchPermission =
             settings.didRequestFirstLaunchPermission
+        if purpose == .restoreWithoutSettings {
+            // A backup without notification settings has no
+            // time signals either: keep the current ones,
+            // as with an old backup. A settings reset
+            // returns to no time signals.
+            initial.timeSignals = settings.timeSignals
+        }
         if let master = initial.masterEnabled {
             NotificationMasterStore.setValue(master)
         }
@@ -917,6 +966,12 @@ final class RemainingNotificationStore: ObservableObject {
         updated.stoppedRuleIDs = []
         updated.chainStates = nil
         updated.didRequestFirstLaunchPermission = settings.didRequestFirstLaunchPermission
+        if updated.storedTimeSignals == nil {
+            // An old backup has no time signals: keep the
+            // current ones. An explicitly empty list in
+            // the backup replaces them with none.
+            updated.timeSignals = settings.timeSignals
+        }
         if let master = updated.masterEnabled {
             NotificationMasterStore.setValue(master)
         }
@@ -942,6 +997,81 @@ final class RemainingNotificationStore: ObservableObject {
             var copy = rule
             copy.id = UUID()
             updated.rules.append(copy)
+            added += 1
+        }
+        if added > 0 {
+            settings = updated
+        }
+        return added
+    }
+
+    /// Adds or replaces one time signal. Several signals
+    /// may share the same time; identity is the ID.
+    func saveTimeSignal(_ signal: TimeSignal) {
+        var updated = settings
+        if let index = updated.timeSignals.firstIndex(
+            where: { $0.id == signal.id }) {
+            updated.timeSignals[index] = signal
+        } else {
+            updated.timeSignals.append(signal)
+        }
+        settings = updated
+    }
+
+    /// Duplicates one time signal directly below the
+    /// original, with every setting copied and the copy
+    /// off, the same shape as duplicating a
+    /// remaining-notification rule. The list is shown
+    /// sorted by time and 対象の日; the copy has the same
+    /// sort keys as the original and is inserted right
+    /// after it in the stored order, so it also sits
+    /// directly below it in the sorted list.
+    func duplicateTimeSignal(id: UUID) {
+        var updated = settings
+        guard let index = updated.timeSignals.firstIndex(
+            where: { $0.id == id }) else { return }
+        var copy = updated.timeSignals[index]
+        copy.id = UUID()
+        copy.isEnabled = false
+        updated.timeSignals.insert(copy, at: index + 1)
+        settings = updated
+    }
+
+    func deleteTimeSignal(id: UUID) {
+        var updated = settings
+        updated.timeSignals.removeAll { $0.id == id }
+        settings = updated
+    }
+
+    func setTimeSignalEnabled(id: UUID, enabled: Bool) {
+        var updated = settings
+        guard let index = updated.timeSignals.firstIndex(
+            where: { $0.id == id }) else { return }
+        updated.timeSignals[index].isEnabled = enabled
+        settings = updated
+    }
+
+    /// Appends imported time signals, skipping only ones
+    /// that are exactly the same apart from their ID, the
+    /// same duplicate rule as imported rules. Returns how
+    /// many were added.
+    @discardableResult
+    func appendImportedTimeSignals(
+        _ imported: [TimeSignal]
+    ) -> Int {
+        var updated = settings
+        var added = 0
+        for signal in imported {
+            let duplicate = updated.timeSignals.contains {
+                existing in
+                var a = existing
+                a.id = signal.id
+                return a == signal
+            }
+            guard !duplicate else { continue }
+            var copy = signal
+            copy.id = UUID()
+            updated.timeSignals.append(copy)
             added += 1
         }
         if added > 0 {

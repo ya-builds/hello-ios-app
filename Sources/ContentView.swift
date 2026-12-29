@@ -1726,11 +1726,16 @@ struct NotificationBackup: Codable {
     /// older backup files still decode; missing keeps the
     /// current value.
     var clearYesterdayDeliveredNotifications: Bool? = nil
+    /// Time signals （時報）, memo included. Nil means the
+    /// file carries none (older backup) and restore keeps
+    /// the current ones; an empty array means there were
+    /// none.
+    var timeSignals: [TimeSignal]? = nil
 
     enum CodingKeys: String, CodingKey {
         case masterEnabled, snoozeMinutes, rules, signingManualExpiry,
              backupEnabled, backupDays, backupHour, backupMinute,
-             clearYesterdayDeliveredNotifications
+             clearYesterdayDeliveredNotifications, timeSignals
     }
 }
 
@@ -2295,6 +2300,8 @@ extension NotificationBackup {
         try container.encodeIfPresent(
             clearYesterdayDeliveredNotifications,
             forKey: .clearYesterdayDeliveredNotifications)
+        try container.encodeIfPresent(
+            timeSignals, forKey: .timeSignals)
     }
 
     init(from decoder: Decoder) throws {
@@ -2340,6 +2347,9 @@ extension NotificationBackup {
                 Bool.self,
                 forKey: .clearYesterdayDeliveredNotifications,
                 label: AppSettings.label(.clearYesterdayDeliveredNotifications))
+        timeSignals = container.tolerantOptionalArray(
+            TimeSignal.self, forKey: .timeSignals,
+            label: "時報")
     }
 }
 
@@ -2866,6 +2876,11 @@ struct PendingBackup: Identifiable {
                     notifications.rules,
                     label: "未完了通知ルール",
                     id: \.id, seen: &ruleIDs)
+                var timeSignalIDs: Set<UUID> = []
+                notifications.timeSignals = deduped(
+                    notifications.timeSignals,
+                    label: "時報",
+                    id: \.id, seen: &timeSignalIDs)
                 settings.notifications = notifications
             }
             if var tasks = settings.tasks {
@@ -2987,7 +3002,11 @@ extension PendingBackup {
             }
             if let behavior = settings.behavior {
                 if behavior.pomodoro == nil {
-                    computed.append(AppSettings.label(.pomodoroSettings))
+                    // The phase-end announcement choices
+                    // are kept when the file does not carry
+                    // them, so they are not initial values.
+                    computed.append(
+                        "ポモドーロ設定（終了時の知らせを除く）")
                 }
                 if behavior.health == nil {
                     computed.append(AppSettings.label(.healthSteps))
@@ -3004,7 +3023,7 @@ extension PendingBackup {
                 }
             } else {
                 computed.append(contentsOf: [
-                    "動作設定", "ポモドーロ設定", "ヘルスケア設定",
+                    "動作設定", "ポモドーロ設定（終了時の知らせを除く）", "ヘルスケア設定",
                     "天気タスク設定", "タイムアウト設定",
                     AppSettings.label(.holidayCalendarEventTitle)
                 ])
@@ -3057,7 +3076,7 @@ extension PendingBackup {
                 switch label {
                 case "サイト":
                     return options.links == .replace
-                case "リマインダー", "未完了通知ルール":
+                case "リマインダー", "未完了通知ルール", "時報":
                     return options.notifications == .replace
                 case "タスク", "タスクの回", "タグの種類":
                     return options.tasks == .replace
@@ -3072,7 +3091,8 @@ extension PendingBackup {
                 || label.hasPrefix("テンプレートの") {
                 return options.tasks != .skip
             }
-            if label.hasPrefix("未完了通知ルールの") {
+            if label.hasPrefix("未完了通知ルールの")
+                || label.hasPrefix("時報の") {
                 return options.notifications != .skip
             }
             if label.hasPrefix("小説ドメイン別設定（") {
@@ -3155,7 +3175,8 @@ extension PendingBackup {
                 "未完了通知ルールの開始時刻（分）",
                 "未完了通知ルールの繰り返し間隔",
                 "未完了通知ルールの最大回数",
-                "未完了通知ルールの終了時刻"
+                "未完了通知ルールの終了時刻",
+                "時報", "時報の時刻（時）", "時報の時刻（分）"
             ]
             if notificationLabels.contains(label) {
                 return options.notifications != .skip
@@ -7019,9 +7040,9 @@ struct ContentView: View {
         Task {
             let center = UNUserNotificationCenter.current()
             let pending = await center.pendingNotificationRequests()
-                .filter { $0.identifier != "pomodoro.phaseEnd" }
+                .filter { !$0.identifier.hasPrefix(PomodoroStore.phaseEndNotificationID) }
             let delivered = await center.deliveredNotifications()
-                .filter { $0.request.identifier != "pomodoro.phaseEnd" }
+                .filter { !$0.request.identifier.hasPrefix(PomodoroStore.phaseEndNotificationID) }
             center.removePendingNotificationRequests(
                 withIdentifiers: pending.map(\.identifier))
             center.removeDeliveredNotifications(
@@ -8702,7 +8723,7 @@ struct ContentView: View {
             }
         }
     } message: {
-        Text("次の設定が初期値に戻ります。表示・動作（表示形式、最初に表示するタグ、取得条件、並び替え、起動時、アプリの文字サイズ、サイトの文字サイズ、標準のバッジ対象と対象の日、通常の日／休みの日期間、休暇の予定名と登録先カレンダー（カレンダー側に入れた予定は消えません）、スワイプ左右を入れ替え、済み・やらないの表示、自動更新・保存、繰り返しの作成予定を表示、サイト設定の並び替えと絞り込み）、キャラクター・テーマ色・テーマ選択と特別背景・背景画像（写真も削除されます）・アプリアイコン、ウィジェット／Live Activity／Dynamic Island（ウィジェットの文字サイズ・色を含む新しいウィジェットの初期値、背景写真も削除されます）、Apple Watch、ポモドーロ（プリセットも消えます）、ヘルスケア、天気タスク、未完了通知ルール、日替わり処理で昨日分の通知を消す設定、リマインダー（全部消えます）、署名通知とバックアップ通知、自動バックアップ（保存先・世代・曜日、保存ページを含める頻度・回数、Cookieを含めるかどうか、バックアップ後に自動お掃除）と同期コピー先、タイムアウト、タグ色・タグバー非表示・タグ表示順、日替わり時刻、小説モードの文字サイズと小説ドメイン設定を含む小説モード設定、タスク追加許可、共有シート追加の確認画面、Face IDロック。\n消えないもの: 登録サイト、タスク、済み記録・スタンプ、ポイント・解放、各サイトの記録（保存ページや小説の続き位置も消えません）、長押しで個別に変えたウィジェット設定（初期化とバックアップの対象外です）。")
+        Text("次の設定が初期値に戻ります。表示・動作（表示形式、最初に表示するタグ、取得条件、並び替え、起動時、アプリの文字サイズ、サイトの文字サイズ、標準のバッジ対象と対象の日、通常の日／休みの日期間、休暇の予定名と登録先カレンダー（カレンダー側に入れた予定は消えません）、スワイプ左右を入れ替え、済み・やらないの表示、自動更新・保存、繰り返しの作成予定を表示、サイト設定の並び替えと絞り込み）、キャラクター・テーマ色・テーマ選択と特別背景・背景画像（写真も削除されます）・アプリアイコン、ウィジェット／Live Activity／Dynamic Island（ウィジェットの文字サイズ・色を含む新しいウィジェットの初期値、背景写真も削除されます）、Apple Watch、ポモドーロ（プリセットも消えます）、ヘルスケア、天気タスク、未完了通知ルール、時報（全部消えます）、日替わり処理で昨日分の通知を消す設定、リマインダー（全部消えます）、署名通知とバックアップ通知、自動バックアップ（保存先・世代・曜日、保存ページを含める頻度・回数、Cookieを含めるかどうか、バックアップ後に自動お掃除）と同期コピー先、タイムアウト、タグ色・タグバー非表示・タグ表示順、日替わり時刻、小説モードの文字サイズと小説ドメイン設定を含む小説モード設定、タスク追加許可、共有シート追加の確認画面、Face IDロック。\n消えないもの: 登録サイト、タスク、済み記録・スタンプ、ポイント・解放、各サイトの記録（保存ページや小説の続き位置も消えません）、長押しで個別に変えたウィジェット設定（初期化とバックアップの対象外です）。")
     }
     .onAppear {
         pageDiagnosticText = PageDiagnostic.text
@@ -11399,10 +11420,25 @@ struct ContentView: View {
             let reminderDuplicates = reminders.filter {
                 exactReminderDuplicate($0, backupLinks: backup.links)
             }.count
+            let timeSignals = settings.notifications?.timeSignals
+            let timeSignalDuplicates = (timeSignals ?? []).filter {
+                imported in
+                notificationStore.timeSignals.contains { existing in
+                    var a = existing
+                    a.id = imported.id
+                    return a == imported
+                }
+            }.count
+            let timeSignalText = timeSignals.map {
+                "時報 \($0.count)件（重複 \(timeSignalDuplicates)件）"
+            } ?? "時報は含まれていません（今の時報を残します）"
             if settings.notifications?.rules == nil {
-                preview.notificationText = "リマインダー \(reminders.count)件（重複 \(reminderDuplicates)件）・未完了通知ルールは含まれていません"
+                preview.notificationText = "リマインダー \(reminders.count)件（重複 \(reminderDuplicates)件）・\(timeSignalText)・未完了通知ルールは含まれていません"
             } else {
-                preview.notificationText = "未完了通知 \(rules.count)件（重複 \(ruleDuplicates)件）・リマインダー \(reminders.count)件（重複 \(reminderDuplicates)件）・置換後 未完了通知 \(rules.count)件／リマインダー \(reminders.count)件"
+                preview.notificationText = "未完了通知 \(rules.count)件（重複 \(ruleDuplicates)件）・リマインダー \(reminders.count)件（重複 \(reminderDuplicates)件）・\(timeSignalText)・置換後 未完了通知 \(rules.count)件／リマインダー \(reminders.count)件"
+                    + (timeSignals.map {
+                        "／時報 \($0.count)件"
+                    } ?? "")
             }
             let progress = settings.novelProgress ?? [:]
             let episodes = settings.novelEpisodeLists ?? [:]
@@ -12193,7 +12229,13 @@ struct ContentView: View {
                                 notifications
                                     .clearYesterdayDeliveredNotifications
                                 ?? notificationStore
-                                    .clearsYesterdayDeliveredNotifications
+                                    .clearsYesterdayDeliveredNotifications,
+                            // Nil (older backup) keeps the
+                            // current time signals in
+                            // replaceSettingsFromBackup; an
+                            // empty array replaces with none.
+                            storedTimeSignals:
+                                notifications.timeSignals
                         ))
                     if notifications.signingManualExpiryPresent {
                         reminderStore.manualExpiry =
@@ -12235,6 +12277,11 @@ struct ContentView: View {
             } else {
                 if let rules = settings.notifications?.rules {
                     notificationStore.appendImportedRules(rules)
+                }
+                if let timeSignals =
+                    settings.notifications?.timeSignals {
+                    notificationStore.appendImportedTimeSignals(
+                        timeSignals)
                 }
                 for item in settings.reminders ?? []
                 where !exactReminderDuplicate(
@@ -12453,9 +12500,15 @@ struct ContentView: View {
                     FutureRepeatPreviewSettings.normalized(
                         behavior.futureRepeatPreviewDays)
                 // Saving reconciles Live Activity, widgets
-                // and Watch through the coordinator.
+                // and Watch through the coordinator. A
+                // backup made before the phase-end
+                // announcement setting existed keeps the
+                // current choices for it.
                 PomodoroStore.saveSettings(
-                    behavior.pomodoro ?? PomodoroSettings())
+                    PomodoroSettings.restored(
+                        from: behavior.pomodoro,
+                        keepingEndAlertsFrom:
+                            PomodoroStore.loadSettings()))
                 // Missing in an older backup means off. A
                 // state carried as on is checked once after
                 // the restore (no permission is requested).
@@ -12499,7 +12552,16 @@ struct ContentView: View {
                     .futureRepeatPreviewEnabled)
                 futureRepeatPreviewDays =
                     FutureRepeatPreviewSettings.defaultDays
-                PomodoroStore.saveSettings(PomodoroSettings())
+                // No behaviour settings in the file returns
+                // Pomodoro to its initial values, except
+                // the phase-end announcement choices,
+                // which a file that does not carry them
+                // leaves as they are.
+                PomodoroStore.saveSettings(
+                    PomodoroSettings.restored(
+                        from: nil,
+                        keepingEndAlertsFrom:
+                            PomodoroStore.loadSettings()))
                 healthSteps.importState(nil)
                 weatherTasks.importState(nil)
                 TimeoutSettingsStore.reset()
@@ -14241,6 +14303,7 @@ extension URL: @retroactive Identifiable { public var id: String { absoluteStrin
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("7.82", ["ポモドーロの集中終了・休憩終了ごとに、知らせ方と音を選べるようにしました。", "通知設定に時報を追加し、時刻ごとに対象の日・鳴らし方・音・メモを設定できるようにしました。", "タスク用タグの未完了通知ルールが、一覧で通常ルールのように表示される問題を直しました。"]),
         ("7.81", ["小説サイトの基準ページURLと目次URLを分け、目次ページを複数登録して本文と目次を切り替えられるようにしました。", "小説の話数表示を「10/60(40)」のようにし、総数と保存できている一番先が分かるようにしました。", "保存ページの削除とお掃除確認を見直し、共有している保存ページを全部消すときに本文が残る問題を直しました。", "前へ・次へ判定をドメイン設定で確認・追加できるようにしました。"]),
         ("7.80", ["Dynamic Islandでくまが灰色の四角になる問題を直し、未完了の展開表示で件数が切れないようにし、設定名を『トマトを表示』に変えました。"]),
         ("7.79", ["未完了のロック画面でトマトボタンを表示しない設定を追加し、キャラクターも表示しないときは一番下の行を詰めるようにしました。"]),
@@ -17103,7 +17166,7 @@ final class ReminderStore: ObservableObject {
         center.removePendingNotificationRequests(withIdentifiers: pending.map(\.identifier).filter { $0.hasPrefix("reminder.") || $0.hasPrefix("signing.") || $0.hasPrefix("backup.") })
         let remainingPendingCount = pending.filter { $0.identifier.hasPrefix("remaining.") }.count
         let pomodoroPendingCount = pending.filter {
-            $0.identifier == "pomodoro.phaseEnd"
+            $0.identifier.hasPrefix(PomodoroStore.phaseEndNotificationID)
         }.count
         let effectivePendingLimit = min(
             pendingLimit,
@@ -17288,6 +17351,9 @@ struct ReminderListView: View, Equatable {
     @State private var showingAdd = false
     @State private var editingRule: RemainingNotificationRule?
     @State private var showingAddRule = false
+    @State private var editingTimeSignal: TimeSignal?
+    @State private var showingAddTimeSignal = false
+    @State private var deletingTimeSignal: TimeSignal?
 
     var body: some View {
         NavigationStack {
@@ -17307,13 +17373,16 @@ struct ReminderListView: View, Equatable {
                         RemainingNotificationRuleRow(
                             rule: rule,
                             individualOverallLabel: notificationStore
-                                .individualOverallLabel(for: rule)
-                        ) {
-                            editingRule = rule
-                        } onEnabledChanged: { enabled in
-                            notificationStore.setRuleEnabled(rule, enabled: enabled)
-                            onNotificationsChanged(enabled)
-                        }
+                                .individualOverallLabel(for: rule),
+                            onEdit: {
+                                editingRule = rule
+                            },
+                            onEnabledChanged: { enabled in
+                                notificationStore.setRuleEnabled(
+                                    rule, enabled: enabled)
+                                onNotificationsChanged(enabled)
+                            },
+                            taskTags: taskTags)
                         // Leading swipe duplicates the rule
                         // (off, directly below). No full swipe
                         // and no long-press menu, so it cannot
@@ -17363,6 +17432,54 @@ struct ReminderListView: View, Equatable {
                     Text("未完了通知")
                 } footer: {
                     Text("残りがなくなると止まります。あとから追加した場合、今日の通知タイミングが残っていればその時刻に、残っていなければ追加した時点で通知します。ルールを右へスワイプすると複製できます。複製はオフで元の真下に入ります。")
+                }
+
+                Section {
+                    if notificationStore.timeSignals.isEmpty {
+                        Text("下のボタンから追加できます。")
+                            .foregroundStyle(.secondary)
+                    }
+                    ForEach(TimeSignal.sorted(
+                        notificationStore.timeSignals)) { signal in
+                        TimeSignalRow(signal: signal) {
+                            editingTimeSignal = signal
+                        } onToggle: { enabled in
+                            notificationStore.setTimeSignalEnabled(
+                                id: signal.id, enabled: enabled)
+                            onNotificationsChanged(enabled)
+                        }
+                        // Leading swipe duplicates, the same
+                        // operation as a remaining-notification
+                        // rule: every setting copied, the copy
+                        // off and directly below the original.
+                        .swipeActions(edge: .leading,
+                                      allowsFullSwipe: false) {
+                            Button {
+                                notificationStore
+                                    .duplicateTimeSignal(id: signal.id)
+                                onNotificationsChanged(false)
+                            } label: {
+                                Label("複製",
+                                      systemImage: "plus.square.on.square")
+                            }
+                            .tint(.blue)
+                        }
+                        .swipeActions(edge: .trailing,
+                                      allowsFullSwipe: false) {
+                            Button(role: .destructive) {
+                                deletingTimeSignal = signal
+                            } label: {
+                                Label("削除", systemImage: "trash")
+                            }
+                        }
+                    }
+                    Button { showingAddTimeSignal = true } label: {
+                        Label("時報を追加", systemImage: "plus")
+                    }
+                } header: {
+                    Text("時報")
+                } footer: {
+                    Text("決めた時刻に音で知らせます。同じ時刻の時報を複数登録でき、時刻順（同じ時刻では対象の日順）に並びます。右へスワイプすると複製できます。複製はオフで元の真下に入ります。「音だけ鳴らす」と通常通知は通知全体スイッチに従い、音だけはアプリが止められていると鳴らないことがあります。「マナーモードでも音源を鳴らす」は通知全体がオフでも鳴り、アラーム表示と停止ボタンが出て、止めるまで繰り返されることがあります。日替わり時刻より前の時報は、前日分の通常の日／休みの日で判定します。")
                 }
 
                 Section("署名更新") {
@@ -17490,7 +17607,7 @@ struct ReminderListView: View, Equatable {
                 } header: {
                     Text("通知の整理")
                 } footer: {
-                    Text("オンにすると、日替わり処理で昨日までの未完了通知・リマインダー・ポモドーロ終了通知を消します。今日分、署名期限、バックアップ通知は消えません。クリアしても通知設定は消えません。再作成で今の設定から作り直せます。ポモドーロの通知は消えません。")
+                    Text("オンにすると、日替わり処理で昨日までの未完了通知・リマインダー・時報・ポモドーロ終了通知を消します。今日分、署名期限、バックアップ通知は消えません。クリアしても通知設定は消えません。再作成で今の設定から作り直せます。ポモドーロの通知と時報のアラームは消えません。")
                 }
 
                 Section("通知許可") {
@@ -17535,6 +17652,50 @@ struct ReminderListView: View, Equatable {
                     onNotificationsChanged(false)
                 })
             }
+            .sheet(isPresented: $showingAddTimeSignal) {
+                TimeSignalEditView(
+                    signal: TimeSignal(), isNew: true
+                ) { signal in
+                    notificationStore.saveTimeSignal(signal)
+                    onNotificationsChanged(signal.isEnabled)
+                }
+            }
+            .sheet(item: $editingTimeSignal) { signal in
+                TimeSignalEditView(
+                    signal: signal, isNew: false,
+                    onSave: { updated in
+                        notificationStore.saveTimeSignal(updated)
+                        onNotificationsChanged(updated.isEnabled)
+                    },
+                    onDelete: {
+                        notificationStore.deleteTimeSignal(
+                            id: signal.id)
+                        onNotificationsChanged(false)
+                    })
+            }
+            .confirmationDialog(
+                "この時報を削除しますか？",
+                isPresented: Binding(
+                    get: { deletingTimeSignal != nil },
+                    set: { if !$0 { deletingTimeSignal = nil } }),
+                titleVisibility: .visible
+            ) {
+                Button("削除する", role: .destructive) {
+                    if let signal = deletingTimeSignal {
+                        notificationStore.deleteTimeSignal(
+                            id: signal.id)
+                        onNotificationsChanged(false)
+                    }
+                    deletingTimeSignal = nil
+                }
+                Button("やめる", role: .cancel) {
+                    deletingTimeSignal = nil
+                }
+            } message: {
+                if let signal = deletingTimeSignal {
+                    Text("\(signal.displayName)（\(signal.summaryText)）を削除します。")
+                }
+            }
             .onAppear {
                 Task { await notificationStore.refreshAuthorization() }
             }
@@ -17552,7 +17713,7 @@ struct ReminderListView: View, Equatable {
                 }
                 Button("キャンセル", role: .cancel) {}
             } message: {
-                Text("通知設定は消えません。あとで「通知を再作成」で作り直せます。ポモドーロの通知は消えません。")
+                Text("通知設定は消えません。あとで「通知を再作成」で作り直せます。ポモドーロの通知と時報のアラームは消えません。")
             }
         }
     }
@@ -19800,7 +19961,8 @@ struct NotificationListView: View {
         if id.hasPrefix("reminder.") { return "リマインダー" }
         if id.hasPrefix("signing.") { return "署名" }
         if id == "backup.reminder" { return "バックアップ" }
-        if id == "pomodoro.phaseEnd" { return "ポモドーロ" }
+        if id.hasPrefix(PomodoroStore.phaseEndNotificationID) { return "ポモドーロ" }
+        if id.hasPrefix(TimeSignalScheduler.notificationIDPrefix) { return "時報" }
         return "その他"
     }
 

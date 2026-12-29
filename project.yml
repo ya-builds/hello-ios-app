@@ -72,6 +72,24 @@ targets:
             sips -z 180 180 "$DEST/$name-1024.png" --out "$DEST/${name}60x60@3x.png" >/dev/null
             rm -f "$DEST/$name-1024.png"
           done
+      # Synthesized announcement sounds (Pomodoro phase
+      # end and time signals; see
+      # tools/generate-pomodoro-end-sounds.py). Generated
+      # straight into the bundle root, where notification
+      # sounds, AlarmKit sounds and Bundle.main lookups
+      # find them, so no binary sound files are checked
+      # in. Must run before the entitlements embedding
+      # below signs the bundle. Always run
+      # (basedOnDependencyAnalysis: false): the files are
+      # written into the built bundle, which is recreated
+      # by each build and is not a declared output.
+      - name: Generate announcement sounds
+        basedOnDependencyAnalysis: false
+        script: |
+          set -e
+          export ANNOUNCEMENT_SOUND_OUTPUT_DIR="$TARGET_BUILD_DIR/$UNLOCALIZED_RESOURCES_FOLDER_PATH"
+          mkdir -p "$ANNOUNCEMENT_SOUND_OUTPUT_DIR"
+          python3 tools/generate-pomodoro-end-sounds.py
       # The release build is unsigned (CODE_SIGNING_ALLOWED=NO), so the
       # entitlements would not be embedded in the binary and SideStore/
       # AltStore could not tell that the app needs its App Group.
@@ -102,13 +120,14 @@ targets:
       properties:
         CFBundleDisplayName: Mainichi Chotto
         CFBundleName: MainichiChotto
-        CFBundleShortVersionString: "7.81"
-        CFBundleVersion: "281"
+        CFBundleShortVersionString: "7.82"
+        CFBundleVersion: "282"
         ALTAppGroups:
           - group.com.ya-builds.mainichi-chotto.widget
         NSSupportsLiveActivities: true
         UIBackgroundModes:
           - audio
+        NSAlarmKitUsageDescription: ポモドーロの集中・休憩が終わった時刻と、時報の時刻に、マナーモードでも音を鳴らすために使います。
         NSFaceIDUsageDescription: アプリを開くときや、共有・ショートカットから追加するときに、本人かどうか確認するためにFace IDを使います。
         NSHealthShareUsageDescription: 歩数の目標を達成したときにポイントを付けるため、歩数を読み取ります。
         NSCalendarsFullAccessUsageDescription: 休みの日を選んだカレンダーへ登録し、あとから変更・削除するために、カレンダーを読み書きします。
@@ -226,9 +245,14 @@ targets:
         SWIFT_VERSION: "5.0"
         SWIFT_ACTIVE_COMPILATION_CONDITIONS: "MAIN_APP $(inherited)"
         SWIFT_COMPILATION_MODE: incremental
-        OTHER_LDFLAGS: "-lsqlite3"
-        MARKETING_VERSION: "7.81"
-        CURRENT_PROJECT_VERSION: "281"
+        # AlarmKit is iOS 26+ while the deployment target
+        # is iOS 17: weak-link it and guard every use with
+        # #available. No entitlement exists for AlarmKit;
+        # NSAlarmKitUsageDescription above plus the user's
+        # authorization is the whole requirement.
+        OTHER_LDFLAGS: "-lsqlite3 -weak_framework AlarmKit"
+        MARKETING_VERSION: "7.82"
+        CURRENT_PROJECT_VERSION: "282"
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         ASSETCATALOG_COMPILER_ALTERNATE_APPICON_NAMES: "WhiteBear PawIcon BookStarIcon CheckIcon MaiIcon HeartPawIcon RibbonStarIcon PuddingIcon ProgressCheckIcon CalendarBookmarkIcon FlatCalendarBookmarkIcon GreenCalendarBookmarkIcon WideBookmarkCheckIcon ProgressCheckWhiteNavyIcon ProgressCheckWhiteBlueGrayIcon ProgressCheckWhiteTealIcon"
         ASSETCATALOG_COMPILER_INCLUDE_ALL_APPICON_ASSETS: "YES"
@@ -263,8 +287,8 @@ targets:
       properties:
         CFBundleDisplayName: Mainichi Chotto
         CFBundleName: MainichiChotto
-        CFBundleShortVersionString: "7.81"
-        CFBundleVersion: "281"
+        CFBundleShortVersionString: "7.82"
+        CFBundleVersion: "282"
         CFBundleIconName: AppIcon
         WKApplication: true
         WKCompanionAppBundleIdentifier: com.example.helloapp
@@ -282,8 +306,8 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: com.example.helloapp.watchkitapp
         TARGETED_DEVICE_FAMILY: "4"
         SWIFT_VERSION: "5.0"
-        MARKETING_VERSION: "7.81"
-        CURRENT_PROJECT_VERSION: "281"
+        MARKETING_VERSION: "7.82"
+        CURRENT_PROJECT_VERSION: "282"
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         SKIP_INSTALL: "YES"
         ENABLE_USER_SCRIPT_SANDBOXING: "NO"
@@ -299,8 +323,8 @@ targets:
       properties:
         CFBundleDisplayName: Remaining Count
         CFBundleName: RemainingCount
-        CFBundleShortVersionString: "7.81"
-        CFBundleVersion: "281"
+        CFBundleShortVersionString: "7.82"
+        CFBundleVersion: "282"
         NSExtension:
           NSExtensionPointIdentifier: com.apple.widgetkit-extension
     entitlements:
@@ -313,8 +337,8 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: com.example.helloapp.watchkitapp.widget
         TARGETED_DEVICE_FAMILY: "4"
         SWIFT_VERSION: "5.0"
-        MARKETING_VERSION: "7.81"
-        CURRENT_PROJECT_VERSION: "281"
+        MARKETING_VERSION: "7.82"
+        CURRENT_PROJECT_VERSION: "282"
         SKIP_INSTALL: "YES"
   HelloWidget:
     type: app-extension
@@ -348,8 +372,8 @@ targets:
       properties:
         CFBundleDisplayName: Mainichi Chotto
         CFBundleName: MainichiChotto
-        CFBundleShortVersionString: "7.81"
-        CFBundleVersion: "281"
+        CFBundleShortVersionString: "7.82"
+        CFBundleVersion: "282"
         ALTAppGroups:
           - group.com.ya-builds.mainichi-chotto.widget
         NSExtension:
@@ -364,8 +388,9 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: com.example.helloapp.widget
         TARGETED_DEVICE_FAMILY: "1,2"
         SWIFT_VERSION: "5.0"
-        MARKETING_VERSION: "7.81"
-        CURRENT_PROJECT_VERSION: "281"
+        OTHER_LDFLAGS: "-weak_framework AlarmKit"
+        MARKETING_VERSION: "7.82"
+        CURRENT_PROJECT_VERSION: "282"
         SKIP_INSTALL: "YES"
         ENABLE_USER_SCRIPT_SANDBOXING: "NO"
   HelloShare:
@@ -404,8 +429,8 @@ targets:
         CFBundleDisplayName: Mainichi Chotto
         NSFaceIDUsageDescription: 共有シートからサイトを追加するときに、本人かどうか確認するためにFace IDを使います。
         CFBundleName: MainichiChottoShare
-        CFBundleShortVersionString: "7.81"
-        CFBundleVersion: "281"
+        CFBundleShortVersionString: "7.82"
+        CFBundleVersion: "282"
         ALTAppGroups:
           - group.com.ya-builds.mainichi-chotto.widget
         NSExtension:
@@ -429,7 +454,7 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: com.example.helloapp.share
         TARGETED_DEVICE_FAMILY: "1,2"
         SWIFT_VERSION: "5.0"
-        MARKETING_VERSION: "7.81"
-        CURRENT_PROJECT_VERSION: "281"
+        MARKETING_VERSION: "7.82"
+        CURRENT_PROJECT_VERSION: "282"
         SKIP_INSTALL: "YES"
         ENABLE_USER_SCRIPT_SANDBOXING: "NO"

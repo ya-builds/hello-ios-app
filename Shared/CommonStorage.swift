@@ -126,8 +126,11 @@ enum StoredJSON {
 /// The one notification master switch (the 「通知」 toggle).
 ///
 /// Remaining-item notifications, reminders / signing / backup
-/// notices and the Pomodoro phase-end notification all read
-/// this single value; nothing copies it into another key any
+/// notices, the Pomodoro phase-end announcement and time
+/// signals all read this single value (the alarm kind of the
+/// Pomodoro phase end and of a time signal is the exception:
+/// it rings even when this is off); nothing copies
+/// it into another key any
 /// more. The storage key is the one the Pomodoro copy used to
 /// live under, kept so a widget extension that runs before
 /// the updated app has migrated still sees the last value the

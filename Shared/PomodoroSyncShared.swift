@@ -137,10 +137,18 @@ enum PomodoroSyncCoordinator {
                 + "\(PomodoroDiagnostic.summary(stored)) → "
                 + PomodoroDiagnostic.summary(state))
         }
+        // Exactly one phase-end announcement: the current
+        // phase's, in the kind chosen for that phase end.
+        // Future phases are not pre-scheduled. This runs
+        // on every reconciliation, not only on changes, so
+        // a settings or notification-master change made
+        // through an entrance that does not itself
+        // reconcile still replaces the reservation; the
+        // reservation path itself skips an unchanged
+        // signature, so the per-second screen refresh does
+        // not delete and re-add it.
+        PomodoroStore.schedulePhaseEndAlert(for: state)
         if shouldSync {
-            // Exactly one phase-end notification: the current
-            // phase's. Future phases are not pre-scheduled.
-            PomodoroStore.schedulePhaseEndNotification(for: state)
             // Force the reload even when the widget snapshot
             // content is unchanged: the Pomodoro state and
             // auto-start settings live outside that snapshot,

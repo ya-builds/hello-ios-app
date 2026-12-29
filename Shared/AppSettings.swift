@@ -770,7 +770,7 @@ enum AppSettings {
               defaultsKey: NotificationMasterStore.key,
               defaultValue: .bool(true), backup: .included,
               reset: .owner,
-              note: "未完了・リマインダー・ポモドーロ共通の全体スイッチ"),
+              note: "未完了・リマインダー・ポモドーロ・時報共通の全体スイッチ（ポモドーロと時報のマナーモードでも鳴らす形だけはオフでも鳴る）"),
         .init(id: .notificationSnoozeMinutes, label: "あとで知らせる",
               defaultsKey: nil, defaultValue: .int(30),
               choices: [choice("15", "15分後"),
