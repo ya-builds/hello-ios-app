@@ -776,8 +776,8 @@ enum DayKindNotificationStartStore {
             // left out of the judgement here; restore keeps
             // the stored value as written, so the entry is
             // not lost.
-            if let kind = DayKind(rawValue: key) {
-                result[kind] = minutes
+            if DayStyleStore.style(id: key) != nil {
+                result[DayKind(rawValue: key)] = minutes
             }
         }
         return result
