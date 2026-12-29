@@ -4158,9 +4158,61 @@ struct NovelDomainSettingsView: View {
     @State private var regexText = ""
     @State private var wordingLoaded = false
     @State private var confirmingInitialWording = false
+    @State private var wordingExpanded = false
+    @State private var regexExpanded = false
 
     private var settings: NovelDomainSettings {
         store.domainSettings(forHost: domain)
+    }
+
+    /// Registered-line counts shown in the collapsed
+    /// headings. Before the editors load, count the
+    /// stored values so the heading never flashes 0件.
+    private var wordingCount: Int {
+        if wordingLoaded {
+            return Self.nonEmptyLineCount(previousWordingText)
+                + Self.nonEmptyLineCount(nextWordingText)
+        }
+        return settings.previousWording.filter {
+            !NovelLinkDetector.trimmedWording($0).isEmpty
+        }.count + settings.nextWording.filter {
+            !NovelLinkDetector.trimmedWording($0).isEmpty
+        }.count
+    }
+
+    private var regexCount: Int {
+        if wordingLoaded {
+            return Self.nonEmptyLineCount(regexText)
+        }
+        return settings.episodeRegexPatterns.filter {
+            !NovelLinkDetector.trimmedWording($0).isEmpty
+        }.count
+    }
+
+    private static func nonEmptyLineCount(
+        _ text: String
+    ) -> Int {
+        text.split(separator: "\n").filter {
+            !NovelLinkDetector
+                .trimmedWording(String($0)).isEmpty
+        }.count
+    }
+
+    /// Collapsed-section heading: the title may wrap at
+    /// large text sizes, while the count stays on one
+    /// line and is never squeezed out.
+    @ViewBuilder
+    private func collapsibleHeading(
+        _ title: String, count: Int
+    ) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+            Text(title)
+                .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 8)
+            Text("\(count)件")
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: true, vertical: false)
+        }
     }
 
     var body: some View {
@@ -4245,18 +4297,29 @@ struct NovelDomainSettingsView: View {
                         .foregroundStyle(.secondary)
                 }
                 Section {
-                    Text("次へ文言（1行に1つ）")
-                        .font(.subheadline.weight(.semibold))
-                    TextEditor(text: $nextWordingText)
-                        .frame(minHeight: 90)
-                        .font(.subheadline)
-                        .autocorrectionDisabled()
-                    Text("前へ文言（1行に1つ）")
-                        .font(.subheadline.weight(.semibold))
-                    TextEditor(text: $previousWordingText)
-                        .frame(minHeight: 90)
-                        .font(.subheadline)
-                        .autocorrectionDisabled()
+                    DisclosureGroup(
+                        isExpanded: $wordingExpanded
+                    ) {
+                        Text("次へ文言（1行に1つ）")
+                            .font(.subheadline.weight(.semibold))
+                        TextEditor(text: $nextWordingText)
+                            .frame(minHeight: 90)
+                            .font(.subheadline)
+                            .autocorrectionDisabled()
+                        Text("前へ文言（1行に1つ）")
+                            .font(.subheadline.weight(.semibold))
+                        TextEditor(text: $previousWordingText)
+                            .frame(minHeight: 90)
+                            .font(.subheadline)
+                            .autocorrectionDisabled()
+                    } label: {
+                        collapsibleHeading(
+                            "前へ・次へ文言",
+                            count: wordingCount)
+                    }
+                    // Outside the disclosure group, so the
+                    // button stays visible while the
+                    // wording editors are collapsed.
                     if settings.previousWording
                         .allSatisfy({
                             NovelLinkDetector
@@ -4274,26 +4337,30 @@ struct NovelDomainSettingsView: View {
                             confirmingInitialWording = true
                         }
                     }
-                } header: {
-                    Text("前へ・次へ文言")
                 } footer: {
                     Text("リンクの文言が前後の空白を除いて完全一致したときだけ、前へ・次へとして判定します。登録されていない文言では判定しません（rel=\"prev\"／\"next\"は文言なしでも判定します）。サブドメインにもこの設定が引き継がれます。")
                 }
                 Section {
-                    TextEditor(text: $regexText)
-                        .frame(minHeight: 70)
-                        .font(.subheadline.monospaced())
-                        .autocorrectionDisabled()
-                        .textInputAutocapitalization(.never)
-                    ForEach(
-                        invalidRegexPatterns, id: \.self
-                    ) { pattern in
-                        Text("正規表現「\(pattern)」は使えないため、この1件だけ無効です。他の正規表現はそのまま使われます。")
-                            .font(.caption)
-                            .foregroundStyle(.red)
+                    DisclosureGroup(
+                        isExpanded: $regexExpanded
+                    ) {
+                        TextEditor(text: $regexText)
+                            .frame(minHeight: 70)
+                            .font(.subheadline.monospaced())
+                            .autocorrectionDisabled()
+                            .textInputAutocapitalization(.never)
+                        ForEach(
+                            invalidRegexPatterns, id: \.self
+                        ) { pattern in
+                            Text("正規表現「\(pattern)」は使えないため、この1件だけ無効です。他の正規表現はそのまま使われます。")
+                                .font(.caption)
+                                .foregroundStyle(.red)
+                        }
+                    } label: {
+                        collapsibleHeading(
+                            "小説ページ正規表現（1行に1つ）",
+                            count: regexCount)
                     }
-                } header: {
-                    Text("小説ページ正規表現（1行に1つ）")
                 } footer: {
                     Text("前へ・次へ文言に一致しても、リンク先のパス＋クエリが登録した正規表現のどれにも当たらない候補は飛ばして次を探します。未登録なら絞り込みません。")
                 }

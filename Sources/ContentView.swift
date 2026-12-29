@@ -14303,7 +14303,7 @@ extension URL: @retroactive Identifiable { public var id: String { absoluteStrin
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
-        ("7.82", ["ポモドーロの集中終了・休憩終了ごとに、知らせ方と音を選べるようにしました。", "通知設定に時報を追加し、時刻ごとに対象の日・鳴らし方・音・メモを設定できるようにしました。", "タスク用タグの未完了通知ルールが、一覧で通常ルールのように表示される問題を直しました。"]),
+        ("7.82", ["ポモドーロの集中終了・休憩終了ごとに、知らせ方と音を選べるようにしました。", "通知設定に時報を追加し、時刻ごとに対象の日・鳴らし方・音・メモを設定できるようにしました。", "タスク用タグの未完了通知ルールが、一覧で通常ルールのように表示される問題を直しました。", "小説サイトの追加・編集画面を本文と目次に分け、基準ページURLと目次URLが分かるようにしました。"]),
         ("7.81", ["小説サイトの基準ページURLと目次URLを分け、目次ページを複数登録して本文と目次を切り替えられるようにしました。", "小説の話数表示を「10/60(40)」のようにし、総数と保存できている一番先が分かるようにしました。", "保存ページの削除とお掃除確認を見直し、共有している保存ページを全部消すときに本文が残る問題を直しました。", "前へ・次へ判定をドメイン設定で確認・追加できるようにしました。"]),
         ("7.80", ["Dynamic Islandでくまが灰色の四角になる問題を直し、未完了の展開表示で件数が切れないようにし、設定名を『トマトを表示』に変えました。"]),
         ("7.79", ["未完了のロック画面でトマトボタンを表示しない設定を追加し、キャラクターも表示しないときは一番下の行を詰めるようにしました。"]),
@@ -16434,16 +16434,103 @@ struct LinkEditView: View {
         }
     }
 
+    /// A field whose heading stays visible after text is
+    /// entered. The heading sits above the field, so a
+    /// long URL or a large text size cannot push the
+    /// heading off the row or truncate it.
+    @ViewBuilder
+    private func labeledLinkField(
+        _ title: String,
+        placeholder: String,
+        text: Binding<String>,
+        isURL: Bool = false
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(title)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            TextField(placeholder, text: text)
+                .keyboardType(isURL ? .URL : .default)
+                .textInputAutocapitalization(
+                    isURL ? .never : .sentences)
+                .autocorrectionDisabled(isURL)
+        }
+    }
+
     @ViewBuilder
     private var editLinkSection: some View {
+        let isNovel = NovelStore.shared
+            .isNovelURLString(draft.urlString)
         Section("リンク") {
-            TextField("名前", text: $draft.title)
-            TextField("メモ", text: $draft.memo)
-            TextField(NovelStore.shared.isNovelURLString(draft.urlString) ? "基準ページURL" : "URL", text: $draft.urlString)
-                .keyboardType(.URL)
-                .textInputAutocapitalization(.never)
-                .autocorrectionDisabled()
-            if NovelStore.shared.isNovelURLString(draft.urlString) {
+            labeledLinkField(
+                "名前", placeholder: "名前を入力",
+                text: $draft.title)
+            labeledLinkField(
+                "メモ", placeholder: "メモを入力",
+                text: $draft.memo)
+            if !isNovel {
+                labeledLinkField(
+                    "URL", placeholder: "URLを入力",
+                    text: $draft.urlString, isURL: true)
+                Button("コピーしたURLを貼る") {
+                    if let copied = UIPasteboard.general.string {
+                        draft.urlString = copied
+                            .trimmingCharacters(
+                                in: .whitespacesAndNewlines)
+                    }
+                }
+                .buttonStyle(.borderless)
+                Button(
+                    draft.isFetchingTitle
+                        ? "取得中…" : "名前を取得"
+                ) {
+                    Task {
+                        await fetchTitle(from: normalizedURL)
+                    }
+                }
+                .buttonStyle(.borderless)
+                .disabled(
+                    draft.isFetchingTitle
+                        || normalizedURL == nil)
+            }
+        }
+        if isNovel {
+            Section("本文") {
+                labeledLinkField(
+                    "基準ページURL",
+                    placeholder: "基準ページURLを入力",
+                    text: $draft.urlString, isURL: true)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("基準ページが何話目か")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    TextField(
+                        "空欄は1話目から数える",
+                        text: $draft.baseEpisodeText)
+                        .keyboardType(.numberPad)
+                }
+                Button("コピーしたURLを貼る") {
+                    if let copied = UIPasteboard.general.string {
+                        draft.urlString = copied
+                            .trimmingCharacters(
+                                in: .whitespacesAndNewlines)
+                    }
+                }
+                .buttonStyle(.borderless)
+                Button(
+                    draft.isFetchingTitle
+                        ? "取得中…" : "本文から名前を取得"
+                ) {
+                    Task {
+                        await fetchTitle(from: normalizedURL)
+                    }
+                }
+                .buttonStyle(.borderless)
+                .disabled(
+                    draft.isFetchingTitle
+                        || normalizedURL == nil)
+            }
+            Section("目次") {
                 // Contents pages in registration order:
                 // the order added is 目次1・2・3ページ目.
                 // Each row can be edited, moved or removed.
@@ -16451,101 +16538,97 @@ struct LinkEditView: View {
                     Array(draft.contentsURLStrings.enumerated()),
                     id: \.offset
                 ) { index, _ in
-                    HStack(spacing: 6) {
-                        Text("目次\(index + 1)")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .fixedSize()
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack(spacing: 6) {
+                            Text("目次\(index + 1) URL")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            Button {
+                                draft.contentsURLStrings.swapAt(
+                                    index, index - 1)
+                            } label: {
+                                Image(systemName: "chevron.up")
+                            }
+                            .buttonStyle(.borderless)
+                            .disabled(index == 0)
+                            .accessibilityLabel(
+                                "目次\(index + 1)を上へ")
+                            Button {
+                                draft.contentsURLStrings.swapAt(
+                                    index, index + 1)
+                            } label: {
+                                Image(systemName: "chevron.down")
+                            }
+                            .buttonStyle(.borderless)
+                            .disabled(
+                                index
+                                    == draft.contentsURLStrings
+                                        .count - 1)
+                            .accessibilityLabel(
+                                "目次\(index + 1)を下へ")
+                            Button(role: .destructive) {
+                                draft.contentsURLStrings.remove(
+                                    at: index)
+                            } label: {
+                                Image(systemName: "trash")
+                            }
+                            .buttonStyle(.borderless)
+                            .accessibilityLabel(
+                                "目次\(index + 1)を削除")
+                        }
                         TextField(
-                            "目次URL",
-                            text: $draft.contentsURLStrings[index])
+                            "目次\(index + 1) URLを入力",
+                            text: $draft
+                                .contentsURLStrings[index])
                             .keyboardType(.URL)
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled()
-                        Button {
-                            draft.contentsURLStrings.swapAt(
-                                index, index - 1)
-                        } label: {
-                            Image(systemName: "chevron.up")
-                        }
-                        .buttonStyle(.borderless)
-                        .disabled(index == 0)
-                        .accessibilityLabel(
-                            "目次\(index + 1)を上へ")
-                        Button {
-                            draft.contentsURLStrings.swapAt(
-                                index, index + 1)
-                        } label: {
-                            Image(systemName: "chevron.down")
+                    }
+                }
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("目次URLを追加")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    HStack(spacing: 6) {
+                        TextField(
+                            "目次URLを入力（任意）",
+                            text: $draft.newContentsURLString)
+                            .keyboardType(.URL)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                        Button("追加") {
+                            let value = draft
+                                .newContentsURLString
+                                .trimmingCharacters(
+                                    in: .whitespacesAndNewlines)
+                            if !value.isEmpty {
+                                draft.contentsURLStrings
+                                    .append(value)
+                                draft.newContentsURLString = ""
+                            }
                         }
                         .buttonStyle(.borderless)
                         .disabled(
-                            index
-                                == draft.contentsURLStrings.count - 1)
-                        .accessibilityLabel(
-                            "目次\(index + 1)を下へ")
-                        Button(role: .destructive) {
-                            draft.contentsURLStrings.remove(
-                                at: index)
-                        } label: {
-                            Image(systemName: "trash")
-                        }
-                        .buttonStyle(.borderless)
-                        .accessibilityLabel(
-                            "目次\(index + 1)を削除")
+                            draft.newContentsURLString
+                                .trimmingCharacters(
+                                    in: .whitespacesAndNewlines)
+                                .isEmpty)
                     }
                 }
-                HStack(spacing: 6) {
-                    TextField(
-                        "目次URLを追加（任意）",
-                        text: $draft.newContentsURLString)
-                        .keyboardType(.URL)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                    Button("追加") {
-                        let value = draft.newContentsURLString
-                            .trimmingCharacters(
-                                in: .whitespacesAndNewlines)
-                        if !value.isEmpty {
-                            draft.contentsURLStrings.append(value)
-                            draft.newContentsURLString = ""
-                        }
-                    }
-                    .buttonStyle(.borderless)
-                    .disabled(draft.newContentsURLString
-                        .trimmingCharacters(
-                            in: .whitespacesAndNewlines)
-                        .isEmpty)
-                }
-                HStack {
-                    Text("基準ページが何話目か")
-                    Spacer()
-                    TextField("空欄は1話目から数える", text: $draft.baseEpisodeText)
-                        .keyboardType(.numberPad)
-                        .multilineTextAlignment(.trailing)
-                        .frame(width: 140)
-                }
-                Button(draft.isFetchingTitle ? "取得中…" : "目次URLから名前を取得") {
-                    Task { await fetchTitle(
-                        from: normalizedContentsURLs.first) }
-                }
-                .buttonStyle(.borderless)
-                .disabled(draft.isFetchingTitle
-                    || normalizedContentsURLs.isEmpty)
-            }
-            HStack {
-                Button("コピーしたURLを貼る") {
-                    if let copied = UIPasteboard.general.string {
-                        draft.urlString = copied.trimmingCharacters(in: .whitespacesAndNewlines)
+                Button(
+                    draft.isFetchingTitle
+                        ? "取得中…" : "目次から名前を取得"
+                ) {
+                    Task {
+                        await fetchTitle(
+                            from: normalizedContentsURLs.first)
                     }
                 }
                 .buttonStyle(.borderless)
-                Spacer()
-                Button(draft.isFetchingTitle ? "取得中…" : "名前を取得") {
-                    Task { await fetchTitle(from: normalizedURL) }
-                }
-                .buttonStyle(.borderless)
-                .disabled(draft.isFetchingTitle || normalizedURL == nil)
+                .disabled(
+                    draft.isFetchingTitle
+                        || normalizedContentsURLs.isEmpty)
             }
         }
     }
