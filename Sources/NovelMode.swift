@@ -5674,14 +5674,14 @@ enum NovelUnchangedCheck {
             }
             return request
         }
-        var response = await response(
+        var httpResponse = await response(
             for: request(method: "HEAD"))
-        if response?.statusCode == 405
-            || response?.statusCode == 501 {
-            response = await response(
+        if httpResponse?.statusCode == 405
+            || httpResponse?.statusCode == 501 {
+            httpResponse = await response(
                 for: request(method: "GET"))
         }
-        return response
+        return httpResponse
     }
 
     private static func response(
