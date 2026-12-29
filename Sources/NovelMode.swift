@@ -187,6 +187,73 @@ struct NovelDomainSettings: Codable, Equatable {
     /// pattern that does not compile is ignored on its own
     /// and reported on the settings screen.
     var episodeRegexPatterns: [String] = []
+    /// Body-text extraction markers, judged like the
+    /// previous/next wordings against an element's text,
+    /// id and class. Optional so data written before
+    /// body-text extraction existed decodes as "not
+    /// recorded": a restore then keeps the current
+    /// domain's body settings instead of clearing them,
+    /// and the effective value is empty (no extraction)
+    /// until markers are registered explicitly or a
+    /// reset applies the initial set. The chapter-title
+    /// list names the page's chapter title element,
+    /// kept apart from the body: the title is recorded
+    /// on its own and never enters the body blocks, so
+    /// a work title outside the body range stays out
+    /// too. The body start list is tried in order
+    /// (first matching element starts the range); the
+    /// body end list is tried in order and the last
+    /// element matching the first matching entry ends
+    /// the range, so a fallback entry can name the
+    /// body container when an optional closing part
+    /// (an afterword) is absent. A chapter title is
+    /// optional: a page without one extracts its body
+    /// alone.
+    var chapterTitleWording: [NovelWording]? = nil
+    var bodyStartWording: [NovelWording]? = nil
+    var bodyEndWording: [NovelWording]? = nil
+    /// Keep furigana (ruby readings) in the extracted
+    /// text. Nil (not recorded) means keep.
+    var bodyKeepFurigana: Bool? = nil
+    /// Keep images found in the extracted range.
+    /// Nil (not recorded) means keep.
+    var bodyKeepImages: Bool? = nil
+    /// Discard the saved page data when extraction
+    /// succeeds, keeping only the extracted text (and
+    /// kept images). Nil (not recorded) means keep the
+    /// page data. Extraction failure always keeps it.
+    var bodyDiscardPageData: Bool? = nil
+    /// Seconds to wait after the page finishes
+    /// loading, before saving it and extracting the
+    /// body, for sites that fill the body in after
+    /// load. Nil (not recorded) means no wait; the
+    /// initial value is 0 except アルファポリス,
+    /// whose body arrives after load and starts at 3.
+    var bodyExtractionWaitSeconds: Int? = nil
+
+    var effectiveChapterTitleWording: [NovelWording] {
+        (chapterTitleWording ?? []).filter { !$0.isEmpty }
+    }
+    var effectiveBodyStartWording: [NovelWording] {
+        (bodyStartWording ?? []).filter { !$0.isEmpty }
+    }
+    var effectiveBodyEndWording: [NovelWording] {
+        (bodyEndWording ?? []).filter { !$0.isEmpty }
+    }
+    var keepsFurigana: Bool { bodyKeepFurigana ?? true }
+    var keepsBodyImages: Bool { bodyKeepImages ?? true }
+    var discardsPageDataAfterExtraction: Bool {
+        bodyDiscardPageData ?? false
+    }
+    var effectiveBodyExtractionWaitSeconds: Int {
+        bodyExtractionWaitSeconds ?? 0
+    }
+    /// Whether extraction can run at all for this
+    /// domain: both markers must be registered.
+    var canExtractBodyText: Bool {
+        !effectiveBodyStartWording.isEmpty
+            && !effectiveBodyEndWording.isEmpty
+    }
 
     /// The initial wording set, kept only as the initial
     /// value for a brand-new / reset settings and for the
@@ -229,17 +296,71 @@ struct NovelDomainSettings: Codable, Equatable {
         settings.contentsPreviousWording =
             initialPreviousWording
         settings.contentsNextWording = initialNextWording
+        settings.chapterTitleWording = []
+        settings.bodyStartWording = []
+        settings.bodyEndWording = []
+        settings.bodyExtractionWaitSeconds = 0
         return settings
     }
 
-    /// ベリーズカフェ initial value: the pager links
-    /// read 前へ / 次へ and point at
-    /// /book/<id>/<page>, so the wording and the
-    /// domain-carrying pattern together (AND) pick
-    /// them out.
+    /// カクヨム initial value: the initial wordings
+    /// plus a chapter-title marker for the episode
+    /// title element and body markers around the
+    /// episode body element (the author comment lives
+    /// inside the body, so it is included as written).
+    static func kakuyomuInitial() -> NovelDomainSettings {
+        var settings = initial()
+        settings.chapterTitleWording = [
+            NovelWording(
+                text: "widget-episodeTitle",
+                matchKind: .contains),
+        ]
+        settings.bodyStartWording = [
+            NovelWording(
+                text: "widget-episodeBody",
+                matchKind: .contains),
+        ]
+        settings.bodyEndWording = [
+            NovelWording(
+                text: "widget-episodeBody",
+                matchKind: .contains),
+        ]
+        return settings
+    }
+
+    /// 小説家になろう initial value: the initial
+    /// wordings plus a chapter-title marker for the
+    /// episode title element and body markers around
+    /// the body container, which holds the preface,
+    /// the body and the afterword.
+    static func narouInitial() -> NovelDomainSettings {
+        var settings = initial()
+        settings.chapterTitleWording = [
+            NovelWording(
+                text: "p-novel__title",
+                matchKind: .contains),
+        ]
+        settings.bodyStartWording = [
+            NovelWording(
+                text: "p-novel__body",
+                matchKind: .contains),
+        ]
+        settings.bodyEndWording = [
+            NovelWording(
+                text: "p-novel__body",
+                matchKind: .contains),
+        ]
+        return settings
+    }
+
     /// アルファポリス initial value: the pager links
     /// read 前の話 / 次の話 and point at
-    /// /novel/<author>/<work>/episode/<id>.
+    /// /novel/<author>/<work>/episode/<id>, plus a
+    /// chapter-title marker for the episode title
+    /// element and body markers around the body
+    /// element (id `novelBody`, class
+    /// `p-novel-episode__text js-novel-body` in the
+    /// saved page, after the page fills it in).
     static func alphapolisInitial() -> NovelDomainSettings {
         var settings = NovelDomainSettings()
         settings.previousWording = [
@@ -255,9 +376,33 @@ struct NovelDomainSettings: Codable, Equatable {
         settings.episodeRegexPatterns = [
             #"^https://www\.alphapolis\.co\.jp/novel/[0-9]+/[0-9]+/episode/[0-9]+/?$"#,
         ]
+        settings.chapterTitleWording = [
+            NovelWording(
+                text: "p-novel-episode__episode-title",
+                matchKind: .contains),
+        ]
+        settings.bodyStartWording = [
+            NovelWording(
+                text: "p-novel-episode__text",
+                matchKind: .contains),
+        ]
+        settings.bodyEndWording = [
+            NovelWording(
+                text: "p-novel-episode__text",
+                matchKind: .contains),
+        ]
+        // The body is fetched after load and filled
+        // into the empty body element, so saving
+        // waits for it to arrive.
+        settings.bodyExtractionWaitSeconds = 3
         return settings
     }
 
+    /// ベリーズカフェ initial value: the pager links
+    /// read 前へ / 次へ and point at
+    /// /book/<id>/<page>, so the wording and the
+    /// domain-carrying pattern together (AND) pick
+    /// them out.
     static func berrysCafeInitial() -> NovelDomainSettings {
         var settings = NovelDomainSettings()
         settings.previousWording = [
@@ -273,6 +418,25 @@ struct NovelDomainSettings: Codable, Equatable {
         settings.episodeRegexPatterns = [
             #"^https://www\.berrys-cafe\.jp/book/[^/]+/[0-9]+/?$"#,
         ]
+        // Chapter-title marker for the chapter title
+        // element (absent on some pages, which then
+        // extract the body alone) and body markers
+        // around the body element. The work title
+        // element sits outside the body range and is
+        // not taken in.
+        settings.chapterTitleWording = [
+            NovelWording(
+                text: "chapterTit", matchKind: .contains),
+        ]
+        settings.bodyStartWording = [
+            NovelWording(
+                text: "bookBody", matchKind: .contains),
+        ]
+        settings.bodyEndWording = [
+            NovelWording(
+                text: "bookBody", matchKind: .contains),
+        ]
+        settings.bodyExtractionWaitSeconds = 0
         return settings
     }
 
@@ -286,7 +450,7 @@ struct NovelDomainSettings: Codable, Equatable {
         }
     }
 
-    enum CodingKeys: String, CodingKey { case maxConcurrent, waitSeconds, prefetchCount, prefetchBasis, autoUpdateIntervalMinutes, previousWording, nextWording, contentsPreviousWording, contentsNextWording, episodeRegexPatterns }
+    enum CodingKeys: String, CodingKey { case maxConcurrent, waitSeconds, prefetchCount, prefetchBasis, autoUpdateIntervalMinutes, previousWording, nextWording, contentsPreviousWording, contentsNextWording, episodeRegexPatterns, chapterTitleWording, bodyStartWording, bodyEndWording, bodyKeepFurigana, bodyKeepImages, bodyDiscardPageData, bodyExtractionWaitSeconds }
     init(from decoder: Decoder) throws {
         _ = decoder.decodeIssues
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -353,6 +517,31 @@ struct NovelDomainSettings: Codable, Equatable {
         episodeRegexPatterns = c.tolerantArray(
             String.self, forKey: .episodeRegexPatterns,
             label: "小説ドメイン別設定（小説ページ正規表現）")
+        // Body-text settings absent in older data stay
+        // unrecorded (nil), never filled with initial
+        // markers here.
+        chapterTitleWording = c.tolerantOptionalArray(
+            NovelWording.self, forKey: .chapterTitleWording,
+            label: "小説ドメイン別設定（本文テキストのチャプタータイトル目印）")
+        bodyStartWording = c.tolerantOptionalArray(
+            NovelWording.self, forKey: .bodyStartWording,
+            label: "小説ドメイン別設定（本文テキストの本文開始目印）")
+        bodyEndWording = c.tolerantOptionalArray(
+            NovelWording.self, forKey: .bodyEndWording,
+            label: "小説ドメイン別設定（本文テキストの本文終了目印）")
+        bodyKeepFurigana = c.tolerantOptional(
+            Bool.self, forKey: .bodyKeepFurigana,
+            label: "小説ドメイン別設定（本文テキストのふりがな）")
+        bodyKeepImages = c.tolerantOptional(
+            Bool.self, forKey: .bodyKeepImages,
+            label: "小説ドメイン別設定（本文テキストの画像を残す）")
+        bodyDiscardPageData = c.tolerantOptional(
+            Bool.self, forKey: .bodyDiscardPageData,
+            label: "小説ドメイン別設定（本文テキスト抽出後にページデータを破棄）")
+        bodyExtractionWaitSeconds = c.tolerantOptionalInt(
+            forKey: .bodyExtractionWaitSeconds,
+            label: "小説ドメイン別設定（本文抽出までの待ち時間）",
+            range: 0...10)
     }
     mutating func normalized() {
         maxConcurrent = min(3, max(1, maxConcurrent))
@@ -361,6 +550,10 @@ struct NovelDomainSettings: Codable, Equatable {
         if prefetchBasis != "loaded" { prefetchBasis = "current" }
         if ![0, 30, 60, 120, 360, 720].contains(autoUpdateIntervalMinutes) {
             autoUpdateIntervalMinutes = 360
+        }
+        if let bodyExtractionWaitSeconds {
+            self.bodyExtractionWaitSeconds =
+                min(10, max(0, bodyExtractionWaitSeconds))
         }
         // Wording entries and pattern lines are left as
         // written (order included: it is the priority
@@ -387,6 +580,50 @@ struct NovelDomainSettings: Codable, Equatable {
             uniqueIdentities(contentsPreviousWording)
         contentsNextWording =
             uniqueIdentities(contentsNextWording)
+        if let chapterTitleWording {
+            self.chapterTitleWording =
+                uniqueIdentities(chapterTitleWording)
+        }
+        if let bodyStartWording {
+            self.bodyStartWording =
+                uniqueIdentities(bodyStartWording)
+        }
+        if let bodyEndWording {
+            self.bodyEndWording =
+                uniqueIdentities(bodyEndWording)
+        }
+    }
+
+    /// Fills body-text fields this value does not
+    /// record (an older backup) from the current
+    /// settings, so restoring it keeps the current
+    /// body settings instead of clearing them.
+    mutating func fillUnrecordedBodySettings(
+        from current: NovelDomainSettings
+    ) {
+        if chapterTitleWording == nil {
+            chapterTitleWording =
+                current.chapterTitleWording
+        }
+        if bodyStartWording == nil {
+            bodyStartWording = current.bodyStartWording
+        }
+        if bodyEndWording == nil {
+            bodyEndWording = current.bodyEndWording
+        }
+        if bodyKeepFurigana == nil {
+            bodyKeepFurigana = current.bodyKeepFurigana
+        }
+        if bodyKeepImages == nil {
+            bodyKeepImages = current.bodyKeepImages
+        }
+        if bodyDiscardPageData == nil {
+            bodyDiscardPageData = current.bodyDiscardPageData
+        }
+        if bodyExtractionWaitSeconds == nil {
+            bodyExtractionWaitSeconds =
+                current.bodyExtractionWaitSeconds
+        }
     }
 }
 
@@ -418,8 +655,10 @@ struct NovelSettings: Codable, Equatable {
     /// missing ones with 「初期ドメインを追加し直す」.
     static let initialDomainSettings:
         [(domain: String, settings: NovelDomainSettings)] = [
-        ("kakuyomu.jp", NovelDomainSettings.initial()),
-        ("ncode.syosetu.com", NovelDomainSettings.initial()),
+        ("kakuyomu.jp",
+         NovelDomainSettings.kakuyomuInitial()),
+        ("ncode.syosetu.com",
+         NovelDomainSettings.narouInitial()),
         ("berrys-cafe.jp",
          NovelDomainSettings.berrysCafeInitial()),
         ("alphapolis.co.jp",
@@ -1052,7 +1291,7 @@ final class NovelStore: ObservableObject {
         return items
     }
 
-    private func registration(for itemID: UUID) -> LinkItem? {
+    func registration(for itemID: UUID) -> LinkItem? {
         allRegistrations(fresh: false)
             .first { $0.id == itemID }
     }
@@ -1276,12 +1515,73 @@ final class NovelStore: ObservableObject {
     /// is not a segment: order comes from the pages'
     /// own previous/next links only, never from the
     /// list or from URL numbers.
+    /// Title and previous/next recorded at save time
+    /// for one page, from any same-URL registration.
+    /// Callers prefer this record and only parse the
+    /// page itself when there is none.
+    func recordedNovelLinks(
+        for item: LinkItem, pageURL: URL
+    ) -> PageArchiveStore.RecordedNovelLinks? {
+        for registration in sameURLRegistrations(for: item) {
+            if let recorded = PageArchiveStore
+                .recordedNovelLinks(
+                    itemID: registration.id,
+                    registeredURL: registration.url,
+                    pageURL: pageURL) {
+                return recorded
+            }
+        }
+        return nil
+    }
+
+    /// Relation segments from the save-time records
+    /// of every same-URL registration's saved pages,
+    /// in the same shape the remembered chains use.
+    private func recordedChainSegments(
+        for item: LinkItem
+    ) -> [[String]] {
+        var segments: [[String]] = []
+        for registration in sameURLRegistrations(for: item) {
+            for recorded in PageArchiveStore
+                .recordedNovelLinks(
+                    itemID: registration.id,
+                    registeredURL: registration.url) {
+                func usable(_ url: URL?) -> URL? {
+                    guard let url,
+                          !isContentsURL(url, for: item),
+                          !NovelLinkDetector.isSamePage(
+                            url, recorded.pageURL)
+                    else { return nil }
+                    return url
+                }
+                guard !isContentsURL(
+                    recorded.pageURL, for: item)
+                else { continue }
+                var segment: [String] = []
+                if let previous = usable(
+                    recorded.previousURL) {
+                    segment.append(previous.absoluteString)
+                }
+                segment.append(
+                    recorded.pageURL.absoluteString)
+                if let next = usable(recorded.nextURL) {
+                    segment.append(next.absoluteString)
+                }
+                if segment.count > 1 {
+                    segments.append(segment)
+                }
+            }
+        }
+        return segments
+    }
+
     private func chainSegments(for item: LinkItem) -> [[URL]] {
         var segments: [[String]] = []
         for registration in sameURLRegistrations(for: item) {
             segments += episodeChainsByItem[
                 registration.id.uuidString] ?? []
         }
+        segments += recordedChainSegments(for: item)
         return Self.mergedChains(segments).map {
             $0.compactMap { URL(string: $0) }
         }
@@ -1314,6 +1614,7 @@ final class NovelStore: ObservableObject {
             rawSegments += episodeChainsByItem[
                 registration.id.uuidString] ?? []
         }
+        rawSegments += recordedChainSegments(for: item)
         for segment in rawSegments {
             let urls = segment.compactMap { URL(string: $0) }
             for (before, after) in zip(
@@ -1424,8 +1725,17 @@ final class NovelStore: ObservableObject {
                       idMap: [String: String]) {
         func mappedKey(_ key: String) -> String { idMap[key] ?? key }
         if let backupSettings {
-            let imported =
+            var imported =
                 backupSettings.normalizedForImport().settings
+            // Body-text fields an older backup does not
+            // record keep this device's current values
+            // for the same domain, in replace mode too.
+            for domain in Array(imported.domainSettings.keys) {
+                if let current = settings.domainSettings[domain] {
+                    imported.domainSettings[domain]?
+                        .fillUnrecordedBodySettings(from: current)
+                }
+            }
             if replace {
                 updateSettings { $0 = imported }
             } else {
@@ -1673,6 +1983,82 @@ final class NovelStore: ObservableObject {
         }
     }
 
+    /// The initial body markers for one domain, when
+    /// the domain is an initial domain that carries
+    /// any of them (a chapter-title marker alone
+    /// counts). Nil for other domains: their markers
+    /// start blank and are registered by hand.
+    func initialBodyWording(
+        forDomain domain: String
+    ) -> (chapterTitle: [NovelWording],
+          start: [NovelWording],
+          end: [NovelWording],
+          waitSeconds: Int)? {
+        guard let initial = NovelSettings
+            .initialDomainSettings.first(where: {
+                $0.domain == domain
+            })?.settings,
+            !initial.effectiveChapterTitleWording.isEmpty
+                || !initial.effectiveBodyStartWording
+                    .isEmpty
+                || !initial.effectiveBodyEndWording
+                    .isEmpty
+        else { return nil }
+        return (initial.effectiveChapterTitleWording,
+                initial.effectiveBodyStartWording,
+                initial.effectiveBodyEndWording,
+                initial.effectiveBodyExtractionWaitSeconds)
+    }
+
+    /// Registers the initial body markers for one
+    /// domain, filling only the lists that are still
+    /// empty. Only ever called from the explicit
+    /// button on the settings screen; nothing
+    /// registers them automatically for an existing
+    /// user.
+    func registerInitialBodyWording(forDomain domain: String) {
+        guard let initial = initialBodyWording(
+            forDomain: domain) else { return }
+        updateSettings { all in
+            var next = all.domainSettings[domain]
+                ?? NovelDomainSettings()
+            if next.effectiveChapterTitleWording.isEmpty {
+                next.chapterTitleWording =
+                    initial.chapterTitle
+            }
+            if next.effectiveBodyStartWording.isEmpty {
+                next.bodyStartWording = initial.start
+            }
+            if next.effectiveBodyEndWording.isEmpty {
+                next.bodyEndWording = initial.end
+            }
+            // The initial wait enters with the initial
+            // markers, only while no wait is recorded:
+            // a wait the user already set (0 included)
+            // is never overwritten.
+            if next.bodyExtractionWaitSeconds == nil {
+                next.bodyExtractionWaitSeconds =
+                    initial.waitSeconds
+            }
+            all.domainSettings[domain] = next
+        }
+    }
+
+    /// Clears the chapter-title and body markers of
+    /// one domain. Only ever called from the explicit
+    /// clear button (after its confirmation) on the
+    /// settings screen.
+    func clearBodyWording(forDomain domain: String) {
+        updateSettings { all in
+            var next = all.domainSettings[domain]
+                ?? NovelDomainSettings()
+            next.chapterTitleWording = []
+            next.bodyStartWording = []
+            next.bodyEndWording = []
+            all.domainSettings[domain] = next
+        }
+    }
+
     /// Adds one wording to the domain a host belongs to
     /// (for the judgement check screen). The entry goes
     /// to the bottom of its list (lowest priority); the
@@ -1774,6 +2160,145 @@ final class NovelStore: ObservableObject {
     /// page are never the basis.
     func furthestSavedEpisodeURL(for item: LinkItem) -> URL? {
         connectedSavedEpisodes(for: item)?.last?.url
+    }
+
+    /// Next page known from the recorded previous/next
+    /// relations alone (save-time records and remembered
+    /// chains), without opening or parsing any page.
+    /// Nil when no relation names a next page; that is
+    /// not proof there is none.
+    func knownNextEpisodeURL(
+        for item: LinkItem, after pageURL: URL
+    ) -> URL? {
+        nextEpisodeURLs(for: item)[
+            PageArchiveStore.normalizedURLKey(pageURL)]
+    }
+
+    private func nextEpisodeURLs(
+        for item: LinkItem
+    ) -> [String: URL] {
+        var nextByKey: [String: URL] = [:]
+        for segment in chainSegments(for: item) {
+            for (before, after) in zip(
+                segment, segment.dropFirst()) {
+                let key =
+                    PageArchiveStore.normalizedURLKey(before)
+                if nextByKey[key] == nil {
+                    nextByKey[key] = after
+                }
+            }
+        }
+        return nextByKey
+    }
+
+    /// Whether this exact episode page is saved
+    /// (contents pages are not episode pages).
+    func isSavedEpisodePage(
+        for item: LinkItem, pageURL: URL
+    ) -> Bool {
+        let key = PageArchiveStore.normalizedURLKey(pageURL)
+        return savedEpisodeURLs(for: item).contains {
+            PageArchiveStore.normalizedURLKey($0) == key
+        }
+    }
+
+    /// The last saved page rule, one rule for every
+    /// site: a saved page whose next page is also saved
+    /// is skipped by update checks (no conditional
+    /// check, no re-fetch); only the last saved page —
+    /// its next page is not saved, or no next link is
+    /// known — is checked. A site that is not a novel
+    /// holds one page, so that page is its last page
+    /// and stays a check target as before; this
+    /// judgement is only asked for novel pages, whose
+    /// saved set and relations are held here.
+    func isLastSavedPage(
+        for item: LinkItem, pageURL: URL
+    ) -> Bool {
+        isLastSavedPage(
+            pageURL,
+            savedURLs: savedEpisodeURLs(for: item),
+            nextByKey: nextEpisodeURLs(for: item))
+    }
+
+    private func isLastSavedPage(
+        _ pageURL: URL, savedURLs: [URL],
+        nextByKey: [String: URL]
+    ) -> Bool {
+        let savedKeys = Set(savedURLs.map(
+            PageArchiveStore.normalizedURLKey))
+        let key = PageArchiveStore.normalizedURLKey(pageURL)
+        guard savedKeys.contains(key) else { return false }
+        guard let next = nextByKey[key] else { return true }
+        return !savedKeys.contains(
+            PageArchiveStore.normalizedURLKey(next))
+    }
+
+    /// Whether automatic update checks skip this
+    /// page. The last-page rule wins over the site
+    /// setting ページが保存してある場合は再取得しない:
+    /// the last saved page is always checked, setting
+    /// on or off, because its next page has not been
+    /// found yet and only an update can find it. On
+    /// (the initial value), saved pages before the
+    /// last are skipped without any check. Off, a
+    /// saved page is fetched and checked for changes
+    /// whether it is saved or not, as before.
+    /// Manual fetching (opening a page, HTML再取得)
+    /// never asks this.
+    func isSkippedSavedPage(
+        for item: LinkItem, pageURL: URL
+    ) -> Bool {
+        let savedURLs = savedEpisodeURLs(for: item)
+        let key = PageArchiveStore.normalizedURLKey(pageURL)
+        guard savedURLs.contains(where: {
+            PageArchiveStore.normalizedURLKey($0) == key
+        }) else { return false }
+        if isLastSavedPage(
+            pageURL, savedURLs: savedURLs,
+            nextByKey: nextEpisodeURLs(for: item)) {
+            return false
+        }
+        return item.skipsRefetchIfSaved
+    }
+
+    /// Whether an automatic site check skips loading
+    /// its target page because a saved page already
+    /// answers for it. One rule for every site, novel
+    /// or not: a site that is not a novel holds one
+    /// page, which is its last page. The last-page
+    /// rule wins over the site setting
+    /// ページが保存してある場合は再取得しない: the
+    /// last page (a non-novel site's one page
+    /// included) is checked setting on or off, and
+    /// only a novel page saved before the last saved
+    /// page is skipped, and only while the setting
+    /// is on. Manual opening and manual re-fetch
+    /// never ask this.
+    func skipsAutomaticSavedCheck(
+        for item: LinkItem, targetURL: URL?
+    ) -> Bool {
+        guard isNovel(item), let targetURL else {
+            return false
+        }
+        return isSkippedSavedPage(
+            for: item, pageURL: targetURL)
+    }
+
+    /// The latest saved page that is a last page (see
+    /// `isLastSavedPage`): the one page an update check
+    /// may confirm. Saved pages are in first-saved
+    /// order, so the last candidate in that order is
+    /// the latest. Nil when nothing is saved.
+    func lastSavedPageURL(for item: LinkItem) -> URL? {
+        let savedURLs = savedEpisodeURLs(for: item)
+        guard !savedURLs.isEmpty else { return nil }
+        let nextByKey = nextEpisodeURLs(for: item)
+        return savedURLs.last {
+            isLastSavedPage(
+                $0, savedURLs: savedURLs,
+                nextByKey: nextByKey)
+        } ?? savedURLs.last
     }
 
     /// Episode number of a saved page connected to the
@@ -2148,18 +2673,116 @@ final class NovelStore: ObservableObject {
         }
     }
 
-    /// Update check for a novel: only whether an episode exists after
+    /// HTML再取得 from the novel screen menu: fetch
+    /// this saved page again from the source address
+    /// held with it and save it over, whether it
+    /// changed or not. The fetch itself is the shared
+    /// automatic fetch-and-save path, so a
+    /// login-looking result keeps the previous page
+    /// and text (no extraction, no page-data discard
+    /// for it), and a kept page is extracted and its
+    /// page data discarded or not exactly as the
+    /// domain settings say, like every other save.
+    /// Nil when no source address is held for the
+    /// page, so there is nothing to fetch from.
+    func refetchSavedPage(
+        _ item: LinkItem, pageURL: URL
+    ) async -> AutoPageFetcher.Outcome? {
+        guard let sourceURL = PageArchiveStore.sourceURL(
+            itemID: item.id, registeredURL: item.url,
+            pageURL: pageURL),
+            let host = sourceURL.host else { return nil }
+        let settings = domainSettings(forHost: host)
+        guard let token = await NovelDomainGate.acquire(
+            host: host, settings: settings,
+            priority: .manual) else { return .fetchFailed }
+        defer { NovelDomainGate.release(host: host, token: token) }
+        // No timeout parameter of its own: a manual
+        // re-fetch is one page fetched and saved, the
+        // same work the prefetch timeout covers.
+        let timeout = TimeInterval(
+            TimeoutSettingsStore.parameters(for: .screen)
+                .prefetchSeconds)
+        let outcome = await AutoPageFetcher.fetchAndSave(
+            itemID: item.id, registeredURL: item.url,
+            url: sourceURL, timeout: timeout,
+            origin: .manual,
+            acceptResult: {
+                NovelDomainGate.isLeaseValid(
+                    host: host, token: token)
+            })
+        if case .saved(let loaded) = outcome {
+            recordEpisodeLinks(
+                itemID: item.id, current: loaded.finalURL,
+                previous: NovelLinkDetector.previousURL(
+                    fromHTML: loaded.html,
+                    currentURL: loaded.finalURL,
+                    item: item, store: self),
+                next: NovelLinkDetector.nextURL(
+                    fromHTML: loaded.html,
+                    currentURL: loaded.finalURL,
+                    item: item, store: self))
+            noteRememberedTotal(for: item)
+            noteSavedPagesChanged()
+        }
+        return outcome
+    }
+
+    /// Update check for a novel: whether an episode exists after
     /// the current one, decided by the current page's own next link.
     /// The next episode body is never fetched or saved.
+    ///
+    /// Only the last saved page is confirmed (see
+    /// `isLastSavedPage`): a saved reading page with a
+    /// saved next page is skipped, and the latest last
+    /// saved page is checked instead. A reading page
+    /// that is not saved, or is itself the last saved
+    /// page, is checked as before. The last-page rule
+    /// wins over the site setting
+    /// ページが保存してある場合は再取得しない: the
+    /// last page is checked setting on or off, because
+    /// its next page has not been found yet and only
+    /// an update can find it. There is no existence
+    /// check of an unsaved next page: that would be
+    /// the same one access as fetching, so whether a
+    /// next page exists is decided by fetching (this
+    /// page's next link, and the next page itself when
+    /// it is fetched and saved). The checked page is
+    /// first checked unchanged by its metadata
+    /// validators (ETag / Last-Modified): unchanged
+    /// means no body is fetched at all. A changed page
+    /// that holds extracted text is fetched and saved
+    /// again, so its text is re-extracted and updated
+    /// with it.
     func checkNextEpisode(_ item: LinkItem, mode: UpdateMode = .screen) async {
         let timeout = TimeInterval(TimeoutSettingsStore.parameters(for: mode).nextEpisodeSeconds)
         guard isNovel(item), let progress = progress(for: item),
               let readingURL = URL(string: progress.urlString),
               !isContentsURL(readingURL, for: item) else { return }
-        // Fetching uses a copy of the reading URL, never
-        // the reading position itself, and the position
-        // is put back afterwards if anything moved it.
-        let fetchURL = readingURL
+        // Fetching uses a copy of the URL, never the
+        // reading position itself, and the position is
+        // put back afterwards if anything moved it.
+        let fetchURL: URL
+        if isSkippedSavedPage(for: item, pageURL: readingURL),
+           let lastSaved = lastSavedPageURL(for: item) {
+            fetchURL = lastSaved
+        } else {
+            fetchURL = readingURL
+        }
+        let checksReadingPage =
+            PageArchiveStore.normalizedURLKey(fetchURL)
+                == PageArchiveStore.normalizedURLKey(readingURL)
+        // The result names whether a page exists after
+        // the checked page. When another page was
+        // checked, the reading page's own next page is
+        // already saved, so a next episode for the
+        // reader exists whatever the checked page's
+        // result is.
+        func apply(_ exists: Bool) {
+            applyNextEpisodeExists(
+                checksReadingPage ? exists : true,
+                item: item, progress: progress)
+        }
         let snapshot = snapshotReadingPosition(itemID: item.id)
         defer {
             restoreReadingPosition(
@@ -2170,13 +2793,24 @@ final class NovelStore: ObservableObject {
         // saved copy, then one fetch of the page itself.
         // The episode list and URL numbers never invent
         // a candidate next page.
-        let savedNext = PageArchiveStore.savedHTML(
+        let savedNext = recordedNovelLinks(
+            for: item, pageURL: fetchURL)?.nextURL
+            ?? knownNextEpisodeURL(for: item, after: fetchURL)
+            ?? PageArchiveStore.savedHTML(
             itemID: item.id, registeredURL: item.url,
             pageURL: fetchURL).flatMap {
                 NovelLinkDetector.nextURL(
                     fromHTML: $0, currentURL: fetchURL,
                     store: self)
             }
+        // The next page is already saved, so this page
+        // is not the last page: it is skipped without
+        // any check, and a next episode exists.
+        if let savedNext,
+           isSavedEpisodePage(for: item, pageURL: savedNext) {
+            apply(true)
+            return
+        }
         let gateHost = fetchURL.host ?? ""
         let gateSettings = domainSettings(forHost: gateHost)
         let gateToken = await NovelDomainGate.acquire(
@@ -2184,27 +2818,47 @@ final class NovelStore: ObservableObject {
             mode: mode)
         defer { NovelDomainGate.release(host: gateHost, token: gateToken) }
         guard gateToken != nil else { return }
-        if let savedNext {
-            // The page's own next link names the next
-            // page; only its existence is confirmed, the
-            // body is never fetched.
-            var head = URLRequest(url: savedNext)
-            head.httpMethod = "HEAD"
-            head.timeoutInterval = timeout
-            if let (_, response) = try? await BrowserCookieSession.data(for: head),
-               let http = response as? HTTPURLResponse {
-                if (200..<400).contains(http.statusCode) {
-                    applyNextEpisodeExists(
-                        true, item: item, progress: progress)
-                    return
-                }
-                if http.statusCode == 404
-                    || http.statusCode == 410 {
-                    applyNextEpisodeExists(
-                        false, item: item, progress: progress)
-                    return
-                }
+        // Unchanged first: the metadata file's
+        // validators answer without fetching the body.
+        let validators = NovelUnchangedCheck.groupValidators(
+            for: item, url: fetchURL)
+        if validators.etag != nil
+            || validators.lastModified != nil,
+           await NovelUnchangedCheck.isUnchanged(
+            url: fetchURL, validators: validators,
+            timeout: timeout) {
+            apply(savedNext != nil)
+            return
+        }
+        let heldState = PageArchiveStore.savedPageState(
+            itemID: item.id, registeredURL: item.url,
+            pageURL: fetchURL)
+        if heldState.hasNovelText {
+            // Changed (or no validators to tell): fetch
+            // and save the page again through the usual
+            // path, which re-extracts and updates the
+            // held text. A login-looking result keeps
+            // the previous page and text untouched.
+            let outcome = await AutoPageFetcher
+                .fetchAndSave(
+                    itemID: item.id,
+                    registeredURL: item.url,
+                    url: fetchURL, timeout: timeout,
+                    origin: .autoUpdate)
+            switch outcome {
+            case .saved(let loaded):
+                let exists = recordedNovelLinks(
+                    for: item, pageURL: fetchURL)?
+                    .nextURL != nil
+                    || NovelLinkDetector.nextURL(
+                        fromHTML: loaded.html,
+                        currentURL: loaded.finalURL,
+                        store: self) != nil
+                apply(exists)
+            case .loginPage, .saveFailed, .fetchFailed:
+                break
             }
+            return
         }
         var request = URLRequest(url: fetchURL)
         request.cachePolicy = .reloadRevalidatingCacheData
@@ -2215,8 +2869,7 @@ final class NovelStore: ObservableObject {
         let exists = NovelLinkDetector.nextURL(
             fromHTML: html, currentURL: fetchURL,
             store: self) != nil
-        applyNextEpisodeExists(exists, item: item,
-                               progress: progress)
+        apply(exists)
     }
 
     private func applyNextEpisodeExists(
@@ -2879,6 +3532,21 @@ enum NovelLinkDetector {
         return result
     }
 
+    /// Previous/next judgement from a page's HTML, in
+    /// one place for every caller that holds HTML
+    /// rather than a shown page.
+    @MainActor
+    static func judgeHTML(
+        html: String, currentURL: URL,
+        item: LinkItem? = nil, store: NovelStore
+    ) -> NovelLinkSet {
+        judge(
+            links: anchors(fromHTML: html, baseURL: currentURL)
+                .map(\.extractedLink),
+            currentURL: currentURL, item: item,
+            browsingContents: false, store: store)
+    }
+
     /// Next-episode link from a page's HTML. The linked
     /// page is not fetched, and finding one never raises
     /// the total by itself.
@@ -2887,11 +3555,9 @@ enum NovelLinkDetector {
         fromHTML html: String, currentURL: URL,
         item: LinkItem? = nil, store: NovelStore
     ) -> URL? {
-        judge(
-            links: anchors(fromHTML: html, baseURL: currentURL)
-                .map(\.extractedLink),
-            currentURL: currentURL, item: item,
-            browsingContents: false, store: store).next
+        judgeHTML(
+            html: html, currentURL: currentURL,
+            item: item, store: store).next
     }
 
     /// Previous-episode link from a page's HTML.
@@ -2900,11 +3566,9 @@ enum NovelLinkDetector {
         fromHTML html: String, currentURL: URL,
         item: LinkItem? = nil, store: NovelStore
     ) -> URL? {
-        judge(
-            links: anchors(fromHTML: html, baseURL: currentURL)
-                .map(\.extractedLink),
-            currentURL: currentURL, item: item,
-            browsingContents: false, store: store).previous
+        judgeHTML(
+            html: html, currentURL: currentURL,
+            item: item, store: store).previous
     }
 
     /// Judgement material for the check screen, from
@@ -3062,6 +3726,13 @@ final class NovelBrowserController: ObservableObject {
     /// Which registered contents page is shown (or was
     /// shown last this session), in registration order.
     @Published private(set) var contentsIndex = 0
+    /// Body-text display instead of the page itself,
+    /// for this reading session. Kept across episode
+    /// moves; each new page shows its extracted text
+    /// when it has one, and the page itself when not.
+    @Published private(set) var isTextDisplay = false
+    private var pendingTextScrollRatio: Double?
+    private var lastShowsNovelImages: Bool?
 
     var currentItem: LinkItem? { item }
     var contentsURLs: [URL] {
@@ -3112,7 +3783,84 @@ final class NovelBrowserController: ObservableObject {
             isBrowsingContents = true
         }
         if count == 0 { isBrowsingContents = false }
+        if lastShowsNovelImages != nil,
+           lastShowsNovelImages != newItem.showsNovelImages,
+           isTextDisplay {
+            reloadTextDisplay()
+        }
+        lastShowsNovelImages = newItem.showsNovelImages
         updateCurrentEpisode()
+    }
+
+    /// Extracted body text held for the page being
+    /// read, when the save extracted one.
+    var currentNovelText: NovelExtractedPage? {
+        guard let item, let currentURL else { return nil }
+        return PageArchiveStore.loadNovelText(
+            itemID: item.id, registeredURL: item.url,
+            pageURL: currentURL)
+    }
+
+    /// Page display / body-text display switch for
+    /// the site menu. Without an extraction the page
+    /// stays and the reason is shown; a text-only
+    /// page cannot go back to page data it no
+    /// longer holds.
+    func toggleTextDisplay() {
+        guard let page, let item, let currentURL,
+              !isBrowsingContents else { return }
+        if isTextDisplay {
+            if page.showPageDisplay(pageURL: currentURL) {
+                isTextDisplay = false
+                scannedURL = nil
+                scanAttempts = 0
+            } else {
+                page.showTransientMessage(
+                    "ページデータは残っていないため、"
+                        + "本文テキストを表示しています")
+            }
+            return
+        }
+        guard let record = currentNovelText else {
+            page.showTransientMessage(
+                "このページの本文テキストは"
+                    + "抽出されていません")
+            return
+        }
+        pendingTextScrollRatio =
+            scrollMetrics(page: page).ratio
+        isTextDisplay = true
+        lastShowsNovelImages = item.showsNovelImages
+        page.showNovelText(
+            record, pageURL: currentURL,
+            showImages: item.showsNovelImages)
+    }
+
+    /// After the site menu deleted this page's HTML
+    /// side, or re-extracted its text: show the held
+    /// body text (switching to it when the page itself
+    /// was shown, so the deleted HTML is not left on
+    /// screen to be saved again on leaving).
+    func showHeldTextAfterMenuAction() {
+        if isTextDisplay {
+            reloadTextDisplay()
+        } else {
+            toggleTextDisplay()
+        }
+    }
+
+    /// Re-shows the body text after the site's
+    /// image-display setting changed, keeping the
+    /// reading place by ratio.
+    private func reloadTextDisplay() {
+        guard let page, let item, let currentURL,
+              page.showingNovelText,
+              let record = currentNovelText else { return }
+        pendingTextScrollRatio =
+            scrollMetrics(page: page).ratio
+        page.showNovelText(
+            record, pageURL: currentURL,
+            showImages: item.showsNovelImages)
     }
 
     /// Total known from successful saves, per
@@ -3198,6 +3946,9 @@ final class NovelBrowserController: ObservableObject {
         isAtTop = false
         isBrowsingContents = false
         contentsIndex = 0
+        isTextDisplay = false
+        pendingTextScrollRatio = nil
+        lastShowsNovelImages = item.showsNovelImages
         pendingBaseShift = nil
         returnTarget = nil
         pendingRestoreY = nil
@@ -3496,6 +4247,28 @@ final class NovelBrowserController: ObservableObject {
               ["http", "https"].contains(url.scheme?.lowercased() ?? "") else {
             return
         }
+        if page.showingNovelText, scannedURL == url {
+            // The body text replaced the page at the
+            // same URL: links and position already
+            // judged from the page stand, and the text
+            // itself is never rescanned as a page.
+            wasLoading = false
+            await applyStyleIfNeeded(page: page)
+            if let ratio = pendingTextScrollRatio {
+                pendingTextScrollRatio = nil
+                _ = try? await page.webView
+                    .evaluateJavaScript(
+                        "window.scrollTo(0, "
+                            + "Math.max(0, "
+                            + "(document.documentElement"
+                            + ".scrollHeight - window.innerHeight)"
+                            + " * \(ratio))); true")
+            }
+            saveCurrentProgress(force: false)
+            updateAutoAdvance(
+                page: page, settings: store.settings)
+            return
+        }
         if wasLoading {
             wasLoading = false
             if scannedURL == url {
@@ -3563,6 +4336,28 @@ final class NovelBrowserController: ObservableObject {
             links = NovelLinkSet()
             links.isContentsPage = atContents
             scanAttempts = 0
+        }
+        if !isBrowsingContents, !atContents {
+            // Recorded previous/next from save time
+            // fill what the shown page did not judge
+            // (a text-only page has no links of its
+            // own at all).
+            if let recorded = store.recordedNovelLinks(
+                for: item, pageURL: url) {
+                if links.previous == nil {
+                    links.previous = recorded.previousURL
+                }
+                if links.next == nil {
+                    links.next = recorded.nextURL
+                }
+                if recorded.previousURL != nil
+                    || recorded.nextURL != nil {
+                    links.isEpisodePage = true
+                }
+            }
+        }
+        if page.showingNovelText {
+            isTextDisplay = true
         }
         scannedURL = url
         currentURL = url
@@ -3639,6 +4434,37 @@ final class NovelBrowserController: ObservableObject {
                 hasNext: links.next != nil ? true : nil)
         }
         await applyStyleIfNeeded(page: page, force: true)
+        if isTextDisplay, !page.showingNovelText,
+           links.isEpisodePage,
+           let record = PageArchiveStore.loadNovelText(
+               itemID: item.id, registeredURL: item.url,
+               pageURL: url) {
+            // Body-text display carries across episode
+            // moves. The scroll decision below is the
+            // page's; the text keeps the same place by
+            // ratio when there is one to keep.
+            let ratio: Double?
+            if pendingRestoreY != nil
+                || scrollToTopOnScan {
+                ratio = nil
+            } else if let progress = store.progress(
+                for: item),
+                progress.urlString == url.absoluteString {
+                ratio = progress.scrollRatio
+            } else {
+                ratio = nil
+            }
+            pendingRestoreY = nil
+            reloadRestoreY = nil
+            scrollToTopOnScan = false
+            pendingTextScrollRatio = ratio
+            page.showNovelText(
+                record, pageURL: url,
+                showImages: item.showsNovelImages)
+            countdown = nil
+            setRemainingSeconds(nil)
+            return
+        }
         if let restoreY = pendingRestoreY {
             pendingRestoreY = nil
             reloadRestoreY = nil
@@ -3708,7 +4534,8 @@ final class NovelBrowserController: ObservableObject {
     /// extraction of the page being shown.
     func refreshLinkInspection() async {
         guard let page, let item, let url = currentURL,
-              scannedURL == url else { return }
+              scannedURL == url,
+              !page.showingNovelText else { return }
         await refreshLinks(page: page, item: item,
                            currentURL: url)
     }
@@ -4572,11 +5399,21 @@ final class NovelPrefetchCoordinator: ObservableObject {
     /// and not finding a next link is not recorded as
     /// "no next": it is judged again on the next run.
     ///
-    /// When a saved copy exists but its next link cannot
-    /// be read from it, the base page is loaded again
-    /// with the unchanged check bypassed: a 304 would
-    /// hand back the same unreadable saved HTML and
-    /// prefetching would fetch nothing, every time.
+    /// Saved pages are followed through their recorded
+    /// relations and saved copy only, with no change
+    /// check: a saved page whose next page is saved is
+    /// skipped. When a saved copy exists but its next
+    /// link cannot be read from it, that page is the
+    /// last saved page as far as the records tell, so
+    /// with the site setting
+    /// ページが保存してある場合は再取得しない off
+    /// it alone is loaded again with the unchanged
+    /// check bypassed: a 304 would hand back the same
+    /// unreadable saved HTML and prefetching would
+    /// fetch nothing, every time. With the setting
+    /// on, the saved page is not loaded again either,
+    /// and prefetching stops there until a page is
+    /// fetched by hand or a next link is recorded.
     private func candidateNext(after base: URL, item: LinkItem, host: String,
                                settings: NovelDomainSettings,
                                mode: UpdateMode) async -> URL? {
@@ -4585,6 +5422,14 @@ final class NovelPrefetchCoordinator: ObservableObject {
             return nil
         }
         var savedCopyUnreadable = false
+        if let recordedNext = store.recordedNovelLinks(
+            for: item, pageURL: base)?.nextURL
+            ?? store.knownNextEpisodeURL(
+                for: item, after: base) {
+            store.recordEpisodeRelation(
+                itemID: item.id, from: base, to: recordedNext)
+            return recordedNext
+        }
         if let html = PageArchiveStore.savedHTML(itemID: item.id, registeredURL: item.url, pageURL: base) {
             if let next = NovelLinkDetector.nextURL(fromHTML: html, currentURL: base, item: item, store: store) {
                 store.recordEpisodeRelation(
@@ -4614,8 +5459,16 @@ final class NovelPrefetchCoordinator: ObservableObject {
 
     /// One gated load through the shared page saver: the page is
     /// opened in a browser and saved exactly like a page the user
-    /// opens, images included. An unchanged saved page (304) is
-    /// skipped. Failures, timeouts and loads that outlive the
+    /// opens, images included. A skipped saved page
+    /// (see `NovelStore.isSkippedSavedPage`: before
+    /// the last saved page while the site setting
+    /// ページが保存してある場合は再取得しない is
+    /// on) is not touched at all — no conditional
+    /// check and no re-fetch; the held copy is handed
+    /// back as unchanged (304), so following its next
+    /// link does not consume the prefetch count. The
+    /// last saved page is checked unchanged or loaded
+    /// again setting on or off. Failures, timeouts and loads that outlive the
     /// domain lease return nil without saving, so the next update
     /// retries the same page. A login-looking result never
     /// replaces the previous saved body, and a save that did
@@ -4626,6 +5479,16 @@ final class NovelPrefetchCoordinator: ObservableObject {
                            mode: UpdateMode,
                            save: Bool,
                            bypassUnchangedCheck: Bool = false) async -> PageSaver.LoadedPage? {
+        // Skipped saved page: hand back the held copy
+        // without taking a domain slot or touching the
+        // network at all.
+        if NovelStore.shared.isSkippedSavedPage(
+            for: item, pageURL: url) {
+            let html = NovelUnchangedCheck.groupSavedHTML(
+                for: item, url: url) ?? ""
+            return PageSaver.LoadedPage(
+                html: html, finalURL: url, statusCode: 304)
+        }
         let parameters = TimeoutSettingsStore.parameters(for: mode)
         guard let token = await NovelDomainGate.acquire(
             host: host, settings: settings, priority: .prefetch,
@@ -4637,15 +5500,30 @@ final class NovelPrefetchCoordinator: ObservableObject {
         // changed is not loaded and saved all over again.
         // Validators may sit under a same-URL registration,
         // so the group is consulted, not only this site.
-        let validators = groupValidators(for: item, url: url)
+        let validators = NovelUnchangedCheck.groupValidators(for: item, url: url)
         if !bypassUnchangedCheck,
            validators.etag != nil || validators.lastModified != nil {
-            if await isUnchanged(
+            if await NovelUnchangedCheck.isUnchanged(
                 url: url, validators: validators,
-                timeout: timeout),
-               let html = groupSavedHTML(for: item, url: url) {
-                return PageSaver.LoadedPage(
-                    html: html, finalURL: url, statusCode: 304)
+                timeout: timeout) {
+                // Unchanged: no body is fetched. A
+                // text-only page (page data discarded
+                // after extraction) has no saved HTML;
+                // its recorded links carry the chain,
+                // so an empty HTML with the 304 is
+                // enough and the page is not fetched
+                // and saved all over again.
+                if let html = NovelUnchangedCheck.groupSavedHTML(
+                    for: item, url: url) {
+                    return PageSaver.LoadedPage(
+                        html: html, finalURL: url,
+                        statusCode: 304)
+                }
+                if NovelUnchangedCheck.groupHasNovelText(for: item, url: url) {
+                    return PageSaver.LoadedPage(
+                        html: "", finalURL: url,
+                        statusCode: 304)
+                }
             }
             if cancelledIDs.contains(item.id) { return nil }
             guard NovelDomainGate.isLeaseValid(host: host, token: token)
@@ -4687,10 +5565,19 @@ final class NovelPrefetchCoordinator: ObservableObject {
         }
         return loaded
     }
+}
 
+/// The one unchanged judgement for a held novel
+/// page, shared by prefetch and the next-episode
+/// update check: validators from the page's
+/// metadata file (under any same-URL registration),
+/// and a conditional request that answers without
+/// fetching the body when nothing changed.
+@MainActor
+enum NovelUnchangedCheck {
     /// ETag / Last-Modified held for this page under any
     /// same-URL registration.
-    private func groupValidators(
+    static func groupValidators(
         for item: LinkItem, url: URL
     ) -> (etag: String?, lastModified: String?) {
         for registration in NovelStore.shared
@@ -4706,7 +5593,19 @@ final class NovelPrefetchCoordinator: ObservableObject {
         return (nil, nil)
     }
 
-    private func groupSavedHTML(
+    static func groupHasNovelText(
+        for item: LinkItem, url: URL
+    ) -> Bool {
+        NovelStore.shared.sameURLRegistrations(for: item)
+            .contains {
+                PageArchiveStore.savedPageState(
+                    itemID: $0.id,
+                    registeredURL: $0.url,
+                    pageURL: url).hasNovelText
+            }
+    }
+
+    static func groupSavedHTML(
         for item: LinkItem, url: URL
     ) -> String? {
         for registration in NovelStore.shared
@@ -4726,7 +5625,7 @@ final class NovelPrefetchCoordinator: ObservableObject {
     /// not match, one retry with Last-Modified only,
     /// because some servers vary the ETag between edge
     /// copies of an unchanged page.
-    private func isUnchanged(
+    static func isUnchanged(
         url: URL,
         validators: (etag: String?, lastModified: String?),
         timeout: TimeInterval
@@ -4743,39 +5642,67 @@ final class NovelPrefetchCoordinator: ObservableObject {
             includeETag: false, timeout: timeout) == 304
     }
 
-    private func conditionalStatus(
-        url: URL,
-        validators: (etag: String?, lastModified: String?),
-        includeETag: Bool, timeout: TimeInterval
-    ) async -> Int? {
+    /// The one conditional request for an unchanged
+    /// judgement, shared with the site update check
+    /// (`CheckValidatorStore`): HEAD first, a
+    /// conditional GET when HEAD is refused (405 /
+    /// 501), `If-None-Match` only when the ETag is
+    /// included, `If-Modified-Since` whenever a
+    /// Last-Modified is held. The body is never
+    /// used; the response alone carries the judgement
+    /// and any refreshed validators.
+    static func conditionalResponse(
+        url: URL, etag: String?,
+        lastModified: String?, includeETag: Bool,
+        timeout: TimeInterval
+    ) async -> HTTPURLResponse? {
         func request(method: String) -> URLRequest {
             var request = URLRequest(
                 url: url, timeoutInterval: timeout)
             request.httpMethod = method
-            request.cachePolicy = .reloadIgnoringLocalCacheData
-            if includeETag, let etag = validators.etag {
+            request.cachePolicy =
+                .reloadIgnoringLocalCacheData
+            if includeETag, let etag {
                 request.setValue(
-                    etag, forHTTPHeaderField: "If-None-Match")
+                    etag,
+                    forHTTPHeaderField: "If-None-Match")
             }
-            if let lastModified = validators.lastModified {
+            if let lastModified {
                 request.setValue(
                     lastModified,
                     forHTTPHeaderField: "If-Modified-Since")
             }
             return request
         }
-        var status: Int?
-        if let (_, response) = try? await BrowserCookieSession
-            .data(for: request(method: "HEAD")) {
-            status = (response as? HTTPURLResponse)?.statusCode
+        var response = await response(
+            for: request(method: "HEAD"))
+        if response?.statusCode == 405
+            || response?.statusCode == 501 {
+            response = await response(
+                for: request(method: "GET"))
         }
-        if status == 405 || status == 501 {
-            if let (_, response) = try? await BrowserCookieSession
-                .data(for: request(method: "GET")) {
-                status = (response as? HTTPURLResponse)?.statusCode
-            }
-        }
-        return status
+        return response
+    }
+
+    private static func response(
+        for request: URLRequest
+    ) async -> HTTPURLResponse? {
+        guard let (_, response) = try? await
+            BrowserCookieSession.data(for: request)
+        else { return nil }
+        return response as? HTTPURLResponse
+    }
+
+    static func conditionalStatus(
+        url: URL,
+        validators: (etag: String?, lastModified: String?),
+        includeETag: Bool, timeout: TimeInterval
+    ) async -> Int? {
+        await conditionalResponse(
+            url: url, etag: validators.etag,
+            lastModified: validators.lastModified,
+            includeETag: includeETag,
+            timeout: timeout)?.statusCode
     }
 }
 
@@ -4921,7 +5848,7 @@ struct NovelSettingsSection: View {
                 domainToDelete = nil
             }
         } message: {
-            Text("このドメインの小説ドメイン別設定（同時アクセス・待ち時間・先取り・自動更新間隔・前へ文言・次へ文言・目次前へ文言・目次次へ文言・小説ページ正規表現）も消えます。登録サイト・保存ページ・続き位置は消えません。再登録すると初期値から始まり、文言と正規表現は空欄になります。")
+            Text("このドメインの小説ドメイン別設定（同時アクセス・待ち時間・先取り・自動更新間隔・前へ文言・次へ文言・目次前へ文言・目次次へ文言・小説ページ正規表現・本文テキスト設定）も消えます。登録サイト・保存ページ・続き位置は消えません。再登録すると初期値から始まり、文言と正規表現は空欄になります。")
         }
     }
 
@@ -4956,12 +5883,19 @@ struct NovelDomainSettingsView: View {
     @State private var contentsNextWordings:
         [NovelWording] = []
     @State private var regexText = ""
+    @State private var chapterTitleWordings:
+        [NovelWording] = []
+    @State private var bodyStartWordings: [NovelWording] = []
+    @State private var bodyEndWordings: [NovelWording] = []
     @State private var wordingLoaded = false
     @State private var confirmingInitialWording = false
     @State private var confirmingClearWording = false
+    @State private var confirmingInitialBodyWording = false
+    @State private var confirmingClearBodyWording = false
     @State private var wordingExpanded = false
     @State private var contentsWordingExpanded = false
     @State private var regexExpanded = false
+    @State private var bodyExpanded = false
 
     private var settings: NovelDomainSettings {
         store.domainSettings(forHost: domain)
@@ -5018,6 +5952,42 @@ struct NovelDomainSettingsView: View {
     /// offers clearing every list.
     private var anyWordingRegistered: Bool {
         wordingCount > 0 || contentsWordingCount > 0
+    }
+
+    private var bodyWordingCount: Int {
+        if wordingLoaded {
+            return chapterTitleWordings
+                .filter { !$0.isEmpty }.count
+                + bodyStartWordings
+                    .filter { !$0.isEmpty }.count
+                + bodyEndWordings
+                    .filter { !$0.isEmpty }.count
+        }
+        return settings.effectiveChapterTitleWording.count
+            + settings.effectiveBodyStartWording.count
+            + settings.effectiveBodyEndWording.count
+    }
+
+    /// Whether the initial body wait (a site whose
+    /// body arrives after load) is still unrecorded,
+    /// so the initial-marker button can fill it in
+    /// even when every marker list is already filled.
+    private var initialBodyWaitUnrecorded: Bool {
+        settings.bodyExtractionWaitSeconds == nil
+            && (store.initialBodyWording(
+                forDomain: domain)?.waitSeconds ?? 0) > 0
+    }
+
+    private var anyBodyWordingListEmpty: Bool {
+        let lists = wordingLoaded
+            ? [chapterTitleWordings, bodyStartWordings,
+               bodyEndWordings]
+            : [settings.effectiveChapterTitleWording,
+               settings.effectiveBodyStartWording,
+               settings.effectiveBodyEndWording]
+        return lists.contains {
+            $0.allSatisfy { $0.isEmpty }
+        }
     }
 
     private var regexCount: Int {
@@ -5288,6 +6258,81 @@ struct NovelDomainSettingsView: View {
                 }
                 Section {
                     DisclosureGroup(
+                        isExpanded: $bodyExpanded
+                    ) {
+                        wordingList(
+                            title: "チャプタータイトル目印",
+                            entries: $chapterTitleWordings)
+                        wordingList(
+                            title: "本文開始目印",
+                            entries: $bodyStartWordings)
+                        wordingList(
+                            title: "本文終了目印",
+                            entries: $bodyEndWordings)
+                        Toggle(
+                            "ふりがなを残す",
+                            isOn: bodyToggle(
+                                get: { settings.keepsFurigana },
+                                set: {
+                                    $0.bodyKeepFurigana = $1
+                                }))
+                        Toggle(
+                            "画像を残す",
+                            isOn: bodyToggle(
+                                get: {
+                                    settings.keepsBodyImages
+                                },
+                                set: {
+                                    $0.bodyKeepImages = $1
+                                }))
+                        Picker(
+                            "本文抽出までの待ち時間",
+                            selection: bodyWaitBinding) {
+                            ForEach(0...10, id: \.self) {
+                                seconds in
+                                Text("\(seconds)秒")
+                                    .tag(seconds)
+                            }
+                        }
+                        .tint(.primary)
+                        Toggle(
+                            "抽出できたらページデータを破棄する",
+                            isOn: bodyToggle(
+                                get: {
+                                    settings
+                                        .discardsPageDataAfterExtraction
+                                },
+                                set: {
+                                    $0.bodyDiscardPageData = $1
+                                }))
+                        if store.initialBodyWording(
+                            forDomain: domain) != nil,
+                           anyBodyWordingListEmpty
+                            || initialBodyWaitUnrecorded {
+                            Button("初期の本文目印を登録") {
+                                confirmingInitialBodyWording
+                                    = true
+                            }
+                        }
+                        if bodyWordingCount > 0 {
+                            Button(
+                                "本文目印をクリア",
+                                role: .destructive
+                            ) {
+                                confirmingClearBodyWording
+                                    = true
+                            }
+                        }
+                    } label: {
+                        collapsibleHeading(
+                            "本文テキスト",
+                            count: bodyWordingCount)
+                    }
+                } footer: {
+                    Text("ページを保存するとき、チャプタータイトル目印の要素をチャプタータイトルとして別に記録し、本文開始目印の要素から本文終了目印の要素の終わりまでを本文テキストとして抽出します。作品名など本文の範囲の外にあるものは入りません。チャプタータイトルがないページは本文だけになります。目印は要素のid・class・文言のどれかで指定でき、上から順に判定します。本文開始と本文終了の両方が登録されているときだけ抽出します。目印に合わないページは抽出せず、保存ページをそのまま表示します。「画像を残す」がオンのときは、本文範囲の画像URLを取得して画像データを抽出結果へ保存します（取得はサイトの取得条件に従います。取得できない画像はURLだけが残ります）。「抽出できたらページデータを破棄する」がオンでも、抽出できなかったページと、画像データが取れていない画像があるページのページデータは残ります。残した画像を表示するかは、登録サイトごとのメニューで切り替えます。「本文抽出までの待ち時間」は、ページの読み込みが終わってから保存・抽出する前に待つ秒数で、本文が後から読み込まれるサイト用です（初期値は0秒、アルファポリスだけ3秒）。")
+                }
+                Section {
+                    DisclosureGroup(
                         isExpanded: $regexExpanded
                     ) {
                         TextEditor(text: $regexText)
@@ -5322,6 +6367,12 @@ struct NovelDomainSettingsView: View {
                     settings.contentsNextWording
                 regexText = settings.episodeRegexPatterns
                     .joined(separator: "\n")
+                chapterTitleWordings =
+                    settings.effectiveChapterTitleWording
+                bodyStartWordings =
+                    settings.effectiveBodyStartWording
+                bodyEndWordings =
+                    settings.effectiveBodyEndWording
             }
             .onDisappear { saveWording() }
             .confirmationDialog(
@@ -5344,7 +6395,7 @@ struct NovelDomainSettingsView: View {
                 }
                 Button("キャンセル", role: .cancel) {}
             } message: {
-                Text("空になっている文言の一覧（本文の前へ・次へ、目次の前へ・次へ）に、カクヨムと小説家になろうの前へ・次へリンクのid・classを、部分一致で登録します。すでに登録されている文言はそのまま残ります。登録したあとは自由に編集できます。")
+                Text("空になっている文言の一覧（本文の前へ・次へ、目次の前へ・次へ）に、このドメインの初期文言を登録します。すでに登録されている文言はそのまま残ります。登録したあとは自由に編集できます。")
             }
             .confirmationDialog(
                 "本文・目次の文言をクリアしますか？",
@@ -5364,6 +6415,46 @@ struct NovelDomainSettingsView: View {
                 Button("キャンセル", role: .cancel) {}
             } message: {
                 Text("このドメインの本文の前へ・次へ文言と、目次の前へ・次へ文言を全部空にします。クリアしたあと、初期文言を登録できます。")
+            }
+            .confirmationDialog(
+                "初期の本文目印を登録しますか？",
+                isPresented: $confirmingInitialBodyWording,
+                titleVisibility: .visible
+            ) {
+                Button("初期の本文目印を登録") {
+                    store.registerInitialBodyWording(
+                        forDomain: domain)
+                    let registered = store.domainSettings(
+                        forHost: domain)
+                    chapterTitleWordings = registered
+                        .effectiveChapterTitleWording
+                    bodyStartWordings = registered
+                        .effectiveBodyStartWording
+                    bodyEndWordings = registered
+                        .effectiveBodyEndWording
+                }
+                Button("キャンセル", role: .cancel) {}
+            } message: {
+                Text("空になっているチャプタータイトル目印・本文開始目印・本文終了目印に、このドメインの初期目印を部分一致で登録します。本文抽出までの待ち時間が未設定なら、初期値も登録します。すでに登録されている目印と待ち時間はそのまま残ります。登録したあとは自由に編集できます。")
+            }
+            .confirmationDialog(
+                "本文目印をクリアしますか？",
+                isPresented: $confirmingClearBodyWording,
+                titleVisibility: .visible
+            ) {
+                Button(
+                    "本文目印をクリア",
+                    role: .destructive
+                ) {
+                    store.clearBodyWording(
+                        forDomain: domain)
+                    chapterTitleWordings = []
+                    bodyStartWordings = []
+                    bodyEndWordings = []
+                }
+                Button("キャンセル", role: .cancel) {}
+            } message: {
+                Text("このドメインのチャプタータイトル目印と本文開始目印・本文終了目印を全部空にします。抽出済みの本文テキストと保存ページは消えません。")
             }
             .navigationTitle(domain)
             .navigationBarTitleDisplayMode(.inline)
@@ -5419,6 +6510,9 @@ struct NovelDomainSettingsView: View {
             cleaned(contentsPreviousWordings)
         let contentsNext = cleaned(contentsNextWordings)
         let patterns = lines(regexText)
+        let chapterTitle = cleaned(chapterTitleWordings)
+        let bodyStart = cleaned(bodyStartWordings)
+        let bodyEnd = cleaned(bodyEndWordings)
         guard previous != settings.previousWording
                 || next != settings.nextWording
                 || contentsPrevious
@@ -5426,6 +6520,12 @@ struct NovelDomainSettingsView: View {
                 || contentsNext
                     != settings.contentsNextWording
                 || patterns != settings.episodeRegexPatterns
+                || chapterTitle
+                    != settings.effectiveChapterTitleWording
+                || bodyStart
+                    != settings.effectiveBodyStartWording
+                || bodyEnd
+                    != settings.effectiveBodyEndWording
         else { return }
         store.updateSettings { all in
             var updated = all.domainSettings[domain]
@@ -5436,8 +6536,49 @@ struct NovelDomainSettingsView: View {
                 contentsPrevious
             updated.contentsNextWording = contentsNext
             updated.episodeRegexPatterns = patterns
+            updated.chapterTitleWording = chapterTitle
+            updated.bodyStartWording = bodyStart
+            updated.bodyEndWording = bodyEnd
             all.domainSettings[domain] = updated
         }
+    }
+
+    /// Toggle over one optional body-text setting:
+    /// reading shows its effective value, writing
+    /// records the choice for this domain.
+    private func bodyToggle(
+        get: @escaping () -> Bool,
+        set: @escaping (
+            inout NovelDomainSettings, Bool) -> Void
+    ) -> Binding<Bool> {
+        Binding(
+            get: get,
+            set: { value in
+                store.updateSettings { all in
+                    var next = all.domainSettings[domain]
+                        ?? NovelDomainSettings()
+                    set(&next, value)
+                    all.domainSettings[domain] = next
+                }
+            })
+    }
+
+    /// Picker over the optional body wait: reading
+    /// shows its effective value (unrecorded = 0),
+    /// writing records the choice for this domain.
+    private var bodyWaitBinding: Binding<Int> {
+        Binding(
+            get: {
+                settings.effectiveBodyExtractionWaitSeconds
+            },
+            set: { value in
+                store.updateSettings { all in
+                    var next = all.domainSettings[domain]
+                        ?? NovelDomainSettings()
+                    next.bodyExtractionWaitSeconds = value
+                    all.domainSettings[domain] = next
+                }
+            })
     }
 
     private func binding<Value>(_ keyPath: WritableKeyPath<NovelDomainSettings, Value>) -> Binding<Value> {

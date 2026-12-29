@@ -96,8 +96,62 @@ struct SavedPageCatalogEntry: Codable, Equatable, Identifiable {
     var etag: String?
     var lastModified: String?
     var byteCount: Int64
+    /// Extracted novel text bytes for this page.
+    /// Kept apart from `byteCount`, whose meaning
+    /// (page data bytes) other comparisons rely on.
+    var extractedByteCount: Int64 = 0
 
     var id: String { siteID.uuidString + "|" + normalizedURL }
+
+    init(
+        siteID: UUID, urlString: String,
+        normalizedURL: String, fileName: String,
+        savedAt: Date, firstSavedAt: Date,
+        etag: String?, lastModified: String?,
+        byteCount: Int64, extractedByteCount: Int64 = 0
+    ) {
+        self.siteID = siteID
+        self.urlString = urlString
+        self.normalizedURL = normalizedURL
+        self.fileName = fileName
+        self.savedAt = savedAt
+        self.firstSavedAt = firstSavedAt
+        self.etag = etag
+        self.lastModified = lastModified
+        self.byteCount = byteCount
+        self.extractedByteCount = extractedByteCount
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case siteID, urlString, normalizedURL, fileName
+        case savedAt, firstSavedAt, etag, lastModified
+        case byteCount, extractedByteCount
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(
+            keyedBy: CodingKeys.self)
+        siteID = try container.decode(
+            UUID.self, forKey: .siteID)
+        urlString = try container.decode(
+            String.self, forKey: .urlString)
+        normalizedURL = try container.decode(
+            String.self, forKey: .normalizedURL)
+        fileName = try container.decode(
+            String.self, forKey: .fileName)
+        savedAt = try container.decode(
+            Date.self, forKey: .savedAt)
+        firstSavedAt = try container.decode(
+            Date.self, forKey: .firstSavedAt)
+        etag = try container.decodeIfPresent(
+            String.self, forKey: .etag)
+        lastModified = try container.decodeIfPresent(
+            String.self, forKey: .lastModified)
+        byteCount = try container.decode(
+            Int64.self, forKey: .byteCount)
+        extractedByteCount = try container.decodeIfPresent(
+            Int64.self, forKey: .extractedByteCount) ?? 0
+    }
 }
 
 /// Everything that used to be spread over the centre-data
@@ -574,6 +628,7 @@ enum CoreDatabaseSchema {
                 etag TEXT,
                 last_modified TEXT,
                 byte_count INTEGER NOT NULL DEFAULT 0,
+                extracted_byte_count INTEGER NOT NULL DEFAULT 0,
                 PRIMARY KEY (site_id, normalized_url)
             )
             """,
@@ -699,6 +754,7 @@ enum CoreDatabaseSchema {
                 etag TEXT,
                 last_modified TEXT,
                 byte_count INTEGER NOT NULL DEFAULT 0,
+                extracted_byte_count INTEGER NOT NULL DEFAULT 0,
                 PRIMARY KEY (site_id, normalized_url)
             )
             """)
@@ -721,6 +777,8 @@ enum CoreDatabaseSchema {
             ("etag", "TEXT"),
             ("last_modified", "TEXT"),
             ("byte_count", "INTEGER NOT NULL DEFAULT 0"),
+            ("extracted_byte_count",
+             "INTEGER NOT NULL DEFAULT 0"),
         ]
         for (column, definition) in savedPageAdditions
         where !savedPageColumns.contains(column) {
@@ -3280,10 +3338,11 @@ extension CoreDatabase {
                 + "\(column("file_name")),\(column("saved_at")),"
                 + "\(column("first_saved_at")),\(column("etag")),"
                 + "\(column("last_modified")),"
-                + "\(column("byte_count")) "
+                + "\(column("byte_count")),"
+                + "\(column("extracted_byte_count")) "
                 + "FROM saved_pages ORDER BY \(order)"
         ).compactMap { row in
-            guard row.count == 9,
+            guard row.count == 10,
                   let siteText = row[0].string,
                   let siteID = UUID(uuidString: siteText),
                   let url = row[1].string,
@@ -3298,7 +3357,8 @@ extension CoreDatabase {
                 savedAt: savedAt, firstSavedAt: firstSavedAt,
                 etag: row[6].string,
                 lastModified: row[7].string,
-                byteCount: row[8].int ?? 0)
+                byteCount: row[8].int ?? 0,
+                extractedByteCount: row[9].int ?? 0)
         }
     }
 
@@ -3334,11 +3394,13 @@ extension CoreDatabase {
             .double(entry.firstSavedAt.timeIntervalSince1970),
             CoreJSON.text(entry.etag),
             CoreJSON.text(entry.lastModified),
-            .int(entry.byteCount)
+            .int(entry.byteCount),
+            .int(entry.extractedByteCount)
         ]
         let existing = try db.query(
             "SELECT site_id,normalized_url,url,file_name,saved_at,"
-                + "first_saved_at,etag,last_modified,byte_count "
+                + "first_saved_at,etag,last_modified,byte_count,"
+                + "extracted_byte_count "
                 + "FROM saved_pages "
                 + "WHERE site_id = ? AND normalized_url = ?",
             values: [values[0], values[1]]).first
@@ -3347,8 +3409,9 @@ extension CoreDatabase {
             """
             INSERT INTO saved_pages(
                 site_id,normalized_url,url,file_name,saved_at,
-                first_saved_at,etag,last_modified,byte_count)
-            VALUES(?,?,?,?,?,?,?,?,?)
+                first_saved_at,etag,last_modified,byte_count,
+                extracted_byte_count)
+            VALUES(?,?,?,?,?,?,?,?,?,?)
             ON CONFLICT(site_id,normalized_url) DO UPDATE SET
                 url=excluded.url,
                 file_name=excluded.file_name,
@@ -3356,7 +3419,9 @@ extension CoreDatabase {
                 first_saved_at=excluded.first_saved_at,
                 etag=excluded.etag,
                 last_modified=excluded.last_modified,
-                byte_count=excluded.byte_count
+                byte_count=excluded.byte_count,
+                extracted_byte_count=
+                    excluded.extracted_byte_count
             """,
             values: values)
     }

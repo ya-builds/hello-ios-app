@@ -262,16 +262,15 @@ enum OrphanCleanup {
 
     // MARK: - Saved pages
 
-    private struct PageMetadata: Decodable {
-        var url: String
-        var savedAt: Date
-        var firstSavedAt: Date?
-    }
-
     private static func orphanedSavedPages(
         referencedSiteIDs: Set<UUID>,
         referencedRegisteredURLKeys: Set<String>
     ) -> [CleanupItem] {
+        // Older-layout and development-form saved data
+        // is left exactly as it is, never deleted on
+        // its own; it is listed here only when its
+        // site no longer exists, like any other
+        // orphaned group, for the user's own deletion.
         // Catalogue rows for sites that no longer exist, grouped
         // by site. Normally finalising a deletion removes them
         // with the files; a group left behind here is offered
@@ -405,7 +404,9 @@ enum OrphanCleanup {
             detail: savedPageDetail(
                 pageCount: catalog.count,
                 firstURL: savedPages.first?.url),
-            bytes: catalog.reduce(Int64(0)) { $0 + $1.byteCount },
+            bytes: catalog.reduce(Int64(0)) {
+                $0 + $1.byteCount + $1.extractedByteCount
+            },
             date: catalog.map(\.savedAt).max(),
             urls: savedPages.map(\.url),
             fileURL: nil,
@@ -425,32 +426,17 @@ enum OrphanCleanup {
         manualOnly: Bool = false,
         titleURL: URL? = nil
     ) -> CleanupItem {
-        let files = regularFiles(under: dirURL)
-        var savedPages: [CleanupSavedPage] = []
-        var archiveCount = 0
-        var latestDate: Date?
-        for file in files {
-            switch file.pathExtension.lowercased() {
-            case "webarchive":
-                archiveCount += 1
-            case "json":
-                guard let data = try? Data(contentsOf: file),
-                      let metadata = try? JSONDecoder().decode(
-                        PageMetadata.self, from: data),
-                      let pageURL = URL(string: metadata.url)
-                else { continue }
-                let archiveURL = file.deletingPathExtension()
-                    .appendingPathExtension("webarchive")
-                savedPages.append(CleanupSavedPage(
-                    url: pageURL,
-                    archiveURL: FileManager.default.fileExists(
-                        atPath: archiveURL.path) ? archiveURL : nil,
-                    savedAt: metadata.savedAt))
-                latestDate = maxDate(latestDate, metadata.savedAt)
-            default:
-                continue
-            }
+        let summary = PageArchiveStore
+            .savedPageGroupSummary(in: dirURL)
+        let files = PageArchiveStore.regularFiles(under: dirURL)
+        var savedPages = summary.pages.map { page in
+            CleanupSavedPage(
+                url: page.url,
+                archiveURL: page.archiveURL,
+                savedAt: page.savedAt)
         }
+        let archiveCount = summary.archiveCount
+        var latestDate = summary.latestSavedAt
         // Pages the catalogue knows but whose metadata file is
         // gone still show in the preview list.
         let knownKeys = Set(savedPages.map {
@@ -459,7 +445,9 @@ enum OrphanCleanup {
         for entry in catalog
         where !knownKeys.contains(entry.normalizedURL) {
             guard let url = URL(string: entry.urlString) else { continue }
-            let archiveURL = dirURL.appendingPathComponent(entry.fileName)
+            let archiveURL = files.first {
+                $0.lastPathComponent == entry.fileName
+            } ?? dirURL.appendingPathComponent(entry.fileName)
             savedPages.append(CleanupSavedPage(
                 url: url,
                 archiveURL: FileManager.default.fileExists(
@@ -469,7 +457,9 @@ enum OrphanCleanup {
         }
         savedPages.sort { $0.url.absoluteString < $1.url.absoluteString }
         let pageCount = max(archiveCount, savedPages.count)
-        let bytes = files.reduce(Int64(0)) { $0 + fileSize($1) }
+        let bytes = files.reduce(Int64(0)) {
+            $0 + PageArchiveStore.fileByteCount($1)
+        }
         let date = latestDate ?? files.compactMap(modificationDate).max()
         return CleanupItem(
             id: id ?? "savedPages-dir-"
@@ -503,13 +493,11 @@ enum OrphanCleanup {
             $0.pathExtension.lowercased() == "webarchive"
         }
         for file in files where file.pathExtension.lowercased() == "json" {
-            guard let data = try? Data(contentsOf: file),
-                  let metadata = try? JSONDecoder().decode(
-                    PageMetadata.self, from: data),
-                  let pageURL = URL(string: metadata.url)
+            guard let metadata = PageArchiveStore
+                    .legacySavedPageMetadata(at: file)
             else { continue }
             savedPages.append(CleanupSavedPage(
-                url: pageURL,
+                url: metadata.url,
                 archiveURL: archiveURL,
                 savedAt: metadata.savedAt))
             latestDate = maxDate(latestDate, metadata.savedAt)
@@ -521,7 +509,9 @@ enum OrphanCleanup {
             title: savedPages.first?.url.host ?? "保存ページ",
             detail: savedPageDetail(
                 pageCount: pageCount, firstURL: savedPages.first?.url),
-            bytes: files.reduce(Int64(0)) { $0 + fileSize($1) },
+            bytes: files.reduce(Int64(0)) {
+                $0 + PageArchiveStore.fileByteCount($1)
+            },
             date: latestDate ?? files.compactMap(modificationDate).max(),
             urls: savedPages.map(\.url),
             fileURL: archiveURL,
@@ -567,7 +557,7 @@ enum OrphanCleanup {
                 kind: kind,
                 title: entry.lastPathComponent,
                 detail: kind.label,
-                bytes: fileSize(entry),
+                bytes: PageArchiveStore.fileByteCount(entry),
                 date: modificationDate(entry),
                 urls: [],
                 fileURL: entry,
@@ -583,26 +573,6 @@ enum OrphanCleanup {
 
     private static var applicationSupportDirectory: URL? {
         StartupGuard.applicationSupportDirectory
-    }
-
-    private static func regularFiles(under directory: URL) -> [URL] {
-        guard let enumerator = FileManager.default.enumerator(
-            at: directory,
-            includingPropertiesForKeys: [.isRegularFileKey])
-        else { return [] }
-        var files: [URL] = []
-        for case let url as URL in enumerator {
-            if (try? url.resourceValues(forKeys: [.isRegularFileKey]))?
-                .isRegularFile == true {
-                files.append(url)
-            }
-        }
-        return files
-    }
-
-    private static func fileSize(_ url: URL) -> Int64 {
-        let values = try? url.resourceValues(forKeys: [.fileSizeKey])
-        return Int64(values?.fileSize ?? 0)
     }
 
     private static func modificationDate(_ url: URL) -> Date? {

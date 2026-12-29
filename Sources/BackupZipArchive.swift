@@ -15,7 +15,13 @@ import Foundation
 /// is rejected on restore.
 struct SavedPageBackupManifest: Codable {
     static let formatName = "mainichi-chotto-saved-pages"
-    static let currentVersion = 1
+    /// Version 2 carries kept novel images as their
+    /// own entries beside the extracted text.
+    /// Version 1 backups (images embedded in the
+    /// text record) still read; an older app does
+    /// not read version 2, which is accepted.
+    static let currentVersion = 2
+    static let readableVersions: Set<Int> = [1, 2]
     static let backupEntryName = "backup.json"
     static let manifestEntryName = "manifest.json"
 
@@ -108,6 +114,47 @@ struct SavedPageBackupManifest: Codable {
         var firstSavedAt: Date
         var etag: String?
         var lastModified: String?
+        var byteCount: Int64
+        /// False for a text-only novel page whose page
+        /// data was discarded after body-text
+        /// extraction: no archive entry is stored and
+        /// `byteCount` is 0. Nil in older backups,
+        /// where the archive is always present.
+        var hasArchive: Bool? = nil
+        /// Extracted novel body text entry, shared
+        /// between registrations of the same page
+        /// exactly like `archivePath`. Nil when the
+        /// page has no extraction.
+        var novelTextPath: String? = nil
+        var novelTextByteCount: Int64? = nil
+        /// Kept image files of the page's text-data
+        /// folder, shared between registrations of
+        /// the same page like `novelTextPath`. Nil in
+        /// version 1 backups, where the images are
+        /// embedded in the text record itself.
+        var novelImages: [NovelImage]? = nil
+        /// Title and previous/next URLs recorded at
+        /// save time, restored with the page.
+        var novelTitle: String? = nil
+        var novelPreviousURLString: String? = nil
+        var novelNextURLString: String? = nil
+        /// The address this page was fetched from on
+        /// the http site, recorded page by page beside
+        /// the saved page. Nil in backups written
+        /// before the record existed (and until the
+        /// backup writer fills it in); restore then
+        /// takes `pageURLString` as the fetched-from
+        /// address, which is what every current save
+        /// records.
+        var sourceURLString: String? = nil
+    }
+
+    /// One kept novel image in a backup: its img
+    /// name inside the page's text-data folder and
+    /// its entry name inside the ZIP.
+    struct NovelImage: Codable {
+        var fileName: String
+        var path: String
         var byteCount: Int64
     }
 }
@@ -925,7 +972,24 @@ enum BackupZipArchive {
 enum BackupArchiveFile {
     struct PageFile {
         var page: SavedPageBackupManifest.Page
-        var fileURL: URL
+        /// Nil for a text-only novel page.
+        var fileURL: URL?
+        var novelFileURL: URL? = nil
+        /// Kept image files, by img name, matching
+        /// `page.novelImages`.
+        var novelImageFileURLs: [String: URL] = [:]
+    }
+
+    /// One saved page extracted from a backup ZIP:
+    /// staged files the caller copies out of. Either
+    /// side may be absent (text-only page, or a page
+    /// without extraction), never both.
+    struct StagedSavedPage {
+        var archiveURL: URL?
+        var novelTextURL: URL?
+        var novelImageURLs: [(
+            fileName: String, url: URL
+        )] = []
     }
 
     static func write(
@@ -951,19 +1015,40 @@ enum BackupArchiveFile {
         // name would make the ZIP unreadable (the reader
         // rejects duplicate entry names), so that is a
         // write failure here rather than a broken backup.
-        var fileByArchivePath: [String: URL] = [:]
-        for pageFile in pageFiles {
-            let path = pageFile.page.archivePath
-            if let existing = fileByArchivePath[path] {
+        var fileByPath: [String: URL] = [:]
+        func addEntry(path: String, fileURL: URL) throws {
+            if let existing = fileByPath[path] {
                 guard existing.standardizedFileURL
-                        == pageFile.fileURL.standardizedFileURL
+                        == fileURL.standardizedFileURL
                 else {
                     throw BackupZipError.writeFailed
                 }
             } else {
-                fileByArchivePath[path] = pageFile.fileURL
+                fileByPath[path] = fileURL
                 entries.append(.init(
-                    name: path, source: .file(pageFile.fileURL)))
+                    name: path, source: .file(fileURL)))
+            }
+        }
+        for pageFile in pageFiles {
+            if let fileURL = pageFile.fileURL {
+                try addEntry(
+                    path: pageFile.page.archivePath,
+                    fileURL: fileURL)
+            }
+            if let novelTextPath = pageFile.page.novelTextPath,
+               let novelFileURL = pageFile.novelFileURL {
+                try addEntry(
+                    path: novelTextPath,
+                    fileURL: novelFileURL)
+            }
+            for image in pageFile.page.novelImages ?? [] {
+                guard let fileURL = pageFile
+                    .novelImageFileURLs[image.fileName]
+                else {
+                    throw BackupZipError.writeFailed
+                }
+                try addEntry(
+                    path: image.path, fileURL: fileURL)
             }
         }
         try BackupZipArchive.write(
@@ -999,8 +1084,8 @@ enum BackupArchiveFile {
             SavedPageBackupManifest.self, from: manifestData)
         guard manifest.format
                 == SavedPageBackupManifest.formatName,
-              manifest.version
-                == SavedPageBackupManifest.currentVersion
+              SavedPageBackupManifest.readableVersions
+                .contains(manifest.version)
         else {
             throw BackupZipError.unsupportedArchive
         }
@@ -1021,12 +1106,16 @@ enum BackupArchiveFile {
         // this only ever sees the shared form.)
         var sharedEntryOwner: [String: String] = [:]
         for page in manifest.pages {
+            let hasArchive = page.hasArchive ?? true
             guard page.archivePath.hasPrefix("saved-pages/"),
                   !page.archivePath.contains(".."),
                   !page.archivePath.contains("\\"),
                   URL(fileURLWithPath: page.archivePath)
                       .lastPathComponent == page.fileName,
                   page.byteCount >= 0,
+                  hasArchive || page.byteCount == 0,
+                  hasArchive
+                      || page.novelTextPath != nil,
                   let pageURL = URL(string: page.pageURLString),
                   pageURL.scheme == "http"
                       || pageURL.scheme == "https",
@@ -1034,21 +1123,84 @@ enum BackupArchiveFile {
                       == PageArchiveStore.normalizedPageKey(pageURL),
                   seenPages.insert(
                       page.siteID.uuidString + "|"
-                          + page.normalizedURL).inserted,
-                  let entry = byName[page.archivePath],
-                  entry.uncompressedSize
-                      == UInt64(page.byteCount)
+                          + page.normalizedURL).inserted
             else {
                 throw BackupZipError.invalidArchive
             }
-            let owner = page.normalizedURL + "|"
-                + page.fileName + "|" + String(page.byteCount)
-            if let existing = sharedEntryOwner[page.archivePath],
-               existing != owner {
-                throw BackupZipError.invalidArchive
+            if hasArchive {
+                guard let entry = byName[page.archivePath],
+                      entry.uncompressedSize
+                          == UInt64(page.byteCount)
+                else {
+                    throw BackupZipError.invalidArchive
+                }
+                let owner = page.normalizedURL + "|"
+                    + page.fileName + "|"
+                    + String(page.byteCount)
+                if let existing =
+                    sharedEntryOwner[page.archivePath],
+                   existing != owner {
+                    throw BackupZipError.invalidArchive
+                }
+                sharedEntryOwner[page.archivePath] = owner
+                expectedNames.insert(page.archivePath)
             }
-            sharedEntryOwner[page.archivePath] = owner
-            expectedNames.insert(page.archivePath)
+            if let novelTextPath = page.novelTextPath {
+                guard novelTextPath.hasPrefix("saved-pages/"),
+                      !novelTextPath.contains(".."),
+                      !novelTextPath.contains("\\"),
+                      novelTextPath.hasSuffix(".noveltext"),
+                      let novelByteCount =
+                          page.novelTextByteCount,
+                      novelByteCount >= 0,
+                      let entry = byName[novelTextPath],
+                      entry.uncompressedSize
+                          == UInt64(novelByteCount)
+                else {
+                    throw BackupZipError.invalidArchive
+                }
+                let owner = page.normalizedURL + "|novel|"
+                    + String(novelByteCount)
+                if let existing =
+                    sharedEntryOwner[novelTextPath],
+                   existing != owner {
+                    throw BackupZipError.invalidArchive
+                }
+                sharedEntryOwner[novelTextPath] = owner
+                expectedNames.insert(novelTextPath)
+            }
+            var seenImageNames: Set<String> = []
+            for image in page.novelImages ?? [] {
+                guard page.novelTextPath != nil,
+                      image.fileName.hasPrefix("img"),
+                      !image.fileName.contains("/"),
+                      !image.fileName.contains("\\"),
+                      seenImageNames.insert(
+                        image.fileName).inserted,
+                      image.path.hasPrefix("saved-pages/"),
+                      !image.path.contains(".."),
+                      !image.path.contains("\\"),
+                      URL(fileURLWithPath: image.path)
+                        .lastPathComponent
+                        == image.fileName,
+                      image.byteCount >= 0,
+                      let entry = byName[image.path],
+                      entry.uncompressedSize
+                          == UInt64(image.byteCount)
+                else {
+                    throw BackupZipError.invalidArchive
+                }
+                let owner = page.normalizedURL
+                    + "|novel-image|" + image.fileName
+                    + "|" + String(image.byteCount)
+                if let existing =
+                    sharedEntryOwner[image.path],
+                   existing != owner {
+                    throw BackupZipError.invalidArchive
+                }
+                sharedEntryOwner[image.path] = owner
+                expectedNames.insert(image.path)
+            }
         }
         // 保存待ち travels whether or not saved-page
         // bodies are included. Each entry must name a
@@ -1093,29 +1245,51 @@ enum BackupArchiveFile {
     static func extractSavedPages(
         zipURL: URL, manifest: SavedPageBackupManifest,
         to directory: URL
-    ) throws -> [URL] {
+    ) throws -> [StagedSavedPage] {
         let entries = try BackupZipArchive.centralDirectory(
             of: zipURL)
         let byName = Dictionary(
             uniqueKeysWithValues: entries.map { ($0.name, $0) })
         try FileManager.default.createDirectory(
             at: directory, withIntermediateDirectories: true)
-        var stagedByArchivePath: [String: URL] = [:]
-        var staged: [URL] = []
-        for (index, page) in manifest.pages.enumerated() {
-            if let shared = stagedByArchivePath[page.archivePath] {
-                staged.append(shared)
-                continue
+        var stagedByPath: [String: URL] = [:]
+        func stage(
+            path: String, index: Int, suffix: String
+        ) throws -> URL {
+            if let shared = stagedByPath[path] {
+                return shared
             }
-            guard let entry = byName[page.archivePath] else {
+            guard let entry = byName[path] else {
                 throw BackupZipError.invalidArchive
             }
             let destination = directory.appendingPathComponent(
-                "\(index).webarchive")
+                "\(index).\(suffix)")
             try BackupZipArchive.extractFile(
                 entry: entry, from: zipURL, to: destination)
-            stagedByArchivePath[page.archivePath] = destination
-            staged.append(destination)
+            stagedByPath[path] = destination
+            return destination
+        }
+        var staged: [StagedSavedPage] = []
+        for (index, page) in manifest.pages.enumerated() {
+            var result = StagedSavedPage()
+            if page.hasArchive ?? true {
+                result.archiveURL = try stage(
+                    path: page.archivePath, index: index,
+                    suffix: "webarchive")
+            }
+            if let novelTextPath = page.novelTextPath {
+                result.novelTextURL = try stage(
+                    path: novelTextPath, index: index,
+                    suffix: "noveltext")
+            }
+            for image in page.novelImages ?? [] {
+                let url = try stage(
+                    path: image.path, index: index,
+                    suffix: image.fileName)
+                result.novelImageURLs.append((
+                    fileName: image.fileName, url: url))
+            }
+            staged.append(result)
         }
         return staged
     }

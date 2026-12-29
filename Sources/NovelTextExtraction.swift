@@ -1,0 +1,1475 @@
+import Foundation
+import SwiftUI
+import UIKit
+
+/// One extracted novel episode: the chapter title
+/// recorded on its own, the body paragraphs (and
+/// kept images) between the domain's body markers,
+/// and the previous/next page URLs recorded at save
+/// time. The chapter title never enters the body
+/// blocks, so display and copying add it exactly
+/// once. Stored in the page's text-data folder as
+/// `<base>.noveltext`, with kept images beside it
+/// as `img1`, `img2`, ... and the page's conversion
+/// table (`1,https...` lines) mapping each number
+/// to its image URL; the display HTML is assembled
+/// from this record when shown, never stored.
+/// Copying uses `plainText`, so no tags ever reach
+/// the pasteboard.
+struct NovelExtractedPage: Codable, Equatable {
+    var version: Int = 1
+    var pageURLString: String
+    /// The chapter title, apart from the body blocks.
+    var title: String? = nil
+    var previousURLString: String? = nil
+    var nextURLString: String? = nil
+    var blocks: [Block] = []
+    var extractedAt: Date = Date()
+
+    struct Block: Codable, Equatable {
+        /// "paragraph", "heading" or "image".
+        var kind: String
+        var text: String? = nil
+        var imageURLString: String? = nil
+        /// Image bytes held in memory as base64
+        /// between extraction, saving and display:
+        /// the saved page archive's copy when it has
+        /// one, otherwise fetched from
+        /// `imageURLString`. On disk the bytes live
+        /// in the `imageFileName` file, never in this
+        /// record. Nil
+        /// when neither route produced the image; the
+        /// URL is kept so the image can still load
+        /// while online.
+        var imageDataBase64: String? = nil
+        var imageMIMEType: String? = nil
+        var altText: String? = nil
+        /// File name of the kept image inside the
+        /// page's text-data folder (`img1`, `img2`,
+        /// ...), numbered per page in first-appearance
+        /// order. The same link destination always
+        /// gets the same name within the page, so one
+        /// image is one file however often it appears.
+        /// The extracted text carries this name; the
+        /// conversion table beside it maps the number
+        /// back to `imageURLString`.
+        var imageFileName: String? = nil
+
+        private enum CodingKeys: String, CodingKey {
+            case kind, text, imageURLString
+            case imageDataBase64, imageMIMEType
+            case altText, imageFileName
+        }
+
+        init(
+            kind: String, text: String? = nil,
+            imageURLString: String? = nil,
+            imageDataBase64: String? = nil,
+            imageMIMEType: String? = nil,
+            altText: String? = nil,
+            imageFileName: String? = nil
+        ) {
+            self.kind = kind
+            self.text = text
+            self.imageURLString = imageURLString
+            self.imageDataBase64 = imageDataBase64
+            self.imageMIMEType = imageMIMEType
+            self.altText = altText
+            self.imageFileName = imageFileName
+        }
+
+        init(from decoder: Decoder) throws {
+            let container = try decoder.container(
+                keyedBy: CodingKeys.self)
+            kind = try container.decode(
+                String.self, forKey: .kind)
+            text = try container.decodeIfPresent(
+                String.self, forKey: .text)
+            imageURLString = try container
+                .decodeIfPresent(
+                    String.self, forKey: .imageURLString)
+            // Older records (and older backups) embed
+            // the image bytes here; they still decode,
+            // and the next save writes them out as
+            // img files instead.
+            imageDataBase64 = try container
+                .decodeIfPresent(
+                    String.self, forKey: .imageDataBase64)
+            imageMIMEType = try container
+                .decodeIfPresent(
+                    String.self, forKey: .imageMIMEType)
+            altText = try container.decodeIfPresent(
+                String.self, forKey: .altText)
+            imageFileName = try container
+                .decodeIfPresent(
+                    String.self, forKey: .imageFileName)
+        }
+
+        func encode(to encoder: Encoder) throws {
+            var container = encoder.container(
+                keyedBy: CodingKeys.self)
+            try container.encode(kind, forKey: .kind)
+            try container.encodeIfPresent(
+                text, forKey: .text)
+            try container.encodeIfPresent(
+                imageURLString, forKey: .imageURLString)
+            // Image bytes are never embedded in the
+            // stored record: they live in the img file
+            // `imageFileName` names, in the same
+            // text-data folder. `imageDataBase64` is
+            // only the in-memory form between
+            // extraction, saving and display.
+            try container.encodeIfPresent(
+                imageMIMEType, forKey: .imageMIMEType)
+            try container.encodeIfPresent(
+                altText, forKey: .altText)
+            try container.encodeIfPresent(
+                imageFileName, forKey: .imageFileName)
+        }
+    }
+
+    /// Numbers the kept images of this page
+    /// `img1`, `img2`, ... in first-appearance
+    /// order. The same link destination (or, for an
+    /// inline data image, the same bytes) always
+    /// gets the same name, so the page holds one
+    /// file per image. Page unit only: nothing is
+    /// shared across pages or sites.
+    mutating func assignImageFileNames() {
+        var nameByKey: [String: String] = [:]
+        for index in blocks.indices
+        where blocks[index].kind == "image"
+            && !(blocks[index].imageDataBase64 ?? "")
+                .isEmpty {
+            let key = blocks[index].imageURLString
+                ?? blocks[index].imageDataBase64.map {
+                    "data:" + $0
+                }
+            guard let key else { continue }
+            if let existing = nameByKey[key] {
+                blocks[index].imageFileName = existing
+            } else {
+                let name = "img\(nameByKey.count + 1)"
+                nameByKey[key] = name
+                blocks[index].imageFileName = name
+            }
+        }
+    }
+
+    /// The page's conversion table, kept as a file
+    /// in the text-data folder: one `number,URL`
+    /// line per kept image, the number matching
+    /// `img<number>`.
+    var imageConversionTableText: String {
+        var seen: Set<String> = []
+        var lines: [String] = []
+        for block in blocks where block.kind == "image" {
+            guard let fileName = block.imageFileName,
+                  let urlString = block.imageURLString,
+                  seen.insert(fileName).inserted
+            else { continue }
+            let number = fileName.dropFirst(3)
+            lines.append("\(number),\(urlString)")
+        }
+        return lines.joined(separator: "\n")
+            + (lines.isEmpty ? "" : "\n")
+    }
+
+    var previousURL: URL? {
+        previousURLString.flatMap { URL(string: $0) }
+    }
+    var nextURL: URL? {
+        nextURLString.flatMap { URL(string: $0) }
+    }
+    var hasImages: Bool {
+        blocks.contains { $0.kind == "image" }
+    }
+    /// A kept image whose bytes were not obtained:
+    /// only its URL is held, so it needs the network
+    /// to show. Page data must not be discarded while
+    /// this is true, or the image would be lost with
+    /// it.
+    var hasKeptImageWithoutData: Bool {
+        blocks.contains {
+            $0.kind == "image"
+                && $0.imageURLString != nil
+                && $0.imageFileName == nil
+                && ($0.imageDataBase64 ?? "").isEmpty
+        }
+    }
+
+    /// Tag-free body text alone, without the chapter
+    /// title.
+    var bodyPlainText: String {
+        blocks.compactMap { block -> String? in
+            switch block.kind {
+            case "paragraph", "heading":
+                let text = block.text ?? ""
+                return text.isEmpty ? nil : text
+            default:
+                return nil
+            }
+        }.joined(separator: "\n\n")
+    }
+
+    /// Tag-free text for copying and sharing: the
+    /// chapter title once, then the body.
+    var plainText: String {
+        let body = bodyPlainText
+        guard let title, !title.isEmpty else {
+            return body
+        }
+        return body.isEmpty
+            ? title : title + "\n\n" + body
+    }
+
+    /// Simple display HTML assembled from the record.
+    /// Font size and background colour are applied by
+    /// the existing novel style script after loading,
+    /// exactly as for a saved page.
+    func displayHTML(showImages: Bool) -> String {
+        var body = ""
+        if let title, !title.isEmpty {
+            body += "<h1>"
+                + Self.escaped(title)
+                .replacingOccurrences(
+                    of: "\n", with: "<br>")
+                + "</h1>\n"
+        }
+        for block in blocks {
+            switch block.kind {
+            case "heading":
+                // A heading inside the body (an author
+                // comment heading and the like), below
+                // the chapter title's h1.
+                body += "<h2>"
+                    + Self.escaped(block.text ?? "")
+                    .replacingOccurrences(
+                        of: "\n", with: "<br>")
+                    + "</h2>\n"
+            case "paragraph":
+                body += "<p>"
+                    + Self.escaped(block.text ?? "")
+                    .replacingOccurrences(
+                        of: "\n", with: "<br>")
+                    + "</p>\n"
+            case "image":
+                guard showImages else { continue }
+                let source: String?
+                if let data = block.imageDataBase64,
+                   !data.isEmpty {
+                    source = "data:"
+                        + (block.imageMIMEType
+                            ?? "image/jpeg")
+                        + ";base64," + data
+                } else {
+                    source = block.imageURLString
+                }
+                guard let source, !source.isEmpty
+                else { continue }
+                body += "<p class=\"novel-image\"><img src=\""
+                    + Self.escapedAttribute(source)
+                    + "\" alt=\""
+                    + Self.escapedAttribute(
+                        block.altText ?? "")
+                    + "\"></p>\n"
+            default:
+                continue
+            }
+        }
+        return """
+        <!DOCTYPE html>
+        <html lang="ja"><head><meta charset="utf-8">
+        <meta name="viewport" content="width=device-width, initial-scale=1">
+        <style>
+        body { font-family: -apple-system, sans-serif; line-height: 1.8; margin: 0; padding: 16px; word-wrap: break-word; }
+        h1 { font-size: 1.25em; line-height: 1.5; }
+        h2 { font-size: 1.1em; line-height: 1.5; }
+        p { margin: 0 0 1em 0; }
+        .novel-image { text-align: center; }
+        .novel-image img { max-width: 100%; height: auto; }
+        </style></head><body>
+        \(body)</body></html>
+        """
+    }
+
+    private static func escaped(_ text: String) -> String {
+        text.replacingOccurrences(of: "&", with: "&amp;")
+            .replacingOccurrences(of: "<", with: "&lt;")
+            .replacingOccurrences(of: ">", with: "&gt;")
+    }
+
+    private static func escapedAttribute(
+        _ text: String
+    ) -> String {
+        escaped(text).replacingOccurrences(
+            of: "\"", with: "&quot;")
+    }
+}
+
+/// Extracts the chapter title and the body text
+/// between a domain's body start and end markers
+/// from a page's HTML. The judgement is generic:
+/// markers are the registered wordings compared
+/// against each element's text, id and class,
+/// exactly like the previous/next wordings; no site
+/// is named here. The chapter title is taken from
+/// its own marker element and kept out of the body
+/// blocks; a page without one extracts its body
+/// alone. Returns nil when either body marker is
+/// unregistered or unmatched, or when the range
+/// holds no text: the caller then keeps the saved
+/// page as it is.
+enum NovelTextExtractor {
+    /// `imageResources` maps a resolved image URL to
+    /// the bytes and MIME type the saved page archive
+    /// carried for it. An image the saved data holds
+    /// is used as it is and never fetched again;
+    /// `NovelBodyExtractionService` fetches only the
+    /// kept images the archive did not hold.
+    @MainActor
+    static func extract(
+        html: String, pageURL: URL,
+        settings: NovelDomainSettings,
+        item: LinkItem?,
+        imageResources: [String: (data: Data, mimeType: String?)] = [:],
+        store: NovelStore
+    ) -> NovelExtractedPage? {
+        let startWordings = settings.effectiveBodyStartWording
+        let endWordings = settings.effectiveBodyEndWording
+        guard !startWordings.isEmpty,
+              !endWordings.isEmpty else { return nil }
+        let document = HTMLDocument.parse(html)
+        guard let start = document.markerElement(
+                wordings: startWordings, isEnd: false),
+              let end = document.markerElement(
+                wordings: endWordings, isEnd: true),
+              start.order <= end.order
+        else { return nil }
+        // The chapter title, from its own marker. No
+        // marker, no match or an empty element leaves
+        // the title unset; the document title is not
+        // used, since it can carry the work title and
+        // the site name as well.
+        let chapterElement = settings
+            .effectiveChapterTitleWording.isEmpty
+            ? nil
+            : document.markerElement(
+                wordings: settings
+                    .effectiveChapterTitleWording,
+                isEnd: false)
+        let chapterTitle = chapterElement.flatMap {
+            element -> String? in
+            let text = element.textContent(
+                keepFurigana: settings.keepsFurigana)
+                .split(whereSeparator: {
+                    $0.isWhitespace
+                })
+                .joined(separator: " ")
+            return text.isEmpty ? nil : text
+        }
+        let blocks = document.blocks(
+            from: start, to: end,
+            excluding: chapterElement,
+            keepFurigana: settings.keepsFurigana,
+            keepImages: settings.keepsBodyImages,
+            pageURL: pageURL,
+            imageResources: imageResources)
+        guard blocks.contains(where: {
+            ($0.kind == "paragraph" || $0.kind == "heading")
+                && !($0.text ?? "").isEmpty
+        }) else { return nil }
+        let links = NovelLinkDetector.judgeHTML(
+            html: html, currentURL: pageURL, item: item,
+            store: store)
+        return NovelExtractedPage(
+            pageURLString: pageURL.absoluteString,
+            title: chapterTitle,
+            previousURLString: links.previous?.absoluteString,
+            nextURLString: links.next?.absoluteString,
+            blocks: blocks)
+    }
+}
+
+// MARK: - Small HTML tree
+
+/// A tolerant HTML tree for extraction only: tags,
+/// attributes and text, with script/style/head
+/// content dropped. It never renders anything.
+private final class HTMLNode {
+    enum Child {
+        case element(HTMLNode)
+        case text(String)
+    }
+
+    var tag: String
+    var attributes: [String: String] = [:]
+    var children: [Child] = []
+    weak var parent: HTMLNode?
+    /// Document order of the opening tag.
+    var order = 0
+    var depth = 0
+
+    init(tag: String) { self.tag = tag }
+
+    var elementChildren: [HTMLNode] {
+        children.compactMap {
+            if case .element(let node) = $0 { return node }
+            return nil
+        }
+    }
+
+    func textContent(keepFurigana: Bool) -> String {
+        var result = ""
+        for child in children {
+            switch child {
+            case .text(let text):
+                result += text
+            case .element(let node):
+                if node.tag == "script"
+                    || node.tag == "style" {
+                    continue
+                }
+                if node.tag == "rt" || node.tag == "rp" {
+                    if keepFurigana, node.tag == "rt" {
+                        result += "（"
+                            + node.textContent(
+                                keepFurigana: keepFurigana)
+                            + "）"
+                    }
+                    continue
+                }
+                if node.tag == "br" {
+                    result += "\n"
+                    continue
+                }
+                result += node.textContent(
+                    keepFurigana: keepFurigana)
+            }
+        }
+        return result
+    }
+}
+
+private struct HTMLDocument {
+    var root: HTMLNode
+    var elements: [HTMLNode]
+    var title: String?
+
+    private static let voidTags: Set<String> = [
+        "area", "base", "br", "col", "embed", "hr",
+        "img", "input", "link", "meta", "param",
+        "source", "track", "wbr",
+    ]
+    private static let blockTags: Set<String> = [
+        "address", "article", "aside", "blockquote",
+        "dd", "details", "div", "dl", "dt",
+        "figcaption", "figure", "footer", "h1", "h2",
+        "h3", "h4", "h5", "h6", "header", "hr", "li",
+        "main", "nav", "ol", "p", "pre", "section",
+        "table", "td", "th", "tr", "ul",
+    ]
+
+    static func parse(_ html: String) -> HTMLDocument {
+        let root = HTMLNode(tag: "#root")
+        var stack: [HTMLNode] = [root]
+        var elements: [HTMLNode] = []
+        var title: String?
+        var order = 0
+        var index = html.startIndex
+        func appendText(_ raw: String) {
+            let text = decodeEntities(raw)
+            guard !text.isEmpty else { return }
+            stack.last?.children.append(.text(text))
+        }
+        while index < html.endIndex {
+            guard let open = html[index...].firstIndex(of: "<")
+            else {
+                appendText(String(html[index...]))
+                break
+            }
+            if open > index {
+                appendText(String(html[index..<open]))
+            }
+            // Comments and declarations carry no body.
+            if html[open...].hasPrefix("<!--") {
+                if let close = html[open...]
+                    .range(of: "-->") {
+                    index = close.upperBound
+                } else {
+                    break
+                }
+                continue
+            }
+            guard let close = tagClose(in: html, from: open)
+            else {
+                appendText(String(html[open...]))
+                break
+            }
+            let inside = String(
+                html[html.index(after: open)..<close])
+            index = html.index(after: close)
+            let trimmed = inside.trimmingCharacters(
+                in: .whitespacesAndNewlines)
+            if trimmed.hasPrefix("!") || trimmed.hasPrefix("?")
+            {
+                continue
+            }
+            if trimmed.hasPrefix("/") {
+                let name = trimmed.dropFirst()
+                    .split(whereSeparator: {
+                        $0.isWhitespace
+                    }).first.map(String.init)?.lowercased()
+                    ?? ""
+                // Close the nearest matching open tag;
+                // anything above it closes with it.
+                if let position = stack.lastIndex(where: {
+                    $0.tag == name
+                }), position > 0 {
+                    stack.removeSubrange(position...)
+                }
+                continue
+            }
+            let selfClosing = trimmed.hasSuffix("/")
+            let tagText = selfClosing
+                ? String(trimmed.dropLast()) : trimmed
+            let name = tagText.split(whereSeparator: {
+                $0.isWhitespace
+            }).first.map(String.init)?.lowercased() ?? ""
+            guard !name.isEmpty else { continue }
+            // A new paragraph or list item closes an
+            // open one, as browsers do; without this a
+            // page of unclosed <p> nests forever.
+            if ["p", "li", "tr", "td", "th"].contains(name),
+               stack.last?.tag == name {
+                stack.removeLast()
+            }
+            let node = HTMLNode(tag: name)
+            node.attributes = parseAttributes(
+                String(tagText.dropFirst(name.count)))
+            node.parent = stack.last
+            node.depth = stack.count
+            order += 1
+            node.order = order
+            stack.last?.children.append(.element(node))
+            elements.append(node)
+            if name == "script" || name == "style"
+                || name == "title" {
+                // Raw content up to the closing tag.
+                let closer = "</" + name
+                if let range = html[index...].range(
+                    of: closer, options: .caseInsensitive) {
+                    if name == "title" {
+                        let raw = String(
+                            html[index..<range.lowerBound])
+                        let text = decodeEntities(raw)
+                            .trimmingCharacters(
+                                in: .whitespacesAndNewlines)
+                        if title == nil, !text.isEmpty {
+                            title = text
+                        }
+                    }
+                    if let gt = html[range.lowerBound...]
+                        .firstIndex(of: ">") {
+                        index = html.index(after: gt)
+                    } else {
+                        index = html.endIndex
+                    }
+                } else {
+                    index = html.endIndex
+                }
+                continue
+            }
+            if !selfClosing, !voidTags.contains(name) {
+                stack.append(node)
+            }
+        }
+        return HTMLDocument(
+            root: root, elements: elements, title: title)
+    }
+
+    /// The `>` closing a tag, ignoring `>` inside
+    /// quoted attribute values.
+    private static func tagClose(
+        in html: String, from open: String.Index
+    ) -> String.Index? {
+        var quote: Character?
+        var index = html.index(after: open)
+        while index < html.endIndex {
+            let character = html[index]
+            if let active = quote {
+                if character == active { quote = nil }
+            } else if character == "\"" || character == "'" {
+                quote = character
+            } else if character == ">" {
+                return index
+            }
+            index = html.index(after: index)
+        }
+        return nil
+    }
+
+    private static func parseAttributes(
+        _ text: String
+    ) -> [String: String] {
+        var attributes: [String: String] = [:]
+        var index = text.startIndex
+        while index < text.endIndex {
+            while index < text.endIndex,
+                  text[index].isWhitespace
+                    || text[index] == "/" {
+                index = text.index(after: index)
+            }
+            guard index < text.endIndex else { break }
+            var name = ""
+            while index < text.endIndex,
+                  !text[index].isWhitespace,
+                  text[index] != "=" {
+                name.append(text[index])
+                index = text.index(after: index)
+            }
+            while index < text.endIndex,
+                  text[index].isWhitespace {
+                index = text.index(after: index)
+            }
+            var value = ""
+            if index < text.endIndex, text[index] == "=" {
+                index = text.index(after: index)
+                while index < text.endIndex,
+                      text[index].isWhitespace {
+                    index = text.index(after: index)
+                }
+                if index < text.endIndex,
+                   text[index] == "\"" || text[index] == "'" {
+                    let quote = text[index]
+                    index = text.index(after: index)
+                    while index < text.endIndex,
+                          text[index] != quote {
+                        value.append(text[index])
+                        index = text.index(after: index)
+                    }
+                    if index < text.endIndex {
+                        index = text.index(after: index)
+                    }
+                } else {
+                    while index < text.endIndex,
+                          !text[index].isWhitespace {
+                        value.append(text[index])
+                        index = text.index(after: index)
+                    }
+                }
+            }
+            let key = name.lowercased()
+            if !key.isEmpty, attributes[key] == nil {
+                attributes[key] = decodeEntities(value)
+            }
+        }
+        return attributes
+    }
+
+    static func decodeEntities(_ text: String) -> String {
+        guard text.contains("&") else { return text }
+        var result = ""
+        var index = text.startIndex
+        while index < text.endIndex {
+            let character = text[index]
+            guard character == "&",
+                  let semi = text[index...]
+                    .prefix(12).firstIndex(of: ";")
+            else {
+                result.append(character)
+                index = text.index(after: index)
+                continue
+            }
+            let entity = String(
+                text[text.index(after: index)..<semi])
+            let decoded: String?
+            switch entity.lowercased() {
+            case "amp": decoded = "&"
+            case "lt": decoded = "<"
+            case "gt": decoded = ">"
+            case "quot": decoded = "\""
+            case "apos", "#39": decoded = "'"
+            case "nbsp": decoded = "\u{00A0}"
+            default:
+                if entity.hasPrefix("#x")
+                    || entity.hasPrefix("#X"),
+                   let value = UInt32(
+                    entity.dropFirst(2), radix: 16),
+                   let scalar = UnicodeScalar(value) {
+                    decoded = String(scalar)
+                } else if entity.hasPrefix("#"),
+                          let value = UInt32(
+                            entity.dropFirst()),
+                          let scalar = UnicodeScalar(value) {
+                    decoded = String(scalar)
+                } else {
+                    decoded = nil
+                }
+            }
+            if let decoded {
+                result += decoded
+                index = text.index(after: semi)
+            } else {
+                result.append(character)
+                index = text.index(after: index)
+            }
+        }
+        return result
+    }
+
+    /// The element a marker list names. Entries are
+    /// tried in list order; within one entry, an
+    /// id/class match wins over a text match. A start
+    /// marker takes the first matching element (the
+    /// shallowest for id/class, the deepest for text,
+    /// so an ancestor that merely contains the text
+    /// is not chosen); an end marker takes the last.
+    func markerElement(
+        wordings: [NovelWording], isEnd: Bool
+    ) -> HTMLNode? {
+        for wording in wordings where !wording.isEmpty {
+            var attributeMatches: [HTMLNode] = []
+            var textMatches: [HTMLNode] = []
+            for element in elements {
+                if element.tag == "script"
+                    || element.tag == "style"
+                    || element.tag == "head" {
+                    continue
+                }
+                let id = element.attributes["id"] ?? ""
+                let className =
+                    element.attributes["class"] ?? ""
+                if wording.matches(id)
+                    || wording.matches(className) {
+                    attributeMatches.append(element)
+                    continue
+                }
+                let text = NovelLinkDetector.trimmedWording(
+                    element.textContent(keepFurigana: true)
+                        .replacingOccurrences(
+                            of: "\n", with: " "))
+                if wording.matches(text) {
+                    textMatches.append(element)
+                }
+            }
+            if !attributeMatches.isEmpty {
+                if isEnd {
+                    return attributeMatches.max {
+                        $0.order < $1.order
+                    }
+                }
+                return attributeMatches.min {
+                    ($0.depth, $0.order)
+                        < ($1.depth, $1.order)
+                }
+            }
+            if !textMatches.isEmpty {
+                if isEnd {
+                    return textMatches.max {
+                        ($0.order, $0.depth)
+                            < ($1.order, $1.depth)
+                    }
+                }
+                return textMatches.min {
+                    (-$0.depth, $0.order)
+                        < (-$1.depth, $1.order)
+                }
+            }
+        }
+        return nil
+    }
+
+    /// The saved page's copy of an image whose URL
+    /// changed on the way (a redirect to another
+    /// host or path): the archive resource whose
+    /// URL shares a name part with the page's image
+    /// URL. The last path component matching (the
+    /// `saved_resource` of a browser-saved page is
+    /// the same name on both sides), or one shared
+    /// path component carrying a digit, is enough
+    /// when it names exactly one resource; anything
+    /// ambiguous is no match, and the image is then
+    /// fetched from its URL instead.
+    private static func archiveResource(
+        matching resolved: URL,
+        in imageResources: [String: (
+            data: Data, mimeType: String?)]
+    ) -> (data: Data, mimeType: String?)? {
+        func components(of urlString: String) -> [String] {
+            URL(string: urlString)?.pathComponents
+                .filter { $0 != "/" } ?? []
+        }
+        let wanted = components(
+            of: resolved.absoluteString)
+        guard let last = wanted.last, !last.isEmpty
+        else { return nil }
+        var byLastName: [(data: Data, mimeType: String?)] = []
+        var bySharedPart: [(data: Data, mimeType: String?)] = []
+        let sharedParts = Set(wanted.filter {
+            $0.count >= 5
+                && $0.contains(where: { $0.isNumber })
+        })
+        for (key, resource) in imageResources {
+            let parts = components(of: key)
+            if parts.last == last {
+                byLastName.append(resource)
+            } else if !sharedParts.isDisjoint(
+                with: Set(parts)) {
+                bySharedPart.append(resource)
+            }
+        }
+        if byLastName.count == 1 {
+            return byLastName.first
+        }
+        if byLastName.isEmpty, bySharedPart.count == 1 {
+            return bySharedPart.first
+        }
+        return nil
+    }
+
+    /// Paragraph / heading / image blocks between the
+    /// start element's opening and the end element's
+    /// closing, in document order. The excluded
+    /// element (the chapter title, when a hand-set
+    /// body range happens to contain it) contributes
+    /// nothing, unless it contains the range itself.
+    func blocks(
+        from start: HTMLNode, to end: HTMLNode,
+        excluding excluded: HTMLNode? = nil,
+        keepFurigana: Bool, keepImages: Bool,
+        pageURL: URL,
+        imageResources: [String: (data: Data, mimeType: String?)]
+    ) -> [NovelExtractedPage.Block] {
+        var blocks: [NovelExtractedPage.Block] = []
+        var current = ""
+        var currentIsHeading = false
+        var inRange = false
+        var finished = false
+
+        func flush() {
+            let lines = current
+                .split(separator: "\n",
+                       omittingEmptySubsequences: false)
+                .map {
+                    $0.trimmingCharacters(
+                        in: .whitespaces)
+                }
+            var kept: [String] = []
+            for line in lines {
+                if line.isEmpty {
+                    if let last = kept.last, !last.isEmpty {
+                        kept.append("")
+                    }
+                } else {
+                    kept.append(line)
+                }
+            }
+            while kept.last?.isEmpty == true {
+                kept.removeLast()
+            }
+            let text = kept.joined(separator: "\n")
+            if !text.isEmpty {
+                blocks.append(.init(
+                    kind: currentIsHeading
+                        ? "heading" : "paragraph",
+                    text: text))
+            }
+            current = ""
+            currentIsHeading = false
+        }
+
+        func imageBlock(
+            _ node: HTMLNode
+        ) -> NovelExtractedPage.Block? {
+            let rawSource = node.attributes["data-src"]
+                ?? node.attributes["src"]
+                ?? node.attributes["srcset"]?
+                    .split(separator: ",").first?
+                    .split(whereSeparator: {
+                        $0.isWhitespace
+                    }).first.map(String.init)
+            guard let rawSource,
+                  !rawSource.isEmpty
+            else { return nil }
+            let alt = node.attributes["alt"]
+            if rawSource.hasPrefix("data:") {
+                // data:<mime>;base64,<data>
+                let parts = rawSource.dropFirst(5)
+                    .split(separator: ",", maxSplits: 1)
+                guard parts.count == 2 else { return nil }
+                let header = String(parts[0])
+                let mime = header.split(separator: ";")
+                    .first.map(String.init)
+                return .init(
+                    kind: "image",
+                    imageDataBase64: String(parts[1]),
+                    imageMIMEType: mime,
+                    altText: alt)
+            }
+            guard let resolved = URL(
+                string: rawSource, relativeTo: pageURL)?
+                .absoluteURL,
+                resolved.scheme == "http"
+                    || resolved.scheme == "https"
+            else { return nil }
+            let resource = imageResources[
+                PageArchiveStore.normalizedURLKey(resolved)]
+                ?? Self.archiveResource(
+                    matching: resolved,
+                    in: imageResources)
+            return .init(
+                kind: "image",
+                imageURLString: resolved.absoluteString,
+                imageDataBase64: resource?.data
+                    .base64EncodedString(),
+                imageMIMEType: resource?.mimeType,
+                altText: alt)
+        }
+
+        func isAncestor(
+            _ ancestor: HTMLNode, of node: HTMLNode
+        ) -> Bool {
+            var current = node.parent
+            while let parent = current {
+                if parent === ancestor { return true }
+                current = parent.parent
+            }
+            return false
+        }
+        // Only a chapter element sitting inside the
+        // range is excluded; one wrapping the range
+        // (a marker that matched a container) must
+        // not take the body with it.
+        let excludedElement = excluded.flatMap {
+            element -> HTMLNode? in
+            guard element !== start, element !== end,
+                  !isAncestor(element, of: start),
+                  !isAncestor(element, of: end)
+            else { return nil }
+            return element
+        }
+
+        func walk(_ node: HTMLNode, inside: Bool) {
+            guard !finished else { return }
+            if node === excludedElement {
+                flush()
+                return
+            }
+            let here = inside || node === start
+            if here, node.tag == "script"
+                || node.tag == "style"
+                || node.tag == "head"
+                || node.tag == "noscript" {
+                if node === end { finished = true }
+                return
+            }
+            let isBlock = Self.blockTags.contains(node.tag)
+            let isHeading = node.tag.hasPrefix("h")
+                && node.tag.count == 2
+                && node.tag.last?.isNumber == true
+            if here, isBlock {
+                flush()
+                if isHeading { currentIsHeading = true }
+            }
+            if here, node.tag == "br" {
+                current += "\n"
+            }
+            if here, node.tag == "img", keepImages,
+               let block = imageBlock(node) {
+                flush()
+                blocks.append(block)
+            }
+            if here, node.tag == "rt" || node.tag == "rp" {
+                if keepFurigana, node.tag == "rt" {
+                    current += "（"
+                        + node.textContent(
+                            keepFurigana: keepFurigana)
+                        + "）"
+                }
+                if node === end { finished = true }
+                return
+            }
+            for child in node.children {
+                guard !finished else { break }
+                switch child {
+                case .text(let text):
+                    if here {
+                        current += text.replacingOccurrences(
+                            of: "\r\n", with: "\n")
+                    }
+                case .element(let element):
+                    walk(element, inside: here)
+                }
+            }
+            if here, isBlock {
+                flush()
+            }
+            if node === end {
+                flush()
+                finished = true
+            }
+        }
+        walk(root, inside: false)
+        flush()
+        return blocks
+    }
+}
+
+
+/// The one place a save decides whether body-text
+/// extraction applies, so every save entrance
+/// (opened page, auto update, prefetch, pending
+/// save, leaving the page) extracts the same way.
+/// Novel sites only: an unregistered domain, novel
+/// mode off, or the contents page extracts nothing
+/// and records no links.
+@MainActor
+enum NovelBodyExtractionService {
+    struct Prepared {
+        var record: NovelExtractedPage?
+        var linkRecord: PageArchiveStore.RecordedNovelLinks?
+        var discardPageData = false
+    }
+
+    /// Waits the domain's body-extraction wait after
+    /// the page finishes loading, before it is saved
+    /// and extracted, for sites that fill the body in
+    /// after load. The one place every save entrance
+    /// (opened page, auto update, prefetch, pending
+    /// save, leaving the page) waits, so they all
+    /// behave the same. 0 seconds, novel mode off, an
+    /// unregistered domain and the contents page wait
+    /// not at all. The sample re-extraction works on
+    /// the held saved page and never waits. Callers
+    /// re-check the shown page and their generation /
+    /// accept condition after the wait, so a page the
+    /// user left meanwhile is not saved over the new
+    /// one.
+    static func waitBeforeSave(
+        itemID: UUID, pageURL: URL
+    ) async {
+        let store = NovelStore.shared
+        guard store.settings.enabled,
+              store.registeredDomain(
+                forHost: pageURL.host) != nil
+        else { return }
+        if let contentsURL = store.registration(
+                for: itemID)?.contentsURL,
+           PageArchiveStore.normalizedURLKey(contentsURL)
+            == PageArchiveStore.normalizedURLKey(pageURL) {
+            return
+        }
+        let seconds = store.domainSettings(
+            forHost: pageURL.host)
+            .effectiveBodyExtractionWaitSeconds
+        guard seconds > 0 else { return }
+        try? await Task.sleep(for: .seconds(seconds))
+    }
+
+    static func prepare(
+        itemID: UUID, registeredURL: URL?,
+        pageURL: URL, archiveData: Data,
+        fetchMissingImages: Bool = true
+    ) async -> Prepared {
+        let store = NovelStore.shared
+        guard store.settings.enabled,
+              store.registeredDomain(
+                forHost: pageURL.host) != nil
+        else { return Prepared() }
+        let item = store.registration(for: itemID)
+        if let contentsURL = item?.contentsURL,
+           PageArchiveStore.normalizedURLKey(contentsURL)
+            == PageArchiveStore.normalizedURLKey(pageURL) {
+            return Prepared()
+        }
+        guard let html = PageArchiveStore
+            .mainResourceHTML(from: archiveData)
+        else { return Prepared() }
+        // A page the login judgement catches is not
+        // body text: it is neither extracted nor a
+        // reason to discard page data. Saving the
+        // page itself (opened by hand) is unchanged;
+        // only extraction and discarding stop here.
+        let loginAssessment = LoginPageDetector.assess(
+            url: pageURL, html: html)
+        if loginAssessment.isLikelyLoginPage {
+            LoginPageDetector.recordDiagnostic(
+                url: pageURL,
+                assessment: loginAssessment,
+                entrance: "本文抽出")
+            return Prepared()
+        }
+        let settings = store.domainSettings(
+            forHost: pageURL.host)
+        let links = NovelLinkDetector.judgeHTML(
+            html: html, currentURL: pageURL,
+            item: item, store: store)
+        var record: NovelExtractedPage?
+        if settings.canExtractBodyText {
+            record = NovelTextExtractor.extract(
+                html: html, pageURL: pageURL,
+                settings: settings, item: item,
+                imageResources: settings.keepsBodyImages
+                    ? PageArchiveStore
+                        .archiveImageResources(
+                            from: archiveData)
+                    : [:],
+                store: store)
+        }
+        if var extracted = record,
+           settings.keepsBodyImages {
+            if fetchMissingImages {
+                extracted = await fetchKeptImages(
+                    in: extracted, item: item,
+                    pageURL: pageURL, store: store)
+            }
+            extracted.assignImageFileNames()
+            record = extracted
+        }
+        let title = record?.title
+        let linkRecord: PageArchiveStore.RecordedNovelLinks? =
+            (title != nil || links.previous != nil
+                || links.next != nil)
+            ? PageArchiveStore.RecordedNovelLinks(
+                pageURL: pageURL, title: title,
+                previousURL: links.previous,
+                nextURL: links.next,
+                hasNovelText: record != nil)
+            : nil
+        return Prepared(
+            record: record,
+            linkRecord: linkRecord,
+            // Never discard the page data while a kept
+            // image's bytes are missing: the extraction
+            // succeeded, but the image would be lost
+            // with the page data.
+            discardPageData: record != nil
+                && settings.discardsPageDataAfterExtraction
+                && !(settings.keepsBodyImages
+                    && (record?.hasKeptImageWithoutData
+                        ?? false)))
+    }
+
+    /// Re-extraction sample for the site menu: runs
+    /// the current domain markers over the held saved
+    /// page and shows the result. Nothing is saved
+    /// or overwritten; a text-only page shows the
+    /// extraction it already holds.
+    struct Sample {
+        var record: NovelExtractedPage?
+        var message: String?
+    }
+
+    static func sample(
+        item: LinkItem, pageURL: URL
+    ) async -> Sample {
+        let store = NovelStore.shared
+        let settings = store.domainSettings(for: item)
+        guard settings.canExtractBodyText else {
+            return Sample(
+                record: nil,
+                message: "このドメインには本文テキストの"
+                    + "本文開始目印と本文終了目印が登録されていません。"
+                    + "小説ドメイン設定で登録してください。")
+        }
+        guard let saved = PageArchiveStore.load(
+            itemID: item.id, registeredURL: item.url,
+            expectedURL: pageURL) else {
+            if let held = PageArchiveStore.loadNovelText(
+                itemID: item.id, registeredURL: item.url,
+                pageURL: pageURL) {
+                return Sample(
+                    record: held,
+                    message: "ページデータは残っていないため、"
+                        + "保存済みの本文テキストを表示しています。")
+            }
+            return Sample(
+                record: nil,
+                message: "このページの保存ページがありません。"
+                    + "ページを開いて保存してから確認してください。")
+        }
+        guard let html = PageArchiveStore
+            .mainResourceHTML(from: saved.data) else {
+            return Sample(
+                record: nil,
+                message: "保存ページから本文を取り出せませんでした。")
+        }
+        let record = NovelTextExtractor.extract(
+            html: html, pageURL: pageURL,
+            settings: settings, item: item,
+            imageResources: settings.keepsBodyImages
+                ? PageArchiveStore.archiveImageResources(
+                    from: saved.data)
+                : [:],
+            store: store)
+        guard var record else {
+            return Sample(
+                record: nil,
+                message: "本文開始目印と本文終了目印に合う本文が"
+                    + "見つかりませんでした。"
+                    + "保存ページはそのまま表示されます。")
+        }
+        // Re-extraction works on the held saved page
+        // alone: images come from the saved data,
+        // never fetched again for a sample.
+        record.assignImageFileNames()
+        return Sample(record: record, message: nil)
+    }
+
+    /// Re-extracts one held page from its saved
+    /// data and replaces its text-data folder,
+    /// without fetching anything: images come from
+    /// the saved page archive. The saved data and
+    /// the metadata validators stay as they are.
+    /// Returns false when there is no saved data to
+    /// extract from (a text-only page), the page is
+    /// a login screen, or extraction finds no body.
+    @discardableResult
+    static func reextractSavedPage(
+        item: LinkItem, pageURL: URL
+    ) async -> Bool {
+        let store = NovelStore.shared
+        guard let saved = PageArchiveStore.load(
+            itemID: item.id, registeredURL: item.url,
+            expectedURL: pageURL)
+        else { return false }
+        let prepared = await prepare(
+            itemID: item.id, registeredURL: item.url,
+            pageURL: pageURL, archiveData: saved.data,
+            fetchMissingImages: false)
+        guard let record = prepared.record
+        else { return false }
+        return PageArchiveStore.replaceNovelText(
+            itemID: item.id, registeredURL: item.url,
+            pageURL: pageURL, record: record,
+            linkRecord: prepared.linkRecord)
+    }
+
+    /// Kept images the saved data did not already
+    /// hold: each is fetched from its URL (following
+    /// redirects, with the browser's cookies and the
+    /// page as Referer, through the one shared
+    /// `BrowserCookieSession`). An image already in
+    /// the saved page archive is used as it is and
+    /// never fetched again. Fetches are serial, one
+    /// image at a time: one image is one access,
+    /// like one page, and no wait is inserted
+    /// between images of the same site (the wait is
+    /// between sites, in the domain gate the page
+    /// itself came through). The page load's own
+    /// subresource fetches are the browser's and are
+    /// not touched here. A fetch that is not allowed
+    /// by the site's fetch condition, or that fails,
+    /// leaves the block URL-only. Extraction itself
+    /// never fails over an image, and there is no
+    /// count or size cap and no resizing: images are
+    /// kept at their original size.
+    private static func fetchKeptImages(
+        in record: NovelExtractedPage,
+        item: LinkItem?, pageURL: URL,
+        store: NovelStore
+    ) async -> NovelExtractedPage {
+        var urls: [String] = []
+        for block in record.blocks
+        where block.kind == "image"
+            && (block.imageDataBase64 ?? "").isEmpty {
+            if let urlString = block.imageURLString,
+               !urls.contains(urlString) {
+                urls.append(urlString)
+            }
+        }
+        guard !urls.isEmpty,
+              await imageFetchAllowed(
+                item: item, store: store)
+        else { return record }
+        var fetched: [String: (data: Data, mimeType: String)] = [:]
+        for urlString in urls {
+            if let result = await fetchImage(
+                urlString: urlString, pageURL: pageURL) {
+                fetched[urlString] = result
+            }
+        }
+        guard !fetched.isEmpty else { return record }
+        var updated = record
+        for index in updated.blocks.indices
+        where updated.blocks[index].kind == "image" {
+            guard let urlString =
+                    updated.blocks[index].imageURLString,
+                  let result = fetched[urlString]
+            else { continue }
+            updated.blocks[index].imageDataBase64 =
+                result.data.base64EncodedString()
+            updated.blocks[index].imageMIMEType =
+                result.mimeType
+        }
+        return updated
+    }
+
+    /// Whether fetching kept images now respects the
+    /// site's fetch condition (取得条件, the strictest
+    /// among same-URL registrations, as everywhere):
+    /// 常時 always may, Wi-Fi時のみ only on Wi-Fi, and
+    /// キャッシュ利用 / 手動 never fetch on their own,
+    /// so their images come from the saved page
+    /// archive or stay URL-only.
+    private static func imageFetchAllowed(
+        item: LinkItem?, store: NovelStore
+    ) async -> Bool {
+        let global = CheckTiming(
+            rawValue: AppSettings.string(.checkTiming))
+            ?? .always
+        let timing: CheckTiming
+        if let item {
+            timing = SameURLSiteGroup.effectiveTiming(
+                for: item,
+                in: store.sameURLRegistrations(for: item),
+                global: global)
+        } else {
+            timing = global
+        }
+        switch timing {
+        case .always:
+            return true
+        case .wifiOnly:
+            return await BackgroundSiteChecker
+                .currentIsWiFi()
+        case .cache, .manual:
+            return false
+        }
+    }
+
+    /// One image fetch. Redirects are followed by
+    /// URLSession, so the returned data is the image
+    /// itself even when the URL answers from another
+    /// host or path. Anything that is not a
+    /// successful image response is a failure and
+    /// leaves the block unchanged.
+    private static func fetchImage(
+        urlString: String, pageURL: URL
+    ) async -> (data: Data, mimeType: String)? {
+        guard let url = URL(string: urlString),
+              url.scheme == "http" || url.scheme == "https"
+        else { return nil }
+        var request = URLRequest(
+            url: url,
+            timeoutInterval: TimeInterval(
+                TimeoutSettingsStore
+                    .parameters(for: .screen)
+                    .updateCheckSeconds))
+        request.setValue(
+            pageURL.absoluteString,
+            forHTTPHeaderField: "Referer")
+        request.setValue(
+            "image/*", forHTTPHeaderField: "Accept")
+        guard let (data, response) = try? await
+                BrowserCookieSession.data(for: request),
+              !data.isEmpty,
+              let http = response as? HTTPURLResponse,
+              (200..<300).contains(http.statusCode),
+              UIImage(data: data) != nil
+        else { return nil }
+        let mimeType = response.mimeType?
+            .lowercased()
+        return (data, mimeType?.hasPrefix("image/") == true
+            ? mimeType! : sniffedImageMIMEType(data))
+    }
+
+    /// MIME type from the leading bytes, for servers
+    /// that answer an image as octet-stream.
+    private static func sniffedImageMIMEType(
+        _ data: Data
+    ) -> String {
+        let head = [UInt8](data.prefix(12))
+        if head.starts(with: [0x89, 0x50, 0x4E, 0x47]) {
+            return "image/png"
+        }
+        if head.starts(with: [0x47, 0x49, 0x46]) {
+            return "image/gif"
+        }
+        if head.count >= 12,
+           head[0..<4] == [0x52, 0x49, 0x46, 0x46],
+           head[8..<12] == [0x57, 0x45, 0x42, 0x50] {
+            return "image/webp"
+        }
+        return "image/jpeg"
+    }
+}
+
+/// Site-menu sample sheet: the re-extraction result
+/// for the page being read, as plain text.
+struct NovelTextSampleView: View {
+    let item: LinkItem
+    let pageURL: URL
+    @Environment(\.dismiss) private var dismiss
+    @State private var sample:
+        NovelBodyExtractionService.Sample?
+    @State private var copied = false
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 12) {
+                    if let message = sample?.message {
+                        Text(message)
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                    }
+                    if let record = sample?.record {
+                        if let title = record.title {
+                            Text(title)
+                                .font(.headline)
+                        }
+                        // The chapter title is shown
+                        // above on its own, so the body
+                        // alone goes here; copying uses
+                        // plainText, title once plus body.
+                        Text(record.bodyPlainText)
+                            .font(.body)
+                            .textSelection(.enabled)
+                        if record.previousURLString != nil
+                            || record.nextURLString != nil {
+                            Divider()
+                            if let previous =
+                                record.previousURLString {
+                                Text("前へ: \(previous)")
+                                    .font(.footnote)
+                                    .foregroundStyle(.secondary)
+                            }
+                            if let next =
+                                record.nextURLString {
+                                Text("次へ: \(next)")
+                                    .font(.footnote)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding()
+            }
+            .navigationTitle("本文テキストのサンプル")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("閉じる") { dismiss() }
+                }
+                if let record = sample?.record {
+                    ToolbarItem(placement: .primaryAction) {
+                        Button(copied ? "コピー済み" : "コピー") {
+                            UIPasteboard.general.string =
+                                record.plainText
+                            copied = true
+                        }
+                    }
+                }
+            }
+            .task {
+                if sample == nil {
+                    sample = await NovelBodyExtractionService
+                        .sample(item: item, pageURL: pageURL)
+                }
+            }
+        }
+    }
+}

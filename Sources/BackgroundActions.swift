@@ -355,6 +355,34 @@ enum BackgroundSiteChecker {
     /// foreground state (opened / read progress) is never clobbered.
     private static func performCheck(item: LinkItem, url: URL) async -> Bool? {
         let isNovel = await MainActor.run { NovelStore.shared.isNovel(item) }
+        // Saved pages are not checked again, the same
+        // rule as the screen check: the last-page rule
+        // wins over the site setting
+        // ページが保存してある場合は再取得しない, so
+        // the last page is checked setting on or off,
+        // while a novel's registered page before the
+        // last saved page is skipped only while the
+        // setting is on and the last page is confirmed
+        // by the next-episode check. A site that is
+        // not a novel holds one page — its last page —
+        // and is checked as before. The broken-link
+        // mark is kept as it was when nothing was
+        // asked of the site.
+        let skipsSavedCheck = await MainActor.run {
+            NovelStore.shared.skipsAutomaticSavedCheck(
+                for: item, targetURL: url)
+        }
+        if skipsSavedCheck {
+            applyResult(
+                itemID: item.id, checkedAt: Date(),
+                broken: item.isLinkBroken ?? false)
+            clearFailure(item.id)
+            if isNovel {
+                await NovelStore.shared.checkNextEpisode(
+                    item, mode: .batch)
+            }
+            return true
+        }
         var gateToken: String?
         if isNovel, let host = url.host {
             let settings = await MainActor.run {
@@ -2826,8 +2854,47 @@ enum CombinedBackupBuilder {
                         entry.canonical.savedAt),
                     etag: entry.canonical.etag,
                     lastModified: entry.canonical.lastModified,
-                    byteCount: entry.canonical.byteCount),
-                fileURL: entry.canonical.archiveURL)
+                    byteCount: entry.canonical.byteCount,
+                    hasArchive: entry.canonical.hasArchive,
+                    novelTextPath: entry.canonical.novelTextURL
+                        == nil ? nil
+                        : (entry.archivePath as NSString)
+                            .deletingPathExtension
+                            + ".noveltext",
+                    novelTextByteCount:
+                        entry.canonical.novelTextURL == nil
+                        ? nil
+                        : entry.canonical.novelTextByteCount,
+                    novelImages:
+                        entry.canonical.novelTextURL == nil
+                        ? nil
+                        : entry.canonical.novelImages.map {
+                            image in
+                            SavedPageBackupManifest
+                                .NovelImage(
+                                    fileName: image.fileName,
+                                    path: (entry.archivePath
+                                        as NSString)
+                                        .deletingPathExtension
+                                        + "/" + image.fileName,
+                                    byteCount:
+                                        image.byteCount)
+                        },
+                    novelTitle: entry.canonical.novelTitle,
+                    novelPreviousURLString:
+                        entry.canonical.novelPreviousURL,
+                    novelNextURLString:
+                        entry.canonical.novelNextURL,
+                    sourceURLString: entry.canonical
+                        .sourceURL?.absoluteString),
+                fileURL: entry.canonical.hasArchive
+                    ? entry.canonical.archiveURL : nil,
+                novelFileURL: entry.canonical.novelTextURL,
+                novelImageFileURLs: Dictionary(
+                    uniqueKeysWithValues:
+                        entry.canonical.novelImages.map {
+                            ($0.fileName, $0.url)
+                        }))
         }
     }
 

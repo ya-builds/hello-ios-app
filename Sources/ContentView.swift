@@ -64,6 +64,17 @@ struct LinkItem: Identifiable, Codable, Equatable {
     /// Nil means the first episode / unknown, counted
     /// from the base page. Nil in older data.
     var baseEpisode: Int? = nil
+    /// Whether extracted novel body text shows its
+    /// kept images for this registration. Nil (older
+    /// data, older backups) means show them.
+    var novelShowImages: Bool? = nil
+    /// ページが保存してある場合は再取得しない, for
+    /// every site, novel or not. Nil (older data,
+    /// older backups, a site never toggled) means on,
+    /// the initial value, like `novelShowImages`;
+    /// nothing writes the default back into existing
+    /// sites. Only an explicit off is stored as false.
+    var skipRefetchIfSaved: Bool? = nil
 
     enum CodingKeys: String, CodingKey {
         case id, title, urlString, isPinned, lastOpenedAt, category,
@@ -72,10 +83,11 @@ struct LinkItem: Identifiable, Codable, Equatable {
              isOptional, isUpdateExcluded, startHour, startMinute,
              estimateMinutes, startedAt, lastActualSeconds,
              savedPageDeleteMode, deletionPendingAt, doneLogicalDay,
-             contentsURLStrings, contentsURLString, baseEpisode
+             contentsURLStrings, contentsURLString, baseEpisode,
+             novelShowImages, skipRefetchIfSaved
     }
 
-    init(id: UUID = UUID(), title: String, urlString: String, isPinned: Bool = false, lastOpenedAt: Date? = nil, category: String? = "勉強", tags: [String]? = nil, checkTiming: String? = nil, lastCheckedAt: Date? = nil, pageZoom: Double? = nil, memo: String? = nil, isLinkBroken: Bool? = nil, createdAt: Date? = nil, isArchived: Bool? = nil, doneAt: Date? = nil, skippedAt: Date? = nil, isOptional: Bool? = nil, isUpdateExcluded: Bool? = nil, startHour: Int? = nil, startMinute: Int? = nil, estimateMinutes: Int? = nil, startedAt: Date? = nil, lastActualSeconds: Int? = nil, savedPageDeleteMode: String? = nil, deletionPendingAt: Date? = nil, doneLogicalDay: Date? = nil, contentsURLString: String? = nil, baseEpisode: Int? = nil, contentsURLStrings: [String]? = nil) {
+    init(id: UUID = UUID(), title: String, urlString: String, isPinned: Bool = false, lastOpenedAt: Date? = nil, category: String? = "勉強", tags: [String]? = nil, checkTiming: String? = nil, lastCheckedAt: Date? = nil, pageZoom: Double? = nil, memo: String? = nil, isLinkBroken: Bool? = nil, createdAt: Date? = nil, isArchived: Bool? = nil, doneAt: Date? = nil, skippedAt: Date? = nil, isOptional: Bool? = nil, isUpdateExcluded: Bool? = nil, startHour: Int? = nil, startMinute: Int? = nil, estimateMinutes: Int? = nil, startedAt: Date? = nil, lastActualSeconds: Int? = nil, savedPageDeleteMode: String? = nil, deletionPendingAt: Date? = nil, doneLogicalDay: Date? = nil, contentsURLString: String? = nil, baseEpisode: Int? = nil, contentsURLStrings: [String]? = nil, novelShowImages: Bool? = nil, skipRefetchIfSaved: Bool? = nil) {
         self.id = id
         self.title = title
         self.urlString = urlString
@@ -105,6 +117,8 @@ struct LinkItem: Identifiable, Codable, Equatable {
         self.contentsURLStrings = contentsURLStrings
         self.contentsURLString = contentsURLString
         self.baseEpisode = baseEpisode
+        self.novelShowImages = novelShowImages
+        self.skipRefetchIfSaved = skipRefetchIfSaved
         // Keep the list and the single-URL form in step
         // whichever one the caller supplied.
         setContentsURLStrings(registeredContentsURLStrings)
@@ -129,6 +143,14 @@ struct LinkItem: Identifiable, Codable, Equatable {
             ? savedPageDeleteMode! : "never"
     }
     var isUpdateExcludedSite: Bool { isUpdateExcluded == true }
+    /// Extracted novel text shows images unless this
+    /// registration turned them off.
+    var showsNovelImages: Bool { novelShowImages ?? true }
+    /// ページが保存してある場合は再取得しない:
+    /// on unless this site turned it off.
+    var skipsRefetchIfSaved: Bool {
+        skipRefetchIfSaved ?? true
+    }
     var hasStartTime: Bool { startHour != nil && startMinute != nil }
     var startTimeText: String? {
         guard let startHour, let startMinute else { return nil }
@@ -280,6 +302,14 @@ extension LinkItem {
         baseEpisode = container.tolerantOptional(
             Int.self, forKey: .baseEpisode,
             label: "基準ページが何話目か", recordMissing: false)
+        novelShowImages = container.tolerantOptional(
+            Bool.self, forKey: .novelShowImages,
+            label: "小説本文テキストの画像表示",
+            recordMissing: false)
+        skipRefetchIfSaved = container.tolerantOptional(
+            Bool.self, forKey: .skipRefetchIfSaved,
+            label: "ページが保存してある場合は再取得しない",
+            recordMissing: false)
         // An old backup carries only the single URL: it
         // becomes a one-page list. A new backup's list
         // wins and the single form follows its head.
@@ -377,27 +407,16 @@ enum CheckValidatorStore {
         return .fresh
     }
 
+    /// The conditional request itself is the shared
+    /// one (`NovelUnchangedCheck.conditionalResponse`):
+    /// HEAD first, GET when HEAD is refused. Only the
+    /// stored-validator bookkeeping above and below is
+    /// this store's own.
     private static func conditionalCheck(url: URL, validator: Record?, includeETag: Bool, timeout: TimeInterval) async -> HTTPURLResponse? {
-        var response = await conditionalRequest(url: url, method: "HEAD", validator: validator, includeETag: includeETag, timeout: timeout)
-        if response?.statusCode == 405 || response?.statusCode == 501 {
-            // Some servers refuse HEAD; fall back to a conditional GET.
-            response = await conditionalRequest(url: url, method: "GET", validator: validator, includeETag: includeETag, timeout: timeout)
-        }
-        return response
-    }
-
-    private static func conditionalRequest(url: URL, method: String, validator: Record?, includeETag: Bool, timeout: TimeInterval) async -> HTTPURLResponse? {
-        var request = URLRequest(url: url, timeoutInterval: timeout)
-        request.httpMethod = method
-        request.cachePolicy = .reloadIgnoringLocalCacheData
-        if includeETag, let etag = validator?.etag {
-            request.setValue(etag, forHTTPHeaderField: "If-None-Match")
-        }
-        if let lastModified = validator?.lastModified {
-            request.setValue(lastModified, forHTTPHeaderField: "If-Modified-Since")
-        }
-        guard let (_, response) = try? await BrowserCookieSession.data(for: request) else { return nil }
-        return response as? HTTPURLResponse
+        await NovelUnchangedCheck.conditionalResponse(
+            url: url, etag: validator?.etag,
+            lastModified: validator?.lastModified,
+            includeETag: includeETag, timeout: timeout)
     }
 
     private static func update(itemID: UUID, url: URL, http: HTTPURLResponse, keepExistingIfNoHeaders: Bool) {
@@ -11906,7 +11925,8 @@ struct ContentView: View {
         // queue when none was recorded, 追加 adds only
         // what is missing, 読み込まない leaves it alone.
         var stagedSavedPages: [(
-            page: SavedPageBackupManifest.Page, url: URL)]?
+            page: SavedPageBackupManifest.Page,
+            staged: BackupArchiveFile.StagedSavedPage)]?
         var savedPagesStagingDirectory: URL?
         defer {
             if let savedPagesStagingDirectory {
@@ -11930,12 +11950,12 @@ struct ContentView: View {
                     "saved-pages-restore-\(UUID().uuidString)",
                     isDirectory: true)
             do {
-                let urls = try BackupArchiveFile
+                let staged = try BackupArchiveFile
                     .extractSavedPages(
                         zipURL: archiveURL, manifest: manifest,
                         to: staging)
                 stagedSavedPages = Array(
-                    zip(manifest.pages, urls))
+                    zip(manifest.pages, staged))
                 savedPagesStagingDirectory = staging
             } catch {
                 try? FileManager.default.removeItem(at: staging)
@@ -12863,12 +12883,28 @@ struct ContentView: View {
                 restoredPages.append(.init(
                     destinationID: destinationID,
                     pageURL: pageURL,
-                    stagedArchiveURL: staged.url,
+                    stagedArchiveURL: staged.staged.archiveURL,
+                    stagedNovelTextURL:
+                        staged.staged.novelTextURL,
+                    stagedNovelImages:
+                        staged.staged.novelImageURLs,
+                    novelTitle: page.novelTitle,
+                    novelPreviousURL:
+                        page.novelPreviousURLString,
+                    novelNextURL: page.novelNextURLString,
                     savedAt: page.savedAt,
                     firstSavedAt: page.firstSavedAt,
                     etag: page.etag,
                     lastModified: page.lastModified,
-                    byteCount: page.byteCount))
+                    byteCount: page.byteCount,
+                    extractedByteCount:
+                        (page.novelTextByteCount ?? 0)
+                        + (page.novelImages ?? []).reduce(
+                            Int64(0)) {
+                            $0 + $1.byteCount
+                        },
+                    sourceURL: page.sourceURLString
+                        .flatMap { URL(string: $0) }))
             }
             do {
                 if options.links == .replace {
@@ -12973,6 +13009,12 @@ struct ContentView: View {
         var results: [UUID: Bool] = [:]
         for item in store.items {
             guard !item.isUpdateExcludedSite, let url = item.url else { continue }
+            // Same saved-page rule as the update check:
+            // a saved page before the last is not asked
+            // again while the site setting is on; the
+            // last page is asked setting on or off.
+            guard !novelStore.skipsAutomaticSavedCheck(
+                for: item, targetURL: url) else { continue }
             var request = URLRequest(url: url, timeoutInterval: TimeInterval(TimeoutSettingsStore.parameters(for: .screen).updateCheckSeconds))
             request.httpMethod = "HEAD"
             do {
@@ -14405,6 +14447,7 @@ extension URL: @retroactive Identifiable { public var id: String { absoluteStrin
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("7.97", ["小説画面を見直しました。"]),
         ("7.96", [
             "小説画面の話数表示をすっきりさせました。ポモドーロの環境音は、実録音をダウンロードして使う形にしました。ダウンロードしていない環境音は選択できず、選択中の環境音が未ダウンロードのときは鳴らないだけで、ダウンロードすれば鳴るようになります。",
         ]),
@@ -14747,6 +14790,8 @@ enum SiteIndividualSettings {
     static let pinnedTitle = "上に固定"
     static let optionalTitle = "任意サイト"
     static let updateExcludedTitle = "もう更新対象にしない"
+    static let skipRefetchIfSavedTitle =
+        "ページが保存してある場合は再取得しない"
     static func optionalMenuTitle(isOptional: Bool) -> String {
         isOptional ? "任意を外す" : "任意サイトにする"
     }
@@ -16343,6 +16388,7 @@ final class LinkEditDraft: ObservableObject {
     @Published var errorMessage: String?
     @Published var novelCacheCleared = false
     @Published var savedPageDeleteMode: String
+    @Published var skipRefetchIfSaved: Bool
 
     init(item: LinkItem?, categories: [String]) {
         title = item?.title ?? ""
@@ -16365,6 +16411,7 @@ final class LinkEditDraft: ObservableObject {
         hasEstimate = item?.estimateMinutes != nil
         estimateText = String(item?.estimateMinutes ?? 10)
         savedPageDeleteMode = item?.savedPageDeleteScope ?? "never"
+        skipRefetchIfSaved = item?.skipsRefetchIfSaved ?? true
     }
 }
 
@@ -16475,6 +16522,13 @@ struct LinkEditView: View {
                 }
                 editTimingSection
                 Section("保存ページ") {
+                    Toggle(
+                        SiteIndividualSettings
+                            .skipRefetchIfSavedTitle,
+                        isOn: $draft.skipRefetchIfSaved)
+                    Text("オンでは、保存してあるページは更新確認で取り直しません。ただし最後のページだけは、次へを見つけるために確認します。まだ保存していないページの取得と、手動の再取得はします。オフでは、保存してあるかどうかに関係なく取得して変更がないか確認します。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                     Picker("保存ページの消し方", selection: $draft.savedPageDeleteMode) {
                         Text("全部消せる").tag("all")
                         Text("既読は消せる").tag("read")
@@ -16885,7 +16939,9 @@ struct LinkEditView: View {
                     contentsURLs.first?.absoluteString,
                 baseEpisode: Int(draft.baseEpisodeText.trimmingCharacters(in: .whitespacesAndNewlines)),
                 contentsURLStrings:
-                    contentsURLs.map(\.absoluteString)
+                    contentsURLs.map(\.absoluteString),
+                novelShowImages: original?.novelShowImages,
+                skipRefetchIfSaved: draft.skipRefetchIfSaved
         ))
         dismiss()
     }
@@ -18545,6 +18601,27 @@ final class BrowserSession: ObservableObject {
         checkingIDs.insert(item.id)
         let generation = (checkGenerations[item.id] ?? 0) + 1
         checkGenerations[item.id] = generation
+        // Saved pages are not checked again. One rule
+        // for every site: a site that is not a novel
+        // holds one page, which is its last page, and
+        // a novel's saved pages before the last are
+        // skipped while the last saved page is
+        // confirmed by the next-episode check instead
+        // of by reloading the registered page here.
+        // The last-page rule wins over the site
+        // setting ページが保存してある場合は再取得しない:
+        // the last page is checked setting on or off.
+        // Manual opening and manual re-fetch never
+        // come through here.
+        let targetURL = pages[item.id]?.webView.url ?? item.url
+        let skipsSavedCheck = NovelStore.shared
+            .skipsAutomaticSavedCheck(
+                for: item, targetURL: targetURL)
+        if skipsSavedCheck {
+            onChecked(item.id, Date(), .cache)
+            finishChecking(item.id)
+            return
+        }
         Task { @MainActor [weak self] in
             try? await Task.sleep(for: .seconds(
                 TimeoutSettingsStore.parameters(for: .screen)
@@ -18691,6 +18768,11 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
     /// True while a saved page is shown offline. The novel bar uses
     /// this to avoid starting a navigation that cannot be served.
     var isOfflineArchiveMode: Bool { offlineArchiveMode }
+    /// Extracted novel body text is being shown
+    /// instead of the page itself. The text view is
+    /// never saved as the page, and leaving it does
+    /// not re-save anything.
+    private(set) var showingNovelText = false
     /// The saved archive kept only so its main-resource HTML can be
     /// shown if the archive load itself fails without connectivity.
     private var archiveFallback: (data: Data, pageURL: URL)?
@@ -18798,9 +18880,14 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
             let offline = timing == .cache || (timing == .wifiOnly && !isWiFi)
             var savedPage = (offline && allowArchive)
                 ? groupSavedPage(expectedURL: loadURL) : nil
+            var savedNovelText = (offline && allowArchive
+                && savedPage == nil)
+                ? groupSavedNovelText(expectedURL: loadURL)
+                : nil
             var effectiveLoadURL = loadURL
             var unsavedResumeURL: URL?
             if offline, allowArchive, savedPage == nil,
+               savedNovelText == nil,
                let registeredURL = url,
                PageArchiveStore.normalizedPageKey(loadURL)
                    != PageArchiveStore.normalizedPageKey(
@@ -18818,10 +18905,16 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
                 unsavedResumeURL = loadURL
                 savedPage = groupSavedPage(
                     expectedURL: registeredURL)
+                if savedPage == nil {
+                    savedNovelText = groupSavedNovelText(
+                        expectedURL: registeredURL)
+                }
                 effectiveLoadURL = registeredURL
             }
             let archiveState: String
-            if savedPage != nil { archiveState = "読み込み開始" }
+            if savedPage != nil || savedNovelText != nil {
+                archiveState = "読み込み開始"
+            }
             else if offline && allowArchive { archiveState = "なし" }
             else if offline { archiveState = "対象外" }
             else { archiveState = "通常読み込み" }
@@ -18840,6 +18933,21 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
                 pendingNetworkCheck = false
                 installStorageBridge(for: saved.pageURL)
                 webView.load(saved.data, mimeType: "application/x-webarchive", characterEncodingName: "utf-8", baseURL: saved.pageURL)
+            } else if let novelText = savedNovelText {
+                // Text-only saved page: the extracted
+                // body is the page.
+                pageOrigin = .archive
+                loadedFromArchive = true
+                offlineArchiveMode = true
+                archivePageURL = novelText.pageURL
+                allowNextLocalArchiveNavigation = true
+                pendingNetworkCheck = false
+                showingNovelText = true
+                installStorageBridge(for: novelText.pageURL)
+                webView.loadHTMLString(
+                    novelText.record.displayHTML(
+                        showImages: item.showsNovelImages),
+                    baseURL: novelText.pageURL)
             } else {
                 installStorageBridge(for: effectiveLoadURL)
                 lastNetworkURL = effectiveLoadURL
@@ -19000,6 +19108,56 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
             expectedURL: expectedURL)
     }
 
+    private func groupSavedNovelText(
+        expectedURL: URL
+    ) -> (record: NovelExtractedPage, pageURL: URL)? {
+        PageArchiveStore.loadNovelText(
+            itemID: itemID, registeredURL: url,
+            pageURL: expectedURL).map {
+                ($0, expectedURL)
+            }
+    }
+
+    /// Shows extracted body text in place of the
+    /// page. Never saved back: the page data (or its
+    /// absence) stays exactly as held.
+    func showNovelText(
+        _ record: NovelExtractedPage, pageURL: URL,
+        showImages: Bool
+    ) {
+        showingNovelText = true
+        loadedFromArchive = true
+        archivePageURL = pageURL
+        allowNextLocalArchiveNavigation =
+            offlineArchiveMode
+        isLoading = true
+        loadFailed = false
+        webView.loadHTMLString(
+            record.displayHTML(showImages: showImages),
+            baseURL: pageURL)
+    }
+
+    /// Back from body text to the page itself.
+    /// Offline that is the saved page; a text-only
+    /// page has no page data to go back to and
+    /// returns false. Online the page loads again.
+    @discardableResult
+    func showPageDisplay(pageURL: URL) -> Bool {
+        if offlineArchiveMode {
+            guard groupSavedPage(expectedURL: pageURL)
+                != nil else { return false }
+            showingNovelText = false
+            return loadSavedPage(url: pageURL)
+        }
+        showingNovelText = false
+        loadedFromArchive = false
+        pageOrigin = .manual
+        var request = URLRequest(url: pageURL)
+        request.cachePolicy = .useProtocolCachePolicy
+        loadManualGated(request)
+        return true
+    }
+
     /// Queues an unsaved page the user tried to open
     /// offline and tells them it is not saved. External
     /// links are queued too; the entry keeps the fetch
@@ -19042,6 +19200,7 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
     private func performLeave() async {
         await captureStorage()
         guard allowArchive, pageOrigin == .manual,
+              !showingNovelText,
               !offlineArchiveMode, !loadedFromArchive,
               let pageURL = webView.url,
               pageURL.scheme == "http" || pageURL.scheme == "https",
@@ -19049,14 +19208,26 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
               PageArchiveStore.normalizedPageKey(finished)
                 == PageArchiveStore.normalizedPageKey(pageURL)
         else { return }
+        // The same body-extraction wait as every
+        // other save entrance, once before saving.
+        await NovelBodyExtractionService.waitBeforeSave(
+            itemID: itemID, pageURL: pageURL)
         for _ in 0..<2 {
             guard webView.url == pageURL else { return }
             guard let data = await createArchiveData(),
                   !data.isEmpty, webView.url == pageURL
             else { continue }
+            let extraction = await NovelBodyExtractionService
+                .prepare(
+                    itemID: itemID, registeredURL: url,
+                    pageURL: pageURL, archiveData: data)
             if PageArchiveStore.save(
                 itemID: itemID, registeredURL: url,
-                pageURL: pageURL, data: data, origin: .leave) {
+                pageURL: pageURL, data: data,
+                novelExtraction: extraction.record,
+                novelLinkRecord: extraction.linkRecord,
+                discardPageData: extraction.discardPageData,
+                origin: .leave) {
                 SavedPagePendingStore.remove(
                     siteID: itemID, url: pageURL)
                 return
@@ -19156,6 +19327,7 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
                 decisionHandler(.cancel)
                 return
             }
+            self.showingNovelText = false
             self.lastNetworkURL = targetURL
             self.savedPageFallbackAttempted = false
             // Re-seed for the destination origin so
@@ -19347,7 +19519,7 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
             PageDiagnostic.record("本文取り出し=不可")
             return false
         }
-        guard let html = Self.mainResourceHTML(from: saved.data) else {
+        guard let html = PageArchiveStore.mainResourceHTML(from: saved.data) else {
             PageDiagnostic.record("本文取り出し=失敗")
             return false
         }
@@ -19365,29 +19537,6 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
         return true
     }
 
-    private static func mainResourceHTML(from archiveData: Data) -> String? {
-        guard let plist = try? PropertyListSerialization.propertyList(from: archiveData, options: [], format: nil),
-              let archive = plist as? [String: Any],
-              let mainResource = archive["WebMainResource"] as? [String: Any],
-              let mimeType = mainResource["WebResourceMIMEType"] as? String,
-              mimeType.lowercased() == "text/html",
-              let htmlData = mainResource["WebResourceData"] as? Data else { return nil }
-        let encodingName = (mainResource["WebResourceTextEncodingName"] as? String)?.lowercased()
-        let encoding: String.Encoding
-        switch encodingName {
-        case "utf-16": encoding = .utf16
-        case "shift_jis", "shift-jis", "x-sjis", "windows-31j": encoding = .shiftJIS
-        case "euc-jp": encoding = .japaneseEUC
-        case "iso-2022-jp": encoding = .iso2022JP
-        case "iso-8859-1": encoding = .isoLatin1
-        case "windows-1252": encoding = .windowsCP1252
-        case "us-ascii": encoding = .ascii
-        default: encoding = .utf8
-        }
-        return String(data: htmlData, encoding: encoding)
-            ?? (encoding == .utf8 ? nil : String(data: htmlData, encoding: .utf8))
-    }
-
     /// Shows the saved archive for a specific page of this site,
     /// staying in offline archive mode.
     @discardableResult
@@ -19396,7 +19545,38 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
         guard let saved = PageArchiveStore.load(
             itemID: ownerID ?? itemID, registeredURL: self.url,
             expectedURL: url)
-        else { return false }
+        else {
+            // Text-only page: show the extracted body.
+            guard let record = PageArchiveStore.loadNovelText(
+                itemID: ownerID ?? itemID,
+                registeredURL: self.url, pageURL: url)
+            else { return false }
+            pageOrigin = .archive
+            loadedFromArchive = true
+            offlineArchiveMode = true
+            archiveFallback = nil
+            archivePageURL = url
+            archiveFallbackAttempted = false
+            allowNextLocalArchiveNavigation = true
+            pendingNetworkCheck = false
+            needsAccessPrompt = false
+            loadFailed = false
+            isLoading = true
+            showingNovelText = true
+            let showImages = NovelStore.shared
+                .registration(for: itemID)?.showsNovelImages
+                ?? true
+            captureCurrentStorage { [weak self] in
+                guard let self else { return }
+                self.installStorageBridge(for: url)
+                self.webView.loadHTMLString(
+                    record.displayHTML(
+                        showImages: showImages),
+                    baseURL: url)
+            }
+            return true
+        }
+        showingNovelText = false
         pageOrigin = .archive
         loadedFromArchive = true
         offlineArchiveMode = true
@@ -19424,10 +19604,49 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
     private func showSavedPageAfterNetworkFailure(errorCode: Int) -> Bool {
         guard allowsSavedPageFallback, allowArchive, !loadedFromArchive,
               !savedPageFallbackAttempted,
-              let targetURL = lastNetworkURL ?? webView.url ?? url,
-              let saved = groupSavedPage(expectedURL: targetURL) else {
+              let targetURL = lastNetworkURL ?? webView.url ?? url
+        else {
             return false
         }
+        guard let saved = groupSavedPage(
+            expectedURL: targetURL) else {
+            // Text-only saved page: the extracted
+            // body is what can be shown.
+            guard let novelText = groupSavedNovelText(
+                expectedURL: targetURL) else {
+                return false
+            }
+            savedPageFallbackAttempted = true
+            suppressNextArchiveSave = false
+            mainFrameStatusCode = nil
+            pageOrigin = .archive
+            loadedFromArchive = true
+            offlineArchiveMode = true
+            archiveFallback = nil
+            archivePageURL = novelText.pageURL
+            archiveFallbackAttempted = false
+            allowNextLocalArchiveNavigation = true
+            needsAccessPrompt = false
+            loadFailed = false
+            isLoading = true
+            showingNovelText = true
+            if pendingNetworkCheck {
+                pendingNetworkCheck = false
+                onCheckEnded(itemID)
+            }
+            showTransientMessage(
+                "通信できなかったため保存ページを表示しています")
+            let showImages = NovelStore.shared
+                .registration(for: itemID)?.showsNovelImages
+                ?? true
+            installStorageBridge(for: novelText.pageURL)
+            webView.loadHTMLString(
+                novelText.record.displayHTML(
+                    showImages: showImages),
+                baseURL: novelText.pageURL)
+            return true
+        }
+        showingNovelText = false
         savedPageFallbackAttempted = true
         suppressNextArchiveSave = false
         mainFrameStatusCode = nil
@@ -19472,6 +19691,7 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
         loadFailed = false
         loadedFromArchive = false
         offlineArchiveMode = false
+        showingNovelText = false
         archiveFallback = nil
         archivePageURL = nil
         archiveFallbackAttempted = false
@@ -19927,7 +20147,10 @@ struct BrowserView: View {
 
                     BrowserSiteMenuView(
                         item: currentItem,
+                        isNovel: isNovel,
+                        controller: novelController,
                         page: page,
+                        onUpdateItem: onUpdateItem,
                         globalPageZoom: globalPageZoom,
                         onZoomChanged: onZoomChanged,
                         onEdit: { editingItem = currentItem },
@@ -20076,11 +20299,20 @@ private struct BrowserSiteTitleView: View {
 /// be rebuilt by those updates.
 private struct BrowserSiteMenuView: View {
     let item: LinkItem
+    let isNovel: Bool
+    /// Held without observing, like the rest of this
+    /// menu: labels read the controller's current
+    /// state when the menu opens, and its publishes
+    /// never rebuild an open menu.
+    let controller: NovelBrowserController
     let page: WebPage
+    let onUpdateItem: (LinkItem) -> Void
     let globalPageZoom: Double
     let onZoomChanged: (UUID, Double?) -> Void
     let onEdit: () -> Void
     let onClose: () -> Void
+    @State private var showingNovelTextSample = false
+    @State private var showingHTMLDeleteConfirm = false
 
     var body: some View {
         if let url = item.url {
@@ -20105,6 +20337,140 @@ private struct BrowserSiteMenuView: View {
                 } label: {
                     Label("サイトの文字サイズ", systemImage: "textformat.size")
                 }
+                if isNovel {
+                    Divider()
+                    Button {
+                        controller.toggleTextDisplay()
+                    } label: {
+                        Label(
+                            controller.isTextDisplay
+                                ? "ページ表示にする"
+                                : "本文テキスト表示にする",
+                            systemImage: controller.isTextDisplay
+                                ? "doc.richtext" : "text.alignleft")
+                    }
+                    if NovelStore.shared.domainSettings(
+                        for: item).keepsBodyImages {
+                        Button {
+                            var updated = item
+                            updated.novelShowImages =
+                                !item.showsNovelImages
+                            onUpdateItem(updated)
+                        } label: {
+                            Label(
+                                "画像を表示する",
+                                systemImage: item.showsNovelImages
+                                    ? "checkmark" : "photo")
+                        }
+                    }
+                    if let record = controller.currentNovelText {
+                        Button {
+                            UIPasteboard.general.string =
+                                record.plainText
+                            page.showTransientMessage(
+                                "本文テキストをコピーしました")
+                        } label: {
+                            Label(
+                                "本文テキストをコピー",
+                                systemImage: "doc.on.doc")
+                        }
+                    }
+                    Button {
+                        showingNovelTextSample = true
+                    } label: {
+                        Label(
+                            "本文テキストのサンプル",
+                            systemImage: "text.magnifyingglass")
+                    }
+                    if let pageURL = controller.currentURL {
+                        let state = PageArchiveStore
+                            .savedPageState(
+                                itemID: item.id,
+                                registeredURL: item.url,
+                                pageURL: pageURL)
+                        if state.hasArchive {
+                            Button {
+                                Task { @MainActor in
+                                    let succeeded = await
+                                        NovelBodyExtractionService
+                                        .reextractSavedPage(
+                                            item: item,
+                                            pageURL: pageURL)
+                                    if succeeded {
+                                        controller
+                                            .showHeldTextAfterMenuAction()
+                                        page.showTransientMessage(
+                                            "保存データから本文テキストを抽出しました")
+                                    } else {
+                                        page.showTransientMessage(
+                                            "本文テキストを抽出できませんでした")
+                                    }
+                                }
+                            } label: {
+                                Label(
+                                    "テキスト抽出",
+                                    systemImage: "doc.badge.plus")
+                            }
+                        }
+                        if state.hasArchive,
+                           state.hasNovelText {
+                            Button(role: .destructive) {
+                                showingHTMLDeleteConfirm = true
+                            } label: {
+                                Label(
+                                    "HTML削除",
+                                    systemImage: "trash")
+                            }
+                        }
+                        // Shown only while this page is
+                        // held saved (page data or
+                        // extracted text) with the source
+                        // address it was fetched from,
+                        // like the items above are shown
+                        // only while what they act on is
+                        // held. Manual re-fetch is always
+                        // available here, whatever the
+                        // site's automatic-check setting.
+                        if state.hasArchive
+                            || state.hasNovelText,
+                           PageArchiveStore.sourceURL(
+                            itemID: item.id,
+                            registeredURL: item.url,
+                            pageURL: pageURL) != nil {
+                            Button {
+                                Task { @MainActor in
+                                    let outcome = await
+                                        NovelStore.shared
+                                        .refetchSavedPage(
+                                            item,
+                                            pageURL: pageURL)
+                                    switch outcome {
+                                    case .saved(_):
+                                        if controller
+                                            .isTextDisplay {
+                                            controller
+                                                .showHeldTextAfterMenuAction()
+                                        }
+                                        page.showTransientMessage(
+                                            "HTMLを再取得しました")
+                                    case .loginPage:
+                                        page.showTransientMessage(
+                                            "ログイン画面のためHTMLを再取得できませんでした")
+                                    case .saveFailed,
+                                         .fetchFailed, nil:
+                                        page.showTransientMessage(
+                                            "HTMLを再取得できませんでした")
+                                    }
+                                }
+                            } label: {
+                                Label(
+                                    "HTML再取得",
+                                    systemImage: "arrow.clockwise")
+                            }
+                        }
+                    }
+                    Divider()
+                }
                 Button {
                     onEdit()
                 } label: {
@@ -20120,6 +20486,40 @@ private struct BrowserSiteMenuView: View {
                 }
             } label: {
                 Image(systemName: "ellipsis.circle")
+            }
+            .sheet(isPresented: $showingNovelTextSample) {
+                if let pageURL = controller.currentURL {
+                    NovelTextSampleView(
+                        item: item, pageURL: pageURL)
+                }
+            }
+            .alert(
+                "HTML削除",
+                isPresented: $showingHTMLDeleteConfirm
+            ) {
+                Button("キャンセル", role: .cancel) {}
+                Button("削除する", role: .destructive) {
+                    guard let pageURL =
+                        controller.currentURL
+                    else { return }
+                    let result = PageArchiveStore
+                        .removeSavedDataOnly(
+                            itemID: item.id,
+                            registeredURL: item.url,
+                            pageURLs: [pageURL],
+                            caller: "小説画面メニュー")
+                    if result.removedFileCount > 0 {
+                        controller
+                            .showHeldTextAfterMenuAction()
+                        page.showTransientMessage(
+                            "HTML側の保存データを削除しました")
+                    } else {
+                        page.showTransientMessage(
+                            "HTML側の保存データを削除できませんでした")
+                    }
+                }
+            } message: {
+                Text("今開いているページのHTML側の保存データだけを削除します。抽出した本文テキストとメタデータは残ります。")
             }
         }
     }

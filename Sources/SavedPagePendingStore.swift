@@ -328,10 +328,21 @@ enum AutoPageFetcher {
                 if let previous, previousIsThisPage,
                    PageArchiveStore.normalizedPageKey(previous.pageURL)
                     == PageArchiveStore.normalizedPageKey(loaded.finalURL) {
+                    let extraction =
+                        await NovelBodyExtractionService.prepare(
+                            itemID: itemID,
+                            registeredURL: registeredURL,
+                            pageURL: previous.pageURL,
+                            archiveData: previous.data)
                     PageArchiveStore.save(
                         itemID: itemID, registeredURL: registeredURL,
                         pageURL: previous.pageURL,
-                        data: previous.data, origin: origin)
+                        data: previous.data,
+                        novelExtraction: extraction.record,
+                        novelLinkRecord: extraction.linkRecord,
+                        discardPageData:
+                            extraction.discardPageData,
+                        origin: origin)
                 } else if let savedState = loaded.savedState {
                     PageArchiveStore.removePages(
                         itemID: itemID, registeredURL: registeredURL,

@@ -46,6 +46,8 @@ struct StorageCategory: Identifiable, Equatable {
 struct StorageSavedPageRow: Identifiable, Equatable {
     var urlString: String
     var bytes: Int64
+    /// Kept img files alone, part of `bytes`.
+    var imageBytes: Int64 = 0
     var savedAt: Date
     var firstSavedAt: Date
     /// Known only from the catalogue; the file itself is
@@ -66,6 +68,10 @@ struct StorageSiteGroup: Identifiable, Equatable {
     var registrationTitles: [String]
     var isOrphan: Bool
     var bytes: Int64
+    /// Kept img files of the group's pages.
+    var imageBytes: Int64 {
+        pages.reduce(Int64(0)) { $0 + $1.imageBytes }
+    }
     var fileCount = 0
     var ownersOnly = false
     var pages: [StorageSavedPageRow]
@@ -120,34 +126,6 @@ enum StorageBreakdownScanner {
             fromByteCount: bytes, countStyle: .file)
     }
 
-    private static func scanFiles(
-        under root: URL?
-    ) -> (bytes: Int64, count: Int) {
-        guard let root,
-              let enumerator = FileManager.default.enumerator(
-                at: root,
-                includingPropertiesForKeys: [
-                    .isRegularFileKey, .fileSizeKey])
-        else { return (0, 0) }
-        var bytes: Int64 = 0
-        var count = 0
-        for case let url as URL in enumerator {
-            let values = try? url.resourceValues(
-                forKeys: [.isRegularFileKey, .fileSizeKey])
-            if values?.isRegularFile == true {
-                bytes += Int64(values?.fileSize ?? 0)
-                count += 1
-            }
-        }
-        return (bytes, count)
-    }
-
-    private static func fileBytes(_ url: URL?) -> Int64 {
-        guard let url else { return 0 }
-        return Int64((try? url.resourceValues(
-            forKeys: [.fileSizeKey]))?.fileSize ?? 0)
-    }
-
     static func scan() -> StorageSnapshot {
         let fileManager = FileManager.default
         let appSupport = fileManager.urls(
@@ -166,8 +144,12 @@ enum StorageBreakdownScanner {
             sites.map { ($0.id, $0) },
             uniquingKeysWith: { first, _ in first })
         let referencedSiteIDs = Set(sites.map(\.id))
-        let catalog = CoreDatabase.savedPageCatalog()
+        // Inventory first: it discards development-form
+        // saved pages and their catalogue rows, so the
+        // catalogue read after it never shows a page
+        // that is already gone as 目録のみ.
         let inventory = PageArchiveStore.inventory()
+        let catalog = CoreDatabase.savedPageCatalog()
 
         // Fold storage groups into one group per registered
         // URL (shared registrations together), or per site
@@ -222,6 +204,7 @@ enum StorageBreakdownScanner {
                 let row = StorageSavedPageRow(
                     urlString: page.pageURL.absoluteString,
                     bytes: page.bytes,
+                    imageBytes: page.imageBytes,
                     savedAt: page.savedAt,
                     firstSavedAt: page.firstSavedAt,
                     catalogOnly: false)
@@ -255,7 +238,8 @@ enum StorageBreakdownScanner {
                 accumulator.pagesByKey[entry.normalizedURL] =
                     StorageSavedPageRow(
                         urlString: entry.urlString,
-                        bytes: entry.byteCount,
+                        bytes: entry.byteCount
+                            + entry.extractedByteCount,
                         savedAt: entry.savedAt,
                         firstSavedAt: entry.firstSavedAt,
                         catalogOnly: true)
@@ -332,7 +316,7 @@ enum StorageBreakdownScanner {
                     forKeys: [.isRegularFileKey]))?
                     .isRegularFile == true
                 else { continue }
-                let size = fileBytes(entry)
+                let size = PageArchiveStore.fileByteCount(entry)
                 bytes += size
                 count += 1
                 if !referencedNames.contains(
@@ -374,7 +358,7 @@ enum StorageBreakdownScanner {
         var backgroundBytes: Int64 = 0
         var backgroundCount = 0
         for (_, url) in backgroundFiles {
-            let size = fileBytes(url)
+            let size = PageArchiveStore.fileByteCount(url)
             if size > 0 {
                 backgroundBytes += size
                 backgroundCount += 1
@@ -396,7 +380,7 @@ enum StorageBreakdownScanner {
                 CoreDatabase.temporaryFileName + "-shm",
                 CoreDatabase.temporaryFileName + "-journal"
             ] {
-                let size = fileBytes(
+                let size = PageArchiveStore.fileByteCount(
                     directory.appendingPathComponent(name))
                 if size > 0 {
                     coreBytes += size
@@ -439,7 +423,7 @@ enum StorageBreakdownScanner {
         var siteRecordBytes: Int64 = 0
         var siteRecordCount = 0
         for name in ["WebKit", "Caches"] {
-            let scanned = scanFiles(
+            let scanned = PageArchiveStore.recursiveFileStats(
                 under: library?.appendingPathComponent(
                     name, isDirectory: true))
             siteRecordBytes += scanned.bytes
@@ -450,7 +434,8 @@ enum StorageBreakdownScanner {
 
         let sharedContainer = AppGroupResolver.containerURL(
             fallbackID: AppGroupResolver.phoneFallbackID)
-        let shared = scanFiles(under: sharedContainer)
+        let shared = PageArchiveStore.recursiveFileStats(
+            under: sharedContainer)
 
         // MARK: Other (everything else in the app container
         // that the categories above do not already count)
@@ -482,18 +467,9 @@ enum StorageBreakdownScanner {
         var otherBytes: Int64 = 0
         var otherCount = 0
         for root in [appSupport, documents, library] {
-            guard let root,
-                  let enumerator = fileManager.enumerator(
-                    at: root,
-                    includingPropertiesForKeys: [
-                        .isRegularFileKey, .fileSizeKey])
-            else { continue }
-            for case let url as URL in enumerator {
-                let values = try? url.resourceValues(
-                    forKeys: [.isRegularFileKey, .fileSizeKey])
-                guard values?.isRegularFile == true else {
-                    continue
-                }
+            guard let root else { continue }
+            for url in PageArchiveStore.regularFiles(
+                under: root) {
                 if accountedFiles.contains(url.path) {
                     continue
                 }
@@ -502,7 +478,7 @@ enum StorageBreakdownScanner {
                 }) {
                     continue
                 }
-                otherBytes += Int64(values?.fileSize ?? 0)
+                otherBytes += PageArchiveStore.fileByteCount(url)
                 otherCount += 1
             }
         }
@@ -816,6 +792,12 @@ struct StorageSiteListView: View {
         var parts: [String] = [
             "実ファイル\(group.fileCount)件"
         ]
+        if group.imageBytes > 0 {
+            parts.append(
+                "うち画像 約"
+                    + StorageBreakdownScanner.byteText(
+                        group.imageBytes))
+        }
         if group.ownersOnly {
             parts.append("ownersのみ")
         }
@@ -877,6 +859,11 @@ struct StoragePageListView: View {
                     .multilineTextAlignment(.leading)
                 HStack(spacing: 8) {
                     Text("約\(StorageBreakdownScanner.byteText(page.bytes))")
+                    if page.imageBytes > 0 {
+                        Text("うち画像 約"
+                            + StorageBreakdownScanner
+                                .byteText(page.imageBytes))
+                    }
                     Text("保存 "
                         + page.savedAt.formatted(
                             date: .abbreviated, time: .shortened))
