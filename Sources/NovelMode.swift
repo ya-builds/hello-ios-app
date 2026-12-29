@@ -1801,14 +1801,21 @@ final class NovelStore: ObservableObject {
         var current: Int?
         var total: Int?
         var furthestSavedConnected: Int?
-        var text: String? {
+        /// "現在/総数" only, for narrow places such as
+        /// the novel screen's bottom bar, where the
+        /// parenthesis would wrap to a second line.
+        var compactText: String? {
             guard let total else { return nil }
             let left = current.map(String.init) ?? "?"
+            return "\(left)/\(total)"
+        }
+        var text: String? {
+            guard let total, let compactText else { return nil }
             if let furthestSavedConnected,
                furthestSavedConnected != total {
-                return "\(left)/\(total)(\(furthestSavedConnected))"
+                return "\(compactText)(\(furthestSavedConnected))"
             }
-            return "\(left)/\(total)"
+            return compactText
         }
     }
 
@@ -3115,8 +3122,9 @@ final class NovelBrowserController: ObservableObject {
         item.flatMap { NovelStore.shared.totalEpisode(for: $0) }
     }
 
-    /// "現在/総数" with the furthest connected saved
-    /// page in parentheses when it differs.
+    /// "現在/総数" only. The bottom bar is narrow, so
+    /// the furthest-saved parenthesis the list shows
+    /// is left out here (it wrapped to a second line).
     var episodeProgressText: String? {
         guard let item else { return nil }
         let numbers = NovelStore.shared.episodeNumbers(for: item)
@@ -3124,9 +3132,9 @@ final class NovelBrowserController: ObservableObject {
            let total = numbers.total {
             var copy = numbers
             copy.current = current
-            return copy.text
+            return copy.compactText
         }
-        return numbers.text
+        return numbers.compactText
     }
 
     private weak var page: WebPage?

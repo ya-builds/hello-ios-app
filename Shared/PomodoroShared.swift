@@ -519,8 +519,10 @@ enum DynamicIslandPriorityMode: String, Codable, Equatable, CaseIterable {
 }
 
 /// Ambient sound played only while a focus phase is running.
-/// `none` is the default. The sounds are synthesized in the app
-/// (see PomodoroAmbientSoundPlayer); no audio files are bundled.
+/// `none` is the default. Each kind is a downloaded loop file
+/// (see PomodoroAmbientDownloadStore); no audio files are
+/// bundled and nothing is synthesised. A selected kind whose
+/// file is not on the device stays silent.
 enum PomodoroAmbientSound: String, Codable, Equatable, CaseIterable {
     case none
     case rain

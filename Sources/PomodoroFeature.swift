@@ -122,6 +122,13 @@ struct PomodoroView: View {
     @State private var deletingPreset: PomodoroPreset?
     @State private var presetNameText = ""
     @State private var previewingAmbient = false
+    /// Downloaded ambient kinds, refreshed when the
+    /// screen appears and after download / delete.
+    @State private var downloadedAmbientSounds:
+        Set<PomodoroAmbientSound> = []
+    @State private var downloadingAmbientSounds:
+        Set<PomodoroAmbientSound> = []
+    @State private var ambientDownloadError: String?
     /// Whether AlarmKit may currently schedule, for the
     /// note under the phase-end announcement choices.
     /// Nil before iOS 26, where the alarm kind cannot
@@ -443,7 +450,13 @@ struct PomodoroView: View {
                     HStack(spacing: 8) {
                         Picker("集中中の環境音",
                                selection: ambientBinding) {
-                            ForEach(PomodoroAmbientSound.allCases,
+                            // Only 「なし」 and downloaded
+                            // kinds can be chosen. A current
+                            // selection that is not
+                            // downloaded (preset applied, or
+                            // carried over) stays listed so
+                            // the choice itself is kept.
+                            ForEach(selectableAmbientSounds,
                                     id: \.self) {
                                 Text($0.label).tag($0)
                             }
@@ -466,13 +479,33 @@ struct PomodoroView: View {
                         }
                         .buttonStyle(.borderless)
                         .disabled(model.settings.ambientSound
-                                  == .none)
+                                  == .none
+                                  || !downloadedAmbientSounds
+                                    .contains(model.settings
+                                        .ambientSound))
                         .accessibilityLabel(
                             previewingAmbient
                                 ? "試し聴きを止める"
                                 : "環境音を試し聴きする")
                     }
-                    Text("集中中だけ流れます。再生アイコンで試し聴きできます。")
+                    if model.settings.ambientSound != .none,
+                       !downloadedAmbientSounds.contains(
+                           model.settings.ambientSound) {
+                        Text("選択中の「\(model.settings.ambientSound.label)」は未ダウンロードのため鳴りません。下のダウンロードアイコンで取得すると鳴るようになります。")
+                            .font(.caption)
+                            .foregroundStyle(.orange)
+                    }
+                    ForEach(PomodoroAmbientSound
+                                .downloadableCases,
+                            id: \.self) { sound in
+                        ambientDownloadRow(sound)
+                    }
+                    if let ambientDownloadError {
+                        Text(ambientDownloadError)
+                            .font(.caption)
+                            .foregroundStyle(.red)
+                    }
+                    Text("集中中だけ流れます。ダウンロードした環境音だけ選べて、再生アイコンで試し聴きできます。")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -508,6 +541,9 @@ struct PomodoroView: View {
                         ?? model.settings.presets.first?.id
                 }
                 model.refresh()
+                downloadedAmbientSounds =
+                    PomodoroAmbientDownloadStore
+                        .downloadedSounds()
                 endAlarmAuthorized = PomodoroStore
                     .endAlarmAuthorizationGranted
                 syncLiveActivity()
@@ -791,7 +827,9 @@ struct PomodoroView: View {
         if previewingAmbient {
             previewingAmbient = false
             PomodoroAmbientSoundPlayer.shared.stopPreview()
-        } else if model.settings.ambientSound != .none {
+        } else if model.settings.ambientSound != .none,
+                  downloadedAmbientSounds.contains(
+                      model.settings.ambientSound) {
             previewingAmbient = true
             PomodoroAmbientSoundPlayer.shared.preview(
                 model.settings.ambientSound)
@@ -820,10 +858,97 @@ struct PomodoroView: View {
         )
     }
 
+    /// 「なし」, the downloaded kinds, and the current
+    /// selection even when it is not downloaded yet.
+    private var selectableAmbientSounds:
+        [PomodoroAmbientSound] {
+        PomodoroAmbientSound.allCases.filter {
+            $0 == .none
+                || downloadedAmbientSounds.contains($0)
+                || $0 == model.settings.ambientSound
+        }
+    }
+
+    private func ambientDownloadRow(
+        _ sound: PomodoroAmbientSound
+    ) -> some View {
+        HStack(spacing: 8) {
+            Text(sound.label)
+            Spacer(minLength: 0)
+            if downloadingAmbientSounds.contains(sound) {
+                ProgressView()
+            } else if downloadedAmbientSounds
+                        .contains(sound) {
+                Button {
+                    deleteAmbientSound(sound)
+                } label: {
+                    Image(systemName: "trash")
+                }
+                .buttonStyle(.borderless)
+                .accessibilityLabel(
+                    "\(sound.label)を削除する")
+            } else {
+                Button {
+                    downloadAmbientSound(sound)
+                } label: {
+                    Image(systemName:
+                            "arrow.down.circle")
+                }
+                .buttonStyle(.borderless)
+                .accessibilityLabel(
+                    "\(sound.label)をダウンロードする")
+            }
+        }
+    }
+
+    private func downloadAmbientSound(
+        _ sound: PomodoroAmbientSound
+    ) {
+        ambientDownloadError = nil
+        downloadingAmbientSounds.insert(sound)
+        Task { @MainActor in
+            do {
+                try await PomodoroAmbientDownloadStore
+                    .download(sound)
+                downloadedAmbientSounds =
+                    PomodoroAmbientDownloadStore
+                        .downloadedSounds()
+            } catch {
+                ambientDownloadError =
+                    "\(sound.label)をダウンロードできませんでした。通信状態を確認して、もう一度お試しください。"
+            }
+            downloadingAmbientSounds.remove(sound)
+        }
+    }
+
+    private func deleteAmbientSound(
+        _ sound: PomodoroAmbientSound
+    ) {
+        PomodoroAmbientSoundPlayer.shared
+            .stopIfPlaying(sound)
+        if previewingAmbient,
+           model.settings.ambientSound == sound {
+            previewingAmbient = false
+        }
+        PomodoroAmbientDownloadStore.delete(sound)
+        downloadedAmbientSounds =
+            PomodoroAmbientDownloadStore.downloadedSounds()
+        // Deleting the selected kind keeps the selection,
+        // the same as applying a preset whose sound is not
+        // downloaded: it stays silent, the settings screen
+        // shows the download guidance, and downloading it
+        // again makes it play as selected.
+    }
+
     private var ambientBinding: Binding<PomodoroAmbientSound> {
         Binding(
             get: { model.settings.ambientSound },
             set: { value in
+                // Undownloaded kinds cannot be chosen here;
+                // a preset can still carry one in.
+                guard value == .none
+                    || downloadedAmbientSounds
+                        .contains(value) else { return }
                 update { $0.ambientSound = value }
                 if previewingAmbient {
                     if value == .none {
@@ -1160,39 +1285,35 @@ struct PomodoroRecordListView: View {
     }
 }
 
-/// Ambient sound for focus phases, synthesized from noise so
-/// no audio files (and no third-party recordings) are bundled:
-/// rain, waves, wind, a stream, forest birds, white noise, a
-/// campfire, cafe murmur (plain, rainy and lively) and a
-/// library are all shaped noise with slow level changes and
-/// small synthesized events (chirps, crackles, clinks, page
-/// swishes); no voices or recordings are reproduced. Plays
-/// only while a focus phase is running and not
-/// paused. The playback audio session with mixWithOthers
-/// keeps it going in the background (UIBackgroundModes audio)
+/// Ambient sound for focus phases. Each kind is a
+/// downloaded 90-second loop file (see
+/// PomodoroAmbientDownloadStore); nothing is synthesised
+/// or bundled. A selected kind whose file is not on the
+/// device (preset applied before downloading, or carried
+/// over from before downloads existed) simply stays
+/// silent, with no error; the settings screen is the one
+/// place that guides the user to download it. Plays only
+/// while a focus phase is running and not paused. The
+/// playback audio session with mixWithOthers keeps it
+/// going in the background (UIBackgroundModes audio)
 /// without stopping other apps' audio; it does ignore the
-/// silent switch, like other background audio. A work item at
-/// the phase end re-syncs, so the sound stops (or follows an
-/// auto-started phase) even while the app stays backgrounded.
-/// After an auto-started focus that follows a break with no
-/// sound playing, the app may be suspended and the sound only
-/// resumes on the next foreground sync; the timer state
-/// itself still advances by the clock.
+/// silent switch, like other background audio. A work item
+/// at the phase end re-syncs, so the sound stops (or
+/// follows an auto-started phase) even while the app stays
+/// backgrounded. After an auto-started focus that follows
+/// a break with no sound playing, the app may be suspended
+/// and the sound only resumes on the next foreground sync;
+/// the timer state itself still advances by the clock.
 @MainActor
 final class PomodoroAmbientSoundPlayer {
     static let shared = PomodoroAmbientSoundPlayer()
 
-    private var engine: AVAudioEngine?
+    private var ambientPlayer: AVAudioPlayer?
     private var currentSound: PomodoroAmbientSound = .none
-    /// Sound whose engine is being started off the main
-    /// actor, and a generation so a late start cannot
-    /// resurrect a sound that was already stopped.
-    private var startingSound: PomodoroAmbientSound = .none
-    private var startGeneration = 0
     private var phaseEndWorkItem: DispatchWorkItem?
     /// Players for announcement sounds (the sound-only
     /// kind and the settings preview). Separate from the
-    /// ambient engine so they can ring over the ambient
+    /// ambient player so they can ring over the ambient
     /// sound instead of replacing it, and kept as a list
     /// so several time signals at the same time each
     /// ring instead of replacing one another.
@@ -1215,7 +1336,7 @@ final class PomodoroAmbientSoundPlayer {
             // sync must not stop it. The phase-end work
             // item below is still armed.
             if currentSound != previewSound
-                || engine?.isRunning != true {
+                || ambientPlayer?.isPlaying != true {
                 start(previewSound)
             }
             armPhaseEndWorkItem(state: state)
@@ -1223,7 +1344,7 @@ final class PomodoroAmbientSoundPlayer {
         }
         if shouldPlay {
             if currentSound != settings.ambientSound
-                || engine?.isRunning != true {
+                || ambientPlayer?.isPlaying != true {
                 start(settings.ambientSound)
             }
         } else {
@@ -1313,15 +1434,19 @@ final class PomodoroAmbientSoundPlayer {
         player.play()
     }
 
-    /// Plays a sound for preview from the ambient row,
-    /// whatever the timer is doing.
+    /// Plays a downloaded sound for preview from the
+    /// ambient row, whatever the timer is doing. An
+    /// undownloaded kind cannot be previewed.
     func preview(_ sound: PomodoroAmbientSound) {
-        guard sound != .none else {
+        guard sound != .none,
+              PomodoroAmbientDownloadStore
+                .isDownloaded(sound) else {
             stopPreview()
             return
         }
         previewSound = sound
-        if currentSound != sound || engine?.isRunning != true {
+        if currentSound != sound
+            || ambientPlayer?.isPlaying != true {
             start(sound)
         }
     }
@@ -1333,6 +1458,17 @@ final class PomodoroAmbientSoundPlayer {
         syncCurrent()
     }
 
+    /// Stops the ambient sound if it is the given kind;
+    /// used when its file is deleted from the settings row.
+    func stopIfPlaying(_ sound: PomodoroAmbientSound) {
+        if previewSound == sound {
+            previewSound = .none
+        }
+        if currentSound == sound {
+            stop()
+        }
+    }
+
     /// Re-reads the store and syncs; for entrances outside the
     /// Pomodoro screen (launch, foreground, widget actions).
     func syncCurrent() {
@@ -1342,446 +1478,29 @@ final class PomodoroAmbientSoundPlayer {
     }
 
     private func start(_ sound: PomodoroAmbientSound) {
-        guard startingSound != sound else { return }
         stop()
-        startingSound = sound
-        startGeneration += 1
-        let generation = startGeneration
-        // Audio-session activation and engine start can
-        // block. They used to run synchronously on the main
-        // actor inside the start tap, freezing the screen;
-        // the timer state is already saved by then, so the
-        // sound can follow a moment later.
-        DispatchQueue.global(qos: .userInitiated).async {
-            let session = AVAudioSession.sharedInstance()
-            do {
-                try session.setCategory(
-                    .playback, mode: .default,
-                    options: [.mixWithOthers])
-                try session.setActive(true)
-            } catch {
-                Task { @MainActor in
-                    if self.startGeneration == generation {
-                        self.startingSound = .none
-                    }
-                }
-                return
-            }
-            let engine = AVAudioEngine()
-            let format = AVAudioFormat(
-                standardFormatWithSampleRate: 44_100,
-                channels: 1)!
-            let generator = AmbientNoiseGenerator(sound: sound)
-            let source = AVAudioSourceNode {
-                _, _, frameCount, audioBufferList in
-                let buffers = UnsafeMutableAudioBufferListPointer(
-                    audioBufferList)
-                for buffer in buffers {
-                    guard let samples = buffer.mData?
-                        .assumingMemoryBound(to: Float.self)
-                    else { continue }
-                    for frame in 0..<Int(frameCount) {
-                        samples[frame] = generator.nextSample()
-                    }
-                }
-                return noErr
-            }
-            engine.attach(source)
-            engine.connect(
-                source, to: engine.mainMixerNode, format: format)
-            engine.mainMixerNode.outputVolume = 0.5
-            do {
-                try engine.start()
-            } catch {
-                Task { @MainActor in
-                    if self.startGeneration == generation {
-                        self.startingSound = .none
-                    }
-                }
-                return
-            }
-            Task { @MainActor in
-                guard self.startGeneration == generation,
-                      self.startingSound == sound else {
-                    engine.stop()
-                    return
-                }
-                self.engine = engine
-                self.currentSound = sound
-                self.startingSound = .none
-            }
-        }
+        // Not downloaded: stay silent, no error. The
+        // selection itself is kept.
+        guard let url = PomodoroAmbientDownloadStore
+                .localURL(for: sound),
+              FileManager.default.fileExists(atPath: url.path),
+              let player = try? AVAudioPlayer(contentsOf: url)
+        else { return }
+        let session = AVAudioSession.sharedInstance()
+        try? session.setCategory(
+            .playback, mode: .default,
+            options: [.mixWithOthers])
+        try? session.setActive(true)
+        player.numberOfLoops = -1
+        player.prepareToPlay()
+        guard player.play() else { return }
+        ambientPlayer = player
+        currentSound = sound
     }
 
     private func stop() {
-        startGeneration += 1
-        startingSound = .none
-        engine?.stop()
-        engine = nil
+        ambientPlayer?.stop()
+        ambientPlayer = nil
         currentSound = .none
-    }
-}
-
-/// Per-sample synthesis for the ambient sounds. Called on
-/// the audio render thread; all state is plain values touched
-/// only there. Each sound is built from a quiet bed plus the
-/// events that identify it (droplets, birds, crackles,
-/// clinks, page turns), so the choices do not collapse into
-/// the same filtered-noise wash at different volumes.
-private final class AmbientNoiseGenerator {
-    private let sound: PomodoroAmbientSound
-    private var phase: Double = 0
-    private var randomState: UInt64 = 0x9E3779B97F4A7C15
-
-    // Filter state for the main bed of each sound.
-    private var lowPass: Float = 0
-    private var slowerLowPass: Float = 0
-    private var rainLowPass: Float = 0
-    private var murmurLowPass: Float = 0
-    private var murmurSlower: Float = 0
-    private var pageLowPass: Float = 0
-    private var pageSlower: Float = 0
-    private var crackleLowPass: Float = 0
-
-    // Event scheduling. Countdowns are in samples; the first
-    // identifying event of each sound is scheduled soon after
-    // starting so a preview is recognisable straight away.
-    private var dropletCountdown = 900
-    private var dropletLevel: Float = 0
-    private var dropletPhase: Double = 0
-    private var dropletFrequency: Double = 2_600
-
-    private var bubbleCountdown = 4_000
-    private var bubbleLevel: Float = 0
-    private var bubblePhase: Double = 0
-    private var bubbleFrequency: Double = 620
-
-    private var birdCountdown = 14_000
-    private var birdGapCountdown = 0
-    private var birdNotesRemaining = 0
-    private var birdElapsed: Double = -1
-    private var birdDuration: Double = 0.14
-    private var birdPhase: Double = 0
-    private var birdBaseFrequency: Double = 2_800
-    private var birdSweep: Double = 0.3
-
-    private var crackleCountdown = 2_200
-    private var crackleLevel: Float = 0
-
-    private var clinkCountdown = 38_000
-    private var clinkLevel: Float = 0
-    private var clinkPhase: Double = 0
-    private var clinkFrequency: Double = 2_600
-
-    private var pageCountdown = 48_000
-    private var pageElapsed: Double = -1
-    private var pageDuration: Double = 0.6
-    private var thumpLevel: Float = 0
-    private var thumpPhase: Double = 0
-
-    private var syllableCountdown = 0
-    private var syllableLevel: Float = 0.4
-    private var syllableTarget: Float = 0.4
-    private var voicePhase: Double = 0
-    private var voiceFrequency: Double = 135
-
-    init(sound: PomodoroAmbientSound) {
-        self.sound = sound
-    }
-
-    private func whiteNoise() -> Float {
-        // xorshift64*: deterministic, no allocation, no locking.
-        randomState ^= randomState >> 12
-        randomState ^= randomState << 25
-        randomState ^= randomState >> 27
-        let value = (randomState &* 0x2545F4914F6CDD1D) >> 40
-        return Float(value) / Float(1 << 23) - 1
-    }
-
-    private func randomUnit() -> Double {
-        Double(whiteNoise() + 1) / 2
-    }
-
-    private func randomBetween(
-        _ lower: Double, _ upper: Double
-    ) -> Double {
-        lower + (upper - lower) * randomUnit()
-    }
-
-    private func countdown(
-        _ lowerSeconds: Double, _ upperSeconds: Double
-    ) -> Int {
-        Int(randomBetween(lowerSeconds, upperSeconds) * 44_100)
-    }
-
-    /// Rain: a very soft hiss under frequent tiny droplet
-    /// ticks, rather than a continuous roar.
-    private func rainSample(_ white: Float) -> Float {
-        rainLowPass += 0.16 * (white - rainLowPass)
-        let hiss = white - rainLowPass
-
-        dropletCountdown -= 1
-        if dropletCountdown <= 0 {
-            dropletCountdown = countdown(0.004, 0.045)
-            dropletLevel = Float(randomBetween(0.012, 0.045))
-            dropletFrequency = randomBetween(1_700, 4_300)
-            dropletPhase = 0
-        }
-        var droplet: Float = 0
-        if dropletLevel > 0.0004 {
-            dropletPhase += dropletFrequency / 44_100
-            droplet = dropletLevel
-                * Float(sin(dropletPhase * 2 * .pi))
-            dropletLevel *= 0.9981
-        }
-        return hiss * 0.026 + rainLowPass * 0.09 + droplet
-    }
-
-    /// Wind: band-shaped noise whose level wanders in slow
-    /// gusts, with quieter gaps between them.
-    private func windSample(_ white: Float) -> Float {
-        lowPass += 0.04 * (white - lowPass)
-        slowerLowPass += 0.004 * (white - slowerLowPass)
-        let gust = 0.35 + 0.65 * Float(
-            0.5 + 0.5 * sin(phase * 2 * .pi * 0.07)
-                * sin(phase * 2 * .pi * 0.023 + 1.3))
-        return (lowPass - slowerLowPass) * 1.05 * gust
-    }
-
-    /// Stream: brighter moving water with small bubbling
-    /// blips, distinct from rain's droplet ticks.
-    private func streamSample(_ white: Float) -> Float {
-        lowPass += 0.11 * (white - lowPass)
-        slowerLowPass += 0.01 * (white - slowerLowPass)
-        let ripple = 0.72 + 0.28 * Float(
-            sin(phase * 2 * .pi * 1.7)
-                * sin(phase * 2 * .pi * 0.43 + 2.1))
-
-        bubbleCountdown -= 1
-        if bubbleCountdown <= 0 {
-            bubbleCountdown = countdown(0.07, 0.34)
-            bubbleLevel = Float(randomBetween(0.018, 0.042))
-            bubbleFrequency = randomBetween(520, 940)
-            bubblePhase = 0
-        }
-        var bubble: Float = 0
-        if bubbleLevel > 0.0004 {
-            bubblePhase += bubbleFrequency / 44_100
-            bubble = bubbleLevel
-                * Float(sin(bubblePhase * 2 * .pi))
-            bubbleFrequency *= 0.99982
-            bubbleLevel *= 0.9987
-        }
-        return (lowPass - slowerLowPass) * 0.62 * ripple
-            + bubble
-    }
-
-    private func startBirdNote() {
-        birdElapsed = 0
-        birdDuration = randomBetween(0.09, 0.19)
-        birdBaseFrequency = randomBetween(2_350, 3_450)
-        birdSweep = randomBetween(-0.22, 0.38)
-        birdPhase = 0
-    }
-
-    /// Birdsong: short phrases of two to four swept notes,
-    /// separated by pauses. The phase is integrated from the
-    /// changing frequency so each note is a clean chirp.
-    private func birdSample() -> Float {
-        if birdElapsed >= 0 {
-            birdElapsed += 1.0 / 44_100.0
-            if birdElapsed >= birdDuration {
-                birdElapsed = -1
-                if birdNotesRemaining > 1 {
-                    birdNotesRemaining -= 1
-                    birdGapCountdown = countdown(0.06, 0.16)
-                } else {
-                    birdNotesRemaining = 0
-                    birdCountdown = countdown(1.3, 3.4)
-                }
-                return 0
-            }
-            let progress = birdElapsed / birdDuration
-            let envelope = Float(sin(progress * .pi))
-            let frequency = birdBaseFrequency
-                * (1 + birdSweep * sin(progress * .pi))
-            birdPhase += frequency / 44_100
-            return 0.052 * envelope * envelope
-                * Float(sin(birdPhase * 2 * .pi))
-        }
-        if birdGapCountdown > 0 {
-            birdGapCountdown -= 1
-            if birdGapCountdown == 0 {
-                startBirdNote()
-            }
-            return 0
-        }
-        birdCountdown -= 1
-        if birdCountdown <= 0 {
-            birdNotesRemaining = 2 + Int(randomUnit() * 3)
-            startBirdNote()
-        }
-        return 0
-    }
-
-    /// Cafe murmur: voice-band noise broken into syllable-like
-    /// bursts, a faint low voice hum, and occasional soft
-    /// cup or dish clinks. `liveliness` raises the burst
-    /// level and how often clinks happen.
-    private func cafeSample(
-        _ white: Float, liveliness: Float
-    ) -> Float {
-        murmurLowPass += 0.025 * (white - murmurLowPass)
-        murmurSlower += 0.004 * (white - murmurSlower)
-
-        syllableCountdown -= 1
-        if syllableCountdown <= 0 {
-            syllableCountdown = countdown(0.11, 0.42)
-            syllableTarget = Float(randomBetween(
-                0.12, 0.55 + 0.45 * Double(liveliness)))
-            voiceFrequency = randomBetween(105, 185)
-        }
-        syllableLevel += 0.0016
-            * (syllableTarget - syllableLevel)
-        voicePhase += voiceFrequency / 44_100
-
-        let wander = 0.72 + 0.28 * Float(
-            sin(phase * 2 * .pi * 0.09)
-                * sin(phase * 2 * .pi * 0.037 + 0.7))
-        var sample = (murmurLowPass - murmurSlower)
-            * (1.05 + 0.75 * liveliness)
-            * (0.30 + 0.70 * syllableLevel) * wander
-        sample += 0.007 * syllableLevel
-            * Float(sin(voicePhase * 2 * .pi))
-
-        clinkCountdown -= 1
-        if clinkCountdown <= 0 {
-            let spacing = randomBetween(2.4, 6.5)
-                / (0.55 + Double(liveliness))
-            clinkCountdown = Int(spacing * 44_100)
-            clinkLevel = 0.032 + 0.026 * liveliness
-            clinkFrequency = randomBetween(1_900, 4_200)
-            clinkPhase = 0
-        }
-        if clinkLevel > 0.0004 {
-            clinkPhase += clinkFrequency / 44_100
-            sample += clinkLevel * Float(
-                sin(clinkPhase * 2 * .pi)
-                    + 0.35 * sin(clinkPhase * 4 * .pi))
-            clinkLevel *= 0.99935
-        }
-        return sample
-    }
-
-    /// Campfire: a low, quiet rumble under frequent small
-    /// crackles and occasional softer pops. Pop levels are
-    /// capped well below the overall output limit.
-    private func campfireSample(_ white: Float) -> Float {
-        lowPass += 0.006 * (white - lowPass)
-        let flicker = 0.78 + 0.22 * Float(
-            sin(phase * 2 * .pi * 0.31)
-                * sin(phase * 2 * .pi * 0.13 + 1.1))
-
-        crackleCountdown -= 1
-        if crackleCountdown <= 0 {
-            crackleCountdown = countdown(0.012, 0.24)
-            let strength = randomUnit()
-            crackleLevel = Float(
-                0.015 + 0.15 * strength * strength)
-        }
-        crackleLowPass += 0.35 * (white - crackleLowPass)
-        let crackle = crackleLevel * crackleLowPass * 1.35
-        crackleLevel *= 0.9965
-
-        return lowPass * 1.15 * flicker + crackle
-    }
-
-    /// Library: near-silence, a faint room tone, and a page
-    /// turning every few seconds, ending in a soft thump.
-    private func librarySample(_ white: Float) -> Float {
-        lowPass += 0.008 * (white - lowPass)
-        var sample = lowPass * 0.34
-
-        if pageElapsed >= 0 {
-            pageElapsed += 1.0 / 44_100.0
-            if pageElapsed >= pageDuration {
-                pageElapsed = -1
-                pageCountdown = countdown(3.8, 7.5)
-                thumpLevel = 0.026
-                thumpPhase = 0
-            } else {
-                let progress = pageElapsed / pageDuration
-                let envelope = Float(sin(progress * .pi))
-                let coefficient = Float(0.035 + 0.11 * progress)
-                pageLowPass += coefficient
-                    * (white - pageLowPass)
-                pageSlower += 0.006 * (white - pageSlower)
-                sample += (pageLowPass - pageSlower)
-                    * 0.72 * envelope * envelope
-            }
-        } else {
-            pageCountdown -= 1
-            if pageCountdown <= 0 {
-                pageElapsed = 0
-                pageDuration = randomBetween(0.45, 0.75)
-            }
-        }
-
-        if thumpLevel > 0.0004 {
-            thumpPhase += 96.0 / 44_100.0
-            sample += thumpLevel
-                * Float(sin(thumpPhase * 2 * .pi))
-            thumpLevel *= 0.9992
-        }
-        return sample
-    }
-
-    func nextSample() -> Float {
-        let white = whiteNoise()
-        phase += 1.0 / 44_100.0
-        let sample: Float
-        switch sound {
-        case .none:
-            sample = 0
-        case .rain:
-            sample = rainSample(white)
-        case .waves:
-            // A slow swell that rises, breaks with a little
-            // hiss at the crest, then retreats to near-quiet.
-            lowPass += 0.02 * (white - lowPass)
-            slowerLowPass += 0.01 * (white - slowerLowPass)
-            let cycle = 0.5 + 0.5 * sin(
-                phase * 2 * .pi / 8.0 - .pi / 2)
-            let swell = Float(0.06 + 0.94 * pow(cycle, 1.7))
-            let crestHiss = (white - slowerLowPass)
-                * 0.020 * Float(pow(cycle, 3))
-            sample = lowPass * 2.15 * swell + crestHiss
-        case .wind:
-            sample = windSample(white)
-        case .stream:
-            sample = streamSample(white)
-        case .forest:
-            // Soft leaves under clear, sparse birdsong.
-            lowPass += 0.05 * (white - lowPass)
-            let leaves = (white - lowPass) * 0.016
-                * (0.7 + 0.3 * Float(
-                    sin(phase * 2 * .pi * 0.11 + 0.4)))
-            sample = leaves + birdSample()
-        case .whiteNoise:
-            sample = white * 0.18
-        case .campfire:
-            sample = campfireSample(white)
-        case .cafe:
-            sample = cafeSample(white, liveliness: 0.35)
-        case .rainyCafe:
-            // Droplets on the window over a quieter murmur.
-            sample = rainSample(white) * 0.82
-                + cafeSample(white, liveliness: 0.18) * 0.72
-        case .library:
-            sample = librarySample(white)
-        case .livelyCafe:
-            sample = cafeSample(white, liveliness: 1)
-        }
-        return min(0.85, max(-0.85, sample))
     }
 }
