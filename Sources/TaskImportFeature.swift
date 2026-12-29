@@ -479,11 +479,12 @@ struct TaskImportPreviewView: View {
         let linkData = CoreDatabase.loadLinkData()
         // Tags sites actually carry count too, even if
         // the category list somehow lacks them.
-        existingCategories = Array(Set(
+        let categories = Array(Set(
             linkData.categories
                 + (linkData.items
                     + linkData.deletionPendingItems)
                     .flatMap(\.tagNames)))
+        existingCategories = categories
         existingTagKinds = taskData.tagKinds
         let annotated = Self.annotatingDuplicates(
             preview.items,
@@ -496,7 +497,7 @@ struct TaskImportPreviewView: View {
         let importTags = Set(preview.items.map(\.tag))
             .subtracting([""])
         collidingTags = importTags.filter { tag in
-            existingCategories.contains(tag)
+            categories.contains(tag)
                 && taskData.tagKinds[tag] != .task
         }.sorted()
     }
