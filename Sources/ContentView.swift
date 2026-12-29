@@ -14137,6 +14137,7 @@ extension URL: @retroactive Identifiable { public var id: String { absoluteStrin
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("7.80", ["Dynamic Islandでくまが灰色の四角になる問題を直し、未完了の展開表示で件数が切れないようにし、設定名を『トマトを表示』に変えました。"]),
         ("7.79", ["未完了のロック画面でトマトボタンを表示しない設定を追加し、キャラクターも表示しないときは一番下の行を詰めるようにしました。"]),
         ("7.78", ["バックアップの世代数に60世代と90世代を追加し、裏処理の診断記録を追加しました。"]),
         ("7.77", ["未完了通知ルールで通常の日と休みの日を分けられるようにし、通知ルールを複製できるようにしました。"]),

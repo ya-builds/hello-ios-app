@@ -2516,9 +2516,17 @@ struct RemainingDynamicIslandPieces {
     }
 
     var expandedLeading: some View {
-        HStack(spacing: 2) {
-            if state.showsCharacter,
-               state.lockCharacterSize != .none {
+        // Without the character the count sits at the very
+        // left edge of the region and clips there, so it
+        // gets a full-width space in front. With the
+        // character the layout is unchanged. The count
+        // alone plus the space stays narrower than the
+        // character plus count, so the right side keeps
+        // the room it already had.
+        let showsExpandedCharacter = state.showsCharacter
+            && state.lockCharacterSize != .none
+        return HStack(spacing: 2) {
+            if showsExpandedCharacter {
                 WidgetCharacterFace(
                     characterID: state.characterID,
                     sleeping: state.remainingCount == 0,
@@ -2526,7 +2534,9 @@ struct RemainingDynamicIslandPieces {
                     accent: Color(hex: state.accentHex))
             }
             if state.appLockDisplay != .hide {
-                Text(state.expandedCountText)
+                Text(showsExpandedCharacter
+                     ? state.expandedCountText
+                     : "　" + state.expandedCountText)
                     .font(.system(size: expandedCountFontSize,
                                   weight: .bold)
                         .monospacedDigit())

@@ -433,7 +433,11 @@ struct CharacterFigureView: View {
         // The happy heart / sleeping Zzz overlays in `body` still
         // apply on top of the image.
         Group {
-            if let image = BearPortraitImage.image {
+            // Pre-resized to this display size: handing the
+            // original bitmap to a small Live Activity
+            // presentation renders as a grey square there.
+            if let image = BearPortraitImage.image(
+                fitting: CGSize(width: size, height: size * 1.1)) {
                 Image(uiImage: image)
                     .resizable()
                     .scaledToFit()

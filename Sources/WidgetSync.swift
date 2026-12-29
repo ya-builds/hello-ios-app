@@ -813,7 +813,7 @@ struct RemainingStartedKindSettingsSection: View {
     /// (no tomato button, its place kept beside the
     /// character) can be seen in settings as on device.
     /// Preview state only, distinct from the saved
-    /// 「トマトボタンを表示」 setting: shown only while
+    /// 「トマトを表示」 setting: shown only while
     /// that setting is on, because with it off there is
     /// no button and no place kept to preview.
     private func remainingPreviewTomatoPicker(
@@ -1397,10 +1397,10 @@ struct LiveActivityLockSettingsRows: View {
                 .padding(.leading, 16)
             if kind == .remaining,
                let remainingTomatoButton {
-                Toggle("トマトボタンを表示",
+                Toggle("トマトを表示",
                        isOn: remainingTomatoButton)
                     .padding(.leading, 16)
-                Text("オフにすると、未完了のロック画面でトマトボタンの場所も残しません。キャラクターの大きさも「なし」のときは、一番下の行がなくなって上の行に高さが回ります。Dynamic Islandは変わりません。")
+                Text("オフにすると、未完了のロック画面でトマトの場所も残しません。キャラクターの大きさも「なし」のときは、一番下の行がなくなって上の行に高さが回ります。Dynamic Islandは変わりません。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .padding(.leading, 16)
