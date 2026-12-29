@@ -1555,8 +1555,9 @@ final class NovelStore: ObservableObject {
             return failure(
                 "先取り中のため、既読分の保存ページを削除できませんでした。少し待ってからもう一度お試しください。")
         }
-        guard let progress = progress(for: item),
-              let currentURL = URL(string: progress.urlString)
+        guard let currentProgress = progress(for: item),
+              let currentURL = URL(
+                string: currentProgress.urlString)
         else {
             return failure(
                 "現在のページが分からないため、既読分の保存ページを削除できませんでした。")
@@ -3718,7 +3719,6 @@ final class NovelPrefetchCoordinator: ObservableObject {
                 reportEpisodeProgress(item.id)
             }
         }
-        var done = 0
         // Pages this run has already stood on: a next
         // link that leads back to one of them is a
         // cycle, and following it would loop forever
