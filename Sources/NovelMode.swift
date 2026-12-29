@@ -95,7 +95,9 @@ struct NovelWording: Codable, Equatable, Identifiable {
         // Older form: a plain string, read as exact match.
         if let single = try? decoder.singleValueContainer(),
            let plain = try? single.decode(String.self) {
-            self.init(text: plain, matchKind: .exact)
+            id = UUID()
+            text = plain
+            matchKind = .exact
             return
         }
         let container = try decoder.container(
