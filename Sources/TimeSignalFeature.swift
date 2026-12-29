@@ -630,7 +630,7 @@ struct TimeSignalEditView: View {
                 } footer: {
                     Text("同じ時刻の時報を複数登録できます。対象の日は、通常の日／休みの日の登録と祝日・曜日で決まります。")
                 }
-                Section("鳴らし方") {
+                Section {
                     AnnouncementSettingsRows(
                         title: "鳴らし方",
                         soundTitle: "音",
@@ -644,6 +644,8 @@ struct TimeSignalEditView: View {
                                 }
                             }
                         })
+                } header: {
+                    Text("鳴らし方")
                 } footer: {
                     VStack(alignment: .leading, spacing: 4) {
                         Text("「音だけ鳴らす」は通知を出さずに音だけ鳴らします。アプリが止められていると鳴らないことがあります（通常通知には変わりません）。")
