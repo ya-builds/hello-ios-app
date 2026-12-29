@@ -14303,6 +14303,7 @@ extension URL: @retroactive Identifiable { public var id: String { absoluteStrin
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("7.84", ["小説画面でサイトメニューがチラチラし、「このサイトを閉じる」が反応しにくくなる問題を直しました。", "前へ・次へ判定でidとclassも使えるようにし、カクヨムと小説家になろうの前へ・次へリンクを初期文言へ追加しました。"]),
         ("7.83", ["前へ・次へ文言ごとに完全一致・前方一致・後方一致・部分一致を選べるようにし、優先順位の並び替えと文言のクリアもできるようにしました。"]),
         ("7.82", ["ポモドーロの集中終了・休憩終了ごとに、知らせ方と音を選べるようにしました。", "通知設定に時報を追加し、時刻ごとに対象の日・鳴らし方・音・メモを設定できるようにしました。", "タスク用タグの未完了通知ルールが、一覧で通常ルールのように表示される問題を直しました。", "小説サイトの追加・編集画面を本文と目次に分け、基準ページURLと目次URLが分かるようにしました。", "小説ドメイン設定の前へ・次へ文言と小説ページ正規表現を、閉じられるようにしました。"]),
         ("7.81", ["小説サイトの基準ページURLと目次URLを分け、目次ページを複数登録して本文と目次を切り替えられるようにしました。", "小説の話数表示を「10/60(40)」のようにし、総数と保存できている一番先が分かるようにしました。", "保存ページの削除とお掃除確認を見直し、共有している保存ページを全部消すときに本文が残る問題を直しました。", "前へ・次へ判定をドメイン設定で確認・追加できるようにしました。"]),
@@ -18529,7 +18530,10 @@ final class BrowserSession: ObservableObject {
 
     func page(for item: LinkItem, timing: CheckTiming, globalPageZoom: Double = 1, onChecked: @escaping (UUID, Date, CheckFetchKind) -> Void) -> WebPage {
         if let page = pages[item.id], page.url == item.url, page.timing == timing {
-            page.webView.pageZoom = item.pageZoom ?? globalPageZoom
+            let zoom = item.pageZoom ?? globalPageZoom
+            if page.webView.pageZoom != zoom {
+                page.webView.pageZoom = zoom
+            }
             return page
         }
         let page = WebPage(item: item, timing: timing, isWiFi: isWiFi, globalPageZoom: globalPageZoom, initialURL: NovelStore.shared.resumeURL(for: item) ?? item.url, allowArchive: true, novelGateHost: NovelStore.shared.isNovel(item) ? item.url?.host : nil, onChecked: { [weak self] id, date, kind in
@@ -19616,7 +19620,11 @@ struct BrowserView: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var scenePhase
     @ObservedObject private var novelStore = NovelStore.shared
-    @StateObject private var novelController = NovelBrowserController()
+    // Held as plain state, not @StateObject: this view
+    // must not redraw (and rebuild the toolbar menu)
+    // whenever the novel controller publishes. Only
+    // NovelBarView observes the controller.
+    @State private var novelController = NovelBrowserController()
     let item: LinkItem
     @ObservedObject var session: BrowserSession
     let items: [LinkItem]
@@ -19632,9 +19640,6 @@ struct BrowserView: View {
     let onZoomChanged: (UUID, Double?) -> Void
     var onUpdateItem: (LinkItem) -> Void = { _ in }
     @State private var showingReloadAccessPrompt = false
-    @State private var showingBasePageConfirm = false
-    @State private var contentsRegistrationMessage: String?
-    @State private var showingLinkJudgement = false
     @State private var showingSiteTitle = false
 
     private var currentItem: LinkItem {
@@ -19762,90 +19767,12 @@ struct BrowserView: View {
                         .buttonStyle(.plain)
                         .accessibilityLabel("\(currentItem.title)。タップで全文を表示")
                         .popover(isPresented: $showingSiteTitle) {
-                            VStack(alignment: .leading, spacing: 12) {
-                                // Long titles scroll in their
-                                // own area so the buttons below
-                                // stay visible and tappable,
-                                // even at large text sizes.
-                                ScrollView {
-                                    Text(currentItem.title)
-                                        .font(.headline)
-                                        .frame(maxWidth: .infinity,
-                                               alignment: .leading)
-                                        .fixedSize(horizontal: false,
-                                                   vertical: true)
-                                }
-                                .frame(maxHeight: 180)
-                                if isNovel, let pageURL = novelController.currentURL {
-                                    Button("このページを基準ページとする") {
-                                        showingBasePageConfirm = true
-                                    }
-                                    Button("このページを目次として登録") {
-                                        // Appended in the order
-                                        // registered: that order
-                                        // is 目次1・2・3ページ目.
-                                        // The same URL is not
-                                        // added twice.
-                                        var updated = currentItem
-                                        var list = updated
-                                            .registeredContentsURLStrings
-                                        let key = PageArchiveStore
-                                            .normalizedURLKey(pageURL)
-                                        if list.contains(where: {
-                                            URL(string: $0).map(
-                                                PageArchiveStore
-                                                    .normalizedURLKey)
-                                                == key
-                                        }) {
-                                            contentsRegistrationMessage =
-                                                "このページは既に目次として登録されています。"
-                                        } else {
-                                            list.append(
-                                                pageURL.absoluteString)
-                                            updated
-                                                .setContentsURLStrings(
-                                                    list)
-                                            onUpdateItem(updated)
-                                            contentsRegistrationMessage =
-                                                "目次\(list.count)ページ目として登録しました。"
-                                        }
-                                    }
-                                    if let contentsRegistrationMessage {
-                                        Text(contentsRegistrationMessage)
-                                            .font(.caption)
-                                            .foregroundStyle(.secondary)
-                                    }
-                                    Button("前へ・次へ判定を確認") {
-                                        showingLinkJudgement = true
-                                    }
-                                }
-                                Button("閉じる") {
-                                    showingSiteTitle = false
-                                }
-                            }
-                            .padding(16)
-                            .frame(maxWidth: 320, alignment: .leading)
-                            .presentationCompactAdaptation(.popover)
-                            .alert("基準ページの変更", isPresented: $showingBasePageConfirm) {
-                                Button("キャンセル", role: .cancel) {}
-                                Button("変更する") {
-                                    guard let pageURL = novelController.currentURL else { return }
-                                    var updated = currentItem
-                                    updated.urlString = pageURL.absoluteString
-                                    if let episode = novelController.currentEpisode {
-                                        updated.baseEpisode = episode
-                                    }
-                                    onUpdateItem(updated)
-                                    showingSiteTitle = false
-                                }
-                            } message: {
-                                Text("今の基準ページURLを、今開いているページへ変更します。保存ページ、続き位置、話一覧、前後のつながりは消えません。")
-                            }
-                            .sheet(isPresented: $showingLinkJudgement) {
-                                NovelLinkJudgementView(
-                                    item: currentItem,
-                                    controller: novelController)
-                            }
+                            BrowserSiteTitleView(
+                                item: currentItem,
+                                isNovel: isNovel,
+                                controller: novelController,
+                                isPresented: $showingSiteTitle,
+                                onUpdateItem: onUpdateItem)
                         }
                         Button {
                             session.move(by: 1)
@@ -19872,39 +19799,16 @@ struct BrowserView: View {
                     }
                     .accessibilityLabel("再読み込み")
 
-                    if let url = currentItem.url {
-                        Menu {
-                            Menu {
-                                Picker("サイトの文字サイズ", selection: Binding(
-                                    get: { currentItem.pageZoom ?? 0 },
-                                    set: { zoom in
-                                        page.webView.pageZoom = zoom == 0 ? globalPageZoom : zoom
-                                        onZoomChanged(currentItem.id, zoom == 0 ? nil : zoom)
-                                    }
-                                )) {
-                                    Text("全体設定に従う").tag(0.0)
-                                    ForEach(SiteIndividualSettings.zoomOptions, id: \.value) { option in
-                                        Text(option.label).tag(option.value)
-                                    }
-                                }
-                                .tint(.primary)
-                            } label: {
-                                Label("サイトの文字サイズ", systemImage: "textformat.size")
-                            }
-                            ShareLink(item: url) {
-                                Label("共有", systemImage: "square.and.arrow.up")
-                            }
-                            Button(role: .destructive) {
-                                onExitSequence()
-                                session.close(currentItem.id)
-                                dismiss()
-                            } label: {
-                                Label("このサイトを閉じる", systemImage: "xmark")
-                            }
-                        } label: {
-                            Image(systemName: "ellipsis.circle")
-                        }
-                    }
+                    BrowserSiteMenuView(
+                        item: currentItem,
+                        page: page,
+                        globalPageZoom: globalPageZoom,
+                        onZoomChanged: onZoomChanged,
+                        onClose: {
+                            onExitSequence()
+                            session.close(currentItem.id)
+                            dismiss()
+                        })
                 }
             }
             .alert("アクセスしますか？", isPresented: Binding(
@@ -19921,6 +19825,157 @@ struct BrowserView: View {
                 Button("アクセスする") { page.loadFromNetwork() }
             } message: {
                 Text("Wi-Fi時のみ確認する設定です。モバイル通信で最新確認しますか？")
+            }
+        }
+    }
+}
+
+/// Title popup. This small view is the one that
+/// observes the novel controller (for the current
+/// page URL / episode); BrowserView itself does not,
+/// so controller updates do not rebuild the toolbar.
+private struct BrowserSiteTitleView: View {
+    let item: LinkItem
+    let isNovel: Bool
+    @ObservedObject var controller: NovelBrowserController
+    @Binding var isPresented: Bool
+    let onUpdateItem: (LinkItem) -> Void
+    @State private var showingBasePageConfirm = false
+    @State private var contentsRegistrationMessage: String?
+    @State private var showingLinkJudgement = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            // Long titles scroll in their
+            // own area so the buttons below
+            // stay visible and tappable,
+            // even at large text sizes.
+            ScrollView {
+                Text(item.title)
+                    .font(.headline)
+                    .frame(maxWidth: .infinity,
+                           alignment: .leading)
+                    .fixedSize(horizontal: false,
+                               vertical: true)
+            }
+            .frame(maxHeight: 180)
+            if isNovel, let pageURL = controller.currentURL {
+                Button("このページを基準ページとする") {
+                    showingBasePageConfirm = true
+                }
+                Button("このページを目次として登録") {
+                    // Appended in the order
+                    // registered: that order
+                    // is 目次1・2・3ページ目.
+                    // The same URL is not
+                    // added twice.
+                    var updated = item
+                    var list = updated
+                        .registeredContentsURLStrings
+                    let key = PageArchiveStore
+                        .normalizedURLKey(pageURL)
+                    if list.contains(where: {
+                        URL(string: $0).map(
+                            PageArchiveStore
+                                .normalizedURLKey)
+                            == key
+                    }) {
+                        contentsRegistrationMessage =
+                            "このページは既に目次として登録されています。"
+                    } else {
+                        list.append(
+                            pageURL.absoluteString)
+                        updated
+                            .setContentsURLStrings(
+                                list)
+                        onUpdateItem(updated)
+                        contentsRegistrationMessage =
+                            "目次\(list.count)ページ目として登録しました。"
+                    }
+                }
+                if let contentsRegistrationMessage {
+                    Text(contentsRegistrationMessage)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Button("前へ・次へ判定を確認") {
+                    showingLinkJudgement = true
+                }
+            }
+            Button("閉じる") {
+                isPresented = false
+            }
+        }
+        .padding(16)
+        .frame(maxWidth: 320, alignment: .leading)
+        .presentationCompactAdaptation(.popover)
+        .alert("基準ページの変更", isPresented: $showingBasePageConfirm) {
+            Button("キャンセル", role: .cancel) {}
+            Button("変更する") {
+                guard let pageURL = controller.currentURL else { return }
+                var updated = item
+                updated.urlString = pageURL.absoluteString
+                if let episode = controller.currentEpisode {
+                    updated.baseEpisode = episode
+                }
+                onUpdateItem(updated)
+                isPresented = false
+            }
+        } message: {
+            Text("今の基準ページURLを、今開いているページへ変更します。保存ページ、続き位置、話一覧、前後のつながりは消えません。")
+        }
+        .sheet(isPresented: $showingLinkJudgement) {
+            NovelLinkJudgementView(
+                item: item,
+                controller: controller)
+        }
+    }
+}
+
+/// Site menu (文字サイズ・共有・このサイトを閉じる).
+/// Deliberately observes nothing: the novel controller
+/// publishes while reading, and an open menu must not
+/// be rebuilt by those updates.
+private struct BrowserSiteMenuView: View {
+    let item: LinkItem
+    let page: WebPage
+    let globalPageZoom: Double
+    let onZoomChanged: (UUID, Double?) -> Void
+    let onClose: () -> Void
+
+    var body: some View {
+        if let url = item.url {
+            Menu {
+                Menu {
+                    Picker("サイトの文字サイズ", selection: Binding(
+                        get: { item.pageZoom ?? 0 },
+                        set: { zoom in
+                            let value = zoom == 0 ? globalPageZoom : zoom
+                            if page.webView.pageZoom != value {
+                                page.webView.pageZoom = value
+                            }
+                            onZoomChanged(item.id, zoom == 0 ? nil : zoom)
+                        }
+                    )) {
+                        Text("全体設定に従う").tag(0.0)
+                        ForEach(SiteIndividualSettings.zoomOptions, id: \.value) { option in
+                            Text(option.label).tag(option.value)
+                        }
+                    }
+                    .tint(.primary)
+                } label: {
+                    Label("サイトの文字サイズ", systemImage: "textformat.size")
+                }
+                ShareLink(item: url) {
+                    Label("共有", systemImage: "square.and.arrow.up")
+                }
+                Button(role: .destructive) {
+                    onClose()
+                } label: {
+                    Label("このサイトを閉じる", systemImage: "xmark")
+                }
+            } label: {
+                Image(systemName: "ellipsis.circle")
             }
         }
     }

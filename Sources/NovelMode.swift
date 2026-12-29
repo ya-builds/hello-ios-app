@@ -178,41 +178,33 @@ struct NovelDomainSettings: Codable, Equatable {
     /// and reported on the settings screen.
     var episodeRegexPatterns: [String] = []
 
-    /// The wordings that used to be built into the link
-    /// judgement, kept only as the initial value for a
-    /// brand-new / reset settings and for the explicit
-    /// "初期文言を登録" button. Never filled in by decoding.
-    /// The initial set. "前のエピソード" / "次のエピソード"
-    /// are prefix matches, because sites such as
-    /// Kakuyomu append the episode title after them
-    /// ("次のエピソード――タイトル"); every other entry
-    /// is an exact match. Computed, not stored, so each
-    /// registration gets fresh entry identities.
+    /// The initial wording set, kept only as the initial
+    /// value for a brand-new / reset settings and for the
+    /// explicit "初期文言を登録" button. Never filled in
+    /// by decoding. It is only the Kakuyomu previous/next
+    /// link ids and the Shosetsuka ni Naro previous/next
+    /// link classes, all contains matches judged against
+    /// the link's id or class. Other sites' wordings are
+    /// added from the judgement check screen. Computed,
+    /// not stored, so each registration gets fresh entry
+    /// identities. Existing registrations are never
+    /// converted; the new initial set only enters through
+    /// the explicit registration button or a settings
+    /// reset.
     static var initialPreviousWording: [NovelWording] {
         [
-            "前へ", "前の話", "前話", "前のエピソード", "前ページ",
-            "まえへ", "previous", "prev", "‹", "«", "←", "◀",
-            "＜", "<", "前のページ", "前ページへ", "前へ戻る",
+            "contentMain-readPreviousEpisode",
+            "c-pager__item--before",
         ].map {
-            NovelWording(
-                text: $0,
-                matchKind: $0 == "前のエピソード"
-                    ? .prefix : .exact)
+            NovelWording(text: $0, matchKind: .contains)
         }
     }
     static var initialNextWording: [NovelWording] {
         [
-            "次へ", "次の話", "次話", "次のエピソード", "次ページ",
-            "つぎへ", "next", "›", "»", "→", "▶", "＞", ">",
-            "次のページ", "次ページへ", "次へ進む",
-            "1話目から読む", "第1話から読む", "1話から読む",
-            "第一話から読む", "最初から読む", "はじめから読む",
-            "始めから読む",
+            "contentMain-readNextEpisode",
+            "c-pager__item--next",
         ].map {
-            NovelWording(
-                text: $0,
-                matchKind: $0 == "次のエピソード"
-                    ? .prefix : .exact)
+            NovelWording(text: $0, matchKind: .contains)
         }
     }
 
@@ -542,6 +534,12 @@ struct NovelLinkSet: Equatable {
     var nextReason: String? = nil
     var previousText: String? = nil
     var nextText: String? = nil
+    /// The chosen links' id / class attributes, for the
+    /// judgement check screen.
+    var previousElementID: String? = nil
+    var previousElementClass: String? = nil
+    var nextElementID: String? = nil
+    var nextElementClass: String? = nil
     /// Every link seen on the page with how it was
     /// judged, for the judgement check screen.
     var inspectedLinks: [NovelInspectedLink] = []
@@ -559,12 +557,19 @@ struct NovelLinkSet: Equatable {
 struct NovelInspectedLink: Equatable, Identifiable {
     var text: String
     var label: String
+    /// The link element's id / class attributes, also
+    /// judgement material for the registered wordings.
+    var elementID: String = ""
+    var elementClass: String = ""
     var url: URL
     /// Chosen as previous / next, a candidate that was
     /// passed over, or not a candidate, with the reason.
     var decision: String
     var isCandidate: Bool
-    var id: String { url.absoluteString + "\u{1}" + text + "\u{1}" + label }
+    var id: String {
+        url.absoluteString + "\u{1}" + text + "\u{1}" + label
+            + "\u{1}" + elementID + "\u{1}" + elementClass
+    }
 }
 
 /// Material for the "前へ・次へ判定を確認" screen: the
@@ -577,6 +582,10 @@ struct NovelLinkInspection: Equatable {
     var nextText: String?
     var nextURL: URL?
     var nextReason: String?
+    var previousElementID: String?
+    var previousElementClass: String?
+    var nextElementID: String?
+    var nextElementClass: String?
     var nonCandidateLinks: [NovelInspectedLink] = []
 }
 
@@ -2073,6 +2082,8 @@ enum NovelLinkDetector {
         return {
           text: (a.innerText || a.textContent || '').trim().replace(/\\s+/g, ' ').slice(0, 80),
           label: (a.getAttribute('aria-label') || a.getAttribute('title') || '').trim().slice(0, 80),
+          elementID: (a.getAttribute('id') || '').trim().slice(0, 80),
+          elementClass: (a.getAttribute('class') || '').trim().replace(/\s+/g, ' ').slice(0, 80),
           rel: (a.getAttribute('rel') || '').toLowerCase(),
           href: a.href || ''
         };
@@ -2084,8 +2095,46 @@ enum NovelLinkDetector {
     private struct RawLink: Decodable {
         var text: String
         var label: String
+        var elementID: String
+        var elementClass: String
         var rel: String
         var href: String
+
+        private enum CodingKeys: String, CodingKey {
+            case text, label, elementID, elementClass, rel, href
+        }
+
+        init(from decoder: Decoder) throws {
+            let container = try decoder.container(
+                keyedBy: CodingKeys.self)
+            text = try container.decodeIfPresent(
+                String.self, forKey: .text) ?? ""
+            label = try container.decodeIfPresent(
+                String.self, forKey: .label) ?? ""
+            elementID = try container.decodeIfPresent(
+                String.self, forKey: .elementID) ?? ""
+            elementClass = try container.decodeIfPresent(
+                String.self, forKey: .elementClass) ?? ""
+            rel = try container.decodeIfPresent(
+                String.self, forKey: .rel) ?? ""
+            href = try container.decodeIfPresent(
+                String.self, forKey: .href) ?? ""
+        }
+    }
+
+    /// One extracted link, in the shape both extraction
+    /// paths produce: the DOM script for the page being
+    /// shown and the saved-HTML scan for prefetching.
+    /// The registered wordings are judged against the
+    /// text, the label (aria-label / title), the id and
+    /// the class, in that order within one wording.
+    struct ExtractedLink {
+        var text: String
+        var label: String
+        var elementID: String
+        var elementClass: String
+        var rel: String
+        var url: URL
     }
 
     /// Wording comparison basis: surrounding whitespace
@@ -2123,6 +2172,8 @@ enum NovelLinkDetector {
     private struct Candidate {
         var text: String
         var label: String
+        var elementID: String
+        var elementClass: String
         var url: URL
         var kind: Kind?
         var reason: String?
@@ -2152,7 +2203,7 @@ enum NovelLinkDetector {
     /// link, unless a registered pattern matches it.
     @MainActor
     private static func judge(
-        links: [(text: String, label: String, rel: String, url: URL)],
+        links: [ExtractedLink],
         currentURL: URL, item: LinkItem?,
         browsingContents: Bool, store: NovelStore
     ) -> NovelLinkSet {
@@ -2162,17 +2213,26 @@ enum NovelLinkDetector {
             .filter { !$0.isEmpty }
         let nextWordings = settings.nextWording
             .filter { !$0.isEmpty }
-        /// The topmost wording entry matching this link
-        /// (text first, then label), with its position
-        /// in the list: that position is the priority.
+        /// The topmost wording entry matching this link,
+        /// with its position in the list (that position
+        /// is the priority) and which judgement material
+        /// it matched: text first, then label, id, class.
         func firstMatch(
             in wordings: [NovelWording],
-            text: String, label: String
-        ) -> (index: Int, entry: NovelWording)? {
-            for (index, entry) in wordings.enumerated()
-            where entry.matches(text)
-                || entry.matches(label) {
-                return (index, entry)
+            link: ExtractedLink
+        ) -> (index: Int, entry: NovelWording,
+              material: String)? {
+            let materials: [(name: String, value: String)] = [
+                ("リンク文言", link.text),
+                ("補助文言", link.label),
+                ("id", link.elementID),
+                ("class", link.elementClass),
+            ]
+            for (index, entry) in wordings.enumerated() {
+                for material in materials
+                where entry.matches(material.value) {
+                    return (index, entry, material.name)
+                }
             }
             return nil
         }
@@ -2201,9 +2261,16 @@ enum NovelLinkDetector {
             contentsURLs.contains { samePath(url, $0) }
         }
         var judged: [Candidate] = []
-        for (pageIndex, link) in links.enumerated() {
-            let text = trimmedWording(link.text)
-            let label = trimmedWording(link.label)
+        for (pageIndex, rawLink) in links.enumerated() {
+            let link = ExtractedLink(
+                text: trimmedWording(rawLink.text),
+                label: trimmedWording(rawLink.label),
+                elementID: trimmedWording(rawLink.elementID),
+                elementClass: trimmedWording(
+                    rawLink.elementClass),
+                rel: rawLink.rel, url: rawLink.url)
+            let text = link.text
+            let label = link.label
             func candidate(
                 _ kind: Kind?, _ reason: String?,
                 _ decision: String, _ isCandidate: Bool,
@@ -2211,7 +2278,10 @@ enum NovelLinkDetector {
                 wordingIndex: Int = Int.max
             ) -> Candidate {
                 Candidate(
-                    text: text, label: label, url: link.url,
+                    text: text, label: label,
+                    elementID: link.elementID,
+                    elementClass: link.elementClass,
+                    url: link.url,
                     kind: kind, reason: reason,
                     decision: decision,
                     isCandidate: isCandidate,
@@ -2258,17 +2328,16 @@ enum NovelLinkDetector {
                 // whose matching wording sits higher
                 // (next wins a tie, as before).
                 let nextMatch = firstMatch(
-                    in: nextWordings,
-                    text: text, label: label)
+                    in: nextWordings, link: link)
                 let previousMatch = firstMatch(
-                    in: previousWordings,
-                    text: text, label: label)
+                    in: previousWordings, link: link)
                 func wordingReason(
                     _ direction: String,
                     _ match: (index: Int,
-                              entry: NovelWording)
+                              entry: NovelWording,
+                              material: String)
                 ) -> String {
-                    "\(direction)文言「\(match.entry.trimmedText)」に\(match.entry.matchKind.label)"
+                    "\(direction)文言「\(match.entry.trimmedText)」に\(match.entry.matchKind.label)（判定材料：\(match.material)）"
                 }
                 switch (nextMatch, previousMatch) {
                 case let (next?, previous?)
@@ -2357,6 +2426,8 @@ enum NovelLinkDetector {
             }
             return NovelInspectedLink(
                 text: entry.text, label: entry.label,
+                elementID: entry.elementID,
+                elementClass: entry.elementClass,
                 url: entry.url, decision: decision,
                 isCandidate: entry.isCandidate)
         }
@@ -2370,6 +2441,10 @@ enum NovelLinkDetector {
             nextText: next.map {
                 $0.text.isEmpty ? $0.label : $0.text
             },
+            previousElementID: previous?.elementID,
+            previousElementClass: previous?.elementClass,
+            nextElementID: next?.elementID,
+            nextElementClass: next?.elementClass,
             inspectedLinks: inspected)
         // Episode-page judgement: the contents page is
         // not one. The base page, the reading position, a
@@ -2453,8 +2528,11 @@ enum NovelLinkDetector {
         return judge(
             links: rawLinks.compactMap { raw in
                 URL(string: raw.href).map {
-                    (text: raw.text, label: raw.label,
-                     rel: raw.rel, url: $0)
+                    ExtractedLink(
+                        text: raw.text, label: raw.label,
+                        elementID: raw.elementID,
+                        elementClass: raw.elementClass,
+                        rel: raw.rel, url: $0)
                 }
             },
             currentURL: currentURL, item: item,
@@ -2466,8 +2544,18 @@ enum NovelLinkDetector {
         var url: URL
         var text: String
         var label: String
+        var elementID: String
+        var elementClass: String
         var rel: String
         var position: Int
+
+        var extractedLink: ExtractedLink {
+            ExtractedLink(
+                text: text, label: label,
+                elementID: elementID,
+                elementClass: elementClass,
+                rel: rel, url: url)
+        }
     }
 
     static func anchors(fromHTML html: String,
@@ -2504,6 +2592,12 @@ enum NovelLinkDetector {
                 url: url,
                 text: trimmedWording(rawText),
                 label: trimmedWording(label),
+                elementID: trimmedWording(
+                    attributeValue("id", in: attributes)
+                        ?? ""),
+                elementClass: trimmedWording(
+                    attributeValue("class", in: attributes)
+                        ?? ""),
                 rel: (attributeValue("rel", in: attributes)
                     ?? "").lowercased(),
                 position: match.range.location))
@@ -2521,10 +2615,7 @@ enum NovelLinkDetector {
     ) -> URL? {
         judge(
             links: anchors(fromHTML: html, baseURL: currentURL)
-                .map {
-                    (text: $0.text, label: $0.label,
-                     rel: $0.rel, url: $0.url)
-                },
+                .map(\.extractedLink),
             currentURL: currentURL, item: item,
             browsingContents: false, store: store).next
     }
@@ -2537,10 +2628,7 @@ enum NovelLinkDetector {
     ) -> URL? {
         judge(
             links: anchors(fromHTML: html, baseURL: currentURL)
-                .map {
-                    (text: $0.text, label: $0.label,
-                     rel: $0.rel, url: $0.url)
-                },
+                .map(\.extractedLink),
             currentURL: currentURL, item: item,
             browsingContents: false, store: store).previous
     }
@@ -2554,10 +2642,7 @@ enum NovelLinkDetector {
     ) -> NovelLinkInspection {
         inspection(from: judge(
             links: anchors(fromHTML: html, baseURL: currentURL)
-                .map {
-                    (text: $0.text, label: $0.label,
-                     rel: $0.rel, url: $0.url)
-                },
+                .map(\.extractedLink),
             currentURL: currentURL, item: item,
             browsingContents: browsingContents, store: store))
     }
@@ -2572,10 +2657,17 @@ enum NovelLinkDetector {
             nextText: links.nextText,
             nextURL: links.next,
             nextReason: links.nextReason,
+            previousElementID: links.previousElementID,
+            previousElementClass:
+                links.previousElementClass,
+            nextElementID: links.nextElementID,
+            nextElementClass: links.nextElementClass,
+            // Wording-less links are shown too (as
+            // 「（文言なし）」): hiding them made it
+            // impossible to tell whether a next link was
+            // extracted at all.
             nonCandidateLinks: links.inspectedLinks.filter {
                 !$0.isCandidate
-                    && !$0.text.isEmpty || !$0.isCandidate
-                        && !$0.label.isEmpty
             })
     }
 
@@ -2640,6 +2732,16 @@ enum NovelLinkDetector {
 final class NovelBrowserController: ObservableObject {
     @Published private(set) var links = NovelLinkSet()
     @Published private(set) var remainingSeconds: Int?
+
+    /// Assigning the same value to a @Published property
+    /// still sends an update, which redraws every view
+    /// observing this controller (including an open
+    /// menu). Only publish an actual change.
+    private func setRemainingSeconds(_ value: Int?) {
+        if remainingSeconds != value {
+            remainingSeconds = value
+        }
+    }
     @Published private(set) var isDetermined = false
     @Published private(set) var episodeURLs: [URL] = []
     @Published private(set) var currentEpisode: Int?
@@ -2759,6 +2861,15 @@ final class NovelBrowserController: ObservableObject {
     private var reloadRestoreY: Double?
     private var scanAttempts = 0
     private var lastScanAttemptAt = Date.distantPast
+    /// A page can gain its footer previous/next links
+    /// after loading finishes (script-built footers);
+    /// the first scan then finds no next link even
+    /// though the page has one. While either direction
+    /// is missing, the shown page is re-extracted a few
+    /// times, one second apart, and only an actual
+    /// change is published.
+    private var rescanAttempts = 0
+    private var lastRescanAt = Date.distantPast
     private var lastTickAt: Date?
     /// While the current page is being re-saved before a
     /// move, ticks must not rescan it as a new page.
@@ -2776,7 +2887,7 @@ final class NovelBrowserController: ObservableObject {
         self.item = item
         self.page = page
         links = NovelLinkSet()
-        remainingSeconds = nil
+        setRemainingSeconds(nil)
         countdown = nil
         isDetermined = false
         scannedURL = nil
@@ -2797,6 +2908,7 @@ final class NovelBrowserController: ObservableObject {
         wasLoading = false
         reloadRestoreY = nil
         scanAttempts = 0
+        rescanAttempts = 0
         lastTickAt = nil
         isLeavingPage = false
         lastSavedY = -1
@@ -2815,7 +2927,7 @@ final class NovelBrowserController: ObservableObject {
         task = nil
         isAutoRunning = false
         countdown = nil
-        remainingSeconds = nil
+        setRemainingSeconds(nil)
     }
 
     /// App left / screen locked: save position and stop the countdown.
@@ -2824,7 +2936,7 @@ final class NovelBrowserController: ObservableObject {
         saveCurrentProgress(force: true)
         isAutoRunning = false
         countdown = nil
-        remainingSeconds = nil
+        setRemainingSeconds(nil)
     }
 
     /// Auto advance starts only when the bar button is tapped. The
@@ -2832,7 +2944,7 @@ final class NovelBrowserController: ObservableObject {
     func toggleAuto() {
         isAutoRunning.toggle()
         countdown = nil
-        remainingSeconds = nil
+        setRemainingSeconds(nil)
     }
 
     func setAutoSeconds(_ seconds: Int) {
@@ -3005,11 +3117,12 @@ final class NovelBrowserController: ObservableObject {
         isDetermined = false
         scannedURL = nil
         countdown = nil
-        remainingSeconds = nil
+        setRemainingSeconds(nil)
         scrollToTopOnScan = restoreY == nil
         pendingRestoreY = restoreY
         reloadRestoreY = nil
         scanAttempts = 0
+        rescanAttempts = 0
         var request = URLRequest(url: url)
         request.cachePolicy = .useProtocolCachePolicy
         // Content that arrives late is saved again before
@@ -3047,7 +3160,7 @@ final class NovelBrowserController: ObservableObject {
         if page.loadFailed {
             pendingRestoreY = nil
             countdown = nil
-            remainingSeconds = nil
+            setRemainingSeconds(nil)
             wasLoading = false
             return
         }
@@ -3087,6 +3200,17 @@ final class NovelBrowserController: ObservableObject {
             return
         }
 
+        if !isBrowsingContents, isDetermined,
+           links.previous == nil || links.next == nil,
+           rescanAttempts < 4,
+           Date().timeIntervalSince(lastRescanAt) >= 1 {
+            rescanAttempts += 1
+            lastRescanAt = Date()
+            await refreshLinks(page: page, item: item,
+                               currentURL: url)
+            return
+        }
+
         await applyStyleIfNeeded(page: page)
         saveCurrentProgress(force: false)
         updateAutoAdvance(page: page, settings: store.settings)
@@ -3122,6 +3246,8 @@ final class NovelBrowserController: ObservableObject {
         scannedURL = url
         currentURL = url
         isDetermined = true
+        rescanAttempts = 0
+        lastRescanAt = Date()
         if links.isEpisodePage {
             // Choosing an episode (from the contents or
             // anywhere) ends contents browsing and is a
@@ -3209,7 +3335,61 @@ final class NovelBrowserController: ObservableObject {
         }
         reloadRestoreY = nil
         countdown = nil
-        remainingSeconds = nil
+        setRemainingSeconds(nil)
+    }
+
+    /// Re-extracts the shown page's links and adopts
+    /// the result only when it changed. Used for the
+    /// delayed rescans after loading and when the
+    /// judgement check screen opens, so neither the bar
+    /// nor the check screen keeps showing a scan from
+    /// before the page's footer links appeared.
+    private func refreshLinks(
+        page: WebPage, item: LinkItem, currentURL url: URL
+    ) async {
+        guard page.webView.url == url, !page.isLoading,
+              let result = try? await page.webView
+                .evaluateJavaScript(
+                    NovelLinkDetector.extractScript),
+              let json = result as? String else { return }
+        var refreshed = NovelLinkDetector.classify(
+            json: json, currentURL: url, item: item,
+            browsingContents: isBrowsingContents,
+            store: NovelStore.shared)
+        if isBrowsingContents {
+            refreshed.previous = nil
+            refreshed.next = nil
+        }
+        guard refreshed != links else { return }
+        let materialChange =
+            refreshed.previous != links.previous
+            || refreshed.next != links.next
+            || refreshed.isEpisodePage != links.isEpisodePage
+        links = refreshed
+        if links.isEpisodePage {
+            isBrowsingContents = false
+            isAtTop = false
+            canReturnFromTop = false
+        }
+        if materialChange, links.isEpisodePage {
+            NovelStore.shared.recordEpisodeLinks(
+                itemID: item.id, current: url,
+                previous: links.previous, next: links.next)
+            updateCurrentEpisode()
+            NovelStore.shared.recordEpisode(
+                itemID: item.id, url: url,
+                episode: currentEpisode,
+                hasNext: links.next != nil ? true : nil)
+        }
+    }
+
+    /// The judgement check screen opens on a fresh
+    /// extraction of the page being shown.
+    func refreshLinkInspection() async {
+        guard let page, let item, let url = currentURL,
+              scannedURL == url else { return }
+        await refreshLinks(page: page, item: item,
+                           currentURL: url)
     }
 
     private func scrollToTop(page: WebPage, currentURL: URL) async {
@@ -3331,7 +3511,7 @@ final class NovelBrowserController: ObservableObject {
     private func updateAutoAdvance(page: WebPage, settings: NovelSettings) {
         guard isAutoRunning, isDetermined, links.isEpisodePage, links.next != nil else {
             countdown = nil
-            remainingSeconds = nil
+            setRemainingSeconds(nil)
             return
         }
         let metrics = scrollMetrics(page: page)
@@ -3342,7 +3522,7 @@ final class NovelBrowserController: ObservableObject {
             }
             guard metrics.atBottom else {
                 countdown = nil
-                remainingSeconds = settings.autoSeconds
+                setRemainingSeconds(settings.autoSeconds)
                 return
             }
         }
@@ -3357,10 +3537,10 @@ final class NovelBrowserController: ObservableObject {
         let elapsed = lastTickAt.map { now.timeIntervalSince($0) } ?? 0.25
         lastTickAt = now
         countdown = (countdown ?? Double(settings.autoSeconds)) - min(max(elapsed, 0), 2)
-        remainingSeconds = max(0, Int(ceil(countdown ?? 0)))
+        setRemainingSeconds(max(0, Int(ceil(countdown ?? 0))))
         if (countdown ?? 1) <= 0 {
             countdown = nil
-            remainingSeconds = nil
+            setRemainingSeconds(nil)
             goNext()
         }
     }
@@ -4754,7 +4934,7 @@ struct NovelDomainSettingsView: View {
                 }
                 Button("キャンセル", role: .cancel) {}
             } message: {
-                Text("前へ文言と次へ文言に、初期文言の一覧を登録します。「前のエピソード」と「次のエピソード」は前方一致、他は完全一致です。登録したあとは自由に編集できます。")
+                Text("前へ文言と次へ文言に、カクヨムと小説家になろうの前へ・次へリンクのid・classを、部分一致で登録します。登録したあとは自由に編集できます。")
             }
             .confirmationDialog(
                 "前へ・次へ文言をクリアしますか？",
@@ -4879,18 +5059,26 @@ struct NovelLinkJudgementView: View {
                     title: "前へ",
                     text: inspection.previousText,
                     url: inspection.previousURL,
-                    reason: inspection.previousReason)
+                    reason: inspection.previousReason,
+                    elementID: inspection.previousElementID,
+                    elementClass:
+                        inspection.previousElementClass)
                 judgementRow(
                     title: "次へ",
                     text: inspection.nextText,
                     url: inspection.nextURL,
-                    reason: inspection.nextReason)
+                    reason: inspection.nextReason,
+                    elementID: inspection.nextElementID,
+                    elementClass:
+                        inspection.nextElementClass)
             }
             Section {
                 ForEach(inspection.nonCandidateLinks) { link in
                     Button {
-                        wordingText = link.text.isEmpty
-                            ? link.label : link.text
+                        wordingText = [link.text, link.label,
+                                       link.elementID,
+                                       link.elementClass]
+                            .first { !$0.isEmpty } ?? ""
                         matchKind = .exact
                         wordingToAdd = link
                     } label: {
@@ -4898,8 +5086,27 @@ struct NovelLinkJudgementView: View {
                             alignment: .leading, spacing: 2
                         ) {
                             Text(link.text.isEmpty
-                                 ? link.label : link.text)
+                                 && link.label.isEmpty
+                                 ? "（文言なし）"
+                                 : link.text.isEmpty
+                                     ? link.label : link.text)
                                 .foregroundStyle(.primary)
+                            if !link.label.isEmpty,
+                               link.label != link.text {
+                                Text("補助文言：\(link.label)")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                            if !link.elementID.isEmpty {
+                                Text("id：\(link.elementID)")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                            if !link.elementClass.isEmpty {
+                                Text("class：\(link.elementClass)")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
                             Text(link.decision)
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
@@ -4926,6 +5133,9 @@ struct NovelLinkJudgementView: View {
         }
         .navigationTitle("前へ・次へ判定を確認")
         .navigationBarTitleDisplayMode(.inline)
+        .task {
+            await controller.refreshLinkInspection()
+        }
         .sheet(item: $wordingToAdd) { _ in
             NavigationStack {
                 Form {
@@ -4997,16 +5207,29 @@ struct NovelLinkJudgementView: View {
     @ViewBuilder
     private func judgementRow(
         title: String, text: String?, url: URL?,
-        reason: String?
+        reason: String?, elementID: String?,
+        elementClass: String?
     ) -> some View {
         VStack(alignment: .leading, spacing: 2) {
             Text(title)
                 .font(.subheadline.weight(.semibold))
             if let url {
-                Text(text ?? "")
+                Text(text?.isEmpty == false
+                     ? text ?? "" : "（文言なし）")
                 Text(reason ?? "")
                     .font(.caption)
                     .foregroundStyle(.secondary)
+                if let elementID, !elementID.isEmpty {
+                    Text("id：\(elementID)")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                if let elementClass,
+                   !elementClass.isEmpty {
+                    Text("class：\(elementClass)")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
                 Text(url.absoluteString)
                     .font(.caption2)
                     .foregroundStyle(.secondary)
