@@ -28,7 +28,7 @@
           "version": "7.88",
           "buildVersion": "288",
           "date": "2026-12-29T07:53:06Z",
-          "localizedDescription": "毎日ちょっとずつ 7.88",
+          "localizedDescription": "- ポモドーロの終了音と時報の音に「なし」を追加しました。通知は出ますが音は鳴りません。",
           "downloadURL": "https://github.com/ya-builds/hello-ios-app/releases/download/v7.88/HelloApp.ipa",
           "size": 16782824,
           "sha256": "a3996949f61fac27b9aca7784b05e33368de14415b012cedb65ac37e0d51db14",
