@@ -20,7 +20,7 @@
       "version": "7.83",
       "buildVersion": "283",
       "versionDate": "2026-12-29T05:34:50Z",
-      "versionDescription": "毎日ちょっとずつ 7.83",
+      "versionDescription": "前へ・次へ文言ごとに完全一致・前方一致・後方一致・部分一致を選べるようにし、優先順位の並び替えと文言のクリアもできるようにしました。",
       "downloadURL": "https://github.com/ya-builds/hello-ios-app/releases/download/v7.83/HelloApp.ipa",
       "size": 14887893,
       "versions": [
@@ -28,7 +28,7 @@
           "version": "7.83",
           "buildVersion": "283",
           "date": "2026-12-29T05:34:50Z",
-          "localizedDescription": "毎日ちょっとずつ 7.83",
+          "localizedDescription": "前へ・次へ文言ごとに完全一致・前方一致・後方一致・部分一致を選べるようにし、優先順位の並び替えと文言のクリアもできるようにしました。",
           "downloadURL": "https://github.com/ya-builds/hello-ios-app/releases/download/v7.83/HelloApp.ipa",
           "size": 14887893,
           "sha256": "4f19eb8be7b2fbbf1351f6f9644755ea10d35b347390644d3674257e43a2d5bc",
