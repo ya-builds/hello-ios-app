@@ -28,7 +28,7 @@
           "version": "7.87",
           "buildVersion": "287",
           "date": "2026-12-29T07:45:16Z",
-          "localizedDescription": "毎日ちょっとずつ 7.87",
+          "localizedDescription": "- 小説ドメイン設定で、「初期文言を登録」と「本文・目次の文言をクリア」を本文・目次の枠の外へ移しました。\n- 一覧で更新して基準ページを読み込んだ小説サイトは、開いていなくても話数を表示するようにしました。\n- サイト表示の右上メニューに「編集」を追加しました。",
           "downloadURL": "https://github.com/ya-builds/hello-ios-app/releases/download/v7.87/HelloApp.ipa",
           "size": 16783527,
           "sha256": "802966906335345cd0bd15a25a9a917c6077fbdc82ef7cae1b9fe190936fea85",
