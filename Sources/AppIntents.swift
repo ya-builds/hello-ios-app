@@ -127,6 +127,63 @@ struct PocketLinkTagQuery: EntityStringQuery {
     }
 }
 
+/// One added 過ごし方, offered by the Shortcuts action
+/// from the same active added-style list the in-app
+/// repeat editor's choices are built from. 通常の日／
+/// 休みの日 keep their own repeat kinds and are not
+/// offered here.
+struct PocketLinkDayStyleEntity: AppEntity {
+    static var typeDisplayRepresentation =
+        TypeDisplayRepresentation(name: "過ごし方")
+    static var defaultQuery = PocketLinkDayStyleQuery()
+
+    var id: String
+    var title: String
+
+    var displayRepresentation: DisplayRepresentation {
+        DisplayRepresentation(title: "\(title)")
+    }
+}
+
+struct PocketLinkDayStyleQuery: EntityStringQuery {
+    func entities(
+        for identifiers: [String]
+    ) async throws -> [PocketLinkDayStyleEntity] {
+        // A style deleted after a shortcut was made still
+        // resolves by id, so the action can refuse it with
+        // a message instead of failing to resolve.
+        identifiers.compactMap { id in
+            DayStyleStore.style(id: id).map {
+                PocketLinkDayStyleEntity(
+                    id: $0.id, title: $0.name)
+            }
+        }
+    }
+
+    func entities(
+        matching string: String
+    ) async throws -> [PocketLinkDayStyleEntity] {
+        DayStyleStore.activeAddedStyles()
+            .filter {
+                string.isEmpty
+                    || $0.name.localizedCaseInsensitiveContains(
+                        string)
+            }
+            .map {
+                PocketLinkDayStyleEntity(
+                    id: $0.id, title: $0.name)
+            }
+    }
+
+    func suggestedEntities(
+    ) async throws -> [PocketLinkDayStyleEntity] {
+        DayStyleStore.activeAddedStyles().map {
+            PocketLinkDayStyleEntity(
+                id: $0.id, title: $0.name)
+        }
+    }
+}
+
 struct OpenPocketLinkSiteIntent: AppIntent {
     static var title: LocalizedStringResource = "サイトを開く"
     static var description = IntentDescription("毎日ちょっとずつで指定したサイトを開きます。")
@@ -202,15 +259,30 @@ enum PocketLinkTaskDeadline: String, AppEnum {
     }
 }
 
+/// The repeat kinds of the Shortcuts action: the same
+/// kinds, in the same order and wording, as the shared
+/// repeat choices (`TaskRepeatOption`). The day-style
+/// kinds name their added 過ごし方 through the separate
+/// 過ごし方 parameter, because an AppEnum's cases are
+/// fixed while added styles are registered by the user;
+/// together they offer the same choices as the in-app
+/// editor.
 enum PocketLinkTaskRepeat: String, AppEnum {
     case once
     case daily
     case normalDays
     case restDays
+    case dayStyle
     case weekdays
     case weekends
     case weekly
     case monthly
+    case monthlyWeekday
+    case monthlyNormalDay
+    case monthlyLastNormalDay
+    case monthlyDayStyle
+    case monthlyLastDayStyle
+    case monthlyLastDay
     case yearly
     case everyDays
     case everyWeeks
@@ -221,10 +293,17 @@ enum PocketLinkTaskRepeat: String, AppEnum {
         .daily: "毎日",
         .normalDays: "通常の日",
         .restDays: "休みの日",
+        .dayStyle: "過ごし方",
         .weekdays: "平日（月〜金）",
         .weekends: "土日",
         .weekly: "曜日指定",
         .monthly: "毎月",
+        .monthlyWeekday: "毎月第○曜日",
+        .monthlyNormalDay: "通常の日の○日目",
+        .monthlyLastNormalDay: "通常の日の最後の日",
+        .monthlyDayStyle: "過ごし方の○日目",
+        .monthlyLastDayStyle: "過ごし方の最後の日",
+        .monthlyLastDay: "月末",
         .yearly: "毎年○月○日",
         .everyDays: "○日ごと",
         .everyWeeks: "○週間ごと"
@@ -269,10 +348,13 @@ struct AddPocketLinkTaskIntent: AppIntent {
     @Parameter(title: "繰り返し", default: .once)
     var repeatKind: PocketLinkTaskRepeat
 
-    @Parameter(title: "曜日（1=日曜〜7=土曜、曜日指定のとき）")
+    @Parameter(title: "過ごし方（繰り返しが過ごし方のとき）")
+    var dayStyle: PocketLinkDayStyleEntity?
+
+    @Parameter(title: "曜日（1=日曜〜7=土曜、曜日指定・毎月第○曜日のとき）")
     var weekdays: [Int]?
 
-    @Parameter(title: "毎月の日（毎月のとき）")
+    @Parameter(title: "日（毎月・毎月第○曜日・○日目・毎年のとき）")
     var monthDay: Int?
 
     @Parameter(title: "間隔（○日ごと・○週間ごと・nか月ごと・n年ごとのとき）")
@@ -303,6 +385,7 @@ struct AddPocketLinkTaskIntent: AppIntent {
             \.$deadlineTime
             \.$autoExpire
             \.$repeatKind
+            \.$dayStyle
             \.$weekdays
             \.$monthDay
             \.$intervalValue
@@ -318,6 +401,24 @@ struct AddPocketLinkTaskIntent: AppIntent {
         let name = taskName.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !name.isEmpty else {
             return .result(value: false, dialog: "タスク名を入力してください。")
+        }
+        // A day-style repeat names one active added
+        // 過ごし方, checked against the same shared
+        // choices as the editor and the import file.
+        // Naming none, or one deleted since the shortcut
+        // was made, adds nothing instead of saving a
+        // repeat that lands on no day.
+        if repeatKind.kind.isDayStyleKind {
+            guard let dayStyle,
+                  TaskRepeatOption.options().contains(
+                    TaskRepeatOption(
+                        kind: repeatKind.kind,
+                        styleID: dayStyle.id, label: ""))
+            else {
+                return .result(
+                    value: false,
+                    dialog: "過ごし方を選んでください。")
+            }
         }
         // Permission off: ignore silently, like links.
         guard TaskAddPermission.shortcutAllowed else {
@@ -348,6 +449,9 @@ struct AddPocketLinkTaskIntent: AppIntent {
         }
         parameters.autoExpire = autoExpire
         parameters.repeatKind = repeatKind.kind
+        parameters.repeatStyleID =
+            repeatKind.kind.isDayStyleKind
+            ? dayStyle?.id : nil
         parameters.weekdays = weekdays ?? []
         parameters.monthDay = monthDay
         parameters.intervalValue = intervalValue ?? 1

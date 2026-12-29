@@ -1808,6 +1808,13 @@ struct SettingsBackup: Codable {
     /// Registered 通常の日／休みの日 periods. Optional so older backup
     /// files still decode; missing means no registered periods.
     var dayPeriodOverrides: [DayPeriodOverride]? = nil
+    /// Every 過ごし方 record, logical deletions included.
+    /// Optional so older backup files still decode; missing
+    /// means 通常の日 and 休みの日 only. The calendar
+    /// destination identifier never travels (the name does,
+    /// and the destination is chosen again), the same rule
+    /// the 休みの日 destination has always followed.
+    var dayStyles: [DayStyle]? = nil
     var badgeCountMode: String?
     var tagDisplayOrder: [String]?
     var tagColors: [String: String]?
@@ -1899,7 +1906,8 @@ struct SettingsBackup: Codable {
              signingMinute, shortcutName, categories, globalPageZoom,
              badgeTarget, badgeTargetsByWeekday, swipeSwapped,
              badgeWeekdaysByTag, badgeDaySelectionsByTag,
-             dayPeriodOverrides, badgeCountMode, tagDisplayOrder,
+             dayPeriodOverrides, dayStyles, badgeCountMode,
+             tagDisplayOrder,
              tagColors, hiddenFromTagBarTags, excludedFromAllTags,
              hideEmptyTags,
              novelSettings,
@@ -2028,12 +2036,24 @@ extension CombinedBackup {
     /// included, so "none" stays distinct from an older
     /// backup that never recorded the field.
     func fillingCentreDataFromDatabase() -> CombinedBackup {
+        var copy = self
+        // Every exported backup carries the 過ごし方 list
+        // whichever entrance built it. The calendar
+        // destination identifier is device-local and never
+        // travels; only its name does, so the destination is
+        // chosen again after a restore.
+        copy.settings.dayStyles =
+            (copy.settings.dayStyles
+                ?? DayStyleStore.loadAll()).map { style in
+                var style = style
+                style.calendarDestinationID = ""
+                return style
+            }
         guard deletionPendingLinks == nil
                 || settings.deletedTags == nil
                 || settings.tasks?.definitionArchive == nil,
               let snapshot = CoreDatabase.currentSnapshot()
-        else { return self }
-        var copy = self
+        else { return copy }
         if copy.deletionPendingLinks == nil {
             copy.deletionPendingLinks =
                 snapshot.deletionPendingItems
@@ -2440,6 +2460,7 @@ extension SettingsBackup {
             badgeWeekdaysByTag: nil,
             badgeDaySelectionsByTag: nil,
             dayPeriodOverrides: nil,
+            dayStyles: nil,
             badgeCountMode: nil,
             tagDisplayOrder: nil,
             tagColors: nil,
@@ -2553,6 +2574,9 @@ extension SettingsBackup {
         dayPeriodOverrides = container.tolerantOptionalArray(
             DayPeriodOverride.self, forKey: .dayPeriodOverrides,
             label: AppSettings.label(.dayPeriods))
+        dayStyles = container.tolerantOptionalArray(
+            DayStyle.self, forKey: .dayStyles,
+            label: AppSettings.label(.dayStyles))
         badgeCountMode = container.tolerantOptional(
             String.self, forKey: .badgeCountMode, label: AppSettings.label(.badgeCountMode))
         tagDisplayOrder = container.tolerantOptionalArray(
@@ -2978,6 +3002,18 @@ struct PendingBackup: Identifiable {
                 settings.dayPeriodOverrides,
                 label: AppSettings.label(.dayPeriods),
                 id: \.id, seen: &periodIDs)
+            if let dayStyles = settings.dayStyles {
+                var styleIDs: Set<String> = []
+                settings.dayStyles = dayStyles.filter { style in
+                    if styleIDs.insert(style.id).inserted {
+                        return true
+                    }
+                    if !duplicates.contains(AppSettings.label(.dayStyles)) {
+                        duplicates.append(AppSettings.label(.dayStyles))
+                    }
+                    return false
+                }
+            }
             if let categories = settings.categories {
                 var seen: Set<String> = []
                 settings.categories = categories.filter {
@@ -3108,6 +3144,11 @@ extension PendingBackup {
             // here as becoming initial values.
         }
         if options.links == .replace, let settings {
+            if settings.dayStyles == nil {
+                // An older backup carries no 過ごし方 list:
+                // replacing leaves 通常の日 and 休みの日 only.
+                computed.append(AppSettings.label(.dayStyles))
+            }
             if settings.tagColors == nil {
                 computed.append("タグの色")
             }
@@ -3169,7 +3210,8 @@ extension PendingBackup {
                 "サイトの前回の実際時間", "保存ページの消し方",
                 "タグ", "タグの色", "タグの表示順",
                 AppSettings.label(.badgeWeekdaysByTag), AppSettings.label(.badgeDaySelectionsByTag),
-                AppSettings.label(.dayPeriods), "タグバーに出さないタグ",
+                AppSettings.label(.dayPeriods), AppSettings.label(.dayStyles),
+                "タグバーに出さないタグ",
                 "削除済みタグ", "削除待ちサイト"
             ]
             if linkLabels.contains(label) {
@@ -8015,6 +8057,47 @@ struct ContentView: View {
         refreshNotifications()
     }
 
+    /// Styles a task targets today, for the 過ごし方
+    /// screen's deletion guard: a style named by a repeat
+    /// (過ごし方 / 過ごし方の○日目 / 過ごし方の最後の日) of a
+    /// task that has an occurrence today.
+    private var todayTargetDayKinds: Set<DayKind> {
+        let today = DayBoundary.logicalDate(for: Date())
+        let definitionIDs = Set(taskStore.occurrences.filter {
+            $0.status != .deleted
+                && Calendar.current.isDate(
+                    $0.effectiveDay, inSameDayAs: today)
+        }.map(\.definitionID))
+        var kinds: Set<DayKind> = []
+        for definition in taskStore.definitions
+        where definitionIDs.contains(definition.id) {
+            let schedule = definition.repeatSchedule
+            if schedule.kind.isDayStyleKind,
+               let styleID = schedule.styleID {
+                kinds.insert(DayKind(styleID: styleID))
+            }
+        }
+        return kinds
+    }
+
+    /// Keeps 休みの日's own calendar destination and event
+    /// title in step with the older single-destination
+    /// settings, which the behaviour restore and the
+    /// settings reset still write. Without this the style
+    /// and the legacy fallback would disagree.
+    private func syncRestDayStyleWithLegacyHolidaySettings() {
+        var styles = DayStyleStore.loadAll()
+        guard let index = styles.firstIndex(
+            where: { $0.id == "rest" }) else { return }
+        styles[index].calendarDestinationID =
+            HolidayCalendarSettings.destinationID
+        styles[index].calendarDestinationName =
+            HolidayCalendarSettings.destinationName
+        styles[index].eventTitle =
+            HolidayCalendarSettings.eventTitle
+        DayStyleStore.saveAll(styles)
+    }
+
     private var dayPeriodSheetView: some View {
         DayPeriodManagementView(
             periods: $dayPeriods, themeColor: themeColor,
@@ -8031,7 +8114,8 @@ struct ContentView: View {
             },
             onNotificationStartChange: {
                 refreshNotifications()
-            })
+            },
+            todayTargetKinds: todayTargetDayKinds)
         .preferredColorScheme(appearanceColorScheme)
     }
 
@@ -8238,6 +8322,23 @@ struct ContentView: View {
     private func tagEditSheetView(_ category: String) -> some View {
         let isPseudo = category == "すべて" || category == "なし"
         let selection = badgeSelection(for: category)
+        // User-added 過ごし方 join the choices by name.
+        // 通常の日 / 休みの日 keep their own choices above
+        // (通常の日 / 休みの日), so they are not listed twice.
+        let customDayStyles =
+            DayStyleStore.activeAddedStyles()
+        // A selection naming a style that is no longer an
+        // active custom style (deleted, or 通常の日 /
+        // 休みの日 from a backup) stays visible as the
+        // current choice instead of showing blank.
+        let currentDayStyle = selection.kind == .dayStyle
+            ? selection.styleID.flatMap {
+                DayStyleStore.style(id: $0)
+            } : nil
+        let showsCurrentDayStyle = currentDayStyle.map {
+            style in
+            !customDayStyles.contains { $0.id == style.id }
+        } ?? false
         NavigationStack {
             Form {
                 if !isPseudo {
@@ -8353,12 +8454,42 @@ struct ContentView: View {
                         get: { selection.isTargetEnabled },
                         set: { setBadgeTargetEnabled(tag: category, on: $0) }))
                     Picker("過ごし方", selection: Binding(
-                        get: { selection.kind },
-                        set: { setBadgeSelectionKind(tag: category, kind: $0) })) {
+                        get: {
+                            selection.kind == .dayStyle
+                                ? "style:\(selection.styleID ?? "")"
+                                : "kind:\(selection.kind.rawValue)"
+                        },
+                        set: { choice in
+                            if choice.hasPrefix("style:") {
+                                setBadgeDayStyle(
+                                    tag: category,
+                                    styleID: String(
+                                        choice.dropFirst(6)))
+                            } else if let kind = DaySelectionKind(
+                                rawValue: String(
+                                    choice.dropFirst(5))) {
+                                setBadgeSelectionKind(
+                                    tag: category, kind: kind)
+                            }
+                        })) {
                         ForEach(DaySelectionKind.allCases.filter {
-                            category != "すべて" || $0 != .linkedToAll
+                            $0 != .dayStyle
+                                && (category != "すべて"
+                                    || $0 != .linkedToAll)
                         }) { kind in
-                            Text(kind.label).tag(kind)
+                            Text(kind.label)
+                                .tag("kind:\(kind.rawValue)")
+                        }
+                        ForEach(customDayStyles) { style in
+                            Text(style.name)
+                                .tag("style:\(style.id)")
+                        }
+                        if showsCurrentDayStyle,
+                           let currentDayStyle {
+                            Text(currentDayStyle.isDeleted
+                                ? "\(currentDayStyle.name)（削除済み）"
+                                : currentDayStyle.name)
+                                .tag("style:\(currentDayStyle.id)")
                         }
                     }
                     .tint(.primary)
@@ -8795,7 +8926,7 @@ struct ContentView: View {
             }
         }
     } message: {
-        Text("次の設定が初期値に戻ります。表示・動作（表示形式、最初に表示するタグ、取得条件、並び替え、起動時、アプリの文字サイズ、サイトの文字サイズ、標準のバッジ対象と過ごし方、過ごし方の期間、過ごし方ごとの通知開始時刻、休暇の予定名と登録先カレンダー（カレンダー側に入れた予定は消えません）、スワイプ左右を入れ替え、済み・やらないの表示、自動更新・保存、繰り返しの作成予定を表示、サイト設定の並び替えと絞り込み）、キャラクター・テーマ色・テーマ選択と特別背景・背景画像（写真も削除されます）・アプリアイコン、ウィジェット／Live Activity／Dynamic Island（ウィジェットの文字サイズ・色を含む新しいウィジェットの初期値、背景写真も削除されます）、Apple Watch、ポモドーロ（プリセットも消えます）、ヘルスケア、天気、未完了通知ルール、時報（全部消えます）、日替わり処理で昨日分の通知を消す設定、リマインダー（全部消えます）、署名通知とバックアップ通知、自動バックアップ（保存先・世代・曜日、保存ページを含める頻度・回数、Cookieを含めるかどうか、バックアップ後に自動お掃除）と同期コピー先、タイムアウト、タグ色・タグバー非表示・タグ表示順、日替わり時刻、小説モードの文字サイズと小説ドメイン設定を含む小説モード設定、タスク追加許可、共有シート追加の確認画面、Face IDロック。\n消えないもの: 登録サイト、タスク、済み記録・スタンプ、ポイント・解放、各サイトの記録（保存ページや小説の続き位置も消えません）、長押しで個別に変えたウィジェット設定（初期化とバックアップの対象外です）、ダウンロード済みのポモドーロ環境音。")
+        Text("次の設定が初期値に戻ります。表示・動作（表示形式、最初に表示するタグ、取得条件、並び替え、起動時、アプリの文字サイズ、サイトの文字サイズ、標準のバッジ対象とタグごとの過ごし方、過ごし方の期間、過ごし方ごとの通知開始時刻、休みの日の予定名と登録先カレンダー（カレンダー側に入れた予定は消えません）、スワイプ左右を入れ替え、済み・やらないの表示、自動更新・保存、繰り返しの作成予定を表示、サイト設定の並び替えと絞り込み）、キャラクター・テーマ色・テーマ選択と特別背景・背景画像（写真も削除されます）・アプリアイコン、ウィジェット／Live Activity／Dynamic Island（ウィジェットの文字サイズ・色を含む新しいウィジェットの初期値、背景写真も削除されます）、Apple Watch、ポモドーロ（プリセットも消えます）、ヘルスケア、天気、未完了通知ルール、時報（全部消えます）、日替わり処理で昨日分の通知を消す設定、リマインダー（全部消えます）、署名通知とバックアップ通知、自動バックアップ（保存先・世代・曜日、保存ページを含める頻度・回数、Cookieを含めるかどうか、バックアップ後に自動お掃除）と同期コピー先、タイムアウト、タグ色・タグバー非表示・タグ表示順、日替わり時刻、小説モードの文字サイズと小説ドメイン設定を含む小説モード設定、タスク追加許可、共有シート追加の確認画面、Face IDロック。\n消えないもの: 過ごし方（名前・色・印と、増やした過ごし方の登録先カレンダー・予定名）、登録サイト、タスク、済み記録・スタンプ、ポイント・解放、各サイトの記録（保存ページや小説の続き位置も消えません）、長押しで個別に変えたウィジェット設定（初期化とバックアップの対象外です）、ダウンロード済みのポモドーロ環境音。")
     }
     .onAppear {
         pageDiagnosticText = PageDiagnostic.text
@@ -10833,6 +10964,12 @@ struct ContentView: View {
                 .holidayCalendarEventTitle)),
             for: .holidayCalendarEventTitle)
         HolidayCalendarSettings.clearDestination()
+        // The 過ごし方 themselves (names, colours, marks, and
+        // a user-added style's calendar destination and
+        // event title) are not deleted by the reset; only
+        // 休みの日's destination and title return to their
+        // initial values with the legacy settings above.
+        syncRestDayStyleWithLegacyHolidaySettings()
         // 過ごし方ごとの通知開始時刻 returns to 「いつも通り」
         // for every kind.
         DayKindNotificationStartStore.reset()
@@ -12148,7 +12285,35 @@ struct ContentView: View {
                         // exact legacy meaning via derivation.
                         badgeDaySelectionsByTagRaw = ""
                     }
-                    // Older backup: no registered periods.
+                    // Older backup: no registered periods,
+                    // and 通常の日 / 休みの日 only. The
+                    // destination identifier never travels,
+                    // so a restored style starts with no
+                    // destination (休みの日 takes the one
+                    // chosen on the restore screen, applied
+                    // with the behaviour settings below).
+                    DayStyleStore.saveAll(
+                        (settings.dayStyles ?? []).map { style in
+                            var style = style
+                            style.calendarDestinationID = ""
+                            if style.id == "rest",
+                               !options.appearanceAndBehavior {
+                                // Behaviour settings are not
+                                // applied, so 休みの日 keeps
+                                // this device's destination and
+                                // title instead of the file's.
+                                style.calendarDestinationID =
+                                    HolidayCalendarSettings
+                                        .destinationID
+                                style.calendarDestinationName =
+                                    HolidayCalendarSettings
+                                        .destinationName
+                                style.eventTitle =
+                                    HolidayCalendarSettings
+                                        .eventTitle
+                            }
+                            return style
+                        })
                     dayPeriods = settings.dayPeriodOverrides ?? []
                     DayPeriodStore.save(dayPeriods)
                     if let kinds = settings.tasks?.tagKinds {
@@ -12213,6 +12378,21 @@ struct ContentView: View {
                             merged[tag] = Set(days)
                         }
                         badgeWeekdaysByTag = merged
+                    }
+                    // Adding never overwrites a style that
+                    // is already here (a deleted one stays
+                    // deleted); only styles the file adds
+                    // join, with no calendar destination.
+                    if let importedStyles = settings.dayStyles {
+                        var mergedStyles = DayStyleStore.loadAll()
+                        for style in importedStyles
+                        where !mergedStyles.contains(
+                            where: { $0.id == style.id }) {
+                            var style = style
+                            style.calendarDestinationID = ""
+                            mergedStyles.append(style)
+                        }
+                        DayStyleStore.saveAll(mergedStyles)
                     }
                     if let importedPeriods = settings.dayPeriodOverrides {
                         for period in importedPeriods
@@ -12684,6 +12864,7 @@ struct ContentView: View {
                 } else {
                     HolidayCalendarSettings.clearDestination()
                 }
+                syncRestDayStyleWithLegacyHolidaySettings()
                 // Missing in an older backup means every
                 // 過ごし方 is 「いつも通り」; a written value
                 // is restored as written.
@@ -12726,6 +12907,7 @@ struct ContentView: View {
                         .holidayCalendarEventTitle)),
                     for: .holidayCalendarEventTitle)
                 HolidayCalendarSettings.clearDestination()
+                syncRestDayStyleWithLegacyHolidaySettings()
                 DayKindNotificationStartStore.reset()
             }
             if initialCategory != "すべて", initialCategory != "なし",
@@ -13395,6 +13577,16 @@ struct ContentView: View {
                 ? [2, 3, 4, 5, 6] : Array(covered).sorted()
         }
         selection.kind = kind
+        setBadgeSelection(tag: tag, selection: selection)
+    }
+
+    /// Chooses one user-added 過ごし方 as a tag's target
+    /// days. The weekdays and the on/off switch stay as
+    /// they are, like every other kind change.
+    private func setBadgeDayStyle(tag: String, styleID: String) {
+        var selection = badgeSelection(for: tag)
+        selection.kind = .dayStyle
+        selection.styleID = styleID
         setBadgeSelection(tag: tag, selection: selection)
     }
 
@@ -14091,7 +14283,8 @@ struct ContentView: View {
                 "globalPageZoom", "badgeTarget",
                 "badgeTargetsByWeekday", "swipeSwapped",
                 "badgeWeekdaysByTag", "badgeDaySelectionsByTag",
-                "dayPeriodOverrides", "badgeCountMode",
+                "dayPeriodOverrides", "dayStyles",
+                "badgeCountMode",
                 "tagDisplayOrder", "tagColors",
                 "hiddenFromTagBarTags", "excludedFromAllTags",
                 "hideEmptyTags",
@@ -14489,6 +14682,7 @@ extension URL: @retroactive Identifiable { public var id: String { absoluteStrin
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("7.99", ["過ごし方を増やせるようにしました。"]),
         ("7.98", ["過ごし方ごとに、未完了通知を始める時刻を設定できるようにしました。サイト更新が時間切れになる問題を直しました。"]),
         ("7.97", ["小説画面を見直しました。"]),
         ("7.96", [
@@ -18165,6 +18359,7 @@ struct ReminderEditView: View {
                             monthDay: schedule.monthDay,
                             intervalValue: schedule.intervalValue,
                             yearMonth: schedule.yearMonth,
+                            styleID: schedule.styleID,
                             normalDayShift: schedule.normalDayShift,
                             startDay: schedule.startDay,
                             endDay: schedule.kind == .once

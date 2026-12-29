@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 func dayPeriodRangeText(_ period: DayPeriodOverride) -> String {
     func text(_ key: String) -> String {
@@ -19,14 +20,19 @@ func dayPeriodRangeText(_ period: DayPeriodOverride) -> String {
     return "\(text(period.startDayKey))〜\(text(period.endDayKey))"
 }
 
-/// 「通常の日／休みの日」 management screen, opened from
-/// 設定→動作→基本動作. Picks a span on a month calendar (tap the
-/// first day, then the last day) and whether the span is 通常の日 or
-/// 休みの日. Registered periods overlapping the displayed month are
-/// listed under the calendar; tapping one switches to editing it.
-/// Adding, changing and deleting keep this screen open. Unregistered
-/// days follow the calendar (Saturdays, Sundays and Japanese national
-/// holidays are 休みの日, other weekdays are 通常の日).
+/// 過ごし方 management screen, opened from 設定→動作→基本動作.
+/// The tabs at the top are the active 過ごし方 (通常の日, 休みの日
+/// and any the user added); under the tabs sit the selected
+/// style's own settings (calendar destination and event title,
+/// except 通常の日 which never registers to a calendar, and its
+/// 通知開始時刻), then a month calendar for registering a span
+/// of the selected style. Registering a span replaces the
+/// overlapping part of any period already there. Registered
+/// periods overlapping the displayed month are listed under the
+/// calendar; tapping one switches to editing it. Adding,
+/// changing and deleting keep this screen open. Unregistered
+/// days follow the calendar (Saturdays, Sundays and Japanese
+/// national holidays are 休みの日, other weekdays are 通常の日).
 struct DayPeriodManagementView: View {
     @Environment(\.dismiss) private var dismiss
 
@@ -42,7 +48,17 @@ struct DayPeriodManagementView: View {
     /// Called after a 通知開始時刻 row is saved, so the
     /// caller can rebuild the notification reservations.
     var onNotificationStartChange: () -> Void = {}
+    /// Styles a task targets today (the caller judges this
+    /// from today's task occurrences and their repeats). A
+    /// style in here cannot be deleted today.
+    var todayTargetKinds: Set<DayKind> = []
 
+    /// Every 過ごし方 record, logical deletions included, as
+    /// last read from DayStyleStore. The tabs show the active
+    /// ones; saves write the whole list back so a deleted
+    /// record is never dropped by an unrelated edit here.
+    @State private var styles: [DayStyle] =
+        DayStyleStore.loadAll()
     @State private var editingID: UUID?
     @State private var kind: DayKind = .rest
     @State private var startDay: Date
@@ -62,14 +78,20 @@ struct DayPeriodManagementView: View {
     @State private var showingCalendarPicker = false
     @State private var showingCalendarPermission = false
     @State private var calendarFailure: String?
-    @State private var eventTitleDraft =
-        HolidayCalendarSettings.eventTitle
+    /// Event-title draft for the selected style only; loaded
+    /// when the tab changes and committed back to that style.
+    @State private var eventTitleDraft = ""
     @FocusState private var eventTitleFocused: Bool
     /// 過ごし方ごとの通知開始時刻 as shown on this screen; a
     /// kind with no entry reads 「いつも通り」.
     @State private var notificationStarts:
         [DayKind: Int] = DayKindNotificationStartStore.load()
     @State private var editingStartKind: DayKind?
+    /// The style being added (nil id yet) or renamed /
+    /// recoloured in the editor sheet.
+    @State private var styleEditorDraft: DayStyle?
+    @State private var deletingStyle: DayStyle?
+    @State private var deleteBlockedStyle: DayStyle?
 
     init(periods: Binding<[DayPeriodOverride]>,
          themeColor: Color = .teal,
@@ -78,12 +100,14 @@ struct DayPeriodManagementView: View {
             -> DayPeriodTaskReflectionPlan? = { _, _ in nil },
          onReflectTasks: @escaping (DayPeriodTaskReflectionPlan)
             -> Void = { _ in },
-         onNotificationStartChange: @escaping () -> Void = {}) {
+         onNotificationStartChange: @escaping () -> Void = {},
+         todayTargetKinds: Set<DayKind> = []) {
         _periods = periods
         self.themeColor = themeColor
         self.onChange = onChange
         self.onReflectTasks = onReflectTasks
         self.onNotificationStartChange = onNotificationStartChange
+        self.todayTargetKinds = todayTargetKinds
         let calendar = Calendar.current
         let today = DayBoundary.logicalDate(for: Date())
         _startDay = State(initialValue: today)
@@ -94,13 +118,58 @@ struct DayPeriodManagementView: View {
 
     private var calendar: Calendar { Calendar.current }
 
+    private var activeStyles: [DayStyle] {
+        styles.filter { !$0.isDeleted }
+    }
+
+    private func style(for kind: DayKind) -> DayStyle? {
+        styles.first { $0.id == kind.rawValue }
+    }
+
+    private var selectedStyle: DayStyle? {
+        style(for: kind)
+    }
+
+    private var normalStyleName: String {
+        style(for: .normal)?.name ?? "通常の日"
+    }
+
+    private var restStyleName: String {
+        style(for: .rest)?.name ?? "休みの日"
+    }
+
+    /// Writes the whole list (deleted records included) and
+    /// reads it back, so the tabs and every label on this
+    /// screen follow the stored names, colours and marks.
+    private func saveStyles(_ updated: [DayStyle]) {
+        DayStyleStore.saveAll(updated)
+        styles = DayStyleStore.loadAll()
+    }
+
+    private func updateStyle(
+        id: String, _ change: (inout DayStyle) -> Void
+    ) {
+        var updated = styles
+        guard let index = updated.firstIndex(
+            where: { $0.id == id }) else { return }
+        change(&updated[index])
+        saveStyles(updated)
+    }
+
     private var draft: DayPeriodOverride {
         DayPeriodOverride(id: editingID ?? UUID(),
                           startDay: startDay, endDay: endDay, kind: kind)
     }
 
-    private var overlapsExisting: Bool {
-        hasSelection && periods.contains { $0.id != editingID && $0.overlaps(draft) }
+    /// Periods (other than the one being edited) that the
+    /// selected span overlaps. Saving replaces the
+    /// overlapping part of each of these; the parts outside
+    /// the span stay registered as they were.
+    private var overlappingPeriods: [DayPeriodOverride] {
+        guard hasSelection else { return [] }
+        return periods.filter {
+            $0.id != editingID && $0.overlaps(draft)
+        }
     }
 
     private var daysInMonth: [Date?] {
@@ -167,12 +236,16 @@ struct DayPeriodManagementView: View {
     }
 
     private func load(_ period: DayPeriodOverride) {
+        if kind != period.kind {
+            commitEventTitle()
+        }
         hasSelection = true
         editingID = period.id
         kind = period.kind
         startDay = period.startDay ?? startDay
         endDay = period.endDay ?? endDay
         pickingEnd = false
+        loadSelectedStyleSettings()
     }
 
     /// Back to a fresh, unselected state (after saving, deleting or
@@ -195,29 +268,74 @@ struct DayPeriodManagementView: View {
             hasSelection = false
         }
         pendingReflection = onChange(oldPeriods, periods)
-        syncCalendar(oldPeriod: period, newPeriod: nil)
+        syncCalendar([(period, nil)])
     }
 
     /// The app-side registration is already saved; a calendar
-    /// failure is only reported, never rolled back.
-    private func syncCalendar(oldPeriod: DayPeriodOverride?,
-                              newPeriod: DayPeriodOverride?) {
+    /// failure is only reported, never rolled back. Pairs run
+    /// in order, so a replaced period's remaining part is put
+    /// back before the new span is added over it.
+    private func syncCalendar(
+        _ pairs: [(DayPeriodOverride?, DayPeriodOverride?)]
+    ) {
+        guard !pairs.isEmpty else { return }
         Task {
-            if let failure = await HolidayCalendarService.shared
-                .sync(oldPeriod: oldPeriod, newPeriod: newPeriod) {
-                calendarFailure = failure
+            var firstFailure: String?
+            for (oldPeriod, newPeriod) in pairs {
+                if let failure = await HolidayCalendarService
+                    .shared.sync(oldPeriod: oldPeriod,
+                                 newPeriod: newPeriod),
+                   firstFailure == nil {
+                    firstFailure = failure
+                }
             }
-            destinationStatus = HolidayCalendarService.shared
-                .destinationStatus()
+            if let firstFailure {
+                calendarFailure = firstFailure
+            }
+            refreshDestinationStatus()
+        }
+    }
+
+    private func refreshDestinationStatus() {
+        guard let selectedStyle else {
+            destinationStatus = .unselected
+            return
+        }
+        destinationStatus = HolidayCalendarService.shared
+            .destinationStatus(for: selectedStyle)
+    }
+
+    /// Loads the selected style's event-title draft and
+    /// destination state into the rows under the tabs.
+    private func loadSelectedStyleSettings() {
+        eventTitleDraft = selectedStyle?.eventTitle ?? ""
+        refreshDestinationStatus()
+    }
+
+    /// Saves the event-title draft onto the given style. An
+    /// empty title stays empty: the calendar side then uses
+    /// the style's name (休みの日 keeps its older 休暇
+    /// default through the legacy setting, kept in step
+    /// below so clearing the row cannot resurrect an old
+    /// destination or title through that fallback).
+    private func commitEventTitle(for kind: DayKind) {
+        guard kind != .normal,
+              let style = style(for: kind) else { return }
+        let title = eventTitleDraft.trimmingCharacters(
+            in: .whitespacesAndNewlines)
+        if style.eventTitle != title {
+            updateStyle(id: style.id) { $0.eventTitle = title }
+        }
+        if kind == .rest {
+            AppSettings.set(
+                .string(HolidayCalendarSettings
+                    .normalizedTitle(title)),
+                for: .holidayCalendarEventTitle)
         }
     }
 
     private func commitEventTitle() {
-        let title = HolidayCalendarSettings
-            .normalizedTitle(eventTitleDraft)
-        eventTitleDraft = title
-        AppSettings.set(.string(title),
-                        for: .holidayCalendarEventTitle)
+        commitEventTitle(for: kind)
     }
 
     private func chooseDestination() {
@@ -229,25 +347,150 @@ struct DayPeriodManagementView: View {
             } else {
                 showingCalendarPermission = true
             }
-            destinationStatus = HolidayCalendarService.shared
-                .destinationStatus()
+            refreshDestinationStatus()
         }
     }
 
-    /// 過ごし方ごとの通知開始時刻: one row per 過ごし方, so a
-    /// future user-added 過ごし方 carries the same row. The
-    /// value is 「いつも通り」 or a time; tapping a row opens
-    /// the editor. This setting lives only here, never also
-    /// on the notification settings screen.
+    /// The 過ごし方 tabs: every active style in registration
+    /// order, with its own mark and colour, plus the entrance
+    /// for adding one. Selecting a tab selects that style for
+    /// the settings below and for the span being registered.
     @ViewBuilder
-    private var notificationStartSection: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            ForEach(DayKind.allCases) { kind in
+    private var styleTabs: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                ForEach(activeStyles) { style in
+                    let selected = kind.rawValue == style.id
+                    Button {
+                        selectStyle(style)
+                    } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: style.symbol)
+                                .font(.caption.weight(.semibold))
+                            Text(style.name)
+                                .lineLimit(1)
+                        }
+                        .font(.subheadline.weight(
+                            selected ? .semibold : .regular))
+                        .foregroundStyle(selected
+                            ? Color.white : Color.primary)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 8)
+                        .background(selected
+                            ? Color(hex: style.colorHex)
+                            : Color.secondary.opacity(0.12),
+                            in: Capsule())
+                        .contentShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(
+                        "\(style.name)\(selected ? "、選択中" : "")")
+                    .accessibilityAddTraits(
+                        selected ? [.isButton, .isSelected]
+                                 : .isButton)
+                }
+                Button {
+                    commitEventTitle()
+                    styleEditorDraft = DayStyle(
+                        id: "", name: "",
+                        colorHex: "14B8A6", symbol: "star.fill")
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "plus")
+                            .font(.caption.weight(.semibold))
+                        Text("追加")
+                            .lineLimit(1)
+                    }
+                    .font(.subheadline)
+                    .foregroundStyle(themeColor)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
+                    .background(themeColor.opacity(0.12),
+                                in: Capsule())
+                    .contentShape(Capsule())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("過ごし方を追加")
+            }
+            .padding(.vertical, 2)
+        }
+    }
+
+    private func selectStyle(_ style: DayStyle) {
+        guard kind.rawValue != style.id else { return }
+        commitEventTitle()
+        kind = DayKind(styleID: style.id)
+        loadSelectedStyleSettings()
+    }
+
+    /// The selected style's own settings, under its tab: its
+    /// calendar destination and event title (通常の日 has
+    /// neither, as it is the unregistered-day handling), its
+    /// 通知開始時刻 and, for a user-added style only, the
+    /// entrances to rename / recolour it and to delete it.
+    /// 通常の日／休みの日 keep their fixed name, colour and
+    /// mark and cannot be deleted. These live only here,
+    /// never also on another settings screen.
+    @ViewBuilder
+    private var selectedStyleSection: some View {
+        if let style = selectedStyle {
+            VStack(alignment: .leading, spacing: 8) {
+                if style.canRegisterToCalendar {
+                    Button {
+                        chooseDestination()
+                    } label: {
+                        HStack(spacing: 8) {
+                            Text("登録先カレンダー")
+                                .foregroundStyle(.primary)
+                            Spacer(minLength: 8)
+                            Text(destinationStatus.displayText)
+                                .foregroundStyle(
+                                    destinationStatus == .missing(
+                                        name: HolidayCalendarService
+                                            .shared.destinationName(
+                                                for: style))
+                                        ? Color.orange
+                                        : Color.secondary)
+                                .lineLimit(1)
+                            Image(systemName: "chevron.right")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(
+                        "登録先カレンダー、\(destinationStatus.displayText)。タップで選ぶ")
+
+                    HStack(spacing: 8) {
+                        Text("予定名")
+                        Spacer(minLength: 8)
+                        TextField(
+                            HolidayCalendarService.shared
+                                .eventTitle(for: style),
+                            text: $eventTitleDraft)
+                            .multilineTextAlignment(.trailing)
+                            .focused($eventTitleFocused)
+                            .submitLabel(.done)
+                            .onSubmit { commitEventTitle() }
+                            .onChange(of: eventTitleFocused) {
+                                _, focused in
+                                if !focused { commitEventTitle() }
+                            }
+                    }
+
+                    Text("登録先を選ぶと、\(style.name)の期間を追加・変更・削除したときに、そのカレンダーへ1日ごとの終日予定として反映します。すでに登録済みの期間はまとめて入れません。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false,
+                                   vertical: true)
+                }
+
                 Button {
                     editingStartKind = kind
                 } label: {
                     HStack(spacing: 8) {
-                        Text("\(kind.label)の通知開始時刻")
+                        Text("通知開始時刻")
                             .foregroundStyle(.primary)
                             .lineLimit(1)
                         Spacer(minLength: 8)
@@ -265,84 +508,166 @@ struct DayPeriodManagementView: View {
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel(
-                    "\(kind.label)の通知開始時刻、\(notificationStarts[kind].map { String(format: "%d時%02d分", $0 / 60, $0 % 60) } ?? "いつも通り")。タップで選ぶ")
-            }
+                    "\(style.name)の通知開始時刻、\(notificationStarts[kind].map { String(format: "%d時%02d分", $0 / 60, $0 % 60) } ?? "いつも通り")。タップで選ぶ")
 
-            Text("未完了通知だけをその時刻まで止めます。時報とリマインダーは今まで通りです。")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
+                Text("未完了通知だけをその時刻まで止めます。時報とリマインダーは今まで通りです。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                if !style.isBuiltIn {
+                    HStack(spacing: 12) {
+                        Button {
+                            commitEventTitle()
+                            styleEditorDraft = style
+                        } label: {
+                            Label("名前・色・印を変更",
+                                  systemImage: "pencil")
+                        }
+                        Spacer(minLength: 0)
+                        Button(role: .destructive) {
+                            requestDeleteStyle(style)
+                        } label: {
+                            Label("この過ごし方を削除",
+                                  systemImage: "trash")
+                        }
+                    }
+                    .font(.subheadline)
+                }
+            }
+            .padding(12)
+            .background(Color.secondary.opacity(0.08),
+                        in: RoundedRectangle(cornerRadius: 10))
         }
-        .padding(12)
-        .background(Color.secondary.opacity(0.08),
-                    in: RoundedRectangle(cornerRadius: 10))
     }
 
-    @ViewBuilder
-    private var holidayCalendarSection: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Button {
-                chooseDestination()
-            } label: {
-                HStack(spacing: 8) {
-                    Text("登録先カレンダー")
-                        .foregroundStyle(.primary)
-                    Spacer(minLength: 8)
-                    Text(destinationStatus.displayText)
-                        .foregroundStyle(
-                            destinationStatus == .missing(
-                                name: HolidayCalendarSettings
-                                    .destinationName)
-                                ? Color.orange : Color.secondary)
-                        .lineLimit(1)
-                    Image(systemName: "chevron.right")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel(
-                "登録先カレンダー、\(destinationStatus.displayText)。タップで選ぶ")
-
-            HStack(spacing: 8) {
-                Text("予定名")
-                Spacer(minLength: 8)
-                TextField("休暇", text: $eventTitleDraft)
-                    .multilineTextAlignment(.trailing)
-                    .focused($eventTitleFocused)
-                    .submitLabel(.done)
-                    .onSubmit { commitEventTitle() }
-                    .onChange(of: eventTitleFocused) { _, focused in
-                        if !focused { commitEventTitle() }
-                    }
-            }
-
-            Text("登録先を選ぶと、休みの日を追加・変更・削除したときに、そのカレンダーへ1日ごとの終日予定として反映します。すでに登録済みの休みはまとめて入れません。")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
+    /// Deleting a user-added 過ごし方: refused while a task
+    /// targets it today; otherwise confirmed with what goes
+    /// away, then the record is kept as a logical deletion
+    /// and its registered periods (past and future alike)
+    /// are released through the same onChange path as any
+    /// other period change.
+    private func requestDeleteStyle(_ style: DayStyle) {
+        commitEventTitle()
+        if todayTargetKinds.contains(
+            DayKind(styleID: style.id)) {
+            deleteBlockedStyle = style
+        } else {
+            deletingStyle = style
         }
-        .padding(12)
-        .background(Color.secondary.opacity(0.08),
-                    in: RoundedRectangle(cornerRadius: 10))
+    }
+
+    private func deleteStyle(_ style: DayStyle) {
+        let removedPeriods = periods.filter {
+            $0.kind.rawValue == style.id
+        }
+        let oldPeriods = periods
+        periods.removeAll { $0.kind.rawValue == style.id }
+        if let editingID,
+           removedPeriods.contains(where: { $0.id == editingID }) {
+            self.editingID = nil
+            pickingEnd = false
+            hasSelection = false
+        }
+        DayStyleStore.softDelete(id: style.id)
+        styles = DayStyleStore.loadAll()
+        kind = .rest
+        loadSelectedStyleSettings()
+        pendingReflection = onChange(oldPeriods, periods)
+        syncCalendar(removedPeriods.map { ($0, nil) })
+    }
+
+    private func deleteStyleMessage(
+        _ style: DayStyle
+    ) -> String {
+        let periodCount = periods.filter {
+            $0.kind.rawValue == style.id
+        }.count
+        var sentences = [
+            "「\(style.name)」は、通知ルール・タグ・時報・繰り返しの選択肢に出なくなります。"
+        ]
+        if periodCount > 0 {
+            sentences.append(
+                "登録済みの期間\(periodCount)件は、過去・未来の分も含めて解除されます（カレンダーへ入れた予定も消えます）。")
+        } else {
+            sentences.append("登録済みの期間はありません。")
+        }
+        sentences.append(
+            "記録は残るため、過去の表示では名前がそのまま出ます。")
+        return sentences.joined()
+    }
+
+    /// The parts of `period` outside `span`: none, one, or
+    /// the two sides of a span registered over its middle.
+    /// The first remaining part keeps the period's id, so it
+    /// stays the same registration; a second part is a new
+    /// registration of the same style.
+    private func remainders(
+        of period: DayPeriodOverride,
+        outside span: DayPeriodOverride
+    ) -> [DayPeriodOverride] {
+        func dayKey(offsetFrom key: String,
+                    by days: Int) -> String? {
+            guard let date = DayTypeCalendar.date(
+                    forDayKey: key),
+                  let moved = calendar.date(
+                    byAdding: .day, value: days, to: date)
+            else { return nil }
+            return DayTypeCalendar.dayKey(for: moved)
+        }
+        var parts: [DayPeriodOverride] = []
+        if period.startDayKey < span.startDayKey,
+           let endKey = dayKey(offsetFrom: span.startDayKey,
+                               by: -1) {
+            parts.append(DayPeriodOverride(
+                id: period.id,
+                startDayKey: period.startDayKey,
+                endDayKey: endKey, kind: period.kind))
+        }
+        if span.endDayKey < period.endDayKey,
+           let startKey = dayKey(offsetFrom: span.endDayKey,
+                                 by: 1) {
+            parts.append(DayPeriodOverride(
+                id: parts.isEmpty ? period.id : UUID(),
+                startDayKey: startKey,
+                endDayKey: period.endDayKey,
+                kind: period.kind))
+        }
+        return parts
     }
 
     private func save() {
-        guard hasSelection, !overlapsExisting else { return }
+        guard hasSelection else { return }
         commitEventTitle()
         let saved = draft
         let oldPeriods = periods
         let oldPeriod = periods.first { $0.id == saved.id }
-        if let index = periods.firstIndex(where: { $0.id == saved.id }) {
+        var syncPairs: [(DayPeriodOverride?,
+                         DayPeriodOverride?)] = []
+        // Overlapping registrations are replaced over the
+        // overlapping part only; what lies outside the span
+        // stays, and its calendar events are taken out and
+        // put back only where the span actually covers them.
+        for period in overlappingPeriods {
+            let parts = remainders(of: period, outside: saved)
+            periods.removeAll { $0.id == period.id }
+            periods.append(contentsOf: parts)
+            syncPairs.append((period, parts.first))
+            for part in parts.dropFirst() {
+                syncPairs.append((nil, part))
+            }
+        }
+        if let index = periods.firstIndex(
+            where: { $0.id == saved.id }) {
             periods[index] = saved
         } else {
             periods.append(saved)
         }
         periods.sort { $0.startDayKey < $1.startDayKey }
+        syncPairs.append((oldPeriod, saved))
         pendingReflection = onChange(oldPeriods, periods)
         resetToNew()
-        syncCalendar(oldPeriod: oldPeriod, newPeriod: saved)
+        syncCalendar(syncPairs)
     }
 
     /// Short reflection explanation: only the non-zero
@@ -378,22 +703,15 @@ struct DayPeriodManagementView: View {
         NavigationStack {
             ScrollView {
                 VStack(spacing: 16) {
-                    Text("登録していない日は、土日と祝日が休みの日、それ以外の平日が通常の日です。年末年始など自分の予定に合わせて期間を登録できます。")
+                    Text("登録していない日は、土日と祝日が\(restStyleName)、それ以外の平日が\(normalStyleName)です。年末年始など自分の予定に合わせて期間を登録できます。")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                         .frame(maxWidth: .infinity, alignment: .leading)
 
-                    notificationStartSection
+                    styleTabs
 
-                    holidayCalendarSection
-
-                    Picker("種類", selection: $kind) {
-                        ForEach(DayKind.allCases) { kind in
-                            Text(kind.label).tag(kind)
-                        }
-                    }
-                    .pickerStyle(.segmented)
+                    selectedStyleSection
 
                     VStack(spacing: 16) {
                     HStack {
@@ -450,8 +768,8 @@ struct DayPeriodManagementView: View {
                         .foregroundStyle(.secondary)
                         .frame(maxWidth: .infinity, alignment: .leading)
 
-                    if overlapsExisting {
-                        Text("登録済みの期間と重なっています。重ならない期間を選んでください。")
+                    if !overlappingPeriods.isEmpty {
+                        Text("登録済みの期間と重なっている分は、この期間に置き換えます。重なっていない分はそのまま残ります。")
                             .font(.caption)
                             .foregroundStyle(.orange)
                             .frame(maxWidth: .infinity, alignment: .leading)
@@ -465,7 +783,7 @@ struct DayPeriodManagementView: View {
                             .frame(maxWidth: .infinity)
                     }
                     .buttonStyle(.borderedProminent)
-                    .disabled(!hasSelection || overlapsExisting)
+                    .disabled(!hasSelection)
 
                     if editingID != nil {
                         HStack(spacing: 12) {
@@ -484,7 +802,7 @@ struct DayPeriodManagementView: View {
                         .font(.subheadline)
                     }
 
-                    Text("色の付いた日は登録済みの期間です（月＝休みの日、太陽＝通常の日）。")
+                    Text("色と印の付いた日は登録済みの期間です。色と印は過ごし方ごとの設定です。")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                         .frame(maxWidth: .infinity, alignment: .leading)
@@ -504,8 +822,8 @@ struct DayPeriodManagementView: View {
                         ForEach(monthPeriods) { period in
                             SwipeToDeleteRow(onDelete: { deletePeriod(period) }) {
                             HStack(spacing: 8) {
-                                Image(systemName: period.kind == .rest ? "moon.fill" : "sun.max.fill")
-                                    .foregroundStyle(period.kind == .rest ? Color.indigo : Color.orange)
+                                Image(systemName: style(for: period.kind)?.symbol ?? "calendar")
+                                    .foregroundStyle(style(for: period.kind).map { Color(hex: $0.colorHex) } ?? Color.secondary)
                                 VStack(alignment: .leading, spacing: 1) {
                                     Text(dayPeriodRangeText(period))
                                         .font(.subheadline)
@@ -555,11 +873,14 @@ struct DayPeriodManagementView: View {
             }
             .onDisappear { commitEventTitle() }
             .onAppear {
+                styles = DayStyleStore.loadAll()
+                if selectedStyle == nil
+                    || selectedStyle?.isDeleted == true {
+                    kind = .rest
+                }
                 notificationStarts =
                     DayKindNotificationStartStore.load()
-                eventTitleDraft = HolidayCalendarSettings.eventTitle
-                destinationStatus = HolidayCalendarService.shared
-                    .destinationStatus()
+                loadSelectedStyleSettings()
             }
             .sheet(item: $editingStartKind) { kind in
                 DayKindNotificationStartEditor(
@@ -575,16 +896,63 @@ struct DayPeriodManagementView: View {
             }
             .sheet(isPresented: $showingCalendarPicker) {
                 HolidayCalendarPickerView(
-                    selectedID: HolidayCalendarSettings.destinationID
+                    hintName: selectedStyle.map {
+                        HolidayCalendarService.shared
+                            .destinationName(for: $0)
+                    } ?? "",
+                    selectedID: selectedStyle.map {
+                        HolidayCalendarService.shared
+                            .destinationID(for: $0)
+                    } ?? ""
                 ) { choice in
-                    if let choice {
-                        HolidayCalendarSettings.setDestination(
-                            id: choice.id, name: choice.title)
-                    } else {
-                        HolidayCalendarSettings.clearDestination()
+                    if let style = selectedStyle {
+                        updateStyle(id: style.id) {
+                            $0.calendarDestinationID =
+                                choice?.id ?? ""
+                            $0.calendarDestinationName =
+                                choice?.title ?? ""
+                        }
+                        // 休みの日 also keeps the older
+                        // single-destination setting in step,
+                        // so its fallback cannot resurrect a
+                        // destination cleared here.
+                        if style.id == "rest" {
+                            if let choice {
+                                HolidayCalendarSettings
+                                    .setDestination(
+                                        id: choice.id,
+                                        name: choice.title)
+                            } else {
+                                HolidayCalendarSettings
+                                    .clearDestination()
+                            }
+                        }
                     }
-                    destinationStatus = HolidayCalendarService.shared
-                        .destinationStatus()
+                    refreshDestinationStatus()
+                }
+            }
+            .sheet(item: $styleEditorDraft) { draft in
+                DayStyleEditorView(
+                    draft: draft,
+                    existingNames: activeStyles
+                        .filter { $0.id != draft.id }
+                        .map(\.name)
+                ) { name, colorHex, symbol in
+                    if draft.id.isEmpty {
+                        let style = DayStyle(
+                            id: UUID().uuidString,
+                            name: name, colorHex: colorHex,
+                            symbol: symbol)
+                        saveStyles(styles + [style])
+                        kind = DayKind(styleID: style.id)
+                        loadSelectedStyleSettings()
+                    } else if !draft.isBuiltIn {
+                        updateStyle(id: draft.id) {
+                            $0.name = name
+                            $0.colorHex = colorHex
+                            $0.symbol = symbol
+                        }
+                    }
                 }
             }
             .holidayCalendarPermissionAlert(
@@ -616,6 +984,40 @@ struct DayPeriodManagementView: View {
                     Text(reflectionMessage(plan))
                 }
             }
+            .alert(
+                "この過ごし方を削除しますか？",
+                isPresented: Binding(
+                    get: { deletingStyle != nil },
+                    set: { if !$0 { deletingStyle = nil } })) {
+                Button("削除", role: .destructive) {
+                    if let style = deletingStyle {
+                        deletingStyle = nil
+                        deleteStyle(style)
+                    }
+                }
+                Button("キャンセル", role: .cancel) {
+                    deletingStyle = nil
+                }
+            } message: {
+                if let style = deletingStyle {
+                    Text(deleteStyleMessage(style))
+                }
+            }
+            .alert(
+                "今日は削除できません",
+                isPresented: Binding(
+                    get: { deleteBlockedStyle != nil },
+                    set: {
+                        if !$0 { deleteBlockedStyle = nil }
+                    })) {
+                Button("閉じる", role: .cancel) {
+                    deleteBlockedStyle = nil
+                }
+            } message: {
+                if let style = deleteBlockedStyle {
+                    Text("今日は「\(style.name)」が対象のタスクがあるため、今日は削除できません。明日以降に削除してください。")
+                }
+            }
             .alert("この期間を削除しますか？",
                    isPresented: $showingDeleteConfirm) {
                 Button("削除", role: .destructive) {
@@ -636,6 +1038,12 @@ struct DayPeriodManagementView: View {
         let key = DayTypeCalendar.dayKey(for: day)
         let inDraft = hasSelection && draft.contains(dayKey: key)
         let registered = registeredKind(on: day)
+        let registeredStyle = registered.flatMap {
+            style(for: $0)
+        }
+        let draftColor = selectedStyle.map {
+            Color(hex: $0.colorHex)
+        } ?? themeColor
         let isHoliday = DayTypeCalendar.isJapaneseHoliday(day)
         Button { tap(day) } label: {
             VStack(spacing: 1) {
@@ -644,18 +1052,20 @@ struct DayPeriodManagementView: View {
                     .fontWeight(inDraft ? .bold : .regular)
                     .foregroundStyle(inDraft ? Color.white
                                      : (isHoliday ? Color.red.opacity(0.85) : Color.primary))
-                if let registered {
-                    Image(systemName: registered == .rest ? "moon.fill" : "sun.max.fill")
+                if let registeredStyle {
+                    Image(systemName: registeredStyle.symbol)
                         .font(.system(size: 8))
                         .foregroundStyle(inDraft ? Color.white.opacity(0.9)
-                                         : (registered == .rest ? Color.indigo : Color.orange))
+                                         : Color(hex: registeredStyle.colorHex))
                 } else {
                     Color.clear.frame(height: 8)
                 }
             }
             .frame(maxWidth: .infinity, minHeight: 44)
-            .background(inDraft ? themeColor
-                        : (registered != nil ? Color.secondary.opacity(0.12) : Color.clear),
+            .background(inDraft ? draftColor
+                        : (registeredStyle.map {
+                            Color(hex: $0.colorHex).opacity(0.16)
+                           } ?? Color.clear),
                         in: RoundedRectangle(cornerRadius: 8))
             .contentShape(Rectangle())
         }
@@ -818,5 +1228,153 @@ struct DayKindNotificationStartEditor: View {
                 }
             }
         }
+    }
+}
+
+/// Editor for one 過ごし方's name, colour and mark, used both
+/// for adding a style (empty id in the draft) and for
+/// changing an existing one, 通常の日 and 休みの日 included.
+/// Nothing is saved until 保存; the name must be non-empty
+/// and different from every other active style's name, so
+/// the choices elsewhere stay tellable apart.
+struct DayStyleEditorView: View {
+    @Environment(\.dismiss) private var dismiss
+
+    var draft: DayStyle
+    var existingNames: [String]
+    var onSave: (String, String, String) -> Void
+
+    @State private var name: String
+    @State private var color: Color
+    @State private var symbol: String
+
+    /// Marks offered for a 過ごし方. The current mark is always
+    /// among them when editing, even if it is not in this
+    /// list (a style restored from elsewhere), so opening
+    /// the editor never silently changes it.
+    private static let offeredSymbols = [
+        "sun.max.fill", "moon.fill", "star.fill",
+        "heart.fill", "leaf.fill", "house.fill",
+        "briefcase.fill", "book.fill", "gamecontroller.fill",
+        "airplane", "cup.and.saucer.fill", "flag.fill",
+        "music.note", "camera.fill", "gift.fill",
+        "snowflake", "umbrella.fill", "bicycle"
+    ]
+
+    init(draft: DayStyle, existingNames: [String],
+         onSave: @escaping (String, String, String) -> Void) {
+        self.draft = draft
+        self.existingNames = existingNames
+        self.onSave = onSave
+        _name = State(initialValue: draft.name)
+        _color = State(initialValue: Color(hex: draft.colorHex))
+        _symbol = State(initialValue: draft.symbol)
+    }
+
+    private var trimmedName: String {
+        name.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var nameIsDuplicate: Bool {
+        existingNames.contains(trimmedName)
+    }
+
+    private var symbols: [String] {
+        Self.offeredSymbols.contains(draft.symbol)
+            ? Self.offeredSymbols
+            : [draft.symbol] + Self.offeredSymbols
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    TextField("名前", text: $name)
+                    if nameIsDuplicate {
+                        Text("同じ名前の過ごし方があります。別の名前にしてください。")
+                            .font(.caption)
+                            .foregroundStyle(.red)
+                    }
+                } header: {
+                    Text("名前")
+                }
+                Section {
+                    ColorPicker("色", selection: $color,
+                                supportsOpacity: false)
+                } header: {
+                    Text("色")
+                }
+                Section {
+                    LazyVGrid(
+                        columns: Array(
+                            repeating: GridItem(.flexible()),
+                            count: 6),
+                        spacing: 10
+                    ) {
+                        ForEach(symbols, id: \.self) { candidate in
+                            Button {
+                                symbol = candidate
+                            } label: {
+                                Image(systemName: candidate)
+                                    .font(.title3)
+                                    .foregroundStyle(
+                                        symbol == candidate
+                                            ? Color.white : color)
+                                    .frame(maxWidth: .infinity,
+                                           minHeight: 40)
+                                    .background(
+                                        symbol == candidate
+                                            ? color
+                                            : Color.secondary
+                                                .opacity(0.10),
+                                        in: RoundedRectangle(
+                                            cornerRadius: 8))
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel(
+                                "印\(symbol == candidate ? "、選択中" : "")")
+                        }
+                    }
+                    .padding(.vertical, 4)
+                } header: {
+                    Text("印")
+                }
+            }
+            .navigationTitle(draft.id.isEmpty
+                ? "過ごし方を追加" : "名前・色・印を変更")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("キャンセル") { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("保存") {
+                        onSave(trimmedName,
+                               Self.hexString(for: color),
+                               symbol)
+                        dismiss()
+                    }
+                    .disabled(trimmedName.isEmpty
+                              || nameIsDuplicate)
+                }
+            }
+        }
+    }
+
+    /// The stored colour form ("RRGGBB"), matching how
+    /// DayStyle carries it and Color(hex:) reads it back.
+    private static func hexString(for color: Color) -> String {
+        var red: CGFloat = 0
+        var green: CGFloat = 0
+        var blue: CGFloat = 0
+        var alpha: CGFloat = 0
+        UIColor(color).getRed(&red, green: &green,
+                              blue: &blue, alpha: &alpha)
+        func byte(_ value: CGFloat) -> Int {
+            min(max(Int((value * 255).rounded()), 0), 255)
+        }
+        return String(format: "%02X%02X%02X",
+                      byte(red), byte(green), byte(blue))
     }
 }

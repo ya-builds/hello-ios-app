@@ -122,20 +122,58 @@ final class HolidayCalendarService {
     }
 
     func destinationStatus() -> HolidayCalendarDestinationStatus {
-        let id = HolidayCalendarSettings.destinationID
+        destinationStatus(
+            for: DayStyleStore.style(id: "rest") ?? .rest)
+    }
+
+    /// The destination state of one 過ごし方. The rest day
+    /// falls back to the older single-destination settings
+    /// until its own destination is stored on the style.
+    func destinationStatus(
+        for style: DayStyle
+    ) -> HolidayCalendarDestinationStatus {
+        let id = destinationID(for: style)
         guard !id.isEmpty else { return .unselected }
-        let name = HolidayCalendarSettings.destinationName
+        let name = destinationName(for: style)
         guard hasFullAccess else { return .noPermission(name: name) }
         guard let calendar = writableCalendar(id: id) else {
             return .missing(name: name)
         }
-        // Keep the stored name in step with a rename, so the
-        // display and the next backup carry the current name.
-        if calendar.title != name {
-            AppSettings.set(.string(calendar.title),
-                            for: .holidayCalendarName)
-        }
         return .selected(name: calendar.title)
+    }
+
+    func destinationID(for style: DayStyle) -> String {
+        if !style.calendarDestinationID.isEmpty {
+            return style.calendarDestinationID
+        }
+        return style.id == "rest"
+            ? HolidayCalendarSettings.destinationID : ""
+    }
+
+    func destinationName(for style: DayStyle) -> String {
+        if !style.calendarDestinationName.isEmpty {
+            return style.calendarDestinationName
+        }
+        return style.id == "rest"
+            ? HolidayCalendarSettings.destinationName : ""
+    }
+
+    func eventTitle(for style: DayStyle) -> String {
+        let title = style.eventTitle.trimmingCharacters(
+            in: .whitespacesAndNewlines)
+        if !title.isEmpty { return title }
+        return style.id == "rest"
+            ? HolidayCalendarSettings.eventTitle : style.name
+    }
+
+    /// The notes marker of one 過ごし方. The rest day keeps
+    /// the plain marker its events already carry; other
+    /// styles carry their id, so removing one style's day
+    /// never removes another style's event.
+    func marker(for style: DayStyle) -> String {
+        style.id == "rest"
+            ? HolidayCalendarSettings.marker
+            : "\(HolidayCalendarSettings.marker):\(style.id)"
     }
 
     private func writableCalendar(id: String) -> EKCalendar? {
@@ -146,75 +184,110 @@ final class HolidayCalendarService {
     }
 
     /// Applies one period operation to the destination
-    /// calendar: days that became 休みの日 are created (when
-    /// no marked event is there yet), days that stopped
-    /// being 休みの日 have every marked event removed, and
-    /// unchanged days are not touched. Returns a failure
-    /// message, or nil when there was nothing to do (no
-    /// destination chosen, or no day changed) or it worked.
-    /// The app-side registration is already saved by the
-    /// caller either way.
+    /// calendars: days that became a registered 過ごし方
+    /// are created in that style's destination (when no
+    /// marked event is there yet), days that stopped being
+    /// it have that style's marked events removed, and
+    /// unchanged days are not touched. 通常の日 is the
+    /// unregistered-day handling and never registers.
+    /// Returns a failure message, or nil when there was
+    /// nothing to do or it worked. The app-side
+    /// registration is already saved by the caller.
     func sync(oldPeriod: DayPeriodOverride?,
               newPeriod: DayPeriodOverride?) async -> String? {
-        let oldDays = restDayKeys(oldPeriod)
-        let newDays = restDayKeys(newPeriod)
-        let addedDays = newDays.subtracting(oldDays).sorted()
-        let removedDays = oldDays.subtracting(newDays).sorted()
-        guard !addedDays.isEmpty || !removedDays.isEmpty else {
-            return nil
+        // (style, added days, removed days) per style, so a
+        // change from one style to another removes from the
+        // old destination and adds to the new one.
+        var work: [(DayStyle, Set<String>, Set<String>)] = []
+        let oldStyle = oldPeriod.flatMap {
+            DayStyleStore.style(id: $0.kind.rawValue)
         }
-        let destinationID = HolidayCalendarSettings.destinationID
-        guard !destinationID.isEmpty else { return nil }
-        guard hasFullAccess else {
-            return "カレンダーへの許可がないため、カレンダーへ反映できませんでした。アプリ側の登録は保存されています。"
+        let newStyle = newPeriod.flatMap {
+            DayStyleStore.style(id: $0.kind.rawValue)
         }
-        guard let calendar = writableCalendar(id: destinationID) else {
-            return "登録先カレンダーが見つかりませんでした。アプリ側の登録は保存されています。登録先を選び直してください。"
+        if let oldStyle, oldStyle.canRegisterToCalendar {
+            let removed = dayKeys(oldPeriod).subtracting(
+                newStyle?.id == oldStyle.id
+                    ? dayKeys(newPeriod) : [])
+            if !removed.isEmpty {
+                work.append((oldStyle, [], removed))
+            }
         }
-
+        if let newStyle, newStyle.canRegisterToCalendar {
+            let added = dayKeys(newPeriod).subtracting(
+                oldStyle?.id == newStyle.id
+                    ? dayKeys(oldPeriod) : [])
+            if !added.isEmpty {
+                work.append((newStyle, added, []))
+            }
+        }
+        guard !work.isEmpty else { return nil }
         var failed = false
-        for dayKey in removedDays {
-            for event in markedEvents(on: dayKey, in: calendar) {
+        var needsPermission = false
+        var missingDestination = false
+        for (style, addedDays, removedDays) in work {
+            let destinationID = destinationID(for: style)
+            guard !destinationID.isEmpty else { continue }
+            guard hasFullAccess else {
+                needsPermission = true
+                continue
+            }
+            guard let calendar = writableCalendar(
+                id: destinationID) else {
+                missingDestination = true
+                continue
+            }
+            for dayKey in removedDays.sorted() {
+                for event in markedEvents(
+                    on: dayKey, in: calendar,
+                    marker: marker(for: style)) {
+                    do {
+                        try store.remove(
+                            event, span: .thisEvent,
+                            commit: true)
+                    } catch {
+                        failed = true
+                    }
+                }
+            }
+            for dayKey in addedDays.sorted() {
+                guard markedEvents(
+                    on: dayKey, in: calendar,
+                    marker: marker(for: style)).isEmpty,
+                      let day = DayTypeCalendar.date(
+                        forDayKey: dayKey)
+                else { continue }
+                let event = EKEvent(eventStore: store)
+                event.calendar = calendar
+                event.title = eventTitle(for: style)
+                event.isAllDay = true
+                event.startDate = day
+                event.endDate = day
+                event.notes = marker(for: style)
+                event.alarms = []
                 do {
-                    try store.remove(event, span: .thisEvent,
-                                     commit: true)
+                    try store.save(
+                        event, span: .thisEvent, commit: true)
                 } catch {
                     failed = true
                 }
             }
         }
-        for dayKey in addedDays {
-            guard markedEvents(on: dayKey, in: calendar).isEmpty,
-                  let day = DayTypeCalendar.date(forDayKey: dayKey)
-            else {
-                continue
-            }
-            let event = EKEvent(eventStore: store)
-            event.calendar = calendar
-            event.title = HolidayCalendarSettings.eventTitle
-            event.isAllDay = true
-            event.startDate = day
-            // The same day, not the next: an end on the next
-            // day shows as spanning into it. Events already
-            // registered keep their old end until re-entered.
-            event.endDate = day
-            event.notes = HolidayCalendarSettings.marker
-            event.alarms = []
-            do {
-                try store.save(event, span: .thisEvent, commit: true)
-            } catch {
-                failed = true
-            }
+        if needsPermission {
+            return "カレンダーへの許可がないため、カレンダーへ反映できませんでした。アプリ側の登録は保存されています。"
+        }
+        if missingDestination {
+            return "登録先カレンダーが見つかりませんでした。アプリ側の登録は保存されています。登録先を選び直してください。"
         }
         return failed
             ? "カレンダーへ反映できない日がありました。アプリ側の登録は保存されています。"
             : nil
     }
 
-    private func restDayKeys(
+    private func dayKeys(
         _ period: DayPeriodOverride?
     ) -> Set<String> {
-        guard let period, period.kind == .rest,
+        guard let period,
               let start = period.startDay,
               let end = period.endDay else {
             return []
@@ -235,7 +308,8 @@ final class HolidayCalendarService {
     /// not part of the match, so renaming an event in the
     /// calendar app does not lose it.
     private func markedEvents(
-        on dayKey: String, in calendar: EKCalendar
+        on dayKey: String, in calendar: EKCalendar,
+        marker: String = HolidayCalendarSettings.marker
     ) -> [EKEvent] {
         guard let day = DayTypeCalendar.date(forDayKey: dayKey),
               let nextDay = Calendar.current.date(
@@ -246,7 +320,7 @@ final class HolidayCalendarService {
             withStart: day, end: nextDay, calendars: [calendar])
         return store.events(matching: predicate).filter { event in
             event.isAllDay
-                && event.notes == HolidayCalendarSettings.marker
+                && event.notes == marker
                 && (event.recurrenceRules?.isEmpty ?? true)
                 && Calendar.current.isDate(
                     event.startDate, inSameDayAs: day)

@@ -28,7 +28,7 @@ enum AppSettingID: String, CaseIterable {
     case siteSettingsSort, swipeSwapped, hideEmptyTags
     case dayBoundaryMinutes, dayPeriods
     case holidayCalendarEventTitle, holidayCalendarID
-    case holidayCalendarName, dayKindNotificationStarts
+    case holidayCalendarName, dayKindNotificationStarts, dayStyles
     // Permissions / share sheet / Face ID lock
     case linkTaskAddAllowed, linkTaskAddConfirmation
     case shortcutTaskAddAllowed, shortcutTaskAddConfirmation
@@ -451,7 +451,12 @@ enum AppSettings {
               defaultValue: .int(0), backup: .included,
               reset: .value(.int(240)),
               note: "真夜中からの分。判定はDayBoundary。既存インストールで未保存は0:00。新規と初期化は4:00"),
-        .init(id: .dayPeriods, label: "通常の日／休みの日期間",
+        .init(id: .dayStyles, label: "過ごし方",
+              defaultsKey: "pocketLink.dayStyles",
+              defaultValue: nil,
+              backup: .included, reset: .keep,
+              note: "自分で作ったものなので初期化では消さない。DayStyleStoreが正。初期値は通常の日と休みの日だけ"),
+        .init(id: .dayPeriods, label: "過ごし方の期間",
               defaultsKey: nil, defaultValue: nil,
               backup: .included, reset: .owner,
               note: "中心データ（SQLite）。DayPeriodStoreが正"),

@@ -1,19 +1,183 @@
 import Foundation
 
-/// Whether a calendar day counts as an ordinary day or a day off.
-/// Without a registered period, Saturdays, Sundays and Japanese
-/// national holidays are days off; other weekdays are ordinary days.
-enum DayKind: String, Codable, CaseIterable, Identifiable, Equatable {
-    case normal
-    case rest
+/// One 過ごし方: a name, a colour and a mark, plus its own
+/// calendar-registration destination and event title.
+/// 通常の日 is not a registered choice but the handling of
+/// an unregistered day, so it carries no calendar
+/// registration. Deletion is logical: a deleted style leaves
+/// the choices but its record stays, so maintenance remains
+/// possible and old references keep their name.
+struct DayStyle: Identifiable, Codable, Equatable {
+    var id: String
+    var name: String
+    var colorHex: String
+    var symbol: String
+    var isDeleted: Bool = false
+    var calendarDestinationID: String = ""
+    var calendarDestinationName: String = ""
+    var eventTitle: String = ""
+
+    var isBuiltIn: Bool { id == "normal" || id == "rest" }
+    /// Only a style the user chose and registered goes to a
+    /// calendar. 通常の日 is the unregistered-day handling,
+    /// so it never does.
+    var canRegisterToCalendar: Bool { id != "normal" }
+
+    static let normal = DayStyle(
+        id: "normal", name: "通常の日",
+        colorHex: "F59E0B", symbol: "sun.max.fill")
+    static let rest = DayStyle(
+        id: "rest", name: "休みの日",
+        colorHex: "6366F1", symbol: "moon.fill",
+        eventTitle: "休暇")
+}
+
+/// Storage for the 過ごし方 list. The initial value is
+/// 通常の日 and 休みの日 only; nothing is added
+/// automatically for existing users. The rest day's
+/// calendar destination and event title are carried over
+/// from the older single-destination settings the first
+/// time the list is read, without overwriting a list that
+/// already exists.
+enum DayStyleStore {
+    static let defaultsKey = "pocketLink.dayStyles"
+
+    static func loadAll(
+        defaults: UserDefaults = .standard
+    ) -> [DayStyle] {
+        let stored = StoredJSON.load(
+            [DayStyle].self, key: defaultsKey,
+            defaults: defaults) ?? []
+        return normalised(stored)
+    }
+
+    static func activeStyles(
+        defaults: UserDefaults = .standard
+    ) -> [DayStyle] {
+        loadAll(defaults: defaults).filter { !$0.isDeleted }
+    }
+
+    /// The active styles the user added beyond 通常の日／
+    /// 休みの日, in registration order. Repeat choices and
+    /// other added-style lists all read this one list.
+    static func activeAddedStyles(
+        defaults: UserDefaults = .standard
+    ) -> [DayStyle] {
+        activeStyles(defaults: defaults).filter {
+            !$0.isBuiltIn
+        }
+    }
+
+    static func style(
+        id: String, defaults: UserDefaults = .standard
+    ) -> DayStyle? {
+        loadAll(defaults: defaults).first { $0.id == id }
+    }
+
+    static func saveAll(
+        _ styles: [DayStyle],
+        defaults: UserDefaults = .standard
+    ) {
+        StoredJSON.save(
+            normalised(styles), key: defaultsKey,
+            defaults: defaults)
+    }
+
+    /// Logical deletion: the record stays, the choices lose
+    /// it. Built-in styles are never deleted.
+    static func softDelete(
+        id: String, defaults: UserDefaults = .standard
+    ) {
+        var styles = loadAll(defaults: defaults)
+        guard let index = styles.firstIndex(
+            where: { $0.id == id && !$0.isBuiltIn })
+        else { return }
+        styles[index].isDeleted = true
+        saveAll(styles, defaults: defaults)
+    }
+
+    /// 通常の日 and 休みの日 always come first, are never
+    /// deleted, and keep their fixed name, colour and mark:
+    /// only the rest day's calendar destination and event
+    /// title are read back from a stored record. Duplicate
+    /// ids keep the first record. When no list is stored
+    /// yet, the rest day inherits the older
+    /// holiday-calendar settings as they stand.
+    private static func normalised(
+        _ stored: [DayStyle]
+    ) -> [DayStyle] {
+        var seen: Set<String> = []
+        var custom: [DayStyle] = []
+        let normal = DayStyle.normal
+        var rest = DayStyle.rest
+        for style in stored where !style.id.isEmpty
+            && seen.insert(style.id).inserted {
+            switch style.id {
+            case "normal":
+                break
+            case "rest":
+                rest.calendarDestinationID =
+                    style.calendarDestinationID
+                rest.calendarDestinationName =
+                    style.calendarDestinationName
+                rest.eventTitle = style.eventTitle
+            default: custom.append(style)
+            }
+        }
+        if stored.isEmpty {
+            rest.calendarDestinationID = AppSettings.string(
+                .holidayCalendarID)
+            rest.calendarDestinationName = AppSettings.string(
+                .holidayCalendarName)
+            let title = AppSettings.string(
+                .holidayCalendarEventTitle)
+            if !title.isEmpty { rest.eventTitle = title }
+        }
+        return [normal, rest] + custom
+    }
+}
+
+/// Which 過ごし方 a day counts as, by style id. Without a
+/// registered period, Saturdays, Sundays and Japanese
+/// national holidays are 休みの日; other weekdays are
+/// 通常の日. The stored form stays the single id string
+/// ("normal" / "rest" / a custom id), so periods, rules
+/// and backups saved before custom styles existed read
+/// back unchanged.
+struct DayKind: Codable, CaseIterable, Identifiable,
+                Equatable, Hashable {
+    var rawValue: String
+
+    init(rawValue: String) { self.rawValue = rawValue }
+    init(styleID: String) { self.rawValue = styleID }
+
+    static let normal = DayKind(rawValue: "normal")
+    static let rest = DayKind(rawValue: "rest")
 
     var id: String { rawValue }
+    var style: DayStyle? { DayStyleStore.style(id: rawValue) }
 
     var label: String {
-        switch self {
-        case .normal: return "通常の日"
-        case .rest: return "休みの日"
+        style?.name
+            ?? (self == .rest ? "休みの日" : "通常の日")
+    }
+
+    /// The styles offered as choices: logical deletions are
+    /// out, everything else in registration order.
+    static var allCases: [DayKind] {
+        DayStyleStore.activeStyles().map {
+            DayKind(styleID: $0.id)
         }
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        rawValue = try container.decode(String.self)
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.singleValueContainer()
+        try container.encode(rawValue)
     }
 }
 
@@ -105,6 +269,7 @@ enum DaySelectionKind: String, Codable, CaseIterable, Identifiable, Equatable {
     case weekends
     case weekly
     case linkedToAll
+    case dayStyle
 
     var id: String { rawValue }
 
@@ -117,6 +282,7 @@ enum DaySelectionKind: String, Codable, CaseIterable, Identifiable, Equatable {
         case .weekends: return "土日"
         case .weekly: return "曜日指定"
         case .linkedToAll: return "すべてと連動"
+        case .dayStyle: return "過ごし方"
         }
     }
 }
@@ -131,12 +297,17 @@ struct DaySelection: Codable, Equatable {
     /// separate from `kind`: turning it off keeps the chosen
     /// target days, and turning it back on reuses them.
     var isTargetEnabled: Bool
+    /// The chosen 過ごし方, only used by `.dayStyle`. Kept
+    /// for the other kinds so switching back restores it.
+    var styleID: String?
 
     init(kind: DaySelectionKind, weekdays: [Int] = [],
-         isTargetEnabled: Bool = true) {
+         isTargetEnabled: Bool = true,
+         styleID: String? = nil) {
         self.kind = kind
         self.weekdays = Array(Set(weekdays.filter { (1...7).contains($0) })).sorted()
         self.isTargetEnabled = isTargetEnabled
+        self.styleID = styleID
     }
 
     /// The selection equivalent to an existing weekday set, so settings
@@ -161,6 +332,11 @@ struct DaySelection: Codable, Equatable {
     }
 
     var label: String {
+        if kind == .dayStyle {
+            return styleID.flatMap {
+                DayStyleStore.style(id: $0)?.name
+            } ?? kind.label
+        }
         guard kind == .weekly else { return kind.label }
         let names = weekdays.sorted().map { ["日", "月", "火", "水", "木", "金", "土"][$0 - 1] }
         return names.isEmpty ? "曜日指定（曜日なし）" : names.joined(separator: "・")
@@ -181,7 +357,7 @@ struct DaySelection: Codable, Equatable {
         // Resolved against the すべて selection by the
         // dictionary helpers below; alone it covers no
         // fixed weekdays.
-        case .linkedToAll: return []
+        case .linkedToAll, .dayStyle: return []
         }
     }
 
@@ -202,6 +378,11 @@ struct DaySelection: Codable, Equatable {
             return weekday == 1 || weekday == 7
         case .weekly:
             return weekdays.contains(weekday)
+        case .dayStyle:
+            guard let styleID else { return false }
+            return DayTypeCalendar.kind(
+                for: day, overrides: overrides)
+                == DayKind(styleID: styleID)
         case .linkedToAll:
             // Only meaningful inside a tag-selection
             // dictionary, which resolves it to the すべて
@@ -343,7 +524,7 @@ extension DaySelection {
     init(from decoder: Decoder) throws {
         _ = decoder.decodeIssues
         enum CodingKeys: String, CodingKey {
-            case kind, weekdays, isTargetEnabled
+            case kind, weekdays, isTargetEnabled, styleID
         }
         let container = try decoder.container(keyedBy: CodingKeys.self)
         kind = container.tolerant(
@@ -356,6 +537,9 @@ extension DaySelection {
             Bool.self, forKey: .isTargetEnabled,
             label: "対象にするかどうか")
             ?? !(kind == .weekly && weekdays.isEmpty)
+        styleID = container.tolerantOptional(
+            String.self, forKey: .styleID,
+            label: "過ごし方", recordMissing: false)
     }
 }
 

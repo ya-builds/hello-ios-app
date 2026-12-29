@@ -57,6 +57,15 @@ struct TaskImportEntry: Decodable {
     var month: Int?
     /// "none" / "forward" / "backward".
     var normalDayShift: String?
+    /// The added 過ごし方 a day-style repeat
+    /// ("dayStyle" / "monthlyDayStyle" /
+    /// "monthlyLastDayStyle") names, by its registered
+    /// name and/or its id. Either one alone is enough;
+    /// when both are written they must name the same
+    /// active added style. 通常の日／休みの日 keep
+    /// their own repeat kinds and are not named here.
+    var repeatStyleName: String?
+    var repeatStyleID: String?
     var shortcutName: String?
     var enabled: Bool?
     var skipNextIfPending: Bool?
@@ -231,19 +240,19 @@ enum TaskImportParser {
 
         let interval = entry.interval ?? 1
         let intervalLimit: Int
-        switch kind {
-        case .monthly, .monthlyWeekday, .monthlyNormalDay,
-             .monthlyLastNormalDay, .monthlyLastDay:
+        if kind.isMonthlyKind {
             intervalLimit = 24
-        case .yearly:
-            intervalLimit = 10
-        case .everyDays:
-            intervalLimit = 365
-        case .everyWeeks:
-            intervalLimit = 52
-        case .once, .daily, .normalDays, .restDays,
-             .weekdays, .weekends, .weekly:
-            intervalLimit = 1
+        } else {
+            switch kind {
+            case .yearly:
+                intervalLimit = 10
+            case .everyDays:
+                intervalLimit = 365
+            case .everyWeeks:
+                intervalLimit = 52
+            default:
+                intervalLimit = 1
+            }
         }
         guard (1...intervalLimit).contains(interval) else {
             return .failure("間隔は1〜\(intervalLimit)にしてください。")
@@ -267,7 +276,8 @@ enum TaskImportParser {
             guard (1...5).contains(monthDay) else {
                 return .failure("何回目の曜日は1〜5（5は最終）にしてください。")
             }
-        case .monthly, .monthlyNormalDay, .yearly:
+        case .monthly, .monthlyNormalDay,
+             .monthlyDayStyle, .yearly:
             monthDay = entry.monthDay
                 ?? calendar.component(.day, from: startDay)
             guard (1...31).contains(monthDay) else {
@@ -299,6 +309,60 @@ enum TaskImportParser {
             shift = TaskNormalDayShift.isOffered(for: kind) ? parsed : .none
         }
 
+        // A day-style repeat names one added 過ごし方,
+        // checked against the same choices the in-app
+        // editor offers. Naming none, or naming a style
+        // that is not an active added one, rejects the
+        // entry instead of saving a repeat that lands on
+        // no day. For other kinds the fields are ignored,
+        // like a shift written for a kind that does not
+        // offer it.
+        var repeatStyleID: String?
+        if kind.isDayStyleKind {
+            let writtenID = normalizedRepeatStyleID(
+                entry.repeatStyleID)
+            let writtenName = (entry.repeatStyleName ?? "")
+                .trimmingCharacters(
+                    in: .whitespacesAndNewlines)
+            let addedStyles =
+                DayStyleStore.activeAddedStyles()
+            let byID = writtenID.flatMap { id in
+                addedStyles.first { $0.id == id }
+            }
+            let byName = writtenName.isEmpty ? nil
+                : addedStyles.first {
+                    $0.name == writtenName
+                }
+            if writtenID != nil, byID == nil {
+                return .failure(
+                    "過ごし方「\(writtenID ?? "")」が登録されていません。")
+            }
+            if !writtenName.isEmpty, byName == nil {
+                return .failure(
+                    "過ごし方「\(writtenName)」が登録されていません。")
+            }
+            if let byID, let byName, byID.id != byName.id {
+                return .failure(
+                    "過ごし方の名前とIDが食い違っています。")
+            }
+            guard let style = byID ?? byName else {
+                return .failure(
+                    "繰り返し「\(kind.label)」には過ごし方の名前（repeatStyleName）が必要です。")
+            }
+            // The resolved choice is one of the shared
+            // repeat options, so import, the editor and
+            // Shortcuts cannot drift apart.
+            guard TaskRepeatOption.options().contains(
+                TaskRepeatOption(
+                    kind: kind, styleID: style.id,
+                    label: ""))
+            else {
+                return .failure(
+                    "過ごし方「\(style.name)」は選べません。")
+            }
+            repeatStyleID = style.id
+        }
+
         var deadlineKind = TaskDeadlineKind.none
         var deadlineHour: Int?
         var deadlineMinute: Int?
@@ -328,6 +392,7 @@ enum TaskImportParser {
         let repeatText = taskRepeatText(
             kind: kind, weekdays: weekdays, monthDay: monthDay,
             intervalValue: interval, yearMonth: yearMonth,
+            styleID: repeatStyleID,
             normalDayShift: shift)
         let dayFormatter = DateFormatter()
         dayFormatter.locale = Locale(identifier: "ja_JP")
@@ -344,6 +409,7 @@ enum TaskImportParser {
                 repeatKind: kind, weekdays: weekdays,
                 monthDay: monthDay, intervalValue: interval,
                 yearMonth: yearMonth, normalDayShift: shift,
+                repeatStyleID: repeatStyleID,
                 estimateMinutes: estimate,
                 skipNextIfPendingExists: entry.skipNextIfPending ?? true,
                 hasStartTime: hasStartTime,
@@ -368,6 +434,7 @@ enum TaskImportParser {
             repeatKind: kind, weekdays: weekdays,
             monthDay: monthDay, intervalValue: interval,
             yearMonth: yearMonth, normalDayShift: shift,
+            repeatStyleID: repeatStyleID,
             startDay: startDay,
             hasScheduledDate: hasScheduledDate,
             endDay: endDay,
@@ -621,6 +688,7 @@ struct TaskImportPreviewView: View {
         return [
             definition.text, definition.tag,
             definition.repeatKind.rawValue,
+            definition.repeatStyleID ?? "",
             String(hasDate), String(day),
             String(definition.endDay.map {
                 calendar.startOfDay(for: $0)
@@ -642,6 +710,7 @@ struct TaskImportPreviewView: View {
         [
             template.name, template.tag, template.text,
             template.repeatKind.rawValue,
+            template.repeatStyleID ?? "",
             String(template.hour), String(template.minute),
             String(template.hasStartTime ?? true),
             template.weekdays.map(String.init)

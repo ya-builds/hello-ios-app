@@ -228,6 +228,11 @@ enum TaskRepeatKind: String, Codable, CaseIterable, Identifiable, Equatable {
     case daily
     case normalDays
     case restDays
+    /// The days of one registered 過ごし方, named by
+    /// `RepeatSchedule.styleID`. 通常の日／休みの日 keep
+    /// their own kinds above; this kind is for the styles
+    /// added beyond those two.
+    case dayStyle
     case weekdays
     case weekends
     case weekly
@@ -235,6 +240,11 @@ enum TaskRepeatKind: String, Codable, CaseIterable, Identifiable, Equatable {
     case monthlyWeekday
     case monthlyNormalDay
     case monthlyLastNormalDay
+    /// The nth day of one registered 過ごし方 in the month,
+    /// and that style's last day of the month, named by
+    /// `RepeatSchedule.styleID` like `.dayStyle`.
+    case monthlyDayStyle
+    case monthlyLastDayStyle
     case monthlyLastDay
     case yearly
     case everyDays
@@ -248,6 +258,7 @@ enum TaskRepeatKind: String, Codable, CaseIterable, Identifiable, Equatable {
         case .daily: return "毎日"
         case .normalDays: return "通常の日"
         case .restDays: return "休みの日"
+        case .dayStyle: return "過ごし方"
         case .weekdays: return "平日（月〜金）"
         case .weekends: return "土日"
         case .weekly: return "曜日指定"
@@ -255,10 +266,54 @@ enum TaskRepeatKind: String, Codable, CaseIterable, Identifiable, Equatable {
         case .monthlyWeekday: return "毎月第○曜日"
         case .monthlyNormalDay: return "通常の日の○日目"
         case .monthlyLastNormalDay: return "通常の日の最後の日"
+        case .monthlyDayStyle: return "過ごし方の○日目"
+        case .monthlyLastDayStyle: return "過ごし方の最後の日"
         case .monthlyLastDay: return "月末"
         case .yearly: return "毎年○月○日"
         case .everyDays: return "○日ごと"
         case .everyWeeks: return "○週間ごと"
+        }
+    }
+
+    /// Kinds that name one registered 過ごし方 through
+    /// `RepeatSchedule.styleID`, beyond 通常の日／休みの日.
+    var isDayStyleKind: Bool {
+        switch self {
+        case .dayStyle, .monthlyDayStyle, .monthlyLastDayStyle:
+            return true
+        default:
+            return false
+        }
+    }
+
+    /// Kinds whose days are decided by the 過ごし方 of each
+    /// day (the registered periods plus Saturdays, Sundays
+    /// and holidays), including the 通常の日／休みの日 kinds.
+    /// Judging them needs the registered periods, and they
+    /// already land on a day of the named style, so the
+    /// normal-day shift is not offered for them.
+    var isDayKindBased: Bool {
+        switch self {
+        case .normalDays, .restDays, .dayStyle,
+             .monthlyNormalDay, .monthlyLastNormalDay,
+             .monthlyDayStyle, .monthlyLastDayStyle:
+            return true
+        default:
+            return false
+        }
+    }
+
+    /// Kinds counted in months from the start day's month:
+    /// they land only in every n-th month and share the
+    /// month-interval range the editor offers.
+    var isMonthlyKind: Bool {
+        switch self {
+        case .monthly, .monthlyWeekday, .monthlyNormalDay,
+             .monthlyLastNormalDay, .monthlyDayStyle,
+             .monthlyLastDayStyle, .monthlyLastDay:
+            return true
+        default:
+            return false
         }
     }
 }
@@ -288,15 +343,7 @@ enum TaskNormalDayShift: String, Codable, CaseIterable, Identifiable, Equatable 
     /// on such a day, so shifting them would change their
     /// meaning and the choice is not shown.
     static func isOffered(for kind: TaskRepeatKind) -> Bool {
-        switch kind {
-        case .once, .normalDays, .restDays,
-             .monthlyNormalDay, .monthlyLastNormalDay:
-            return false
-        case .daily, .weekdays, .weekends, .weekly,
-             .monthly, .monthlyWeekday, .monthlyLastDay,
-             .yearly, .everyDays, .everyWeeks:
-            return true
-        }
+        kind != .once && !kind.isDayKindBased
     }
 }
 
@@ -417,6 +464,132 @@ func taskWeekdayLabel(_ weekday: Int) -> String {
     return labels[weekday - 1]
 }
 
+/// A repeat's 過ごし方 id as stored: trimmed, with a blank
+/// value meaning none. Older data has no such field at all.
+func normalizedRepeatStyleID(_ styleID: String?) -> String? {
+    let trimmed = styleID?
+        .trimmingCharacters(in: .whitespacesAndNewlines)
+    return (trimmed?.isEmpty ?? true) ? nil : trimmed
+}
+
+/// The registered name of the 過ごし方 a repeat points at.
+/// A logically deleted style keeps its record, so its name
+/// still shows; an unknown id has no name to show.
+func taskDayStyleName(styleID: String?) -> String? {
+    guard let styleID = normalizedRepeatStyleID(styleID),
+          let name = DayStyleStore.style(id: styleID)?.name,
+          !name.isEmpty
+    else { return nil }
+    return name
+}
+
+/// One repeat choice, shared by the in-app repeat editor,
+/// the task import file and the Shortcuts action. The
+/// day-style kinds appear once per added 過ごし方, named by
+/// that style; every other kind appears once. Rows are the
+/// same choice when kind and style match, whatever label
+/// they were built with.
+struct TaskRepeatOption: Identifiable, Hashable {
+    var kind: TaskRepeatKind
+    var styleID: String?
+    var label: String
+
+    var id: String { "\(kind.rawValue)|\(styleID ?? "")" }
+
+    static func == (lhs: TaskRepeatOption,
+                    rhs: TaskRepeatOption) -> Bool {
+        lhs.kind == rhs.kind && lhs.styleID == rhs.styleID
+    }
+
+    func hash(into hasher: inout Hasher) {
+        hasher.combine(kind)
+        hasher.combine(styleID)
+    }
+
+    static func label(kind: TaskRepeatKind,
+                      styleName: String?) -> String {
+        guard let styleName, !styleName.isEmpty else {
+            return kind.label
+        }
+        switch kind {
+        case .monthlyDayStyle:
+            return "\(styleName)の○日目"
+        case .monthlyLastDayStyle:
+            return "\(styleName)の最後の日"
+        default:
+            return styleName
+        }
+    }
+
+    /// The choices in the long-standing kind order, with
+    /// each added 過ごし方 (beyond 通常の日／休みの日,
+    /// which keep their own rows) placed after 休みの日
+    /// and its monthly rows after 通常の日の最後の日.
+    /// With no added style the rows are exactly the old
+    /// ones. A `current` choice naming a deleted, unknown
+    /// or built-in style keeps its own row, so an editor
+    /// opening on it shows it as it is instead of
+    /// rewriting it; outside routes pass no current row,
+    /// so only choices that can be saved are offered.
+    static func options(
+        current: TaskRepeatOption? = nil
+    ) -> [TaskRepeatOption] {
+        let addedStyles = DayStyleStore.activeAddedStyles()
+        var options: [TaskRepeatOption] = []
+        for kind in TaskRepeatKind.allCases
+        where !kind.isDayStyleKind {
+            options.append(TaskRepeatOption(
+                kind: kind, styleID: nil, label: kind.label))
+            if kind == .restDays {
+                options += addedStyles.map { style in
+                    TaskRepeatOption(
+                        kind: .dayStyle, styleID: style.id,
+                        label: label(kind: .dayStyle,
+                                     styleName: style.name))
+                }
+            }
+            if kind == .monthlyLastNormalDay {
+                options += addedStyles.map { style in
+                    TaskRepeatOption(
+                        kind: .monthlyDayStyle,
+                        styleID: style.id,
+                        label: label(
+                            kind: .monthlyDayStyle,
+                            styleName: style.name))
+                }
+                options += addedStyles.map { style in
+                    TaskRepeatOption(
+                        kind: .monthlyLastDayStyle,
+                        styleID: style.id,
+                        label: label(
+                            kind: .monthlyLastDayStyle,
+                            styleName: style.name))
+                }
+            }
+        }
+        if let current, current.kind.isDayStyleKind,
+           !options.contains(current) {
+            let anchorKinds: [TaskRepeatKind]
+            switch current.kind {
+            case .dayStyle:
+                anchorKinds = [.restDays, .dayStyle]
+            case .monthlyDayStyle:
+                anchorKinds = [.monthlyLastNormalDay,
+                               .monthlyDayStyle]
+            default:
+                anchorKinds = [.monthlyLastNormalDay,
+                               .monthlyDayStyle,
+                               .monthlyLastDayStyle]
+            }
+            let insertIndex = options.lastIndex {
+                anchorKinds.contains($0.kind)
+            }.map { $0 + 1 } ?? options.count
+            options.insert(current, at: insertIndex)
+        }
+        return options
+    }
+}
+
 /// One-line repeat label shared by task definitions and templates.
 /// `monthDay` carries the day of month for `.monthly` / `.yearly`,
 /// the nth (1...4, 5 = last) for `.monthlyWeekday`, and the nth
@@ -425,10 +598,12 @@ func taskWeekdayLabel(_ weekday: Int) -> String {
 /// interval for `.everyDays` / `.everyWeeks`, the month interval
 /// for the monthly kinds (1 = every month), and the year
 /// interval for `.yearly` (1 = every year). `yearMonth` is the
-/// month for `.yearly`.
+/// month for `.yearly`. `styleID` names the 過ごし方 for the
+/// day-style kinds, shown by its registered name.
 func taskRepeatText(kind: TaskRepeatKind, weekdays: [Int],
                     monthDay: Int, intervalValue: Int,
                     yearMonth: Int? = nil,
+                    styleID: String? = nil,
                     normalDayShift: TaskNormalDayShift = .none) -> String {
     let monthPrefix = intervalValue > 1 ? "\(intervalValue)か月ごと" : "毎月"
     let base: String
@@ -437,6 +612,8 @@ func taskRepeatText(kind: TaskRepeatKind, weekdays: [Int],
     case .daily: base = "毎日"
     case .normalDays: base = "通常の日"
     case .restDays: base = "休みの日"
+    case .dayStyle:
+        base = taskDayStyleName(styleID: styleID) ?? "過ごし方"
     case .weekdays: base = "平日"
     case .weekends: base = "土日"
     case .weekly:
@@ -456,6 +633,16 @@ func taskRepeatText(kind: TaskRepeatKind, weekdays: [Int],
         base = intervalValue > 1
             ? "\(intervalValue)か月ごと通常の日の最後の日"
             : "通常の日の最後の日"
+    case .monthlyDayStyle:
+        let name = taskDayStyleName(styleID: styleID) ?? "過ごし方"
+        base = intervalValue > 1
+            ? "\(intervalValue)か月ごと\(name)の\(monthDay)日目"
+            : "\(name)の\(monthDay)日目"
+    case .monthlyLastDayStyle:
+        let name = taskDayStyleName(styleID: styleID) ?? "過ごし方"
+        base = intervalValue > 1
+            ? "\(intervalValue)か月ごと\(name)の最後の日"
+            : "\(name)の最後の日"
     case .monthlyLastDay:
         base = intervalValue > 1 ? "\(intervalValue)か月ごと月末" : "月末"
     case .yearly:
@@ -484,6 +671,11 @@ struct RepeatSchedule: Codable, Equatable {
     var monthDay: Int
     var intervalValue: Int
     var yearMonth: Int?
+    /// The 過ごし方 id for the day-style kinds. Optional so
+    /// schedules saved before custom styles existed decode
+    /// as naming none; kept as it is for other kinds, like
+    /// the weekdays of a non-weekly kind.
+    var styleID: String?
     var normalDayShiftRaw: String?
     /// Anchor day for interval counting. Kept even when the
     /// start date itself is blank (`hasScheduledDate == false`),
@@ -501,6 +693,7 @@ struct RepeatSchedule: Codable, Equatable {
          monthDay: Int = 1,
          intervalValue: Int = 1,
          yearMonth: Int? = nil,
+         styleID: String? = nil,
          normalDayShift: TaskNormalDayShift = .none,
          startDay: Date = DayBoundary.current.logicalDate(for: Date()),
          hasScheduledDate: Bool? = nil,
@@ -512,6 +705,7 @@ struct RepeatSchedule: Codable, Equatable {
         self.monthDay = min(max(monthDay, 1), 31)
         self.intervalValue = max(intervalValue, 1)
         self.yearMonth = yearMonth.map { min(max($0, 1), 12) }
+        self.styleID = normalizedRepeatStyleID(styleID)
         self.normalDayShiftRaw = normalDayShift == .none
             ? nil : normalDayShift.rawValue
         self.startDay = Calendar.current.startOfDay(for: startDay)
@@ -523,7 +717,8 @@ struct RepeatSchedule: Codable, Equatable {
 
     private enum CodingKeys: String, CodingKey {
         case kind, weekdays, monthDay, intervalValue, yearMonth
-        case normalDayShiftRaw, startDay, hasScheduledDate, endDay
+        case styleID, normalDayShiftRaw, startDay, hasScheduledDate
+        case endDay
     }
 
     /// Tolerant decoding like the surrounding models: one bad
@@ -547,6 +742,9 @@ struct RepeatSchedule: Codable, Equatable {
         yearMonth = container.tolerantOptionalInt(
             forKey: .yearMonth, label: "繰り返しの月",
             range: 1...12)
+        styleID = normalizedRepeatStyleID(container.tolerantOptional(
+            String.self, forKey: .styleID,
+            label: "繰り返しの過ごし方", recordMissing: false))
         normalDayShiftRaw = container.tolerantOptional(
             String.self, forKey: .normalDayShiftRaw,
             label: "繰り返しの通常の日へのずらし",
@@ -578,11 +776,21 @@ struct RepeatSchedule: Codable, Equatable {
         min(max(yearMonth ?? 1, 1), 12)
     }
 
+    /// Whether the named 過ごし方 is still a choice. A
+    /// logically deleted (or unknown) style matches no day,
+    /// and the schedule keeps naming it as it is.
+    var hasActiveDayStyle: Bool {
+        guard let styleID else { return false }
+        return DayStyleStore.style(id: styleID)
+            .map { !$0.isDeleted } ?? false
+    }
+
     var repeatText: String {
         taskRepeatText(kind: kind, weekdays: weekdays,
                        monthDay: monthDay,
                        intervalValue: intervalValue,
                        yearMonth: yearMonth,
+                       styleID: styleID,
                        normalDayShift: normalDayShift)
     }
 
@@ -595,6 +803,9 @@ struct RepeatSchedule: Codable, Equatable {
         }
         if kind == .monthlyWeekday, weekdays.isEmpty {
             return "曜日を選んでください。"
+        }
+        if kind.isDayStyleKind, styleID == nil {
+            return "過ごし方を選んでください。"
         }
         if hasScheduledDateValue, let endDay,
            Calendar.current.startOfDay(for: endDay)
@@ -609,8 +820,7 @@ struct RepeatSchedule: Codable, Equatable {
     /// long-standing behaviour.
     mutating func normalizeAfterKindChange() {
         switch kind {
-        case .monthly, .monthlyWeekday, .monthlyNormalDay,
-             .monthlyLastNormalDay, .monthlyLastDay:
+        case let kind where kind.isMonthlyKind:
             intervalValue = min(max(intervalValue, 1), 24)
         case .yearly:
             intervalValue = min(max(intervalValue, 1), 10)
@@ -665,6 +875,10 @@ struct TaskDefinition: Identifiable, Codable, Equatable {
     /// saved before this setting existed decode as
     /// 「ずらさない」 and keep their current days.
     var normalDayShiftRaw: String?
+    /// The 過ごし方 id for a day-style repeat. Optional so
+    /// definitions saved before custom styles existed (and
+    /// old backups) decode as naming none.
+    var repeatStyleID: String?
     /// First scheduled day (start of day). Also the anchor for
     /// intervals: its month / year decide which months / years
     /// an n-month / n-year repeat lands in, and its day decides
@@ -741,6 +955,7 @@ struct TaskDefinition: Identifiable, Codable, Equatable {
          intervalValue: Int = 1,
          yearMonth: Int? = nil,
          normalDayShift: TaskNormalDayShift = .none,
+         repeatStyleID: String? = nil,
          startDay: Date = Date(),
          hasScheduledDate: Bool? = nil,
          endDay: Date? = nil,
@@ -772,6 +987,7 @@ struct TaskDefinition: Identifiable, Codable, Equatable {
         self.yearMonth = yearMonth.map { min(max($0, 1), 12) }
         self.normalDayShiftRaw = normalDayShift == .none
             ? nil : normalDayShift.rawValue
+        self.repeatStyleID = normalizedRepeatStyleID(repeatStyleID)
         self.startDay = Calendar.current.startOfDay(for: startDay)
         self.hasScheduledDate = hasScheduledDate
         self.endDay = endDay.map { Calendar.current.startOfDay(for: $0) }
@@ -800,6 +1016,7 @@ struct TaskDefinition: Identifiable, Codable, Equatable {
     private enum CodingKeys: String, CodingKey {
         case id, tag, text, memo, hour, minute, repeatKind, weekdays
         case monthDay, intervalValue, yearMonth, normalDayShiftRaw
+        case repeatStyleID
         case startDay, hasScheduledDate, endDay, isEnabled, createdAt
         case estimateMinutes, lastActualSeconds, skipNextIfPendingExists
         case originDefinitionID, skippedScheduledDays, hasStartTime
@@ -845,6 +1062,11 @@ struct TaskDefinition: Identifiable, Codable, Equatable {
         normalDayShiftRaw = container.tolerantOptional(
             String.self, forKey: .normalDayShiftRaw,
             label: "タスク定義の通常の日へのずらし", recordMissing: false)
+        repeatStyleID = normalizedRepeatStyleID(
+            container.tolerantOptional(
+                String.self, forKey: .repeatStyleID,
+                label: "タスク定義の繰り返しの過ごし方",
+                recordMissing: false))
         startDay = Calendar.current.startOfDay(for: container.tolerant(
             Date.self, forKey: .startDay, default: Date(), label: "タスク定義の開始日"))
         hasScheduledDate = container.tolerantOptional(
@@ -943,6 +1165,7 @@ struct TaskDefinition: Identifiable, Codable, Equatable {
                 monthDay: monthDay, intervalValue: intervalValue,
                 yearMonth: yearMonth
                     ?? Calendar.current.component(.month, from: startDay),
+                styleID: repeatStyleID,
                 normalDayShift: normalDayShiftRaw
                     .flatMap(TaskNormalDayShift.init(rawValue:)) ?? .none,
                 startDay: startDay,
@@ -956,6 +1179,7 @@ struct TaskDefinition: Identifiable, Codable, Equatable {
             intervalValue = newValue.intervalValue
             yearMonth = newValue.yearMonth
             normalDayShiftRaw = newValue.normalDayShiftRaw
+            repeatStyleID = newValue.styleID
             startDay = newValue.startDay
             hasScheduledDate = newValue.hasScheduledDate
             endDay = newValue.endDay
@@ -1782,6 +2006,10 @@ struct TaskTemplate: Identifiable, Codable, Equatable {
     /// decode as having neither.
     var yearMonth: Int?
     var normalDayShiftRaw: String?
+    /// The 過ごし方 id for a day-style repeat, carried like
+    /// the other task fields. Optional so older templates
+    /// decode as naming none.
+    var repeatStyleID: String?
     var estimateMinutes: Int?
     var skipNextIfPendingExists: Bool?
     /// Start-time / deadline settings, carried like the other task
@@ -1818,6 +2046,7 @@ struct TaskTemplate: Identifiable, Codable, Equatable {
          intervalValue: Int = 1,
          yearMonth: Int? = nil,
          normalDayShift: TaskNormalDayShift = .none,
+         repeatStyleID: String? = nil,
          estimateMinutes: Int? = nil,
          skipNextIfPendingExists: Bool? = true,
          photoFileName: String? = nil,
@@ -1843,6 +2072,7 @@ struct TaskTemplate: Identifiable, Codable, Equatable {
         self.yearMonth = yearMonth.map { min(max($0, 1), 12) }
         self.normalDayShiftRaw = normalDayShift == .none
             ? nil : normalDayShift.rawValue
+        self.repeatStyleID = normalizedRepeatStyleID(repeatStyleID)
         self.estimateMinutes = estimateMinutes.map { min(max($0, 0), 1440) }
         self.skipNextIfPendingExists = skipNextIfPendingExists
         self.photoFileName = photoFileName
@@ -1873,6 +2103,7 @@ struct TaskTemplate: Identifiable, Codable, Equatable {
             intervalValue: definition.intervalValue,
             yearMonth: definition.yearMonth,
             normalDayShift: definition.normalDayShift,
+            repeatStyleID: definition.repeatStyleID,
             estimateMinutes: definition.estimateMinutes,
             skipNextIfPendingExists: definition.skipNextIfPendingExists,
             photoFileName: definition.photoFileName,
@@ -1889,7 +2120,7 @@ struct TaskTemplate: Identifiable, Codable, Equatable {
     private enum CodingKeys: String, CodingKey {
         case id, name, tag, text, memo, hour, minute, repeatKind
         case weekdays, monthDay, intervalValue, yearMonth, normalDayShiftRaw
-        case estimateMinutes
+        case repeatStyleID, estimateMinutes
         case skipNextIfPendingExists, hasStartTime, deadlineKindRaw
         case deadlineHour, deadlineMinute, autoExpire, photoFileName
         case shortcutName, hasScheduledDate, createdAt
@@ -1935,6 +2166,11 @@ struct TaskTemplate: Identifiable, Codable, Equatable {
         normalDayShiftRaw = container.tolerantOptional(
             String.self, forKey: .normalDayShiftRaw,
             label: "テンプレートの通常の日へのずらし", recordMissing: false)
+        repeatStyleID = normalizedRepeatStyleID(
+            container.tolerantOptional(
+                String.self, forKey: .repeatStyleID,
+                label: "テンプレートの繰り返しの過ごし方",
+                recordMissing: false))
         estimateMinutes = container.tolerantOptionalInt(
             forKey: .estimateMinutes, label: "テンプレートの目安時間",
             range: 0...1440)
@@ -1991,6 +2227,7 @@ struct TaskTemplate: Identifiable, Codable, Equatable {
             kind: repeatKind, weekdays: weekdays,
             monthDay: monthDay, intervalValue: intervalValue,
             yearMonth: yearMonth,
+            styleID: repeatStyleID,
             normalDayShift: normalDayShiftRaw
                 .flatMap(TaskNormalDayShift.init(rawValue:)) ?? .none,
             hasScheduledDate: hasScheduledDate)
@@ -2054,6 +2291,10 @@ struct TaskAddParameters {
     /// scheduled day's month is used.
     var yearMonth: Int?
     var normalDayShift: TaskNormalDayShift = .none
+    /// The 過ごし方 id for a day-style repeat. Nil means
+    /// unspecified, so such a repeat names no style and
+    /// lands on no day, like one saved without a choice.
+    var repeatStyleID: String?
     var endDay: Date?
     /// Start time within the scheduled day. Nil means no start time.
     var startHour: Int?
@@ -2067,7 +2308,8 @@ struct TaskAddParameters {
     /// daily / normalDays / restDays / weekdays / weekends / weekly /
     /// monthly / everyDays / everyWeeks), weekdays (comma-separated
     /// 1=Sunday...7=Saturday), monthDay, interval, yearMonth,
-    /// shift (none / forward / backward), endDate
+    /// shift (none / forward / backward), styleID (the
+    /// 過ごし方 id for a day-style repeat), endDate
     /// (yyyy-MM-dd), startTime (HH:mm; omit for no start time),
     /// skipNextIfPending (1/0). Unknown keys and unparsable values
     /// are ignored, like an ordinary parameter fill-in.
@@ -2118,6 +2360,7 @@ struct TaskAddParameters {
            let shift = TaskNormalDayShift(rawValue: shiftRaw) {
             normalDayShift = shift
         }
+        repeatStyleID = normalizedRepeatStyleID(values["styleID"])
         endDay = values["endDate"].flatMap(Self.parseDay)
         if let startTime = values["startTime"],
            let time = Self.parseTime(startTime) {
@@ -2210,6 +2453,7 @@ struct TaskAddParameters {
             yearMonth: yearMonth.map { min(max($0, 1), 12) }
                 ?? calendar.component(.month, from: day),
             normalDayShift: normalDayShift,
+            repeatStyleID: repeatStyleID,
             startDay: day,
             hasScheduledDate: specifiedDay != nil,
             endDay: validEndDay,
@@ -3481,6 +3725,8 @@ final class TaskStore: ObservableObject {
         definition.monthDay = min(max(definition.monthDay, 1), 31)
         definition.intervalValue = max(definition.intervalValue, 1)
         definition.yearMonth = definition.yearMonth.map { min(max($0, 1), 12) }
+        definition.repeatStyleID =
+            normalizedRepeatStyleID(definition.repeatStyleID)
         definition.hour = min(max(definition.hour, 0), 23)
         definition.minute = min(max(definition.minute, 0), 59)
         definition.deadlineHour = definition.deadlineHour.map { min(max($0, 0), 23) }
@@ -3495,6 +3741,7 @@ final class TaskStore: ObservableObject {
                 || old.intervalValue != definition.intervalValue
                 || old.yearMonth != definition.yearMonth
                 || old.normalDayShift != definition.normalDayShift
+                || old.repeatStyleID != definition.repeatStyleID
                 || old.startDay != definition.startDay
                 || old.hasScheduledDateValue
                     != definition.hasScheduledDateValue
@@ -3637,6 +3884,8 @@ final class TaskStore: ObservableObject {
         template.monthDay = min(max(template.monthDay, 1), 31)
         template.intervalValue = max(template.intervalValue, 1)
         template.yearMonth = template.yearMonth.map { min(max($0, 1), 12) }
+        template.repeatStyleID =
+            normalizedRepeatStyleID(template.repeatStyleID)
         template.hour = min(max(template.hour, 0), 23)
         template.minute = min(max(template.minute, 0), 59)
         template.deadlineHour = template.deadlineHour.map { min(max($0, 0), 23) }
@@ -3706,20 +3955,14 @@ final class TaskStore: ObservableObject {
     }
 
     /// Whether judging this schedule needs the registered
-    /// 通常の日／休みの日 periods at all. Bulk callers load
-    /// them once and pass them in, instead of every judged
-    /// day reading them from the database again.
+    /// 過ごし方 periods at all. Bulk callers load them once
+    /// and pass them in, instead of every judged day
+    /// reading them from the database again.
     nonisolated static func needsDayPeriods(
         _ schedule: RepeatSchedule
     ) -> Bool {
-        if schedule.normalDayShift != .none { return true }
-        switch schedule.kind {
-        case .normalDays, .restDays,
-             .monthlyNormalDay, .monthlyLastNormalDay:
-            return true
-        default:
-            return false
-        }
+        schedule.normalDayShift != .none
+            || schedule.kind.isDayKindBased
     }
 
     nonisolated static func isScheduled(
@@ -3792,8 +4035,7 @@ final class TaskStore: ObservableObject {
         // with it the parity of a 2-month / 3-month repeat) is
         // kept by the start day itself.
         switch schedule.kind {
-        case .monthly, .monthlyWeekday, .monthlyNormalDay,
-             .monthlyLastNormalDay, .monthlyLastDay:
+        case let kind where kind.isMonthlyKind:
             let months = (calendar.component(.year, from: day)
                             - calendar.component(.year, from: start)) * 12
                 + calendar.component(.month, from: day)
@@ -3812,6 +4054,16 @@ final class TaskStore: ObservableObject {
             return DayTypeCalendar.kind(for: day, overrides: overrides) == .normal
         case .restDays:
             return DayTypeCalendar.kind(for: day, overrides: overrides) == .rest
+        case .dayStyle:
+            // A deleted (or unknown) style matches no day;
+            // the schedule keeps naming it as it is. The
+            // style list is read only for a day that already
+            // counts as that style.
+            guard let styleID = schedule.styleID,
+                  DayTypeCalendar.kind(for: day, overrides: overrides)
+                    .rawValue == styleID
+            else { return false }
+            return schedule.hasActiveDayStyle
         case .weekdays:
             return (2...6).contains(weekday)
         case .weekends:
@@ -3831,27 +4083,48 @@ final class TaskStore: ObservableObject {
                 return dayOfMonth + 7 > lastDay
             }
             return (dayOfMonth - 1) / 7 + 1 == max(schedule.monthDay, 1)
-        case .monthlyNormalDay, .monthlyLastNormalDay:
-            guard DayTypeCalendar.kind(for: day, overrides: overrides) == .normal
+        case .monthlyNormalDay, .monthlyLastNormalDay,
+             .monthlyDayStyle, .monthlyLastDayStyle:
+            // One judgement for the 通常の日 kinds and the
+            // named-style kinds: the nth day of the month
+            // counting as that 過ごし方, or its last such
+            // day. A deleted (or unknown) named style
+            // matches no day, as with `.dayStyle`.
+            let targetStyleID: String
+            if schedule.kind.isDayStyleKind {
+                guard let styleID = schedule.styleID
+                else { return false }
+                targetStyleID = styleID
+            } else {
+                targetStyleID = DayKind.normal.rawValue
+            }
+            guard DayTypeCalendar.kind(for: day, overrides: overrides)
+                    .rawValue == targetStyleID
             else { return false }
+            if schedule.kind.isDayStyleKind,
+               !schedule.hasActiveDayStyle {
+                return false
+            }
             guard let month = calendar.dateInterval(of: .month, for: day)
             else { return false }
-            var normalDays: [Date] = []
+            var styleDays: [Date] = []
             var cursor = calendar.startOfDay(for: month.start)
             while cursor < month.end {
-                if DayTypeCalendar.kind(for: cursor, overrides: overrides) == .normal {
-                    normalDays.append(cursor)
+                if DayTypeCalendar.kind(for: cursor, overrides: overrides)
+                    .rawValue == targetStyleID {
+                    styleDays.append(cursor)
                 }
                 guard let next = calendar.date(byAdding: .day, value: 1, to: cursor)
                 else { break }
                 cursor = next
             }
-            if schedule.kind == .monthlyLastNormalDay {
-                return normalDays.last == day
+            if schedule.kind == .monthlyLastNormalDay
+                || schedule.kind == .monthlyLastDayStyle {
+                return styleDays.last == day
             }
             let nth = max(schedule.monthDay, 1)
-            return normalDays.indices.contains(nth - 1)
-                && normalDays[nth - 1] == day
+            return styleDays.indices.contains(nth - 1)
+                && styleDays[nth - 1] == day
         case .monthlyLastDay:
             let lastDay = calendar.range(of: .day, in: .month, for: day)?.count ?? 31
             return calendar.component(.day, from: day) == lastDay
@@ -3975,8 +4248,7 @@ final class TaskStore: ObservableObject {
         switch schedule.kind {
         case .yearly:
             intervalDays = max(schedule.intervalValue, 1) * 366
-        case .monthly, .monthlyWeekday, .monthlyNormalDay,
-             .monthlyLastNormalDay, .monthlyLastDay:
+        case let kind where kind.isMonthlyKind:
             intervalDays = max(schedule.intervalValue, 1) * 32
         case .everyDays:
             intervalDays = max(schedule.intervalValue, 1)
@@ -4922,8 +5194,7 @@ final class TaskStore: ObservableObject {
         switch definition.repeatKind {
         case .yearly:
             horizonDays = 366 * max(definition.intervalValue, 1) + 62
-        case .monthly, .monthlyWeekday, .monthlyNormalDay,
-             .monthlyLastNormalDay, .monthlyLastDay:
+        case let kind where kind.isMonthlyKind:
             horizonDays = max(400, 32 * max(definition.intervalValue, 1) + 62)
         default:
             horizonDays = 400
@@ -6013,6 +6284,45 @@ struct RepeatScheduleEditorView: View {
     var showsEndDay = true
     var onKindChange: ((TaskRepeatKind) -> Void)? = nil
 
+    /// The picker rows are the shared repeat choices,
+    /// with the current choice kept as its own row when
+    /// it names a deleted, unknown or built-in style.
+    private var kindOptions: [TaskRepeatOption] {
+        TaskRepeatOption.options(current: currentKindOption)
+    }
+
+    private var currentKindOption: TaskRepeatOption {
+        let styleID = schedule.kind.isDayStyleKind
+            ? schedule.styleID : nil
+        return TaskRepeatOption(
+            kind: schedule.kind, styleID: styleID,
+            label: TaskRepeatOption.label(
+                kind: schedule.kind,
+                styleName: taskDayStyleName(styleID: styleID)))
+    }
+
+    private var kindSelectionBinding:
+        Binding<TaskRepeatOption> {
+        Binding(
+            get: { currentKindOption },
+            set: { option in
+                schedule.kind = option.kind
+                if option.kind.isDayStyleKind {
+                    schedule.styleID = option.styleID
+                }
+            })
+    }
+
+    /// The 過ごし方 name the monthly rows speak of:
+    /// 通常の日 for its own kind, the named style's
+    /// registered name for the day-style kind.
+    private var monthlyStyleName: String {
+        schedule.kind == .monthlyDayStyle
+            ? (taskDayStyleName(styleID: schedule.styleID)
+                ?? "過ごし方")
+            : "通常の日"
+    }
+
     private var yearMonthBinding: Binding<Int> {
         Binding(get: { schedule.yearMonthValue },
                 set: { schedule.yearMonth = $0 })
@@ -6045,9 +6355,9 @@ struct RepeatScheduleEditorView: View {
                            selection: $schedule.startDay,
                            displayedComponents: .date)
             }
-            Picker("繰り返し", selection: $schedule.kind) {
-                ForEach(TaskRepeatKind.allCases) { kind in
-                    Text(kind.label).tag(kind)
+            Picker("繰り返し", selection: kindSelectionBinding) {
+                ForEach(kindOptions) { option in
+                    Text(option.label).tag(option)
                 }
             }
             .onChange(of: schedule.kind) { _, kind in
@@ -6055,7 +6365,8 @@ struct RepeatScheduleEditorView: View {
                 onKindChange?(kind)
             }
             if schedule.kind == .normalDays
-                || schedule.kind == .restDays {
+                || schedule.kind == .restDays
+                || schedule.kind == .dayStyle {
                 Text("過ごし方は、土日・祝日と設定→動作→基本動作で登録した期間で決まります。平日・土日は曜日のみです。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
@@ -6079,16 +6390,18 @@ struct RepeatScheduleEditorView: View {
                 }
                 singleWeekdayPicker
             }
-            if schedule.kind == .monthlyNormalDay {
+            if schedule.kind == .monthlyNormalDay
+                || schedule.kind == .monthlyDayStyle {
                 Stepper(schedule.intervalValue > 1
-                            ? "\(schedule.intervalValue)か月ごと通常の日の\(schedule.monthDay)日目"
-                            : "通常の日の\(schedule.monthDay)日目",
+                            ? "\(schedule.intervalValue)か月ごと\(monthlyStyleName)の\(schedule.monthDay)日目"
+                            : "\(monthlyStyleName)の\(schedule.monthDay)日目",
                         value: $schedule.monthDay, in: 1...31)
                 Text("過ごし方は、土日・祝日と設定→動作→基本動作で登録した期間で決まります。その月にその日目がない月は出ません。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
-            if schedule.kind == .monthlyLastNormalDay {
+            if schedule.kind == .monthlyLastNormalDay
+                || schedule.kind == .monthlyLastDayStyle {
                 Text("過ごし方は、土日・祝日と設定→動作→基本動作で登録した期間で決まります。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
@@ -6117,9 +6430,7 @@ struct RepeatScheduleEditorView: View {
                 Stepper("\(schedule.intervalValue)週間ごと",
                         value: $schedule.intervalValue, in: 1...52)
             }
-            if [.monthly, .monthlyWeekday, .monthlyNormalDay,
-                .monthlyLastNormalDay, .monthlyLastDay]
-                .contains(schedule.kind) {
+            if schedule.kind.isMonthlyKind {
                 Stepper(schedule.intervalValue > 1
                             ? "\(schedule.intervalValue)か月ごと"
                             : "毎月",
@@ -6364,6 +6675,7 @@ struct TaskDefinitionEditView: View {
     @State private var intervalValue: Int
     @State private var yearMonth: Int
     @State private var normalDayShift: TaskNormalDayShift
+    @State private var repeatStyleID: String?
     @State private var hasScheduledDate: Bool
     @State private var startDay: Date
     @State private var hasEndDay: Bool
@@ -6435,6 +6747,7 @@ struct TaskDefinitionEditView: View {
                 intervalValue: template.intervalValue,
                 yearMonth: template.yearMonth,
                 normalDayShift: template.normalDayShift,
+                repeatStyleID: template.repeatStyleID,
                 startDay: DayBoundary.current.logicalDate(for: Date()),
                 hasScheduledDate: template.hasScheduledDate,
                 estimateMinutes: template.estimateMinutes,
@@ -6487,6 +6800,7 @@ struct TaskDefinitionEditView: View {
         _yearMonth = State(initialValue: definition?.yearMonthValue
             ?? calendar.component(.month, from: logicalToday))
         _normalDayShift = State(initialValue: definition?.normalDayShift ?? .none)
+        _repeatStyleID = State(initialValue: definition?.repeatStyleID)
         // A new task starts with today's date; clearing the
         // field makes it blank.
         _hasScheduledDate = State(
@@ -6551,7 +6865,8 @@ struct TaskDefinitionEditView: View {
                 RepeatSchedule(
                     kind: repeatKind, weekdays: Array(weekdays),
                     monthDay: monthDay, intervalValue: intervalValue,
-                    yearMonth: yearMonth, normalDayShift: normalDayShift,
+                    yearMonth: yearMonth, styleID: repeatStyleID,
+                    normalDayShift: normalDayShift,
                     startDay: startDay,
                     hasScheduledDate: hasScheduledDate,
                     endDay: hasEndDay ? endDay : nil)
@@ -6563,6 +6878,7 @@ struct TaskDefinitionEditView: View {
                 intervalValue = schedule.intervalValue
                 yearMonth = schedule.yearMonthValue
                 normalDayShift = schedule.normalDayShift
+                repeatStyleID = schedule.styleID
                 hasScheduledDate = schedule.hasScheduledDateValue
                 startDay = schedule.startDay
                 hasEndDay = schedule.endDay != nil
@@ -7056,6 +7372,7 @@ struct TaskDefinitionEditView: View {
         yearMonth = template.yearMonth
             ?? calendar.component(.month, from: logicalToday)
         normalDayShift = template.normalDayShift
+        repeatStyleID = template.repeatStyleID
         hasScheduledDate = template.hasScheduledDateValue
         startDay = logicalToday
         hasEndDay = false
@@ -7147,6 +7464,7 @@ struct TaskDefinitionEditView: View {
             intervalValue: intervalValue,
             yearMonth: yearMonth,
             normalDayShift: normalDayShift,
+            repeatStyleID: repeatStyleID,
             startDay: savedStartDay,
             hasScheduledDate: hasScheduledDate,
             endDay: hasEndDay ? endDay : nil,
@@ -7207,6 +7525,7 @@ struct TaskDefinitionEditView: View {
             intervalValue: intervalValue,
             yearMonth: yearMonth,
             normalDayShift: normalDayShift,
+            repeatStyleID: repeatStyleID,
             estimateMinutes: hasEstimate
                 ? Int(estimateText.trimmingCharacters(in: .whitespacesAndNewlines))
                 : nil,
@@ -9133,6 +9452,11 @@ struct TaskDefinitionListView: View {
                 return ("通常の日", [2, 0, 0])
             case .restDays:
                 return ("休みの日", [3, 0, 0])
+            case .dayStyle:
+                return (taskDayStyleName(
+                            styleID: definition.repeatStyleID)
+                            ?? "過ごし方",
+                        [3, 0, 1])
             case .weekdays:
                 return ("週単位 平日", [4, 1, 0])
             case .weekends:
@@ -9150,7 +9474,8 @@ struct TaskDefinitionListView: View {
                 return ("週単位 間隔:\(interval)",
                         [4, interval, 10])
             case .monthly, .monthlyWeekday, .monthlyNormalDay,
-                 .monthlyLastNormalDay, .monthlyLastDay:
+                 .monthlyLastNormalDay, .monthlyDayStyle,
+                 .monthlyLastDayStyle, .monthlyLastDay:
                 return ("月単位 間隔:\(interval)",
                         [5, interval, 0])
             case .yearly:
@@ -9166,10 +9491,12 @@ struct TaskDefinitionListView: View {
                 let weekday = definition.weekdays.sorted().first ?? 2
                 return [1, definition.monthDay,
                         weekdayOrder(weekday)]
-            case .monthlyNormalDay:
+            case .monthlyNormalDay, .monthlyDayStyle:
                 return [2, definition.monthDay]
             case .monthlyLastNormalDay:
                 return [3, 0]
+            case .monthlyLastDayStyle:
+                return [3, 1]
             case .monthlyLastDay:
                 return [4, 0]
             case .yearly:

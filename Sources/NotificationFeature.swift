@@ -31,17 +31,55 @@ enum RemainingNotificationScope: String, Codable, CaseIterable, Identifiable {
 /// `DayTypeCalendar` (registered periods, then Japanese
 /// holidays, then weekday) — the same judgement the tag
 /// target days use, never a second weekday/holiday table.
-enum RemainingNotificationTargetDay: String, Codable, CaseIterable, Identifiable {
-    case unspecified
-    case normalOnly
-    case restOnly
+struct RemainingNotificationTargetDay: Codable, CaseIterable,
+    Identifiable, Equatable, Hashable {
+    var rawValue: String
+
+    init(rawValue: String) { self.rawValue = rawValue }
+
+    static let unspecified = RemainingNotificationTargetDay(
+        rawValue: "unspecified")
+    static let normalOnly = RemainingNotificationTargetDay(
+        rawValue: "normalOnly")
+    static let restOnly = RemainingNotificationTargetDay(
+        rawValue: "restOnly")
+
+    static func style(_ id: String)
+        -> RemainingNotificationTargetDay {
+        RemainingNotificationTargetDay(rawValue: "style:\(id)")
+    }
+
+    var styleID: String? {
+        rawValue.hasPrefix("style:")
+            ? String(rawValue.dropFirst("style:".count))
+            : nil
+    }
 
     var id: String { rawValue }
+
+    /// 指定なし, then every active 過ごし方 in registration
+    /// order. 通常の日 and 休みの日 keep their stored
+    /// raw values, so older rules read back unchanged.
+    static var allCases: [RemainingNotificationTargetDay] {
+        [.unspecified] + DayStyleStore.activeStyles().map {
+            switch $0.id {
+            case "normal": return .normalOnly
+            case "rest": return .restOnly
+            default: return .style($0.id)
+            }
+        }
+    }
+
     var label: String {
         switch self {
         case .unspecified: return "指定なし"
         case .normalOnly: return "通常の日だけ"
         case .restOnly: return "休みの日だけ"
+        default:
+            let name = styleID.flatMap {
+                DayStyleStore.style(id: $0)?.name
+            } ?? "過ごし方"
+            return "\(name)だけ"
         }
     }
 
@@ -50,6 +88,9 @@ enum RemainingNotificationTargetDay: String, Codable, CaseIterable, Identifiable
         case .unspecified: return true
         case .normalOnly: return kind == .normal
         case .restOnly: return kind == .rest
+        default:
+            guard let styleID else { return false }
+            return kind == DayKind(styleID: styleID)
         }
     }
 
@@ -57,6 +98,16 @@ enum RemainingNotificationTargetDay: String, Codable, CaseIterable, Identifiable
                  overrides: [DayPeriodOverride]) -> Bool {
         matches(DayTypeCalendar.kind(for: logicalDay,
                                      overrides: overrides))
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        rawValue = try container.decode(String.self)
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.singleValueContainer()
+        try container.encode(rawValue)
     }
 }
 
