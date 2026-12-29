@@ -14309,6 +14309,11 @@ extension URL: @retroactive Identifiable { public var id: String { absoluteStrin
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("7.92", [
+            "小説ページ正規表現に、ドメインを含むURL全体も書けるようにしました。",
+            "ベリーズカフェを小説の初期ドメインに追加しました。",
+            "小説設定で、足りない初期ドメインを追加し直せるようにしました。",
+        ]),
         ("7.91", [
             "iloaderでIPAを直接入れた場合でも、ウィジェットやポモドーロ、共有シートからの追加が連動するようにしました。",
         ]),

@@ -232,6 +232,29 @@ struct NovelDomainSettings: Codable, Equatable {
         return settings
     }
 
+    /// ベリーズカフェ initial value: the pager links
+    /// read 前へ / 次へ and point at
+    /// /book/<id>/<page>, so the wording and the
+    /// domain-carrying pattern together (AND) pick
+    /// them out.
+    static func berrysCafeInitial() -> NovelDomainSettings {
+        var settings = NovelDomainSettings()
+        settings.previousWording = [
+            NovelWording(text: "前へ"),
+        ]
+        settings.nextWording = [
+            NovelWording(text: "次へ"),
+        ]
+        settings.contentsPreviousWording =
+            settings.previousWording
+        settings.contentsNextWording =
+            settings.nextWording
+        settings.episodeRegexPatterns = [
+            #"^https://www\.berrys-cafe\.jp/book/[^/]+/[0-9]+/?$"#,
+        ]
+        return settings
+    }
+
     /// Registered patterns that do not compile. Each is
     /// ignored on its own; the rest still filter.
     var invalidEpisodeRegexPatterns: [String] {
@@ -348,7 +371,7 @@ struct NovelDomainSettings: Codable, Equatable {
 
 struct NovelSettings: Codable, Equatable {
     var enabled: Bool = true
-    var domains: [String] = ["kakuyomu.jp", "ncode.syosetu.com"]
+    var domains: [String] = ["kakuyomu.jp", "ncode.syosetu.com", "berrys-cafe.jp"]
     var domainSettings: [String: NovelDomainSettings] = [:]
     // Note: the stored defaults above are only the shape;
     // init() below is the brand-new / reset value and
@@ -368,11 +391,25 @@ struct NovelSettings: Codable, Equatable {
     /// while registered sites, saved pages, reading
     /// positions and totals are untouched (they are not
     /// part of settings).
+    /// Initial domains and their initial settings, in
+    /// registration order. Brand-new / reset settings
+    /// carry all of them; existing users add the
+    /// missing ones with 「初期ドメインを追加し直す」.
+    static let initialDomainSettings:
+        [(domain: String, settings: NovelDomainSettings)] = [
+        ("kakuyomu.jp", NovelDomainSettings.initial()),
+        ("ncode.syosetu.com", NovelDomainSettings.initial()),
+        ("berrys-cafe.jp",
+         NovelDomainSettings.berrysCafeInitial()),
+    ]
+
     init() {
-        domainSettings = [
-            "kakuyomu.jp": NovelDomainSettings.initial(),
-            "ncode.syosetu.com": NovelDomainSettings.initial(),
-        ]
+        domains = Self.initialDomainSettings.map(\.domain)
+        domainSettings = Dictionary(
+            uniqueKeysWithValues:
+                Self.initialDomainSettings.map {
+                    ($0.domain, $0.settings)
+                })
     }
 
     /// The value settings reset applies. Identical to a
@@ -396,7 +433,7 @@ struct NovelSettings: Codable, Equatable {
             ? container.tolerantArray(
                 String.self, forKey: .domains,
                 label: "小説ドメイン")
-            : ["kakuyomu.jp", "ncode.syosetu.com"]
+            : ["kakuyomu.jp", "ncode.syosetu.com", "berrys-cafe.jp"]
         domainSettings = container.tolerantDictionary(
             NovelDomainSettings.self, forKey: .domainSettings,
             label: "小説ドメイン別設定")
@@ -1550,6 +1587,25 @@ final class NovelStore: ObservableObject {
     /// called from the explicit button on the settings
     /// screen; nothing registers them automatically
     /// for an existing user.
+    /// Adds the initial domains that are not registered
+    /// yet, with their initial settings. Registered
+    /// domains and their settings are untouched.
+    /// Returns how many were added.
+    @discardableResult
+    func addMissingInitialDomains() -> Int {
+        var added = 0
+        updateSettings { all in
+            for initial in NovelSettings.initialDomainSettings
+            where !all.domains.contains(initial.domain) {
+                all.domains.append(initial.domain)
+                all.domainSettings[initial.domain] =
+                    initial.settings
+                added += 1
+            }
+        }
+        return added
+    }
+
     func registerInitialWording(forDomain domain: String) {
         updateSettings { all in
             var next = all.domainSettings[domain]
@@ -2340,9 +2396,19 @@ enum NovelLinkDetector {
             if let query = url.query, !query.isEmpty {
                 target += "?" + query
             }
-            let range = NSRange(target.startIndex..., in: target)
-            return patterns.contains {
-                $0.firstMatch(in: target, range: range) != nil
+            // A pattern may also name the domain, so it
+            // is tried against the full URL as well as
+            // the path + query. Existing path patterns
+            // keep working unchanged.
+            let targets = [target, url.absoluteString]
+            return patterns.contains { pattern in
+                targets.contains { candidate in
+                    pattern.firstMatch(
+                        in: candidate,
+                        range: NSRange(
+                            candidate.startIndex...,
+                            in: candidate)) != nil
+                }
             }
         }
         let contentsURLs = item.map {
@@ -4694,6 +4760,7 @@ struct NovelSettingsSection: View {
     @ObservedObject private var store = NovelStore.shared
     @State private var newDomain = ""
     @State private var domainToDelete: String?
+    @State private var initialDomainMessage: String?
 
     var body: some View {
         DisclosureGroup("小説", isExpanded: $isExpanded) {
@@ -4781,6 +4848,21 @@ struct NovelSettingsSection: View {
                         }
                     }
                     .disabled(NovelStore.normalizedDomain(newDomain) == nil)
+                }
+                Button {
+                    let added =
+                        store.addMissingInitialDomains()
+                    initialDomainMessage = added > 0
+                        ? "初期ドメインを\(added)件追加しました"
+                        : "足りない初期ドメインはありません"
+                } label: {
+                    Label("初期ドメインを追加し直す",
+                          systemImage: "plus.circle")
+                }
+                if let initialDomainMessage {
+                    Text(initialDomainMessage)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                 }
             }
         }
@@ -5195,7 +5277,7 @@ struct NovelDomainSettingsView: View {
                             count: regexCount)
                     }
                 } footer: {
-                    Text("前へ・次へ文言に一致しても、リンク先のパス＋クエリが登録した正規表現のどれにも当たらない候補は飛ばして次を探します。未登録なら絞り込みません。")
+                    Text("前へ・次へ文言に一致しても、リンク先（パス＋クエリ、またはドメインを含むURL全体）が登録した正規表現のどれにも当たらない候補は飛ばして次を探します。未登録なら絞り込みません。")
                 }
             }
             .onAppear {
