@@ -19762,10 +19762,19 @@ struct BrowserView: View {
                         .accessibilityLabel("\(currentItem.title)。タップで全文を表示")
                         .popover(isPresented: $showingSiteTitle) {
                             VStack(alignment: .leading, spacing: 12) {
-                                Text(currentItem.title)
-                                    .font(.headline)
-                                    .fixedSize(horizontal: false,
-                                               vertical: true)
+                                // Long titles scroll in their
+                                // own area so the buttons below
+                                // stay visible and tappable,
+                                // even at large text sizes.
+                                ScrollView {
+                                    Text(currentItem.title)
+                                        .font(.headline)
+                                        .frame(maxWidth: .infinity,
+                                               alignment: .leading)
+                                        .fixedSize(horizontal: false,
+                                                   vertical: true)
+                                }
+                                .frame(maxHeight: 180)
                                 if isNovel, let pageURL = novelController.currentURL {
                                     Button("このページを基準ページとする") {
                                         showingBasePageConfirm = true
