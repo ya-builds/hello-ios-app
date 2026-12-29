@@ -150,7 +150,9 @@ enum AnnouncementAlarmScheduler {
         } else {
             alertPresentation = AlarmPresentation.Alert(
                 title: LocalizedStringResource(stringLiteral: title),
-                stopButton: .stopButton,
+                stopButton: AlarmButton(
+                    text: "停止", textColor: .white,
+                    systemImageName: "xmark"),
                 secondaryButton: nil,
                 secondaryButtonBehavior: nil)
         }
