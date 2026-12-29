@@ -20,7 +20,7 @@
       "version": "7.81",
       "buildVersion": "281",
       "versionDate": "2026-12-29T04:43:30Z",
-      "versionDescription": "毎日ちょっとずつ 7.81",
+      "versionDescription": "小説サイトの基準ページURLと目次URLを分け、目次ページを複数登録して本文と目次を切り替えられるようにしました。\n小説の話数表示を「10/60(40)」のようにし、総数と保存できている一番先が分かるようにしました。\n保存ページの削除とお掃除確認を見直し、共有している保存ページを全部消すときに本文が残る問題を直しました。\n前へ・次へ判定をドメイン設定で確認・追加できるようにしました。",
       "downloadURL": "https://github.com/ya-builds/hello-ios-app/releases/download/v7.81/HelloApp.ipa",
       "size": 13826599,
       "versions": [
@@ -28,7 +28,7 @@
           "version": "7.81",
           "buildVersion": "281",
           "date": "2026-12-29T04:43:30Z",
-          "localizedDescription": "毎日ちょっとずつ 7.81",
+          "localizedDescription": "小説サイトの基準ページURLと目次URLを分け、目次ページを複数登録して本文と目次を切り替えられるようにしました。\n小説の話数表示を「10/60(40)」のようにし、総数と保存できている一番先が分かるようにしました。\n保存ページの削除とお掃除確認を見直し、共有している保存ページを全部消すときに本文が残る問題を直しました。\n前へ・次へ判定をドメイン設定で確認・追加できるようにしました。",
           "downloadURL": "https://github.com/ya-builds/hello-ios-app/releases/download/v7.81/HelloApp.ipa",
           "size": 13826599,
           "sha256": "c6dccd934164d8a63cfd0b2dd92f5f5956f8239a98d6662a5e714fef113cefad",
