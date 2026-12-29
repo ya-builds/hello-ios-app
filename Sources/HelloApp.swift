@@ -524,10 +524,10 @@ private struct StartupGateView: View {
     /// Existing installs never pass through here, so a
     /// missing value keeps its old meaning for them; a new
     /// install stores the same values a settings reset
-    /// writes. The structured health / weather states seed
-    /// their own initial state, and the backup reminder
-    /// counts from the install day while nothing has been
-    /// backed up yet.
+    /// writes. The structured health / weather / Pomodoro
+    /// states seed their own initial state, and the backup
+    /// reminder counts from the install day while nothing
+    /// has been backed up yet.
     private func seedNewInstallSettings() {
         let defaults = UserDefaults.standard
         AppSettings.seedNewInstallValues(defaults: defaults)
@@ -535,6 +535,7 @@ private struct StartupGateView: View {
             defaults: defaults)
         WeatherTaskStore.seedNewInstallInitial(
             defaults: defaults)
+        PomodoroStore.seedNewInstallInitial()
         if AppSettings.bool(
                 .backupReminderEnabled, defaults: defaults),
            defaults.object(

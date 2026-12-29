@@ -51,6 +51,18 @@ enum FutureRepeatPreviewSettings {
         }
         return days
     }
+
+    /// First day of the preview when the future list opens:
+    /// the logical tomorrow. The chosen start day itself is
+    /// not stored; every opening starts here again.
+    static func defaultStartDay(now: Date = Date()) -> Date {
+        let calendar = Calendar.current
+        let logicalToday = DayBoundary.current
+            .logicalDate(for: now)
+        return calendar.date(
+            byAdding: .day, value: 1, to: logicalToday)
+            ?? logicalToday
+    }
 }
 
 // MARK: - Tag kind
@@ -4774,19 +4786,29 @@ final class TaskStore: ObservableObject {
         }
     }
 
-    /// Scheduled future occurrences of enabled repeats within
-    /// the next `days` logical days, for preview only: nothing
-    /// is created. A day that already has a real pending
+    /// Scheduled future occurrences of enabled repeats for
+    /// `days` logical days starting on `startDay` (the start
+    /// day itself included), for preview only: nothing is
+    /// created. A day that already has a real pending
     /// occurrence of the same repeat is not previewed again,
-    /// and skipped days are left out.
-    func futureRepeatPreview(days: Int,
-                             now: Date = Date()) -> [TaskRepeatPreviewEntry] {
+    /// and skipped days are left out. The start day never
+    /// goes before the logical tomorrow: this is the future
+    /// list, so today and past days are not previewed.
+    func futureRepeatPreview(
+        startDay: Date = FutureRepeatPreviewSettings
+            .defaultStartDay(),
+        days: Int,
+        now: Date = Date()
+    ) -> [TaskRepeatPreviewEntry] {
         let calendar = Calendar.current
         let logicalToday = dayBoundary.logicalDate(for: now)
-        guard let from = calendar.date(byAdding: .day, value: 1,
-                                       to: logicalToday),
-              let through = calendar.date(
-                byAdding: .day, value: max(days, 1), to: logicalToday)
+        guard let tomorrow = calendar.date(
+                byAdding: .day, value: 1, to: logicalToday)
+        else { return [] }
+        let from = max(
+            calendar.startOfDay(for: startDay), tomorrow)
+        guard let through = calendar.date(
+            byAdding: .day, value: max(days, 1) - 1, to: from)
         else { return [] }
         let existing = Set(occurrences
             .filter { $0.status == .pending }
@@ -8442,6 +8464,11 @@ struct TaskDefinitionListView: View {
     /// Future list only: how many days of preview to show.
     var previewDays: Binding<Int> =
         .constant(FutureRepeatPreviewSettings.defaultDays)
+    /// Future list only: first preview day. Not stored;
+    /// the caller resets it to the logical tomorrow every
+    /// time the list opens.
+    var previewStartDay: Binding<Date> =
+        .constant(FutureRepeatPreviewSettings.defaultStartDay())
     /// Builds the occurrence detail for a past / future row.
     /// When set, tapping or editing a row sheets the detail
     /// over this list instead of closing the list and handing
@@ -8529,14 +8556,27 @@ struct TaskDefinitionListView: View {
                                 Toggle("繰り返しの作成予定を表示",
                                        isOn: showPreview)
                                 if showPreview.wrappedValue {
-                                    Picker("日数", selection: previewDays) {
-                                        ForEach(
-                                            FutureRepeatPreviewSettings.choices,
-                                            id: \.self) { days in
-                                            Text("\(days)日").tag(days)
+                                    HStack(spacing: 8) {
+                                        Text("開始日")
+                                        DatePicker(
+                                            "",
+                                            selection: previewStartDay,
+                                            in: FutureRepeatPreviewSettings
+                                                .defaultStartDay()...,
+                                            displayedComponents: .date)
+                                            .labelsHidden()
+                                        Spacer(minLength: 8)
+                                        Picker("日数",
+                                               selection: previewDays) {
+                                            ForEach(
+                                                FutureRepeatPreviewSettings.choices,
+                                                id: \.self) { days in
+                                                Text("\(days)日").tag(days)
+                                            }
                                         }
+                                        .tint(.primary)
+                                        .fixedSize()
                                     }
-                                    .tint(.primary)
                                 }
                             }
                             if futureCards.isEmpty

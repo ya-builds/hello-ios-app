@@ -666,7 +666,8 @@ enum AppSettings {
               defaultValue: .int(7),
               choices: [choice("7", "7日"), choice("14", "14日"),
                         choice("30", "30日"), choice("60", "60日"),
-                        choice("90", "90日")],
+                        choice("90", "90日"), choice("120", "120日"),
+                        choice("180", "180日")],
               backup: .included,
               note: "選択肢外はFutureRepeatPreviewSettingsが初期値へ寄せる")
 

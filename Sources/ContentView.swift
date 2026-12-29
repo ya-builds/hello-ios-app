@@ -3561,6 +3561,11 @@ struct ContentView: View {
     @AppStorage(AppSettings.key(.futureRepeatPreviewDays))
     private var futureRepeatPreviewDays =
         AppSettings.defaultInt(.futureRepeatPreviewDays)
+    /// First day of the future repeat preview. Not stored:
+    /// reset to the logical tomorrow every time the future
+    /// list opens.
+    @State private var futureRepeatPreviewStartDay =
+        FutureRepeatPreviewSettings.defaultStartDay()
     @AppStorage(AppSettings.key(.bearName)) private var bearName = AppSettings.defaultString(.bearName)
     @AppStorage(AppSettings.key(.themeColor)) private var themeColorRaw = AppSettings.defaultString(.themeColor)
     @AppStorage(AppSettings.key(.bearAccessory)) private var bearAccessory = AppSettings.defaultString(.bearAccessory)
@@ -4413,6 +4418,13 @@ struct ContentView: View {
             .onChange(of: doneDisplayModeRaw) { _, value in
                 if !value.isEmpty { applyDoneDisplayMode(value) }
             }
+            .onChange(of: showingFutureTasks) { _, showing in
+                if showing {
+                    futureRepeatPreviewStartDay =
+                        FutureRepeatPreviewSettings
+                            .defaultStartDay()
+                }
+            }
             .onChange(of: scenePhase) { _, phase in
                 if phase != .active {
                     browserSession.captureAllStorage()
@@ -5132,10 +5144,12 @@ struct ContentView: View {
                 },
                 previewEntries: futureRepeatPreviewEnabled
                     ? taskStore.futureRepeatPreview(
+                        startDay: futureRepeatPreviewStartDay,
                         days: futureRepeatPreviewDays)
                     : [],
                 showPreview: $futureRepeatPreviewEnabled,
                 previewDays: $futureRepeatPreviewDays,
+                previewStartDay: $futureRepeatPreviewStartDay,
                 occurrenceEditor: { card, navigationItems in
                     AnyView(repeatTagSaveConfirmation(
                         occurrenceNavigationView(
@@ -10852,7 +10866,7 @@ struct ContentView: View {
         // Pomodoro, Live Activity and Dynamic Island settings all
         // live in PomodoroSettings. A running session is not a
         // setting, so it keeps running.
-        PomodoroStore.saveSettings(PomodoroSettings())
+        PomodoroStore.saveSettings(PomodoroSettings.initial)
         rewardPoints.resetThemeSettings()
         notificationStore.resetSettings()
         reminderStore.resetSettings()
@@ -14386,6 +14400,9 @@ extension URL: @retroactive Identifiable { public var id: String { absoluteStrin
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("7.95", [
+            "新規インストールと設定初期化時の初期値を見直しました。署名通知とバックアップ通知、ヘルスケア（週ごと・1日2,000歩）を最初からオンにし、表示形式、取得条件、日替わり時刻、バッジ、ウィジェットとApple Watchの表示範囲、ロック画面の操作、Dynamic Islandの表示する文字数（4文字）と件数の書き方（数字のみ）を変更しました。天気の場所は最初から入れず、データ画面の診断は閉じた状態で開きます。設定の「天気タスク」を「天気」に、「天気でタスクを出す」を「天気でタスクを作成する」に変更しました。未来一覧の繰り返しの作成予定に開始日を追加し、日数の選択肢に120日と180日を追加しました。",
+        ]),
         ("7.94", [
             "新規インストールと設定初期化時の初期値を見直しました。署名通知とバックアップ通知、ヘルスケア（週ごと・1日2,000歩）を最初からオンにし、表示形式、取得条件、日替わり時刻、バッジ、ウィジェットとApple Watchの表示範囲、ロック画面の操作を変更しました。天気の場所は最初から入れず、データ画面の診断は閉じた状態で開きます。設定の「天気タスク」を「天気」に、「天気でタスクを出す」を「天気でタスクを作成する」に変更しました。",
         ]),

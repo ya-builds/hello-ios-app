@@ -1108,6 +1108,28 @@ struct PomodoroSettings: Codable, Equatable {
         self.updatedAt = updatedAt
     }
 
+    /// Initial values for a new install and a settings
+    /// reset. The plain initializer above keeps the older
+    /// Dynamic Island values (six characters, 2/3件): an
+    /// existing install with nothing stored, and a settings
+    /// or backup value saved before those fields existed,
+    /// must keep reading as before. Only the Dynamic Island
+    /// name length and count pattern differ, for the
+    /// remaining, started-entry and zero-count displays
+    /// alike; the zero display still follows the normal
+    /// settings until it is customised.
+    static var initial: PomodoroSettings {
+        var settings = PomodoroSettings()
+        settings.remainingNameCharacterLimit = 4
+        settings.startedEntryNameCharacterLimit = 4
+        settings.remainingIslandCountDisplay = .numberOnly
+        settings.startedIslandCountDisplay = .numberOnly
+        settings.remainingZeroDynamicIsland.nameCharacterLimit = 4
+        settings.remainingZeroDynamicIsland.countDisplay =
+            .numberOnly
+        return settings
+    }
+
     private enum CodingKeys: String, CodingKey {
         case focusMinutes
         case breakMinutes
@@ -1994,12 +2016,33 @@ struct PomodoroSettings: Codable, Equatable {
     /// existed, or one with no Pomodoro settings at all).
     /// Everything else follows the backup as before,
     /// including returning to the initial values when the
-    /// backup carries no Pomodoro settings.
+    /// backup carries no Pomodoro settings, except the
+    /// Dynamic Island name length and count pattern: a
+    /// backup that does not carry the Pomodoro settings
+    /// leaves those as they are, like the phase-end
+    /// choices. A backup that does carry them uses its
+    /// values as decoded, so fields saved before they
+    /// existed keep their older meaning.
     static func restored(
         from backup: PomodoroSettings?,
         keepingEndAlertsFrom current: PomodoroSettings
     ) -> PomodoroSettings {
-        var restored = backup ?? PomodoroSettings()
+        var restored = backup ?? PomodoroSettings.initial
+        if backup == nil {
+            restored.remainingNameCharacterLimit =
+                current.remainingNameCharacterLimit
+            restored.startedEntryNameCharacterLimit =
+                current.startedEntryNameCharacterLimit
+            restored.remainingIslandCountDisplay =
+                current.remainingIslandCountDisplay
+            restored.startedIslandCountDisplay =
+                current.startedIslandCountDisplay
+            restored.remainingZeroDynamicIsland
+                .nameCharacterLimit = current
+                .remainingZeroDynamicIsland.nameCharacterLimit
+            restored.remainingZeroDynamicIsland.countDisplay =
+                current.remainingZeroDynamicIsland.countDisplay
+        }
         if restored.focusEndAlert == nil {
             restored.focusEndAlert =
                 current.effectiveFocusEndAlert
@@ -2787,6 +2830,24 @@ enum PomodoroStore {
             writeSettings(winner, to: sharedDefaults)
         }
         return winner
+    }
+
+    /// New-install seed, called only for a genuine first
+    /// launch: stores the initial settings when neither
+    /// copy carries any yet. An existing install never
+    /// passes through here, so its stored (or still
+    /// unstored) values keep their older meaning. Written
+    /// directly, like the health / weather seeds, instead
+    /// of through `saveSettings`: no screen is up yet to
+    /// reconcile.
+    static func seedNewInstallInitial() {
+        guard decodeSettings(from: sharedDefaults) == nil,
+              decodeSettings(from: localDefaults) == nil
+        else { return }
+        var settings = PomodoroSettings.initial
+        settings.updatedAt = Date()
+        writeSettings(settings, to: localDefaults)
+        writeSettings(settings, to: sharedDefaults)
     }
 
     static func saveSettings(_ settings: PomodoroSettings) {
