@@ -2083,7 +2083,7 @@ enum NovelLinkDetector {
           text: (a.innerText || a.textContent || '').trim().replace(/\\s+/g, ' ').slice(0, 80),
           label: (a.getAttribute('aria-label') || a.getAttribute('title') || '').trim().slice(0, 80),
           elementID: (a.getAttribute('id') || '').trim().slice(0, 80),
-          elementClass: (a.getAttribute('class') || '').trim().replace(/\s+/g, ' ').slice(0, 80),
+          elementClass: (a.getAttribute('class') || '').trim().replace(/\\s+/g, ' ').slice(0, 80),
           rel: (a.getAttribute('rel') || '').toLowerCase(),
           href: a.href || ''
         };
