@@ -1296,6 +1296,7 @@ final class PomodoroAmbientSoundPlayer {
     /// sound) and ignores the silent switch, like the
     /// ambient sound.
     func playAnnouncementSound(_ sound: AnnouncementSound) {
+        guard sound != .none else { return }
         let file = sound.fileName as NSString
         guard let url = Bundle.main.url(
             forResource: file.deletingPathExtension,

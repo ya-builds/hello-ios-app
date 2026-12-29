@@ -39,6 +39,7 @@ enum AnnouncementMode: String, Codable, Equatable, CaseIterable {
 /// playback and the settings preview, so every entrance
 /// rings identically.
 enum AnnouncementSound: String, Codable, Equatable, CaseIterable {
+    case none
     case standard
     case chime
     case bell
@@ -55,6 +56,7 @@ enum AnnouncementSound: String, Codable, Equatable, CaseIterable {
 
     var label: String {
         switch self {
+        case .none: return "なし"
         case .standard: return "標準"
         case .chime: return "チャイム"
         case .bell: return "ベル"
@@ -76,6 +78,7 @@ enum AnnouncementSound: String, Codable, Equatable, CaseIterable {
     /// directly (sound-only playback and preview).
     var fileName: String {
         switch self {
+        case .none: return "announcement-silent.caf"
         case .standard: return "pomodoro-end-standard.caf"
         case .chime: return "pomodoro-end-chime.caf"
         case .bell: return "pomodoro-end-bell.caf"
@@ -267,13 +270,17 @@ enum AnnouncementAlarmScheduler {
 struct AnnouncementAlarmMetadata: AlarmMetadata {}
 
 extension AnnouncementSound {
-    /// The notification sound for this choice: the system
-    /// sound for `standard`, the bundled file otherwise.
-    var notificationSound: UNNotificationSound {
-        self == .standard
-            ? .default
-            : UNNotificationSound(
+    /// The notification sound for this choice: nil for
+    /// `none` (a silent notification), the system sound
+    /// for `standard`, the bundled file otherwise.
+    var notificationSound: UNNotificationSound? {
+        switch self {
+        case .none: return nil
+        case .standard: return .default
+        default:
+            return UNNotificationSound(
                 named: UNNotificationSoundName(fileName))
+        }
     }
 }
 #endif

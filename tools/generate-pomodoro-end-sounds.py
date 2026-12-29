@@ -67,6 +67,8 @@ electronic_partials = [(1, 1.0), (3.0, 0.30), (5.0, 0.12)]
 clock_partials = [(1, 1.0), (2.02, 0.45), (2.74, 0.28), (3.76, 0.14)]
 
 sounds = {
+    # Silent: for the alarm presentation with 音なし.
+    "announcement-silent.caf": ([], 1.0),
     # Standard: one clear ding.
     "pomodoro-end-standard.caf": (
         [tone(1318.5, 0.0, 1.6, 0.9, bell_partials, 3.2)], 1.8),
