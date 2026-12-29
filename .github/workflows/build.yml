@@ -64,6 +64,99 @@ jobs:
           name: HelloApp-ipa
           path: HelloApp.ipa
 
+      # SideStore用IPAの中身がproject.ymlのバージョンと
+      # そろっているか確認する。そろっていない場合は
+      # SideStoreで「バージョン不一致」になるため、公開前に止める。
+      - name: Verify SideStore IPA version
+        run: |
+          python3 <<'PY'
+          import plistlib
+          import re
+          import sys
+          import zipfile
+
+          project = open("project.yml", encoding="utf-8").read()
+          version = re.search(r'MARKETING_VERSION:\s*"([^"]+)"', project).group(1)
+          build = re.search(r'CURRENT_PROJECT_VERSION:\s*"([^"]+)"', project).group(1)
+
+          with zipfile.ZipFile("HelloApp.ipa") as z:
+              names = z.namelist()
+              info = plistlib.loads(z.read("Payload/HelloApp.app/Info.plist"))
+          actual = (info.get("CFBundleShortVersionString"), info.get("CFBundleVersion"))
+          if actual != (version, build):
+              sys.exit(f"HelloApp.ipa version mismatch: IPA={actual} project.yml={(version, build)}")
+          if any("/Watch/" in n for n in names):
+              sys.exit("HelloApp.ipa (SideStore用) にWatch版が入っています")
+          print(f"HelloApp.ipa OK: {version} ({build}), Watch版なし")
+          PY
+
+      # 全部入り（Watch版＋Watchウィジェット入り）。
+      # Release設定でWatch版を外している
+      # EXCLUDED_SOURCE_FILE_NAMES だけを空に上書きして
+      # 2回目をビルドする。失敗してもSideStore用の公開は止めない。
+      - name: Build full app (with Watch)
+        id: full_build
+        continue-on-error: true
+        run: |
+          xcodebuild \
+            -project HelloApp.xcodeproj \
+            -scheme HelloApp \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build-full \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            EXCLUDED_SOURCE_FILE_NAMES= \
+            build
+
+      - name: Package and verify full IPA
+        id: full_package
+        if: steps.full_build.outcome == 'success'
+        continue-on-error: true
+        run: |
+          mkdir -p PayloadFull/Payload
+          cp -R build-full/Build/Products/Release-iphoneos/HelloApp.app PayloadFull/Payload/
+          cd PayloadFull
+          zip -r ../HelloApp-Full.ipa Payload
+          cd ..
+          python3 <<'PY'
+          import plistlib
+          import re
+          import sys
+          import zipfile
+
+          project = open("project.yml", encoding="utf-8").read()
+          version = re.search(r'MARKETING_VERSION:\s*"([^"]+)"', project).group(1)
+          build = re.search(r'CURRENT_PROJECT_VERSION:\s*"([^"]+)"', project).group(1)
+
+          with zipfile.ZipFile("HelloApp-Full.ipa") as z:
+              names = z.namelist()
+              info = plistlib.loads(z.read("Payload/HelloApp.app/Info.plist"))
+              watch_infos = [n for n in names
+                             if "/Watch/" in n and n.endswith(".app/Info.plist")]
+              if not watch_infos:
+                  sys.exit("HelloApp-Full.ipa にWatch版アプリが入っていません")
+              watch_widget = [n for n in names
+                              if "/Watch/" in n and ".appex/" in n]
+              if not watch_widget:
+                  sys.exit("HelloApp-Full.ipa にWatchウィジェットが入っていません")
+              watch_info = plistlib.loads(z.read(watch_infos[0]))
+          actual = (info.get("CFBundleShortVersionString"), info.get("CFBundleVersion"))
+          if actual != (version, build):
+              sys.exit(f"HelloApp-Full.ipa version mismatch: IPA={actual} project.yml={(version, build)}")
+          watch_actual = (watch_info.get("CFBundleShortVersionString"),
+                          watch_info.get("CFBundleVersion"))
+          if watch_actual != (version, build):
+              sys.exit(f"Watch版 version mismatch: Watch={watch_actual} project.yml={(version, build)}")
+          print(f"HelloApp-Full.ipa OK: {version} ({build}), Watch版・Watchウィジェット入り")
+          PY
+
+      - uses: actions/upload-artifact@v4
+        if: steps.full_package.outcome == 'success'
+        with:
+          name: HelloApp-Full-ipa
+          path: HelloApp-Full.ipa
+
       - name: Publish release and SideStore source
         env:
           GH_TOKEN: ${{ github.token }}
@@ -73,12 +166,19 @@ jobs:
           TAG="v${VERSION}"
           export VERSION BUILD TAG
 
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" HelloApp.ipa icon/AppIcon-1024.png --clobber
+          ASSETS=(HelloApp.ipa icon/AppIcon-1024.png)
+          if [ -f HelloApp-Full.ipa ]; then
+            ASSETS+=(HelloApp-Full.ipa)
           else
-            gh release create "$TAG" HelloApp.ipa icon/AppIcon-1024.png \
+            echo "::warning::全部入りIPA（HelloApp-Full.ipa）を作れなかったため、SideStore用だけ公開します"
+          fi
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "${ASSETS[@]}" --clobber
+          else
+            gh release create "$TAG" "${ASSETS[@]}" \
               --title "毎日ちょっとずつ ${VERSION}" \
-              --notes "SideStoreで更新するためのビルドです。"
+              --notes "SideStoreで更新するためのビルドです。HelloApp-Full.ipaはWatch版入りの全部入りです。"
           fi
 
           python3 <<'PY'
@@ -157,3 +257,13 @@ jobs:
             git pull --rebase origin main
             git push origin HEAD:main
           fi
+
+      - name: Warn if full IPA failed
+        if: steps.full_build.outcome != 'success' || steps.full_package.outcome != 'success'
+        run: |
+          echo "::warning::全部入りIPA（HelloApp-Full.ipa）の作成に失敗しました。SideStore用（HelloApp.ipa）は公開済みです。上の「Build full app (with Watch)」と「Package and verify full IPA」のログを確認してください"
+          {
+            echo "## 全部入りIPAの作成に失敗しました"
+            echo ""
+            echo "SideStore用（HelloApp.ipa）は公開済みです。全部入り（HelloApp-Full.ipa）はこのReleaseに入っていません。"
+          } >> "$GITHUB_STEP_SUMMARY"
