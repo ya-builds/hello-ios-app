@@ -16,6 +16,133 @@ extension DynamicTypeSize {
 
 // MARK: - Novel mode models
 
+/// How a registered previous/next wording is compared
+/// with a link's text (or label). The wording itself is
+/// always literal text: characters such as "*" and "\"
+/// have no special meaning, so a wording containing
+/// them can be registered and matched as written.
+enum NovelWordingMatchKind: String, Codable, CaseIterable,
+    Identifiable {
+    case exact
+    case prefix
+    case suffix
+    case contains
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .exact: return "完全一致"
+        case .prefix: return "前方一致"
+        case .suffix: return "後方一致"
+        case .contains: return "部分一致"
+        }
+    }
+
+    /// `wording` and `target` are both already trimmed.
+    /// An empty wording never matches.
+    func matches(wording: String, target: String) -> Bool {
+        guard !wording.isEmpty else { return false }
+        switch self {
+        case .exact: return target == wording
+        case .prefix: return target.hasPrefix(wording)
+        case .suffix: return target.hasSuffix(wording)
+        case .contains: return target.contains(wording)
+        }
+    }
+}
+
+/// One registered previous/next wording: the literal
+/// text plus how it is compared. The order of the
+/// entries in each list is the priority order (the
+/// topmost matching wording wins), so the list order
+/// is part of the saved value.
+///
+/// Older saved data and older backups carry each
+/// wording as a plain string; those decode as exact
+/// match, unchanged. Nothing converts them to another
+/// match kind automatically.
+struct NovelWording: Codable, Equatable, Identifiable {
+    var id: UUID = UUID()
+    var text: String
+    var matchKind: NovelWordingMatchKind = .exact
+
+    init(
+        id: UUID = UUID(), text: String,
+        matchKind: NovelWordingMatchKind = .exact
+    ) {
+        self.id = id
+        self.text = text
+        self.matchKind = matchKind
+    }
+
+    /// Equality is the registered content (text and
+    /// match kind); the identity only keeps list rows
+    /// distinct, so freshly issued identities do not
+    /// make the same wording set look changed.
+    static func == (
+        lhs: NovelWording, rhs: NovelWording
+    ) -> Bool {
+        lhs.text == rhs.text
+            && lhs.matchKind == rhs.matchKind
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, text, matchKind
+    }
+
+    init(from decoder: Decoder) throws {
+        // Older form: a plain string, read as exact match.
+        if let single = try? decoder.singleValueContainer(),
+           let plain = try? single.decode(String.self) {
+            self.init(text: plain, matchKind: .exact)
+            return
+        }
+        let container = try decoder.container(
+            keyedBy: CodingKeys.self)
+        id = container.tolerant(
+            UUID.self, forKey: .id, default: UUID(),
+            label: "小説ドメイン別設定（前へ・次へ文言）")
+        text = container.tolerant(
+            String.self, forKey: .text, default: "",
+            label: "小説ドメイン別設定（前へ・次へ文言）")
+        let rawKind = container.tolerant(
+            String.self, forKey: .matchKind,
+            default: NovelWordingMatchKind.exact.rawValue,
+            label: "小説ドメイン別設定（前へ・次へ文言の一致の種類）")
+        if let kind = NovelWordingMatchKind(
+            rawValue: rawKind) {
+            matchKind = kind
+        } else {
+            decoder.decodeIssues?.recordUnreadable(
+                "小説ドメイン別設定（前へ・次へ文言の一致の種類）")
+            matchKind = .exact
+        }
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.container(
+            keyedBy: CodingKeys.self)
+        try container.encode(id, forKey: .id)
+        try container.encode(text, forKey: .text)
+        try container.encode(matchKind, forKey: .matchKind)
+    }
+
+    /// The wording as judgement sees it: surrounding
+    /// whitespace trimmed, nothing else folded.
+    var trimmedText: String {
+        NovelLinkDetector.trimmedWording(text)
+    }
+
+    var isEmpty: Bool { trimmedText.isEmpty }
+
+    func matches(_ target: String) -> Bool {
+        matchKind.matches(
+            wording: trimmedText,
+            target: NovelLinkDetector.trimmedWording(target))
+    }
+}
+
 struct NovelDomainSettings: Codable, Equatable {
     var maxConcurrent: Int = 1
     var waitSeconds: Int = 1
@@ -24,19 +151,23 @@ struct NovelDomainSettings: Codable, Equatable {
     /// Foreground auto-update interval in minutes; 0 = never
     /// auto-update (manual update still works).
     var autoUpdateIntervalMinutes: Int = 360
-    /// Link texts judged as "previous" / "next", one
-    /// wording per entry. Judgement is exact match after
-    /// trimming surrounding whitespace, using only these
-    /// registered wordings (plus rel="prev"/"next"); there
-    /// is no built-in wording list in the judgement itself.
-    /// Empty by default: an existing user, a re-registered
-    /// domain and a domain added later all start empty and
-    /// register wordings explicitly (the settings screen
-    /// offers the initial wordings as a button). Only a
-    /// brand-new / reset NovelSettings carries the initial
-    /// wordings, for its initial domains.
-    var previousWording: [String] = []
-    var nextWording: [String] = []
+    /// Link texts judged as "previous" / "next". Each
+    /// entry carries its literal text and match kind
+    /// (exact / prefix / suffix / contains), and the
+    /// list order is the priority order: judgement
+    /// checks the entries from the top and uses the
+    /// first match. Only these registered wordings
+    /// (plus rel="prev"/"next", which wins over
+    /// wordings) decide; there is no built-in wording
+    /// list in the judgement itself. Empty by default:
+    /// an existing user, a re-registered domain and a
+    /// domain added later all start empty and register
+    /// wordings explicitly (the settings screen offers
+    /// the initial wordings as a button). Only a
+    /// brand-new / reset NovelSettings carries the
+    /// initial wordings, for its initial domains.
+    var previousWording: [NovelWording] = []
+    var nextWording: [NovelWording] = []
     /// Optional patterns a previous/next link target must
     /// match (partial match against path + query). When
     /// several are registered, matching any one is enough;
@@ -49,19 +180,39 @@ struct NovelDomainSettings: Codable, Equatable {
     /// judgement, kept only as the initial value for a
     /// brand-new / reset settings and for the explicit
     /// "初期文言を登録" button. Never filled in by decoding.
-    static let initialPreviousWording: [String] = [
-        "前へ", "前の話", "前話", "前のエピソード", "前ページ",
-        "まえへ", "previous", "prev", "‹", "«", "←", "◀",
-        "＜", "<", "前のページ", "前ページへ", "前へ戻る",
-    ]
-    static let initialNextWording: [String] = [
-        "次へ", "次の話", "次話", "次のエピソード", "次ページ",
-        "つぎへ", "next", "›", "»", "→", "▶", "＞", ">",
-        "次のページ", "次ページへ", "次へ進む",
-        "1話目から読む", "第1話から読む", "1話から読む",
-        "第一話から読む", "最初から読む", "はじめから読む",
-        "始めから読む",
-    ]
+    /// The initial set. "前のエピソード" / "次のエピソード"
+    /// are prefix matches, because sites such as
+    /// Kakuyomu append the episode title after them
+    /// ("次のエピソード――タイトル"); every other entry
+    /// is an exact match. Computed, not stored, so each
+    /// registration gets fresh entry identities.
+    static var initialPreviousWording: [NovelWording] {
+        [
+            "前へ", "前の話", "前話", "前のエピソード", "前ページ",
+            "まえへ", "previous", "prev", "‹", "«", "←", "◀",
+            "＜", "<", "前のページ", "前ページへ", "前へ戻る",
+        ].map {
+            NovelWording(
+                text: $0,
+                matchKind: $0 == "前のエピソード"
+                    ? .prefix : .exact)
+        }
+    }
+    static var initialNextWording: [NovelWording] {
+        [
+            "次へ", "次の話", "次話", "次のエピソード", "次ページ",
+            "つぎへ", "next", "›", "»", "→", "▶", "＞", ">",
+            "次のページ", "次ページへ", "次へ進む",
+            "1話目から読む", "第1話から読む", "1話から読む",
+            "第一話から読む", "最初から読む", "はじめから読む",
+            "始めから読む",
+        ].map {
+            NovelWording(
+                text: $0,
+                matchKind: $0 == "次のエピソード"
+                    ? .prefix : .exact)
+        }
+    }
 
     init() {}
 
@@ -130,11 +281,15 @@ struct NovelDomainSettings: Codable, Equatable {
         // empty. They are never filled with the initial
         // wordings here: an existing user registers them
         // explicitly from the settings screen.
+        // Each wording decodes from either the current
+        // object form (text + match kind + order) or
+        // the older plain-string form, which reads as
+        // an exact match in its written order.
         previousWording = c.tolerantArray(
-            String.self, forKey: .previousWording,
+            NovelWording.self, forKey: .previousWording,
             label: "小説ドメイン別設定（前へ文言）")
         nextWording = c.tolerantArray(
-            String.self, forKey: .nextWording,
+            NovelWording.self, forKey: .nextWording,
             label: "小説ドメイン別設定（次へ文言）")
         episodeRegexPatterns = c.tolerantArray(
             String.self, forKey: .episodeRegexPatterns,
@@ -148,8 +303,27 @@ struct NovelDomainSettings: Codable, Equatable {
         if ![0, 30, 60, 120, 360, 720].contains(autoUpdateIntervalMinutes) {
             autoUpdateIntervalMinutes = 360
         }
-        // Wording / pattern lines are left as written;
-        // judgement trims each line and ignores empties.
+        // Wording entries and pattern lines are left as
+        // written (order included: it is the priority
+        // order); judgement trims each wording and
+        // ignores empties. Only a duplicated entry
+        // identity (from a hand-edited backup) is
+        // re-issued, so list rows stay distinct.
+        func uniqueIdentities(
+            _ entries: [NovelWording]
+        ) -> [NovelWording] {
+            var seen: Set<UUID> = []
+            return entries.map { entry in
+                var entry = entry
+                if !seen.insert(entry.id).inserted {
+                    entry.id = UUID()
+                    seen.insert(entry.id)
+                }
+                return entry
+            }
+        }
+        previousWording = uniqueIdentities(previousWording)
+        nextWording = uniqueIdentities(nextWording)
     }
 }
 
@@ -1326,12 +1500,32 @@ final class NovelStore: ObservableObject {
         }
     }
 
+    /// Clears both wording lists of one domain. Only
+    /// ever called from the explicit clear button
+    /// (after its confirmation) on the settings
+    /// screen; clearing is what makes the initial
+    /// wordings registrable again.
+    func clearWording(forDomain domain: String) {
+        updateSettings { all in
+            var next = all.domainSettings[domain]
+                ?? NovelDomainSettings()
+            next.previousWording = []
+            next.nextWording = []
+            all.domainSettings[domain] = next
+        }
+    }
+
     /// Adds one wording to the domain a host belongs to
-    /// (for the judgement check screen). Returns false
-    /// when the host is under no registered domain.
+    /// (for the judgement check screen). The entry goes
+    /// to the bottom of its list (lowest priority); the
+    /// same text with a different match kind is a
+    /// separate entry. Returns false when the host is
+    /// under no registered domain.
     @discardableResult
     func addWording(
-        _ wording: String, isNext: Bool, forHost host: String?
+        _ wording: String, isNext: Bool,
+        matchKind: NovelWordingMatchKind = .exact,
+        forHost host: String?
     ) -> Bool {
         let text = NovelLinkDetector.trimmedWording(wording)
         guard !text.isEmpty,
@@ -1340,12 +1534,20 @@ final class NovelStore: ObservableObject {
         updateSettings { all in
             var next = all.domainSettings[domain]
                 ?? NovelDomainSettings()
+            let entry = NovelWording(
+                text: text, matchKind: matchKind)
             if isNext {
-                if !next.nextWording.contains(text) {
-                    next.nextWording.append(text)
+                if !next.nextWording.contains(where: {
+                    $0.trimmedText == text
+                        && $0.matchKind == matchKind
+                }) {
+                    next.nextWording.append(entry)
                 }
-            } else if !next.previousWording.contains(text) {
-                next.previousWording.append(text)
+            } else if !next.previousWording.contains(where: {
+                $0.trimmedText == text
+                    && $0.matchKind == matchKind
+            }) {
+                next.previousWording.append(entry)
             }
             all.domainSettings[domain] = next
         }
@@ -1885,8 +2087,11 @@ enum NovelLinkDetector {
     }
 
     /// Wording comparison basis: surrounding whitespace
-    /// (including full-width spaces) trimmed, then exact
-    /// match. Nothing else is folded.
+    /// (including full-width spaces) trimmed from both
+    /// the registered wording and the link text, then
+    /// compared by the entry's match kind. Nothing
+    /// else is folded, and the wording is literal text
+    /// ("*" and "\" have no special meaning).
     static func trimmedWording(_ text: String) -> String {
         text.trimmingCharacters(
             in: CharacterSet.whitespacesAndNewlines
@@ -1921,12 +2126,19 @@ enum NovelLinkDetector {
         var reason: String?
         var decision: String
         var isCandidate: Bool
+        /// Choosing priority within one direction: rel
+        /// first, then the wording list order (topmost
+        /// matching wording first), then page order.
+        var isRel: Bool = false
+        var wordingIndex: Int = Int.max
+        var pageIndex: Int = 0
     }
 
     /// Judges every link of a page. Previous/next are
     /// decided only by rel="prev"/"next" and the domain
-    /// settings' registered wordings (exact match after
-    /// trimming); there is no built-in wording, contents
+    /// settings' registered wordings (each compared by
+    /// its own match kind, in list order from the top);
+    /// there is no built-in wording, contents
     /// wording, heading or URL-shape judgement. When
     /// episode regex patterns are registered, a wording
     /// match whose target (path + query) matches none of
@@ -1944,10 +2156,24 @@ enum NovelLinkDetector {
     ) -> NovelLinkSet {
         let settings = store.domainSettings(
             forHost: currentURL.host)
-        let previousWordings = Set(settings.previousWording
-            .map(trimmedWording).filter { !$0.isEmpty })
-        let nextWordings = Set(settings.nextWording
-            .map(trimmedWording).filter { !$0.isEmpty })
+        let previousWordings = settings.previousWording
+            .filter { !$0.isEmpty }
+        let nextWordings = settings.nextWording
+            .filter { !$0.isEmpty }
+        /// The topmost wording entry matching this link
+        /// (text first, then label), with its position
+        /// in the list: that position is the priority.
+        func firstMatch(
+            in wordings: [NovelWording],
+            text: String, label: String
+        ) -> (index: Int, entry: NovelWording)? {
+            for (index, entry) in wordings.enumerated()
+            where entry.matches(text)
+                || entry.matches(label) {
+                return (index, entry)
+            }
+            return nil
+        }
         let patterns = settings.episodeRegexPatterns
             .map { trimmedWording($0) }
             .filter { !$0.isEmpty }
@@ -1973,17 +2199,23 @@ enum NovelLinkDetector {
             contentsURLs.contains { samePath(url, $0) }
         }
         var judged: [Candidate] = []
-        for link in links {
+        for (pageIndex, link) in links.enumerated() {
             let text = trimmedWording(link.text)
             let label = trimmedWording(link.label)
             func candidate(
                 _ kind: Kind?, _ reason: String?,
-                _ decision: String, _ isCandidate: Bool
+                _ decision: String, _ isCandidate: Bool,
+                isRel: Bool = false,
+                wordingIndex: Int = Int.max
             ) -> Candidate {
                 Candidate(
                     text: text, label: label, url: link.url,
                     kind: kind, reason: reason,
-                    decision: decision, isCandidate: isCandidate)
+                    decision: decision,
+                    isCandidate: isCandidate,
+                    isRel: isRel,
+                    wordingIndex: wordingIndex,
+                    pageIndex: pageIndex)
             }
             guard store.matchesDomain(link.url) else {
                 judged.append(candidate(
@@ -2004,21 +2236,57 @@ enum NovelLinkDetector {
                 .split(separator: " ").map(String.init)
             var kind: Kind?
             var reason: String?
+            var isRel = false
+            var wordingIndex = Int.max
             if relTokens.contains("next") {
                 kind = .next
                 reason = "rel=\"next\""
+                isRel = true
             } else if relTokens.contains("prev")
                         || relTokens.contains("previous") {
                 kind = .previous
                 reason = "rel=\"prev\""
-            } else if nextWordings.contains(text)
-                        || nextWordings.contains(label) {
-                kind = .next
-                reason = "次へ文言「\(nextWordings.contains(text) ? text : label)」に一致"
-            } else if previousWordings.contains(text)
-                        || previousWordings.contains(label) {
-                kind = .previous
-                reason = "前へ文言「\(previousWordings.contains(text) ? text : label)」に一致"
+                isRel = true
+            } else {
+                // Wordings are checked in list order
+                // from the top; the first match in each
+                // direction is that link's wording for
+                // the direction. A link matching both
+                // directions belongs to the direction
+                // whose matching wording sits higher
+                // (next wins a tie, as before).
+                let nextMatch = firstMatch(
+                    in: nextWordings,
+                    text: text, label: label)
+                let previousMatch = firstMatch(
+                    in: previousWordings,
+                    text: text, label: label)
+                func wordingReason(
+                    _ direction: String,
+                    _ match: (index: Int,
+                              entry: NovelWording)
+                ) -> String {
+                    "\(direction)文言「\(match.entry.trimmedText)」に\(match.entry.matchKind.label)"
+                }
+                switch (nextMatch, previousMatch) {
+                case let (next?, previous?)
+                    where previous.index < next.index:
+                    kind = .previous
+                    wordingIndex = previous.index
+                    reason = wordingReason(
+                        "前へ", previous)
+                case let (next?, _):
+                    kind = .next
+                    wordingIndex = next.index
+                    reason = wordingReason("次へ", next)
+                case let (nil, previous?):
+                    kind = .previous
+                    wordingIndex = previous.index
+                    reason = wordingReason(
+                        "前へ", previous)
+                case (nil, nil):
+                    break
+                }
             }
             guard let kind else {
                 judged.append(candidate(
@@ -2036,30 +2304,39 @@ enum NovelLinkDetector {
                 // pattern matching the target rescues a
                 // genuine episode link on the same path.
                 judged.append(candidate(
-                    nil, nil,
+                    nil, reason,
                     "目次ページ送りのため小説の前へ・次へとして扱わない",
-                    false))
+                    false,
+                    isRel: isRel,
+                    wordingIndex: wordingIndex))
                 continue
             }
             if !matchesPatterns(link.url) {
                 judged.append(candidate(
                     kind, reason,
                     "文言は一致したが、リンク先が小説ページ正規表現に当たらないため候補外",
-                    false))
+                    false,
+                    isRel: isRel,
+                    wordingIndex: wordingIndex))
                 continue
             }
             judged.append(candidate(
-                kind, reason, "候補", true))
+                kind, reason, "候補", true,
+                isRel: isRel,
+                wordingIndex: wordingIndex))
         }
-        // rel wins over wording; otherwise the first
-        // candidate in page order.
+        // Choosing priority: rel first, then the
+        // wording list order from the top (the first
+        // matching wording wins), then page order.
         func choose(_ kind: Kind) -> Candidate? {
-            let candidates = judged.filter {
+            judged.filter {
                 $0.isCandidate && $0.kind == kind
+            }.min {
+                ($0.isRel ? 0 : 1, $0.wordingIndex,
+                 $0.pageIndex)
+                    < ($1.isRel ? 0 : 1, $1.wordingIndex,
+                       $1.pageIndex)
             }
-            return candidates.first {
-                $0.reason?.hasPrefix("rel=") == true
-            } ?? candidates.first
         }
         let previous = choose(.previous)
         let next = choose(.next)
@@ -2067,14 +2344,10 @@ enum NovelLinkDetector {
             var decision = entry.decision
             if entry.isCandidate {
                 if let previous,
-                   entry.url == previous.url,
-                   entry.text == previous.text,
-                   entry.label == previous.label {
+                   entry.pageIndex == previous.pageIndex {
                     decision = "前へとして選択（\(entry.reason ?? "")）"
                 } else if let next,
-                          entry.url == next.url,
-                          entry.text == next.text,
-                          entry.label == next.label {
+                          entry.pageIndex == next.pageIndex {
                     decision = "次へとして選択（\(entry.reason ?? "")）"
                 } else {
                     decision = "候補だが別のリンクが選ばれた（\(entry.reason ?? "")）"
@@ -4153,11 +4426,12 @@ struct NovelDomainSettingsView: View {
     /// Empty means no confirmation button is shown.
     var registeredSites: [LinkItem] = []
     @State private var confirmationSite: LinkItem?
-    @State private var previousWordingText = ""
-    @State private var nextWordingText = ""
+    @State private var previousWordings: [NovelWording] = []
+    @State private var nextWordings: [NovelWording] = []
     @State private var regexText = ""
     @State private var wordingLoaded = false
     @State private var confirmingInitialWording = false
+    @State private var confirmingClearWording = false
     @State private var wordingExpanded = false
     @State private var regexExpanded = false
 
@@ -4170,14 +4444,28 @@ struct NovelDomainSettingsView: View {
     /// stored values so the heading never flashes 0件.
     private var wordingCount: Int {
         if wordingLoaded {
-            return Self.nonEmptyLineCount(previousWordingText)
-                + Self.nonEmptyLineCount(nextWordingText)
+            return previousWordings.filter { !$0.isEmpty }.count
+                + nextWordings.filter { !$0.isEmpty }.count
         }
         return settings.previousWording.filter {
-            !NovelLinkDetector.trimmedWording($0).isEmpty
+            !$0.isEmpty
         }.count + settings.nextWording.filter {
-            !NovelLinkDetector.trimmedWording($0).isEmpty
+            !$0.isEmpty
         }.count
+    }
+
+    /// Whether both wording lists are empty, judging
+    /// the edited rows once they are loaded. This is
+    /// what offers the initial wordings and hides the
+    /// clear button.
+    private var wordingsAreEmpty: Bool {
+        if wordingLoaded {
+            return previousWordings.allSatisfy { $0.isEmpty }
+                && nextWordings.allSatisfy { $0.isEmpty }
+        }
+        return settings.previousWording.allSatisfy {
+            $0.isEmpty
+        } && settings.nextWording.allSatisfy { $0.isEmpty }
     }
 
     private var regexCount: Int {
@@ -4213,6 +4501,91 @@ struct NovelDomainSettingsView: View {
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: true, vertical: false)
         }
+    }
+
+    /// One direction's wording rows, shared by the
+    /// previous and next lists. The topmost row is
+    /// judged first; rows move with the up/down
+    /// buttons (and by dragging where the form allows
+    /// it). The wording is literal text, so "*" and
+    /// "\" need no escaping.
+    @ViewBuilder
+    private func wordingList(
+        title: String,
+        entries: Binding<[NovelWording]>
+    ) -> some View {
+        Text(title)
+            .font(.subheadline.weight(.semibold))
+        ForEach(entries) { $entry in
+            let index = entries.wrappedValue.firstIndex {
+                $0.id == entry.id
+            } ?? 0
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 6) {
+                    TextField("文言", text: $entry.text)
+                        .autocorrectionDisabled()
+                    Button(role: .destructive) {
+                        entries.wrappedValue.removeAll {
+                            $0.id == entry.id
+                        }
+                    } label: {
+                        Image(systemName: "trash")
+                    }
+                    .buttonStyle(.borderless)
+                    .accessibilityLabel(
+                        "\(title)の文言を削除")
+                }
+                HStack(spacing: 6) {
+                    Picker(
+                        "一致の種類",
+                        selection: $entry.matchKind
+                    ) {
+                        ForEach(
+                            NovelWordingMatchKind.allCases
+                        ) { kind in
+                            Text(kind.label).tag(kind)
+                        }
+                    }
+                    .pickerStyle(.menu)
+                    .tint(.primary)
+                    Spacer(minLength: 8)
+                    Button {
+                        entries.wrappedValue.swapAt(
+                            index, index - 1)
+                    } label: {
+                        Image(systemName: "chevron.up")
+                    }
+                    .buttonStyle(.borderless)
+                    .disabled(index == 0)
+                    .accessibilityLabel(
+                        "\(title)の文言を上へ")
+                    Button {
+                        entries.wrappedValue.swapAt(
+                            index, index + 1)
+                    } label: {
+                        Image(systemName: "chevron.down")
+                    }
+                    .buttonStyle(.borderless)
+                    .disabled(
+                        index
+                            == entries.wrappedValue.count - 1)
+                    .accessibilityLabel(
+                        "\(title)の文言を下へ")
+                }
+            }
+        }
+        .onMove { offsets, destination in
+            entries.wrappedValue.move(
+                fromOffsets: offsets,
+                toOffset: destination)
+        }
+        Button {
+            entries.wrappedValue.append(
+                NovelWording(text: ""))
+        } label: {
+            Label("\(title)を追加", systemImage: "plus")
+        }
+        .buttonStyle(.borderless)
     }
 
     var body: some View {
@@ -4300,45 +4673,34 @@ struct NovelDomainSettingsView: View {
                     DisclosureGroup(
                         isExpanded: $wordingExpanded
                     ) {
-                        Text("次へ文言（1行に1つ）")
-                            .font(.subheadline.weight(.semibold))
-                        TextEditor(text: $nextWordingText)
-                            .frame(minHeight: 90)
-                            .font(.subheadline)
-                            .autocorrectionDisabled()
-                        Text("前へ文言（1行に1つ）")
-                            .font(.subheadline.weight(.semibold))
-                        TextEditor(text: $previousWordingText)
-                            .frame(minHeight: 90)
-                            .font(.subheadline)
-                            .autocorrectionDisabled()
+                        wordingList(
+                            title: "次へ文言",
+                            entries: $nextWordings)
+                        wordingList(
+                            title: "前へ文言",
+                            entries: $previousWordings)
                     } label: {
                         collapsibleHeading(
                             "前へ・次へ文言",
                             count: wordingCount)
                     }
                     // Outside the disclosure group, so the
-                    // button stays visible while the
-                    // wording editors are collapsed.
-                    if settings.previousWording
-                        .allSatisfy({
-                            NovelLinkDetector
-                                .trimmedWording($0).isEmpty
-                        }),
-                       settings.nextWording.allSatisfy({
-                           NovelLinkDetector
-                               .trimmedWording($0).isEmpty
-                       }),
-                       previousWordingText.trimmingCharacters(
-                           in: .whitespacesAndNewlines).isEmpty,
-                       nextWordingText.trimmingCharacters(
-                           in: .whitespacesAndNewlines).isEmpty {
+                    // buttons stay visible while the
+                    // wording rows are collapsed.
+                    if wordingsAreEmpty {
                         Button("初期文言を登録") {
                             confirmingInitialWording = true
                         }
+                    } else {
+                        Button(
+                            "前へ・次へ文言をクリア",
+                            role: .destructive
+                        ) {
+                            confirmingClearWording = true
+                        }
                     }
                 } footer: {
-                    Text("リンクの文言が前後の空白を除いて完全一致したときだけ、前へ・次へとして判定します。登録されていない文言では判定しません（rel=\"prev\"／\"next\"は文言なしでも判定します）。サブドメインにもこの設定が引き継がれます。")
+                    Text("文言は上から順に判定し、最初に一致した文言のリンクを使います。一致の種類は完全一致・前方一致・後方一致・部分一致から選べます。文言はそのままの文字として扱うため、「*」も普通の文字です。登録されていない文言では判定しません（rel=\"prev\"／\"next\"は文言より優先します）。サブドメインにもこの設定が引き継がれます。")
                 }
                 Section {
                     DisclosureGroup(
@@ -4368,10 +4730,8 @@ struct NovelDomainSettingsView: View {
             .onAppear {
                 guard !wordingLoaded else { return }
                 wordingLoaded = true
-                previousWordingText = settings.previousWording
-                    .joined(separator: "\n")
-                nextWordingText = settings.nextWording
-                    .joined(separator: "\n")
+                previousWordings = settings.previousWording
+                nextWordings = settings.nextWording
                 regexText = settings.episodeRegexPatterns
                     .joined(separator: "\n")
             }
@@ -4386,15 +4746,30 @@ struct NovelDomainSettingsView: View {
                         forDomain: domain)
                     let registered = store.domainSettings(
                         forHost: domain)
-                    previousWordingText = registered
+                    previousWordings = registered
                         .previousWording
-                        .joined(separator: "\n")
-                    nextWordingText = registered.nextWording
-                        .joined(separator: "\n")
+                    nextWordings = registered.nextWording
                 }
                 Button("キャンセル", role: .cancel) {}
             } message: {
-                Text("前へ文言と次へ文言に、初期文言の一覧を登録します。登録したあとは自由に編集できます。")
+                Text("前へ文言と次へ文言に、初期文言の一覧を登録します。「前のエピソード」と「次のエピソード」は前方一致、他は完全一致です。登録したあとは自由に編集できます。")
+            }
+            .confirmationDialog(
+                "前へ・次へ文言をクリアしますか？",
+                isPresented: $confirmingClearWording,
+                titleVisibility: .visible
+            ) {
+                Button(
+                    "前へ・次へ文言をクリア",
+                    role: .destructive
+                ) {
+                    store.clearWording(forDomain: domain)
+                    previousWordings = []
+                    nextWordings = []
+                }
+                Button("キャンセル", role: .cancel) {}
+            } message: {
+                Text("このドメインの前へ文言と次へ文言を両方とも空にします。クリアしたあと、初期文言を登録できます。")
             }
             .navigationTitle(domain)
             .navigationBarTitleDisplayMode(.inline)
@@ -4432,8 +4807,20 @@ struct NovelDomainSettingsView: View {
                 NovelLinkDetector.trimmedWording(String($0))
             }.filter { !$0.isEmpty }
         }
-        let previous = lines(previousWordingText)
-        let next = lines(nextWordingText)
+        /// Edited rows as saved: empty rows dropped,
+        /// wording text trimmed, order (the priority
+        /// order) and match kinds kept as arranged.
+        func cleaned(
+            _ entries: [NovelWording]
+        ) -> [NovelWording] {
+            entries.compactMap { entry in
+                var entry = entry
+                entry.text = entry.trimmedText
+                return entry.isEmpty ? nil : entry
+            }
+        }
+        let previous = cleaned(previousWordings)
+        let next = cleaned(nextWordings)
         let patterns = lines(regexText)
         guard previous != settings.previousWording
                 || next != settings.nextWording
@@ -4466,13 +4853,17 @@ struct NovelDomainSettingsView: View {
 /// "前へ・次へ判定を確認": the chosen previous/next
 /// links of the page being shown, with reasons, and
 /// the link texts that were not candidates. Choosing a
-/// text asks for confirmation, then registers it as a
-/// previous or next wording for the domain.
+/// text opens the add sheet (wording text and match
+/// kind, exact match by default), then registers it
+/// as a previous or next wording for the domain.
 struct NovelLinkJudgementView: View {
     let item: LinkItem
     @ObservedObject var controller: NovelBrowserController
     @ObservedObject private var store = NovelStore.shared
     @State private var wordingToAdd: NovelInspectedLink?
+    @State private var wordingText = ""
+    @State private var matchKind: NovelWordingMatchKind =
+        .exact
     @State private var addedMessage: String?
 
     private var inspection: NovelLinkInspection {
@@ -4496,6 +4887,9 @@ struct NovelLinkJudgementView: View {
             Section {
                 ForEach(inspection.nonCandidateLinks) { link in
                     Button {
+                        wordingText = link.text.isEmpty
+                            ? link.label : link.text
+                        matchKind = .exact
                         wordingToAdd = link
                     } label: {
                         VStack(
@@ -4530,39 +4924,68 @@ struct NovelLinkJudgementView: View {
         }
         .navigationTitle("前へ・次へ判定を確認")
         .navigationBarTitleDisplayMode(.inline)
-        .confirmationDialog(
-            "文言を追加しますか？",
-            isPresented: Binding(
-                get: { wordingToAdd != nil },
-                set: { if !$0 { wordingToAdd = nil } }),
-            titleVisibility: .visible
-        ) {
-            if let link = wordingToAdd {
-                let wording = link.text.isEmpty
-                    ? link.label : link.text
-                Button("「\(wording)」を次へ文言に追加") {
-                    add(wording, isNext: true)
+        .sheet(item: $wordingToAdd) { _ in
+            NavigationStack {
+                Form {
+                    Section {
+                        TextField("文言", text: $wordingText)
+                            .autocorrectionDisabled()
+                        Picker(
+                            "一致の種類",
+                            selection: $matchKind
+                        ) {
+                            ForEach(
+                                NovelWordingMatchKind.allCases
+                            ) { kind in
+                                Text(kind.label).tag(kind)
+                            }
+                        }
+                        .pickerStyle(.menu)
+                        .tint(.primary)
+                    } footer: {
+                        Text("このドメインの文言として登録します。文言はそのままの文字として扱うため、「*」も普通の文字です。次にページを開いたときから判定に使われます。")
+                    }
+                    Section {
+                        Button("次へ文言に追加") {
+                            add(isNext: true)
+                        }
+                        .disabled(
+                            NovelLinkDetector
+                                .trimmedWording(wordingText)
+                                .isEmpty)
+                        Button("前へ文言に追加") {
+                            add(isNext: false)
+                        }
+                        .disabled(
+                            NovelLinkDetector
+                                .trimmedWording(wordingText)
+                                .isEmpty)
+                    }
                 }
-                Button("「\(wording)」を前へ文言に追加") {
-                    add(wording, isNext: false)
+                .navigationTitle("文言を追加")
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(
+                        placement: .cancellationAction
+                    ) {
+                        Button("キャンセル") {
+                            wordingToAdd = nil
+                        }
+                    }
                 }
-            }
-            Button("キャンセル", role: .cancel) {
-                wordingToAdd = nil
-            }
-        } message: {
-            if let link = wordingToAdd {
-                Text("「\(link.text.isEmpty ? link.label : link.text)」を、このドメインの文言として登録します。次にページを開いたときから判定に使われます。")
             }
         }
     }
 
-    private func add(_ wording: String, isNext: Bool) {
+    private func add(isNext: Bool) {
+        let wording = NovelLinkDetector
+            .trimmedWording(wordingText)
         let host = controller.currentPageURL?.host
             ?? item.url?.host
         if store.addWording(
-            wording, isNext: isNext, forHost: host) {
-            addedMessage = "「\(wording)」を\(isNext ? "次へ" : "前へ")文言に追加しました。"
+            wording, isNext: isNext,
+            matchKind: matchKind, forHost: host) {
+            addedMessage = "「\(wording)」を\(isNext ? "次へ" : "前へ")文言（\(matchKind.label)）に追加しました。"
         } else {
             addedMessage = "追加できませんでした。小説ドメインに登録されているサイトで開いてください。"
         }
