@@ -1735,11 +1735,21 @@ final class NovelStore: ObservableObject {
 
     func episodeNumbers(for item: LinkItem) -> EpisodeNumbers {
         let progress = progress(for: item)
+        let connected = connectedSavedEpisodes(for: item)
+        // Never opened yet, but an update from the list
+        // has already saved the base page: the reading
+        // position is the base page, so the list shows
+        // e.g. "1/1" instead of nothing.
+        let unopenedCurrent = progress == nil
+            ? connected?.first(where: {
+                $0.episode == baseEpisode(for: item)
+            })?.episode
+            : nil
         let current = progress
             .flatMap { URL(string: $0.urlString) }
             .flatMap { episodePosition(for: item, url: $0) }
             ?? progress?.currentEpisode
-        let connected = connectedSavedEpisodes(for: item)
+            ?? unopenedCurrent
         let furthest = connected?.last?.episode
         let remembered = progress?.rememberedTotalEpisodes
         let total = [remembered, furthest]
@@ -5134,26 +5144,34 @@ struct NovelDomainSettingsView: View {
                             "目次前へ・次へ文言",
                             count: contentsWordingCount)
                     }
-                    // Outside the disclosure groups, so
-                    // the buttons stay visible while the
-                    // wording rows are collapsed. The
-                    // initial wordings fill only the
-                    // lists that are still empty.
-                    if anyWordingListEmpty {
-                        Button("初期文言を登録") {
-                            confirmingInitialWording = true
-                        }
-                    }
-                    if anyWordingRegistered {
-                        Button(
-                            "本文・目次の文言をクリア",
-                            role: .destructive
-                        ) {
-                            confirmingClearWording = true
-                        }
-                    }
                 } footer: {
                     Text("目次を表示している間のページ送りに使います。本文の文言とは別に判定し、リンク先はページ内のリンクをそのまま使います。目次用のリンクが見つからないときは、登録した目次ページの順番で切り替えます。")
+                }
+                // In their own section below both wording
+                // sections: these buttons act on the body
+                // and contents wordings together, so they
+                // do not belong inside either one. The
+                // initial wordings fill only the lists
+                // that are still empty.
+                if anyWordingListEmpty
+                    || anyWordingRegistered {
+                    Section {
+                        if anyWordingListEmpty {
+                            Button("初期文言を登録") {
+                                confirmingInitialWording
+                                    = true
+                            }
+                        }
+                        if anyWordingRegistered {
+                            Button(
+                                "本文・目次の文言をクリア",
+                                role: .destructive
+                            ) {
+                                confirmingClearWording
+                                    = true
+                            }
+                        }
+                    }
                 }
                 Section {
                     DisclosureGroup(

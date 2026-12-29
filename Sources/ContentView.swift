@@ -5162,7 +5162,13 @@ struct ContentView: View {
             .preferredColorScheme(appearanceColorScheme))
         }
         .fullScreenCover(item: $browsingItem) { item in
-            BrowserView(item: item, session: browserSession, items: store.items, effectiveTiming: { effectiveTiming(for: $0) }, globalPageZoom: globalPageZoom, sequenceRemaining: sequenceQueue.count, onSequenceAction: sequenceQueue.isEmpty ? nil : { action in sequenceAdvance(action) }, onExitSequence: { sequenceQueue = [] }, onChecked: { id, date, kind in handleChecked(id, at: date, kind: kind) }, onZoomChanged: { id, zoom in store.setZoom(id, zoom: zoom) }, onUpdateItem: { store.upsert($0) })
+            BrowserView(item: item, session: browserSession, items: store.items, effectiveTiming: { effectiveTiming(for: $0) }, globalPageZoom: globalPageZoom, sequenceRemaining: sequenceQueue.count, onSequenceAction: sequenceQueue.isEmpty ? nil : { action in sequenceAdvance(action) }, onExitSequence: { sequenceQueue = [] }, onChecked: { id, date, kind in handleChecked(id, at: date, kind: kind) }, onZoomChanged: { id, zoom in store.setZoom(id, zoom: zoom) }, onUpdateItem: { store.upsert($0) }, editCategories: normalCategories, editGroupInfo: { item in
+                let group = SameURLSiteGroup.registrations(of: item, in: store.allRegistrations)
+                let scope = group.filter { $0.id != item.id }.map(\.savedPageDeleteScope).max {
+                    SameURLSiteGroup.deleteHardness(of: $0) < SameURLSiteGroup.deleteHardness(of: $1)
+                } ?? "all"
+                return (scope, group.map(\.id))
+            }, onCardChanged: { cardDidChange() })
                 .preferredColorScheme(appearanceColorScheme)
         }
         .fullScreenCover(item: $sequenceTaskCard) { card in
@@ -14303,6 +14309,7 @@ extension URL: @retroactive Identifiable { public var id: String { absoluteStrin
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("7.87", ["小説ドメイン設定で、「初期文言を登録」と「本文・目次の文言をクリア」を本文・目次の枠の外へ移しました。", "一覧で更新して基準ページを読み込んだ小説サイトは、開いていなくても話数を表示するようにしました。", "サイト表示の右上メニューに「編集」を追加しました。"]),
         ("7.86", ["時報を削除するときの確認をなくしました。", "長いチャイムの後半を、学校チャイムの「ソ・レ・ミ・ド」に直しました。", "時報とポモドーロ終了音で選べる音に「ピピッ」を追加しました。"]),
         ("7.85", ["通知設定で、時報をリマインダーの下へ移動しました。", "時報とポモドーロ終了音で選べる音に、長いチャイム・鳩時計・木琴・ピアノ・電子音・柱時計・オルゴール・小鳥を追加しました。", "小説の目次前へ・次へ文言を設定できるようにし、目次を表示している間のページ送りに使うようにしました。"]),
         ("7.84", ["小説画面でサイトメニューがチラチラし、「このサイトを閉じる」が反応しにくくなる問題を直しました。", "前へ・次へ判定でidとclassも使えるようにし、カクヨムと小説家になろうの前へ・次へリンクを初期文言へ追加しました。"]),
@@ -19620,6 +19627,12 @@ struct BrowserView: View {
     let onChecked: (UUID, Date, CheckFetchKind) -> Void
     let onZoomChanged: (UUID, Double?) -> Void
     var onUpdateItem: (LinkItem) -> Void = { _ in }
+    var editCategories: [String] = []
+    var editGroupInfo: (LinkItem) -> (String, [UUID]) = {
+        _ in ("all", [])
+    }
+    var onCardChanged: () -> Void = {}
+    @State private var editingItem: LinkItem?
     @State private var showingReloadAccessPrompt = false
     @State private var showingSiteTitle = false
 
@@ -19785,6 +19798,7 @@ struct BrowserView: View {
                         page: page,
                         globalPageZoom: globalPageZoom,
                         onZoomChanged: onZoomChanged,
+                        onEdit: { editingItem = currentItem },
                         onClose: {
                             onExitSequence()
                             session.close(currentItem.id)
@@ -19806,6 +19820,17 @@ struct BrowserView: View {
                 Button("アクセスする") { page.loadFromNetwork() }
             } message: {
                 Text("Wi-Fi時のみ確認する設定です。モバイル通信で最新確認しますか？")
+            }
+            .sheet(item: $editingItem) { item in
+                let groupInfo = editGroupInfo(item)
+                LinkEditView(
+                    item: item, categories: editCategories,
+                    onSave: { onUpdateItem($0) },
+                    onCardChanged: onCardChanged,
+                    otherRegistrationsDeleteScope:
+                        groupInfo.0,
+                    groupRegistrationIDs: groupInfo.1)
+                    .id(item.id)
             }
         }
     }
@@ -19922,6 +19947,7 @@ private struct BrowserSiteMenuView: View {
     let page: WebPage
     let globalPageZoom: Double
     let onZoomChanged: (UUID, Double?) -> Void
+    let onEdit: () -> Void
     let onClose: () -> Void
 
     var body: some View {
@@ -19946,6 +19972,11 @@ private struct BrowserSiteMenuView: View {
                     .tint(.primary)
                 } label: {
                     Label("サイトの文字サイズ", systemImage: "textformat.size")
+                }
+                Button {
+                    onEdit()
+                } label: {
+                    Label("編集", systemImage: "pencil")
                 }
                 ShareLink(item: url) {
                     Label("共有", systemImage: "square.and.arrow.up")
