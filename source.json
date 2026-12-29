@@ -20,7 +20,7 @@
       "version": "7.80",
       "buildVersion": "280",
       "versionDate": "2026-12-29T02:07:37Z",
-      "versionDescription": "毎日ちょっとずつ 7.80",
+      "versionDescription": "Dynamic Islandでくまが灰色の四角になる問題を直し、未完了の展開表示で件数が切れないようにし、設定名を『トマトを表示』に変えました。",
       "downloadURL": "https://github.com/ya-builds/hello-ios-app/releases/download/v7.80/HelloApp.ipa",
       "size": 13712974,
       "versions": [
@@ -28,7 +28,7 @@
           "version": "7.80",
           "buildVersion": "280",
           "date": "2026-12-29T02:07:37Z",
-          "localizedDescription": "毎日ちょっとずつ 7.80",
+          "localizedDescription": "Dynamic Islandでくまが灰色の四角になる問題を直し、未完了の展開表示で件数が切れないようにし、設定名を『トマトを表示』に変えました。",
           "downloadURL": "https://github.com/ya-builds/hello-ios-app/releases/download/v7.80/HelloApp.ipa",
           "size": 13712974,
           "sha256": "1ba5f7f261dbc7e8bc7a954ff4fdaf25bcd93660b5807c83b2a24216d6e49724",
