@@ -36,17 +36,17 @@ enum AppGroupResolver {
         "group.com.ya-builds.mainichi-chotto.watch"
 
     static func id(fallbackID: String) -> String {
-        if let groups = Bundle.main.object(
-            forInfoDictionaryKey: "ALTAppGroups") as? [String],
-           let first = groups.first(where: { !$0.isEmpty }) {
-            return first
-        }
-        // Signers such as iloader provision a team App
-        // Group without writing ALTAppGroups. Read the
-        // groups this process was actually signed with
-        // and use one whose container is reachable, so
-        // direct iloader installs link up the same way.
-        var candidates = signedAppGroups()
+        // ALTAppGroups is embedded in the IPA and only
+        // rewritten by SideStore/AltStore. Signers such
+        // as iloader provision a different team group
+        // and leave the embedded value stale, so every
+        // candidate must prove its container reachable
+        // before it wins; a stale ALTAppGroups entry
+        // must not shadow the signed group.
+        var candidates = (Bundle.main.object(
+            forInfoDictionaryKey: "ALTAppGroups")
+            as? [String]) ?? []
+        candidates += signedAppGroups()
         // iloader-style signers register the group as
         // group.<bundle id> (the bundle id itself may
         // carry a team suffix). Try those shapes too;
@@ -67,9 +67,7 @@ enum AppGroupResolver {
                 forSecurityApplicationGroupIdentifier: $0)
                 != nil
         }
-        if let match = reachable.first(where: {
-            $0.contains("mainichi-chotto")
-        }) ?? reachable.first {
+        if let match = reachable.first {
             return match
         }
         return fallbackID
