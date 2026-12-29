@@ -14,7 +14,7 @@
       "bundleIdentifier": "com.example.helloapp",
       "developerName": "ya-builds",
       "subtitle": "毎日ちょっとずつでもやっていこう",
-      "localizedDescription": "公開サイトへのリンクを登録し、一覧とカードを切り替えながらアプリの中で開けます。",
+      "localizedDescription": "- 小説ページ正規表現に、ドメインを含むURL全体も書けるようにしました。\n- ベリーズカフェを小説の初期ドメインに追加しました。\n- 小説設定で、足りない初期ドメインを追加し直せるようにしました。",
       "iconURL": "https://github.com/ya-builds/hello-ios-app/releases/download/v7.92/AppIcon-1024.png",
       "tintColor": "14B8A6",
       "version": "7.92",
