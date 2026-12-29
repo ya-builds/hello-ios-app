@@ -54,6 +54,14 @@ final class DecodeIssueCollector {
 extension CodingUserInfoKey {
     static let decodeIssues = CodingUserInfoKey(
         rawValue: "mainichiChotto.decodeIssues")!
+    /// Set (to true) only while decoding a backup file for
+    /// restore. A field missing there returns to the new
+    /// initial value, while the same field missing from an
+    /// on-device snapshot of an existing install keeps the
+    /// old meaning. PhoneWidgetDefaults is the one type
+    /// decoded in both places.
+    static let backupRestoreInitialValues = CodingUserInfoKey(
+        rawValue: "mainichiChotto.backupRestoreInitialValues")!
 }
 
 extension Decoder {

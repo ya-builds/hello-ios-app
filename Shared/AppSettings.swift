@@ -287,6 +287,26 @@ enum AppSettings {
         return defaults.double(forKey: key)
     }
 
+    /// Writes the new-install initial value of every
+    /// primitive setting whose reset value differs from the
+    /// value an existing install reads when nothing is
+    /// stored. Only a genuine first launch calls this, and
+    /// only for keys that are still missing, so an existing
+    /// install that never touched the setting keeps the old
+    /// meaning while a new install and a settings reset
+    /// (which writes the same reset values) agree.
+    static func seedNewInstallValues(
+        defaults: UserDefaults = .standard
+    ) {
+        for definition in definitions {
+            guard case .value(let value) = definition.reset,
+                  let key = definition.defaultsKey,
+                  defaults.object(forKey: key) == nil
+            else { continue }
+            set(value, for: definition.id, defaults: defaults)
+        }
+    }
+
     static func set(
         _ value: AppSettingValue, for id: AppSettingID,
         defaults: UserDefaults = .standard
@@ -341,7 +361,9 @@ enum AppSettings {
               choices: [choice("list", "一覧"),
                         choice("card", "カード"),
                         choice("simple", "シンプル一覧")],
-              backup: .included),
+              backup: .included,
+              reset: .value(.string("simple")),
+              note: "既存インストールで未保存は一覧。新規と初期化はシンプル一覧"),
         .init(id: .initialCategory, label: "最初に表示するタグ",
               defaultsKey: "pocketLink.initialCategory",
               defaultValue: .string("すべて"), backup: .included,
@@ -354,7 +376,8 @@ enum AppSettings {
                         choice("cache", "キャッシュ利用"),
                         choice("manual", "手動")],
               backup: .included,
-              note: "サイトごとの取得条件も同じ名前・選択肢"),
+              reset: .value(.string("wifiOnly")),
+              note: "サイトごとの取得条件も同じ名前・選択肢。既存インストールで未保存は常時。新規と初期化はWi-Fi時のみ"),
         .init(id: .sortMode, label: "並び替え",
               defaultsKey: "pocketLink.sortMode",
               defaultValue: .string("near"),
@@ -402,7 +425,9 @@ enum AppSettings {
               choices: [choice("unopened", "今日開いていない数"),
                         choice("incomplete", "未完了の数"),
                         choice("none", "なし")],
-              backup: .included),
+              backup: .included,
+              reset: .value(.string("incomplete")),
+              note: "既存インストールで未保存は今日開いていない数。新規と初期化は未完了の数"),
         .init(id: .siteSettingsSort, label: "サイト設定の並び替え",
               defaultsKey: "pocketLink.siteSettingsSort",
               defaultValue: .string("name"),
@@ -424,7 +449,8 @@ enum AppSettings {
         .init(id: .dayBoundaryMinutes, label: "日替わり時刻",
               defaultsKey: "pocketLink.dayBoundaryMinutes",
               defaultValue: .int(0), backup: .included,
-              note: "真夜中からの分。判定はDayBoundary"),
+              reset: .value(.int(240)),
+              note: "真夜中からの分。判定はDayBoundary。既存インストールで未保存は0:00。新規と初期化は4:00"),
         .init(id: .dayPeriods, label: "通常の日／休みの日期間",
               defaultsKey: nil, defaultValue: nil,
               backup: .included, reset: .owner,
@@ -516,11 +542,15 @@ enum AppSettings {
         .init(id: .watchScope, label: "Apple Watchの表示範囲",
               defaultsKey: "pocketLink.watchScope",
               defaultValue: .string("all"), choices: scopeChoices,
-              backup: .included),
+              backup: .included,
+              reset: .value(.string("today")),
+              note: "既存インストールで未保存は残り全部。新規と初期化は今日の対象だけ"),
         .init(id: .watchIncludeOptional,
               label: "Apple Watchに任意サイトを含める",
               defaultsKey: "pocketLink.watchIncludeOptional",
-              defaultValue: .bool(true), backup: .included),
+              defaultValue: .bool(true), backup: .included,
+              reset: .value(.bool(false)),
+              note: "既存インストールで未保存はオン。新規と初期化はオフ"),
         .init(id: .widgetTag, label: "ウィジェットに表示するタグ",
               defaultsKey: "pocketLink.widgetTag",
               defaultValue: .string("すべて"), backup: .included,
@@ -528,11 +558,15 @@ enum AppSettings {
         .init(id: .widgetScope, label: "ウィジェットの表示範囲",
               defaultsKey: "pocketLink.widgetScope",
               defaultValue: .string("all"), choices: scopeChoices,
-              backup: .included),
+              backup: .included,
+              reset: .value(.string("today")),
+              note: "既存インストールで未保存は残り全部。新規と初期化は今日の対象だけ"),
         .init(id: .widgetIncludeOptional,
               label: "ウィジェットに任意サイトを含める",
               defaultsKey: "pocketLink.widgetIncludeOptional",
-              defaultValue: .bool(true), backup: .included),
+              defaultValue: .bool(true), backup: .included,
+              reset: .value(.bool(false)),
+              note: "既存インストールで未保存はオン。新規と初期化はオフ"),
         .init(id: .widgetBackground, label: "ウィジェットの背景",
               defaultsKey: "pocketLink.widgetBackground",
               defaultValue: .string("seasonal"),
@@ -557,7 +591,9 @@ enum AppSettings {
         .init(id: .widgetLockActionMode, label: "ロック画面の操作",
               defaultsKey: "pocketLink.widgetLockActionMode",
               defaultValue: .string("displayOnly"),
-              choices: widgetActionChoices, backup: .included),
+              choices: widgetActionChoices, backup: .included,
+              reset: .value(.string("immediate")),
+              note: "既存インストールで未保存は表示のみ。新規と初期化は即時"),
         .init(id: .widgetFontSize, label: "ウィジェットの文字サイズ",
               defaultsKey: "pocketLink.widgetFontSize",
               defaultValue: .string("standard"),
@@ -786,7 +822,9 @@ enum AppSettings {
               note: "未完了通知設定の中"),
         .init(id: .signingEnabled, label: "署名通知",
               defaultsKey: "pocketLink.signingReminder.enabled",
-              defaultValue: .bool(false), backup: .included),
+              defaultValue: .bool(false), backup: .included,
+              reset: .value(.bool(true)),
+              note: "既存インストールで未保存はオフ。新規と初期化はオン"),
         .init(id: .signingHour, label: "署名通知の時刻（時）",
               defaultsKey: "pocketLink.signingReminder.hour",
               defaultValue: .int(20), backup: .included),
@@ -799,7 +837,9 @@ enum AppSettings {
               backup: .included),
         .init(id: .backupReminderEnabled, label: "バックアップ通知",
               defaultsKey: "pocketLink.backupReminder.enabled",
-              defaultValue: .bool(false), backup: .included),
+              defaultValue: .bool(false), backup: .included,
+              reset: .value(.bool(true)),
+              note: "既存インストールで未保存はオフ。新規と初期化はオン"),
         .init(id: .backupReminderDays, label: "バックアップ通知の間隔",
               defaultsKey: "pocketLink.backupReminder.days",
               defaultValue: .int(30), backup: .included),
@@ -898,11 +938,11 @@ enum AppSettings {
         .init(id: .healthSteps, label: "ヘルスケア設定",
               defaultsKey: "pocketLink.healthSteps.v1",
               defaultValue: nil, backup: .included,
-              reset: .owner, note: "HealthStepsStateが項目と初期値の正"),
-        .init(id: .weatherTasks, label: "天気タスク設定",
+              reset: .owner, note: "HealthStepsStateが項目と初期値の正。既存インストールで未保存は日ごと・5,000歩・オフ。新規と初期化は週ごと・1日2,000歩・オンで許可確認"),
+        .init(id: .weatherTasks, label: "天気設定",
               defaultsKey: "pocketLink.weatherTasks.v1",
               defaultValue: nil, backup: .included,
-              reset: .owner, note: "WeatherTaskStateが項目と初期値の正"),
+              reset: .owner, note: "WeatherTaskStateが項目と初期値の正。既存インストールで未保存は現在地入り。新規と初期化は場所なし"),
         .init(id: .timeoutSettings, label: "タイムアウト設定",
               defaultsKey: "pocketLink.timeoutSettings.v1",
               defaultValue: nil, backup: .included,

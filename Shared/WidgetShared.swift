@@ -550,6 +550,21 @@ struct PhoneWidgetDefaults: Codable, Equatable {
     var fontSize: String = AppSettings.defaultString(.widgetFontSize)
     /// "automatic", "white" or "black", same role as `fontSize`.
     var textColor: String = AppSettings.defaultString(.widgetTextColor)
+
+    /// The defaults a new install, a settings reset and a
+    /// backup without widget defaults start from. The plain
+    /// memberwise defaults above keep the old meaning for an
+    /// existing install that never stored these settings
+    /// (and for a widget shown before the app first ran).
+    static var initial: PhoneWidgetDefaults {
+        var defaults = PhoneWidgetDefaults()
+        defaults.scope = AppSettings.resetString(.widgetScope)
+        defaults.includeOptional = AppSettings.resetBool(
+            .widgetIncludeOptional)
+        defaults.lockActionMode = AppSettings.resetString(
+            .widgetLockActionMode)
+        return defaults
+    }
 }
 
 // In an extension so the memberwise initializer stays available;
@@ -569,17 +584,26 @@ extension PhoneWidgetDefaults {
             case fontSize, textColor
         }
         let container = try decoder.container(keyedBy: CodingKeys.self)
+        // Missing fields in a backup return to the new
+        // initial values; missing fields in an on-device
+        // snapshot keep the old meaning.
+        let restoringBackup = decoder.userInfo[
+            .backupRestoreInitialValues] as? Bool == true
         tag = container.tolerant(
             String.self, forKey: .tag,
             default: AppSettings.defaultString(.widgetTag),
             label: AppSettings.label(.widgetTag))
         scope = container.tolerant(
             String.self, forKey: .scope,
-            default: AppSettings.defaultString(.widgetScope),
+            default: restoringBackup
+                ? AppSettings.resetString(.widgetScope)
+                : AppSettings.defaultString(.widgetScope),
             label: AppSettings.label(.widgetScope))
         includeOptional = container.tolerant(
             Bool.self, forKey: .includeOptional,
-            default: AppSettings.defaultBool(.widgetIncludeOptional),
+            default: restoringBackup
+                ? AppSettings.resetBool(.widgetIncludeOptional)
+                : AppSettings.defaultBool(.widgetIncludeOptional),
             label: AppSettings.label(.widgetIncludeOptional))
         background = container.tolerant(
             String.self, forKey: .background,
@@ -598,7 +622,9 @@ extension PhoneWidgetDefaults {
             label: AppSettings.label(.widgetHomeActionMode))
         lockActionMode = container.tolerant(
             String.self, forKey: .lockActionMode,
-            default: AppSettings.defaultString(.widgetLockActionMode),
+            default: restoringBackup
+                ? AppSettings.resetString(.widgetLockActionMode)
+                : AppSettings.defaultString(.widgetLockActionMode),
             label: AppSettings.label(.widgetLockActionMode))
         widgetPhoto = container.tolerantOptional(
             SurfacePhotoSettings.self, forKey: .widgetPhoto,

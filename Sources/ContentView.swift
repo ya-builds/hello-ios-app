@@ -2188,11 +2188,14 @@ extension BehaviorBackup {
         siteSettingsSort = container.tolerant(
             String.self, forKey: .siteSettingsSort, default: AppSettings.defaultString(.siteSettingsSort),
             label: AppSettings.label(.siteSettingsSort))
+        // Missing in an older backup returns to the new
+        // initial value, not the old meaning an existing
+        // install reads when nothing is stored.
         watchScope = container.tolerant(
-            String.self, forKey: .watchScope, default: AppSettings.defaultString(.watchScope),
+            String.self, forKey: .watchScope, default: AppSettings.resetString(.watchScope),
             label: AppSettings.label(.watchScope))
         watchIncludeOptional = container.tolerant(
-            Bool.self, forKey: .watchIncludeOptional, default: AppSettings.defaultBool(.watchIncludeOptional),
+            Bool.self, forKey: .watchIncludeOptional, default: AppSettings.resetBool(.watchIncludeOptional),
             label: AppSettings.label(.watchIncludeOptional))
         moveDoneToBottom = container.tolerant(
             Bool.self, forKey: .moveDoneToBottom, default: AppSettings.defaultBool(.moveDoneToBottom),
@@ -2377,10 +2380,10 @@ extension SettingsBackup {
     /// that carries no settings at all.
     init() {
         self.init(
-            displayMode: AppSettings.defaultString(.displayMode),
+            displayMode: AppSettings.resetString(.displayMode),
             initialCategory: AppSettings.defaultString(
                 .initialCategory),
-            globalCheckTiming: AppSettings.defaultString(.checkTiming),
+            globalCheckTiming: AppSettings.resetString(.checkTiming),
             sortMode: AppSettings.defaultString(.sortMode),
             startupMode: AppSettings.defaultString(.startupMode),
             reminders: nil,
@@ -2431,15 +2434,17 @@ extension SettingsBackup {
     init(from decoder: Decoder) throws {
         _ = decoder.decodeIssues
         let container = try decoder.container(keyedBy: CodingKeys.self)
+        // Missing in an older backup returns to the new
+        // initial value (see BehaviorBackup).
         displayMode = container.tolerant(
             String.self, forKey: .displayMode,
-            default: AppSettings.defaultString(.displayMode), label: AppSettings.label(.displayMode))
+            default: AppSettings.resetString(.displayMode), label: AppSettings.label(.displayMode))
         initialCategory = container.tolerant(
             String.self, forKey: .initialCategory, default: AppSettings.defaultString(.initialCategory),
             label: AppSettings.label(.initialCategory))
         globalCheckTiming = container.tolerant(
             String.self, forKey: .globalCheckTiming,
-            default: AppSettings.defaultString(.checkTiming),
+            default: AppSettings.resetString(.checkTiming),
             label: AppSettings.label(.checkTiming))
         sortMode = container.tolerant(
             String.self, forKey: .sortMode, default: AppSettings.defaultString(.sortMode),
@@ -3023,8 +3028,10 @@ extension PendingBackup {
                 }
             } else {
                 computed.append(contentsOf: [
-                    "動作設定", "ポモドーロ設定（終了時の知らせを除く）", "ヘルスケア設定",
-                    "天気タスク設定", "タイムアウト設定",
+                    "動作設定", "ポモドーロ設定（終了時の知らせを除く）",
+                    AppSettings.label(.healthSteps),
+                    AppSettings.label(.weatherTasks),
+                    AppSettings.label(.timeoutSettings),
                     AppSettings.label(.holidayCalendarEventTitle)
                 ])
             }
@@ -3098,7 +3105,7 @@ extension PendingBackup {
             if label.hasPrefix("小説ドメイン別設定（") {
                 return options.novel != .skip
             }
-            if label.hasPrefix("天気タスクの開始")
+            if label.hasPrefix("天気で作成するタスクの開始")
                 || label.hasPrefix("ヘルスケア歩数") {
                 return options.appearanceAndBehavior
             }
@@ -3277,8 +3284,8 @@ extension PendingBackup {
                 AppSettings.label(.autoBackupGenerations),
                 AppSettings.label(.autoBackupWeekdays),
                 AppSettings.label(.dayBoundaryMinutes),
-                "天気タスクの開始時刻（時）",
-                "天気タスクの開始時刻（分）",
+                "天気で作成するタスクの開始時刻（時）",
+                "天気で作成するタスクの開始時刻（分）",
                 "ヘルスケア歩数の目標",
                 "ヘルスケア歩数の区間目標",
                 AppSettings.label(.autoBackupIncludeCookies),
@@ -3695,6 +3702,9 @@ struct ContentView: View {
     @State private var showingSavedPageClearConfirm = false
     @State private var showingResetSettingsConfirm = false
     @State private var pageDiagnosticText = ""
+    /// The diagnostic section of Settings -> Data starts
+    /// closed every time the data tab is opened.
+    @State private var diagnosticSectionExpanded = false
     @State private var pomodoroDiagnosticText = ""
     @State private var backgroundDiagnosticText = ""
     @State private var showingBearName = false
@@ -4327,6 +4337,7 @@ struct ContentView: View {
                 }
                 reconcilePoints()
                 checkHealthSteps()
+                activateInitialHealthStepsIfNeeded()
                 checkWeatherTasks()
                 publishWidgetSnapshot()
                 if !appLockGate.isLocked { checkAppGroupAtLaunch() }
@@ -4432,6 +4443,7 @@ struct ContentView: View {
                     }
                     reconcilePoints()
                     checkHealthSteps()
+                    activateInitialHealthStepsIfNeeded()
                     checkWeatherTasks()
                     refreshNotifications(
                         reassertPriorityOnForeground: true)
@@ -4968,6 +4980,7 @@ struct ContentView: View {
             settingsSessionActive = false
             visitedSettingsTabs = []
             expandedBehaviorSection = nil
+            diagnosticSectionExpanded = false
         }) { settingsSheet.preferredColorScheme(appearanceColorScheme) }
         .sheet(isPresented: presentedBinding($showingPomodoro, fromSettings: false)) { PomodoroView().preferredColorScheme(appearanceColorScheme) }
         .sheet(isPresented: presentedBinding($showingChangelog, fromSettings: false)) { ChangelogView().preferredColorScheme(appearanceColorScheme) }
@@ -7751,14 +7764,7 @@ struct ContentView: View {
                 store: healthSteps,
                 isExpanded: behaviorExpansion("health"),
                 onToggle: { on in
-                    Task {
-                        let messages = await healthSteps.setEnabled(
-                            on, points: rewardPoints,
-                            boundary: DayBoundary(minutes: taskStore.dayBoundaryMinutes))
-                        publishWidgetSnapshot()
-                        publishWatchSnapshot()
-                        if !messages.isEmpty { showCheckResult(messages.joined(separator: " ")) }
-                    }
+                    applyHealthStepsEnabled(on)
                 },
                 onModeChange: { mode in
                     healthSteps.updateConfig(
@@ -7774,14 +7780,7 @@ struct ContentView: View {
                 },
                 onRefresh: { checkHealthSteps() },
                 onPermission: {
-                    Task {
-                        let messages = await healthSteps.requestPermissionAndCheck(
-                            points: rewardPoints,
-                            boundary: DayBoundary(minutes: taskStore.dayBoundaryMinutes))
-                        publishWidgetSnapshot()
-                        publishWatchSnapshot()
-                        if !messages.isEmpty { showCheckResult(messages.joined(separator: " ")) }
-                    }
+                    requestHealthStepsPermission()
                 }
             )
             WeatherTaskSettingsSection(
@@ -8666,6 +8665,7 @@ struct ContentView: View {
             Button(role: .destructive) { clearWebCache() } label: { Label("キャッシュ掃除", systemImage: "trash") }
         }
         DataDiagnosticResetSectionsView(
+            diagnosticExpanded: $diagnosticSectionExpanded,
             pageDiagnosticText: pageDiagnosticText,
             pomodoroDiagnosticText: pomodoroDiagnosticText,
             backgroundDiagnosticText: backgroundDiagnosticText,
@@ -8729,7 +8729,7 @@ struct ContentView: View {
             }
         }
     } message: {
-        Text("次の設定が初期値に戻ります。表示・動作（表示形式、最初に表示するタグ、取得条件、並び替え、起動時、アプリの文字サイズ、サイトの文字サイズ、標準のバッジ対象と対象の日、通常の日／休みの日期間、休暇の予定名と登録先カレンダー（カレンダー側に入れた予定は消えません）、スワイプ左右を入れ替え、済み・やらないの表示、自動更新・保存、繰り返しの作成予定を表示、サイト設定の並び替えと絞り込み）、キャラクター・テーマ色・テーマ選択と特別背景・背景画像（写真も削除されます）・アプリアイコン、ウィジェット／Live Activity／Dynamic Island（ウィジェットの文字サイズ・色を含む新しいウィジェットの初期値、背景写真も削除されます）、Apple Watch、ポモドーロ（プリセットも消えます）、ヘルスケア、天気タスク、未完了通知ルール、時報（全部消えます）、日替わり処理で昨日分の通知を消す設定、リマインダー（全部消えます）、署名通知とバックアップ通知、自動バックアップ（保存先・世代・曜日、保存ページを含める頻度・回数、Cookieを含めるかどうか、バックアップ後に自動お掃除）と同期コピー先、タイムアウト、タグ色・タグバー非表示・タグ表示順、日替わり時刻、小説モードの文字サイズと小説ドメイン設定を含む小説モード設定、タスク追加許可、共有シート追加の確認画面、Face IDロック。\n消えないもの: 登録サイト、タスク、済み記録・スタンプ、ポイント・解放、各サイトの記録（保存ページや小説の続き位置も消えません）、長押しで個別に変えたウィジェット設定（初期化とバックアップの対象外です）。")
+        Text("次の設定が初期値に戻ります。表示・動作（表示形式、最初に表示するタグ、取得条件、並び替え、起動時、アプリの文字サイズ、サイトの文字サイズ、標準のバッジ対象と対象の日、通常の日／休みの日期間、休暇の予定名と登録先カレンダー（カレンダー側に入れた予定は消えません）、スワイプ左右を入れ替え、済み・やらないの表示、自動更新・保存、繰り返しの作成予定を表示、サイト設定の並び替えと絞り込み）、キャラクター・テーマ色・テーマ選択と特別背景・背景画像（写真も削除されます）・アプリアイコン、ウィジェット／Live Activity／Dynamic Island（ウィジェットの文字サイズ・色を含む新しいウィジェットの初期値、背景写真も削除されます）、Apple Watch、ポモドーロ（プリセットも消えます）、ヘルスケア、天気、未完了通知ルール、時報（全部消えます）、日替わり処理で昨日分の通知を消す設定、リマインダー（全部消えます）、署名通知とバックアップ通知、自動バックアップ（保存先・世代・曜日、保存ページを含める頻度・回数、Cookieを含めるかどうか、バックアップ後に自動お掃除）と同期コピー先、タイムアウト、タグ色・タグバー非表示・タグ表示順、日替わり時刻、小説モードの文字サイズと小説ドメイン設定を含む小説モード設定、タスク追加許可、共有シート追加の確認画面、Face IDロック。\n消えないもの: 登録サイト、タスク、済み記録・スタンプ、ポイント・解放、各サイトの記録（保存ページや小説の続き位置も消えません）、長押しで個別に変えたウィジェット設定（初期化とバックアップの対象外です）。")
     }
     .onAppear {
         pageDiagnosticText = PageDiagnostic.text
@@ -8815,6 +8815,9 @@ struct ContentView: View {
             .navigationBarTitleDisplayMode(.inline)
             .onChange(of: settingsTab) { _, newTab in
                 visitedSettingsTabs.insert(newTab)
+                // Opening the data tab (again) starts with
+                // the diagnostic section closed.
+                diagnosticSectionExpanded = false
             }
             .onAppear {
                 visitedSettingsTabs.insert(settingsTab)
@@ -10873,6 +10876,9 @@ struct ContentView: View {
         updateBadge()
         refreshNotifications()
         message = "設定を初期値に戻しました。登録サイト、タスク、済み記録やスタンプ、ポイント・解放、各サイトの記録は消していません。"
+        // Health returns to on: ask for permission here,
+        // through the same entrance as the toggle.
+        applyHealthStepsEnabled(true)
     }
 
     /// Card-unit sync: a card (site/task) changed, so every
@@ -11262,6 +11268,60 @@ struct ContentView: View {
         cardDidChange()
     }
 
+    /// The one entrance for turning health steps on or
+    /// off: the settings toggle, the initial state after
+    /// a new install / settings reset, and a restore whose
+    /// file carries no health settings. Turning on asks
+    /// for permission inside `setEnabled`, which also
+    /// fills in the activation day and segments; a denied
+    /// read stays on with 取得できません, and a signing
+    /// without the entitlement stays off with its reason.
+    private func applyHealthStepsEnabled(_ on: Bool) {
+        Task {
+            let messages = await healthSteps.setEnabled(
+                on, points: rewardPoints,
+                boundary: DayBoundary(
+                    minutes: taskStore.dayBoundaryMinutes))
+            publishWidgetSnapshot()
+            publishWatchSnapshot()
+            if !messages.isEmpty {
+                showCheckResult(messages.joined(separator: " "))
+            }
+        }
+    }
+
+    private func requestHealthStepsPermission() {
+        Task {
+            let messages =
+                await healthSteps.requestPermissionAndCheck(
+                    points: rewardPoints,
+                    boundary: DayBoundary(
+                        minutes: taskStore.dayBoundaryMinutes))
+            publishWidgetSnapshot()
+            publishWatchSnapshot()
+            if !messages.isEmpty {
+                showCheckResult(messages.joined(separator: " "))
+            }
+        }
+    }
+
+    /// First-screen activation of the new-install initial
+    /// state, once. While the restore entrance is still
+    /// open (settings showing, or the pending settings
+    /// open from the startup screen) it waits: a backup
+    /// carrying health settings must not ask, and one
+    /// without them activates after the restore instead.
+    private func activateInitialHealthStepsIfNeeded() {
+        guard HealthStepsStore.isInitialActivationPending,
+              !showingSettings,
+              !appLockGate.isLocked,
+              !UserDefaults.standard.bool(
+                forKey: "pocketLink.pendingOpenSettings")
+        else { return }
+        HealthStepsStore.clearInitialActivationPending()
+        applyHealthStepsEnabled(true)
+    }
+
     private func checkHealthSteps() {
         // Off means no check and nothing new to share; the
         // foreground refresh already publishes the surfaces.
@@ -11494,7 +11554,7 @@ struct ContentView: View {
     }
 
     private func resetWidgetDefaultsForImport() {
-        let defaults = PhoneWidgetDefaults()
+        let defaults = PhoneWidgetDefaults.initial
         widgetTag = defaults.tag
         widgetScopeRaw = defaults.scope
         widgetIncludeOptional = defaults.includeOptional
@@ -11884,6 +11944,11 @@ struct ContentView: View {
         // for any permission.
         var checkWeatherAfterRestore = false
         var checkHealthAfterRestore = false
+        // No health settings in the file: the initial
+        // state was imported, and it is turned on (asking
+        // for permission) after the restore. A file that
+        // carries health settings never asks by itself.
+        var activateHealthAfterRestore = false
         // The user confirmed this restore, so it replaces
         // centre data even where the startup check had
         // protected an unreadable unit, and the whole centre
@@ -12433,7 +12498,7 @@ struct ContentView: View {
                 ?? AppSettings.defaultString(.badgeTarget)
             badgeTargetsByWeekday = settings.badgeTargetsByWeekday ?? [:]
             badgeCountModeRaw = settings.badgeCountMode
-                ?? AppSettings.defaultString(.badgeCountMode)
+                ?? AppSettings.resetString(.badgeCountMode)
             swipeSwapped = settings.swipeSwapped
                 ?? AppSettings.defaultBool(.swipeSwapped)
             // Missing in an older backup means the initial value
@@ -12515,11 +12580,15 @@ struct ContentView: View {
                         from: behavior.pomodoro,
                         keepingEndAlertsFrom:
                             PomodoroStore.loadSettings()))
-                // Missing in an older backup means off. A
-                // state carried as on is checked once after
-                // the restore (no permission is requested).
+                // Missing in an older backup returns to the
+                // initial state and activates after the
+                // restore. A state carried as on is checked
+                // once after the restore (no permission is
+                // requested).
                 checkHealthAfterRestore =
                     behavior.health?.enabled == true
+                activateHealthAfterRestore =
+                    behavior.health == nil
                 checkWeatherAfterRestore =
                     behavior.weather?.enabled == true
                 healthSteps.importState(behavior.health)
@@ -12568,6 +12637,7 @@ struct ContentView: View {
                         from: nil,
                         keepingEndAlertsFrom:
                             PomodoroStore.loadSettings()))
+                activateHealthAfterRestore = true
                 healthSteps.importState(nil)
                 weatherTasks.importState(nil)
                 TimeoutSettingsStore.reset()
@@ -12869,6 +12939,9 @@ struct ContentView: View {
         }
         if checkHealthAfterRestore {
             checkHealthSteps()
+        }
+        if activateHealthAfterRestore {
+            applyHealthStepsEnabled(true)
         }
     }
 
@@ -13870,6 +13943,8 @@ struct ContentView: View {
                 let isoDecoder = JSONDecoder()
                 isoDecoder.dateDecodingStrategy = .iso8601
                 isoDecoder.userInfo[.decodeIssues] = isoCollector
+                isoDecoder.userInfo[
+                    .backupRestoreInitialValues] = true
                 if let decoded = try? isoDecoder.decode(type, from: data) {
                     return (decoded, isoCollector.missing,
                             isoCollector.unreadable)
@@ -13877,6 +13952,8 @@ struct ContentView: View {
                 let numericCollector = DecodeIssueCollector()
                 let numericDecoder = JSONDecoder()
                 numericDecoder.userInfo[.decodeIssues] = numericCollector
+                numericDecoder.userInfo[
+                    .backupRestoreInitialValues] = true
                 guard let decoded = try? numericDecoder.decode(
                     type, from: data) else {
                     return nil
@@ -14309,6 +14386,9 @@ extension URL: @retroactive Identifiable { public var id: String { absoluteStrin
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("7.94", [
+            "新規インストールと設定初期化時の初期値を見直しました。署名通知とバックアップ通知、ヘルスケア（週ごと・1日2,000歩）を最初からオンにし、表示形式、取得条件、日替わり時刻、バッジ、ウィジェットとApple Watchの表示範囲、ロック画面の操作を変更しました。天気の場所は最初から入れず、データ画面の診断は閉じた状態で開きます。設定の「天気タスク」を「天気」に、「天気でタスクを出す」を「天気でタスクを作成する」に変更しました。",
+        ]),
         ("7.93", [
             "アルファポリスを小説の初期ドメインに追加しました。",
         ]),
@@ -17041,8 +17121,10 @@ final class ReminderStore: ObservableObject {
     @Published var signingMinute: Int { didSet { AppSettings.set(.int(signingMinute), for: .signingMinute) } }
     @Published var manualExpiry: Date? { didSet { UserDefaults.standard.set(manualExpiry?.timeIntervalSince1970, forKey: "pocketLink.signingReminder.manualExpiry") } }
     @Published var shortcutName: String { didSet { AppSettings.set(.string(shortcutName), for: .signingShortcutName) } }
-    /// Backup-export reminder, like the signing reminder: off by
-    /// default, fires once when the chosen number of days has
+    /// Backup-export reminder, like the signing reminder: on
+    /// for a new install and after a settings reset (an
+    /// existing install that never stored it stays off),
+    /// fires once when the chosen number of days has
     /// passed since the last export (or since it was turned on,
     /// if nothing has been exported yet) at the chosen time.
     @Published var backupEnabled: Bool { didSet { AppSettings.set(.bool(backupEnabled), for: .backupReminderEnabled) } }
@@ -17200,7 +17282,11 @@ final class ReminderStore: ObservableObject {
         backupDays = AppSettings.resetInt(.backupReminderDays)
         backupHour = AppSettings.resetInt(.backupReminderHour)
         backupMinute = AppSettings.resetInt(.backupReminderMinute)
-        backupEnabledAt = nil
+        // On from the reset, counting from the reset day
+        // while nothing has been backed up yet; with a
+        // backup already there, the last backup is the base.
+        backupEnabledAt = backupEnabled && lastExportDate == nil
+            ? Date() : nil
     }
 
     /// Settings reset: reminders, the signing notice and the
@@ -17979,6 +18065,7 @@ struct ReminderEditView: View {
 /// Diagnostic + reset sections of Settings -> Data, split out of
 /// ContentView to keep type checking fast.
 struct DataDiagnosticResetSectionsView: View {
+    @Binding var diagnosticExpanded: Bool
     let pageDiagnosticText: String
     let pomodoroDiagnosticText: String
     let backgroundDiagnosticText: String
@@ -18014,82 +18101,84 @@ struct DataDiagnosticResetSectionsView: View {
     }
 
     var body: some View {
-        Section("診断") {
-            DiagnosticLinesView(
-                title: "サイト・保存ページ",
-                text: pageDiagnosticText)
-            DiagnosticLinesView(
-                title: "ポモドーロ・Live Activity",
-                text: pomodoroDiagnosticText)
-            Toggle(
-                AppSettings.label(.backgroundDiagnosticEnabled),
-                isOn: $backgroundDiagnosticEnabled)
-            if backgroundDiagnosticEnabled {
+        Section {
+            DisclosureGroup("診断", isExpanded: $diagnosticExpanded) {
+                DiagnosticLinesView(
+                    title: "サイト・保存ページ",
+                    text: pageDiagnosticText)
+                DiagnosticLinesView(
+                    title: "ポモドーロ・Live Activity",
+                    text: pomodoroDiagnosticText)
                 Toggle(
-                    AppSettings.label(
-                        .backgroundDiagnosticIncludeInBackup),
-                    isOn: $backgroundDiagnosticIncludeInBackup)
-            }
-            DiagnosticLinesView(
-                title: "裏処理",
-                text: backgroundDiagnosticText)
-            VStack(alignment: .leading, spacing: 4) {
-                Text("版").font(.subheadline.weight(.semibold))
-                ForEach(
-                    WidgetExtensionRunDiagnostic.summaryText
-                        .split(separator: "\n").map(String.init),
-                    id: \.self
-                ) { line in
-                    Text(line)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .frame(maxWidth: .infinity, alignment: .leading)
+                    AppSettings.label(.backgroundDiagnosticEnabled),
+                    isOn: $backgroundDiagnosticEnabled)
+                if backgroundDiagnosticEnabled {
+                    Toggle(
+                        AppSettings.label(
+                            .backgroundDiagnosticIncludeInBackup),
+                        isOn: $backgroundDiagnosticIncludeInBackup)
                 }
-            }
-            HStack(spacing: 12) {
-                Button {
-                    UIPasteboard.general.string = wholeDiagnosticText
-                    diagnosticCopied = true
-                    let token = UUID()
-                    diagnosticCopyToken = token
-                    Task {
-                        try? await Task.sleep(for: .seconds(2))
-                        if diagnosticCopyToken == token {
-                            diagnosticCopied = false
+                DiagnosticLinesView(
+                    title: "裏処理",
+                    text: backgroundDiagnosticText)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("版").font(.subheadline.weight(.semibold))
+                    ForEach(
+                        WidgetExtensionRunDiagnostic.summaryText
+                            .split(separator: "\n").map(String.init),
+                        id: \.self
+                    ) { line in
+                        Text(line)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                }
+                HStack(spacing: 12) {
+                    Button {
+                        UIPasteboard.general.string = wholeDiagnosticText
+                        diagnosticCopied = true
+                        let token = UUID()
+                        diagnosticCopyToken = token
+                        Task {
+                            try? await Task.sleep(for: .seconds(2))
+                            if diagnosticCopyToken == token {
+                                diagnosticCopied = false
+                            }
                         }
+                    } label: {
+                        Label("全体をコピー", systemImage: "doc.on.doc")
+                    }
+                    .buttonStyle(.borderless)
+                    Spacer()
+                    Button(role: .destructive) {
+                        showingClearConfirm = true
+                    } label: {
+                        Label("診断を消す", systemImage: "trash")
+                    }
+                    .buttonStyle(.borderless)
+                    .disabled(!hasDiagnostic)
+                }
+                if diagnosticCopied {
+                    Label("全体をコピーしました",
+                          systemImage: "checkmark.circle.fill")
+                        .font(.caption2)
+                        .foregroundStyle(.green)
+                }
+                Button {
+                    rebuildingLiveActivities = true
+                    onRebuildLiveActivities {
+                        rebuildingLiveActivities = false
                     }
                 } label: {
-                    Label("全体をコピー", systemImage: "doc.on.doc")
+                    Label("Live Activityを作り直す",
+                          systemImage: "arrow.clockwise")
                 }
-                .buttonStyle(.borderless)
-                Spacer()
-                Button(role: .destructive) {
-                    showingClearConfirm = true
-                } label: {
-                    Label("診断を消す", systemImage: "trash")
-                }
-                .buttonStyle(.borderless)
-                .disabled(!hasDiagnostic)
+                .disabled(rebuildingLiveActivities)
+                Text("ロック画面表示が一度消えて戻ることがあります。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             }
-            if diagnosticCopied {
-                Label("全体をコピーしました",
-                      systemImage: "checkmark.circle.fill")
-                    .font(.caption2)
-                    .foregroundStyle(.green)
-            }
-            Button {
-                rebuildingLiveActivities = true
-                onRebuildLiveActivities {
-                    rebuildingLiveActivities = false
-                }
-            } label: {
-                Label("Live Activityを作り直す",
-                      systemImage: "arrow.clockwise")
-            }
-            .disabled(rebuildingLiveActivities)
-            Text("ロック画面表示が一度消えて戻ることがあります。")
-                .font(.caption)
-                .foregroundStyle(.secondary)
         }
         .alert("診断を消しますか？", isPresented: $showingClearConfirm) {
             Button("やめる", role: .cancel) {}

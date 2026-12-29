@@ -519,15 +519,30 @@ private struct StartupGateView: View {
         seedNewInstallSettings()
     }
 
-    /// Settings whose initial value is on only for a genuine
-    /// new install. Existing installs never pass through here,
-    /// so a missing value keeps meaning off for them.
+    /// Settings whose initial value differs from what an
+    /// existing install reads when nothing is stored.
+    /// Existing installs never pass through here, so a
+    /// missing value keeps its old meaning for them; a new
+    /// install stores the same values a settings reset
+    /// writes. The structured health / weather states seed
+    /// their own initial state, and the backup reminder
+    /// counts from the install day while nothing has been
+    /// backed up yet.
     private func seedNewInstallSettings() {
         let defaults = UserDefaults.standard
-        if defaults.object(forKey: AppSettings.key(.hideEmptyTags)) == nil {
-            AppSettings.set(
-                .bool(AppSettings.resetBool(.hideEmptyTags)),
-                for: .hideEmptyTags, defaults: defaults)
+        AppSettings.seedNewInstallValues(defaults: defaults)
+        HealthStepsStore.seedNewInstallInitial(
+            defaults: defaults)
+        WeatherTaskStore.seedNewInstallInitial(
+            defaults: defaults)
+        if AppSettings.bool(
+                .backupReminderEnabled, defaults: defaults),
+           defaults.object(
+                forKey: "pocketLink.backupReminder.enabledAt")
+                == nil {
+            defaults.set(
+                Date().timeIntervalSince1970,
+                forKey: "pocketLink.backupReminder.enabledAt")
         }
     }
 

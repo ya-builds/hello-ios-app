@@ -55,7 +55,25 @@ struct HealthStepsState: Codable, Equatable {
     var lastEnabledLogicalDay: Date?
     var disabledLogicalDay: Date?
 
+    /// The state an existing install that never stored
+    /// this setting keeps: off, daily, 5,000 steps. The
+    /// decoder fallbacks below keep the same meaning for a
+    /// stored / backed-up state with missing fields.
     init() {}
+
+    /// The initial state for a new install, a settings
+    /// reset and a backup without health settings: weekly,
+    /// 2,000 steps a day, and turned on through
+    /// `HealthStepsStore.setEnabled(true, ...)`, which asks
+    /// for permission and fills in the activation day and
+    /// segments. It is stored off until that runs, so the
+    /// switch never reads on without a check behind it.
+    static var initial: HealthStepsState {
+        var state = HealthStepsState()
+        state.mode = .weekly
+        state.goal = 2_000
+        return state
+    }
 
     init(from decoder: Decoder) throws {
         _ = decoder.decodeIssues
@@ -91,6 +109,37 @@ final class HealthStepsStore: ObservableObject {
 
     private let healthStore = HKHealthStore()
     private var stateKey: String { AppSettings.key(.healthSteps) }
+
+    /// Set only by the new-install seed: the initial state
+    /// is stored, and the first screen turns it on (asking
+    /// for permission) once. A restore that carries health
+    /// settings clears it without asking; a restore without
+    /// them activates right after the restore instead.
+    static let initialActivationPendingKey =
+        "pocketLink.healthSteps.initialActivationPending"
+    static var isInitialActivationPending: Bool {
+        UserDefaults.standard.bool(
+            forKey: initialActivationPendingKey)
+    }
+    static func clearInitialActivationPending() {
+        UserDefaults.standard.removeObject(
+            forKey: initialActivationPendingKey)
+    }
+
+    /// New-install seed, called only for a genuine first
+    /// launch: stores the initial state and marks the
+    /// first-screen activation, unless a state is already
+    /// stored (which a first launch does not have).
+    static func seedNewInstallInitial(
+        defaults: UserDefaults = .standard
+    ) {
+        let key = AppSettings.key(.healthSteps)
+        guard defaults.object(forKey: key) == nil else { return }
+        StoredJSON.save(
+            HealthStepsState.initial, key: key,
+            defaults: defaults)
+        defaults.set(true, forKey: initialActivationPendingKey)
+    }
     private var rerunRequested = false
 
     init() {
@@ -230,12 +279,20 @@ final class HealthStepsStore: ObservableObject {
         return next
     }
 
-    /// A missing state (older backup) means the integration is off.
+    /// A missing state (older backup) returns to the
+    /// initial state; the caller then turns it on, asking
+    /// for permission, after the restore. A state the file
+    /// carries is used as written and never asks by itself.
     /// Awarded keys already on this device are always kept, so
     /// restoring a backup can never pay a period twice.
     func importState(_ imported: HealthStepsState?) {
+        // The file's state (or the activation right after
+        // this restore) replaces any pending first-screen
+        // activation from the new-install seed.
+        Self.clearInitialActivationPending()
         let keptAwarded = Set(state.awardedPeriodKeys)
-        var next = Self.normalised(imported ?? HealthStepsState())
+        var next = Self.normalised(
+            imported ?? HealthStepsState.initial)
         next.awardedPeriodKeys = Array(keptAwarded.union(next.awardedPeriodKeys)).sorted()
         state = next
         currentSteps = nil
@@ -248,8 +305,13 @@ final class HealthStepsStore: ObservableObject {
         save()
     }
 
+    /// Back to the initial state, still off: the caller
+    /// turns it on right away, asking for permission, so
+    /// the activation day and segments come from the same
+    /// path as the settings toggle.
     func resetSettings() {
-        var next = HealthStepsState()
+        Self.clearInitialActivationPending()
+        var next = HealthStepsState.initial
         next.awardedPeriodKeys = state.awardedPeriodKeys
         state = next
         currentSteps = nil

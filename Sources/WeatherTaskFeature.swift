@@ -117,10 +117,24 @@ struct WeatherTaskState: Codable, Equatable {
     var taskTag: String?
 
     init() {
-        // The default list is the current location alone, matching
-        // the old default source.
+        // The state an existing install that never stored
+        // this setting keeps: the current location alone,
+        // matching the old default source.
         places = [.currentLocation]
         locationListUnified = true
+    }
+
+    /// The initial state for a new install, a settings
+    /// reset and a backup without weather settings: off,
+    /// with no places registered. The list is already the
+    /// unified form, so the legacy migration in
+    /// `normalised` never brings the current location back.
+    static var initial: WeatherTaskState {
+        var state = WeatherTaskState()
+        state.places = []
+        state.source = .city
+        state.locationListUnified = true
+        return state
     }
 
     init(from decoder: Decoder) throws {
@@ -140,10 +154,10 @@ struct WeatherTaskState: Codable, Equatable {
         startTimeEnabled = try container.decodeIfPresent(Bool.self, forKey: .startTimeEnabled) ?? false
         startHour = container.tolerantInt(
             forKey: .startHour, default: 7,
-            label: "天気タスクの開始時", range: 0...23)
+            label: "天気で作成するタスクの開始時", range: 0...23)
         startMinute = container.tolerantInt(
             forKey: .startMinute, default: 0,
-            label: "天気タスクの開始分", range: 0...59)
+            label: "天気で作成するタスクの開始分", range: 0...59)
         taskTag = try container.decodeIfPresent(String.self, forKey: .taskTag)
     }
 }
@@ -244,6 +258,19 @@ final class WeatherTaskStore: ObservableObject {
 
     private let locationFetcher = OneShotLocationFetcher()
     private var stateKey: String { AppSettings.key(.weatherTasks) }
+
+    /// New-install seed, called only for a genuine first
+    /// launch: stores the initial state (no places),
+    /// unless a state is already stored.
+    static func seedNewInstallInitial(
+        defaults: UserDefaults = .standard
+    ) {
+        let key = AppSettings.key(.weatherTasks)
+        guard defaults.object(forKey: key) == nil else { return }
+        StoredJSON.save(
+            WeatherTaskState.initial, key: key,
+            defaults: defaults)
+    }
 
     /// Rain probability (%) at or above which an umbrella task is made.
     static let rainProbabilityThreshold = 50
@@ -375,14 +402,16 @@ final class WeatherTaskStore: ObservableObject {
 
     func exportState() -> WeatherTaskState { state }
 
-    /// A missing state (older backup) means the feature is off.
+    /// A missing state (older backup) returns to the
+    /// initial state: off, with no places.
     /// Creation records already on this device are always kept, so
     /// restoring a backup can never create the same day's task twice.
     /// An imported "on" state never asks for location permission by
     /// itself; the settings button does that.
     func importState(_ imported: WeatherTaskState?) {
         let keptRecords = Set(state.createdRecordKeys)
-        var next = Self.normalised(imported ?? WeatherTaskState())
+        var next = Self.normalised(
+            imported ?? WeatherTaskState.initial)
         next.createdRecordKeys = Array(keptRecords.union(next.createdRecordKeys)).sorted()
         // Let the next morning check run for the imported settings.
         next.lastCheckedDayKey = nil
@@ -393,7 +422,7 @@ final class WeatherTaskStore: ObservableObject {
     }
 
     func resetSettings() {
-        var next = WeatherTaskState()
+        var next = WeatherTaskState.initial
         next.createdRecordKeys = state.createdRecordKeys
         state = next
         statusText = nil
@@ -637,7 +666,7 @@ final class WeatherTaskStore: ObservableObject {
             }.joined(separator: "\n")
             if createTask(kind, today, memo, title) {
                 records.insert(recordKey)
-                messages.append("天気タスクを追加しました：\(title)")
+                messages.append("天気でタスクを作成しました：\(title)")
             }
         }
         state.createdRecordKeys = Array(records).sorted()
@@ -1163,8 +1192,8 @@ struct WeatherTaskSettingsSection: View {
     @State private var cityText = ""
 
     var body: some View {
-        DisclosureGroup("天気タスク", isExpanded: $isExpanded) {
-            Toggle("天気でタスクを出す", isOn: Binding(
+        DisclosureGroup("天気", isExpanded: $isExpanded) {
+            Toggle("天気でタスクを作成する", isOn: Binding(
                 get: { store.enabled },
                 set: { onToggle($0) }
             ))
