@@ -19,7 +19,7 @@ enum SameURLSiteGroup {
     /// http vs https and a trailing slash stay different.
     static func key(for item: LinkItem) -> String? {
         guard let url = item.url else { return nil }
-        return PageArchiveStore.normalizedPageKey(url)
+        return PageArchiveStore.normalizedRegisteredURLKey(url)
     }
 
     static func registrations(
@@ -505,6 +505,53 @@ enum SavedPagePendingStore {
         saveLocked(entries)
     }
 
+    /// Cancels every entry (saved pages were all
+    /// deleted, so nothing may be fetched back).
+    static func cancelAll() {
+        lock.lock()
+        defer { lock.unlock() }
+        saveLocked([])
+    }
+
+    /// Cancels every entry except the named sites'
+    /// (saved pages were deleted except those sites').
+    /// Entries whose site no longer exists are cancelled
+    /// too: their pages went with the same clear.
+    static func cancelExcept(siteIDs keptSiteIDs: Set<UUID>) {
+        lock.lock()
+        defer { lock.unlock() }
+        let entries = loadLocked()
+        let kept = entries.filter {
+            keptSiteIDs.contains($0.siteID)
+        }
+        if kept.count != entries.count {
+            saveLocked(kept)
+        }
+    }
+
+    /// Cancels the named pages' entries for the named
+    /// sites (read pages being deleted, for example, so
+    /// a deleted page is not fetched back). Other pages
+    /// and other sites keep waiting.
+    static func cancel(
+        siteIDs: Set<UUID>, pageURLs: [URL]
+    ) {
+        guard !siteIDs.isEmpty, !pageURLs.isEmpty else { return }
+        let keys = Set(pageURLs.map {
+            PageArchiveStore.normalizedPageKey($0)
+        })
+        lock.lock()
+        defer { lock.unlock() }
+        let entries = loadLocked()
+        let kept = entries.filter {
+            !(siteIDs.contains($0.siteID)
+                && keys.contains($0.normalizedURL))
+        }
+        if kept.count != entries.count {
+            saveLocked(kept)
+        }
+    }
+
     static func recordFailure(id: UUID) {
         lock.lock()
         defer { lock.unlock() }
@@ -516,34 +563,36 @@ enum SavedPagePendingStore {
         saveLocked(entries)
     }
 
-    /// Entries that failed three or more times count as
-    /// cleanup targets (お掃除対象) alongside the orphaned
-    /// files, without being deletion targets themselves.
-    static func cleanupTargetCount() -> Int {
-        all().filter { $0.failureCount >= 3 }.count
-    }
-
-    /// Drops entries whose site no longer exists (deleted
-    /// and finalised through an entrance that did not
-    /// cancel them, or replaced by a restore). Only when
-    /// the site data could actually be read; before the
+    /// Entries whose site no longer exists (deleted and
+    /// finalised through an entrance that did not cancel
+    /// them, or restored without their site). They are
+    /// never dropped automatically: the cleanup screen
+    /// lists them and only the user cancels them. Empty
+    /// while the site data cannot be read (before the
     /// first database, or while the sites unit is
-    /// protected, nothing is dropped.
-    static func pruneDeletedSites() {
-        guard !StartupGuard.isProtected("sites") else { return }
+    /// protected), so unreadable data never makes a live
+    /// entry look orphaned.
+    static func orphanEntries() -> [SavedPagePendingEntry] {
+        guard !StartupGuard.isProtected("sites") else { return [] }
         let data = CoreDatabase.loadLinkData()
-        guard data.hasData else { return }
+        guard data.hasData else { return [] }
         let known = Set(
             data.items.map(\.id)
                 + data.deletionPendingItems.map(\.id))
-        lock.lock()
-        defer { lock.unlock() }
-        var entries = loadLocked()
-        let kept = entries.filter { known.contains($0.siteID) }
-        if kept.count != entries.count {
-            entries = kept
-            saveLocked(entries)
-        }
+        return all().filter { !known.contains($0.siteID) }
+    }
+
+    /// Cleanup targets (お掃除対象) among the pending
+    /// entries: entries that failed three or more times,
+    /// and entries whose site no longer exists. They are
+    /// counted alongside the orphaned files without
+    /// being deletion targets themselves; cancelling one
+    /// is always the user's own confirmed action.
+    static func cleanupTargetCount() -> Int {
+        let orphanIDs = Set(orphanEntries().map(\.id))
+        return all().filter {
+            $0.failureCount >= 3 || orphanIDs.contains($0.id)
+        }.count
     }
 
     // MARK: Backup form
@@ -841,7 +890,9 @@ enum SavedPagePendingProcessor {
         }
         isProcessing = true
         defer { isProcessing = false }
-        SavedPagePendingStore.pruneDeletedSites()
+        // Entries whose site no longer exists are not
+        // dropped here; they stay for the cleanup screen
+        // and are skipped below because no site matches.
         let entries = SavedPagePendingStore.all()
             .sorted { $0.createdAt < $1.createdAt }
         guard !entries.isEmpty else {
@@ -950,6 +1001,23 @@ enum SavedPagePendingProcessor {
         }
     }
 
+    /// The post-save steps a prefetched page gets,
+    /// shared by a pending page that just arrived: the
+    /// remembered total may grow now that the page is
+    /// actually saved (never before the save succeeds),
+    /// and the list numbers recompute at once. Whether
+    /// the arrived page counts toward the total and the
+    /// saved-furthest figure (base-connected range only)
+    /// is `NovelStore`'s judgement inside these calls.
+    private static func noteSavedPageArrived(
+        for site: LinkItem
+    ) {
+        if NovelStore.shared.isNovel(site) {
+            NovelStore.shared.noteRememberedTotal(for: site)
+        }
+        NovelStore.shared.noteSavedPagesChanged()
+    }
+
     private static func isEligible(
         required: CheckTiming, siteID: UUID,
         opportunity: Opportunity
@@ -1029,6 +1097,7 @@ enum SavedPagePendingProcessor {
                         currentURL: loaded.finalURL,
                         store: store))
             }
+            noteSavedPageArrived(for: site)
             return true
         }
         return false

@@ -56,6 +56,17 @@ struct CleanupItem: Identifiable, Equatable {
     /// Saved pages only: the site whose catalogue rows are
     /// removed together with the files.
     var siteID: UUID? = nil
+    /// Saved pages only: every site whose catalogue rows
+    /// go with the files. A shared group can carry rows
+    /// for several registrations that no longer exist;
+    /// empty means just `siteID`.
+    var catalogSiteIDs: [UUID] = []
+    /// Listed for the user's own confirmed deletion only,
+    /// never taken by the automatic after-backup cleanup.
+    /// Newly listed kinds start manual-only so the
+    /// automatic path never grows without the user
+    /// deciding it.
+    var manualOnly: Bool = false
 }
 
 /// Finds stored files whose referencing record is gone, so
@@ -93,8 +104,10 @@ enum OrphanCleanup {
                 || CoreDatabase.legacyDataExists else { return [] }
         var items: [CleanupItem] = []
         if !StartupGuard.isProtected("sites") {
+            let referenced = referencedSites()
             items += orphanedSavedPages(
-                referencedSiteIDs: referencedSiteIDs())
+                referencedSiteIDs: referenced.ids,
+                referencedRegisteredURLKeys: referenced.keys)
         }
         let photoNames = CoreDatabase.referencedPhotoNames()
         if !StartupGuard.isProtected("tasks") {
@@ -122,11 +135,12 @@ enum OrphanCleanup {
     }
 
     /// Count and size for the settings row. Saved-page
-    /// pending entries that failed three or more times
-    /// count as cleanup targets too; they are not deletion
-    /// targets (the cleanup screen lists them separately
-    /// and only the user cancels them), so they add to the
-    /// count but not to the size.
+    /// pending entries that failed three or more times,
+    /// and entries whose site no longer exists, count as
+    /// cleanup targets too; they are not deletion targets
+    /// (the cleanup screen lists them separately and only
+    /// the user cancels them), so they add to the count
+    /// but not to the size.
     static func summary() -> Summary {
         let items = scan()
         return Summary(
@@ -136,10 +150,10 @@ enum OrphanCleanup {
     }
 
     /// Whether anything counts as a cleanup target: an
-    /// orphaned file, or a saved-page
-    /// pending entry that failed three or more times. The
-    /// reminder condition judges through here so every
-    /// entrance counts the same targets.
+    /// orphaned file, or a saved-page pending entry that
+    /// failed three or more times or whose site no longer
+    /// exists. The reminder condition judges through here
+    /// so every entrance counts the same targets.
     static func hasCleanupTarget() -> Bool {
         SavedPagePendingStore.cleanupTargetCount() > 0
             || !scan().isEmpty
@@ -147,7 +161,10 @@ enum OrphanCleanup {
 
     /// Deletes the given items, returning how many were
     /// removed and their total size. An item counts only
-    /// when everything it owns is gone.
+    /// when everything it owns is gone: a file that could
+    /// not be removed, or catalogue rows that could not
+    /// be removed, keep the item uncounted so it is
+    /// listed again instead of being reported deleted.
     @discardableResult
     static func delete(items: [CleanupItem]) -> Summary {
         var deletedCount = 0
@@ -156,28 +173,44 @@ enum OrphanCleanup {
             let targets = item.deletionURLs.isEmpty
                 ? [item.dirURL, item.fileURL].compactMap { $0 }
                 : item.deletionURLs
+            let catalogSiteIDs = item.catalogSiteIDs.isEmpty
+                ? [item.siteID].compactMap { $0 }
+                : item.catalogSiteIDs
             // A catalogue-only group has no files left; removing
             // its catalogue rows below is the whole deletion.
-            var removedAll = !targets.isEmpty || item.siteID != nil
+            var removedAll = !targets.isEmpty
+                || !catalogSiteIDs.isEmpty
             for target in targets {
                 guard FileManager.default.fileExists(
                     atPath: target.path) else { continue }
                 do {
                     try FileManager.default.removeItem(at: target)
+                    if FileManager.default.fileExists(
+                        atPath: target.path) {
+                        removedAll = false
+                    }
                 } catch {
                     removedAll = false
                 }
             }
             if removedAll, item.kind == .savedPages,
-               let siteID = item.siteID,
+               !catalogSiteIDs.isEmpty,
                CoreDatabase.databaseExists
                 || CoreDatabase.legacyDataExists {
-                let catalogSucceeded = CoreDatabase
-                    .removeSavedPageCatalog(siteID: siteID)
+                var catalogSucceeded = true
+                for siteID in catalogSiteIDs {
+                    catalogSucceeded = CoreDatabase
+                        .removeSavedPageCatalog(siteID: siteID)
+                        && catalogSucceeded
+                }
                 PageDiagnostic.record(
                     "削除 呼び出し元=お掃除確認 対象=参照先なし"
                         + " ファイル削除=\(removedAll)"
-                        + " 目録削除=true/\(catalogSucceeded)")
+                        + " 目録削除=true/\(catalogSucceeded)"
+                        + " 目録対象=\(catalogSiteIDs.count)")
+                if !catalogSucceeded {
+                    removedAll = false
+                }
             }
             if removedAll {
                 deletedCount += 1
@@ -197,18 +230,34 @@ enum OrphanCleanup {
         guard UserDefaults.standard.bool(forKey: cleanupAfterBackupKey),
               !StartupGuard.evaluate().isContradiction
         else { return Summary(count: 0, totalBytes: 0) }
-        return delete(items: scan())
+        // Manual-only items (shared saved-page groups no
+        // registration references) wait for the user's own
+        // confirmed deletion on the cleanup screen.
+        return delete(items: scan().filter { !$0.manualOnly })
     }
 
     // MARK: - References
 
-    /// Current site IDs from the database, including sites
-    /// whose deletion is still pending (undoable): their saved
-    /// pages are not orphans until the deletion is finalised.
-    private static func referencedSiteIDs() -> Set<UUID> {
+    /// Current sites from the database, including sites
+    /// whose deletion is still pending (undoable) and
+    /// archived sites: their saved pages are not orphans
+    /// until the deletion is finalised, and archiving
+    /// deletes nothing. The keys are the normalised base
+    /// page URL of each registration, which is what a
+    /// shared saved-page directory belongs to; pages
+    /// before the base or disconnected from it still
+    /// belong to their registration and are never listed.
+    private static func referencedSites()
+        -> (ids: Set<UUID>, keys: Set<String>)
+    {
         let data = CoreDatabase.loadLinkData()
-        return Set(data.items.map(\.id)
-            + data.deletionPendingItems.map(\.id))
+        let sites = data.items + data.deletionPendingItems
+        let keys = Set(sites.compactMap { site in
+            site.url.map {
+                PageArchiveStore.normalizedRegisteredURLKey($0)
+            }
+        })
+        return (Set(sites.map(\.id)), keys)
     }
 
     // MARK: - Saved pages
@@ -220,7 +269,8 @@ enum OrphanCleanup {
     }
 
     private static func orphanedSavedPages(
-        referencedSiteIDs: Set<UUID>
+        referencedSiteIDs: Set<UUID>,
+        referencedRegisteredURLKeys: Set<String>
     ) -> [CleanupItem] {
         // Catalogue rows for sites that no longer exist, grouped
         // by site. Normally finalising a deletion removes them
@@ -273,6 +323,63 @@ enum OrphanCleanup {
             fileSiteIDs.insert(siteID)
             items.append(legacySavedPageItem(siteID: siteID, files: files))
         }
+        // Shared saved-page groups no registration
+        // references any more (a deletion that could not
+        // finish, or the older removal that kept the
+        // shared body). Listed for the user's own
+        // confirmed deletion only, never for the automatic
+        // after-backup cleanup. Catalogue rows for the
+        // recorded owners go with the group; rows whose
+        // pages are in the group join it too, so deleting
+        // the group does not leave catalogue orphans
+        // behind to be listed again.
+        for group in PageArchiveStore.orphanedSharedDirectories(
+            referencedSiteIDs: referencedSiteIDs,
+            referencedRegisteredURLKeys:
+                referencedRegisteredURLKeys) {
+            var catalogSiteIDs = group.ownerSiteIDs.filter {
+                catalogBySite[$0] != nil
+            }
+            var catalog = catalogSiteIDs.flatMap {
+                catalogBySite[$0] ?? []
+            }
+            let item = savedPageGroupItem(
+                siteID: group.ownerSiteIDs.first,
+                dirURL: group.directory,
+                catalog: catalog,
+                id: "savedPages-shared-"
+                    + group.directory.lastPathComponent,
+                catalogSiteIDs: catalogSiteIDs,
+                manualOnly: true,
+                titleURL: group.registeredURL)
+            let pageKeys = Set(item.savedPages.map {
+                PageArchiveStore.normalizedPageKey($0.url)
+            })
+            for (siteID, rows) in catalogBySite
+            where !fileSiteIDs.contains(siteID)
+                && !catalogSiteIDs.contains(siteID)
+                && rows.contains(where: {
+                    pageKeys.contains($0.normalizedURL)
+                }) {
+                catalogSiteIDs.append(siteID)
+                catalog += rows
+            }
+            for siteID in catalogSiteIDs {
+                fileSiteIDs.insert(siteID)
+            }
+            if catalogSiteIDs == item.catalogSiteIDs {
+                items.append(item)
+            } else {
+                items.append(savedPageGroupItem(
+                    siteID: group.ownerSiteIDs.first,
+                    dirURL: group.directory,
+                    catalog: catalog,
+                    id: item.id,
+                    catalogSiteIDs: catalogSiteIDs,
+                    manualOnly: true,
+                    titleURL: group.registeredURL))
+            }
+        }
         for (siteID, catalog) in catalogBySite
         where !fileSiteIDs.contains(siteID) {
             items.append(catalogOnlySavedPageItem(
@@ -311,8 +418,12 @@ enum OrphanCleanup {
     }
 
     private static func savedPageGroupItem(
-        siteID: UUID, dirURL: URL,
-        catalog: [SavedPageCatalogEntry] = []
+        siteID: UUID?, dirURL: URL,
+        catalog: [SavedPageCatalogEntry] = [],
+        id: String? = nil,
+        catalogSiteIDs: [UUID] = [],
+        manualOnly: Bool = false,
+        titleURL: URL? = nil
     ) -> CleanupItem {
         let files = regularFiles(under: dirURL)
         var savedPages: [CleanupSavedPage] = []
@@ -361,11 +472,14 @@ enum OrphanCleanup {
         let bytes = files.reduce(Int64(0)) { $0 + fileSize($1) }
         let date = latestDate ?? files.compactMap(modificationDate).max()
         return CleanupItem(
-            id: "savedPages-dir-\(siteID.uuidString)",
+            id: id ?? "savedPages-dir-"
+                + (siteID?.uuidString ?? dirURL.lastPathComponent),
             kind: .savedPages,
-            title: savedPages.first?.url.host ?? "保存ページ",
+            title: titleURL?.host
+                ?? savedPages.first?.url.host ?? "保存ページ",
             detail: savedPageDetail(
-                pageCount: pageCount, firstURL: savedPages.first?.url),
+                pageCount: pageCount,
+                firstURL: titleURL ?? savedPages.first?.url),
             bytes: bytes,
             date: date,
             urls: savedPages.map(\.url),
@@ -375,7 +489,9 @@ enum OrphanCleanup {
             savedPages: savedPages,
             pageCount: pageCount,
             deletionURLs: [dirURL],
-            siteID: siteID)
+            siteID: siteID,
+            catalogSiteIDs: catalogSiteIDs,
+            manualOnly: manualOnly)
     }
 
     private static func legacySavedPageItem(
@@ -561,7 +677,7 @@ struct CleanupView: View {
             } header: {
                 Text("保存待ち")
             } footer: {
-                Text("保存できていないページです。取得できる機会に自動で取り直します。3回以上失敗した分はお掃除対象の件数に入ります。")
+                Text("保存できていないページです。取得できる機会に自動で取り直します。3回以上失敗した分と、対応するサイトが無い分はお掃除対象の件数に入ります。対応するサイトが無い分は自動では消えません。")
             }
         }
     }
@@ -717,12 +833,15 @@ struct CleanupView: View {
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
                     .truncationMode(.middle)
-                Text(entry.failureCount > 0
+                Text(pendingSiteTitles[entry.siteID] == nil
+                     ? "対応するサイトがありません"
+                     : entry.failureCount > 0
                      ? "失敗\(entry.failureCount)回"
                      : "まだ取得できていません")
                     .font(.footnote)
                     .foregroundStyle(
                         entry.failureCount >= 3
+                            || pendingSiteTitles[entry.siteID] == nil
                             ? Color.orange : Color.secondary)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -908,9 +1027,8 @@ struct CleanupView: View {
         let points = RewardPointsStore()
         pointRecordCount = points.settledAwardCount
         prunablePointCount = points.prunableAwardKeys.count
-        // Entries of sites deleted for good are cancelled,
-        // not listed.
-        SavedPagePendingStore.pruneDeletedSites()
+        // Entries whose site no longer exists stay listed
+        // here; only the user cancels them.
         pendingEntries = SavedPagePendingStore.sortedForCleanup(
             SavedPagePendingStore.all())
         let linkData = CoreDatabase.loadLinkData()

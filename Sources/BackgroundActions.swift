@@ -1196,9 +1196,20 @@ enum ShareSiteImporter {
                 counts: "取り込み=0")
             return false
         }
-        var known = Set(linkStore.items.map {
-            ShareSiteStore.normalizedURLString($0.urlString)
-        })
+        // A shared URL is already registered when it
+        // matches a registration's base page URL or its
+        // contents URLs, judged with the one normalisation
+        // (`ShareSiteStore.normalizedURLString`).
+        // Deletion-pending registrations still count:
+        // they may be undone. The shared URL itself is
+        // registered as the base page URL; a shared
+        // contents page is corrected in the edit screen.
+        var known = Set(
+            linkStore.allRegistrations.flatMap { item in
+                ([item.urlString]
+                    + item.registeredContentsURLStrings)
+                    .map(ShareSiteStore.normalizedURLString)
+            })
         var imported = false
         for entry in entries.sorted(by: { $0.createdAt < $1.createdAt }) {
             let normalized = ShareSiteStore.normalizedURLString(entry.urlString)
@@ -1230,7 +1241,13 @@ enum ShareSiteImporter {
                                confirmation: Bool,
                                lockEnabled: Bool) {
         ShareSiteStore.saveCatalog(ShareSiteCatalog(
-            urls: linkStore.items.map(\.urlString),
+            // Base page URLs and contents URLs of every
+            // registration, so the extension's duplicate
+            // check matches the import judgement above.
+            urls: linkStore.allRegistrations.flatMap { item in
+                [item.urlString]
+                    + item.registeredContentsURLStrings
+            },
             tags: linkStore.categories,
             confirmation: confirmation,
             updatedAt: Date(),
@@ -2926,7 +2943,7 @@ enum CombinedBackupBuilder {
                     [String: [Int]].self,
                     raw: AppSettings.string(.badgeWeekdaysByTag)),
             badgeDaySelectionsByTag: StoredJSON.loadStringEncoded([String: DaySelection].self, raw: AppSettings.string(.badgeDaySelectionsByTag)),
-            dayPeriodOverrides: dayPeriods.isEmpty ? nil : dayPeriods,
+            dayPeriodOverrides: dayPeriods,
             badgeCountMode: AppSettings.string(.badgeCountMode),
             tagDisplayOrder: BackgroundBadgeTargets.tagDisplayOrder(
                 categories: linkStore.categories),
@@ -3094,14 +3111,17 @@ enum CombinedBackupBuilder {
             links: linkStore.items,
             settings: settings,
             dayRecords: dayRecords,
-            dailyNotePhotoDataByDayKey: dailyNotePhotoData.isEmpty
-                ? nil : dailyNotePhotoData,
-            doneHistory: doneHistory.isEmpty ? nil : doneHistory,
+            // Empty collections are written as empty, so a
+            // restore can tell "recorded, none" from an
+            // older backup that never recorded the field
+            // (absent keeps the current state).
+            dailyNotePhotoDataByDayKey: dailyNotePhotoData,
+            doneHistory: doneHistory,
             // Always written (empty included) so a replace
             // restore can tell "no records" from an older
             // backup that never recorded them.
             pomodoroRecords: PomodoroStore.loadRecords(),
-            siteStorage: siteStorage.isEmpty ? nil : siteStorage,
+            siteStorage: siteStorage,
             cookies: cookies,
             // Sites inside their deletion-undo window travel
             // with the backup and restore back into the

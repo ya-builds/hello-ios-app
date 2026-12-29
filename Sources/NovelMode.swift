@@ -24,9 +24,67 @@ struct NovelDomainSettings: Codable, Equatable {
     /// Foreground auto-update interval in minutes; 0 = never
     /// auto-update (manual update still works).
     var autoUpdateIntervalMinutes: Int = 360
+    /// Link texts judged as "previous" / "next", one
+    /// wording per entry. Judgement is exact match after
+    /// trimming surrounding whitespace, using only these
+    /// registered wordings (plus rel="prev"/"next"); there
+    /// is no built-in wording list in the judgement itself.
+    /// Empty by default: an existing user, a re-registered
+    /// domain and a domain added later all start empty and
+    /// register wordings explicitly (the settings screen
+    /// offers the initial wordings as a button). Only a
+    /// brand-new / reset NovelSettings carries the initial
+    /// wordings, for its initial domains.
+    var previousWording: [String] = []
+    var nextWording: [String] = []
+    /// Optional patterns a previous/next link target must
+    /// match (partial match against path + query). When
+    /// several are registered, matching any one is enough;
+    /// when none is registered, no filtering happens. A
+    /// pattern that does not compile is ignored on its own
+    /// and reported on the settings screen.
+    var episodeRegexPatterns: [String] = []
+
+    /// The wordings that used to be built into the link
+    /// judgement, kept only as the initial value for a
+    /// brand-new / reset settings and for the explicit
+    /// "初期文言を登録" button. Never filled in by decoding.
+    static let initialPreviousWording: [String] = [
+        "前へ", "前の話", "前話", "前のエピソード", "前ページ",
+        "まえへ", "previous", "prev", "‹", "«", "←", "◀",
+        "＜", "<", "前のページ", "前ページへ", "前へ戻る",
+    ]
+    static let initialNextWording: [String] = [
+        "次へ", "次の話", "次話", "次のエピソード", "次ページ",
+        "つぎへ", "next", "›", "»", "→", "▶", "＞", ">",
+        "次のページ", "次ページへ", "次へ進む",
+        "1話目から読む", "第1話から読む", "1話から読む",
+        "第一話から読む", "最初から読む", "はじめから読む",
+        "始めから読む",
+    ]
 
     init() {}
-    enum CodingKeys: String, CodingKey { case maxConcurrent, waitSeconds, prefetchCount, prefetchBasis, autoUpdateIntervalMinutes }
+
+    /// Initial value for a brand-new / reset settings:
+    /// fetch defaults plus the initial wordings.
+    static func initial() -> NovelDomainSettings {
+        var settings = NovelDomainSettings()
+        settings.previousWording = initialPreviousWording
+        settings.nextWording = initialNextWording
+        return settings
+    }
+
+    /// Registered patterns that do not compile. Each is
+    /// ignored on its own; the rest still filter.
+    var invalidEpisodeRegexPatterns: [String] {
+        episodeRegexPatterns.filter {
+            !$0.trimmingCharacters(
+                in: .whitespacesAndNewlines).isEmpty
+                && (try? NSRegularExpression(pattern: $0)) == nil
+        }
+    }
+
+    enum CodingKeys: String, CodingKey { case maxConcurrent, waitSeconds, prefetchCount, prefetchBasis, autoUpdateIntervalMinutes, previousWording, nextWording, episodeRegexPatterns }
     init(from decoder: Decoder) throws {
         _ = decoder.decodeIssues
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -68,6 +126,19 @@ struct NovelDomainSettings: Codable, Equatable {
                 "小説ドメイン別設定（自動更新間隔）")
             autoUpdateIntervalMinutes = 360
         }
+        // Wordings / patterns absent in older data stay
+        // empty. They are never filled with the initial
+        // wordings here: an existing user registers them
+        // explicitly from the settings screen.
+        previousWording = c.tolerantArray(
+            String.self, forKey: .previousWording,
+            label: "小説ドメイン別設定（前へ文言）")
+        nextWording = c.tolerantArray(
+            String.self, forKey: .nextWording,
+            label: "小説ドメイン別設定（次へ文言）")
+        episodeRegexPatterns = c.tolerantArray(
+            String.self, forKey: .episodeRegexPatterns,
+            label: "小説ドメイン別設定（小説ページ正規表現）")
     }
     mutating func normalized() {
         maxConcurrent = min(3, max(1, maxConcurrent))
@@ -77,6 +148,8 @@ struct NovelDomainSettings: Codable, Equatable {
         if ![0, 30, 60, 120, 360, 720].contains(autoUpdateIntervalMinutes) {
             autoUpdateIntervalMinutes = 360
         }
+        // Wording / pattern lines are left as written;
+        // judgement trims each line and ignores empties.
     }
 }
 
@@ -84,13 +157,37 @@ struct NovelSettings: Codable, Equatable {
     var enabled: Bool = true
     var domains: [String] = ["kakuyomu.jp", "ncode.syosetu.com"]
     var domainSettings: [String: NovelDomainSettings] = [:]
+    // Note: the stored defaults above are only the shape;
+    // init() below is the brand-new / reset value and
+    // carries the initial wordings for the initial
+    // domains. Decoding never adds them.
     var barPosition: String = "bottom" // bottom / top
     var autoMode: String = "off" // off / page / time
     var autoSeconds: Int = 30
     var fontScale: Double = 0 // 0 = 変更しない
     var background: String = "default" // default / white / cream / mint / dark
 
-    init() {}
+    /// Brand-new / settings-reset value: the initial
+    /// domains carry the initial previous/next wordings.
+    /// Settings reset uses exactly this value
+    /// (`NovelSettings.initialForReset`, same thing), so
+    /// resetting returns the wordings to the initial set
+    /// while registered sites, saved pages, reading
+    /// positions and totals are untouched (they are not
+    /// part of settings).
+    init() {
+        domainSettings = [
+            "kakuyomu.jp": NovelDomainSettings.initial(),
+            "ncode.syosetu.com": NovelDomainSettings.initial(),
+        ]
+    }
+
+    /// The value settings reset applies. Identical to a
+    /// freshly created NovelSettings; named so the reset
+    /// side reads as reset, not as "new user".
+    static var initialForReset: NovelSettings {
+        NovelSettings()
+    }
 
     enum CodingKeys: String, CodingKey {
         case enabled, domains, domainSettings, barPosition, autoMode, autoSeconds, fontScale, background
@@ -222,12 +319,13 @@ struct NovelProgress: Codable, Equatable {
     /// Largest episode number reached so far, in original
     /// episode numbers (for episode jumps).
     var maxEpisode: Int? = nil
-    /// Largest total (saved episode pages) remembered so far.
-    /// Deleting read pages lowers it by the deleted count, so
-    /// the remaining count does not change. Deleting every
-    /// saved page clears it (and maxEpisode) while keeping
-    /// the reading position itself. Absent in older data:
-    /// maxEpisode is the fallback.
+    /// Total episodes known to exist because a page that
+    /// far was saved successfully, remembered per
+    /// registration (same-URL registrations do not share
+    /// it). Deleting saved pages (read pages, or all of
+    /// them) never lowers it; a next page merely seen by
+    /// an update check or waiting to be saved does not
+    /// raise it until its save succeeds.
     var rememberedTotalEpisodes: Int? = nil
 
     init(urlString: String, scrollY: Double = 0, scrollRatio: Double = 0, hasNext: Bool? = nil, updatedAt: Date? = nil, currentEpisode: Int? = nil, maxEpisode: Int? = nil, rememberedTotalEpisodes: Int? = nil) {
@@ -259,12 +357,86 @@ struct NovelProgress: Codable, Equatable {
 }
 
 struct NovelLinkSet: Equatable {
-    var previous: URL?
-    var next: URL?
-    var tableOfContents: URL?
-    var episodeURLs: [URL] = []
+    var previous: URL? = nil
+    var next: URL? = nil
+    /// Why the previous / next link was chosen
+    /// (rel attribute, or the registered wording that
+    /// matched), for the judgement check screen.
+    var previousReason: String? = nil
+    var nextReason: String? = nil
+    var previousText: String? = nil
+    var nextText: String? = nil
+    /// Every link seen on the page with how it was
+    /// judged, for the judgement check screen.
+    var inspectedLinks: [NovelInspectedLink] = []
+    /// The page shown is the registered contents page.
     var isContentsPage: Bool = false
+    /// The page shown counts as an episode page: moving
+    /// the reading position is recorded only then. A page
+    /// reached through a link that is neither previous
+    /// nor next is shown but does not move the position.
     var isEpisodePage: Bool = false
+}
+
+/// One link on a page and how the previous/next
+/// judgement treated it.
+struct NovelInspectedLink: Equatable, Identifiable {
+    var text: String
+    var label: String
+    var url: URL
+    /// Chosen as previous / next, a candidate that was
+    /// passed over, or not a candidate, with the reason.
+    var decision: String
+    var isCandidate: Bool
+    var id: String { url.absoluteString + "\u{1}" + text + "\u{1}" + label }
+}
+
+/// Material for the "前へ・次へ判定を確認" screen: the
+/// chosen links with their reasons, and the link texts
+/// that were not candidates (to pick a wording from).
+struct NovelLinkInspection: Equatable {
+    var previousText: String?
+    var previousURL: URL?
+    var previousReason: String?
+    var nextText: String?
+    var nextURL: URL?
+    var nextReason: String?
+    var nonCandidateLinks: [NovelInspectedLink] = []
+}
+
+/// Why the base page (基準ページURL / baseEpisode) is
+/// being moved. Manual moves are confirmed by the UI
+/// before calling; read-page deletion and moving before
+/// the base page move it without an extra confirmation.
+enum NovelBaseChangeReason: Equatable {
+    case manual
+    case readDeletion
+    case movedBeforeBase
+}
+
+/// A request to move a registration's base page. The
+/// registration itself (LinkItem.urlString /
+/// baseEpisode) is owned outside NovelMode, so the
+/// owner applies this; nothing is deleted by the move.
+struct NovelBaseChangeRequest: Equatable {
+    var itemID: UUID
+    var newBaseURL: URL
+    var newBaseEpisode: Int
+    var reason: NovelBaseChangeReason
+}
+
+/// Result of deleting the read saved pages. On success
+/// the caller moves the base page to
+/// `newBaseURL` / `newBaseEpisode` (the current page);
+/// the total is not lowered. On failure nothing was
+/// deleted and `message` says why.
+struct NovelReadDeletionResult: Equatable {
+    var deletedCount: Int
+    var message: String
+    var newBaseURL: URL?
+    var newBaseEpisode: Int?
+    var failureReason: String?
+    var succeeded: Bool { failureReason == nil }
 }
 
 // MARK: - Novel store
@@ -312,6 +484,97 @@ final class NovelStore: ObservableObject {
     /// this has not moved, so a manual move during an
     /// update is never overwritten by the restore.
     private var manualPositionRevisionByItem: [String: Int] = [:]
+
+    /// Applied by the owner of LinkItem when the base
+    /// page must move without a return channel (moving
+    /// before the base page with 前へ). The owner writes
+    /// newBaseURL into urlString and newBaseEpisode into
+    /// baseEpisode, deleting nothing. Manual moves and
+    /// read-page deletion hand the request / result to
+    /// the UI instead, which applies it the same way.
+    var onBasePageChangeRequested:
+        ((NovelBaseChangeRequest) -> Void)?
+
+    /// Asks the owner to move the base page. The UI
+    /// confirms manual moves before calling this;
+    /// read-page deletion and moving before the base
+    /// page need no extra confirmation. Returns false
+    /// when no owner is wired up, so callers do not
+    /// pretend the base moved.
+    @discardableResult
+    func requestBasePageChange(
+        item: LinkItem, newBaseURL: URL,
+        newBaseEpisode: Int,
+        reason: NovelBaseChangeReason
+    ) -> Bool {
+        guard newBaseEpisode >= 1,
+              let onBasePageChangeRequested else { return false }
+        onBasePageChangeRequested(NovelBaseChangeRequest(
+            itemID: item.id, newBaseURL: newBaseURL,
+            newBaseEpisode: newBaseEpisode, reason: reason))
+        return true
+    }
+
+    /// The registered URL itself is the base page
+    /// (基準ページURL), at first the first episode.
+    func baseURL(for item: LinkItem) -> URL? { item.url }
+
+    /// Which episode the base page is. Unregistered
+    /// means the first episode.
+    func baseEpisode(for item: LinkItem) -> Int {
+        max(1, item.baseEpisode ?? 1)
+    }
+
+    /// The contents pages, registered separately (in
+    /// the order the user added them) and used only for
+    /// viewing: never a prefetch / jump entry, never
+    /// counted, and the first episode is never
+    /// identified from them. Contents pages are never
+    /// fetched automatically to follow pagination.
+    func contentsURLs(for item: LinkItem) -> [URL] {
+        item.contentsURLs
+    }
+
+    /// The first contents page, for callers that only
+    /// need one (title fetching, existence checks).
+    func contentsURL(for item: LinkItem) -> URL? {
+        contentsURLs(for: item).first
+    }
+
+    func isContentsURL(_ url: URL, for item: LinkItem) -> Bool {
+        contentsURLs(for: item).contains {
+            NovelLinkDetector.isSamePage(url, $0)
+        }
+    }
+
+    /// Which registered contents page this URL is
+    /// (0-based, in registration order), or nil.
+    func contentsIndex(
+        of url: URL, for item: LinkItem
+    ) -> Int? {
+        contentsURLs(for: item).firstIndex {
+            NovelLinkDetector.isSamePage(url, $0)
+        }
+    }
+
+    /// Copies reading position, remembered total,
+    /// episode list and previous/next chains from one
+    /// registration to another (duplication). Saved
+    /// pages are shared, so they are not copied.
+    func duplicateProgress(from sourceID: UUID, to targetID: UUID) {
+        updateNovelData {
+            progressByItem[targetID.uuidString] =
+                progressByItem[sourceID.uuidString]
+            episodeListsByItem[targetID.uuidString] =
+                episodeListsByItem[sourceID.uuidString]
+            episodeChainsByItem[targetID.uuidString] =
+                episodeChainsByItem[sourceID.uuidString]
+            episodeChainStartsByItem[targetID.uuidString] =
+                episodeChainStartsByItem[sourceID.uuidString]
+            episodeChainEndsByItem[targetID.uuidString] =
+                episodeChainEndsByItem[sourceID.uuidString]
+        }
+    }
 
     func noteSavedPagesChanged() {
         savedPagesVersion += 1
@@ -522,8 +785,9 @@ final class NovelStore: ObservableObject {
     func saveEpisodeList(itemID: UUID, urls: [URL]) {
         guard urls.count >= 2 else { return }
         // A short list scanned on an episode page (previous/next
-        // links only) must never replace the longer list from the
-        // TOP.
+        // links only) must never replace the longer remembered
+        // list. Callers must not update the list from the
+        // contents page; it is for episode jumps only.
         guard urls.count >= episodeList(for: itemID).count else { return }
         let strings = urls.map(\.absoluteString)
         if episodeListsByItem[itemID.uuidString] != strings {
@@ -604,33 +868,37 @@ final class NovelStore: ObservableObject {
     }
 
     /// Records the previous/next relations of an episode
-    /// page that was opened or prefetched. A missing next
-    /// (or previous) link is remembered as "no next"
-    /// (or "no previous") for that page; finding one
-    /// later clears the mark. The registered TOP is
-    /// never part of a chain.
+    /// page that was opened or prefetched. The contents
+    /// page is never part of a chain; the base page is
+    /// an ordinary episode page and is. A missing
+    /// previous/next link is not recorded as "no
+    /// previous / no next": the judgement may simply
+    /// have missed it (wordings not registered yet), so
+    /// it is judged again next time. Finding a link
+    /// clears any old mark.
     func recordEpisodeLinks(
         itemID: UUID, current: URL,
         previous: URL?, next: URL?
     ) {
-        let top = registration(for: itemID)?.url
+        let item = registration(for: itemID)
         func usable(_ url: URL?) -> URL? {
             guard let url,
                   url.scheme == "http"
                     || url.scheme == "https" else { return nil }
-            if let top,
-               NovelLinkDetector.samePath(url, top) {
-                return nil
-            }
-            if NovelLinkDetector.samePath(url, current),
-               url != current {
+            if let item, isContentsURL(url, for: item) {
                 return nil
             }
             return url
         }
         guard usable(current) != nil else { return }
-        let previous = usable(previous)
-        let next = usable(next)
+        let previous = usable(previous).flatMap {
+            NovelLinkDetector.isSamePage($0, current)
+                ? nil : $0
+        }
+        let next = usable(next).flatMap {
+            NovelLinkDetector.isSamePage($0, current)
+                ? nil : $0
+        }
         var segment: [String] = []
         if let previous { segment.append(previous.absoluteString) }
         segment.append(current.absoluteString)
@@ -639,31 +907,28 @@ final class NovelStore: ObservableObject {
             let key = itemID.uuidString
             episodeChainsByItem[key] = Self.mergedChains(
                 (episodeChainsByItem[key] ?? []) + [segment])
-            var starts = Set(episodeChainStartsByItem[key] ?? [])
-            var ends = Set(episodeChainEndsByItem[key] ?? [])
-            func remove(_ url: URL, from set: inout Set<String>) {
+            func cleared(
+                _ values: [String]?, removing url: URL
+            ) -> [String]? {
                 let pageKey =
-                    PageArchiveStore.normalizedPageKey(url)
-                set = set.filter {
+                    PageArchiveStore.normalizedURLKey(url)
+                let kept = (values ?? []).filter {
                     URL(string: $0).map(
-                        PageArchiveStore.normalizedPageKey)
+                        PageArchiveStore.normalizedURLKey)
                         != pageKey
                 }
+                return kept.isEmpty ? nil : kept
             }
-            if previous == nil {
-                starts.insert(current.absoluteString)
-            } else {
-                remove(current, from: &starts)
+            if previous != nil {
+                episodeChainStartsByItem[key] = cleared(
+                    episodeChainStartsByItem[key],
+                    removing: current)
             }
-            if next == nil {
-                ends.insert(current.absoluteString)
-            } else {
-                remove(current, from: &ends)
+            if next != nil {
+                episodeChainEndsByItem[key] = cleared(
+                    episodeChainEndsByItem[key],
+                    removing: current)
             }
-            episodeChainStartsByItem[key] =
-                starts.isEmpty ? nil : starts.sorted()
-            episodeChainEndsByItem[key] =
-                ends.isEmpty ? nil : ends.sorted()
         }
     }
 
@@ -674,15 +939,15 @@ final class NovelStore: ObservableObject {
     func recordEpisodeRelation(
         itemID: UUID, from: URL, to: URL
     ) {
-        let top = registration(for: itemID)?.url
+        let item = registration(for: itemID)
         for url in [from, to] {
             guard url.scheme == "http"
                     || url.scheme == "https" else { return }
-            if let top, NovelLinkDetector.samePath(url, top) {
+            if let item, isContentsURL(url, for: item) {
                 return
             }
         }
-        guard !NovelLinkDetector.samePath(from, to) else {
+        guard !NovelLinkDetector.isSamePage(from, to) else {
             return
         }
         updateNovelData {
@@ -713,7 +978,7 @@ final class NovelStore: ObservableObject {
 
     /// All relation segments for this work: every
     /// same-URL registration's previous/next chains
-    /// merged together. The remembered TOP episode list
+    /// merged together. The remembered episode list
     /// is not a segment: order comes from the pages'
     /// own previous/next links only, never from the
     /// list or from URL numbers.
@@ -728,141 +993,106 @@ final class NovelStore: ObservableObject {
         }
     }
 
-    /// Orders `candidates` by the previous/next chain
-    /// only. Returns nil when the order cannot be
-    /// decided: disconnected segments, conflicting
-    /// relations, or no relation information at all. A
-    /// number that might be wrong is never produced;
-    /// callers show "?" instead. The episode list and
-    /// URL numbers never order pages here.
-    private func orderedByChain(
-        _ candidates: [URL], for item: LinkItem
-    ) -> [URL]? {
-        guard candidates.count > 1 else { return candidates }
-        func pageKey(_ url: URL) -> String {
-            PageArchiveStore.normalizedPageKey(url)
-        }
+    /// The pages connected to the base page by the
+    /// previous/next chain, with their episode numbers:
+    /// the base page is `baseEpisode`, each step along
+    /// next links adds one. Pages before the base page
+    /// and pages in segments that do not reach the base
+    /// page are not included (they are kept, just not
+    /// counted). Nil when the relations conflict (a page
+    /// with two different next or previous pages in the
+    /// connected range): the order is then undecided,
+    /// never guessed from the episode list or URL shape.
+    /// This is the one place episode numbers are derived
+    /// from the chain.
+    func connectedEpisodeNumbers(
+        for item: LinkItem
+    ) -> [String: Int]? {
+        guard let base = baseURL(for: item) else { return [:] }
+        let baseKey = PageArchiveStore.normalizedURLKey(base)
         var nextByKey: [String: Set<String>] = [:]
-        // A relation learned from a link may spell the
-        // same episode differently from its saved copy
-        // (trailing slash, query). When exactly one
-        // candidate is the same path, the relation is
-        // about that candidate; otherwise the exact
-        // normalised key stands, so distinct query pages
-        // are never merged by guesswork. Without this,
-        // the current page failed to match its saved
-        // copy and the list numbers vanished.
-        func relationKey(_ url: URL) -> String {
-            let exact = pageKey(url)
-            if candidates.contains(where: {
-                pageKey($0) == exact
-            }) {
-                return exact
-            }
-            let samePath = candidates.filter {
-                NovelLinkDetector.samePath($0, url)
-            }
-            if samePath.count == 1, let match = samePath.first {
-                return pageKey(match)
-            }
-            return exact
+        var previousByKey: [String: Set<String>] = [:]
+        // Raw segments, not merged ones: merging keeps
+        // only the first of conflicting relations, which
+        // would hide the conflict.
+        var rawSegments: [[String]] = []
+        for registration in sameURLRegistrations(for: item) {
+            rawSegments += episodeChainsByItem[
+                registration.id.uuidString] ?? []
         }
-        for segment in chainSegments(for: item) {
+        for segment in rawSegments {
+            let urls = segment.compactMap { URL(string: $0) }
             for (before, after) in zip(
-                segment, segment.dropFirst()) {
-                nextByKey[relationKey(before), default: []]
-                    .insert(relationKey(after))
+                urls, urls.dropFirst()) {
+                let beforeKey =
+                    PageArchiveStore.normalizedURLKey(before)
+                let afterKey =
+                    PageArchiveStore.normalizedURLKey(after)
+                guard beforeKey != afterKey else { continue }
+                nextByKey[beforeKey, default: []].insert(afterKey)
+                previousByKey[afterKey, default: []]
+                    .insert(beforeKey)
             }
         }
-        // Reachable pages from each candidate, following
-        // next links through pages that are not saved.
-        func reachable(from start: String) -> Set<String> {
-            var seen: Set<String> = []
-            var stack = Array(nextByKey[start] ?? [])
-            while let pageKey = stack.popLast() {
-                guard seen.insert(pageKey).inserted else {
-                    continue
+        var numbers: [String: Int] = [
+            baseKey: baseEpisode(for: item)
+        ]
+        var frontier = [baseKey]
+        while let key = frontier.popLast() {
+            let nexts = nextByKey[key] ?? []
+            if nexts.count > 1 { return nil }
+            for next in nexts {
+                if (previousByKey[next] ?? []).count > 1 {
+                    return nil
                 }
-                stack += nextByKey[pageKey] ?? []
-            }
-            return seen
-        }
-        let candidateKeys = candidates.map(pageKey)
-        let candidateSet = Set(candidateKeys)
-        guard candidateSet.count == candidates.count else {
-            return nil
-        }
-        var ancestorCount: [String: Int] = [:]
-        for pageKey in candidateKeys {
-            let reached = reachable(from: pageKey)
-            // A cycle back to itself, or a page that is
-            // both before and after another candidate,
-            // means the relations conflict.
-            if reached.contains(pageKey) { return nil }
-            ancestorCount[pageKey] = candidateSet.filter {
-                $0 != pageKey
-                    && reachable(from: $0).contains(pageKey)
-            }.count
-        }
-        let counts = candidateKeys.map {
-            ancestorCount[$0] ?? 0
-        }
-        if Set(counts).count == candidates.count,
-           counts.max() == candidates.count - 1 {
-            return candidates.sorted {
-                (ancestorCount[pageKey($0)] ?? 0)
-                    < (ancestorCount[pageKey($1)] ?? 0)
+                let number = (numbers[key] ?? baseEpisode(for: item)) + 1
+                if let existing = numbers[next] {
+                    if existing != number { return nil }
+                } else {
+                    numbers[next] = number
+                    frontier.append(next)
+                }
             }
         }
-        // The chain does not connect everything yet:
-        // the order is undecided, not guessed from the
-        // episode list or URL numbers.
-        return nil
+        return numbers
     }
 
-    /// Saved episode pages in chain order, or nil when
-    /// that order cannot be decided yet.
+    /// Saved pages connected to the base page, in
+    /// episode order with their episode numbers. Nil
+    /// when the order cannot be decided (conflicting
+    /// relations).
+    func connectedSavedEpisodes(
+        for item: LinkItem
+    ) -> [(url: URL, episode: Int)]? {
+        guard let numbers = connectedEpisodeNumbers(for: item)
+        else { return nil }
+        return savedEpisodeURLs(for: item)
+            .compactMap { url in
+                numbers[PageArchiveStore.normalizedURLKey(url)]
+                    .map { (url: url, episode: $0) }
+            }
+            .sorted { $0.episode < $1.episode }
+    }
+
+    /// Saved episode pages connected to the base page,
+    /// in episode order, or nil when that order cannot
+    /// be decided yet.
     func orderedSavedEpisodeURLs(
         for item: LinkItem
     ) -> [URL]? {
-        orderedByChain(savedEpisodeURLs(for: item), for: item)
+        connectedSavedEpisodes(for: item)?.map(\.url)
     }
 
-    /// 1-based position of a page among the saved episode
-    /// pages (the page itself included when it is not
-    /// saved yet), by chain order. Nil when the position
-    /// cannot be decided: disconnected relations, or a
-    /// page with no relation to the saved pages.
+    /// Actual episode number of a page, from the base
+    /// page along the chain. Nil when the page is not
+    /// connected to the base page (including pages
+    /// before it) or the relations conflict.
     func episodePosition(
         for item: LinkItem, url: URL
     ) -> Int? {
-        let saved = savedEpisodeURLs(for: item)
-        guard !saved.isEmpty else { return nil }
-        let key = PageArchiveStore.normalizedPageKey(url)
-        var candidates = saved
-        let exactMatch = saved.contains(where: {
-            PageArchiveStore.normalizedPageKey($0) == key
-        })
-        // Same episode spelled differently (trailing
-        // slash, query) is still that saved page when it
-        // matches exactly one of them.
-        let samePathMatches = saved.filter {
-            NovelLinkDetector.samePath($0, url)
-        }
-        if !exactMatch, samePathMatches.count != 1 {
-            candidates.append(url)
-        }
-        guard let ordered = orderedByChain(
-            candidates, for: item),
-              let index = ordered.firstIndex(where: {
-                  PageArchiveStore.normalizedPageKey($0) == key
-                      || (!exactMatch
-                          && samePathMatches.count == 1
-                          && NovelLinkDetector.samePath($0, url))
-              }) else { return nil }
-        return index + 1
+        connectedEpisodeNumbers(for: item)?[
+            PageArchiveStore.normalizedURLKey(url)]
     }
-
 
     func updateSettings(_ mutate: (inout NovelSettings) -> Void) {
         var next = settings
@@ -878,17 +1108,6 @@ final class NovelStore: ObservableObject {
             next.domainSettings[key]?.normalized()
         }
         if next != settings { settings = next }
-    }
-
-    func applyBackup(settings backupSettings: NovelSettings?, progress backupProgress: [String: NovelProgress]?) {
-        if let backupSettings {
-            let normalized =
-                backupSettings.normalizedForImport().settings
-            updateSettings { $0 = normalized }
-        }
-        if let backupProgress {
-            progressByItem = backupProgress
-        }
     }
 
     /// Imports novel settings, progress and episode lists. Progress and
@@ -1051,11 +1270,19 @@ final class NovelStore: ObservableObject {
         return host
     }
 
+    /// The registered domain a host belongs to: an exact
+    /// match, or the longest registered domain the host
+    /// is a subdomain of. Settings registered for a
+    /// domain are inherited by its subdomains.
+    func registeredDomain(forHost host: String?) -> String? {
+        guard let host = host?.lowercased() else { return nil }
+        return settings.domains
+            .filter { host == $0 || host.hasSuffix("." + $0) }
+            .max { $0.count < $1.count }
+    }
+
     func matchesDomain(_ url: URL?) -> Bool {
-        guard let host = url?.host?.lowercased() else { return false }
-        return settings.domains.contains { domain in
-            host == domain || host.hasSuffix("." + domain)
-        }
+        registeredDomain(forHost: url?.host) != nil
     }
 
     func isNovel(_ item: LinkItem) -> Bool {
@@ -1066,15 +1293,63 @@ final class NovelStore: ObservableObject {
         matchesDomain(URL(string: urlString))
     }
 
-    /// Settings for one host. Subdomains are separate hosts, so
-    /// only an exact host match uses stored settings.
+    /// Settings for one host, inherited from the
+    /// registered domain it belongs to (subdomains
+    /// included). A host under no registered domain, or
+    /// a domain with nothing stored yet, gets the plain
+    /// defaults: wordings empty, never auto-registered.
     func domainSettings(forHost host: String?) -> NovelDomainSettings {
-        guard let host = host?.lowercased() else { return NovelDomainSettings() }
-        return settings.domainSettings[host] ?? NovelDomainSettings()
+        guard let domain = registeredDomain(forHost: host)
+        else { return NovelDomainSettings() }
+        return settings.domainSettings[domain]
+            ?? NovelDomainSettings()
     }
 
     func domainSettings(for item: LinkItem) -> NovelDomainSettings {
         domainSettings(forHost: item.url?.host)
+    }
+
+    /// Registers the initial previous/next wordings for
+    /// one domain. Only ever called from the explicit
+    /// button on the settings screen (shown while the
+    /// wordings are empty); nothing registers them
+    /// automatically for an existing user.
+    func registerInitialWording(forDomain domain: String) {
+        updateSettings { all in
+            var next = all.domainSettings[domain]
+                ?? NovelDomainSettings()
+            next.previousWording =
+                NovelDomainSettings.initialPreviousWording
+            next.nextWording =
+                NovelDomainSettings.initialNextWording
+            all.domainSettings[domain] = next
+        }
+    }
+
+    /// Adds one wording to the domain a host belongs to
+    /// (for the judgement check screen). Returns false
+    /// when the host is under no registered domain.
+    @discardableResult
+    func addWording(
+        _ wording: String, isNext: Bool, forHost host: String?
+    ) -> Bool {
+        let text = NovelLinkDetector.trimmedWording(wording)
+        guard !text.isEmpty,
+              let domain = registeredDomain(forHost: host)
+        else { return false }
+        updateSettings { all in
+            var next = all.domainSettings[domain]
+                ?? NovelDomainSettings()
+            if isNext {
+                if !next.nextWording.contains(text) {
+                    next.nextWording.append(text)
+                }
+            } else if !next.previousWording.contains(text) {
+                next.previousWording.append(text)
+            }
+            all.domainSettings[domain] = next
+        }
+        return true
     }
 
     func progress(for item: LinkItem) -> NovelProgress? {
@@ -1086,41 +1361,42 @@ final class NovelStore: ObservableObject {
         return URL(string: progress.urlString)
     }
 
-    /// Episode number derived from a URL: position in the remembered
-    /// episode list, or a trailing number for numeric episode URLs
-    /// (kakuyomu episode IDs under /episodes/ are not episode numbers).
+    /// Episode number from the remembered episode list
+    /// (kept only for episode-number jumps), or nil.
+    /// URL shape never decides an episode number.
     func derivedEpisode(itemID: UUID, url: URL) -> Int? {
+        let key = PageArchiveStore.normalizedURLKey(url)
         let list = episodeList(for: itemID)
-        if let index = list.firstIndex(where: { NovelLinkDetector.samePath($0, url) }) {
+        if let index = list.firstIndex(where: {
+            PageArchiveStore.normalizedURLKey($0) == key
+        }) {
             return index + 1
-        }
-        let parts = url.pathComponents.filter { $0 != "/" }
-        if parts.count >= 2, let last = parts.last,
-           parts[parts.count - 2] != "episodes",
-           last.allSatisfy({ $0.isNumber }), let number = Int(last), number >= 1 {
-            return number
         }
         return nil
     }
 
-    /// Saved episode pages of this work, in first-saved order. The
-    /// registered URL (TOP) is a saved page too, but it is not an
-    /// episode, so it is not counted. Same-URL registrations
-    /// share the saved pages, so the union of the group's
-    /// pages (deduplicated by page URL) is the work's set,
-    /// whichever registration a page was saved under.
+    /// Saved episode pages of this work, in first-saved
+    /// order. The contents page is not an episode and is
+    /// not counted; the base page is an episode page and
+    /// is. Same-base-URL registrations share the saved
+    /// pages, so the union of the group's pages
+    /// (deduplicated by page URL) is the work's set.
+    /// Pages not connected to the base page stay in this
+    /// set; counting uses `connectedSavedEpisodes`.
     func savedEpisodeURLs(for item: LinkItem) -> [URL] {
+        let group = sameURLRegistrations(for: item)
+        let contentsKeys = Set(group.flatMap {
+            contentsURLs(for: $0).map(
+                PageArchiveStore.normalizedURLKey)
+        })
         var seen: Set<String> = []
         var result: [URL] = []
-        for registration in sameURLRegistrations(for: item) {
+        for registration in group {
             for saved in PageArchiveStore.savedPageURLs(
                 itemID: registration.id,
                 registeredURL: registration.url) {
-                if let top = item.url,
-                   NovelLinkDetector.samePath(saved, top) {
-                    continue
-                }
-                let key = PageArchiveStore.normalizedPageKey(saved)
+                let key = PageArchiveStore.normalizedURLKey(saved)
+                if contentsKeys.contains(key) { continue }
                 if seen.insert(key).inserted {
                     result.append(saved)
                 }
@@ -1129,304 +1405,258 @@ final class NovelStore: ObservableObject {
         return result
     }
 
-    /// The furthest saved episode page, by the
-    /// previous/next chain rather than save order: the
-    /// ordered chain first, then a page known to have
-    /// no next, then the last saved page of the longest
-    /// chain segment. The episode list and URL numbers
-    /// never decide this. Save order and episode order
-    /// can differ (a later episode saved first, an
-    /// earlier one re-saved later), and the prefetch
-    /// basis "saved pages" means continuing after the
-    /// furthest saved episode. When no chain information
-    /// exists at all, this falls back to the last page
-    /// in first-saved order, as before; prefetching
-    /// from a possibly-wrong basis only follows next
-    /// links through already-saved pages (which do not
-    /// consume the prefetch count), it never deletes
-    /// anything.
+    /// The furthest saved page connected to the base
+    /// page: the prefetch basis "saved pages" continues
+    /// after this one. Pages not connected to the base
+    /// page are never the basis.
     func furthestSavedEpisodeURL(for item: LinkItem) -> URL? {
-        let saved = savedEpisodeURLs(for: item)
-        // Chain order first: the last page of the ordered
-        // saved pages is the furthest saved episode.
-        if let ordered = orderedByChain(saved, for: item),
-           let last = ordered.last {
-            return last
-        }
-        // A saved page known to have no next episode is
-        // the furthest, even if other segments are not
-        // connected to it yet.
-        let endKeys = Set(
-            sameURLRegistrations(for: item).flatMap {
-                episodeChainEndsByItem[$0.id.uuidString] ?? []
-            }.compactMap {
-                URL(string: $0).map(
-                    PageArchiveStore.normalizedPageKey)
-            })
-        if let end = saved.first(where: {
-            endKeys.contains(
-                PageArchiveStore.normalizedPageKey($0))
-        }) {
-            return end
-        }
-        // Disconnected segments: continue from the last
-        // saved page of the segment holding the most
-        // saved pages. Following next links from there
-        // walks through any already-saved pages without
-        // consuming the prefetch count.
-        let savedKeys = Set(saved.map(
-            PageArchiveStore.normalizedPageKey))
-        var best: [URL] = []
-        for segment in chainSegments(for: item) {
-            let inSegment = segment.filter {
-                savedKeys.contains(
-                    PageArchiveStore.normalizedPageKey($0))
-            }
-            if inSegment.count > best.count {
-                best = inSegment
-            }
-        }
-        return best.last ?? saved.last
+        connectedSavedEpisodes(for: item)?.last?.url
     }
 
-    /// 1-based position of a saved page among the saved
-    /// episode pages, in chain order. Nil when the page
-    /// is not saved, or when the order cannot be decided
-    /// yet (disconnected relations): a possibly-wrong
-    /// number is never returned.
+    /// Episode number of a saved page connected to the
+    /// base page, or nil when it is not saved, not
+    /// connected, or the order cannot be decided.
     func savedEpisodeIndex(for item: LinkItem, url: URL) -> Int? {
-        let key = PageArchiveStore.normalizedPageKey(url)
-        let saved = savedEpisodeURLs(for: item)
-        guard saved.contains(where: {
-            PageArchiveStore.normalizedPageKey($0) == key
-        }) || saved.filter({
-            NovelLinkDetector.samePath($0, url)
-        }).count == 1 else { return nil }
+        let key = PageArchiveStore.normalizedURLKey(url)
+        guard savedEpisodeURLs(for: item).contains(where: {
+            PageArchiveStore.normalizedURLKey($0) == key
+        }) else { return nil }
         return episodePosition(for: item, url: url)
     }
 
-    func currentEpisode(for item: LinkItem) -> Int? {
-        guard let progress = progress(for: item),
-              let url = URL(string: progress.urlString) else { return nil }
-        // Current position is the page's place in the
-        // previous/next chain among the saved episode
-        // pages (the page itself counts even when its
-        // saved copy was deleted, as long as the chain
-        // still places it). When the chain cannot place
-        // it, this is nil and the list shows "?/total"
-        // instead of dropping the numbers altogether.
-        if let position = episodePosition(for: item, url: url) {
-            return position
+    /// Current / total / furthest-saved numbers for one
+    /// registration, calculated in this one place.
+    /// Total is the remembered count known from
+    /// successful saves (per registration, never shared,
+    /// never lowered by deletion); while nothing is
+    /// remembered yet, the furthest connected saved page
+    /// is the known total. The parenthesis value is the
+    /// furthest page saved and connected to the base
+    /// page (0 when none), shown only when it differs
+    /// from the total: "10/60(40)", "10/60", "10/60(0)".
+    struct EpisodeNumbers: Equatable {
+        var current: Int?
+        var total: Int?
+        var furthestSavedConnected: Int?
+        var text: String? {
+            guard let total else { return nil }
+            let left = current.map(String.init) ?? "?"
+            if let furthestSavedConnected,
+               furthestSavedConnected != total {
+                return "\(left)/\(total)(\(furthestSavedConnected))"
+            }
+            return "\(left)/\(total)"
         }
-        if savedEpisodeURLs(for: item).isEmpty {
-            // Every saved page was deleted. The reading
-            // position itself stays (the bar can still
-            // show the current episode), but the remembered
-            // maximum / total is cleared with the pages,
-            // so the list shows no stale current/total pair.
-            return progress.currentEpisode
-        }
-        return nil
     }
 
-    /// Total = number of saved episode pages, but never below
-    /// the remembered total while saved pages remain: an
-    /// update that has only re-saved the first page so far
-    /// must not shrink the displayed total. Deleting read
-    /// pages lowers the remembered total by the deleted
-    /// count (see deleteReadSavedPages), so that path still
-    /// reduces the current/total pair and keeps the
-    /// remaining count. Deleting every saved page clears
-    /// the remembered maximum / total instead (see
-    /// clearRememberedMaxEpisode), so no stale total stays
-    /// in the list or the bar; the current episode alone
-    /// never stands in for the total.
+    func episodeNumbers(for item: LinkItem) -> EpisodeNumbers {
+        let progress = progress(for: item)
+        let current = progress
+            .flatMap { URL(string: $0.urlString) }
+            .flatMap { episodePosition(for: item, url: $0) }
+            ?? progress?.currentEpisode
+        let connected = connectedSavedEpisodes(for: item)
+        let furthest = connected?.last?.episode
+        let remembered = progress?.rememberedTotalEpisodes
+        let total = [remembered, furthest]
+            .compactMap { $0 }.max()
+        return EpisodeNumbers(
+            current: current,
+            total: (total ?? 0) > 0 ? total : nil,
+            furthestSavedConnected: connected == nil
+                ? nil : (furthest ?? 0))
+    }
+
+    func currentEpisode(for item: LinkItem) -> Int? {
+        episodeNumbers(for: item).current
+    }
+
     func totalEpisode(for item: LinkItem) -> Int? {
-        let savedCount = savedEpisodeURLs(for: item).count
-        let group = sameURLRegistrations(for: item)
-        // The total is shared by same-URL registrations:
-        // the largest remembered total among them counts,
-        // while each registration's current position is
-        // its own.
-        let remembered = group
-            .compactMap { progress(for: $0) }
-            .map {
-                $0.rememberedTotalEpisodes
-                    ?? $0.maxEpisode
-                    ?? 0
-            }
-            .max() ?? 0
-        // Once pages are saved again after a full clear,
-        // the total reaches at least the current position
-        // (reopening episode 37 saves one page, not a
-        // total of 1). With no saved pages the remembered
-        // current position must not revive a total.
-        let currentFloor = savedCount > 0
-            ? group.compactMap { currentEpisode(for: $0) }
-                .max() ?? 0
-            : 0
-        let total = max(savedCount, remembered, currentFloor)
-        return total > 0 ? total : nil
+        episodeNumbers(for: item).total
     }
 
     /// Largest episode reached among same-URL
-    /// registrations (original episode numbers), shared
-    /// like the total.
+    /// registrations. Kept for callers that show a
+    /// reached maximum; totals are per registration
+    /// (`episodeNumbers`) and never use this.
     func sharedMaxEpisode(for item: LinkItem) -> Int {
         sameURLRegistrations(for: item)
             .compactMap { progress(for: $0)?.maxEpisode }
             .max() ?? 0
     }
 
-    /// Records the current saved-page count as the remembered
-    /// total when it has grown (prefetch / opening pages).
+    /// Records, after a page save succeeded, that the
+    /// work is known to reach at least the furthest
+    /// connected saved page. Only ever raises this
+    /// registration's remembered total; a page merely
+    /// seen, waiting, or saved outside the connected
+    /// range does not raise it. Call after every
+    /// successful save (prefetch, pending-save retry,
+    /// opening a page).
     func noteRememberedTotal(for item: LinkItem) {
-        let savedCount = savedEpisodeURLs(for: item).count
-        guard savedCount > 0,
-              var progress = progressByItem[item.id.uuidString]
+        guard let furthest = connectedSavedEpisodes(for: item)?
+            .last?.episode else { return }
+        guard var progress = progressByItem[
+            item.id.uuidString] else { return }
+        guard furthest
+            > (progress.rememberedTotalEpisodes ?? 0)
         else { return }
-        let remembered = progress.rememberedTotalEpisodes
-            ?? progress.maxEpisode ?? 0
-        guard savedCount > remembered else { return }
-        progress.rememberedTotalEpisodes = savedCount
+        progress.rememberedTotalEpisodes = furthest
         progressByItem[item.id.uuidString] = progress
     }
 
-    /// Clears only the remembered maximum / total episode
-    /// count, keeping the reading position (URL, scroll,
-    /// current episode) itself. Called after every saved
-    /// page of a site was deleted: the list and the bar
-    /// must not keep showing the old total (37/44) for
-    /// pages that no longer exist. Same-URL registrations
-    /// share the pages and the total, so the whole group
-    /// is cleared together, and only once no saved page
-    /// (TOP included) remains for any of them.
+    /// Saved pages were deleted (all of them, or every
+    /// site's). The reading position and the remembered
+    /// total stay: the list then shows e.g. "10/60(0)".
+    /// Kept as a no-op so existing callers keep working;
+    /// new callers should simply not clear anything and
+    /// call `noteSavedPagesChanged()`.
     func clearRememberedMaxEpisode(for item: LinkItem) {
-        let group = sameURLRegistrations(for: item, fresh: true)
-        let anySavedPageRemains = group.contains {
-            !PageArchiveStore.savedPageURLs(
-                itemID: $0.id, registeredURL: $0.url).isEmpty
-        }
-        guard !anySavedPageRemains else { return }
-        clearRememberedMaxEpisodes(
-            forItemIDs: group.map(\.id))
+        noteSavedPagesChanged()
     }
 
-    /// Settings clear: every saved page is gone, so every
-    /// remembered maximum / total goes with them. Reading
-    /// positions themselves stay.
     func clearAllRememberedMaxEpisodes() {
-        clearRememberedMaxEpisodes(
-            forItemIDs: progressByItem.keys.compactMap(
-                UUID.init(uuidString:)))
+        noteSavedPagesChanged()
     }
 
-    private func clearRememberedMaxEpisodes(
-        forItemIDs itemIDs: [UUID]
-    ) {
-        let keys = itemIDs.map(\.uuidString).filter {
-            progressByItem[$0]?.maxEpisode != nil
-                || progressByItem[$0]?
-                    .rememberedTotalEpisodes != nil
+    /// Deletes the read saved pages (connected pages
+    /// before the current page) and reports the base
+    /// page move to the current page for the caller to
+    /// apply. The remembered total is not lowered.
+    /// Pages another same-URL registration still needs
+    /// (from its current page on) are kept, so with
+    /// A at 20/60 and B at 10/50 only up to episode 9
+    /// is deleted and neither display changes. When the
+    /// order cannot be decided, the current page is not
+    /// among the saved pages, or a needed position is
+    /// unknown, nothing is deleted and the reason is
+    /// returned. Pending saves of the targets are
+    /// cancelled; while prefetching a group member,
+    /// deletion waits instead of racing the fetch.
+    func deleteReadSavedPages(
+        for item: LinkItem
+    ) -> NovelReadDeletionResult {
+        func failure(_ reason: String)
+            -> NovelReadDeletionResult {
+            NovelReadDeletionResult(
+                deletedCount: 0, message: reason,
+                newBaseURL: nil, newBaseEpisode: nil,
+                failureReason: reason)
         }
-        guard !keys.isEmpty else { return }
-        updateNovelData {
-            for key in keys {
-                progressByItem[key]?.maxEpisode = nil
-                progressByItem[key]?
-                    .rememberedTotalEpisodes = nil
-            }
-        }
-    }
-
-    /// Deletes the read saved pages (before the current page)
-    /// and lowers the remembered total by the same count, so
-    /// current and total both drop and the remaining count is
-    /// unchanged. Returns how many pages were deleted.
-    ///
-    /// Same-URL registrations share the pages, so only
-    /// pages before the frontmost current position among
-    /// them are deleted: a page another registration has
-    /// not reached yet is never removed. A registration
-    /// with no position yet counts as standing before the
-    /// first page, so nothing is deleted for the group
-    /// until every registration has moved past it.
-    @discardableResult
-    func deleteReadSavedPages(for item: LinkItem) -> Int {
         let group = sameURLRegistrations(for: item, fresh: true)
-        // Read pages are deleted by chain order. When
-        // that order cannot be decided, nothing is
-        // deleted: guessing could remove pages another
-        // registration has not read yet.
-        guard let saved = orderedSavedEpisodeURLs(for: item),
-              !saved.isEmpty else { return 0 }
-        var frontmostIndex = saved.count
-        for registration in group {
-            guard let currentURL = progress(for: registration)
-                .flatMap({ URL(string: $0.urlString) }),
-                  let index = saved.firstIndex(where: {
-                      PageArchiveStore.normalizedPageKey($0)
-                          == PageArchiveStore.normalizedPageKey(
-                              currentURL)
-                  }) else {
-                // No position (or a position outside the
-                // saved pages): this registration may still
-                // need every saved page.
-                return 0
+        if group.contains(where: {
+            NovelPrefetchCoordinator.shared
+                .isPrefetching(itemID: $0.id)
+        }) {
+            for registration in group {
+                NovelPrefetchCoordinator.shared
+                    .cancel(registration.id)
             }
-            frontmostIndex = min(frontmostIndex, index)
+            return failure(
+                "先取り中のため、既読分の保存ページを削除できませんでした。少し待ってからもう一度お試しください。")
         }
-        guard frontmostIndex > 0 else { return 0 }
-        let targets = Array(saved[..<frontmostIndex])
-        // Pages may sit under any registration of the
-        // group; remove through each so the shared set
-        // actually loses them.
+        guard let progress = progress(for: item),
+              let currentURL = URL(string: progress.urlString)
+        else {
+            return failure(
+                "現在のページが分からないため、既読分の保存ページを削除できませんでした。")
+        }
+        guard let connected = connectedSavedEpisodes(for: item)
+        else {
+            return failure(
+                "ページの並びが決まらないため、既読分の保存ページを削除できませんでした。")
+        }
+        let currentKey =
+            PageArchiveStore.normalizedURLKey(currentURL)
+        guard let current = connected.first(where: {
+            PageArchiveStore.normalizedURLKey($0.url)
+                == currentKey
+        }) else {
+            return failure(
+                "現在のページが保存ページ内にないため、既読分の保存ページを削除できませんでした。")
+        }
+        // Pages other registrations still need: from
+        // their current page on, in this chain's order.
+        var keepFromEpisode = current.episode
+        var protectedKeys: Set<String> = [currentKey]
+        for registration in group where registration.id != item.id {
+            guard let otherProgress = progress(for: registration),
+                  let otherURL = URL(
+                    string: otherProgress.urlString),
+                  let other = connected.first(where: {
+                      PageArchiveStore.normalizedURLKey($0.url)
+                          == PageArchiveStore.normalizedURLKey(
+                              otherURL)
+                  }) else {
+                return failure(
+                    "同じURLの別の登録の現在のページが分からないため、既読分の保存ページを削除できませんでした。")
+            }
+            keepFromEpisode = min(keepFromEpisode, other.episode)
+            protectedKeys.insert(
+                PageArchiveStore.normalizedURLKey(otherURL))
+            for contents in contentsURLs(for: registration) {
+                protectedKeys.insert(
+                    PageArchiveStore.normalizedURLKey(contents))
+            }
+        }
+        for contents in contentsURLs(for: item) {
+            protectedKeys.insert(
+                PageArchiveStore.normalizedURLKey(contents))
+        }
+        let targets = connected.filter {
+            $0.episode < keepFromEpisode
+                && !protectedKeys.contains(
+                    PageArchiveStore.normalizedURLKey($0.url))
+        }.map(\.url)
+        // Cancel pending saves of the targets so a
+        // deleted page is not fetched back.
+        let targetKeys = Set(targets.map(
+            PageArchiveStore.normalizedURLKey))
+        let groupIDs = Set(group.map(\.id))
+        for entry in SavedPagePendingStore.all()
+        where groupIDs.contains(entry.siteID)
+            && targetKeys.contains(entry.normalizedURL) {
+            SavedPagePendingStore.remove(id: entry.id)
+        }
         for registration in group {
             PageArchiveStore.removePages(
                 itemID: registration.id,
                 registeredURL: registration.url,
                 pageURLs: targets, caller: "既読削除")
         }
-        updateNovelData {
-            for registration in group {
-                guard var progress = progressByItem[
-                    registration.id.uuidString] else { continue }
-                let remembered = progress.rememberedTotalEpisodes
-                    ?? progress.maxEpisode
-                    ?? saved.count
-                progress.rememberedTotalEpisodes = max(
-                    saved.count - frontmostIndex,
-                    remembered - frontmostIndex)
-                progressByItem[registration.id.uuidString] = progress
-            }
-        }
-        return frontmostIndex
+        noteSavedPagesChanged()
+        let message = targets.isEmpty
+            ? "削除する既読分の保存ページはありませんでした。基準ページを現在のページへ移しました。"
+            : "既読分の保存ページを\(targets.count)件削除し、基準ページを現在のページへ移しました。"
+        return NovelReadDeletionResult(
+            deletedCount: targets.count, message: message,
+            newBaseURL: currentURL,
+            newBaseEpisode: current.episode,
+            failureReason: nil)
     }
 
     /// Difference shown in the list: total - current, only when >= 1.
     func unreadDifference(_ item: LinkItem) -> Int {
-        guard isNovel(item),
-              let current = currentEpisode(for: item),
-              let total = totalEpisode(for: item) else { return 0 }
+        guard isNovel(item) else { return 0 }
+        let numbers = episodeNumbers(for: item)
+        guard let current = numbers.current,
+              let total = numbers.total else { return 0 }
         let difference = total - current
         return difference >= 1 ? difference : 0
     }
 
-    /// Current/total text shown beside the difference badge.
-    /// When the current position cannot be decided (the
-    /// chain is disconnected, or the current page's saved
-    /// copy was deleted and nothing places it), the left
-    /// side is "?" rather than the whole text vanishing:
-    /// "?/44" still says how much is saved, without
-    /// claiming a position that might be wrong.
+    /// "現在/総数" text beside the difference badge,
+    /// with the furthest connected saved page in
+    /// parentheses only when it differs from the total.
     func episodeProgressText(_ item: LinkItem) -> String? {
-        guard isNovel(item),
-              let total = totalEpisode(for: item) else { return nil }
-        if let current = currentEpisode(for: item) {
-            return "\(current)/\(total)"
+        guard isNovel(item) else { return nil }
+        let numbers = episodeNumbers(for: item)
+        guard numbers.total != nil else { return nil }
+        if numbers.current == nil,
+           progress(for: item) == nil {
+            return nil
         }
-        guard progress(for: item) != nil else { return nil }
-        return "?/\(total)"
+        return numbers.text
     }
 
     func saveProgress(itemID: UUID, url: URL, scrollY: Double, scrollRatio: Double, hasNext: Bool?, episode: Int? = nil) {
@@ -1456,11 +1686,14 @@ final class NovelStore: ObservableObject {
         progressByItem[key] = next
     }
 
-    /// Records that an episode page was reached: current position moves,
-    /// the reached maximum only grows. Scroll position is preserved when
-    /// returning to the same episode (e.g. back from the TOP).
+    /// Records that an episode page was reached: current
+    /// position moves, the reached maximum only grows.
+    /// Scroll position is preserved when returning to
+    /// the same episode. The remembered total is not
+    /// raised here: only a successful save raises it
+    /// (`noteRememberedTotal`).
     func recordEpisode(itemID: UUID, url: URL, episode: Int?,
-                       hasNext: Bool, totalEpisode: Int? = nil) {
+                       hasNext: Bool?) {
         let key = itemID.uuidString
         manualPositionRevisionByItem[key, default: 0] += 1
         var progress = progressByItem[key] ?? NovelProgress(urlString: url.absoluteString)
@@ -1468,18 +1701,16 @@ final class NovelStore: ObservableObject {
             progress.urlString = url.absoluteString
             progress.scrollY = 0
             progress.scrollRatio = 0
+            if episode == nil {
+                // The old page's number must not stand
+                // for this page.
+                progress.currentEpisode = nil
+            }
         }
         progress.hasNext = hasNext
         if let episode {
             progress.currentEpisode = episode
             progress.maxEpisode = max(progress.maxEpisode ?? episode, episode)
-        }
-        if let totalEpisode, totalEpisode > 0 {
-            let remembered = progress.rememberedTotalEpisodes
-                ?? progress.maxEpisode ?? 0
-            if totalEpisode > remembered {
-                progress.rememberedTotalEpisodes = totalEpisode
-            }
         }
         progress.updatedAt = Date()
         if progressByItem[key] != progress {
@@ -1543,8 +1774,7 @@ final class NovelStore: ObservableObject {
         let timeout = TimeInterval(TimeoutSettingsStore.parameters(for: mode).nextEpisodeSeconds)
         guard isNovel(item), let progress = progress(for: item),
               let readingURL = URL(string: progress.urlString),
-              let topURL = item.url,
-              !NovelLinkDetector.samePath(readingURL, topURL) else { return }
+              !isContentsURL(readingURL, for: item) else { return }
         // Fetching uses a copy of the reading URL, never
         // the reading position itself, and the position
         // is put back afterwards if anything moved it.
@@ -1616,24 +1846,14 @@ final class NovelStore: ObservableObject {
         // The user may have moved on while checking; only apply to the
         // same current episode.
         guard updated.urlString == progress.urlString else { return }
-        updated.hasNext = exists
+        // Not finding a next link does not prove there
+        // is none (wordings may be unregistered), so it
+        // stays unknown and is judged again next time.
+        // The total is not raised here either: only a
+        // successful save of the next page raises it.
+        updated.hasNext = exists ? true : nil
         updated.updatedAt = Date()
         progressByItem[item.id.uuidString] = updated
-    }
-
-    func clearProgress(for itemID: UUID) {
-        updateNovelData {
-            progressByItem.removeValue(forKey: itemID.uuidString)
-            // The remembered episode list belongs to the old work too;
-            // leaving it would keep the old work's episodes for jumps.
-            episodeListsByItem.removeValue(forKey: itemID.uuidString)
-            episodeChainsByItem.removeValue(
-                forKey: itemID.uuidString)
-            episodeChainStartsByItem.removeValue(
-                forKey: itemID.uuidString)
-            episodeChainEndsByItem.removeValue(
-                forKey: itemID.uuidString)
-        }
     }
 
 }
@@ -1663,133 +1883,313 @@ enum NovelLinkDetector {
         var href: String
     }
 
-    @MainActor
-    static func classify(json: String, currentURL: URL, store: NovelStore) -> NovelLinkSet {
-        let fallback = fallbackTableOfContents(currentURL: currentURL)
-        guard let data = json.data(using: .utf8),
-              let rawLinks = try? JSONDecoder().decode([RawLink].self, from: data) else {
-            return NovelLinkSet(previous: nil, next: nil, tableOfContents: fallback,
-                                isEpisodePage: fallback != nil)
-        }
-        var bestNext: (score: Int, url: URL)?
-        var bestPrevious: (score: Int, url: URL)?
-        // The URL-derived work top is a strong candidate; a link must beat it
-        // clearly, so a site-top link labelled トップ never wins.
-        var bestContents: (score: Int, url: URL)? = fallback.map { (80, $0) }
-        var allURLs: [URL] = []
-
-        for raw in rawLinks {
-            guard let url = URL(string: raw.href),
-                  store.matchesDomain(url) else { continue }
-            allURLs.append(url)
-            guard !isSamePage(url, currentURL) else { continue }
-            let text = normalize(raw.text + " " + raw.label)
-            if let score = score(text: text, rel: raw.rel, kind: .next), bestNext == nil || score > bestNext!.score {
-                bestNext = (score, url)
-            }
-            if let score = score(text: text, rel: raw.rel, kind: .previous), bestPrevious == nil || score > bestPrevious!.score {
-                bestPrevious = (score, url)
-            }
-            if let score = contentsScore(text: text, url: url, currentURL: currentURL, fallback: fallback),
-               bestContents == nil || score > bestContents!.score {
-                bestContents = (score, url)
-            }
-        }
-
-        let contentsURL = bestContents?.url
-        // Work prefix: the contents page if known, else the current page.
-        let prefix = contentsURL ?? currentURL
-        let episodes = episodeURLs(from: allURLs, prefix: prefix, excluding: currentURL)
-        let isContents = episodes.count >= 2 && samePath(currentURL, prefix)
-        let currentParts = currentURL.pathComponents.filter { $0 != "/" }
-        let prefixParts = prefix.pathComponents.filter { $0 != "/" }
-        let restParts = currentParts.count > prefixParts.count
-            && Array(currentParts.prefix(prefixParts.count)) == prefixParts
-            ? Array(currentParts.dropFirst(prefixParts.count)) : []
-        let episodeShape = (restParts.count == 2 && restParts[0] == "episodes")
-            || (restParts.count == 1 && restParts[0].allSatisfy { $0.isNumber })
-        let isEpisode = !isContents && (
-            episodeShape
-            || ((bestNext != nil || bestPrevious != nil) && !samePath(currentURL, prefix)
-                && restParts.count <= 2)
-        )
-        return NovelLinkSet(
-            previous: bestPrevious?.url,
-            next: bestNext?.url,
-            tableOfContents: isContents ? nil : contentsURL,
-            episodeURLs: episodes,
-            isContentsPage: isContents,
-            isEpisodePage: isEpisode
-        )
+    /// Wording comparison basis: surrounding whitespace
+    /// (including full-width spaces) trimmed, then exact
+    /// match. Nothing else is folded.
+    static func trimmedWording(_ text: String) -> String {
+        text.trimmingCharacters(
+            in: CharacterSet.whitespacesAndNewlines
+                .union(CharacterSet(charactersIn: "\u{3000}")))
     }
 
-    /// Strict contents scoring: never the site root, and weak labels such as
-    /// トップ/一覧 only count when they point at the URL-derived work top.
-    private static func contentsScore(text: String, url: URL, currentURL: URL, fallback: URL?) -> Int? {
-        let path = url.pathComponents.filter { $0 != "/" }
-        guard !path.isEmpty else { return nil } // site top
-        let isFallback = fallback.map { samePath(url, $0) } ?? false
-        let related = isFallback
-            || isPathPrefix(url, of: currentURL)
-            || path.first == currentURL.pathComponents.filter { $0 != "/" }.first
-        guard related else { return nil }
-        let strong = ["目次", "作品トップ", "エピソード一覧", "話一覧", "contents"]
-        if strong.contains(text) { return isFallback ? 95 : 90 }
-        if strong.contains(where: { text.contains($0) }) { return isFallback ? 85 : 70 }
-        let weak = ["トップ", "一覧", "index"]
-        if weak.contains(text) { return isFallback ? 85 : nil }
-        return nil
+    /// Same page: query differences are different pages,
+    /// fragment differences are the same page. The one
+    /// normalisation, shared with saved pages.
+    static func isSamePage(_ lhs: URL, _ rhs: URL) -> Bool {
+        PageArchiveStore.normalizedURLKey(lhs)
+            == PageArchiveStore.normalizedURLKey(rhs)
     }
 
+    /// Kept for callers that only need host + path
+    /// identity. Episode judgement does not use this:
+    /// it uses `isSamePage`.
     static func samePath(_ lhs: URL, _ rhs: URL) -> Bool {
         lhs.host?.lowercased() == rhs.host?.lowercased()
-            && lhs.pathComponents.filter { $0 != "/" } == rhs.pathComponents.filter { $0 != "/" }
+            && lhs.pathComponents.filter { $0 != "/" }
+                == rhs.pathComponents.filter { $0 != "/" }
     }
 
-    private static func isPathPrefix(_ prefix: URL, of url: URL) -> Bool {
-        let a = prefix.pathComponents.filter { $0 != "/" }
-        let b = url.pathComponents.filter { $0 != "/" }
-        return a.count < b.count && Array(b.prefix(a.count)) == a
-            && prefix.host?.lowercased() == url.host?.lowercased()
+    private enum Kind { case next, previous }
+
+    /// One link as judged, before choosing.
+    private struct Candidate {
+        var text: String
+        var label: String
+        var url: URL
+        var kind: Kind?
+        var reason: String?
+        var decision: String
+        var isCandidate: Bool
     }
 
-    /// Episode links under the work prefix, in page order. Only
-    /// `<prefix>/episodes/<id>` or `<prefix>/<number>` shapes count, so
-    /// reviews and related-work links are excluded.
-    static func episodeURLs(from urls: [URL], prefix: URL, excluding current: URL? = nil) -> [URL] {
-        let prefixParts = prefix.pathComponents.filter { $0 != "/" }
-        var seen = Set<String>()
-        var result: [URL] = []
-        for url in urls {
-            guard url.host?.lowercased() == prefix.host?.lowercased() else { continue }
-            let parts = url.pathComponents.filter { $0 != "/" }
-            guard parts.count > prefixParts.count,
-                  Array(parts.prefix(prefixParts.count)) == prefixParts else { continue }
-            let rest = Array(parts.dropFirst(prefixParts.count))
-            let isEpisodeShape = (rest.count == 2 && rest[0] == "episodes")
-                || (rest.count == 1 && rest[0].allSatisfy { $0.isNumber })
-            guard isEpisodeShape else { continue }
-            if let current, samePath(url, current) {
-                // keep the current episode in the list for index lookup
+    /// Judges every link of a page. Previous/next are
+    /// decided only by rel="prev"/"next" and the domain
+    /// settings' registered wordings (exact match after
+    /// trimming); there is no built-in wording, contents
+    /// wording, heading or URL-shape judgement. When
+    /// episode regex patterns are registered, a wording
+    /// match whose target (path + query) matches none of
+    /// the valid patterns is passed over and the search
+    /// continues; invalid patterns are ignored one by
+    /// one. While browsing the contents, a link back to
+    /// the contents path (contents pagination, even when
+    /// its wording matches "next") is not an episode
+    /// link, unless a registered pattern matches it.
+    @MainActor
+    private static func judge(
+        links: [(text: String, label: String, rel: String, url: URL)],
+        currentURL: URL, item: LinkItem?,
+        browsingContents: Bool, store: NovelStore
+    ) -> NovelLinkSet {
+        let settings = store.domainSettings(
+            forHost: currentURL.host)
+        let previousWordings = Set(settings.previousWording
+            .map(trimmedWording).filter { !$0.isEmpty })
+        let nextWordings = Set(settings.nextWording
+            .map(trimmedWording).filter { !$0.isEmpty })
+        let patterns = settings.episodeRegexPatterns
+            .map { trimmedWording($0) }
+            .filter { !$0.isEmpty }
+            .compactMap { try? NSRegularExpression(pattern: $0) }
+        func matchesPatterns(_ url: URL) -> Bool {
+            guard !patterns.isEmpty else { return true }
+            var target = url.path
+            if let query = url.query, !query.isEmpty {
+                target += "?" + query
             }
-            var clean = URLComponents(url: url, resolvingAgainstBaseURL: false)
-            clean?.fragment = nil
-            clean?.query = nil
-            guard let cleanURL = clean?.url else { continue }
-            if seen.insert(cleanURL.absoluteString).inserted {
-                result.append(cleanURL)
+            let range = NSRange(target.startIndex..., in: target)
+            return patterns.contains {
+                $0.firstMatch(in: target, range: range) != nil
             }
+        }
+        let contentsURLs = item.map {
+            store.contentsURLs(for: $0)
+        } ?? []
+        func isRegisteredContents(_ url: URL) -> Bool {
+            contentsURLs.contains { isSamePage(url, $0) }
+        }
+        func sharesContentsPath(_ url: URL) -> Bool {
+            contentsURLs.contains { samePath(url, $0) }
+        }
+        var judged: [Candidate] = []
+        for link in links {
+            let text = trimmedWording(link.text)
+            let label = trimmedWording(link.label)
+            func candidate(
+                _ kind: Kind?, _ reason: String?,
+                _ decision: String, _ isCandidate: Bool
+            ) -> Candidate {
+                Candidate(
+                    text: text, label: label, url: link.url,
+                    kind: kind, reason: reason,
+                    decision: decision, isCandidate: isCandidate)
+            }
+            guard store.matchesDomain(link.url) else {
+                judged.append(candidate(
+                    nil, nil, "小説ドメイン外のため候補外", false))
+                continue
+            }
+            if isSamePage(link.url, currentURL) {
+                judged.append(candidate(
+                    nil, nil, "同じページのため候補外", false))
+                continue
+            }
+            if isRegisteredContents(link.url) {
+                judged.append(candidate(
+                    nil, nil, "目次ページのため候補外", false))
+                continue
+            }
+            let relTokens = link.rel.lowercased()
+                .split(separator: " ").map(String.init)
+            var kind: Kind?
+            var reason: String?
+            if relTokens.contains("next") {
+                kind = .next
+                reason = "rel=\"next\""
+            } else if relTokens.contains("prev")
+                        || relTokens.contains("previous") {
+                kind = .previous
+                reason = "rel=\"prev\""
+            } else if nextWordings.contains(text)
+                        || nextWordings.contains(label) {
+                kind = .next
+                reason = "次へ文言「\(nextWordings.contains(text) ? text : label)」に一致"
+            } else if previousWordings.contains(text)
+                        || previousWordings.contains(label) {
+                kind = .previous
+                reason = "前へ文言「\(previousWordings.contains(text) ? text : label)」に一致"
+            }
+            guard let kind else {
+                judged.append(candidate(
+                    nil, nil, "前へ・次へ文言にもrelにも一致しないため候補外",
+                    false))
+                continue
+            }
+            if browsingContents,
+               sharesContentsPath(link.url),
+               patterns.isEmpty
+                    || !matchesPatterns(link.url) {
+                // Contents pagination: even a "next"
+                // wording here moves within the contents,
+                // never to the next episode. A registered
+                // pattern matching the target rescues a
+                // genuine episode link on the same path.
+                judged.append(candidate(
+                    nil, nil,
+                    "目次ページ送りのため小説の前へ・次へとして扱わない",
+                    false))
+                continue
+            }
+            if !matchesPatterns(link.url) {
+                judged.append(candidate(
+                    kind, reason,
+                    "文言は一致したが、リンク先が小説ページ正規表現に当たらないため候補外",
+                    false))
+                continue
+            }
+            judged.append(candidate(
+                kind, reason, "候補", true))
+        }
+        // rel wins over wording; otherwise the first
+        // candidate in page order.
+        func choose(_ kind: Kind) -> Candidate? {
+            let candidates = judged.filter {
+                $0.isCandidate && $0.kind == kind
+            }
+            return candidates.first {
+                $0.reason?.hasPrefix("rel=") == true
+            } ?? candidates.first
+        }
+        let previous = choose(.previous)
+        let next = choose(.next)
+        let inspected = judged.map { entry in
+            var decision = entry.decision
+            if entry.isCandidate {
+                if let previous,
+                   entry.url == previous.url,
+                   entry.text == previous.text,
+                   entry.label == previous.label {
+                    decision = "前へとして選択（\(entry.reason ?? "")）"
+                } else if let next,
+                          entry.url == next.url,
+                          entry.text == next.text,
+                          entry.label == next.label {
+                    decision = "次へとして選択（\(entry.reason ?? "")）"
+                } else {
+                    decision = "候補だが別のリンクが選ばれた（\(entry.reason ?? "")）"
+                }
+            }
+            return NovelInspectedLink(
+                text: entry.text, label: entry.label,
+                url: entry.url, decision: decision,
+                isCandidate: entry.isCandidate)
+        }
+        var result = NovelLinkSet(
+            previous: previous?.url, next: next?.url,
+            previousReason: previous?.reason,
+            nextReason: next?.reason,
+            previousText: previous.map {
+                $0.text.isEmpty ? $0.label : $0.text
+            },
+            nextText: next.map {
+                $0.text.isEmpty ? $0.label : $0.text
+            },
+            inspectedLinks: inspected)
+        // Episode-page judgement: the contents page is
+        // not one. The base page, the reading position, a
+        // page in the chain or the episode list, and a
+        // page matching a registered pattern are. A page
+        // with a previous/next candidate is one too,
+        // except while browsing the contents, where that
+        // alone does not turn a contents page into an
+        // episode (choosing an episode from the contents
+        // still counts through the signals above, or
+        // through its own previous/next links pointing
+        // away from the contents path, which survive the
+        // pagination filter).
+        let atContents = isRegisteredContents(currentURL)
+        result.isContentsPage = atContents
+        if atContents {
+            result.isEpisodePage = false
+        } else if let item {
+            let known = store.baseURL(for: item).map {
+                    isSamePage(currentURL, $0)
+                } ?? false
+                || store.progress(for: item).flatMap {
+                    URL(string: $0.urlString)
+                }.map { isSamePage(currentURL, $0) } ?? false
+                || store.episodePosition(
+                    for: item, url: currentURL) != nil
+                || store.derivedEpisode(
+                    itemID: item.id, url: currentURL) != nil
+            let patternMatch = !patterns.isEmpty
+                && matchesPatterns(currentURL)
+            let hasCandidate = previous != nil || next != nil
+            // A further contents page (same path as a
+            // registered contents page, different query)
+            // stays contents browsing: pagination there
+            // never moves the reading position. It counts
+            // as an episode only with positive material:
+            // the base page / chain / episode list, a
+            // registered pattern matching this page, or
+            // a surviving previous/next candidate (one
+            // pointing away from the contents path, or
+            // rescued by a pattern). Same-path wording
+            // alone is ambiguous between contents
+            // pagination and an episode link, and the
+            // contents reading wins.
+            let contentsPathPage = browsingContents
+                && sharesContentsPath(currentURL)
+            let strongKnown = store.baseURL(for: item).map {
+                    isSamePage(currentURL, $0)
+                } ?? false
+                || store.episodePosition(
+                    for: item, url: currentURL) != nil
+                || store.derivedEpisode(
+                    itemID: item.id, url: currentURL) != nil
+            result.isEpisodePage = contentsPathPage
+                ? (strongKnown || patternMatch
+                    || hasCandidate)
+                : (known || patternMatch || hasCandidate)
+        } else {
+            result.isEpisodePage =
+                previous != nil || next != nil
         }
         return result
     }
 
-    /// One anchor in fetched HTML: resolved URL, normalized
-    /// link text (aria-label / title included, the same
-    /// basis as the DOM classification), rel, and where in
-    /// the document it sits.
+    /// DOM classification of the page being shown.
+    @MainActor
+    static func classify(
+        json: String, currentURL: URL, item: LinkItem?,
+        browsingContents: Bool = false, store: NovelStore
+    ) -> NovelLinkSet {
+        guard let data = json.data(using: .utf8),
+              let rawLinks = try? JSONDecoder().decode(
+                [RawLink].self, from: data) else {
+            var result = NovelLinkSet()
+            if let item,
+               store.isContentsURL(currentURL, for: item) {
+                result.isContentsPage = true
+            }
+            return result
+        }
+        return judge(
+            links: rawLinks.compactMap { raw in
+                URL(string: raw.href).map {
+                    (text: raw.text, label: raw.label,
+                     rel: raw.rel, url: $0)
+                }
+            },
+            currentURL: currentURL, item: item,
+            browsingContents: browsingContents, store: store)
+    }
+
+    /// One anchor in fetched HTML.
     struct HTMLAnchor {
         var url: URL
         var text: String
+        var label: String
         var rel: String
         var position: Int
     }
@@ -1826,7 +2226,8 @@ enum NovelLinkDetector {
                 ?? ""
             result.append(HTMLAnchor(
                 url: url,
-                text: normalize(rawText + " " + label),
+                text: trimmedWording(rawText),
+                label: trimmedWording(label),
                 rel: (attributeValue("rel", in: attributes)
                     ?? "").lowercased(),
                 position: match.range.location))
@@ -1834,148 +2235,72 @@ enum NovelLinkDetector {
         return result
     }
 
-    /// Link texts that point at the first episode itself,
-    /// shared by the contents entry and the next-link
-    /// scoring so both judge the same way.
-    static let startReadingTexts = [
-        "1話目から読む", "第1話から読む", "1話から読む",
-        "第一話から読む", "最初から読む", "はじめから読む",
-        "始めから読む",
-    ]
+    /// Next-episode link from a page's HTML. The linked
+    /// page is not fetched, and finding one never raises
+    /// the total by itself.
+    @MainActor
+    static func nextURL(
+        fromHTML html: String, currentURL: URL,
+        item: LinkItem? = nil, store: NovelStore
+    ) -> URL? {
+        judge(
+            links: anchors(fromHTML: html, baseURL: currentURL)
+                .map {
+                    (text: $0.text, label: $0.label,
+                     rel: $0.rel, url: $0.url)
+                },
+            currentURL: currentURL, item: item,
+            browsingContents: false, store: store).next
+    }
 
-    /// Episode links of a contents (TOP) page, in contents
-    /// order. The first href in the document is not the
-    /// first episode: work tops put 続きから読む / 最新話
-    /// links before the contents, and taking the first
-    /// href starts prefetching mid-work (Kakuyomu). So the
-    /// contents section decides: episode links after the
-    /// 目次 heading, in order. Without a 目次 heading, a
-    /// 1話目から読む-style entry link leads, and resume /
-    /// latest links never enter the list (they would also
-    /// corrupt the remembered episode list order).
-    static func contentsEpisodeURLs(fromHTML html: String,
-                                    contentsURL: URL) -> [URL] {
-        let anchors = anchors(fromHTML: html,
-                              baseURL: contentsURL)
-        let episodes = anchors.filter {
-            episodeURLs(from: [$0.url],
-                        prefix: contentsURL).count == 1
-        }
-        guard !episodes.isEmpty else { return [] }
-        if let heading = contentsHeadingPosition(in: html) {
-            let inContents = episodes.filter {
-                $0.position > heading
-            }
-            if !inContents.isEmpty {
-                return episodeURLs(
-                    from: inContents.map(\.url),
-                    prefix: contentsURL)
-            }
-        }
-        let resumeTexts = ["続きから", "最新話", "前回",
-                           "しおり", "ブックマーク"]
-        let listed = episodes.filter { anchor in
-            !resumeTexts.contains(where: {
-                anchor.text.contains($0)
+    /// Previous-episode link from a page's HTML.
+    @MainActor
+    static func previousURL(
+        fromHTML html: String, currentURL: URL,
+        item: LinkItem? = nil, store: NovelStore
+    ) -> URL? {
+        judge(
+            links: anchors(fromHTML: html, baseURL: currentURL)
+                .map {
+                    (text: $0.text, label: $0.label,
+                     rel: $0.rel, url: $0.url)
+                },
+            currentURL: currentURL, item: item,
+            browsingContents: false, store: store).previous
+    }
+
+    /// Judgement material for the check screen, from
+    /// fetched HTML.
+    @MainActor
+    static func inspect(
+        html: String, currentURL: URL, item: LinkItem?,
+        browsingContents: Bool = false, store: NovelStore
+    ) -> NovelLinkInspection {
+        inspection(from: judge(
+            links: anchors(fromHTML: html, baseURL: currentURL)
+                .map {
+                    (text: $0.text, label: $0.label,
+                     rel: $0.rel, url: $0.url)
+                },
+            currentURL: currentURL, item: item,
+            browsingContents: browsingContents, store: store))
+    }
+
+    static func inspection(
+        from links: NovelLinkSet
+    ) -> NovelLinkInspection {
+        NovelLinkInspection(
+            previousText: links.previousText,
+            previousURL: links.previous,
+            previousReason: links.previousReason,
+            nextText: links.nextText,
+            nextURL: links.next,
+            nextReason: links.nextReason,
+            nonCandidateLinks: links.inspectedLinks.filter {
+                !$0.isCandidate
+                    && !$0.text.isEmpty || !$0.isCandidate
+                        && !$0.label.isEmpty
             })
-        }
-        let start = listed.first { anchor in
-            startReadingTexts.contains(where: {
-                anchor.text.contains($0)
-            })
-        }
-        var ordered = listed.map(\.url)
-        if let start {
-            ordered.removeAll {
-                samePath($0, start.url)
-            }
-            ordered.insert(start.url, at: 0)
-        }
-        return episodeURLs(from: ordered,
-                           prefix: contentsURL)
-    }
-
-    /// Where the 目次 heading sits in the document, if the
-    /// page has one. Only a heading (or a standalone 目次
-    /// label) counts, not the word inside a synopsis.
-    private static func contentsHeadingPosition(
-        in html: String
-    ) -> Int? {
-        let patterns = [
-            "<h[1-6]\\b[^>]*>[^<]*目次",
-            ">\\s*目次\\s*(?:全\\s*[0-9０-９]+\\s*話)?\\s*<",
-        ]
-        var best: Int?
-        for pattern in patterns {
-            guard let regex = try? NSRegularExpression(
-                pattern: pattern,
-                options: [.caseInsensitive]
-            ) else { continue }
-            let range = NSRange(html.startIndex...,
-                                in: html)
-            if let match = regex.firstMatch(
-                in: html, range: range),
-               best == nil || match.range.location < best! {
-                best = match.range.location
-            }
-        }
-        return best
-    }
-
-    /// The entry episode when starting from the TOP: the
-    /// first episode of the contents, never the first
-    /// episode href in the document. Every page after the
-    /// entry is reached by next links only.
-    static func firstEpisodeURL(fromHTML html: String,
-                                contentsURL: URL) -> URL? {
-        contentsEpisodeURLs(fromHTML: html,
-                            contentsURL: contentsURL).first
-    }
-
-    /// Extract episode links from a fetched contents page HTML (one page,
-    /// only when the user asks to jump). No episode bodies are fetched.
-    static func episodeURLs(fromHTML html: String, contentsURL: URL) -> [URL] {
-        contentsEpisodeURLs(fromHTML: html,
-                            contentsURL: contentsURL)
-    }
-
-    /// Next-episode link from a page's HTML, used only to learn whether
-    /// a next episode exists. The linked page is not fetched.
-    @MainActor
-    static func nextURL(fromHTML html: String, currentURL: URL, store: NovelStore) -> URL? {
-        linkURL(fromHTML: html, currentURL: currentURL,
-                store: store, kind: .next)
-    }
-
-    /// Previous-episode link from a page's HTML, for
-    /// recording the previous/next chain of a prefetched
-    /// page. The linked page is not fetched.
-    @MainActor
-    static func previousURL(fromHTML html: String, currentURL: URL, store: NovelStore) -> URL? {
-        linkURL(fromHTML: html, currentURL: currentURL,
-                store: store, kind: .previous)
-    }
-
-    /// Same judgement as the DOM classification, over
-    /// fetched HTML: link text, aria-label / title and
-    /// rel all count, so a next link that only carries
-    /// a label is still found without opening the page.
-    @MainActor
-    private static func linkURL(fromHTML html: String, currentURL: URL, store: NovelStore, kind: Kind) -> URL? {
-        var best: (score: Int, url: URL)?
-        for anchor in anchors(fromHTML: html,
-                              baseURL: currentURL) {
-            guard store.matchesDomain(anchor.url),
-                  !isSamePage(anchor.url, currentURL)
-            else { continue }
-            if let value = score(text: anchor.text,
-                                 rel: anchor.rel,
-                                 kind: kind),
-               best == nil || value > best!.score {
-                best = (value, anchor.url)
-            }
-        }
-        return best?.url
     }
 
     private static func attributeValue(
@@ -1994,63 +2319,6 @@ enum NovelLinkDetector {
                 match.range(at: index), in: attributes) {
                 return String(attributes[valueRange])
             }
-        }
-        return nil
-    }
-
-    private enum Kind { case next, previous, contents }
-
-    private static func normalize(_ text: String) -> String {
-        text.lowercased()
-            .replacingOccurrences(of: " ", with: "")
-            .replacingOccurrences(of: "　", with: "")
-            .replacingOccurrences(of: "\n", with: "")
-    }
-
-    private static func score(text: String, rel: String, kind: Kind) -> Int? {
-        switch kind {
-        case .next:
-            if rel.split(separator: " ").contains("next") { return 100 }
-            let exact = ["次へ", "次の話", "次話", "次のエピソード", "次ページ", "つぎへ", "next", "›", "»", "→", "▶", "＞", ">"]
-            if exact.contains(text) { return 90 }
-            let contains = ["次の話", "次話", "次のエピソード", "次のページ", "次ページへ", "次へ進む"]
-            if contains.contains(where: { text.contains($0) }) { return 70 }
-            if text.hasPrefix("次へ") || text.hasSuffix("次へ") { return 60 }
-            if startReadingTexts.contains(where: { text.contains($0) }) { return 50 }
-            return nil
-        case .previous:
-            if rel.split(separator: " ").contains("prev") || rel.split(separator: " ").contains("previous") { return 100 }
-            let exact = ["前へ", "前の話", "前話", "前のエピソード", "前ページ", "まえへ", "previous", "prev", "‹", "«", "←", "◀", "＜", "<"]
-            if exact.contains(text) { return 90 }
-            let contains = ["前の話", "前話", "前のエピソード", "前のページ", "前ページへ", "前へ戻る"]
-            if contains.contains(where: { text.contains($0) }) { return 70 }
-            if text.hasPrefix("前へ") || text.hasSuffix("前へ") { return 60 }
-            return nil
-        case .contents:
-            return nil // handled by contentsScore
-        }
-    }
-
-    private static func isSamePage(_ lhs: URL, _ rhs: URL) -> Bool {
-        var left = URLComponents(url: lhs, resolvingAgainstBaseURL: false)
-        var right = URLComponents(url: rhs, resolvingAgainstBaseURL: false)
-        left?.fragment = nil
-        right?.fragment = nil
-        return left?.url == right?.url
-    }
-
-    private static func fallbackTableOfContents(currentURL: URL) -> URL? {
-        let components = currentURL.pathComponents.filter { $0 != "/" }
-        guard components.count >= 2, let last = components.last else { return nil }
-        var parent = currentURL
-        if components.count >= 3, components[components.count - 2] == "episodes" {
-            parent.deleteLastPathComponent()
-            parent.deleteLastPathComponent()
-            return parent
-        }
-        if last.allSatisfy({ $0.isNumber }) {
-            parent.deleteLastPathComponent()
-            return parent
         }
         return nil
     }
@@ -2094,7 +2362,7 @@ enum NovelLinkDetector {
 
 @MainActor
 final class NovelBrowserController: ObservableObject {
-    @Published private(set) var links = NovelLinkSet(previous: nil, next: nil, tableOfContents: nil)
+    @Published private(set) var links = NovelLinkSet()
     @Published private(set) var remainingSeconds: Int?
     @Published private(set) var isDetermined = false
     @Published private(set) var episodeURLs: [URL] = []
@@ -2106,33 +2374,93 @@ final class NovelBrowserController: ObservableObject {
     @Published private(set) var currentEpisodeUnknown = false
     @Published private(set) var currentURL: URL?
     @Published private(set) var isAutoRunning = false
-    /// True while the TOP (contents) is shown after coming from an
-    /// episode page; the TOP button then acts as a back button.
+    /// True while the contents page is shown after coming from an
+    /// episode page; the contents button then acts as a back button.
     @Published private(set) var canReturnFromTop = false
     @Published private(set) var isAtTop = false
+    /// Browsing the contents (目次を見ている状態): entered
+    /// at a registered contents page and kept while
+    /// moving inside the contents, including contents
+    /// pagination. While it lasts, the reading position,
+    /// total and prefetch basis are never updated from
+    /// the pages shown, and contents pagination is not
+    /// treated as the next episode. The bar's 前へ/次へ
+    /// switch the registered contents pages in order,
+    /// and 本文 returns to the reading position.
+    /// Choosing an episode from the contents ends it and
+    /// records the position as usual.
+    @Published private(set) var isBrowsingContents = false
+    /// Which registered contents page is shown (or was
+    /// shown last this session), in registration order.
+    @Published private(set) var contentsIndex = 0
 
-    /// Total is the number of saved episode pages, floored at
-    /// the remembered total while saved pages remain; never
-    /// the contents count. Clearing every saved page clears
-    /// the remembered total too, so the bar keeps no stale
-    /// total. The page being read counts once it is saved;
-    /// until then it is the next saved page. Displayed-number
-    /// jumps use this same total.
-    var totalEpisodes: Int? {
-        guard let item else { return nil }
-        let savedCount = NovelStore.shared.savedEpisodeURLs(for: item).count
-        var total = NovelStore.shared.totalEpisode(for: item) ?? 0
-        if savedCount > 0, let currentURL, links.isEpisodePage,
-           NovelStore.shared.savedEpisodeIndex(for: item, url: currentURL) == nil {
-            // The page being read is not saved yet. When
-            // the chain places it, the total reaches at
-            // least its position; otherwise it is the
-            // next saved page, as before.
-            let position = NovelStore.shared.episodePosition(
-                for: item, url: currentURL)
-            total = max(total, position ?? savedCount + 1)
+    var currentItem: LinkItem? { item }
+    var contentsURLs: [URL] {
+        item.map { NovelStore.shared.contentsURLs(for: $0) }
+            ?? []
+    }
+    var contentsURL: URL? { contentsURLs.first }
+    var canGoContents: Bool { !contentsURLs.isEmpty }
+    /// Whether the bar's 前へ/次へ can move: registered
+    /// contents pages while browsing the contents,
+    /// episode links otherwise.
+    var canGoPrevious: Bool {
+        isBrowsingContents
+            ? contentsIndex > 0
+            : links.previous != nil
+    }
+    var canGoNext: Bool {
+        isBrowsingContents
+            ? contentsIndex < contentsURLs.count - 1
+            : links.next != nil
+    }
+    /// Judgement material of the page being shown, for
+    /// the "前へ・次へ判定を確認" screen.
+    var linkInspection: NovelLinkInspection {
+        NovelLinkDetector.inspection(from: links)
+    }
+    /// Page shown, for registering it as the base page
+    /// or the contents page from the title popup.
+    var currentPageURL: URL? { currentURL }
+
+    /// The owner applied a base-page move (or edited the
+    /// registration): adopt the fresh registration.
+    func refreshItem(_ newItem: LinkItem) {
+        guard item?.id == newItem.id else { return }
+        item = newItem
+        let count = NovelStore.shared
+            .contentsURLs(for: newItem).count
+        contentsIndex = count == 0
+            ? 0 : min(contentsIndex, count - 1)
+        if let currentURL,
+           let index = NovelStore.shared.contentsIndex(
+               of: currentURL, for: newItem) {
+            contentsIndex = index
+            isBrowsingContents = true
         }
-        return total > 0 ? total : nil
+        if count == 0 { isBrowsingContents = false }
+        updateCurrentEpisode()
+    }
+
+    /// Total known from successful saves, per
+    /// registration (see NovelStore.episodeNumbers).
+    /// An unsaved page being read does not raise it.
+    var totalEpisodes: Int? {
+        item.flatMap { NovelStore.shared.totalEpisode(for: $0) }
+    }
+
+    /// "現在/総数" with the furthest connected saved
+    /// page in parentheses when it differs.
+    var episodeProgressText: String? {
+        guard let item else { return nil }
+        let numbers = NovelStore.shared.episodeNumbers(for: item)
+        if let current = currentEpisode,
+           let total = numbers.total {
+            var copy = numbers
+            copy.current = current
+            return copy.text
+        }
+        return numbers.text
     }
 
     private weak var page: WebPage?
@@ -2159,6 +2487,10 @@ final class NovelBrowserController: ObservableObject {
     /// While the current page is being re-saved before a
     /// move, ticks must not rescan it as a new page.
     private var isLeavingPage = false
+    /// Moving before the base page with 前へ: on arrival
+    /// the base page shifts to that page.
+    private var pendingBaseShift:
+        (target: URL, baseEpisode: Int)?
 
     func start(item: LinkItem, page: WebPage) {
         if self.item?.id == item.id, self.page === page, task != nil {
@@ -2167,7 +2499,7 @@ final class NovelBrowserController: ObservableObject {
         stop(save: true)
         self.item = item
         self.page = page
-        links = NovelLinkSet(previous: nil, next: nil, tableOfContents: nil)
+        links = NovelLinkSet()
         remainingSeconds = nil
         countdown = nil
         isDetermined = false
@@ -2181,6 +2513,9 @@ final class NovelBrowserController: ObservableObject {
         scrollToTopOnScan = false
         canReturnFromTop = false
         isAtTop = false
+        isBrowsingContents = false
+        contentsIndex = 0
+        pendingBaseShift = nil
         returnTarget = nil
         pendingRestoreY = nil
         wasLoading = false
@@ -2228,222 +2563,146 @@ final class NovelBrowserController: ObservableObject {
         NovelStore.shared.updateSettings { $0.autoSeconds = min(999, max(1, seconds)) }
     }
 
-    func goNext() { if navigate(to: links.next) { returnTarget = nil } }
-    func goPrevious() { if navigate(to: links.previous) { returnTarget = nil } }
+    func goNext() {
+        if isBrowsingContents {
+            goContentsPage(by: 1)
+            return
+        }
+        if navigate(to: links.next) { returnTarget = nil }
+    }
+    func goPrevious() {
+        if isBrowsingContents {
+            goContentsPage(by: -1)
+            return
+        }
+        // Leaving the base page backwards shifts the
+        // base page to the page before it (no extra
+        // confirmation). Jumping before the base page
+        // from the contents or by episode number does
+        // not shift it.
+        if let item, let currentURL,
+           let base = NovelStore.shared.baseURL(for: item),
+           NovelLinkDetector.isSamePage(currentURL, base),
+           let previous = links.previous {
+            pendingBaseShift = (
+                target: previous,
+                baseEpisode: NovelStore.shared
+                    .baseEpisode(for: item))
+        }
+        if navigate(to: links.previous) {
+            returnTarget = nil
+        } else {
+            pendingBaseShift = nil
+        }
+    }
 
-    /// TOP is the contents page. Coming from an episode page, remember
-    /// that page and its scroll position so the back button can return
-    /// to exactly where the user was reading.
+    /// Switches the registered contents pages in
+    /// registration order. Nothing here updates the
+    /// reading position, total or prefetch basis.
+    private func goContentsPage(by offset: Int) {
+        let urls = contentsURLs
+        let destination = contentsIndex + offset
+        guard urls.indices.contains(destination) else {
+            return
+        }
+        if navigate(to: urls[destination], force: true) {
+            contentsIndex = destination
+            isBrowsingContents = true
+        }
+    }
+
+    /// Contents pages (目次), registered separately and
+    /// viewed only. Disabled when none is registered.
+    /// Coming from an episode page, remember that page
+    /// and its scroll position so 本文 can return to
+    /// exactly where the user was reading.
     func goTop() {
-        guard let item, let topURL = item.url else { return }
-        if let currentURL, NovelLinkDetector.samePath(currentURL, topURL) {
+        let urls = contentsURLs
+        guard !urls.isEmpty else { return }
+        let index = min(max(contentsIndex, 0),
+                        urls.count - 1)
+        if isBrowsingContents,
+           let currentURL,
+           NovelLinkDetector.isSamePage(
+               currentURL, urls[index]) {
             return
         }
         let target: (url: URL, scrollY: Double)? =
             (links.isEpisodePage && currentURL != nil && page != nil)
             ? (currentURL!, Double(page!.webView.scrollView.contentOffset.y))
-            : nil
-        if navigate(to: topURL) {
+            : returnTarget
+        if navigate(to: urls[index], force: true) {
+            contentsIndex = index
+            isBrowsingContents = true
             returnTarget = target
         }
     }
 
+    /// Back to the body (本文): the page and scroll
+    /// position left for the contents, or the reading
+    /// position when the contents was opened directly.
     func goBackFromTop() {
-        guard let target = returnTarget else { return }
-        if navigate(to: target.url, force: true, restoreY: target.scrollY) {
+        let store = NovelStore.shared
+        let progress = item.flatMap {
+            store.progress(for: $0)
+        }
+        let targetURL = returnTarget?.url
+            ?? progress.flatMap { URL(string: $0.urlString) }
+            ?? item.flatMap { store.baseURL(for: $0) }
+        guard let targetURL else { return }
+        let restoreY = returnTarget?.scrollY
+            ?? progress?.scrollY
+        if navigate(to: targetURL, force: true,
+                    restoreY: restoreY) {
             returnTarget = nil
             canReturnFromTop = false
+            isBrowsingContents = false
+            isAtTop = false
         }
     }
 
-    /// Jump to an episode number. Uses the remembered episode list first;
-    /// for numeric URLs it rewrites the number; otherwise it reads the
-    /// contents page once (cache first) in the background. Episode bodies
-    /// are never prefetched. Returns an error message, or nil on success.
-    /// Original episode numbers: the remembered episode list, or
-    /// the largest episode reached. Saved-page order can differ
-    /// after read pages are deleted.
-    var originalTotalEpisodes: Int? {
-        let listCount = episodeURLs.count
-        let remembered = item.map {
-            NovelStore.shared.sharedMaxEpisode(for: $0)
-        } ?? 0
-        let total = max(listCount, remembered)
-        return total > 0 ? total : nil
-    }
-
-    var originalCurrentEpisode: Int? {
-        guard let currentURL, links.isEpisodePage, let item else { return nil }
-        if let index = episodeURLs.firstIndex(where: { NovelLinkDetector.samePath($0, currentURL) }) {
-            return index + 1
-        }
-        return NovelStore.shared.derivedEpisode(itemID: item.id, url: currentURL)
-            ?? NovelStore.shared.progress(for: item)?.currentEpisode
-    }
-
-    func goToEpisode(_ number: Int, originalNumber: Bool = false) async -> String? {
-        guard number >= 1 else { return "話数は1以上で指定してください。" }
-        if originalNumber {
-            return await goToOriginalEpisode(number)
-        }
-        guard let total = totalEpisodes else {
-            return "総ページ数が分からないため指定できません。"
-        }
-        guard number <= total else {
-            return "総ページ数（\(total)話）を超える話数は指定できません。"
-        }
-        // While the current position is "?", displayed
-        // numbers do not reliably name a page, so
-        // episode-number jumps stop until the chain
-        // connects (reading 前へ/次へ through the gap
-        // connects it).
-        if currentEpisodeUnknown {
-            return "現在の話数が分からないため、話数指定では移動できません。"
+    /// Jump to an episode number (actual episode
+    /// numbers; there is no separate displayed/original
+    /// numbering). The remembered episode list is used
+    /// only for this jump: it is not updated from the
+    /// contents page, the contents is never fetched to
+    /// build it, and it never decides the total.
+    /// Connected saved pages come first (works offline),
+    /// then the remembered list. Returns an error
+    /// message, or nil on success.
+    func goToEpisode(_ number: Int) async -> String? {
+        guard number >= 1 else {
+            return "話数は1以上で指定してください。"
         }
         if number == currentEpisode, links.isEpisodePage {
             return nil
         }
-        // Saved episode pages first, in chain order:
-        // jumping to one also works offline. When the
-        // chain order cannot be decided, saved pages are
-        // not guessed at by save order; the episode list
-        // / numeric URL below may still decide.
         if let item,
-           let saved = NovelStore.shared
-               .orderedSavedEpisodeURLs(for: item),
-           number <= saved.count {
-            if navigate(to: saved[number - 1], force: true) {
+           let connected = NovelStore.shared
+               .connectedSavedEpisodes(for: item),
+           let target = connected.first(where: {
+               $0.episode == number
+           }) {
+            if navigate(to: target.url, force: true) {
                 returnTarget = nil
                 canReturnFromTop = false
                 return nil
             }
             return "その話は保存されていないため、保存ページでは移動できません。"
-        }
-        // Known episode list next. This also covers jumping while the
-        // TOP is shown, where the list comes from the TOP page itself.
-        if !episodeURLs.isEmpty, number <= episodeURLs.count {
-            if navigate(to: episodeURLs[number - 1], force: true) {
-                returnTarget = nil
-                canReturnFromTop = false
-                return nil
-            }
-            return "その話は保存されていないため、保存ページでは移動できません。"
-        }
-        // Numeric episode URLs can be rewritten directly, including
-        // from the TOP by using the remembered reading position.
-        let template = (links.isEpisodePage ? currentURL : nil)
-            ?? item.flatMap { NovelStore.shared.progress(for: $0) }
-                .flatMap { URL(string: $0.urlString) }
-            ?? episodeURLs.first
-        if let template, let target = Self.numericEpisodeURL(template, number: number) {
-            if navigate(to: target, force: true) {
-                returnTarget = nil
-                canReturnFromTop = false
-                return nil
-            }
-            return "その話は保存されていないため、保存ページでは移動できません。"
-        }
-        if !episodeURLs.isEmpty {
-            return "話一覧では\(episodeURLs.count)話までしか確認できません。"
-        }
-        guard let contentsURL = item?.url else {
-            return "TOPが分からないため移動できません。"
-        }
-        var request = URLRequest(url: contentsURL)
-        request.cachePolicy = .returnCacheDataElseLoad
-        request.timeoutInterval = TimeInterval(TimeoutSettingsStore.parameters(for: .screen).nextEpisodeSeconds)
-        do {
-            let (data, _) = try await BrowserCookieSession.data(for: request)
-            let html = String(decoding: data, as: UTF8.self)
-            let episodes = NovelLinkDetector.episodeURLs(fromHTML: html, contentsURL: contentsURL)
-            guard !episodes.isEmpty else {
-                return "TOPから話一覧を取得できませんでした。"
-            }
-            episodeURLs = episodes
-            if let item { NovelStore.shared.saveEpisodeList(itemID: item.id, urls: episodes) }
-            updateCurrentEpisode()
-            guard number <= episodes.count else {
-                return "話一覧では\(episodes.count)話までしか確認できません。"
-            }
-            if navigate(to: episodes[number - 1], force: true) {
-                returnTarget = nil
-                canReturnFromTop = false
-                return nil
-            }
-            return "その話は保存されていないため、保存ページでは移動できません。"
-        } catch {
-            return "TOPを取得できませんでした。"
-        }
-    }
-
-    private func goToOriginalEpisode(_ number: Int) async -> String? {
-        if number == originalCurrentEpisode, links.isEpisodePage {
-            return nil
-        }
-        if let total = originalTotalEpisodes, number > total,
-           episodeURLs.count >= total {
-            return "元の話数では\(total)話までしか確認できません。"
         }
         if number <= episodeURLs.count {
-            if navigate(to: episodeURLs[number - 1], force: true) {
+            if navigate(
+                to: episodeURLs[number - 1], force: true) {
                 returnTarget = nil
                 canReturnFromTop = false
                 return nil
             }
             return "その話は保存されていないため、保存ページでは移動できません。"
         }
-        let template = (links.isEpisodePage ? currentURL : nil)
-            ?? item.flatMap { NovelStore.shared.progress(for: $0) }
-                .flatMap { URL(string: $0.urlString) }
-            ?? episodeURLs.first
-        if let template, let target = Self.numericEpisodeURL(template, number: number) {
-            if navigate(to: target, force: true) {
-                returnTarget = nil
-                canReturnFromTop = false
-                return nil
-            }
-            return "その話は保存されていないため、保存ページでは移動できません。"
+        if let total = totalEpisodes, number > total {
+            return "総数（\(total)話）を超える話数は指定できません。"
         }
-        guard let contentsURL = item?.url else {
-            return "TOPが分からないため移動できません。"
-        }
-        var request = URLRequest(url: contentsURL)
-        request.cachePolicy = .returnCacheDataElseLoad
-        request.timeoutInterval = TimeInterval(TimeoutSettingsStore.parameters(for: .screen).nextEpisodeSeconds)
-        do {
-            let (data, _) = try await BrowserCookieSession.data(for: request)
-            let html = String(decoding: data, as: UTF8.self)
-            let episodes = NovelLinkDetector.episodeURLs(fromHTML: html, contentsURL: contentsURL)
-            guard !episodes.isEmpty else {
-                return "TOPから話一覧を取得できませんでした。"
-            }
-            episodeURLs = episodes
-            if let item { NovelStore.shared.saveEpisodeList(itemID: item.id, urls: episodes) }
-            updateCurrentEpisode()
-            guard number <= episodes.count else {
-                return "元の話数では\(episodes.count)話までしか確認できません。"
-            }
-            if navigate(to: episodes[number - 1], force: true) {
-                returnTarget = nil
-                canReturnFromTop = false
-                return nil
-            }
-            return "その話は保存されていないため、保存ページでは移動できません。"
-        } catch {
-            return "TOPを取得できませんでした。"
-        }
-    }
-
-    static func numericEpisodeURL(_ url: URL, number: Int) -> URL? {
-        let parts = url.pathComponents.filter { $0 != "/" }
-        // /episodes/<id> IDs are not episode numbers; never rewrite them.
-        guard parts.count >= 2, let last = parts.last,
-              parts[parts.count - 2] != "episodes",
-              last.allSatisfy({ $0.isNumber }) else { return nil }
-        var target = url
-        target.deleteLastPathComponent()
-        target.appendPathComponent(String(number))
-        return target
+        return "その話への移動先が分からないため、話数指定では移動できません。"
     }
 
     @discardableResult
@@ -2466,7 +2725,7 @@ final class NovelBrowserController: ObservableObject {
         }
         lastAdvanceAt = Date()
         saveCurrentProgress(force: true)
-        links = NovelLinkSet(previous: nil, next: nil, tableOfContents: nil)
+        links = NovelLinkSet()
         isDetermined = false
         scannedURL = nil
         countdown = nil
@@ -2561,64 +2820,100 @@ final class NovelBrowserController: ObservableObject {
         let store = NovelStore.shared
         // Only inspect the page already being displayed; never crawl ahead.
         lastScanAttemptAt = Date()
+        let atContents = store.isContentsURL(url, for: item)
+        if atContents {
+            isBrowsingContents = true
+            if let index = store.contentsIndex(
+                of: url, for: item) {
+                contentsIndex = index
+            }
+        }
         if let result = try? await page.webView.evaluateJavaScript(NovelLinkDetector.extractScript),
            let json = result as? String {
-            links = NovelLinkDetector.classify(json: json, currentURL: url, store: store)
+            links = NovelLinkDetector.classify(
+                json: json, currentURL: url, item: item,
+                browsingContents: isBrowsingContents,
+                store: store)
             scanAttempts = 0
         } else if scanAttempts < 4 {
             scanAttempts += 1
             return
         } else {
-            links = NovelLinkSet(previous: nil, next: nil, tableOfContents: nil)
+            links = NovelLinkSet()
+            links.isContentsPage = atContents
             scanAttempts = 0
         }
         scannedURL = url
         currentURL = url
         isDetermined = true
-        // The registered URL is the TOP (contents). Showing it never
-        // overwrites the resume position, regardless of how many
-        // episode links were detected on it.
-        let atRegisteredTop = item.url.map { NovelLinkDetector.samePath(url, $0) } ?? false
-        if atRegisteredTop {
-            links.isContentsPage = true
-            links.isEpisodePage = false
+        if links.isEpisodePage {
+            // Choosing an episode (from the contents or
+            // anywhere) ends contents browsing and is a
+            // normal move. A page that is neither
+            // previous nor next does not become an
+            // episode page, so it never moves the
+            // reading position.
+            isBrowsingContents = false
         }
-        isAtTop = atRegisteredTop || links.isContentsPage
-        canReturnFromTop = isAtTop && returnTarget != nil
+        isAtTop = isBrowsingContents || links.isContentsPage
+        canReturnFromTop = isBrowsingContents
         if !isAtTop {
-            // Arriving at an episode page (including by tapping a link
-            // on the TOP) ends the TOP/back state.
             returnTarget = nil
             canReturnFromTop = false
         }
-        if links.episodeURLs.count >= 2, links.episodeURLs.count >= episodeURLs.count {
-            episodeURLs = links.episodeURLs
-            store.saveEpisodeList(itemID: item.id, urls: links.episodeURLs)
-        } else if isAtTop, !links.episodeURLs.isEmpty {
-            // Keep even a short list from the TOP so episode jumps
-            // work while the TOP is shown.
-            episodeURLs = links.episodeURLs
-        } else if episodeURLs.isEmpty {
+        if isBrowsingContents {
+            // Contents pagination is not the next
+            // episode: the bar's 前へ/次へ switch the
+            // registered contents pages instead, and
+            // nothing here updates position, total or
+            // basis.
+            links.previous = nil
+            links.next = nil
+        }
+        // The episode list is for episode-number jumps
+        // only and is not updated from pages shown
+        // (contents included).
+        if episodeURLs.isEmpty {
             episodeURLs = store.episodeList(for: item.id)
         }
-        // Learn the previous/next relations of this page
-        // (including "no next") before counting, so the
-        // displayed number follows the chain from this
-        // opening on. TOP pages are not chain pages.
+        // Learn the previous/next relations of this
+        // episode page before counting. Contents pages
+        // and non-episode pages record no relations.
         if links.isEpisodePage {
             store.recordEpisodeLinks(
                 itemID: item.id, current: url,
                 previous: links.previous, next: links.next)
         }
+        // Moving before the base page with 前へ shifts
+        // the base page to this page.
+        if let shift = pendingBaseShift,
+           NovelLinkDetector.isSamePage(url, shift.target) {
+            pendingBaseShift = nil
+            if shift.baseEpisode > 1,
+               store.requestBasePageChange(
+                   item: item, newBaseURL: url,
+                   newBaseEpisode: shift.baseEpisode - 1,
+                   reason: .movedBeforeBase) {
+                var moved = item
+                moved.urlString = url.absoluteString
+                moved.baseEpisode = shift.baseEpisode - 1
+                self.item = moved
+            }
+        } else if pendingBaseShift != nil,
+                  links.isEpisodePage {
+            pendingBaseShift = nil
+        }
         updateCurrentEpisode()
-        // Contents / work-top pages never overwrite the resume
-        // position; only episode pages do. An update
-        // check reloading the open page is not the user
-        // opening it, so it never records the position:
-        // updating must not move the reader's place.
+        // Only episode pages move the reading position.
+        // An update check reloading the open page is not
+        // the user opening it, so it never records the
+        // position either.
         let autoCheckReload = page.consumeAutoCheckReload()
         if links.isEpisodePage, !autoCheckReload {
-            store.recordEpisode(itemID: item.id, url: url, episode: currentEpisode, hasNext: links.next != nil, totalEpisode: totalEpisodes)
+            store.recordEpisode(
+                itemID: item.id, url: url,
+                episode: currentEpisode,
+                hasNext: links.next != nil ? true : nil)
         }
         await applyStyleIfNeeded(page: page, force: true)
         if let restoreY = pendingRestoreY {
@@ -2659,26 +2954,26 @@ final class NovelBrowserController: ObservableObject {
             currentEpisodeUnknown = false
             return
         }
-        // Current episode is this page's place in the
-        // previous/next chain among the saved episode
-        // pages. When the chain cannot place it (a
-        // disconnected segment, or no relation to the
-        // saved pages yet), the position is unknown:
-        // the bar shows "?/total" and episode-number
-        // jumps stop, instead of a possibly-wrong number
-        // from first-saved order. Reading through the
-        // gap with 前へ/次へ connects the chain and the
-        // number comes back.
+        // Actual episode number from the base page along
+        // the chain. When the chain cannot place this
+        // page, a number recorded for this same page
+        // earlier still stands; otherwise the position
+        // is unknown ("?/total") rather than guessed
+        // from the episode list or URL shape.
         if let position = NovelStore.shared.episodePosition(
             for: item, url: currentURL) {
             currentEpisode = position
             currentEpisodeUnknown = false
             return
         }
-        // No fallback to the episode list or URL
-        // numbers: when the chain cannot place this
-        // page, the position stays unknown ("?/total")
-        // rather than advancing on a guessed number.
+        if let progress = NovelStore.shared.progress(for: item),
+           let progressURL = URL(string: progress.urlString),
+           NovelLinkDetector.isSamePage(progressURL, currentURL),
+           let stored = progress.currentEpisode {
+            currentEpisode = stored
+            currentEpisodeUnknown = false
+            return
+        }
         currentEpisode = nil
         currentEpisodeUnknown = true
     }
@@ -2752,7 +3047,7 @@ final class NovelBrowserController: ObservableObject {
             url: url,
             scrollY: metrics.y,
             scrollRatio: metrics.ratio,
-            hasNext: isDetermined ? links.next != nil : nil,
+            hasNext: isDetermined && links.next != nil ? true : nil,
             episode: currentEpisode
         )
     }
@@ -2807,29 +3102,20 @@ struct NovelBarView: View {
     @State private var episodeSliderValue = 1.0
     @State private var jumpError: String?
     @State private var isJumping = false
-    @State private var jumpOriginalNumber = false
 
     private var autoOn: Bool { controller.isAutoRunning }
 
     var body: some View {
         HStack(spacing: 4) {
-            barButton(title: "前へ", systemImage: "chevron.left", enabled: controller.links.previous != nil) {
+            barButton(title: "前へ", systemImage: "chevron.left", enabled: controller.canGoPrevious) {
                 controller.goPrevious()
             }
-            if controller.canReturnFromTop {
-                Button {
+            if controller.isBrowsingContents {
+                barButton(title: "本文", systemImage: "book", enabled: true) {
                     controller.goBackFromTop()
-                } label: {
-                    Image(systemName: "arrow.uturn.backward")
-                        .font(.body.weight(.semibold))
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 3)
-                        .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
-                .accessibilityLabel("読んでいた位置に戻る")
             } else {
-                barButton(title: "TOP", systemImage: "list.bullet", enabled: true) {
+                barButton(title: "目次", systemImage: "list.bullet", enabled: controller.canGoContents) {
                     controller.goTop()
                 }
             }
@@ -2901,7 +3187,7 @@ struct NovelBarView: View {
             .accessibilityLabel(controller.currentEpisodeUnknown
                 ? "話数 \(episodeText2)。現在の話数が分からないため話数指定はできません"
                 : "話数 \(episodeText2)。タップで話数指定")
-            barButton(title: "次へ", systemImage: "chevron.right", enabled: controller.links.next != nil) {
+            barButton(title: "次へ", systemImage: "chevron.right", enabled: controller.canGoNext) {
                 controller.goNext()
             }
         }
@@ -2921,9 +3207,8 @@ struct NovelBarView: View {
     }
 
     private var episodeText2: String {
-        if controller.currentEpisodeUnknown,
-           let total = controller.totalEpisodes {
-            return "?/\(total)"
+        if let text = controller.episodeProgressText {
+            return text
         }
         switch (controller.currentEpisode, controller.totalEpisodes) {
         case let (current?, total?): return "\(current)/\(total)"
@@ -2976,27 +3261,13 @@ struct NovelBarView: View {
                         .multilineTextAlignment(.trailing)
                         .frame(width: 90)
                         .onChange(of: episodeText) { _, newValue in
-                            guard let total = jumpOriginalNumber ? controller.originalTotalEpisodes : controller.totalEpisodes,
+                            guard let total = controller.totalEpisodes,
                                   let number = Int(newValue.trimmingCharacters(in: .whitespaces)) else { return }
                             episodeSliderValue = Double(min(max(number, 1), max(total, 1)))
                         }
                     Text("話")
                 }
-                Picker("話数の数え方", selection: $jumpOriginalNumber) {
-                    Text("表示ページ数").tag(false)
-                    Text("元の話数").tag(true)
-                }
-                .pickerStyle(.segmented)
-                .onChange(of: jumpOriginalNumber) { _, original in
-                    let total = original ? controller.originalTotalEpisodes : controller.totalEpisodes
-                    let current = original ? controller.originalCurrentEpisode : controller.currentEpisode
-                    if let total {
-                        let selected = min(max(current ?? 1, 1), max(total, 1))
-                        episodeText = String(selected)
-                        episodeSliderValue = Double(selected)
-                    }
-                }
-                if let total = jumpOriginalNumber ? controller.originalTotalEpisodes : controller.totalEpisodes {
+                if let total = controller.totalEpisodes {
                     VStack(spacing: 2) {
                         Slider(
                             value: Binding(
@@ -3021,7 +3292,7 @@ struct NovelBarView: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
                     }
-                    Text(jumpOriginalNumber ? "元の話数で最大\(total)話" : "進んだ最大\(total)話").font(.caption).foregroundStyle(.secondary)
+                    Text("総数\(total)話").font(.caption).foregroundStyle(.secondary)
                 }
                 if let jumpError {
                     Text(jumpError).font(.caption).foregroundStyle(.red)
@@ -3041,7 +3312,7 @@ struct NovelBarView: View {
                         }
                         isJumping = true
                         Task {
-                            let error = await controller.goToEpisode(number, originalNumber: jumpOriginalNumber)
+                            let error = await controller.goToEpisode(number)
                             isJumping = false
                             if let error {
                                 jumpError = error
@@ -3230,6 +3501,9 @@ final class NovelPrefetchCoordinator: ObservableObject {
     private var plannedProgressTotal: [UUID: Int] = [:]
 
     func cancel(_ id: UUID) { cancelledIDs.insert(id) }
+    func isPrefetching(itemID: UUID) -> Bool {
+        runningIDs.contains(itemID)
+    }
     func cancelAll() { cancelledIDs.formUnion(runningIDs) }
     func beginManualOpen() { manualPauseCount += 1 }
     func endManualOpen() { manualPauseCount = max(0, manualPauseCount - 1) }
@@ -3381,64 +3655,68 @@ final class NovelPrefetchCoordinator: ObservableObject {
             progress[item.id] = nil
             reportEpisodeProgress(item.id)
         }
-        // Refill the current page first when it is not saved
-        // (for example after saved pages were cleared): without
-        // it the progress display has no current position and
-        // the following pages would be saved out of order. This
-        // does not consume the prefetch count, which is for the
-        // pages after the basis.
-        //
-        // The "saved pages" basis is the exception: its basis
-        // is the saved pages themselves, so refilling the
-        // reading position first would turn the position into
-        // the basis. After every saved page was cleared that
-        // made prefetching restart after the reading position
-        // (for example at episode 28) instead of from the
-        // first episode. With that basis the position page is
-        // only saved when prefetching reaches it in order.
-        if settings.prefetchBasis != "loaded",
+        // Prefetch entry is limited to the base page,
+        // the reading position, or the furthest saved
+        // page connected to the base page. The contents
+        // page is never an entry and the first episode
+        // is never identified from it.
+        let baseURL = store.baseURL(for: item)
+        let progressURL = store.progress(for: item)
+            .flatMap { URL(string: $0.urlString) }
+            .flatMap {
+                store.isContentsURL($0, for: item) ? nil : $0
+            }
+        var fetchCursorURL: URL?
+        var basisNeedsSaveCounting = false
+        if settings.prefetchBasis == "loaded" {
+            // Furthest connected saved page; with none
+            // saved, the base page itself is saved first
+            // (counting as one prefetched page, as the
+            // first episode did before).
+            fetchCursorURL = store.furthestSavedEpisodeURL(
+                for: item) ?? baseURL
+            basisNeedsSaveCounting =
+                store.furthestSavedEpisodeURL(for: item) == nil
+        } else {
+            fetchCursorURL = progressURL ?? baseURL
+        }
+        var done = 0
+        // Save the basis page itself first when it is not
+        // saved (reading position cleared of saved pages,
+        // or nothing saved yet on the "saved pages"
+        // basis): without it the following pages would be
+        // saved out of order. On the "current page" basis
+        // this refill does not consume the prefetch count.
+        if let basis = fetchCursorURL,
            Date() < deadline,
            !cancelledIDs.contains(item.id),
-           let progressURL = store.progress(for: item)
-            .flatMap({ URL(string: $0.urlString) }),
-           item.url.map({ !NovelLinkDetector.samePath(progressURL, $0) }) == true,
            !PageArchiveStore.hasSavedPage(
                itemID: item.id, registeredURL: item.url,
-               pageURL: progressURL) {
+               pageURL: basis) {
             guard let refilled = await fetchAndSave(
-                progressURL, item: item, host: host,
+                basis, item: item, host: host,
                 settings: settings, mode: mode)
             else { return }
             store.recordEpisodeLinks(
                 itemID: item.id, current: refilled.finalURL,
                 previous: NovelLinkDetector.previousURL(
                     fromHTML: refilled.html,
-                    currentURL: refilled.finalURL, store: store),
+                    currentURL: refilled.finalURL,
+                    item: item, store: store),
                 next: NovelLinkDetector.nextURL(
                     fromHTML: refilled.html,
-                    currentURL: refilled.finalURL, store: store))
+                    currentURL: refilled.finalURL,
+                    item: item, store: store))
+            fetchCursorURL = refilled.finalURL
             store.noteRememberedTotal(for: item)
             store.noteSavedPagesChanged()
-        }
-        // Fetching cursor: a copy of the basis URL,
-        // advanced along next links. It is never the
-        // reading position itself.
-        var fetchCursorURL: URL?
-        if settings.prefetchBasis == "loaded" {
-            // The basis is the furthest page actually
-            // saved right now, never the remembered
-            // maximum and never the reading position:
-            // after every saved page was cleared, nothing
-            // is saved, so it starts at TOP and the first
-            // episode is fetched first, however far the
-            // reading position had advanced. When pages
-            // are saved, it continues after the furthest
-            // saved episode.
-            fetchCursorURL = store.furthestSavedEpisodeURL(for: item)
-                ?? item.url
-        } else {
-            fetchCursorURL = store.progress(for: item).flatMap { URL(string: $0.urlString) }
-                ?? item.url
+            if basisNeedsSaveCounting,
+               refilled.statusCode != 304 {
+                done += 1
+                progress[item.id] = NovelPrefetchProgress(
+                    done: done, total: settings.prefetchCount)
+                reportEpisodeProgress(item.id)
+            }
         }
         var done = 0
         // Pages this run has already stood on: a next
@@ -3487,10 +3765,12 @@ final class NovelPrefetchCoordinator: ObservableObject {
                 itemID: item.id, current: loaded.finalURL,
                 previous: NovelLinkDetector.previousURL(
                     fromHTML: loaded.html,
-                    currentURL: loaded.finalURL, store: store),
+                    currentURL: loaded.finalURL,
+                    item: item, store: store),
                 next: NovelLinkDetector.nextURL(
                     fromHTML: loaded.html,
-                    currentURL: loaded.finalURL, store: store))
+                    currentURL: loaded.finalURL,
+                    item: item, store: store))
             fetchCursorURL = loaded.finalURL
             store.noteRememberedTotal(for: item)
             store.noteSavedPagesChanged()
@@ -3507,36 +3787,26 @@ final class NovelPrefetchCoordinator: ObservableObject {
     /// base page's own next link only: first the saved
     /// copy's next link, then one load of the base page
     /// itself (a copy, never the page being read) to
-    /// read its next link. The episode list and URL
-    /// numbers never decide the next page. The one
-    /// exception is starting from the TOP, which has no
-    /// next link: the first episode of its contents
-    /// (目次) is the entry, and every page after that is
-    /// reached by next links only. The first episode
-    /// href in the document is not the entry: work tops
-    /// put 続きから読む / 最新話 links before the
-    /// contents, so that started mid-work (Kakuyomu).
+    /// read its next link. The contents page, episode
+    /// list and URL shape never decide the next page,
+    /// and not finding a next link is not recorded as
+    /// "no next": it is judged again on the next run.
     ///
-    /// When a saved copy exists but its entry / next
-    /// link cannot be read from it, the base page is
-    /// loaded again with the unchanged check bypassed:
-    /// a 304 would hand back the same unreadable saved
-    /// HTML and prefetching would fetch nothing, every
-    /// time (the TOP-registered work fetched 0 pages).
+    /// When a saved copy exists but its next link cannot
+    /// be read from it, the base page is loaded again
+    /// with the unchanged check bypassed: a 304 would
+    /// hand back the same unreadable saved HTML and
+    /// prefetching would fetch nothing, every time.
     private func candidateNext(after base: URL, item: LinkItem, host: String,
                                settings: NovelDomainSettings,
                                mode: UpdateMode) async -> URL? {
         let store = NovelStore.shared
-        let isTop = item.url.map {
-            NovelLinkDetector.samePath(base, $0)
-        } == true
+        if store.isContentsURL(base, for: item) {
+            return nil
+        }
         var savedCopyUnreadable = false
         if let html = PageArchiveStore.savedHTML(itemID: item.id, registeredURL: item.url, pageURL: base) {
-            if isTop {
-                if let first = NovelLinkDetector.firstEpisodeURL(fromHTML: html, contentsURL: base) {
-                    return first
-                }
-            } else if let next = NovelLinkDetector.nextURL(fromHTML: html, currentURL: base, store: store) {
+            if let next = NovelLinkDetector.nextURL(fromHTML: html, currentURL: base, item: item, store: store) {
                 store.recordEpisodeRelation(
                     itemID: item.id, from: base, to: next)
                 return next
@@ -3548,15 +3818,7 @@ final class NovelPrefetchCoordinator: ObservableObject {
             mode: mode, save: false,
             bypassUnchangedCheck: savedCopyUnreadable)
         else { return nil }
-        let html = loaded.html
-        if isTop {
-            let episodes = NovelLinkDetector.contentsEpisodeURLs(fromHTML: html, contentsURL: base)
-            if episodes.count >= 2 {
-                store.saveEpisodeList(itemID: item.id, urls: episodes)
-            }
-            return episodes.first
-        }
-        guard let next = NovelLinkDetector.nextURL(fromHTML: html, currentURL: base, store: store)
+        guard let next = NovelLinkDetector.nextURL(fromHTML: loaded.html, currentURL: base, item: item, store: store)
         else { return nil }
         store.recordEpisodeRelation(
             itemID: item.id, from: base, to: next)
@@ -3748,6 +4010,7 @@ struct NovelSettingsSection: View {
     @Binding var editingDomain: String?
     @ObservedObject private var store = NovelStore.shared
     @State private var newDomain = ""
+    @State private var domainToDelete: String?
 
     var body: some View {
         DisclosureGroup("小説", isExpanded: $isExpanded) {
@@ -3784,7 +4047,7 @@ struct NovelSettingsSection: View {
                 }
                 .tint(.primary)
             }
-            Text("登録ドメインのサイトを開くと、前へ・TOP・次へのバーと続き位置が使えます。自動送りはバーのボタンを押したときだけ始まり、秒数はバーで変えます。次ページの判定はサイトによって当たらないことがあります。小説モードの文字サイズと背景色を変えると、ページの配置が崩れることがあります。")
+            Text("登録ドメインのサイトを開くと、前へ・目次・次へのバーと続き位置が使えます。自動送りはバーのボタンを押したときだけ始まり、秒数はバーで変えます。次ページの判定はサイトによって当たらないことがあります。小説モードの文字サイズと背景色を変えると、ページの配置が崩れることがあります。")
                 .font(.caption)
                 .foregroundStyle(.secondary)
 
@@ -3808,7 +4071,7 @@ struct NovelSettingsSection: View {
                         .buttonStyle(.plain)
                         .accessibilityLabel("\(domain)の小説ドメイン設定")
                         Button(role: .destructive) {
-                            store.updateSettings { $0.domains.removeAll { $0 == domain } }
+                            domainToDelete = domain
                         } label: {
                             Image(systemName: "trash")
                         }
@@ -3838,6 +4101,32 @@ struct NovelSettingsSection: View {
                 }
             }
         }
+        .confirmationDialog(
+            "小説ドメインを削除しますか？",
+            isPresented: Binding(
+                get: { domainToDelete != nil },
+                set: { if !$0 { domainToDelete = nil } }),
+            titleVisibility: .visible
+        ) {
+            if let domainToDelete {
+                Button(
+                    "\(domainToDelete)を削除",
+                    role: .destructive
+                ) {
+                    store.updateSettings {
+                        $0.domains.removeAll {
+                            $0 == domainToDelete
+                        }
+                    }
+                    self.domainToDelete = nil
+                }
+            }
+            Button("キャンセル", role: .cancel) {
+                domainToDelete = nil
+            }
+        } message: {
+            Text("このドメインの小説ドメイン別設定（同時アクセス・待ち時間・先取り・自動更新間隔・前へ文言・次へ文言・小説ページ正規表現）も消えます。登録サイト・保存ページ・続き位置は消えません。再登録すると初期値から始まり、前へ文言・次へ文言・正規表現は空欄になります。")
+        }
     }
 
     private func binding<Value>(_ keyPath: WritableKeyPath<NovelSettings, Value>) -> Binding<Value> {
@@ -3864,6 +4153,11 @@ struct NovelDomainSettingsView: View {
     /// Empty means no confirmation button is shown.
     var registeredSites: [LinkItem] = []
     @State private var confirmationSite: LinkItem?
+    @State private var previousWordingText = ""
+    @State private var nextWordingText = ""
+    @State private var regexText = ""
+    @State private var wordingLoaded = false
+    @State private var confirmingInitialWording = false
 
     private var settings: NovelDomainSettings {
         store.domainSettings(forHost: domain)
@@ -3950,6 +4244,90 @@ struct NovelDomainSettingsView: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
+                Section {
+                    Text("次へ文言（1行に1つ）")
+                        .font(.subheadline.weight(.semibold))
+                    TextEditor(text: $nextWordingText)
+                        .frame(minHeight: 90)
+                        .font(.subheadline)
+                        .autocorrectionDisabled()
+                    Text("前へ文言（1行に1つ）")
+                        .font(.subheadline.weight(.semibold))
+                    TextEditor(text: $previousWordingText)
+                        .frame(minHeight: 90)
+                        .font(.subheadline)
+                        .autocorrectionDisabled()
+                    if settings.previousWording
+                        .allSatisfy({
+                            NovelLinkDetector
+                                .trimmedWording($0).isEmpty
+                        }),
+                       settings.nextWording.allSatisfy({
+                           NovelLinkDetector
+                               .trimmedWording($0).isEmpty
+                       }),
+                       previousWordingText.trimmingCharacters(
+                           in: .whitespacesAndNewlines).isEmpty,
+                       nextWordingText.trimmingCharacters(
+                           in: .whitespacesAndNewlines).isEmpty {
+                        Button("初期文言を登録") {
+                            confirmingInitialWording = true
+                        }
+                    }
+                } header: {
+                    Text("前へ・次へ文言")
+                } footer: {
+                    Text("リンクの文言が前後の空白を除いて完全一致したときだけ、前へ・次へとして判定します。登録されていない文言では判定しません（rel=\"prev\"／\"next\"は文言なしでも判定します）。サブドメインにもこの設定が引き継がれます。")
+                }
+                Section {
+                    TextEditor(text: $regexText)
+                        .frame(minHeight: 70)
+                        .font(.subheadline.monospaced())
+                        .autocorrectionDisabled()
+                        .textInputAutocapitalization(.never)
+                    ForEach(
+                        invalidRegexPatterns, id: \.self
+                    ) { pattern in
+                        Text("正規表現「\(pattern)」は使えないため、この1件だけ無効です。他の正規表現はそのまま使われます。")
+                            .font(.caption)
+                            .foregroundStyle(.red)
+                    }
+                } header: {
+                    Text("小説ページ正規表現（1行に1つ）")
+                } footer: {
+                    Text("前へ・次へ文言に一致しても、リンク先のパス＋クエリが登録した正規表現のどれにも当たらない候補は飛ばして次を探します。未登録なら絞り込みません。")
+                }
+            }
+            .onAppear {
+                guard !wordingLoaded else { return }
+                wordingLoaded = true
+                previousWordingText = settings.previousWording
+                    .joined(separator: "\n")
+                nextWordingText = settings.nextWording
+                    .joined(separator: "\n")
+                regexText = settings.episodeRegexPatterns
+                    .joined(separator: "\n")
+            }
+            .onDisappear { saveWording() }
+            .confirmationDialog(
+                "初期文言を登録しますか？",
+                isPresented: $confirmingInitialWording,
+                titleVisibility: .visible
+            ) {
+                Button("初期文言を登録") {
+                    store.registerInitialWording(
+                        forDomain: domain)
+                    let registered = store.domainSettings(
+                        forHost: domain)
+                    previousWordingText = registered
+                        .previousWording
+                        .joined(separator: "\n")
+                    nextWordingText = registered.nextWording
+                        .joined(separator: "\n")
+                }
+                Button("キャンセル", role: .cancel) {}
+            } message: {
+                Text("前へ文言と次へ文言に、初期文言の一覧を登録します。登録したあとは自由に編集できます。")
             }
             .navigationTitle(domain)
             .navigationBarTitleDisplayMode(.inline)
@@ -3964,6 +4342,46 @@ struct NovelDomainSettingsView: View {
         }
     }
 
+    private var invalidRegexPatterns: [String] {
+        regexText.split(separator: "\n").map(String.init)
+            .filter {
+                !NovelLinkDetector.trimmedWording($0).isEmpty
+                    && (try? NSRegularExpression(
+                        pattern: NovelLinkDetector
+                            .trimmedWording($0))) == nil
+            }
+            .map { NovelLinkDetector.trimmedWording($0) }
+            .reduce(into: [String]()) { result, pattern in
+                if !result.contains(pattern) {
+                    result.append(pattern)
+                }
+            }
+    }
+
+    private func saveWording() {
+        guard wordingLoaded else { return }
+        func lines(_ text: String) -> [String] {
+            text.split(separator: "\n").map {
+                NovelLinkDetector.trimmedWording(String($0))
+            }.filter { !$0.isEmpty }
+        }
+        let previous = lines(previousWordingText)
+        let next = lines(nextWordingText)
+        let patterns = lines(regexText)
+        guard previous != settings.previousWording
+                || next != settings.nextWording
+                || patterns != settings.episodeRegexPatterns
+        else { return }
+        store.updateSettings { all in
+            var updated = all.domainSettings[domain]
+                ?? NovelDomainSettings()
+            updated.previousWording = previous
+            updated.nextWording = next
+            updated.episodeRegexPatterns = patterns
+            all.domainSettings[domain] = updated
+        }
+    }
+
     private func binding<Value>(_ keyPath: WritableKeyPath<NovelDomainSettings, Value>) -> Binding<Value> {
         Binding(
             get: { settings[keyPath: keyPath] },
@@ -3975,6 +4393,138 @@ struct NovelDomainSettingsView: View {
                 }
             }
         )
+    }
+}
+
+/// "前へ・次へ判定を確認": the chosen previous/next
+/// links of the page being shown, with reasons, and
+/// the link texts that were not candidates. Choosing a
+/// text asks for confirmation, then registers it as a
+/// previous or next wording for the domain.
+struct NovelLinkJudgementView: View {
+    let item: LinkItem
+    @ObservedObject var controller: NovelBrowserController
+    @ObservedObject private var store = NovelStore.shared
+    @State private var wordingToAdd: NovelInspectedLink?
+    @State private var addedMessage: String?
+
+    private var inspection: NovelLinkInspection {
+        controller.linkInspection
+    }
+
+    var body: some View {
+        List {
+            Section("選ばれたリンク") {
+                judgementRow(
+                    title: "前へ",
+                    text: inspection.previousText,
+                    url: inspection.previousURL,
+                    reason: inspection.previousReason)
+                judgementRow(
+                    title: "次へ",
+                    text: inspection.nextText,
+                    url: inspection.nextURL,
+                    reason: inspection.nextReason)
+            }
+            Section {
+                ForEach(inspection.nonCandidateLinks) { link in
+                    Button {
+                        wordingToAdd = link
+                    } label: {
+                        VStack(
+                            alignment: .leading, spacing: 2
+                        ) {
+                            Text(link.text.isEmpty
+                                 ? link.label : link.text)
+                                .foregroundStyle(.primary)
+                            Text(link.decision)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            Text(link.url.absoluteString)
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                        }
+                    }
+                }
+            } header: {
+                Text("候補に当たらなかったリンク")
+            } footer: {
+                Text("文言をタップすると、前へ文言または次へ文言としてドメイン設定へ追加できます。")
+            }
+            if let addedMessage {
+                Section {
+                    Text(addedMessage)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+        }
+        .navigationTitle("前へ・次へ判定を確認")
+        .navigationBarTitleDisplayMode(.inline)
+        .confirmationDialog(
+            "文言を追加しますか？",
+            isPresented: Binding(
+                get: { wordingToAdd != nil },
+                set: { if !$0 { wordingToAdd = nil } }),
+            titleVisibility: .visible
+        ) {
+            if let link = wordingToAdd {
+                let wording = link.text.isEmpty
+                    ? link.label : link.text
+                Button("「\(wording)」を次へ文言に追加") {
+                    add(wording, isNext: true)
+                }
+                Button("「\(wording)」を前へ文言に追加") {
+                    add(wording, isNext: false)
+                }
+            }
+            Button("キャンセル", role: .cancel) {
+                wordingToAdd = nil
+            }
+        } message: {
+            if let link = wordingToAdd {
+                Text("「\(link.text.isEmpty ? link.label : link.text)」を、このドメインの文言として登録します。次にページを開いたときから判定に使われます。")
+            }
+        }
+    }
+
+    private func add(_ wording: String, isNext: Bool) {
+        let host = controller.currentPageURL?.host
+            ?? item.url?.host
+        if store.addWording(
+            wording, isNext: isNext, forHost: host) {
+            addedMessage = "「\(wording)」を\(isNext ? "次へ" : "前へ")文言に追加しました。"
+        } else {
+            addedMessage = "追加できませんでした。小説ドメインに登録されているサイトで開いてください。"
+        }
+        wordingToAdd = nil
+    }
+
+    @ViewBuilder
+    private func judgementRow(
+        title: String, text: String?, url: URL?,
+        reason: String?
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(title)
+                .font(.subheadline.weight(.semibold))
+            if let url {
+                Text(text ?? "")
+                Text(reason ?? "")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Text(url.absoluteString)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+            } else {
+                Text("見つかりませんでした")
+                    .foregroundStyle(.secondary)
+            }
+        }
     }
 }
 

@@ -27,6 +27,49 @@ struct ShareSiteCatalog: Codable, Equatable {
     var lockEnabled: Bool? = nil
 }
 
+/// The one URL identity used everywhere a page or a
+/// registration is matched: saved pages, same-URL
+/// registrations, the share-sheet duplicate check and
+/// backup/restore matching. It lives in the shared code so
+/// the share extension judges exactly like the app. Only
+/// the safe equivalences are folded: scheme and host case,
+/// a default port, and the fragment (a fragment difference
+/// is the same page). The query is never touched, so a
+/// query difference is a different page, and a trailing
+/// slash stays different too.
+enum SharedURLNormalization {
+    static func key(for url: URL) -> String {
+        guard var components = URLComponents(
+            url: url, resolvingAgainstBaseURL: false)
+        else { return url.absoluteString }
+        components.fragment = nil
+        if let scheme = components.scheme {
+            components.scheme = scheme.lowercased()
+        }
+        if let host = components.host {
+            components.host = host.lowercased()
+        }
+        if let port = components.port,
+           (components.scheme == "https" && port == 443)
+            || (components.scheme == "http" && port == 80) {
+            components.port = nil
+        }
+        return components.string ?? url.absoluteString
+    }
+
+    /// String form of `key(for:)`: surrounding whitespace
+    /// is trimmed first; text that is not a URL keeps its
+    /// trimmed form so it only ever matches itself.
+    static func key(forString value: String) -> String {
+        let trimmed = value.trimmingCharacters(
+            in: .whitespacesAndNewlines)
+        guard let url = URL(string: trimmed) else {
+            return trimmed
+        }
+        return key(for: url)
+    }
+}
+
 enum ShareSiteStore {
     private static let inboxKey = "shareSite.inbox.v1"
     private static let catalogKey = "shareSite.catalog.v1"
@@ -38,15 +81,14 @@ enum ShareSiteStore {
 
     static var isAvailable: Bool { defaults != nil }
 
-    /// Minimal duplicate comparison: surrounding whitespace and a
-    /// trailing slash do not make a different site. Nothing else is
-    /// normalized, matching the app's own add/import handling.
+    /// Duplicate comparison for the share sheet: the same
+    /// normalisation the app uses for a registration's
+    /// base page URL and contents URL
+    /// (`SharedURLNormalization`), so the extension and
+    /// the app never disagree about whether a shared URL
+    /// is already registered.
     static func normalizedURLString(_ value: String) -> String {
-        var result = value.trimmingCharacters(in: .whitespacesAndNewlines)
-        while result.hasSuffix("/") && !result.hasSuffix("://") {
-            result.removeLast()
-        }
-        return result
+        SharedURLNormalization.key(forString: value)
     }
 
     static func isSupportedScheme(_ url: URL) -> Bool {

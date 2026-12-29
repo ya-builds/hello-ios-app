@@ -4439,6 +4439,7 @@ extension CoreDatabase {
             PageArchiveStore.removeFilesOnly(itemID: id)
         }
         NovelStore.forgetDeletedSites(Set(expiredIDs))
+        SavedPagePendingStore.removeForSites(Set(expiredIDs))
         return expiredIDs
     }
 

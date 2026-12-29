@@ -82,6 +82,12 @@ struct TaskImportItem: Identifiable {
     var title: String
     var detail: String
     var tag: String
+    /// Set by the preview when this entry duplicates an
+    /// existing task/template or an earlier entry in the
+    /// same file. Duplicates start turned off so the same
+    /// file is not registered twice by accident; turning
+    /// one back on adds it anyway.
+    var duplicateReason: String? = nil
 }
 
 struct TaskImportPreviewData: Identifiable {
@@ -448,7 +454,19 @@ struct TaskImportPreviewView: View {
     @Environment(\.dismiss) private var dismiss
     let preview: TaskImportPreviewData
     let onAdd: ([TaskImportItem]) -> Void
+    /// Preview items with duplicates marked against the
+    /// current tasks/templates and within the file.
+    private let items: [TaskImportItem]
+    /// Import tags that already exist as a normal (site)
+    /// tag. Adding tasks under that name would turn the
+    /// tag into a task tag and strip it from sites, so
+    /// the user is asked for a different name instead;
+    /// nothing is converted behind their back.
+    private let collidingTags: [String]
+    private let existingCategories: [String]
+    private let existingTagKinds: [String: TagKind]
     @State private var selectedIDs: Set<UUID>
+    @State private var renamedTags: [String: String] = [:]
     @State private var showingBackupConfirm = false
     @State private var expandedGroups: Set<String> = [
         "繰り返しの定義", "タスク定義", "テンプレート"]
@@ -457,12 +475,180 @@ struct TaskImportPreviewView: View {
          onAdd: @escaping ([TaskImportItem]) -> Void) {
         self.preview = preview
         self.onAdd = onAdd
-        _selectedIDs = State(
-            initialValue: Set(preview.items.map(\.id)))
+        let taskData = CoreDatabase.loadTaskData()
+        let linkData = CoreDatabase.loadLinkData()
+        // Tags sites actually carry count too, even if
+        // the category list somehow lacks them.
+        existingCategories = Array(Set(
+            linkData.categories
+                + (linkData.items
+                    + linkData.deletionPendingItems)
+                    .flatMap(\.tagNames)))
+        existingTagKinds = taskData.tagKinds
+        let annotated = Self.annotatingDuplicates(
+            preview.items,
+            existingDefinitions: taskData.definitions,
+            existingTemplates: taskData.templates)
+        items = annotated
+        _selectedIDs = State(initialValue: Set(
+            annotated.filter { $0.duplicateReason == nil }
+                .map(\.id)))
+        let importTags = Set(preview.items.map(\.tag))
+            .subtracting([""])
+        collidingTags = importTags.filter { tag in
+            existingCategories.contains(tag)
+                && taskData.tagKinds[tag] != .task
+        }.sorted()
     }
 
+    private var duplicateCount: Int {
+        items.filter { $0.duplicateReason != nil }.count
+    }
+
+    /// Selected items with any tag rename applied, ready
+    /// to hand to the add step.
     private var selectedItems: [TaskImportItem] {
-        preview.items.filter { selectedIDs.contains($0.id) }
+        items.filter { selectedIDs.contains($0.id) }
+            .map { item in
+                guard let renamed = renamedTags[item.tag]?
+                    .trimmingCharacters(
+                        in: .whitespacesAndNewlines),
+                      !renamed.isEmpty, renamed != item.tag
+                else { return item }
+                var copy = item
+                copy.tag = renamed
+                copy.definition?.tag = renamed
+                copy.template?.tag = renamed
+                return copy
+            }
+    }
+
+    /// Colliding tags still used by a selected item whose
+    /// new name is missing or unusable. Adding waits
+    /// until each is renamed (or its items are turned
+    /// off).
+    private var unresolvedCollidingTags: [String] {
+        let selectedTags = Set(
+            items.filter { selectedIDs.contains($0.id) }
+                .map(\.tag))
+        return collidingTags.filter { tag in
+            selectedTags.contains(tag)
+                && !isUsableRename(for: tag)
+        }
+    }
+
+    private func isUsableRename(for tag: String) -> Bool {
+        let renamed = (renamedTags[tag] ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !renamed.isEmpty, renamed != tag else {
+            return false
+        }
+        // An existing normal tag would collide the same
+        // way; an existing task tag is a deliberate merge.
+        if existingCategories.contains(renamed),
+           existingTagKinds[renamed] != .task {
+            return false
+        }
+        let otherRenames = collidingTags
+            .filter { $0 != tag }
+            .compactMap {
+                renamedTags[$0]?.trimmingCharacters(
+                    in: .whitespacesAndNewlines)
+            }
+        if otherRenames.contains(renamed) { return false }
+        let otherImportTags = Set(items.map(\.tag))
+            .subtracting([tag])
+        return !otherImportTags.contains(renamed)
+    }
+
+    // MARK: Duplicate judgement
+
+    /// Marks entries that duplicate an existing
+    /// definition/template or an earlier entry in the
+    /// same file. Identity is the entry's own content
+    /// (name, tag, repeat shape, day and time), not its
+    /// fresh ID, so importing the same file again marks
+    /// every entry.
+    private static func annotatingDuplicates(
+        _ items: [TaskImportItem],
+        existingDefinitions: [TaskDefinition],
+        existingTemplates: [TaskTemplate]
+    ) -> [TaskImportItem] {
+        let existingDefinitionKeys = Set(
+            existingDefinitions
+                .filter { $0.deletedAt == nil }
+                .map(definitionKey))
+        let existingTemplateKeys = Set(
+            existingTemplates.map(templateKey))
+        var seenDefinitionKeys: Set<String> = []
+        var seenTemplateKeys: Set<String> = []
+        return items.map { item in
+            var copy = item
+            if let definition = item.definition {
+                let key = definitionKey(definition)
+                if existingDefinitionKeys.contains(key) {
+                    copy.duplicateReason = "既にあるタスクと重複"
+                } else if seenDefinitionKeys.contains(key) {
+                    copy.duplicateReason = "ファイル内で重複"
+                }
+                seenDefinitionKeys.insert(key)
+            } else if let template = item.template {
+                let key = templateKey(template)
+                if existingTemplateKeys.contains(key) {
+                    copy.duplicateReason =
+                        "既にあるテンプレートと重複"
+                } else if seenTemplateKeys.contains(key) {
+                    copy.duplicateReason = "ファイル内で重複"
+                }
+                seenTemplateKeys.insert(key)
+            }
+            return copy
+        }
+    }
+
+    private static func definitionKey(
+        _ definition: TaskDefinition
+    ) -> String {
+        let calendar = Calendar.current
+        let hasDate = definition.hasScheduledDate ?? true
+        // A blank-date one-off has no day to match on; its
+        // stored start day is only the day it was made.
+        let day = hasDate || definition.repeatKind != .once
+            ? calendar.startOfDay(for: definition.startDay)
+                .timeIntervalSince1970
+            : 0
+        return [
+            definition.text, definition.tag,
+            definition.repeatKind.rawValue,
+            String(hasDate), String(day),
+            String(definition.endDay.map {
+                calendar.startOfDay(for: $0)
+                    .timeIntervalSince1970
+            } ?? 0),
+            String(definition.hour), String(definition.minute),
+            String(definition.hasStartTime ?? true),
+            definition.weekdays.map(String.init)
+                .joined(separator: ","),
+            String(definition.monthDay),
+            String(definition.intervalValue),
+            String(definition.yearMonth ?? 0),
+        ].joined(separator: "|")
+    }
+
+    private static func templateKey(
+        _ template: TaskTemplate
+    ) -> String {
+        [
+            template.name, template.tag, template.text,
+            template.repeatKind.rawValue,
+            String(template.hour), String(template.minute),
+            String(template.hasStartTime ?? true),
+            template.weekdays.map(String.init)
+                .joined(separator: ","),
+            String(template.monthDay),
+            String(template.intervalValue),
+            String(template.yearMonth ?? 0),
+        ].joined(separator: "|")
     }
 
     private struct ImportGroup: Identifiable {
@@ -472,13 +658,13 @@ struct TaskImportPreviewView: View {
     }
 
     private var importGroups: [ImportGroup] {
-        let repeating = preview.items.filter {
+        let repeating = items.filter {
             $0.definition.map { $0.repeatKind != .once } ?? false
         }
-        let oneOff = preview.items.filter {
+        let oneOff = items.filter {
             $0.definition.map { $0.repeatKind == .once } ?? false
         }
-        let templates = preview.items.filter { $0.template != nil }
+        let templates = items.filter { $0.template != nil }
         return [
             ImportGroup(title: "繰り返しの定義", items: repeating),
             ImportGroup(title: "タスク定義", items: oneOff),
@@ -493,6 +679,35 @@ struct TaskImportPreviewView: View {
                     Text("選んだものだけを追加します。今あるタスク・繰り返し・テンプレートは消えたり置き換わったりしません。")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
+                    if duplicateCount > 0 {
+                        Text("重複が\(duplicateCount)件あります。重複分は最初から外しています。二重に登録したいものだけオンにしてください。")
+                            .font(.footnote)
+                            .foregroundStyle(.orange)
+                    }
+                }
+                if !collidingTags.isEmpty {
+                    Section("タグの名前") {
+                        ForEach(collidingTags, id: \.self) { tag in
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text("「\(tag)」はサイトのタグとして既にあります。タスク用に別の名前を付けてください。今のタグはそのまま残ります。")
+                                    .font(.footnote)
+                                    .foregroundStyle(.secondary)
+                                TextField(
+                                    "新しいタグ名",
+                                    text: Binding(
+                                        get: { renamedTags[tag] ?? "" },
+                                        set: { renamedTags[tag] = $0 }))
+                                    .textInputAutocapitalization(.never)
+                                    .autocorrectionDisabled()
+                                if !(renamedTags[tag] ?? "").isEmpty,
+                                   !isUsableRename(for: tag) {
+                                    Text("その名前は使えません。既にあるサイトのタグや、取り込む他のタグと重ならない名前にしてください。")
+                                        .font(.footnote)
+                                        .foregroundStyle(.orange)
+                                }
+                            }
+                        }
+                    }
                 }
                 // Repeat definitions, one-off tasks and templates
                 // are separated under their own headings so it is
@@ -520,6 +735,12 @@ struct TaskImportPreviewView: View {
                                             .font(.caption)
                                             .foregroundStyle(.secondary)
                                             .lineLimit(1)
+                                        if let reason = item.duplicateReason {
+                                            Text(reason)
+                                                .font(.caption)
+                                                .foregroundStyle(.orange)
+                                                .lineLimit(1)
+                                        }
                                     }
                                 }
                             }
@@ -559,7 +780,8 @@ struct TaskImportPreviewView: View {
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("追加") { showingBackupConfirm = true }
-                        .disabled(selectedItems.isEmpty)
+                        .disabled(selectedItems.isEmpty
+                            || !unresolvedCollidingTags.isEmpty)
                 }
             }
             .confirmationDialog(

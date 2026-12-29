@@ -75,6 +75,25 @@ enum PageArchiveStore {
         var removedBytes: Int64 = 0
     }
 
+    /// How far a removal reaches when several
+    /// registrations share the saved pages. The two are
+    /// judged per operation, never merged:
+    ///
+    /// - `detachRegistration`: only this registration is
+    ///   cut loose (its catalogue rows and per-site files
+    ///   go). Pages another registration still needs stay,
+    ///   body included.
+    /// - `deleteForAllRegistrations`: the user asked to
+    ///   delete the saved pages themselves, so the shared
+    ///   body and every sharing registration's catalogue
+    ///   rows go, however many registrations share them.
+    ///   Their saved-page pending entries are cancelled
+    ///   too, so a deleted page is not fetched back.
+    enum RemovalScope: Equatable {
+        case detachRegistration
+        case deleteForAllRegistrations
+    }
+
     struct SavedPageState: Equatable {
         var isComplete = false
         var savedAt: Date?
@@ -327,28 +346,14 @@ enum PageArchiveStore {
     // MARK: - URL normalisation (the one place)
 
     /// Identity of a URL for saving, matching and sharing.
-    /// Only the safe equivalences are folded: scheme and host
-    /// case, a default port, and the fragment. A trailing
-    /// slash is a different address and stays different, and
-    /// the query is never touched, so two pages a server
-    /// could answer differently never share a saved copy.
+    /// The implementation is `SharedURLNormalization` in
+    /// the shared code, so the share extension judges a
+    /// URL exactly like the app: scheme and host case, a
+    /// default port and the fragment are folded (a
+    /// fragment difference is the same page), while the
+    /// query and a trailing slash stay different.
     static func normalizedURLKey(_ url: URL) -> String {
-        guard var components = URLComponents(
-            url: url, resolvingAgainstBaseURL: false)
-        else { return url.absoluteString }
-        components.fragment = nil
-        if let scheme = components.scheme {
-            components.scheme = scheme.lowercased()
-        }
-        if let host = components.host {
-            components.host = host.lowercased()
-        }
-        if let port = components.port,
-           (components.scheme == "https" && port == 443)
-            || (components.scheme == "http" && port == 80) {
-            components.port = nil
-        }
-        return components.string ?? url.absoluteString
+        SharedURLNormalization.key(for: url)
     }
 
     /// Identity of a page within a site; the same
@@ -1860,49 +1865,212 @@ enum PageArchiveStore {
         }
     }
 
+    /// Rewrites a shared directory's owners record to
+    /// exactly these registrations. Caller must hold
+    /// the lock.
+    private static func writeOwnersLocked(
+        in directory: URL, registeredURL: URL,
+        siteIDs: [UUID]
+    ) {
+        let owners = SharedOwners(
+            registeredURL: registeredURL.absoluteString,
+            siteIDs: siteIDs.map(\.uuidString).sorted())
+        if let encoded = try? JSONEncoder().encode(owners) {
+            try? encoded.write(
+                to: ownersURL(in: directory),
+                options: .atomic)
+        }
+    }
+
+    /// Carries one registration's saved pages across a
+    /// base-page URL change (manual move, read-page
+    /// deletion, moving before the base page, edit).
+    /// Saved pages live in the shared directory keyed by
+    /// the registered URL, so without this the pages,
+    /// and with them the chain's saved side, would be
+    /// left behind under the old URL and the new base
+    /// page would see none of them.
+    ///
+    /// Pages are copied into the new URL's shared
+    /// directory (the newest copy of a page wins, as in
+    /// sharing migration). When other registrations
+    /// still use the old URL, the old directory and its
+    /// pages stay for them and only this registration
+    /// leaves its owners record; when this registration
+    /// was the old directory's only owner, the old
+    /// copies are removed after a complete copy so no
+    /// orphan is left for the cleanup confirmation.
+    /// Catalogue rows follow the pages; the reading
+    /// position, episode list and chains are per
+    /// registration and do not move. Returns whether
+    /// every page was carried over.
+    @discardableResult
+    static func transferSavedPages(
+        itemID: UUID, fromRegisteredURL oldURL: URL,
+        toRegisteredURL newURL: URL
+    ) -> Bool {
+        let oldKey = normalizedRegisteredURLKey(oldURL)
+        let newKey = normalizedRegisteredURLKey(newURL)
+        guard oldKey != newKey else { return true }
+        lock.lock()
+        defer { lock.unlock() }
+        let source = makeContext(
+            itemID: itemID, registeredURL: oldURL)
+        let destination = makeContext(
+            itemID: itemID, registeredURL: newURL)
+        guard let destinationDir =
+                destination.storageDirectory else {
+            return false
+        }
+        let sourcePages = savedPagesLocked(source)
+        var destinationByKey: [String: SavedPage] = [:]
+        for page in savedPagesLocked(destination) {
+            destinationByKey[
+                normalizedURLKey(page.pageURL)] = page
+        }
+        var carried: [SavedPage] = []
+        var failed = 0
+        for page in sourcePages {
+            let key = normalizedURLKey(page.pageURL)
+            if let existing = destinationByKey[key],
+               existing.savedAt >= page.savedAt {
+                carried.append(existing)
+                continue
+            }
+            do {
+                try FileManager.default.createDirectory(
+                    at: destinationDir,
+                    withIntermediateDirectories: true)
+                let base = pageFileName(for: page.pageURL)
+                let archiveDestination = destinationDir
+                    .appendingPathComponent(
+                        "\(base).webarchive")
+                let metadataDestination = destinationDir
+                    .appendingPathComponent("\(base).json")
+                let stagedArchive = destinationDir
+                    .appendingPathComponent(
+                        ".saved-page-staged-\(UUID().uuidString).webarchive")
+                let stagedMetadata = destinationDir
+                    .appendingPathComponent(
+                        ".saved-page-staged-\(UUID().uuidString).json")
+                defer {
+                    try? FileManager.default.removeItem(
+                        at: stagedArchive)
+                    try? FileManager.default.removeItem(
+                        at: stagedMetadata)
+                }
+                try FileManager.default.copyItem(
+                    at: page.archiveURL, to: stagedArchive)
+                let metadata = Metadata(
+                    url: page.pageURL.absoluteString,
+                    savedAt: page.savedAt,
+                    firstSavedAt: min(
+                        page.firstSavedAt,
+                        destinationByKey[key]?.firstSavedAt
+                            ?? page.firstSavedAt),
+                    etag: page.etag
+                        ?? destinationByKey[key]?.etag,
+                    lastModified: page.lastModified
+                        ?? destinationByKey[key]?.lastModified)
+                try JSONEncoder().encode(metadata).write(
+                    to: stagedMetadata, options: .atomic)
+                try installPairLocked(
+                    stagedArchive: stagedArchive,
+                    stagedMetadata: stagedMetadata,
+                    destinationArchive: archiveDestination,
+                    destinationMetadata: metadataDestination,
+                    expectedKey: key,
+                    expectedArchiveBytes:
+                        fileBytes(page.archiveURL))
+                let placed = SavedPage(
+                    archiveURL: archiveDestination,
+                    metadataURL: metadataDestination,
+                    pageURL: page.pageURL,
+                    firstSavedAt: metadata.firstSavedAt
+                        ?? page.firstSavedAt,
+                    savedAt: page.savedAt,
+                    etag: metadata.etag,
+                    lastModified: metadata.lastModified)
+                destinationByKey[key] = placed
+                carried.append(placed)
+            } catch {
+                failed += 1
+            }
+        }
+        if !carried.isEmpty,
+           FileManager.default.fileExists(
+               atPath: destinationDir.path) {
+            recordOwnersLocked(
+                in: destinationDir, registeredURL: newURL,
+                adding: destination.siblingIDs)
+        }
+        if canSyncCatalog, !carried.isEmpty {
+            syncCatalogLocked(
+                context: destination, pages: carried)
+        }
+        if failed == 0, let sourceDir = source.storageDirectory,
+           standardizedPath(sourceDir)
+               != standardizedPath(destinationDir) {
+            let otherOwners = source.siblingIDs.filter {
+                $0 != itemID
+            }
+            if otherOwners.isEmpty {
+                // Sole owner: the old copies go, so the
+                // pages exist only under the new base
+                // page and nothing is left as an orphan.
+                for page in pagesInDirectoryLocked(sourceDir) {
+                    _ = removeFileLocked(page.archiveURL)
+                    _ = removeFileLocked(page.metadataURL)
+                }
+                // Incomplete pairs stay, owners record
+                // included, for the cleanup confirmation:
+                // only the complete pages carried over go.
+                if let remaining = try? FileManager.default
+                    .contentsOfDirectory(
+                        atPath: sourceDir.path),
+                   remaining.allSatisfy({
+                       $0 == "shared-owners.json"
+                   }) {
+                    _ = removeFileLocked(
+                        ownersURL(in: sourceDir))
+                    try? FileManager.default.removeItem(
+                        at: sourceDir)
+                }
+            } else if FileManager.default.fileExists(
+                atPath: sourceDir.path) {
+                writeOwnersLocked(
+                    in: sourceDir, registeredURL: oldURL,
+                    siteIDs: otherOwners)
+            }
+        }
+        diagnostic(
+            "移行 種別=基準付け替え 移動=\(carried.count)"
+                + " 失敗=\(failed)"
+                + " sibling=\(source.siblingIDs.count)"
+                + "→\(destination.siblingIDs.count)")
+        return failed == 0
+    }
+
     // MARK: - Removal
 
-    /// Which of the ordered pages 「既読は消せる」 may
-    /// delete: the pages before the current one. When the
-    /// current page is not in the list at all, nothing may
-    /// be deleted — its position is unknown, so every page
-    /// might still be unread.
-    static func readPageURLsToDelete(
-        orderedPageURLs: [URL], currentPageURL: URL
-    ) -> [URL] {
-        let currentKey = normalizedURLKey(currentPageURL)
-        guard let index = orderedPageURLs.firstIndex(where: {
-            normalizedURLKey($0) == currentKey
-        }) else { return [] }
-        return Array(orderedPageURLs[..<index])
-    }
-
-    /// Deletes the read pages before `currentPageURL` among
-    /// `orderedPageURLs` (the saved episode pages, in
-    /// order). Deletes nothing and returns 0 when the
-    /// current page is not among them.
-    @discardableResult
-    static func removeReadPages(
-        itemID: UUID, registeredURL: URL?,
-        orderedPageURLs: [URL], currentPageURL: URL
-    ) -> Int {
-        let targets = readPageURLsToDelete(
-            orderedPageURLs: orderedPageURLs,
-            currentPageURL: currentPageURL)
-        guard !targets.isEmpty else { return 0 }
-        removePages(
-            itemID: itemID, registeredURL: registeredURL,
-            pageURLs: targets, caller: "既読削除")
-        return targets.count
-    }
-
-    /// Removes only the named saved pages of a site (the read
-    /// pages of a novel, for example), catalogue included.
-    /// Shared pages go for every registration of the URL:
-    /// they are the same pages.
+    /// Removes only the named saved pages of a site (the
+    /// read pages of a novel, for example), catalogue
+    /// included.
+    ///
+    /// `scope` decides the shared judgement (see
+    /// `RemovalScope`): the default deletes the pages
+    /// themselves for every registration sharing them,
+    /// which is right once the caller has decided no
+    /// registration needs them any more (read-page
+    /// deletion judged across the group, removing a
+    /// just-saved login screen). `.detachRegistration`
+    /// only cuts this registration loose from the named
+    /// pages and keeps the body while another
+    /// registration remains.
     @discardableResult
     static func removePages(
         itemID: UUID, registeredURL: URL?, pageURLs: [URL],
+        scope: RemovalScope = .deleteForAllRegistrations,
         caller: String = "不明",
         expectedState: SavedPageState? = nil
     ) -> RemovalResult {
@@ -1910,7 +2078,15 @@ enum PageArchiveStore {
         defer { lock.unlock() }
         let context = makeContext(
             itemID: itemID, registeredURL: registeredURL)
-        let keys = Set(pageURLs.map(normalizedURLKey))
+        let otherSiblings = context.siblingIDs.filter {
+            $0 != itemID
+        }
+        // Detaching the last registration leaves nobody
+        // who needs the body, so it goes with the pages.
+        let deletesBody = scope == .deleteForAllRegistrations
+            || otherSiblings.isEmpty
+        let catalogSiteIDs = deletesBody
+            ? context.siblingIDs : [itemID]
         var result = RemovalResult()
         var allCatalogSucceeded = true
         for pageURL in pageURLs {
@@ -1940,13 +2116,19 @@ enum PageArchiveStore {
                 }
             }
             var directories: [URL] = []
-            if let storageDir = context.storageDirectory {
-                directories.append(storageDir)
-            }
-            if context.isShared {
-                directories += context.siblingIDs.compactMap {
-                    siteDirectory(for: $0)
+            if deletesBody {
+                if let storageDir = context.storageDirectory {
+                    directories.append(storageDir)
                 }
+                if context.isShared {
+                    directories += context.siblingIDs.compactMap {
+                        siteDirectory(for: $0)
+                    }
+                }
+            } else if let ownDir = siteDirectory(for: itemID) {
+                // Only this registration's unmigrated copy;
+                // the shared body stays for the others.
+                directories.append(ownDir)
             }
             var seen: Set<String> = []
             for directory in directories {
@@ -1975,7 +2157,7 @@ enum PageArchiveStore {
             if canSyncCatalog {
                 catalogAttempted = true
                 catalogSucceeded = true
-                for siteID in context.siblingIDs {
+                for siteID in catalogSiteIDs {
                     catalogSucceeded = CoreDatabase
                         .removeSavedPageCatalog(
                             siteID: siteID,
@@ -1999,9 +2181,9 @@ enum PageArchiveStore {
                     + " hash=\(shortHash(forKey: key)) 前[\(before.text)] 後[\(after.text)]"
                     + " ファイル削除=\(result.fileRemovalSucceeded)"
                     + " 目録削除=\(catalogAttempted)/\(catalogSucceeded)"
-                    + " sibling=\(context.siblingIDs.count)")
+                    + " sibling=\(context.siblingIDs.count)"
+                    + " 範囲=\(deletesBody ? "全登録" : "切り離し")")
         }
-        _ = keys
         return result
     }
 
@@ -2015,12 +2197,28 @@ enum PageArchiveStore {
     }
 
     /// Removes a site's saved pages and their catalogue
-    /// rows. When another registration of the same URL
-    /// remains, the shared pages stay for it and only this
-    /// registration's rows and per-site files go.
+    /// rows, judged by `scope` (see `RemovalScope`).
+    ///
+    /// The default detaches only this registration: when
+    /// another registration of the same URL remains, the
+    /// shared pages stay for it and only this
+    /// registration's rows and per-site files go. That is
+    /// the judgement for changing one registration's base
+    /// page URL and for finalising one site's deletion.
+    ///
+    /// `.deleteForAllRegistrations` is the 「保存ページを
+    /// 全部消す」 judgement: the shared body, every
+    /// sharing registration's catalogue rows and
+    /// per-site copies, and their saved-page pending
+    /// entries all go in this one call. Callers must use
+    /// this form once, not loop the detach form over the
+    /// group: each detach call sees the other
+    /// registrations still registered and keeps the body,
+    /// so the loop left the shared body behind.
     @discardableResult
     static func remove(
         itemID: UUID, registeredURL: URL?,
+        scope: RemovalScope = .detachRegistration,
         caller: String = "不明"
     ) -> RemovalResult {
         lock.lock()
@@ -2031,11 +2229,43 @@ enum PageArchiveStore {
         let beforePages = savedPagesLocked(context).count
         let beforeCatalog = CoreDatabase
             .savedPageCatalog(siteID: itemID).count
-        var result = removeFilesOnlyLocked(context: context)
+        // Owners recorded beside the shared pages count
+        // for a delete-for-all too: a registration that
+        // is already gone from the database may still
+        // hold catalogue rows and pending entries for
+        // these pages, and deleting the body must not
+        // leave them behind as orphans.
+        var allOwnerIDs = context.siblingIDs
+        if scope == .deleteForAllRegistrations,
+           context.isShared,
+           let sharedDir = context.storageDirectory {
+            for rawID in readOwners(in: sharedDir)?.siteIDs ?? [] {
+                if let ownerID = UUID(uuidString: rawID),
+                   !allOwnerIDs.contains(ownerID) {
+                    allOwnerIDs.append(ownerID)
+                }
+            }
+        }
+        var result = removeFilesOnlyLocked(
+            context: context, scope: scope)
         if canSyncCatalog {
             result.catalogRemovalAttempted = true
-            result.catalogRemovalSucceeded = CoreDatabase
-                .removeSavedPageCatalog(siteID: itemID)
+            if scope == .deleteForAllRegistrations {
+                var succeeded = true
+                for siteID in allOwnerIDs {
+                    succeeded = CoreDatabase
+                        .removeSavedPageCatalog(siteID: siteID)
+                        && succeeded
+                }
+                result.catalogRemovalSucceeded = succeeded
+            } else {
+                result.catalogRemovalSucceeded = CoreDatabase
+                    .removeSavedPageCatalog(siteID: itemID)
+            }
+        }
+        if scope == .deleteForAllRegistrations {
+            SavedPagePendingStore.removeForSites(
+                Set(allOwnerIDs))
         }
         let afterPages = savedPagesLocked(context).count
         let afterCatalog = CoreDatabase
@@ -2048,7 +2278,8 @@ enum PageArchiveStore {
                 + " 後[完全=\(afterPages) 目録=\(afterCatalog)]"
                 + " ファイル削除=\(result.fileRemovalSucceeded)/\(result.removedFileCount)/\(result.removedBytes)"
                 + " 目録削除=\(result.catalogRemovalAttempted)/\(result.catalogRemovalSucceeded)"
-                + " sibling=\(context.siblingIDs.count)")
+                + " sibling=\(context.siblingIDs.count)"
+                + " 範囲=\(scope == .deleteForAllRegistrations ? "全登録" : "切り離し")")
         return result
     }
 
@@ -2059,24 +2290,43 @@ enum PageArchiveStore {
         remove(itemID: itemID, registeredURL: nil, caller: caller)
     }
 
-    /// Removes only the files. Used when the database layer has
-    /// already removed the site and its catalogue rows together
-    /// (finalising an expired deletion), so the catalogue must
-    /// not be touched again here. Shared pages stay while
-    /// another owner registration still exists.
-    static func removeFilesOnly(itemID: UUID) {
+    /// Removes only the files of one site whose deletion
+    /// has been finalised. Used when the database layer
+    /// has already removed the site and its catalogue
+    /// rows together, so the catalogue must not be
+    /// touched again here. This is a detach judgement:
+    /// shared pages stay while another owner registration
+    /// still exists, and only go when none remains. The
+    /// site's saved-page pending entries are cancelled,
+    /// as at every deletion finalisation. Archiving a
+    /// site never comes through here and deletes nothing.
+    @discardableResult
+    static func removeFilesOnly(itemID: UUID) -> RemovalResult {
         lock.lock()
         defer { lock.unlock() }
         bumpClearGenerationLocked()
-        if let itemDir = siteDirectory(for: itemID) {
-            try? FileManager.default.removeItem(at: itemDir)
+        var result = RemovalResult()
+        func removeTree(_ url: URL?) {
+            guard let url,
+                  FileManager.default.fileExists(atPath: url.path)
+            else { return }
+            let bytes = fileBytes(url)
+            do {
+                try FileManager.default.removeItem(at: url)
+                if FileManager.default.fileExists(
+                    atPath: url.path) {
+                    result.fileRemovalSucceeded = false
+                } else {
+                    result.removedFileCount += 1
+                    result.removedBytes += bytes
+                }
+            } catch {
+                result.fileRemovalSucceeded = false
+            }
         }
-        if let legacyArchive = legacyArchiveURL(for: itemID) {
-            try? FileManager.default.removeItem(at: legacyArchive)
-        }
-        if let legacyMetadata = legacyMetadataURL(for: itemID) {
-            try? FileManager.default.removeItem(at: legacyMetadata)
-        }
+        removeTree(siteDirectory(for: itemID))
+        removeTree(legacyArchiveURL(for: itemID))
+        removeTree(legacyMetadataURL(for: itemID))
         let existingSiteIDs = Set(
             CoreDatabase.siteRegisteredURLs().keys)
         for (sharedDir, owners) in sharedDirectoriesLocked() {
@@ -2087,16 +2337,17 @@ enum PageArchiveStore {
                 $0 != itemID && existingSiteIDs.contains($0)
             }
             if remainingOwners.isEmpty {
-                try? FileManager.default.removeItem(
-                    at: sharedDir)
+                removeTree(sharedDir)
             }
         }
+        SavedPagePendingStore.removeForSites([itemID])
+        return result
     }
 
     /// Caller must hold the lock.
     @discardableResult
     private static func removeFilesOnlyLocked(
-        context: Context
+        context: Context, scope: RemovalScope
     ) -> RemovalResult {
         var result = RemovalResult()
         func removeTree(_ url: URL?) {
@@ -2124,11 +2375,30 @@ enum PageArchiveStore {
             }
             do {
                 try FileManager.default.removeItem(at: url)
-                result.removedFileCount += count
-                result.removedBytes += bytes
+                if FileManager.default.fileExists(
+                    atPath: url.path) {
+                    result.fileRemovalSucceeded = false
+                } else {
+                    result.removedFileCount += count
+                    result.removedBytes += bytes
+                }
             } catch {
                 result.fileRemovalSucceeded = false
             }
+        }
+        if scope == .deleteForAllRegistrations {
+            // Every sharing registration's unmigrated copy
+            // goes too; leaving one would migrate the
+            // pages back into the shared directory.
+            for siteID in context.siblingIDs {
+                removeTree(siteDirectory(for: siteID))
+                removeTree(legacyArchiveURL(for: siteID))
+                removeTree(legacyMetadataURL(for: siteID))
+            }
+            if context.isShared {
+                removeTree(context.storageDirectory)
+            }
+            return result
         }
         removeTree(siteDirectory(for: context.itemID))
         removeTree(legacyArchiveURL(for: context.itemID))
@@ -2155,6 +2425,72 @@ enum PageArchiveStore {
             removeTree(sharedDir)
         }
         return result
+    }
+
+    /// A shared saved-page directory that no current
+    /// registration references any more: every recorded
+    /// owner is gone and no current registration's base
+    /// page URL points at it. Left behind by a deletion
+    /// that could not finish, or by the older removal
+    /// that kept the shared body; the cleanup screen
+    /// lists these so the user can delete them. A
+    /// directory a current registration still references
+    /// is never listed here, however disconnected or
+    /// before-the-base its pages are.
+    struct OrphanedSharedDirectory: Equatable {
+        var directory: URL
+        /// Registered URL from the owners record, when
+        /// the record could be read.
+        var registeredURL: URL?
+        /// Owner registrations recorded beside the pages;
+        /// none of them exists any more.
+        var ownerSiteIDs: [UUID]
+    }
+
+    /// Shared directories with no referencing
+    /// registration. `referencedRegisteredURLKeys` are
+    /// the normalised base page URL keys of every current
+    /// registration (archived and deletion-pending
+    /// included); a directory whose name is the hash of
+    /// one of those keys belongs to that registration
+    /// even when its owners record is missing or stale,
+    /// so it is kept out.
+    static func orphanedSharedDirectories(
+        referencedSiteIDs: Set<UUID>,
+        referencedRegisteredURLKeys: Set<String>
+    ) -> [OrphanedSharedDirectory] {
+        lock.lock()
+        defer { lock.unlock() }
+        let referencedDirNames = Set(
+            referencedRegisteredURLKeys.map {
+                fileName(forKey: $0)
+            })
+        return sharedDirectoriesLocked().compactMap {
+            sharedDir, owners in
+            if referencedDirNames.contains(
+                sharedDir.lastPathComponent) {
+                return nil
+            }
+            let ownerIDs = (owners?.siteIDs ?? [])
+                .compactMap { UUID(uuidString: $0) }
+            if ownerIDs.contains(where: {
+                referencedSiteIDs.contains($0)
+            }) {
+                return nil
+            }
+            let registeredURL = owners.flatMap {
+                URL(string: $0.registeredURL)
+            }
+            if let registeredURL,
+               referencedRegisteredURLKeys.contains(
+                   normalizedRegisteredURLKey(registeredURL)) {
+                return nil
+            }
+            return OrphanedSharedDirectory(
+                directory: sharedDir,
+                registeredURL: registeredURL,
+                ownerSiteIDs: ownerIDs)
+        }
     }
 
     /// One saved page in the read-only inventory below.
@@ -2337,6 +2673,11 @@ enum PageArchiveStore {
 
     /// Removes every saved page except the named sites' pages
     /// (the settings clear keeps 「消さない」 sites).
+    /// Saved-page pending entries are cancelled for every
+    /// site whose pages go (all of them when nothing is
+    /// kept), so a cleared page is not fetched back; kept
+    /// sites and registrations sharing their pages keep
+    /// their pending entries.
     /// Orphaned pages of sites that no longer exist are
     /// removed too. A shared directory is kept when any
     /// registration of its URL is kept; when the kept
@@ -2375,6 +2716,7 @@ enum PageArchiveStore {
                 result.catalogRemovalSucceeded = CoreDatabase
                     .removeSavedPageCatalog(except: [])
             }
+            SavedPagePendingStore.cancelAll()
             diagnostic(
                 "削除 呼び出し元=\(caller) 対象=全部"
                     + " 前[容量=\(beforeBytes) 目録=\(beforeCatalog)]"
@@ -2404,6 +2746,7 @@ enum PageArchiveStore {
             bySite[$0] != nil
         }
         var removedFiles = false
+        var removalFailed = false
         if let files = try? fileManager.contentsOfDirectory(
             at: directory, includingPropertiesForKeys: nil) {
             for file in files {
@@ -2416,7 +2759,14 @@ enum PageArchiveStore {
                    keptItemIDs.contains(id) {
                     continue
                 }
-                try? fileManager.removeItem(at: file)
+                do {
+                    try fileManager.removeItem(at: file)
+                    if fileManager.fileExists(atPath: file.path) {
+                        removalFailed = true
+                    }
+                } catch {
+                    removalFailed = true
+                }
             }
             removedFiles = true
         }
@@ -2429,18 +2779,31 @@ enum PageArchiveStore {
                 if let key, keptKeys.contains(key) {
                     continue
                 }
-                try? fileManager.removeItem(at: sharedDir)
+                do {
+                    try fileManager.removeItem(at: sharedDir)
+                    if fileManager.fileExists(
+                        atPath: sharedDir.path) {
+                        removalFailed = true
+                    }
+                } catch {
+                    removalFailed = true
+                }
             }
         }
         // Only sync the catalogue when the files were actually
         // dealt with; a listing failure must not drop catalogue
         // rows for files that are still there.
         result.fileRemovalSucceeded = removedFiles
+            && !removalFailed
         result.removedBytes = max(0, beforeBytes - totalBytes())
         if removedFiles, canSyncCatalog {
             result.catalogRemovalAttempted = true
             result.catalogRemovalSucceeded = CoreDatabase
                 .removeSavedPageCatalog(except: keptCatalogIDs)
+        }
+        if removedFiles {
+            SavedPagePendingStore.cancelExcept(
+                siteIDs: keptCatalogIDs)
         }
         diagnostic(
             "削除 呼び出し元=\(caller) 対象=全部"
@@ -2452,76 +2815,6 @@ enum PageArchiveStore {
         return result
     }
 
-    /// Drops saved pages whose site no longer exists (deleted or
-    /// replaced by an import), so storage cannot grow without
-    /// bound. Legacy single archives of surviving sites are
-    /// migrated into the page-unit layout here, and per-site
-    /// pages of surviving sites into the shared layout.
-    /// Shared directories are dropped only when every valid
-    /// site's registered URL could be resolved, so an
-    /// unreadable database never costs a live site its pages.
-    static func prune(validItemIDs: Set<UUID>) {
-        guard let directory = Self.directory,
-              let files = try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: [.isDirectoryKey]) else { return }
-        lock.lock()
-        defer { lock.unlock() }
-        for file in files {
-            let name = file.deletingPathExtension().lastPathComponent
-            guard let id = UUID(uuidString: name) else { continue }
-            if validItemIDs.contains(id) {
-                migrateLegacyLocked(itemID: id)
-            } else {
-                try? FileManager.default.removeItem(at: file)
-            }
-        }
-        // Shared migration for the surviving sites, then
-        // shared directories no surviving site points at.
-        let bySite = CoreDatabase.databaseExists
-            ? CoreDatabase.siteRegisteredURLs() : [:]
-        var validKeys: Set<String> = []
-        var resolvedAllValid = true
-        for id in validItemIDs {
-            if let urlString = bySite[id],
-               let url = URL(string: urlString) {
-                validKeys.insert(
-                    normalizedRegisteredURLKey(url))
-            } else {
-                resolvedAllValid = false
-            }
-            migrateToSharedLocked(
-                makeContext(itemID: id, registeredURL: nil))
-        }
-        if resolvedAllValid {
-            for (sharedDir, owners)
-                in sharedDirectoriesLocked() {
-                let key = owners.flatMap {
-                    URL(string: $0.registeredURL)
-                }.map(normalizedRegisteredURLKey)
-                if let key, validKeys.contains(key) {
-                    continue
-                }
-                try? FileManager.default.removeItem(
-                    at: sharedDir)
-            }
-        }
-        var catalogAttempted = false
-        var catalogSucceeded = false
-        if canSyncCatalog {
-            catalogAttempted = true
-            catalogSucceeded = CoreDatabase
-                .removeSavedPageCatalog(except: validItemIDs)
-            // A legacy archive just moved into the page-unit
-            // layout joins the catalogue as well.
-            for entry in catalogEntriesFromFiles(
-                validSiteIDs: validItemIDs) {
-                CoreDatabase.upsertSavedPageCatalog(entry)
-            }
-        }
-        diagnostic(
-            "削除 呼び出し元=整理 対象=参照先なし"
-                + " 目録削除=\(catalogAttempted)/\(catalogSucceeded)"
-                + " 有効=\(validItemIDs.count)")
-    }
 }
 
 // MARK: - Shared page saving

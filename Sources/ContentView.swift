@@ -47,6 +47,23 @@ struct LinkItem: Identifiable, Codable, Equatable {
     /// the completion (or pays its point again under a new
     /// day key). Optional for older data.
     var doneLogicalDay: Date? = nil
+    /// Novel table-of-contents URLs, registered in
+    /// addition to `urlString`, in the order the user
+    /// added them (目次1・2・3ページ目). `urlString`
+    /// itself is the base page URL (the first page at
+    /// registration); contents pages are only for
+    /// viewing. Nil in older data.
+    var contentsURLStrings: [String]? = nil
+    /// The first contents URL, kept in step with
+    /// `contentsURLStrings` so data written by this
+    /// version still carries the single-URL form older
+    /// backups and older versions read. Older data has
+    /// only this field; it is read as a one-page list.
+    var contentsURLString: String? = nil
+    /// Which episode the base page (`urlString`) is.
+    /// Nil means the first episode / unknown, counted
+    /// from the base page. Nil in older data.
+    var baseEpisode: Int? = nil
 
     enum CodingKeys: String, CodingKey {
         case id, title, urlString, isPinned, lastOpenedAt, category,
@@ -54,10 +71,11 @@ struct LinkItem: Identifiable, Codable, Equatable {
              isLinkBroken, createdAt, isArchived, doneAt, skippedAt,
              isOptional, isUpdateExcluded, startHour, startMinute,
              estimateMinutes, startedAt, lastActualSeconds,
-             savedPageDeleteMode, deletionPendingAt, doneLogicalDay
+             savedPageDeleteMode, deletionPendingAt, doneLogicalDay,
+             contentsURLStrings, contentsURLString, baseEpisode
     }
 
-    init(id: UUID = UUID(), title: String, urlString: String, isPinned: Bool = false, lastOpenedAt: Date? = nil, category: String? = "勉強", tags: [String]? = nil, checkTiming: String? = nil, lastCheckedAt: Date? = nil, pageZoom: Double? = nil, memo: String? = nil, isLinkBroken: Bool? = nil, createdAt: Date? = nil, isArchived: Bool? = nil, doneAt: Date? = nil, skippedAt: Date? = nil, isOptional: Bool? = nil, isUpdateExcluded: Bool? = nil, startHour: Int? = nil, startMinute: Int? = nil, estimateMinutes: Int? = nil, startedAt: Date? = nil, lastActualSeconds: Int? = nil, savedPageDeleteMode: String? = nil, deletionPendingAt: Date? = nil, doneLogicalDay: Date? = nil) {
+    init(id: UUID = UUID(), title: String, urlString: String, isPinned: Bool = false, lastOpenedAt: Date? = nil, category: String? = "勉強", tags: [String]? = nil, checkTiming: String? = nil, lastCheckedAt: Date? = nil, pageZoom: Double? = nil, memo: String? = nil, isLinkBroken: Bool? = nil, createdAt: Date? = nil, isArchived: Bool? = nil, doneAt: Date? = nil, skippedAt: Date? = nil, isOptional: Bool? = nil, isUpdateExcluded: Bool? = nil, startHour: Int? = nil, startMinute: Int? = nil, estimateMinutes: Int? = nil, startedAt: Date? = nil, lastActualSeconds: Int? = nil, savedPageDeleteMode: String? = nil, deletionPendingAt: Date? = nil, doneLogicalDay: Date? = nil, contentsURLString: String? = nil, baseEpisode: Int? = nil, contentsURLStrings: [String]? = nil) {
         self.id = id
         self.title = title
         self.urlString = urlString
@@ -84,6 +102,12 @@ struct LinkItem: Identifiable, Codable, Equatable {
         self.savedPageDeleteMode = savedPageDeleteMode
         self.deletionPendingAt = deletionPendingAt
         self.doneLogicalDay = doneLogicalDay
+        self.contentsURLStrings = contentsURLStrings
+        self.contentsURLString = contentsURLString
+        self.baseEpisode = baseEpisode
+        // Keep the list and the single-URL form in step
+        // whichever one the caller supplied.
+        setContentsURLStrings(registeredContentsURLStrings)
     }
 
     var tagNames: [String] {
@@ -135,6 +159,41 @@ struct LinkItem: Identifiable, Codable, Equatable {
 
     var url: URL? { URL(string: urlString) }
     var host: String { url?.host ?? urlString }
+    /// Registered contents URLs in order. The list wins
+    /// when present; older data with only the single
+    /// `contentsURLString` reads as a one-page list.
+    /// Blank entries never count.
+    var registeredContentsURLStrings: [String] {
+        let list = (contentsURLStrings ?? [])
+            .map { $0.trimmingCharacters(
+                in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        if !list.isEmpty { return list }
+        if contentsURLStrings != nil { return [] }
+        if let single = contentsURLString?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+           !single.isEmpty {
+            return [single]
+        }
+        return []
+    }
+    var contentsURLs: [URL] {
+        registeredContentsURLStrings.compactMap {
+            URL(string: $0)
+        }
+    }
+    /// Sets the contents list and the single-URL form
+    /// together, so the two never disagree.
+    mutating func setContentsURLStrings(
+        _ values: [String]
+    ) {
+        let cleaned = values
+            .map { $0.trimmingCharacters(
+                in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        contentsURLStrings = cleaned.isEmpty ? nil : cleaned
+        contentsURLString = cleaned.first
+    }
     var initials: String {
         let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.hasPrefix("IPA") { return "PM" }
@@ -212,6 +271,19 @@ extension LinkItem {
         doneLogicalDay = container.tolerantOptional(
             Date.self, forKey: .doneLogicalDay,
             label: "サイトの済んだ日", recordMissing: false)
+        contentsURLStrings = container.tolerantOptionalArray(
+            String.self, forKey: .contentsURLStrings,
+            label: "小説の目次URL一覧", recordMissing: false)
+        contentsURLString = container.tolerantOptional(
+            String.self, forKey: .contentsURLString,
+            label: "小説の目次URL", recordMissing: false)
+        baseEpisode = container.tolerantOptional(
+            Int.self, forKey: .baseEpisode,
+            label: "基準ページが何話目か", recordMissing: false)
+        // An old backup carries only the single URL: it
+        // becomes a one-page list. A new backup's list
+        // wins and the single form follows its head.
+        setContentsURLStrings(registeredContentsURLStrings)
     }
 }
 
@@ -703,7 +775,33 @@ final class LinkStore: ObservableObject {
     /// Assigns a whole link-data value with one save (undo,
     /// restore). Deleted-tag presentation is refreshed from
     /// the database afterwards by `reloadFromDefaults`.
+    /// Carries saved pages across a base-page URL
+    /// change for every registration whose URL changed
+    /// between the two lists (edit, title popup, read
+    /// deletion, moving before the base page, restore).
+    /// The one place, so no entrance leaves the pages
+    /// behind under the old URL.
+    private func transferSavedPagesForBaseChanges(
+        from oldItems: [LinkItem], to newItems: [LinkItem]
+    ) {
+        let oldByID = Dictionary(
+            oldItems.map { ($0.id, $0) },
+            uniquingKeysWith: { first, _ in first })
+        for newItem in newItems {
+            guard let oldItem = oldByID[newItem.id],
+                  let oldURL = oldItem.url,
+                  let newURL = newItem.url else { continue }
+            PageArchiveStore.transferSavedPages(
+                itemID: newItem.id,
+                fromRegisteredURL: oldURL,
+                toRegisteredURL: newURL)
+        }
+    }
+
     func applyLinkData(_ data: CoreLinkData) {
+        transferSavedPagesForBaseChanges(
+            from: allRegistrations,
+            to: data.items + data.deletionPendingItems)
         performBatch {
             items = data.items
             deletionPendingItems = data.deletionPendingItems
@@ -1016,6 +1114,12 @@ final class LinkStore: ObservableObject {
         } else {
             items.append(copy)
         }
+        // Base page, contents, base episode and known
+        // total ride on the copied LinkItem; the reading
+        // position, episode list and chains copy too.
+        // Saved pages are shared, not duplicated.
+        NovelStore.shared.duplicateProgress(
+            from: item.id, to: copy.id)
     }
 
     func setArchived(_ item: LinkItem, _ archived: Bool) {
@@ -1192,32 +1296,19 @@ final class LinkStore: ObservableObject {
     }
 
     func upsert(_ item: LinkItem) {
+        transferSavedPagesForBaseChanges(
+            from: allRegistrations, to: [item])
         performBatch {
             item.tagNames.forEach(addCategory)
             var item = item
             item.deletionPendingAt = nil
             deletionPendingItems.removeAll { $0.id == item.id }
             if let index = items.firstIndex(where: { $0.id == item.id }) {
-                // A URL change to a different page clears
-                // this registration's reading position. The
-                // saved pages go only when no same-URL
-                // registration remains on the old URL
-                // (archived / deletion-pending included);
-                // otherwise they are that registration's
-                // shared pages now. Saved-page pending
-                // entries keep their queued URL either way.
-                let oldKey = SameURLSiteGroup.key(for: items[index])
-                let newKey = SameURLSiteGroup.key(for: item)
-                if oldKey != newKey {
-                    NovelStore.shared.clearProgress(for: item.id)
-                    let oldURLRemains = allRegistrations.contains {
-                        $0.id != item.id
-                            && SameURLSiteGroup.key(for: $0) == oldKey
-                    }
-                    if !oldURLRemains {
-                        PageArchiveStore.remove(itemID: item.id, caller: "登録URL変更")
-                    }
-                }
+                // Changing the base page URL (urlString)
+                // deletes nothing: saved pages, reading
+                // position, episode list and chains stay.
+                // A different work is a new registration;
+                // the app does not judge same/different.
                 items[index] = item
             } else {
                 items.append(item)
@@ -1398,12 +1489,21 @@ final class LinkStore: ObservableObject {
     /// list. Replacing also replaces the pending list with
     /// whatever the file carries.
     func importItems(_ decoded: [LinkItem], merge: Bool) {
+        if !merge {
+            transferSavedPagesForBaseChanges(
+                from: allRegistrations, to: decoded)
+        }
         performBatch {
             decoded.flatMap(\.tagNames).forEach(addCategory)
             if merge {
-                var seenURLs = Set(items.map(\.urlString))
-                for item in decoded where !seenURLs.contains(item.urlString) {
-                    seenURLs.insert(item.urlString)
+                var seenURLs = Set(allRegistrations.map {
+                    SameURLSiteGroup.key(for: $0) ?? $0.urlString
+                })
+                for item in decoded
+                where !seenURLs.contains(
+                    SameURLSiteGroup.key(for: item) ?? item.urlString) {
+                    seenURLs.insert(
+                        SameURLSiteGroup.key(for: item) ?? item.urlString)
                     if item.deletionPendingAt != nil {
                         if !deletionPendingItems.contains(
                             where: { $0.id == item.id }) {
@@ -4125,6 +4225,18 @@ struct ContentView: View {
             .fontDesign((fontStyleRaw == "rounded" || fontStyleRaw == "soft") ? .rounded : (fontStyleRaw == "serif" ? .serif : .default))
             .dynamicTypeSize(effectiveDynamicTypeSize)
             .onAppear {
+                // Base-page moves (moving before the base
+                // page) apply to the registration here,
+                // deleting nothing.
+                novelStore.onBasePageChangeRequested = { request in
+                    guard var target = store.allRegistrations
+                        .first(where: { $0.id == request.itemID })
+                    else { return }
+                    target.urlString =
+                        request.newBaseURL.absoluteString
+                    target.baseEpisode = request.newBaseEpisode
+                    store.upsert(target)
+                }
                 appLockGate.onUnlock = { processDeferredAfterUnlock() }
                 appLockGate.start()
                 migrateCharacterBackgroundLinkage()
@@ -5029,7 +5141,7 @@ struct ContentView: View {
             .preferredColorScheme(appearanceColorScheme))
         }
         .fullScreenCover(item: $browsingItem) { item in
-            BrowserView(item: item, session: browserSession, items: store.items, effectiveTiming: { effectiveTiming(for: $0) }, globalPageZoom: globalPageZoom, sequenceRemaining: sequenceQueue.count, onSequenceAction: sequenceQueue.isEmpty ? nil : { action in sequenceAdvance(action) }, onExitSequence: { sequenceQueue = [] }, onChecked: { id, date, kind in handleChecked(id, at: date, kind: kind) }, onZoomChanged: { id, zoom in store.setZoom(id, zoom: zoom) })
+            BrowserView(item: item, session: browserSession, items: store.items, effectiveTiming: { effectiveTiming(for: $0) }, globalPageZoom: globalPageZoom, sequenceRemaining: sequenceQueue.count, onSequenceAction: sequenceQueue.isEmpty ? nil : { action in sequenceAdvance(action) }, onExitSequence: { sequenceQueue = [] }, onChecked: { id, date, kind in handleChecked(id, at: date, kind: kind) }, onZoomChanged: { id, zoom in store.setZoom(id, zoom: zoom) }, onUpdateItem: { store.upsert($0) })
                 .preferredColorScheme(appearanceColorScheme)
         }
         .fullScreenCover(item: $sequenceTaskCard) { card in
@@ -5122,18 +5234,15 @@ struct ContentView: View {
             Button("キャンセル", role: .cancel) { savedPageDeleteItem = nil }
             Button("削除", role: .destructive) {
                 if let item = savedPageDeleteItem {
-                    deleteSavedPages(item)
-                    message = store.effectiveSavedPageDeleteScope(for: item) == "read"
-                        ? "「\(item.title)」の既読の保存ページを削除しました。"
-                        : "「\(item.title)」の保存ページを削除しました。"
+                    message = deleteSavedPages(item)
                 }
                 savedPageDeleteItem = nil
                 Task { await updateWebsiteDataSize() }
             }
         } message: {
             Text(savedPageDeleteItem.map { store.effectiveSavedPageDeleteScope(for: $0) } == "read"
-                 ? "現在のページより前の保存ページだけを削除します。登録や記録は消えません。"
-                 : "このサイトの保存ページだけを削除します。登録や記録は消えません。")
+                 ? "現在のページより前の既読分の保存ページだけを削除し、基準ページURLを現在のページへ移します。別の登録が必要とする分は消しません。総数は減りません。"
+                 : "このサイトの保存ページを全部削除し、保存待ちも取り消します。続き位置と総数は残ります。")
         }
         .confirmationDialog("更新を止めますか？", isPresented: Binding(
             get: { stopCheckItem != nil },
@@ -8572,7 +8681,7 @@ struct ContentView: View {
         Button("やめる", role: .cancel) {}
         Button("消す", role: .destructive) { clearSavedPages() }
     } message: {
-        Text("保存したページを全部消します。「消さない」設定のサイトや、同じアドレスの登録で共有している分も消えます。各サイトの記録は消えません。")
+        Text("保存したページを全部消します。「消さない」設定のサイトや、同じアドレスの登録で共有している分も消えます。保存待ちも取り消します。小説の続き位置と総数は残ります。")
     }
     .alert("設定を初期に戻しますか？", isPresented: $showingResetSettingsConfirm) {
         Button("やめる", role: .cancel) {}
@@ -8593,7 +8702,7 @@ struct ContentView: View {
             }
         }
     } message: {
-        Text("次の設定が初期値に戻ります。表示・動作（表示形式、最初に表示するタグ、取得条件、並び替え、起動時、アプリの文字サイズ、サイトの文字サイズ、標準のバッジ対象と対象の日、通常の日／休みの日期間、休暇の予定名と登録先カレンダー（カレンダー側に入れた予定は消えません）、スワイプ左右を入れ替え、済み・やらないの表示、自動更新・保存、繰り返しの作成予定を表示、サイト設定の並び替えと絞り込み）、キャラクター・テーマ色・テーマ選択と特別背景・背景画像（写真も削除されます）・アプリアイコン、ウィジェット／Live Activity／Dynamic Island（ウィジェットの文字サイズ・色を含む新しいウィジェットの初期値、背景写真も削除されます）、Apple Watch、ポモドーロ、ヘルスケア、天気タスク、未完了通知ルール、日替わり処理で昨日分の通知を消す設定、リマインダー、署名通知とバックアップ通知、自動バックアップ（保存先・世代・曜日、保存ページを含める頻度・回数、Cookieを含めるかどうか、バックアップ後に自動お掃除）と同期コピー先、タイムアウト、タグ色・タグバー非表示・タグ表示順、日替わり時刻、小説モードの文字サイズと小説ドメイン設定を含む小説モード設定、タスク追加許可、共有シート追加の確認画面、Face IDロック。\n消えないもの: 登録サイト、タスク、済み記録・スタンプ、ポイント・解放、各サイトの記録（保存ページや小説の続き位置も消えません）、長押しで個別に変えたウィジェット設定（初期化とバックアップの対象外です）。")
+        Text("次の設定が初期値に戻ります。表示・動作（表示形式、最初に表示するタグ、取得条件、並び替え、起動時、アプリの文字サイズ、サイトの文字サイズ、標準のバッジ対象と対象の日、通常の日／休みの日期間、休暇の予定名と登録先カレンダー（カレンダー側に入れた予定は消えません）、スワイプ左右を入れ替え、済み・やらないの表示、自動更新・保存、繰り返しの作成予定を表示、サイト設定の並び替えと絞り込み）、キャラクター・テーマ色・テーマ選択と特別背景・背景画像（写真も削除されます）・アプリアイコン、ウィジェット／Live Activity／Dynamic Island（ウィジェットの文字サイズ・色を含む新しいウィジェットの初期値、背景写真も削除されます）、Apple Watch、ポモドーロ（プリセットも消えます）、ヘルスケア、天気タスク、未完了通知ルール、日替わり処理で昨日分の通知を消す設定、リマインダー（全部消えます）、署名通知とバックアップ通知、自動バックアップ（保存先・世代・曜日、保存ページを含める頻度・回数、Cookieを含めるかどうか、バックアップ後に自動お掃除）と同期コピー先、タイムアウト、タグ色・タグバー非表示・タグ表示順、日替わり時刻、小説モードの文字サイズと小説ドメイン設定を含む小説モード設定、タスク追加許可、共有シート追加の確認画面、Face IDロック。\n消えないもの: 登録サイト、タスク、済み記録・スタンプ、ポイント・解放、各サイトの記録（保存ページや小説の続き位置も消えません）、長押しで個別に変えたウィジェット設定（初期化とバックアップの対象外です）。")
     }
     .onAppear {
         pageDiagnosticText = PageDiagnostic.text
@@ -10279,7 +10388,29 @@ struct ContentView: View {
 
     @ViewBuilder
     private func undoBar(bottomPadding: CGFloat = 12) -> some View {
-        if let pendingUndo {
+        if pendingUndo == nil,
+           !store.deletionPendingItems.isEmpty {
+            // Deletion-pending sites keep a way back even
+            // after the undo bar was replaced by another
+            // action, until their deadline finalises them.
+            HStack(spacing: 16) {
+                Text("削除待ちのサイトが\(store.deletionPendingItems.count)件あります").lineLimit(1)
+                Button("戻す") {
+                    for item in store.deletionPendingItems {
+                        store.restoreDeleted(item, at: store.items.count)
+                    }
+                    cardDidChange()
+                }
+                .fontWeight(.semibold)
+            }
+            .font(.subheadline)
+            .padding(.horizontal, 16)
+            .padding(.vertical, 12)
+            .background(.regularMaterial, in: Capsule())
+            .shadow(radius: 6)
+            .padding(.horizontal)
+            .padding(.bottom, bottomPadding)
+        } else if let pendingUndo {
             HStack(spacing: 16) {
                 Text(pendingUndo.message).lineLimit(1)
                 Button("取り消す") { performUndo() }
@@ -10759,9 +10890,9 @@ struct ContentView: View {
         // 「消さない」 setting governs only the usual
         // per-site deletion menu, never this clear.
         PageArchiveStore.removeAll(caller: "保存ページ全削除")
-        // The remembered maximum / total episode count
-        // goes with the pages; reading positions stay.
-        novelStore.clearAllRememberedMaxEpisodes()
+        SavedPagePendingStore.removeForSites(
+            Set(store.allRegistrations.map(\.id)))
+        // Reading positions and known totals stay.
         cardDidChange()
         message = "保存したページを全部消しました。各サイトの記録は消していません。"
         Task { await updateWebsiteDataSize() }
@@ -10812,27 +10943,33 @@ struct ContentView: View {
     /// registrations. Read scope keeps the TOP and the
     /// frontmost current page onward. Never called
     /// automatically.
-    private func deleteSavedPages(_ item: LinkItem) {
+    @discardableResult
+    private func deleteSavedPages(_ item: LinkItem) -> String {
         switch store.effectiveSavedPageDeleteScope(for: item) {
         case "never":
-            return
+            return "「\(item.title)」は「消さない」設定のため、保存ページを削除しませんでした。"
         case "read":
-            novelStore.deleteReadSavedPages(for: item)
-        default:
-            // All scope for the whole group: remove
-            // through every registration so no shared
-            // copy is left under another one.
-            for registration in SameURLSiteGroup.registrations(
-                of: item, in: store.allRegistrations) {
-                PageArchiveStore.remove(itemID: registration.id, caller: "保存ページ削除")
+            let result = novelStore.deleteReadSavedPages(for: item)
+            if let newBaseURL = result.newBaseURL {
+                var updated = item
+                updated.urlString = newBaseURL.absoluteString
+                updated.baseEpisode = result.newBaseEpisode
+                store.upsert(updated)
             }
-            // Once no saved page remains, the remembered
-            // maximum / total goes too (the reading
-            // position itself stays). Read-scope deletion
-            // above keeps adjusting by the deleted count.
-            novelStore.clearRememberedMaxEpisode(for: item)
+            cardDidChange()
+            return result.message
+        default:
+            // Delete-all judgement, once: shared bodies
+            // and pending entries go too. (Detaching one
+            // registration is the other scope.)
+            PageArchiveStore.remove(
+                itemID: item.id, registeredURL: item.url,
+                scope: .deleteForAllRegistrations,
+                caller: "保存ページ削除")
+            novelStore.noteSavedPagesChanged()
+            cardDidChange()
+            return "「\(item.title)」の保存ページを削除しました。続き位置と総数は残っています。"
         }
-        cardDidChange()
     }
 
     private func prefetchProgressText(for item: LinkItem) -> String? {
@@ -11186,23 +11323,37 @@ struct ContentView: View {
     private func importPreview(for backup: PendingBackup) -> ImportPreview {
         var preview = ImportPreview()
         if let links = backup.links {
-            var seen = Set(store.items.map(\.urlString))
+            var seen = Set(store.allRegistrations.map {
+                SameURLSiteGroup.key(for: $0) ?? $0.urlString
+            })
             var additions = 0
-            for item in links where !seen.contains(item.urlString) {
-                seen.insert(item.urlString)
+            for item in links
+            where !seen.contains(
+                SameURLSiteGroup.key(for: item) ?? item.urlString) {
+                seen.insert(
+                    SameURLSiteGroup.key(for: item) ?? item.urlString)
                 additions += 1
             }
             let duplicates = links.count - additions
             var replaceSeen = Set<String>()
             var replaceCount = 0
-            for item in links where !replaceSeen.contains(item.urlString) {
-                replaceSeen.insert(item.urlString)
+            for item in links
+            where !replaceSeen.contains(
+                SameURLSiteGroup.key(for: item) ?? item.urlString) {
+                replaceSeen.insert(
+                    SameURLSiteGroup.key(for: item) ?? item.urlString)
                 replaceCount += 1
             }
             preview.linkText = "ファイル内 \(links.count)件・追加 \(additions)件・重複 \(duplicates)件・追加後 \(store.items.count + additions)件／置換後 \(replaceCount)件"
             if let pending = backup.deletionPendingLinks,
                !pending.isEmpty {
+                let expired = pending.filter {
+                    ($0.deletionPendingAt ?? .distantFuture) <= Date()
+                }.count
                 preview.linkText! += "・削除待ち \(pending.count)件"
+                if expired > 0 {
+                    preview.linkText! += "（期限切れの削除保留 \(expired)件は、リストア直後に削除が確定します）"
+                }
             }
             if let deletedTags = backup.settings?.deletedTags,
                !deletedTags.isEmpty {
@@ -11264,6 +11415,8 @@ struct ContentView: View {
             preview.novelText = "続き位置 \(progress.count)件（同じサイト \(conflicts)件）・話一覧 \(episodes.count)件"
             if settings.appearance != nil || settings.behavior != nil {
                 preview.appearanceText = "見た目・キャラクター・背景画像・アイコン・動作設定を含みます"
+            } else {
+                preview.appearanceText = "見た目・動作設定はファイルに無いため、今のものを残します（ポイント・解放も初期状態にしません）"
             }
         }
         if backup.dayRecords != nil || backup.doneHistory != nil
@@ -11279,56 +11432,6 @@ struct ContentView: View {
             preview.recordText = "記録 \(records.count)日分（同じ日 \(conflicts)日）・一言 \(noteCount)日分・写真 \(photoCount)枚・済み履歴 \(backup.doneHistory?.count ?? 0)件・ポモドーロ記録 \(backup.pomodoroRecords?.count ?? 0)件・サイト記録 \(backup.siteStorage?.count ?? 0)サイト分\(cookieText)・統合後 \(Set(dayRecords.keys).union(records.keys).count)日分／置換後 \(records.count)日分"
         }
         return preview
-    }
-
-    /// Appearance settings at their initial values, for a
-    /// restore whose file carries no appearance settings. The
-    /// values match resetSettingsToDefaults; the background
-    /// photo is deleted and the alternate icon cleared, like
-    /// there. Points / widget defaults / surface photos are
-    /// reset by their own helpers below.
-    private func resetAppearanceSettingsForImport() {
-        bearName = AppSettings.resetString(.bearName)
-        themeColorRaw = AppSettings.resetString(.themeColor)
-        bearAccessory = AppSettings.resetString(.bearAccessory)
-        bearScarfColorRaw = AppSettings.resetString(.bearScarfColor)
-        fontStyleRaw = AppSettings.resetString(.fontStyle)
-        fontSizeModeRaw = AppSettings.resetString(.fontSizeMode)
-        listFontSizeRaw = AppSettings.resetString(.listFontSize)
-        characterRaw = AppSettings.resetString(.character)
-        characterNamesRaw = AppSettings.resetString(.characterNames)
-        characterDisplayModeRaw = AppSettings.resetString(
-            .characterDisplayMode)
-        roomBackgroundModeRaw = AppSettings.resetString(
-            .roomBackgroundMode)
-        appearanceModeRaw = AppSettings.resetString(.appearanceMode)
-        showPhrase = AppSettings.resetBool(.showPhrase)
-        showDoneProgress = AppSettings.resetBool(.showDoneProgress)
-        showProgressBar = AppSettings.resetBool(.showProgressBar)
-        showTodayDecorations = AppSettings.resetBool(
-            .showTodayDecorations)
-        showDonePraise = AppSettings.resetBool(.showDonePraise)
-        listOverdueColorRaw = AppSettings.resetString(
-            .listOverdueColor)
-        seenUnlockIDsRaw = AppSettings.defaultString(.seenUnlockIDs)
-        unseenUnlockIDsRaw = AppSettings.defaultString(
-            .unseenUnlockIDs)
-        customBackgroundEnabled = AppSettings.resetBool(
-            .customBackgroundEnabled)
-        customBackgroundModeRaw = AppSettings.resetString(
-            .customBackgroundMode)
-        customBackgroundScale = AppSettings.resetDouble(
-            .customBackgroundScale)
-        customBackgroundOffsetX = AppSettings.resetDouble(
-            .customBackgroundOffsetX)
-        customBackgroundOffsetY = AppSettings.resetDouble(
-            .customBackgroundOffsetY)
-        CustomBackgroundStore.remove()
-        customBackgroundVersion += 1
-        if UIApplication.shared.supportsAlternateIcons,
-           UIApplication.shared.alternateIconName != nil {
-            setAlternateIcon(nil)
-        }
     }
 
     /// Points and theme at their initial state: no balance, no
@@ -11773,17 +11876,23 @@ struct ContentView: View {
         // progress and reminder link references after a merge.
         var linkIDMap: [String: String] = [:]
         if let links = backup.links {
-            let currentByURL = Dictionary(store.items.map { ($0.urlString, $0.id.uuidString) }, uniquingKeysWith: { first, _ in first })
+            let currentByURL = Dictionary(
+                store.allRegistrations.map {
+                    (SameURLSiteGroup.key(for: $0) ?? $0.urlString,
+                     $0.id.uuidString)
+                }, uniquingKeysWith: { first, _ in first })
             var firstIDByURL: [String: String] = [:]
             for item in links {
+                let key = SameURLSiteGroup.key(for: item)
+                    ?? item.urlString
                 if options.links == .replace {
-                    if let firstID = firstIDByURL[item.urlString] {
+                    if let firstID = firstIDByURL[key] {
                         linkIDMap[item.id.uuidString] = firstID
                     } else {
-                        firstIDByURL[item.urlString] = item.id.uuidString
+                        firstIDByURL[key] = item.id.uuidString
                         linkIDMap[item.id.uuidString] = item.id.uuidString
                     }
-                } else if let currentID = currentByURL[item.urlString] {
+                } else if let currentID = currentByURL[key] {
                     linkIDMap[item.id.uuidString] = currentID
                 } else {
                     linkIDMap[item.id.uuidString] = item.id.uuidString
@@ -11796,7 +11905,7 @@ struct ContentView: View {
             if let links = backup.links {
                 if options.links == .replace {
                     var seenURLs = Set<String>()
-                    let uniqueLinks = links.filter { seenURLs.insert($0.urlString).inserted }
+                    let uniqueLinks = links.filter { seenURLs.insert(SameURLSiteGroup.key(for: $0) ?? $0.urlString).inserted }
                     // Saved pages follow the same-URL site
                     // across the replace, even when its ID
                     // changes.
@@ -12526,16 +12635,11 @@ struct ContentView: View {
                         setAlternateIcon(iconName)
                     }
                 }
-            } else {
-                // No appearance settings in the file: the whole
-                // appearance, points/theme, widget defaults and
-                // surface photos return to their initial values.
-                resetAppearanceSettingsForImport()
-                resetPointsForImport()
-                resetWidgetDefaultsForImport()
-                resetWidgetPhotoForImport()
-                resetLiveActivityPhotoForImport()
             }
+            // No appearance settings in the file: keep the
+            // current appearance, points and unlocks.
+            // Missing items are never reset to initial
+            // values by a restore.
         }
 
         // Task-add permission settings travel with the backup but
@@ -14137,6 +14241,7 @@ extension URL: @retroactive Identifiable { public var id: String { absoluteStrin
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("7.81", ["小説サイトの基準ページURLと目次URLを分け、目次ページを複数登録して本文と目次を切り替えられるようにしました。", "小説の話数表示を「10/60(40)」のようにし、総数と保存できている一番先が分かるようにしました。", "保存ページの削除とお掃除確認を見直し、共有している保存ページを全部消すときに本文が残る問題を直しました。", "前へ・次へ判定をドメイン設定で確認・追加できるようにしました。"]),
         ("7.80", ["Dynamic Islandでくまが灰色の四角になる問題を直し、未完了の展開表示で件数が切れないようにし、設定名を『トマトを表示』に変えました。"]),
         ("7.79", ["未完了のロック画面でトマトボタンを表示しない設定を追加し、キャラクターも表示しないときは一番下の行を詰めるようにしました。"]),
         ("7.78", ["バックアップの世代数に60世代と90世代を追加し、裏処理の診断記録を追加しました。"]),
@@ -16024,6 +16129,9 @@ final class LinkEditDraft: ObservableObject {
     @Published var title: String
     @Published var memo: String
     @Published var urlString: String
+    @Published var contentsURLStrings: [String]
+    @Published var newContentsURLString = ""
+    @Published var baseEpisodeText: String
     @Published var isPinned: Bool
     @Published var isOptional: Bool
     @Published var isUpdateExcluded: Bool
@@ -16043,6 +16151,9 @@ final class LinkEditDraft: ObservableObject {
         title = item?.title ?? ""
         memo = item?.memo ?? ""
         urlString = item?.urlString ?? ""
+        contentsURLStrings =
+            item?.registeredContentsURLStrings ?? []
+        baseEpisodeText = item?.baseEpisode.map(String.init) ?? ""
         isPinned = item?.isPinned ?? false
         isOptional = item?.isOptionalSite ?? false
         isUpdateExcluded = item?.isUpdateExcludedSite ?? false
@@ -16079,6 +16190,8 @@ struct LinkEditView: View {
     /// old URL, so changing without deleting them would
     /// leave them invisible to this registration.
     @State private var showingURLChangeConfirmation = false
+    @State private var showingSavedPageDeleteConfirmation = false
+    @State private var savedPageDeleteResult: String?
     init(item: LinkItem?, categories: [String], onSave: @escaping (LinkItem) -> Void, onCardChanged: @escaping () -> Void = {}, otherRegistrationsDeleteScope: String = "all", groupRegistrationIDs: [UUID] = []) {
         original = item
         self.categories = categories
@@ -16172,42 +16285,20 @@ struct LinkEditView: View {
                     }
                     .tint(.primary)
                     .pickerStyle(.menu)
-                    Text("自動では消えません。既読は現在のページより前だけを消します。")
+                    Text("自動では消えません。既読は現在のページより前だけを消します。「消さない」は通常の保存ページ削除メニューで消せないための設定で、サイト削除が確定したときや設定の全削除では保存ページも消えます。")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
                 if let original, NovelStore.shared.isNovelURLString(draft.urlString) {
                     Section("小説モード") {
                         Button(role: .destructive) {
-                            var target = original
-                            target.savedPageDeleteMode = draft.savedPageDeleteMode
-                            if effectiveDeleteScope == "read" {
-                                NovelStore.shared
-                                    .deleteReadSavedPages(for: target)
-                            } else if effectiveDeleteScope != "never" {
-                                for id in groupRegistrationIDs.isEmpty
-                                    ? [target.id]
-                                    : groupRegistrationIDs {
-                                    PageArchiveStore.remove(
-                                        itemID: id,
-                                        caller: "保存ページクリア")
-                                }
-                                // No saved page left: the
-                                // remembered maximum / total
-                                // goes too; the reading
-                                // position itself stays.
-                                NovelStore.shared
-                                    .clearRememberedMaxEpisode(
-                                        for: target)
-                            }
-                            draft.novelCacheCleared = true
-                            onCardChanged()
+                            showingSavedPageDeleteConfirmation = true
                         } label: {
-                            Label("保存ページをクリア", systemImage: "trash")
+                            Label(effectiveDeleteScope == "read" ? "既読分の保存ページを削除" : "保存ページを全部削除", systemImage: "trash")
                         }
                         .disabled(effectiveDeleteScope == "never")
-                        if draft.novelCacheCleared {
-                            Text("保存ページを消しました。続き位置は残っています。")
+                        if let savedPageDeleteResult {
+                            Text(savedPageDeleteResult)
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
@@ -16234,11 +16325,48 @@ struct LinkEditView: View {
             .alert("URLの変更",
                    isPresented: $showingURLChangeConfirmation) {
                 Button("キャンセル", role: .cancel) {}
-                Button("削除して変更", role: .destructive) {
+                Button("変更する") {
                     save(confirmedURLChange: true)
                 }
             } message: {
-                Text("URLを変更すると、保存ページと続き位置は削除されます。よろしいですか？")
+                Text("基準ページURLを変更します。保存ページ、続き位置、話一覧、前後のつながりは消えません。別の作品の場合は、新しく小説サイトを登録し直してください。よろしいですか？")
+            }
+            .alert("保存ページを削除しますか？",
+                   isPresented: $showingSavedPageDeleteConfirmation) {
+                Button("キャンセル", role: .cancel) {}
+                Button("削除", role: .destructive) {
+                    guard let original else { return }
+                    var target = original
+                    target.savedPageDeleteMode = draft.savedPageDeleteMode
+                    if effectiveDeleteScope == "read" {
+                        let result = NovelStore.shared
+                            .deleteReadSavedPages(for: target)
+                        if let newBaseURL = result.newBaseURL,
+                           let newBaseEpisode = result.newBaseEpisode {
+                            NovelStore.shared.requestBasePageChange(
+                                item: target,
+                                newBaseURL: newBaseURL,
+                                newBaseEpisode: newBaseEpisode,
+                                reason: .readDeletion)
+                            draft.urlString = newBaseURL.absoluteString
+                            draft.baseEpisodeText = String(newBaseEpisode)
+                        }
+                        savedPageDeleteResult = result.message
+                    } else if effectiveDeleteScope != "never" {
+                        PageArchiveStore.remove(
+                            itemID: target.id,
+                            registeredURL: target.url,
+                            scope: .deleteForAllRegistrations,
+                            caller: "保存ページ削除")
+                        NovelStore.shared.noteSavedPagesChanged()
+                        savedPageDeleteResult = "保存ページを削除しました。続き位置と総数は残っています。"
+                    }
+                    onCardChanged()
+                }
+            } message: {
+                Text(effectiveDeleteScope == "read"
+                     ? "現在のページより前の既読分の保存ページだけを削除し、基準ページURLを現在のページへ移します。別の登録が必要とする分は消しません。総数は減りません。"
+                     : "このサイトの保存ページを全部削除し、保存待ちも取り消します。続き位置と総数は残ります。")
             }
         }
     }
@@ -16248,10 +16376,100 @@ struct LinkEditView: View {
         Section("リンク") {
             TextField("名前", text: $draft.title)
             TextField("メモ", text: $draft.memo)
-            TextField("URL", text: $draft.urlString)
+            TextField(NovelStore.shared.isNovelURLString(draft.urlString) ? "基準ページURL" : "URL", text: $draft.urlString)
                 .keyboardType(.URL)
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
+            if NovelStore.shared.isNovelURLString(draft.urlString) {
+                // Contents pages in registration order:
+                // the order added is 目次1・2・3ページ目.
+                // Each row can be edited, moved or removed.
+                ForEach(
+                    Array(draft.contentsURLStrings.enumerated()),
+                    id: \.offset
+                ) { index, _ in
+                    HStack(spacing: 6) {
+                        Text("目次\(index + 1)")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize()
+                        TextField(
+                            "目次URL",
+                            text: $draft.contentsURLStrings[index])
+                            .keyboardType(.URL)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                        Button {
+                            draft.contentsURLStrings.swapAt(
+                                index, index - 1)
+                        } label: {
+                            Image(systemName: "chevron.up")
+                        }
+                        .buttonStyle(.borderless)
+                        .disabled(index == 0)
+                        .accessibilityLabel(
+                            "目次\(index + 1)を上へ")
+                        Button {
+                            draft.contentsURLStrings.swapAt(
+                                index, index + 1)
+                        } label: {
+                            Image(systemName: "chevron.down")
+                        }
+                        .buttonStyle(.borderless)
+                        .disabled(
+                            index
+                                == draft.contentsURLStrings.count - 1)
+                        .accessibilityLabel(
+                            "目次\(index + 1)を下へ")
+                        Button(role: .destructive) {
+                            draft.contentsURLStrings.remove(
+                                at: index)
+                        } label: {
+                            Image(systemName: "trash")
+                        }
+                        .buttonStyle(.borderless)
+                        .accessibilityLabel(
+                            "目次\(index + 1)を削除")
+                    }
+                }
+                HStack(spacing: 6) {
+                    TextField(
+                        "目次URLを追加（任意）",
+                        text: $draft.newContentsURLString)
+                        .keyboardType(.URL)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                    Button("追加") {
+                        let value = draft.newContentsURLString
+                            .trimmingCharacters(
+                                in: .whitespacesAndNewlines)
+                        if !value.isEmpty {
+                            draft.contentsURLStrings.append(value)
+                            draft.newContentsURLString = ""
+                        }
+                    }
+                    .buttonStyle(.borderless)
+                    .disabled(draft.newContentsURLString
+                        .trimmingCharacters(
+                            in: .whitespacesAndNewlines)
+                        .isEmpty)
+                }
+                HStack {
+                    Text("基準ページが何話目か")
+                    Spacer()
+                    TextField("空欄は1話目から数える", text: $draft.baseEpisodeText)
+                        .keyboardType(.numberPad)
+                        .multilineTextAlignment(.trailing)
+                        .frame(width: 140)
+                }
+                Button(draft.isFetchingTitle ? "取得中…" : "目次URLから名前を取得") {
+                    Task { await fetchTitle(
+                        from: normalizedContentsURLs.first) }
+                }
+                .buttonStyle(.borderless)
+                .disabled(draft.isFetchingTitle
+                    || normalizedContentsURLs.isEmpty)
+            }
             HStack {
                 Button("コピーしたURLを貼る") {
                     if let copied = UIPasteboard.general.string {
@@ -16261,7 +16479,7 @@ struct LinkEditView: View {
                 .buttonStyle(.borderless)
                 Spacer()
                 Button(draft.isFetchingTitle ? "取得中…" : "名前を取得") {
-                    Task { await fetchTitle() }
+                    Task { await fetchTitle(from: normalizedURL) }
                 }
                 .buttonStyle(.borderless)
                 .disabled(draft.isFetchingTitle || normalizedURL == nil)
@@ -16317,10 +16535,7 @@ struct LinkEditView: View {
                     in: .whitespacesAndNewlines)
                 != url.absoluteString
         }
-        guard changed else { return false }
-        return !PageArchiveStore.savedPageURLs(
-            itemID: original.id,
-            registeredURL: original.url).isEmpty
+        return changed
     }
 
     private func save(confirmedURLChange: Bool = false) {
@@ -16342,31 +16557,23 @@ struct LinkEditView: View {
             showingURLChangeConfirmation = true
             return
         }
+        let contentsValues = draft.contentsURLStrings
+            + [draft.newContentsURLString]
+        let contentsURLs = normalizedContentsURLs(
+            from: contentsValues)
+        if contentsValues.contains(where: {
+            !$0.trimmingCharacters(
+                in: .whitespacesAndNewlines).isEmpty
+        }), contentsURLs.count != contentsValues.filter({
+            !$0.trimmingCharacters(
+                in: .whitespacesAndNewlines).isEmpty
+        }).count {
+            draft.errorMessage =
+                "目次URLを確認してください。同じ目次URLは重複して登録できません。"
+            return
+        }
         let startParts = Calendar.current.dateComponents([.hour, .minute], from: draft.startTime)
         let finalTitle = draft.title.trimmingCharacters(in: .whitespacesAndNewlines)
-        if confirmedURLChange, let original {
-            // Delete before the URL change is saved, while
-            // the old URL still identifies the pages. When
-            // another registration of the old URL remains,
-            // the shared pages stay for it and only this
-            // registration's catalogue rows go (the usual
-            // per-registration removal). The remembered
-            // total of this registration goes too, like a
-            // full saved-page clear. The reading position
-            // goes as well (user's decision): the new URL
-            // may point at a different work, and opening
-            // it at the old work's place would be wrong.
-            // clearProgress also drops the episode list
-            // and chain, which belong to the old work.
-            PageArchiveStore.remove(
-                itemID: original.id,
-                registeredURL: original.url,
-                caller: "登録URL変更")
-            NovelStore.shared.clearProgress(
-                for: original.id)
-            NovelStore.shared.noteSavedPagesChanged()
-            onCardChanged()
-        }
         onSave(LinkItem(
             id: original?.id ?? UUID(),
             title: finalTitle.isEmpty ? (url.host ?? "リンク") : finalTitle,
@@ -16391,13 +16598,55 @@ struct LinkEditView: View {
                 estimateMinutes: estimateMinutes,
                 startedAt: original?.startedAt,
                 lastActualSeconds: original?.lastActualSeconds,
-                savedPageDeleteMode: draft.savedPageDeleteMode
+                savedPageDeleteMode: draft.savedPageDeleteMode,
+                deletionPendingAt: original?.deletionPendingAt,
+                doneLogicalDay: original?.doneLogicalDay,
+                contentsURLString:
+                    contentsURLs.first?.absoluteString,
+                baseEpisode: Int(draft.baseEpisodeText.trimmingCharacters(in: .whitespacesAndNewlines)),
+                contentsURLStrings:
+                    contentsURLs.map(\.absoluteString)
         ))
         dismiss()
     }
 
-    private func fetchTitle() async {
-        guard let url = normalizedURL else { return }
+    /// Contents URLs as entered, normalised and
+    /// de-duplicated by the one URL identity, keeping
+    /// registration order. Invalid entries are dropped
+    /// here; `save` compares counts and refuses instead
+    /// of silently dropping one.
+    private var normalizedContentsURLs: [URL] {
+        normalizedContentsURLs(
+            from: draft.contentsURLStrings)
+    }
+
+    private func normalizedContentsURLs(
+        from values: [String]
+    ) -> [URL] {
+        var seen: Set<String> = []
+        var result: [URL] = []
+        for value in values {
+            var text = value.trimmingCharacters(
+                in: .whitespacesAndNewlines)
+            guard !text.isEmpty else { continue }
+            if !text.contains("://") {
+                text = "https://" + text
+            }
+            guard let url = URL(string: text),
+                  ["http", "https"].contains(
+                      url.scheme?.lowercased() ?? ""),
+                  url.host != nil else { continue }
+            let key = PageArchiveStore
+                .normalizedURLKey(url)
+            if seen.insert(key).inserted {
+                result.append(url)
+            }
+        }
+        return result
+    }
+
+    private func fetchTitle(from url: URL?) async {
+        guard let url else { return }
         draft.isFetchingTitle = true
         defer { draft.isFetchingTitle = false }
         do {
@@ -19136,7 +19385,11 @@ struct BrowserView: View {
     var onExitSequence: () -> Void = {}
     let onChecked: (UUID, Date, CheckFetchKind) -> Void
     let onZoomChanged: (UUID, Double?) -> Void
+    var onUpdateItem: (LinkItem) -> Void = { _ in }
     @State private var showingReloadAccessPrompt = false
+    @State private var showingBasePageConfirm = false
+    @State private var contentsRegistrationMessage: String?
+    @State private var showingLinkJudgement = false
     @State private var showingSiteTitle = false
 
     private var currentItem: LinkItem {
@@ -19185,6 +19438,11 @@ struct BrowserView: View {
                 // over the newly shown site.
                 showingSiteTitle = false
                 startNovelControllerIfNeeded()
+            }
+            .onChange(of: currentItem) { _, newItem in
+                // Base-page / contents registration edits
+                // apply to the open novel right away.
+                novelController.refreshItem(newItem)
             }
             .onChange(of: scenePhase) { _, phase in
                 if phase != .active {
@@ -19264,6 +19522,49 @@ struct BrowserView: View {
                                     .font(.headline)
                                     .fixedSize(horizontal: false,
                                                vertical: true)
+                                if isNovel, let pageURL = novelController.currentURL {
+                                    Button("このページを基準ページとする") {
+                                        showingBasePageConfirm = true
+                                    }
+                                    Button("このページを目次として登録") {
+                                        // Appended in the order
+                                        // registered: that order
+                                        // is 目次1・2・3ページ目.
+                                        // The same URL is not
+                                        // added twice.
+                                        var updated = currentItem
+                                        var list = updated
+                                            .registeredContentsURLStrings
+                                        let key = PageArchiveStore
+                                            .normalizedURLKey(pageURL)
+                                        if list.contains(where: {
+                                            URL(string: $0).map(
+                                                PageArchiveStore
+                                                    .normalizedURLKey)
+                                                == key
+                                        }) {
+                                            contentsRegistrationMessage =
+                                                "このページは既に目次として登録されています。"
+                                        } else {
+                                            list.append(
+                                                pageURL.absoluteString)
+                                            updated
+                                                .setContentsURLStrings(
+                                                    list)
+                                            onUpdateItem(updated)
+                                            contentsRegistrationMessage =
+                                                "目次\(list.count)ページ目として登録しました。"
+                                        }
+                                    }
+                                    if let contentsRegistrationMessage {
+                                        Text(contentsRegistrationMessage)
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    Button("前へ・次へ判定を確認") {
+                                        showingLinkJudgement = true
+                                    }
+                                }
                                 Button("閉じる") {
                                     showingSiteTitle = false
                                 }
@@ -19271,6 +19572,26 @@ struct BrowserView: View {
                             .padding(16)
                             .frame(maxWidth: 320, alignment: .leading)
                             .presentationCompactAdaptation(.popover)
+                            .alert("基準ページの変更", isPresented: $showingBasePageConfirm) {
+                                Button("キャンセル", role: .cancel) {}
+                                Button("変更する") {
+                                    guard let pageURL = novelController.currentURL else { return }
+                                    var updated = currentItem
+                                    updated.urlString = pageURL.absoluteString
+                                    if let episode = novelController.currentEpisode {
+                                        updated.baseEpisode = episode
+                                    }
+                                    onUpdateItem(updated)
+                                    showingSiteTitle = false
+                                }
+                            } message: {
+                                Text("今の基準ページURLを、今開いているページへ変更します。保存ページ、続き位置、話一覧、前後のつながりは消えません。")
+                            }
+                            .sheet(isPresented: $showingLinkJudgement) {
+                                NovelLinkJudgementView(
+                                    item: currentItem,
+                                    controller: novelController)
+                            }
                         }
                         Button {
                             session.move(by: 1)

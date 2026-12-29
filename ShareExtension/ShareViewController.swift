@@ -185,11 +185,15 @@ private struct ShareConfirmationView: View {
                 Section("タイトル") {
                     TextField("タイトル", text: $title)
                 }
-                Section("URL") {
+                Section {
                     Text(urlString)
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .textSelection(.enabled)
+                } header: {
+                    Text("URL")
+                } footer: {
+                    Text("このURLは基準ページURLとして登録されます。目次ページを共有した場合は、登録後にアプリの編集画面で基準ページURLと目次URLを直してください。")
                 }
                 if !availableTags.isEmpty {
                     Section("タグ") {
