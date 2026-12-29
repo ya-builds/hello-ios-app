@@ -28,7 +28,7 @@
           "version": "7.89",
           "buildVersion": "289",
           "date": "2026-12-29T08:10:10Z",
-          "localizedDescription": "毎日ちょっとずつ 7.89",
+          "localizedDescription": "- iloaderでIPAを直接入れた場合でも、ウィジェットやポモドーロ、共有シートからの追加が連動するようにしました。",
           "downloadURL": "https://github.com/ya-builds/hello-ios-app/releases/download/v7.89/HelloApp.ipa",
           "size": 16787584,
           "sha256": "5ebd1f77c5e733a59144e44004d23fae41a894da841f70f085f7a70ff88e5f36",
