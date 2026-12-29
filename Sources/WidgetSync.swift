@@ -330,7 +330,9 @@ struct LiveActivityPreviewRow: View {
             // clipping the content.
             .id("\(kind)-\(surface)-\(overduePreview)"
                 + "-\(remainingPreviewMode)"
-                + "-\(remainingPreviewShowsPomodoroButton)")
+                + "-\(remainingPreviewShowsPomodoroButton)"
+                + "-\(settings.remainingLockShowsTomatoButton)"
+                + "-\(settings.remainingLockCharacterSize.rawValue)")
             .listRowInsets(EdgeInsets(top: 8, leading: 12,
                                       bottom: 8, trailing: 12))
     }
@@ -738,6 +740,16 @@ struct RemainingStartedKindSettingsSection: View {
         }
     }
 
+    /// Remaining only; the started-entry screen passes nil
+    /// and shows no tomato row.
+    private var remainingTomatoButtonBinding: Binding<Bool>? {
+        kind == .remaining
+            ? liveActivitySettingsBinding(
+                $pomodoroSettings,
+                \.remainingLockShowsTomatoButton)
+            : nil
+    }
+
     private var widgetShowsTimeBinding: Binding<Bool> {
         switch kind {
         case .remaining:
@@ -800,6 +812,10 @@ struct RemainingStartedKindSettingsSection: View {
     /// Screen zero preview, so the Pomodoro-running state
     /// (no tomato button, its place kept beside the
     /// character) can be seen in settings as on device.
+    /// Preview state only, distinct from the saved
+    /// 「トマトボタンを表示」 setting: shown only while
+    /// that setting is on, because with it off there is
+    /// no button and no place kept to preview.
     private func remainingPreviewTomatoPicker(
         _ selection: Binding<Bool>
     ) -> some View {
@@ -839,7 +855,9 @@ struct RemainingStartedKindSettingsSection: View {
                 remainingPreviewStatePicker(
                     $lockRemainingPreviewMode)
                 if lockRemainingPreviewMode
-                    .hasNoDisplayContent {
+                    .hasNoDisplayContent,
+                   pomodoroSettings
+                    .remainingLockShowsTomatoButton {
                     remainingPreviewTomatoPicker(
                         $lockRemainingPreviewShowsPomodoroButton)
                 }
@@ -860,7 +878,8 @@ struct RemainingStartedKindSettingsSection: View {
                     lockRemainingPreviewShowsPomodoroButton)
         }
         LiveActivityLockSettingsRows(
-            kind: kind, settings: kindDisplayBinding)
+            kind: kind, settings: kindDisplayBinding,
+            remainingTomatoButton: remainingTomatoButtonBinding)
             .disabled(!isEnabled)
     }
 
@@ -1311,6 +1330,9 @@ struct LockCharacterSizePicker: View {
 struct LiveActivityLockSettingsRows: View {
     var kind: RemainingStartedKind
     @Binding var settings: LiveActivityKindDisplaySettings
+    /// Remaining Lock Screen only. Nil for started entries,
+    /// whose tomato display is unchanged and has no row.
+    var remainingTomatoButton: Binding<Bool>? = nil
 
     var body: some View {
         Group {
@@ -1373,6 +1395,16 @@ struct LiveActivityLockSettingsRows: View {
             LockCharacterSizePicker(
                 selection: $settings.lockCharacterSize)
                 .padding(.leading, 16)
+            if kind == .remaining,
+               let remainingTomatoButton {
+                Toggle("トマトボタンを表示",
+                       isOn: remainingTomatoButton)
+                    .padding(.leading, 16)
+                Text("オフにすると、未完了のロック画面でトマトボタンの場所も残しません。キャラクターの大きさも「なし」のときは、一番下の行がなくなって上の行に高さが回ります。Dynamic Islandは変わりません。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .padding(.leading, 16)
+            }
         }
     }
 
@@ -2592,7 +2624,9 @@ struct LiveActivityPreviewView: View {
             showsPauseButton:
                 settings.remainingLiveActivityShowsPause,
             additionalActionRaw: settings
-                .remainingLiveActivityAdditionalAction.rawValue)
+                .remainingLiveActivityAdditionalAction.rawValue,
+            lockShowsTomatoButton:
+                settings.remainingLockShowsTomatoButton)
     }
 
     // MARK: Layout

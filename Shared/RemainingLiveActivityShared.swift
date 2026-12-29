@@ -389,8 +389,18 @@ struct RemainingLiveActivityAttributes: ActivityAttributes {
         /// and no extra action.
         var showsPauseButton: Bool? = nil
         var additionalActionRaw: String? = nil
+        /// Tomato button on the Lock Screen. Optional so
+        /// activities started by an older version decode;
+        /// absent means shown, as before the setting. The
+        /// expanded Dynamic Island ignores this and keeps
+        /// its tomato button.
+        var lockShowsTomatoButton: Bool? = nil
 
         var showsPause: Bool { showsPauseButton ?? false }
+
+        var showsLockTomatoButton: Bool {
+            lockShowsTomatoButton ?? true
+        }
 
         var additionalAction: PhoneWidgetAdditionalAction {
             PhoneWidgetAdditionalAction(
@@ -840,7 +850,9 @@ actor RemainingLiveActivityManager {
             showsPauseButton:
                 settings.remainingLiveActivityShowsPause,
             additionalActionRaw: settings
-                .remainingLiveActivityAdditionalAction.rawValue
+                .remainingLiveActivityAdditionalAction.rawValue,
+            lockShowsTomatoButton:
+                settings.remainingLockShowsTomatoButton
         )
         let relevanceScore = LiveActivityDynamicIslandPriority
             .remainingScore(mode: settings.dynamicIslandPriorityMode)

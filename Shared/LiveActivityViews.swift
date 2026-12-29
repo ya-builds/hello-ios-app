@@ -2270,17 +2270,18 @@ struct RemainingLiveActivityLockContent: View {
     /// Zero state as one row split into columns, not two
     /// rows: tomato at the left, character beside it, and
     /// the header centred in the remaining column. The
-    /// row height is the tallest of the character (as
-    /// drawn, the existing bottom-bar height), the tomato
-    /// button (28, its existing label height) and the
-    /// header text size; with no character it is the
-    /// taller of the tomato button and the header. The
-    /// top margin is half the card height left over after
-    /// that row height, computed from the height the
-    /// Lock Screen (or the 160pt preview frame) proposes,
-    /// so the header cannot be squeezed into a separate
-    /// row above the character. Nothing is scaled down:
-    /// the character keeps its chosen size and place.
+    /// row height is the tallest of what is shown: the
+    /// character (as drawn), the tomato button (28, its
+    /// existing label height) and the header text size.
+    /// With the tomato setting off and the character size
+    /// なし, neither place is kept and the row is the
+    /// header text height alone. The top margin is half
+    /// the card height left over after that row height,
+    /// computed from the height the Lock Screen (or the
+    /// 160pt preview frame) proposes, so the header cannot
+    /// be squeezed into a separate row above the character.
+    /// Nothing is scaled down: the character keeps its
+    /// chosen size.
     private var zeroStateContent: some View {
         GeometryReader { geometry in
             let rowHeight = max(
@@ -2289,18 +2290,21 @@ struct RemainingLiveActivityLockContent: View {
             let topMargin = max(
                 0, (geometry.size.height - rowHeight) / 2)
             HStack(spacing: 8) {
-                // Keep the tomato button's place (its label
-                // is 46x28) even while Pomodoro is running
-                // and no button shows, so the character
-                // beside it does not move to the left edge.
-                // A clear placeholder reserves the place
-                // explicitly; a frame on the empty button
-                // did not on device.
-                ZStack {
-                    Color.clear
-                    tomatoButton
+                if state.showsLockTomatoButton {
+                    // Keep the tomato button's place (its
+                    // label is 46x28) even while Pomodoro
+                    // is running and no button shows, so
+                    // the character beside it does not move
+                    // to the left edge. A clear placeholder
+                    // reserves the place explicitly; a frame
+                    // on the empty button did not on device.
+                    // With the setting off, no place is kept.
+                    ZStack {
+                        Color.clear
+                        tomatoButton
+                    }
+                    .frame(width: 46, height: 28)
                 }
-                .frame(width: 46, height: 28)
                 character(size: lockCharacterSize(standard: 42))
                 Spacer(minLength: 0)
                 headerText
@@ -2311,6 +2315,17 @@ struct RemainingLiveActivityLockContent: View {
                    height: rowHeight)
             .offset(y: topMargin)
         }
+    }
+
+    /// Whether the bottom tomato/character row exists at
+    /// all on the Lock Screen. The tomato setting off and
+    /// the character size なし together remove the row;
+    /// either one shown keeps it. The character display
+    /// switch off still draws the paw fallback, so only
+    /// the size なし counts as no character here.
+    private var showsBottomBar: Bool {
+        state.showsLockTomatoButton
+            || state.lockCharacterSize != .none
     }
 
     private var tomatoButton: some View {
@@ -2338,17 +2353,26 @@ struct RemainingLiveActivityLockContent: View {
                     interactive: interactive,
                     textSize: state.lockTextSize,
                     buttonSize: state.lockButtonSize,
-                    // 160pt cap minus vertical padding (12), the
-                    // spacing (4) and the tomato/character bar,
-                    // so every chosen row fits.
-                    heightBudget: 144 - bottomBarHeight(standard: 26)
+                    // 160pt cap minus vertical padding (12);
+                    // with the tomato/character bar, also
+                    // minus the spacing (4) and the bar, so
+                    // every chosen row fits. With no bar, its
+                    // height and the spacing go to the rows.
+                    heightBudget: 148 - (showsBottomBar
+                        ? 4 + bottomBarHeight(standard: 26)
+                        : 0)
                 )
-                HStack(spacing: 8) {
-                    tomatoButton
-                    Spacer(minLength: 4)
-                    character(size: lockCharacterSize(standard: 26))
+                if showsBottomBar {
+                    HStack(spacing: 8) {
+                        if state.showsLockTomatoButton {
+                            tomatoButton
+                        }
+                        Spacer(minLength: 4)
+                        character(
+                            size: lockCharacterSize(standard: 26))
+                    }
+                    .frame(height: bottomBarHeight(standard: 26))
                 }
-                .frame(height: bottomBarHeight(standard: 26))
             } else {
                 // Rows hidden but tasks remaining: the
                 // character sits beside the header, as
@@ -2368,25 +2392,33 @@ struct RemainingLiveActivityLockContent: View {
                     EmptyView()
                 }
                 .frame(height: headerHeightWithCharacter)
-                HStack(spacing: 8) {
-                    tomatoButton
-                        .frame(height: 28)
-                    Spacer(minLength: 4)
+                if state.showsLockTomatoButton {
+                    HStack(spacing: 8) {
+                        tomatoButton
+                            .frame(height: 28)
+                        Spacer(minLength: 4)
+                    }
+                    .frame(height: 28)
                 }
-                .frame(height: 28)
             }
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 6)
     }
 
-    /// Height of the tomato/character bar; a large
-    /// character makes it taller and leaves less room
-    /// for the rows, which then scale down instead of
-    /// dropping. The rows use the small character, the
-    /// zero state the large one beside the tomato button.
+    /// Height of the tomato/character bar, from what is
+    /// shown: the tomato button's existing 28 label height
+    /// when its setting is on, and the character as drawn
+    /// (1.1 times its size) when its size is not なし. A
+    /// large character makes the bar taller and leaves
+    /// less room for the rows, which then scale down
+    /// instead of dropping. With neither shown the height
+    /// is zero and no bar is drawn. The rows use the small
+    /// character, the zero state the large one beside the
+    /// tomato button.
     private func bottomBarHeight(standard: CGFloat) -> CGFloat {
-        max(28, lockCharacterSize(standard: standard) * 1.1)
+        max(state.showsLockTomatoButton ? 28 : 0,
+            lockCharacterSize(standard: standard) * 1.1)
     }
 
     /// Height of the header row when the character sits

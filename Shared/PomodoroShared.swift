@@ -823,6 +823,13 @@ struct PomodoroSettings: Codable, Equatable {
     var remainingLockTextSize: RemainingLockTextSize = .standard
     var remainingLockButtonSize: RemainingLockButtonSize = .standard
     var remainingLockCharacterSize: RemainingLockCharacterSize = .standard
+    /// Tomato (Pomodoro start) button on the remaining-task
+    /// Lock Screen. Remaining only: the Pomodoro and
+    /// started-entry activities and the Dynamic Island keep
+    /// their own tomato display. Defaults on, matching the
+    /// look before this setting existed; absent in older
+    /// settings/backups, where it also reads as on.
+    var remainingLockShowsTomatoButton: Bool = true
     /// Compact Dynamic Island color while a shown task is
     /// overdue. Defaults to a light red, softer than the bright
     /// red used before this setting existed.
@@ -928,6 +935,7 @@ struct PomodoroSettings: Codable, Equatable {
         remainingLockTextSize: RemainingLockTextSize = .standard,
         remainingLockButtonSize: RemainingLockButtonSize = .standard,
         remainingLockCharacterSize: RemainingLockCharacterSize = .standard,
+        remainingLockShowsTomatoButton: Bool = true,
         remainingOverdueColor: RemainingOverdueColor = .lightRed,
         remainingWidgetShowsTime: Bool = false,
         remainingLiveActivityShowsPause: Bool = false,
@@ -1012,6 +1020,8 @@ struct PomodoroSettings: Codable, Equatable {
         self.remainingLockTextSize = remainingLockTextSize
         self.remainingLockButtonSize = remainingLockButtonSize
         self.remainingLockCharacterSize = remainingLockCharacterSize
+        self.remainingLockShowsTomatoButton =
+            remainingLockShowsTomatoButton
         self.remainingOverdueColor = remainingOverdueColor
         self.remainingWidgetShowsTime = remainingWidgetShowsTime
         self.remainingLiveActivityShowsPause =
@@ -1085,6 +1095,7 @@ struct PomodoroSettings: Codable, Equatable {
         case remainingLockTextSize
         case remainingLockButtonSize
         case remainingLockCharacterSize
+        case remainingLockShowsTomatoButton
         case remainingOverdueColor
         case remainingWidgetShowsTime
         case remainingLiveActivityShowsPause
@@ -1308,6 +1319,12 @@ struct PomodoroSettings: Codable, Equatable {
         remainingLockCharacterSize = try container.decodeIfPresent(
             String.self, forKey: .remainingLockCharacterSize
         ).flatMap(RemainingLockCharacterSize.init(rawValue:)) ?? .standard
+        // Absent in older settings/backups: show the tomato
+        // button, as before this setting existed.
+        remainingLockShowsTomatoButton =
+            try container.decodeIfPresent(
+                Bool.self,
+                forKey: .remainingLockShowsTomatoButton) ?? true
         // Absent in older settings/backups: light red.
         remainingOverdueColor = try container.decodeIfPresent(
             String.self, forKey: .remainingOverdueColor
@@ -1558,6 +1575,10 @@ struct PomodoroSettings: Codable, Equatable {
         try container.encode(
             remainingLockCharacterSize,
             forKey: .remainingLockCharacterSize
+        )
+        try container.encode(
+            remainingLockShowsTomatoButton,
+            forKey: .remainingLockShowsTomatoButton
         )
         try container.encode(
             remainingOverdueColor,
@@ -2073,6 +2094,8 @@ struct PomodoroSettings: Codable, Equatable {
             remainingLockTextSize: remainingLockTextSize,
             remainingLockButtonSize: remainingLockButtonSize,
             remainingLockCharacterSize: remainingLockCharacterSize,
+            remainingLockShowsTomatoButton:
+                remainingLockShowsTomatoButton,
             remainingOverdueColor: remainingOverdueColor,
             remainingWidgetShowsTime: remainingWidgetShowsTime,
             remainingLiveActivityShowsPause:

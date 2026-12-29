@@ -14137,6 +14137,7 @@ extension URL: @retroactive Identifiable { public var id: String { absoluteStrin
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("7.79", ["未完了のロック画面でトマトボタンを表示しない設定を追加し、キャラクターも表示しないときは一番下の行を詰めるようにしました。"]),
         ("7.78", ["バックアップの世代数に60世代と90世代を追加し、裏処理の診断記録を追加しました。"]),
         ("7.77", ["未完了通知ルールで通常の日と休みの日を分けられるようにし、通知ルールを複製できるようにしました。"]),
         ("7.76", ["0件のときの固定テキストの既定値を「完了」にしました。", "ロック画面の0件表示で、トマト・キャラクター・文言を同じ行に表示するようにしました。"]),
