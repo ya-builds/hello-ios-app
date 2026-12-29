@@ -14303,6 +14303,7 @@ extension URL: @retroactive Identifiable { public var id: String { absoluteStrin
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("7.86", ["時報を削除するときの確認をなくしました。", "長いチャイムの後半を、学校チャイムの「ソ・レ・ミ・ド」に直しました。", "時報とポモドーロ終了音で選べる音に「ピピッ」を追加しました。"]),
         ("7.85", ["通知設定で、時報をリマインダーの下へ移動しました。", "時報とポモドーロ終了音で選べる音に、長いチャイム・鳩時計・木琴・ピアノ・電子音・柱時計・オルゴール・小鳥を追加しました。", "小説の目次前へ・次へ文言を設定できるようにし、目次を表示している間のページ送りに使うようにしました。"]),
         ("7.84", ["小説画面でサイトメニューがチラチラし、「このサイトを閉じる」が反応しにくくなる問題を直しました。", "前へ・次へ判定でidとclassも使えるようにし、カクヨムと小説家になろうの前へ・次へリンクを初期文言へ追加しました。"]),
         ("7.83", ["前へ・次へ文言ごとに完全一致・前方一致・後方一致・部分一致を選べるようにし、優先順位の並び替えと文言のクリアもできるようにしました。"]),
@@ -17439,7 +17440,6 @@ struct ReminderListView: View, Equatable {
     @State private var showingAddRule = false
     @State private var editingTimeSignal: TimeSignal?
     @State private var showingAddTimeSignal = false
-    @State private var deletingTimeSignal: TimeSignal?
 
     var body: some View {
         NavigationStack {
@@ -17632,7 +17632,10 @@ struct ReminderListView: View, Equatable {
                         .swipeActions(edge: .trailing,
                                       allowsFullSwipe: false) {
                             Button(role: .destructive) {
-                                deletingTimeSignal = signal
+                                notificationStore
+                                    .deleteTimeSignal(
+                                        id: signal.id)
+                                onNotificationsChanged(false)
                             } label: {
                                 Label("削除", systemImage: "trash")
                             }
@@ -17758,29 +17761,6 @@ struct ReminderListView: View, Equatable {
                             id: signal.id)
                         onNotificationsChanged(false)
                     })
-            }
-            .confirmationDialog(
-                "この時報を削除しますか？",
-                isPresented: Binding(
-                    get: { deletingTimeSignal != nil },
-                    set: { if !$0 { deletingTimeSignal = nil } }),
-                titleVisibility: .visible
-            ) {
-                Button("削除する", role: .destructive) {
-                    if let signal = deletingTimeSignal {
-                        notificationStore.deleteTimeSignal(
-                            id: signal.id)
-                        onNotificationsChanged(false)
-                    }
-                    deletingTimeSignal = nil
-                }
-                Button("やめる", role: .cancel) {
-                    deletingTimeSignal = nil
-                }
-            } message: {
-                if let signal = deletingTimeSignal {
-                    Text("\(signal.displayName)（\(signal.summaryText)）を削除します。")
-                }
             }
             .onAppear {
                 Task { await notificationStore.refreshAuthorization() }

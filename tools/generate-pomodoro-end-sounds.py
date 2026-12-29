@@ -85,17 +85,18 @@ sounds = {
     "pomodoro-end-soft.caf": (
         [tone(587.3, 0.0, 1.6, 0.8, soft_partials, 1.8),
          tone(880.0, 0.5, 2.0, 0.8, soft_partials, 1.5)], 2.6),
-    # Long chime: the full school chime phrase
-    # (E5 C5 D5 G4), played twice, slower than `chime`.
+    # Long chime: the school chime phrase, first half
+    # E C D G(low), second half G(low) D E C, slower
+    # than `chime`.
     "announcement-long-chime.caf": (
         [tone(659.3, 0.0, 1.3, 0.85, soft_partials, 2.2),
          tone(523.3, 0.75, 1.3, 0.85, soft_partials, 2.2),
          tone(587.3, 1.50, 1.3, 0.85, soft_partials, 2.2),
          tone(392.0, 2.25, 1.8, 0.85, soft_partials, 1.7),
-         tone(659.3, 3.35, 1.3, 0.85, soft_partials, 2.2),
-         tone(523.3, 4.10, 1.3, 0.85, soft_partials, 2.2),
-         tone(587.3, 4.85, 1.3, 0.85, soft_partials, 2.2),
-         tone(392.0, 5.60, 2.2, 0.85, soft_partials, 1.4)], 8.0),
+         tone(392.0, 3.35, 1.3, 0.85, soft_partials, 2.2),
+         tone(587.3, 4.10, 1.3, 0.85, soft_partials, 2.2),
+         tone(659.3, 4.85, 1.3, 0.85, soft_partials, 2.2),
+         tone(523.3, 5.60, 2.2, 0.85, soft_partials, 1.4)], 8.0),
     # Cuckoo: a descending minor third, twice.
     "announcement-cuckoo.caf": (
         [tone(739.99, 0.0, 0.42, 0.9, cuckoo_partials, 5.0),
@@ -118,6 +119,10 @@ sounds = {
     "announcement-electronic.caf": (
         [tone(1567.98, 0.0, 0.16, 0.8, electronic_partials, 14.0),
          tone(1567.98, 0.26, 0.22, 0.8, electronic_partials, 11.0)], 0.7),
+    # Beep: two very short high beeps, "pipi".
+    "announcement-beep.caf": (
+        [tone(2093.0, 0.0, 0.09, 0.8, electronic_partials, 22.0),
+         tone(2093.0, 0.16, 0.11, 0.8, electronic_partials, 18.0)], 0.45),
     # Grandfather clock: two low strikes.
     "announcement-grandfather-clock.caf": (
         [tone(196.0, 0.0, 2.0, 0.95, clock_partials, 1.9),

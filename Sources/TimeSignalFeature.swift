@@ -577,7 +577,6 @@ struct TimeSignalEditView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var draft: TimeSignal
     @State private var alarmAuthorizationGranted: Bool?
-    @State private var confirmingDelete = false
     private let isNew: Bool
     private let onSave: (TimeSignal) -> Void
     private let onDelete: (() -> Void)?
@@ -661,23 +660,11 @@ struct TimeSignalEditView: View {
                 if let onDelete {
                     Section {
                         Button("この時報を削除", role: .destructive) {
-                            confirmingDelete = true
+                            onDelete()
+                            dismiss()
                         }
                     }
                 }
-            }
-            .confirmationDialog(
-                "この時報を削除しますか？",
-                isPresented: $confirmingDelete,
-                titleVisibility: .visible
-            ) {
-                Button("削除する", role: .destructive) {
-                    onDelete?()
-                    dismiss()
-                }
-                Button("やめる", role: .cancel) {}
-            } message: {
-                Text("\(draft.displayName)（\(draft.summaryText)）を削除します。")
             }
             .navigationTitle(isNew ? "時報を追加" : "時報を編集")
             .navigationBarTitleDisplayMode(.inline)

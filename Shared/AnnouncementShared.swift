@@ -51,6 +51,7 @@ enum AnnouncementSound: String, Codable, Equatable, CaseIterable {
     case grandfatherClock
     case musicBox
     case bird
+    case beep
 
     var label: String {
         switch self {
@@ -66,6 +67,7 @@ enum AnnouncementSound: String, Codable, Equatable, CaseIterable {
         case .grandfatherClock: return "柱時計"
         case .musicBox: return "オルゴール"
         case .bird: return "小鳥"
+        case .beep: return "ピピッ"
         }
     }
 
@@ -87,6 +89,7 @@ enum AnnouncementSound: String, Codable, Equatable, CaseIterable {
             return "announcement-grandfather-clock.caf"
         case .musicBox: return "announcement-music-box.caf"
         case .bird: return "announcement-bird.caf"
+        case .beep: return "announcement-beep.caf"
         }
     }
 }
