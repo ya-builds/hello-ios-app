@@ -28,7 +28,7 @@
           "version": "7.86",
           "buildVersion": "286",
           "date": "2026-12-29T07:20:04Z",
-          "localizedDescription": "毎日ちょっとずつ 7.86",
+          "localizedDescription": "- 時報を削除するときの確認をなくしました。\n- 長いチャイムの後半を、学校チャイムの「ソ・レ・ミ・ド」に直しました。\n- 時報とポモドーロ終了音で選べる音に「ピピッ」を追加しました。",
           "downloadURL": "https://github.com/ya-builds/hello-ios-app/releases/download/v7.86/HelloApp.ipa",
           "size": 16775183,
           "sha256": "5c2bb321d07f2a286666327eb826d02f34a9d11a515cac1bceede4def5a7a48d",
