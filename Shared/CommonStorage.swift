@@ -1,5 +1,17 @@
 import Foundation
 
+// Not in the public SDK headers; resolved from the
+// Security framework at link time. Used only to read
+// this process's own App Group entitlement.
+@_silgen_name("SecTaskCreateFromSelf")
+private func SecTaskCreateFromSelf(
+    _ allocator: CFAllocator?) -> CFTypeRef?
+
+@_silgen_name("SecTaskCopyValueForEntitlement")
+private func SecTaskCopyValueForEntitlement(
+    _ task: CFTypeRef, _ entitlement: CFString,
+    _ error: UnsafeMutablePointer<CFError?>?) -> CFTypeRef?
+
 /// The one App Group resolution used by the iPhone app, its
 /// widget / share extensions and the Watch app.
 ///
@@ -29,7 +41,38 @@ enum AppGroupResolver {
            let first = groups.first(where: { !$0.isEmpty }) {
             return first
         }
+        // Signers such as iloader provision a team App
+        // Group without writing ALTAppGroups. Read the
+        // groups this process was actually signed with
+        // and use one whose container is reachable, so
+        // direct iloader installs link up the same way.
+        let signed = signedAppGroups()
+        let reachable = signed.filter {
+            FileManager.default.containerURL(
+                forSecurityApplicationGroupIdentifier: $0)
+                != nil
+        }
+        if let match = reachable.first(where: {
+            $0.contains("mainichi-chotto")
+        }) ?? reachable.first {
+            return match
+        }
         return fallbackID
+    }
+
+    /// App Groups in this process's own signature, read
+    /// through the Security framework's task API. Empty
+    /// when the API is unavailable or no group was
+    /// granted; callers then use the fallback ID.
+    private static func signedAppGroups() -> [String] {
+        guard let task = SecTaskCreateFromSelf(nil),
+              let value = SecTaskCopyValueForEntitlement(
+                task,
+                "com.apple.security.application-groups"
+                    as CFString,
+                nil)
+        else { return [] }
+        return (value as? [String]) ?? []
     }
 
     static func isAvailable(fallbackID: String) -> Bool {
