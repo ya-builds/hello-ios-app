@@ -965,7 +965,7 @@ struct TaskImportPreviewView: View {
 
     private var siteDomainGroups: [SiteDomainGroup] {
         Dictionary(grouping: siteItems, by: \.host)
-            .map { host, items in
+            .map { (host: String, items: [SiteImportItem]) -> SiteDomainGroup in
                 SiteDomainGroup(
                     host: host,
                     total: items.count,
