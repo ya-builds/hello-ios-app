@@ -13,12 +13,14 @@ import UIKit
 /// removed or changed, note deleted, backup replaced) are pruned
 /// after each save/import.
 enum DailyNotePhotoStore {
-    private static let cache = NSCache<NSString, UIImage>()
-    /// Resized JPEG copies by file name + longest side.
-    /// File names are fresh UUIDs on every photo change,
-    /// so a cached copy can never be a stale photo.
-    private static let resizedCache =
-        NSCache<NSString, NSData>()
+    /// One bounded cache (the 写真キャッシュの上限
+    /// setting, 16 MB until set) for full
+    /// images, display-size thumbnails and resized
+    /// JPEG copies together, the same shape as task
+    /// photos. File names are fresh UUIDs on every
+    /// photo change, so a cached copy can never be a
+    /// stale photo.
+    private static let cache = BoundedPhotoCache.make()
 
     private static var directory: URL {
         let base = FileManager.default.urls(for: .applicationSupportDirectory,
@@ -52,15 +54,35 @@ enum DailyNotePhotoStore {
         return try? Data(contentsOf: fileURL(fileName))
     }
 
+    /// Whether the photo file is there, without
+    /// reading or decoding it: the list strip asks
+    /// this instead of loading the whole image just
+    /// to know a photo exists.
+    static func hasPhoto(fileName: String?) -> Bool {
+        guard let fileName, !fileName.isEmpty
+        else { return false }
+        return FileManager.default.fileExists(
+            atPath: fileURL(fileName).path)
+    }
+
     static func loadImage(fileName: String?) -> UIImage? {
         guard let fileName, !fileName.isEmpty else { return nil }
-        if let cached = cache.object(forKey: fileName as NSString) {
-            return cached
-        }
-        guard let data = loadData(fileName: fileName),
-              let image = UIImage(data: data) else { return nil }
-        cache.setObject(image, forKey: fileName as NSString)
-        return image
+        return BoundedPhotoCache.fullImage(
+            cache: cache, fileName: fileName,
+            fileURL: fileURL(fileName))
+    }
+
+    static func loadImage(
+        fileName: String?, displaySize: CGSize,
+        displayScale: CGFloat
+    ) -> UIImage? {
+        guard let fileName, !fileName.isEmpty
+        else { return nil }
+        return BoundedPhotoCache.displayImage(
+            cache: cache, fileName: fileName,
+            fileURL: fileURL(fileName),
+            displaySize: displaySize,
+            displayScale: displayScale)
     }
 
     /// Small JPEG copy for surfaces without a shared file
@@ -70,8 +92,10 @@ enum DailyNotePhotoStore {
         fileName: String, maxSide: CGFloat,
         compressionQuality: CGFloat
     ) -> Data? {
-        let key = "\(fileName)|\(maxSide)" as NSString
-        if let cached = resizedCache.object(forKey: key) {
+        let key = "jpeg|\(fileName)|\(maxSide)"
+            + "|\(compressionQuality)"
+        if let cached = cache.object(
+            forKey: key as NSString) as? NSData {
             return cached as Data
         }
         guard let image = loadImage(fileName: fileName)
@@ -88,7 +112,9 @@ enum DailyNotePhotoStore {
         guard let data = resized.jpegData(
             compressionQuality: compressionQuality)
         else { return nil }
-        resizedCache.setObject(data as NSData, forKey: key)
+        cache.setObject(
+            data as NSData, forKey: key as NSString,
+            cost: data.count)
         return data
     }
 
@@ -97,13 +123,17 @@ enum DailyNotePhotoStore {
     static func pruneUnreferenced(referenced: Set<String>) {
         let files = (try? FileManager.default.contentsOfDirectory(
             at: directory, includingPropertiesForKeys: nil)) ?? []
+        var pruned = false
         for file in files where !referenced.contains(file.lastPathComponent) {
-            cache.removeObject(forKey: file.lastPathComponent as NSString)
-            // Resized copies are keyed with a suffix; the
-            // cache is small and evicts on its own, and a
-            // pruned file name is never reused.
+            pruned = true
             try? FileManager.default.removeItem(at: file)
         }
+        // Cached copies are keyed by size as well as
+        // file name, and a pruned file name is never
+        // reused; dropping the whole bounded cache on
+        // this prune is simpler than tracking every
+        // size, and photos reload from file.
+        if pruned { cache.removeAllObjects() }
     }
 }
 
@@ -114,9 +144,16 @@ struct DailyNotePhotoView: View {
     var width: CGFloat?
     var height: CGFloat
     var cornerRadius: CGFloat = 10
+    @Environment(\.displayScale) private var displayScale
 
     var body: some View {
-        if let image = DailyNotePhotoStore.loadImage(fileName: fileName) {
+        if let image = DailyNotePhotoStore.loadImage(
+            fileName: fileName,
+            displaySize: CGSize(
+                width: width
+                    ?? UIScreen.main.bounds.width,
+                height: height),
+            displayScale: displayScale) {
             Image(uiImage: image)
                 .resizable()
                 .scaledToFill()

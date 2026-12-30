@@ -212,6 +212,28 @@ enum PageArchiveStore {
     /// user cleared saved pages does not reappear afterwards.
     private static var clearGeneration = 0
 
+    /// Called after saved pages change through any
+    /// entrance here (save, deletion, extraction,
+    /// transfer, restore placement), with the site IDs
+    /// whose pages changed, or nil when every site may
+    /// have changed (all-pages clear, replace restore).
+    /// This is the one signal the novel episode numbers
+    /// are refreshed from, so an entrance that forgets
+    /// to announce itself cannot leave the list numbers
+    /// stale: every mutation below goes through here.
+    /// The handler is called with the lock still held
+    /// on some paths, so it must not read saved pages
+    /// synchronously; NovelStore hops to the main actor
+    /// and counts from the database catalogue there.
+    static var savedPagesChangedHandler:
+        ((Set<UUID>?) -> Void)?
+
+    private static func notifySavedPagesChanged(
+        _ siteIDs: Set<UUID>?
+    ) {
+        savedPagesChangedHandler?(siteIDs)
+    }
+
     /// Proof of when a save began, for the clear race above.
     /// Capture it before the asynchronous work (loading,
     /// archive creation) and pass it to `save`.
@@ -1918,6 +1940,9 @@ enum PageArchiveStore {
                 pages: deduplicated(
                     pagesInDirectoryLocked(sharedDir)))
         }
+        if changed {
+            notifySavedPagesChanged(Set(context.siblingIDs))
+        }
     }
 
     /// Catalogue rows for every registration sharing these
@@ -1942,7 +1967,12 @@ enum PageArchiveStore {
                         etag: page.etag,
                         lastModified: page.lastModified,
                         byteCount: byteCount,
-                        extractedByteCount: page.novelBytes))
+                        extractedByteCount: page.novelBytes,
+                        novelTitle: page.novelTitle,
+                        novelPreviousURL:
+                            page.novelPreviousURL,
+                        novelNextURL: page.novelNextURL,
+                        hasNovelText: page.hasNovelText))
             }
         }
     }
@@ -2296,7 +2326,13 @@ enum PageArchiveStore {
                         byteCount: discarding
                             ? 0 : Int64(data.count),
                         extractedByteCount:
-                            installed.novelBytes))
+                            installed.novelBytes,
+                        novelTitle: metadata.novelTitle,
+                        novelPreviousURL:
+                            metadata.novelPreviousURL,
+                        novelNextURL: metadata.novelNextURL,
+                        hasNovelText:
+                            installed.hasNovelText))
                 catalogSucceeded = catalogSucceeded && ok
             }
         }
@@ -2308,6 +2344,7 @@ enum PageArchiveStore {
                 + " 重複候補=\(candidates.count) 重複削除=\(duplicateDeleted)/\(duplicateBytes)"
                 + " 重複失敗=\(duplicateFailed) owners=\(ownersSucceeded)"
                 + " 目録更新=\(catalogAttempted)/\(catalogSucceeded)")
+        notifySavedPagesChanged(Set(context.siblingIDs))
         return true
     }
 
@@ -2366,7 +2403,11 @@ enum PageArchiveStore {
                     etag: page.etag,
                     lastModified: page.lastModified,
                     byteCount: byteCount,
-                    extractedByteCount: page.novelBytes))
+                    extractedByteCount: page.novelBytes,
+                    novelTitle: page.novelTitle,
+                    novelPreviousURL: page.novelPreviousURL,
+                    novelNextURL: page.novelNextURL,
+                    hasNovelText: page.hasNovelText))
             }
         }
         return entries.sorted {
@@ -2793,10 +2834,18 @@ enum PageArchiveStore {
                             lastModified: page.lastModified,
                             byteCount: page.byteCount,
                             extractedByteCount:
-                                page.extractedByteCount))
+                                page.extractedByteCount,
+                            novelTitle: page.novelTitle,
+                            novelPreviousURL:
+                                page.novelPreviousURL,
+                            novelNextURL: page.novelNextURL,
+                            hasNovelText:
+                                page.stagedNovelTextURL
+                                != nil))
                 }
             }
         }
+        notifySavedPagesChanged(nil)
     }
 
     /// Add restore: only pages the destination site does
@@ -2921,7 +2970,13 @@ enum PageArchiveStore {
                             lastModified: page.lastModified,
                             byteCount: page.byteCount,
                             extractedByteCount:
-                                page.extractedByteCount))
+                                page.extractedByteCount,
+                            novelTitle: page.novelTitle,
+                            novelPreviousURL:
+                                page.novelPreviousURL,
+                            novelNextURL: page.novelNextURL,
+                            hasNovelText:
+                                installed.hasNovelText))
                 }
             }
         }
@@ -2929,6 +2984,8 @@ enum PageArchiveStore {
             diagnostic(
                 "移行 種別=追加リストア 移動=\(added) 削除=0 失敗=0")
         }
+        notifySavedPagesChanged(
+            Set(restored.map(\.destinationID)))
         return added
     }
 
@@ -3118,7 +3175,12 @@ enum PageArchiveStore {
                         etag: metadata.etag,
                         lastModified: metadata.lastModified,
                         byteCount: byteCount,
-                        extractedByteCount: page.novelBytes))
+                        extractedByteCount: page.novelBytes,
+                        novelTitle: page.novelTitle,
+                        novelPreviousURL:
+                            page.novelPreviousURL,
+                        novelNextURL: page.novelNextURL,
+                        hasNovelText: page.hasNovelText))
             }
         }
         return true
@@ -3317,6 +3379,7 @@ enum PageArchiveStore {
                 context: context,
                 pages: savedPagesLocked(context))
         }
+        notifySavedPagesChanged(Set(context.siblingIDs))
         return result
     }
 
@@ -3410,10 +3473,34 @@ enum PageArchiveStore {
         updateChainLinksLocked(
             in: siteDirectory, folderName: base)
         if canSyncCatalog {
-            syncCatalogLocked(
-                context: context,
-                pages: savedPagesLocked(context))
+            // Only this page's catalogue row changes;
+            // syncing every page here scanned the whole
+            // site folder on each extraction.
+            for siteID in context.siblingIDs {
+                CoreDatabase.upsertSavedPageCatalog(
+                    SavedPageCatalogEntry(
+                        siteID: siteID,
+                        urlString: page.pageURL
+                            .absoluteString,
+                        normalizedURL: key,
+                        fileName: page.archiveURL
+                            .lastPathComponent,
+                        savedAt: page.savedAt,
+                        firstSavedAt: page.firstSavedAt,
+                        etag: page.etag,
+                        lastModified: page.lastModified,
+                        byteCount: page.hasArchive
+                            ? fileBytes(page.archiveURL) : 0,
+                        extractedByteCount:
+                            page.novelBytes,
+                        novelTitle: metadata.novelTitle,
+                        novelPreviousURL:
+                            metadata.novelPreviousURL,
+                        novelNextURL: metadata.novelNextURL,
+                        hasNovelText: true))
+            }
         }
+        notifySavedPagesChanged(Set(context.siblingIDs))
         return true
     }
 
@@ -3512,6 +3599,8 @@ enum PageArchiveStore {
                 syncCatalogLocked(
                     context: destination, pages: pages)
             }
+            notifySavedPagesChanged(
+                Set([sourceID, destinationID]))
             return
         }
         guard let destinationDir = destination.storageDirectory
@@ -3600,9 +3689,16 @@ enum PageArchiveStore {
                         etag: page.etag,
                         lastModified: page.lastModified,
                         byteCount: byteCount,
-                        extractedByteCount: page.novelBytes))
+                        extractedByteCount: page.novelBytes,
+                        novelTitle: page.novelTitle,
+                        novelPreviousURL:
+                            page.novelPreviousURL,
+                        novelNextURL: page.novelNextURL,
+                        hasNovelText: page.hasNovelText))
             }
         }
+        notifySavedPagesChanged(
+            Set([sourceID, destinationID]))
     }
 
     /// Rewrites a shared directory's owners record to
@@ -3783,6 +3879,7 @@ enum PageArchiveStore {
                 + " 失敗=\(failed)"
                 + " sibling=\(source.siblingIDs.count)"
                 + "→\(destination.siblingIDs.count)")
+        notifySavedPagesChanged(Set([itemID]))
         return failed == 0
     }
 
@@ -3914,6 +4011,7 @@ enum PageArchiveStore {
                     + " sibling=\(context.siblingIDs.count)"
                     + " 範囲=\(deletesBody ? "全登録" : "切り離し")")
         }
+        notifySavedPagesChanged(Set(context.siblingIDs))
         return result
     }
 
@@ -4010,6 +4108,7 @@ enum PageArchiveStore {
                 + " 目録削除=\(result.catalogRemovalAttempted)/\(result.catalogRemovalSucceeded)"
                 + " sibling=\(context.siblingIDs.count)"
                 + " 範囲=\(scope == .deleteForAllRegistrations ? "全登録" : "切り離し")")
+        notifySavedPagesChanged(Set(context.siblingIDs))
         return result
     }
 
@@ -4071,6 +4170,7 @@ enum PageArchiveStore {
             }
         }
         SavedPagePendingStore.removeForSites([itemID])
+        notifySavedPagesChanged([itemID])
         return result
     }
 
@@ -4615,6 +4715,7 @@ enum PageArchiveStore {
                 + " ファイル削除=\(result.fileRemovalSucceeded)"
                 + " 目録削除=\(result.catalogRemovalAttempted)/\(result.catalogRemovalSucceeded)"
                 + " 残す=\(keptItemIDs.count)")
+        notifySavedPagesChanged(nil)
         return result
     }
 

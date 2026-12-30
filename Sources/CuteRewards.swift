@@ -193,9 +193,37 @@ enum CustomBackgroundStore {
             .appendingPathComponent("custom-background.jpg")
     }
 
+    /// The one background image, held in memory at
+    /// its saved size (long side at most 2048
+    /// pixels): the list background and the settings
+    /// preview read this instead of reading and
+    /// decoding the file on every redraw. Every
+    /// change goes through `save` / `saveData` /
+    /// `remove` below (choosing a photo, deleting
+    /// it, a restore, a settings reset), and each of
+    /// those replaces or clears the held image, so
+    /// it can never be a stale photo. `cacheLoaded`
+    /// tells "no image" apart from "not read yet".
+    private static let cacheLock = NSLock()
+    private static var cachedImage: UIImage?
+    private static var cacheLoaded = false
+
     static func loadImage() -> UIImage? {
-        guard let data = try? Data(contentsOf: fileURL) else { return nil }
-        return UIImage(data: data)
+        cacheLock.lock()
+        defer { cacheLock.unlock() }
+        if cacheLoaded { return cachedImage }
+        let image = (try? Data(contentsOf: fileURL))
+            .flatMap { UIImage(data: $0) }
+        cachedImage = image
+        cacheLoaded = true
+        return image
+    }
+
+    private static func hold(_ image: UIImage?) {
+        cacheLock.lock()
+        cachedImage = image
+        cacheLoaded = true
+        cacheLock.unlock()
     }
 
     static func save(_ image: UIImage) -> Bool {
@@ -209,6 +237,7 @@ enum CustomBackgroundStore {
         guard let data = resized.jpegData(compressionQuality: 0.86) else { return false }
         do {
             try data.write(to: fileURL, options: .atomic)
+            hold(resized)
             return true
         } catch {
             return false
@@ -217,6 +246,7 @@ enum CustomBackgroundStore {
 
     static func remove() {
         try? FileManager.default.removeItem(at: fileURL)
+        hold(nil)
     }
 
     static func loadData() -> Data? {
@@ -224,9 +254,10 @@ enum CustomBackgroundStore {
     }
 
     static func saveData(_ data: Data) -> Bool {
-        guard UIImage(data: data) != nil else { return false }
+        guard let image = UIImage(data: data) else { return false }
         do {
             try data.write(to: fileURL, options: .atomic)
+            hold(image)
             return true
         } catch {
             return false

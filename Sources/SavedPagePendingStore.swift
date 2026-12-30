@@ -70,6 +70,43 @@ enum SameURLSiteGroup {
             ?? ownTiming(of: item, global: global)
     }
 
+    /// The same judgement for many registrations at once:
+    /// every registration is grouped by its URL key once,
+    /// then each item reads its group's strictest timing.
+    /// The list rows use this so drawing N rows does not
+    /// scan all registrations N times. Results match
+    /// `effectiveTiming(for:in:global:)` item by item,
+    /// including a registration with no usable URL (its
+    /// own timing) and one missing from `all` (its group
+    /// is empty, so its own timing, as before).
+    static func effectiveTimings(
+        for items: [LinkItem], in all: [LinkItem],
+        global: CheckTiming
+    ) -> [UUID: CheckTiming] {
+        var strictestByKey: [String: CheckTiming] = [:]
+        for registration in all {
+            guard let groupKey = key(for: registration)
+            else { continue }
+            let own = ownTiming(of: registration, global: global)
+            if let current = strictestByKey[groupKey] {
+                strictestByKey[groupKey] = stricter(current, own)
+            } else {
+                strictestByKey[groupKey] = own
+            }
+        }
+        var result: [UUID: CheckTiming] = [:]
+        for item in items {
+            if let groupKey = key(for: item),
+               let strictest = strictestByKey[groupKey] {
+                result[item.id] = strictest
+            } else {
+                result[item.id] = ownTiming(
+                    of: item, global: global)
+            }
+        }
+        return result
+    }
+
     /// Hardness order for the saved-page deletion scope;
     /// larger is harder to delete.
     static func deleteHardness(of scope: String) -> Int {
@@ -1048,7 +1085,7 @@ enum SavedPagePendingProcessor {
         if NovelStore.shared.isNovel(site) {
             NovelStore.shared.noteRememberedTotal(for: site)
         }
-        NovelStore.shared.noteSavedPagesChanged()
+        NovelStore.shared.noteSavedPagesChanged(for: site)
     }
 
     private static func isEligible(

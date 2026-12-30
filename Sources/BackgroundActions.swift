@@ -3153,6 +3153,7 @@ enum CombinedBackupBuilder {
             backupIncludeCookies: AppSettings.bool(.autoBackupIncludeCookies),
             backupCleanupAfterBackup: AppSettings.bool(.autoBackupCleanupAfterBackup),
             pointsRecordRetentionDays: AppSettings.int(.pointsRecordRetentionDays),
+            photoCacheLimitMB: AppSettings.int(.photoCacheLimitMB),
             backupSavedPagesFrequency: BackupSettingsStore.shared.savedPagesFrequency,
             backupSavedPagesEveryCount: BackupSettingsStore.shared.savedPagesEveryCount,
             deletedTags: deletedTags,

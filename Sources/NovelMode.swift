@@ -1098,6 +1098,19 @@ final class NovelStore: ObservableObject {
     /// rows kept showing the pre-fetch numbers until the
     /// list was rebuilt for another reason.
     @Published private(set) var savedPagesVersion = 0
+    /// Episode numbers held in the database
+    /// (`novel_episode_numbers`), by registration ID.
+    /// The list / card rows read only this: no folder
+    /// scan, no metadata reading, no counting while
+    /// drawing or scrolling. Written when a page is
+    /// saved or deleted (one page at a time, so the
+    /// row's numbers move during prefetch too), when
+    /// the reader moves, and when the base page or
+    /// the novel domains change. A registration with
+    /// no row here shows no numbers and no unread dot
+    /// until its next save or read writes one.
+    @Published private(set) var episodeNumbersByItem:
+        [String: NovelEpisodeNumbersRecord] = [:]
     /// How many times the user themselves moved the
     /// reading position (opening / scrolling an episode
     /// page), per item. Update processing snapshots the
@@ -1195,10 +1208,314 @@ final class NovelStore: ObservableObject {
             episodeChainEndsByItem[targetID.uuidString] =
                 episodeChainEndsByItem[sourceID.uuidString]
         }
+        if let target = registration(for: targetID) {
+            refreshEpisodeNumbers(for: target)
+        }
     }
 
-    func noteSavedPagesChanged() {
+    /// Saved pages changed through a caller that knows
+    /// the registration: refresh that site's held
+    /// numbers (and its same-URL registrations') right
+    /// away. Callers without a registration only bump
+    /// the version; the archive store's own signal
+    /// (`handleSavedPagesChanged`) refreshes the
+    /// numbers for every entrance, including those.
+    func noteSavedPagesChanged(for item: LinkItem? = nil) {
         savedPagesVersion += 1
+        if let item {
+            refreshEpisodeNumbers(for: item)
+        }
+    }
+
+    // MARK: - Held episode numbers
+
+    /// The numbers the list / card rows and the novel
+    /// bar read. A plain dictionary lookup: drawing or
+    /// scrolling the list never counts, never reads
+    /// the database and never touches saved-page
+    /// files. Nil until a save, a read or another
+    /// change writes the row.
+    func heldEpisodeNumbers(
+        for item: LinkItem
+    ) -> NovelEpisodeNumbersRecord? {
+        episodeNumbersByItem[item.id.uuidString]
+    }
+
+    /// The archive store's change signal: only the
+    /// changed sites' numbers are reloaded and
+    /// rewritten (their same-URL registrations share
+    /// the saved pages, so they are included), never
+    /// the whole list. Nil means every site may have
+    /// changed (all-pages clear, replace restore).
+    /// Each saved page signals separately, so during
+    /// prefetch the row's total / furthest saved /
+    /// difference move one episode at a time.
+    func handleSavedPagesChanged(_ ids: Set<UUID>?) {
+        savedPagesVersion += 1
+        guard let ids else {
+            refreshAllEpisodeNumbers()
+            return
+        }
+        let items = registrationsExpandingSameURL(ids)
+        let known = Set(items.map(\.id))
+        for id in ids where !known.contains(id) {
+            // No such registration any more (deleted):
+            // its held numbers go with it.
+            storeEpisodeNumbers(nil, for: id)
+        }
+        refreshEpisodeNumbers(clustersOf: items)
+    }
+
+    /// Refreshes one registration and its same-URL
+    /// registrations. The passed registration is
+    /// taken as current (a just-edited base page is
+    /// not read back from the database); siblings are
+    /// loaded by ID only.
+    func refreshEpisodeNumbers(for item: LinkItem) {
+        var group = [item]
+        if let key = SameURLSiteGroup.key(for: item) {
+            let siblingIDs = Set(
+                CoreDatabase.siteRegisteredURLs()
+                    .compactMap { id, urlString -> UUID? in
+                        guard id != item.id,
+                              let url = URL(
+                                  string: urlString),
+                              PageArchiveStore
+                                  .normalizedRegisteredURLKey(
+                                      url) == key
+                        else { return nil }
+                        return id
+                    })
+            group += CoreDatabase.loadSites(ids: siblingIDs)
+        }
+        refreshEpisodeNumbers(group: group)
+    }
+
+    /// Every registration, for the changes that can
+    /// move any site's numbers: the novel domains or
+    /// the mode itself changed, a restore, or every
+    /// saved page was cleared. Not used for an
+    /// ordinary save or read.
+    func refreshAllEpisodeNumbers() {
+        let items = allRegistrations(fresh: true)
+        let known = Set(items.map(\.id.uuidString))
+        for key in Array(episodeNumbersByItem.keys)
+        where !known.contains(key) {
+            if let id = UUID(uuidString: key) {
+                storeEpisodeNumbers(nil, for: id)
+            }
+        }
+        refreshEpisodeNumbers(clustersOf: items)
+    }
+
+    private func registrationsExpandingSameURL(
+        _ ids: Set<UUID>
+    ) -> [LinkItem] {
+        var items = CoreDatabase.loadSites(ids: ids)
+        let keys = Set(items.compactMap {
+            SameURLSiteGroup.key(for: $0)
+        })
+        guard !keys.isEmpty else { return items }
+        let siblingIDs = Set(
+            CoreDatabase.siteRegisteredURLs()
+                .compactMap { id, urlString -> UUID? in
+                    guard !ids.contains(id),
+                          let url = URL(string: urlString),
+                          keys.contains(
+                              PageArchiveStore
+                                  .normalizedRegisteredURLKey(
+                                      url))
+                    else { return nil }
+                    return id
+                })
+        items += CoreDatabase.loadSites(ids: siblingIDs)
+        return items
+    }
+
+    private func refreshEpisodeNumbers(
+        clustersOf items: [LinkItem]
+    ) {
+        var clusters: [String: [LinkItem]] = [:]
+        for item in items {
+            let key = SameURLSiteGroup.key(for: item)
+                ?? "id:" + item.id.uuidString
+            clusters[key, default: []].append(item)
+        }
+        for cluster in clusters.values {
+            refreshEpisodeNumbers(group: cluster)
+        }
+    }
+
+    /// Counts one same-URL group's numbers from the
+    /// database catalogue and the remembered chains
+    /// and position, and writes each registration's
+    /// row. No saved-page folder is scanned and no
+    /// metadata file is read: the catalogue rows
+    /// carry the title / previous / next recorded at
+    /// save time, copied there from the page's record
+    /// when it was saved. The counting itself is the
+    /// existing one (chain order from the base page,
+    /// contents pages excluded, total is the larger
+    /// of the remembered total and the furthest
+    /// connected saved page); a disconnected segment
+    /// is simply not counted, and conflicting
+    /// relations make the connected range undecided
+    /// exactly as before, never guessed.
+    private func refreshEpisodeNumbers(
+        group: [LinkItem]
+    ) {
+        guard !group.isEmpty else { return }
+        let contentsKeys = Set(group.flatMap {
+            contentsURLs(for: $0).map(
+                PageArchiveStore.normalizedURLKey)
+        })
+        // The group's saved pages, from the catalogue
+        // rows of just these registrations.
+        var entryByKey: [String: SavedPageCatalogEntry]
+            = [:]
+        for registration in group {
+            for entry in CoreDatabase.savedPageCatalog(
+                siteID: registration.id)
+            where entryByKey[entry.normalizedURL] == nil {
+                entryByKey[entry.normalizedURL] = entry
+            }
+        }
+        let savedKeys = Set(entryByKey.keys)
+            .subtracting(contentsKeys)
+        // Relation segments: the remembered chains
+        // plus each saved page's recorded previous /
+        // next from the catalogue.
+        var rawSegments: [[String]] = []
+        for registration in group {
+            rawSegments += episodeChainsByItem[
+                registration.id.uuidString] ?? []
+        }
+        for entry in entryByKey.values {
+            if contentsKeys.contains(
+                entry.normalizedURL) { continue }
+            func usable(_ urlString: String?) -> String? {
+                guard let urlString,
+                      let url = URL(string: urlString),
+                      !contentsKeys.contains(
+                          PageArchiveStore
+                              .normalizedURLKey(url)),
+                      PageArchiveStore.normalizedURLKey(url)
+                          != entry.normalizedURL
+                else { return nil }
+                return urlString
+            }
+            var segment: [String] = []
+            if let previous = usable(
+                entry.novelPreviousURL) {
+                segment.append(previous)
+            }
+            segment.append(entry.urlString)
+            if let next = usable(entry.novelNextURL) {
+                segment.append(next)
+            }
+            if segment.count > 1 {
+                rawSegments.append(segment)
+            }
+        }
+        for target in group {
+            guard isNovel(target) else {
+                storeEpisodeNumbers(nil, for: target.id)
+                continue
+            }
+            let numbers = connectedEpisodeNumbers(
+                for: target, rawSegments: rawSegments)
+            let connectedSaved = numbers.map { numbers in
+                savedKeys.compactMap { numbers[$0] }
+                    .sorted()
+            }
+            let furthest = connectedSaved?.last
+            var progress = progress(for: target)
+            // A furthest connected saved page is a page
+            // that was saved successfully, so the
+            // remembered total rises to it here, for
+            // every save entrance alike (only ever
+            // raised, and only for a registration that
+            // has a reading position, as before).
+            if let furthest, var held = progress,
+               furthest > (held.rememberedTotalEpisodes
+                   ?? 0) {
+                held.rememberedTotalEpisodes = furthest
+                progressByItem[target.id.uuidString] = held
+                progress = held
+            }
+            let unopenedCurrent = progress == nil
+                ? connectedSaved?.first(where: {
+                    $0 == baseEpisode(for: target)
+                })
+                : nil
+            let current = progress
+                .flatMap { URL(string: $0.urlString) }
+                .flatMap {
+                    numbers?[PageArchiveStore
+                        .normalizedURLKey($0)]
+                }
+                ?? progress?.currentEpisode
+                ?? unopenedCurrent
+            let remembered =
+                progress?.rememberedTotalEpisodes
+            let total = [remembered, furthest]
+                .compactMap { $0 }.max()
+            let episodeNumbers = EpisodeNumbers(
+                current: current,
+                total: (total ?? 0) > 0 ? total : nil,
+                furthestSavedConnected: numbers == nil
+                    ? nil : (furthest ?? 0))
+            let difference: Int
+            if let total = episodeNumbers.total {
+                let unread = current.map {
+                    total - $0
+                } ?? 0
+                let unsaved = episodeNumbers
+                    .furthestSavedConnected
+                    .map { total - $0 } ?? 0
+                let value = max(unread, unsaved)
+                difference = value >= 1 ? value : 0
+            } else {
+                difference = 0
+            }
+            let progressText: String?
+            if episodeNumbers.total == nil
+                || (current == nil && progress == nil) {
+                progressText = nil
+            } else {
+                progressText = episodeNumbers.text
+            }
+            storeEpisodeNumbers(
+                NovelEpisodeNumbersRecord(
+                    currentEpisode: current,
+                    totalEpisodes:
+                        episodeNumbers.total,
+                    furthestSavedEpisode: episodeNumbers
+                        .furthestSavedConnected,
+                    difference: difference,
+                    progressText: progressText),
+                for: target.id)
+        }
+    }
+
+    /// Writes one registration's numbers to the
+    /// database and memory, only when they changed,
+    /// so an unchanged refresh does not redraw the
+    /// list row.
+    private func storeEpisodeNumbers(
+        _ record: NovelEpisodeNumbersRecord?,
+        for id: UUID
+    ) {
+        let key = id.uuidString
+        guard episodeNumbersByItem[key] != record
+        else { return }
+        if let record {
+            episodeNumbersByItem[key] = record
+        } else {
+            episodeNumbersByItem.removeValue(forKey: key)
+        }
+        CoreDatabase.saveNovelEpisodeNumbers(
+            siteID: id, record: record)
     }
 
     private nonisolated static var settingsKey: String {
@@ -1232,6 +1549,25 @@ final class NovelStore: ObservableObject {
         episodeChainStartsByItem =
             novel.episodeChainStartsByItem
         episodeChainEndsByItem = novel.episodeChainEndsByItem
+        episodeNumbersByItem =
+            CoreDatabase.loadNovelEpisodeNumbers()
+        // Saved pages changing through any entrance
+        // (save, deletion, extraction, transfer,
+        // restore placement) refreshes only the
+        // changed sites' numbers, counted from the
+        // database catalogue. The handler may be
+        // called with the archive lock held and from
+        // any thread, so it hops to the main actor;
+        // saves in a prefetch are separated by
+        // fetches, so each page's refresh lands before
+        // the next page and the list row moves one
+        // episode at a time.
+        PageArchiveStore.savedPagesChangedHandler = { ids in
+            Task { @MainActor in
+                NovelStore.shared
+                    .handleSavedPagesChanged(ids)
+            }
+        }
     }
 
     private func saveSettings() {
@@ -1288,6 +1624,11 @@ final class NovelStore: ObservableObject {
                 novel.episodeChainEndsByItem
         }
         suppressNovelSave = false
+        let numbers =
+            CoreDatabase.loadNovelEpisodeNumbers()
+        if episodeNumbersByItem != numbers {
+            episodeNumbersByItem = numbers
+        }
     }
 
     /// Position and episode lists are written together, so the
@@ -1343,6 +1684,8 @@ final class NovelStore: ObservableObject {
             episodeChainStartsByItem.removeValue(
                 forKey: id.uuidString)
             episodeChainEndsByItem.removeValue(
+                forKey: id.uuidString)
+            episodeNumbersByItem.removeValue(
                 forKey: id.uuidString)
         }
         suppressNovelSave = false
@@ -1524,6 +1867,8 @@ final class NovelStore: ObservableObject {
         if let previous { segment.append(previous.absoluteString) }
         segment.append(current.absoluteString)
         if let next { segment.append(next.absoluteString) }
+        let chainsBefore =
+            episodeChainsByItem[itemID.uuidString]
         updateNovelData {
             let key = itemID.uuidString
             episodeChainsByItem[key] = Self.mergedChains(
@@ -1551,6 +1896,12 @@ final class NovelStore: ObservableObject {
                     removing: current)
             }
         }
+        // A newly learned relation can connect saved
+        // pages that were not counted before.
+        if episodeChainsByItem[itemID.uuidString]
+            != chainsBefore, let item {
+            refreshEpisodeNumbers(for: item)
+        }
     }
 
     /// Records one known relation (this page's next is
@@ -1571,6 +1922,8 @@ final class NovelStore: ObservableObject {
         guard !NovelLinkDetector.isSamePage(from, to) else {
             return
         }
+        let chainsBefore =
+            episodeChainsByItem[itemID.uuidString]
         updateNovelData {
             let key = itemID.uuidString
             episodeChainsByItem[key] = Self.mergedChains(
@@ -1594,6 +1947,10 @@ final class NovelStore: ObservableObject {
                 episodeChainEndsByItem[key], removing: from)
             episodeChainStartsByItem[key] = cleared(
                 episodeChainStartsByItem[key], removing: to)
+        }
+        if episodeChainsByItem[itemID.uuidString]
+            != chainsBefore, let item {
+            refreshEpisodeNumbers(for: item)
         }
     }
 
@@ -1690,10 +2047,6 @@ final class NovelStore: ObservableObject {
     func connectedEpisodeNumbers(
         for item: LinkItem
     ) -> [String: Int]? {
-        guard let base = baseURL(for: item) else { return [:] }
-        let baseKey = PageArchiveStore.normalizedURLKey(base)
-        var nextByKey: [String: Set<String>] = [:]
-        var previousByKey: [String: Set<String>] = [:]
         // Raw segments, not merged ones: merging keeps
         // only the first of conflicting relations, which
         // would hide the conflict.
@@ -1703,6 +2056,24 @@ final class NovelStore: ObservableObject {
                 registration.id.uuidString] ?? []
         }
         rawSegments += recordedChainSegments(for: item)
+        return connectedEpisodeNumbers(
+            for: item, rawSegments: rawSegments)
+    }
+
+    /// The same numbering from segments the caller
+    /// already holds. The held-numbers refresh passes
+    /// segments built from the database catalogue, so
+    /// counting there reads no saved-page files; the
+    /// on-demand path above builds them from the
+    /// save-time records on disk. One numbering rule
+    /// either way.
+    func connectedEpisodeNumbers(
+        for item: LinkItem, rawSegments: [[String]]
+    ) -> [String: Int]? {
+        guard let base = baseURL(for: item) else { return [:] }
+        let baseKey = PageArchiveStore.normalizedURLKey(base)
+        var nextByKey: [String: Set<String>] = [:]
+        var previousByKey: [String: Set<String>] = [:]
         for segment in rawSegments {
             let urls = segment.compactMap { URL(string: $0) }
             for (before, after) in zip(
@@ -1796,6 +2167,13 @@ final class NovelStore: ObservableObject {
     func savedContentsEntries(
         for item: LinkItem
     ) -> [SavedContentsEntry] {
+        // Opening the contents is a read of the novel:
+        // write the held numbers from the catalogue
+        // first, so the total here and the list's
+        // numbers are the same row. The entries
+        // themselves still come from the save-time
+        // records on disk, as before.
+        refreshEpisodeNumbers(for: item)
         let contentsKeys = Set(
             sameURLRegistrations(for: item).flatMap {
                 contentsURLs(for: $0).map(
@@ -1891,7 +2269,22 @@ final class NovelStore: ObservableObject {
         for key in Array(next.domainSettings.keys) {
             next.domainSettings[key]?.normalized()
         }
-        if next != settings { settings = next }
+        if next != settings {
+            let judgementChanged =
+                next.enabled != settings.enabled
+                || next.domains != settings.domains
+            settings = next
+            // Which sites are novels changed (a domain
+            // added / removed, the mode switched, a
+            // settings reset): numbers of sites that
+            // stopped being novels go, and sites that
+            // became novels are counted from the
+            // catalogue. Domain wordings and other
+            // settings do not move the numbers.
+            if judgementChanged {
+                refreshAllEpisodeNumbers()
+            }
+        }
     }
 
     /// Imports novel settings, progress and episode lists. Progress and
@@ -1990,6 +2383,7 @@ final class NovelStore: ObservableObject {
                         uniquingKeysWith: { _, last in last })
                 }
             }
+            clearAndRefreshEpisodeNumbersAfterImport()
             return
         }
         if let backupProgress {
@@ -2053,6 +2447,20 @@ final class NovelStore: ObservableObject {
                 }
             }
         }
+        clearAndRefreshEpisodeNumbersAfterImport()
+    }
+
+    /// Episode numbers are derived, so a backup does
+    /// not carry them. Importing novel data drops the
+    /// held numbers and counts them again from the
+    /// catalogue and the imported position; saved
+    /// pages placed by the same restore afterwards
+    /// refresh their sites again through the archive
+    /// store's change signal.
+    private func clearAndRefreshEpisodeNumbersAfterImport() {
+        CoreDatabase.clearNovelEpisodeNumbers()
+        episodeNumbersByItem = [:]
+        refreshAllEpisodeNumbers()
     }
 
     nonisolated static func normalizedDomain(_ raw: String) -> String? {
@@ -2491,32 +2899,26 @@ final class NovelStore: ObservableObject {
         }
     }
 
+    /// The held numbers as `EpisodeNumbers`, for the
+    /// novel bar and the saved-episodes contents.
+    /// Reading them never counts: they were written
+    /// when a page was saved or deleted, when the
+    /// reader moved, or when the base page / novel
+    /// domains changed. No row yet (nothing saved or
+    /// read since the numbers were held) reads as no
+    /// numbers, exactly like the list.
     func episodeNumbers(for item: LinkItem) -> EpisodeNumbers {
-        let progress = progress(for: item)
-        let connected = connectedSavedEpisodes(for: item)
-        // Never opened yet, but an update from the list
-        // has already saved the base page: the reading
-        // position is the base page, so the list shows
-        // e.g. "1/1" instead of nothing.
-        let unopenedCurrent = progress == nil
-            ? connected?.first(where: {
-                $0.episode == baseEpisode(for: item)
-            })?.episode
-            : nil
-        let current = progress
-            .flatMap { URL(string: $0.urlString) }
-            .flatMap { episodePosition(for: item, url: $0) }
-            ?? progress?.currentEpisode
-            ?? unopenedCurrent
-        let furthest = connected?.last?.episode
-        let remembered = progress?.rememberedTotalEpisodes
-        let total = [remembered, furthest]
-            .compactMap { $0 }.max()
+        guard let held = heldEpisodeNumbers(for: item)
+        else {
+            return EpisodeNumbers(
+                current: nil, total: nil,
+                furthestSavedConnected: nil)
+        }
         return EpisodeNumbers(
-            current: current,
-            total: (total ?? 0) > 0 ? total : nil,
-            furthestSavedConnected: connected == nil
-                ? nil : (furthest ?? 0))
+            current: held.currentEpisode,
+            total: held.totalEpisodes,
+            furthestSavedConnected:
+                held.furthestSavedEpisode)
     }
 
     func currentEpisode(for item: LinkItem) -> Int? {
@@ -2546,15 +2948,13 @@ final class NovelStore: ObservableObject {
     /// successful save (prefetch, pending-save retry,
     /// opening a page).
     func noteRememberedTotal(for item: LinkItem) {
-        guard let furthest = connectedSavedEpisodes(for: item)?
-            .last?.episode else { return }
-        guard var progress = progressByItem[
-            item.id.uuidString] else { return }
-        guard furthest
-            > (progress.rememberedTotalEpisodes ?? 0)
-        else { return }
-        progress.rememberedTotalEpisodes = furthest
-        progressByItem[item.id.uuidString] = progress
+        // The refresh counts from the catalogue (no
+        // folder scan) and raises the remembered total
+        // to the furthest connected saved page as part
+        // of writing the held numbers, so this and the
+        // archive store's own change signal cannot
+        // disagree about the total.
+        refreshEpisodeNumbers(for: item)
     }
 
     /// Saved pages were deleted (all of them, or every
@@ -2677,7 +3077,7 @@ final class NovelStore: ObservableObject {
                 registeredURL: registration.url,
                 pageURLs: targets, caller: "既読削除")
         }
-        noteSavedPagesChanged()
+        noteSavedPagesChanged(for: item)
         let message = targets.isEmpty
             ? "削除する既読分の保存ページはありませんでした。基準ページを現在のページへ移しました。"
             : "既読分の保存ページを\(targets.count)件削除し、基準ページを現在のページへ移しました。"
@@ -2698,13 +3098,8 @@ final class NovelStore: ObservableObject {
     /// even though nothing was fetched.
     func unreadDifference(_ item: LinkItem) -> Int {
         guard isNovel(item) else { return 0 }
-        let numbers = episodeNumbers(for: item)
-        guard let total = numbers.total else { return 0 }
-        let unread = numbers.current.map { total - $0 } ?? 0
-        let unsaved = numbers.furthestSavedConnected
-            .map { total - $0 } ?? 0
-        let difference = max(unread, unsaved)
-        return difference >= 1 ? difference : 0
+        return heldEpisodeNumbers(for: item)?
+            .difference ?? 0
     }
 
     /// "現在/総数" text beside the difference badge,
@@ -2712,13 +3107,8 @@ final class NovelStore: ObservableObject {
     /// parentheses only when it differs from the total.
     func episodeProgressText(_ item: LinkItem) -> String? {
         guard isNovel(item) else { return nil }
-        let numbers = episodeNumbers(for: item)
-        guard numbers.total != nil else { return nil }
-        if numbers.current == nil,
-           progress(for: item) == nil {
-            return nil
-        }
-        return numbers.text
+        return heldEpisodeNumbers(for: item)?
+            .progressText
     }
 
     func saveProgress(itemID: UUID, url: URL, scrollY: Double, scrollRatio: Double, hasNext: Bool?, episode: Int? = nil) {
@@ -2746,6 +3136,15 @@ final class NovelStore: ObservableObject {
             return
         }
         progressByItem[key] = next
+        // Scroll-only saves do not move the numbers;
+        // a moved position does.
+        if old?.urlString != next.urlString
+            || old?.currentEpisode != next.currentEpisode
+            || old?.rememberedTotalEpisodes
+                != next.rememberedTotalEpisodes,
+           let item = registration(for: itemID) {
+            refreshEpisodeNumbers(for: item)
+        }
     }
 
     /// Records that an episode page was reached: current
@@ -2775,8 +3174,15 @@ final class NovelStore: ObservableObject {
             progress.maxEpisode = max(progress.maxEpisode ?? episode, episode)
         }
         progress.updatedAt = Date()
-        if progressByItem[key] != progress {
+        let before = progressByItem[key]
+        if before != progress {
             progressByItem[key] = progress
+            if before?.urlString != progress.urlString
+                || before?.currentEpisode
+                    != progress.currentEpisode,
+               let item = registration(for: itemID) {
+                refreshEpisodeNumbers(for: item)
+            }
         }
     }
 
@@ -2812,6 +3218,9 @@ final class NovelStore: ObservableObject {
             // by the update itself is not the reader's.
             if progressByItem[key] != nil {
                 progressByItem.removeValue(forKey: key)
+                if let item = registration(for: itemID) {
+                    refreshEpisodeNumbers(for: item)
+                }
             }
             return
         }
@@ -2826,6 +3235,14 @@ final class NovelStore: ObservableObject {
                 ?? before.rememberedTotalEpisodes
         if current != before {
             progressByItem[key] = before
+            if current?.urlString != before.urlString
+                || current?.currentEpisode
+                    != before.currentEpisode
+                || current?.rememberedTotalEpisodes
+                    != before.rememberedTotalEpisodes,
+               let item = registration(for: itemID) {
+                refreshEpisodeNumbers(for: item)
+            }
         }
     }
 
@@ -2879,7 +3296,7 @@ final class NovelStore: ObservableObject {
                     currentURL: loaded.finalURL,
                     item: item, store: self))
             noteRememberedTotal(for: item)
-            noteSavedPagesChanged()
+            noteSavedPagesChanged(for: item)
         }
         return outcome
     }
@@ -6386,7 +6803,7 @@ final class NovelPrefetchCoordinator: ObservableObject {
         defer {
             store.restoreReadingPosition(
                 itemID: item.id, snapshot: positionSnapshot)
-            store.noteSavedPagesChanged()
+            store.noteSavedPagesChanged(for: item)
             runningIDs.remove(item.id)
             finishedProgressDone[item.id] = max(
                 finishedProgressDone[item.id] ?? 0,
@@ -6449,7 +6866,7 @@ final class NovelPrefetchCoordinator: ObservableObject {
                     item: item, store: store))
             fetchCursorURL = refilled.finalURL
             store.noteRememberedTotal(for: item)
-            store.noteSavedPagesChanged()
+            store.noteSavedPagesChanged(for: item)
             if basisNeedsSaveCounting,
                refilled.statusCode != 304 {
                 done += 1
@@ -6515,7 +6932,7 @@ final class NovelPrefetchCoordinator: ObservableObject {
                     item: item, store: store))
             fetchCursorURL = loaded.finalURL
             store.noteRememberedTotal(for: item)
-            store.noteSavedPagesChanged()
+            store.noteSavedPagesChanged(for: item)
             // An unchanged page (304) was already saved:
             // it does not consume the count either.
             if loaded.statusCode == 304 { continue }

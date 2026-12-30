@@ -73,7 +73,7 @@ enum AppSettingID: String, CaseIterable {
     case autoBackupCleanupAfterBackup
     case autoBackupSavedPagesFrequency
     case autoBackupSavedPagesEveryCount
-    case pointsRecordRetentionDays
+    case pointsRecordRetentionDays, photoCacheLimitMB
     case diagnosticEnabled
     case backgroundDiagnosticEnabled
     case backgroundDiagnosticIncludeInBackup
@@ -922,6 +922,17 @@ enum AppSettings {
                         choice("0", "消さない")],
               backup: .included,
               note: "0は消さない。精算済みの付与記録だけが対象"),
+        .init(id: .photoCacheLimitMB,
+              label: "写真キャッシュの上限",
+              defaultsKey: "pocketLink.photoCacheLimitMB",
+              defaultValue: .int(16),
+              choices: [choice("4", "4MB"),
+                        choice("8", "8MB"),
+                        choice("16", "16MB"),
+                        choice("32", "32MB"),
+                        choice("64", "64MB")],
+              backup: .included,
+              note: "タスクの写真と今日の一言の写真、それぞれのメモリ上の上限。未設定は16MB。写真ファイルやサイトの記録は消えない"),
         .init(id: .diagnosticEnabled,
               label: "診断を記録する",
               defaultsKey: "pocketLink.diagnostic.enabled",

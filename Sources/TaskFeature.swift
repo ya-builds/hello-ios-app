@@ -1,3 +1,4 @@
+import ImageIO
 import PhotosUI
 import SwiftUI
 import UIKit
@@ -81,6 +82,226 @@ enum TagKind: String, Codable, CaseIterable, Equatable {
 }
 
 
+// MARK: - Bounded photo cache
+
+/// The one bounded in-memory cache shape for photo
+/// stores (task photos and daily-note photos each hold
+/// their own instance): at most the set limit of decoded
+/// images per store, counted by decoded byte size, so
+/// the two together hold at most about twice it. NSCache
+/// evicts under pressure or past the limit, and an
+/// evicted photo is simply read from its file again;
+/// the files themselves are never deleted here.
+/// Small displays cache a thumbnail decoded at the
+/// display size instead of the full photo, so
+/// scrolling a list of small photos does not keep
+/// full-size images in memory; a larger display reads
+/// its own size from the file. The limit is the one
+/// 写真キャッシュの上限 setting (16 MB until set),
+/// shared by both stores; changing it applies to the
+/// live caches at once, no restart.
+enum BoundedPhotoCache {
+    /// The choices the setting offers, in MB.
+    static let limitChoicesMB = [4, 8, 16, 32, 64]
+
+    static var totalCostLimit: Int {
+        let megabytes = AppSettings.int(.photoCacheLimitMB)
+        let valid = limitChoicesMB.contains(megabytes)
+            ? megabytes
+            : AppSettings.defaultInt(.photoCacheLimitMB)
+        return valid * 1024 * 1024
+    }
+
+    private static let registryLock = NSLock()
+    private static var caches: [NSCache<NSString, AnyObject>] = []
+    private static var defaultsObserver: NSObjectProtocol?
+
+    static func make() -> NSCache<NSString, AnyObject> {
+        let cache = NSCache<NSString, AnyObject>()
+        cache.totalCostLimit = totalCostLimit
+        registryLock.lock()
+        caches.append(cache)
+        if defaultsObserver == nil {
+            defaultsObserver = NotificationCenter.default
+                .addObserver(
+                    forName: UserDefaults.didChangeNotification,
+                    object: nil, queue: nil
+                ) { _ in applyLimit() }
+        }
+        registryLock.unlock()
+        return cache
+    }
+
+    /// Re-applies the setting to every live cache.
+    /// Called when UserDefaults changes (the picker,
+    /// a settings reset and a restore all write
+    /// there), so the new limit holds immediately;
+    /// NSCache evicts past it and evicted photos
+    /// reload from file.
+    private static func applyLimit() {
+        let limit = totalCostLimit
+        registryLock.lock()
+        let live = caches
+        registryLock.unlock()
+        for cache in live where cache.totalCostLimit != limit {
+            cache.totalCostLimit = limit
+        }
+    }
+
+    /// Decoded byte size, the cache cost.
+    static func cost(of image: UIImage) -> Int {
+        guard let cgImage = image.cgImage else {
+            return Int(image.size.width * image.scale)
+                * Int(image.size.height * image.scale) * 4
+        }
+        return cgImage.bytesPerRow * cgImage.height
+    }
+
+    static func image(
+        in cache: NSCache<NSString, AnyObject>,
+        key: String
+    ) -> UIImage? {
+        cache.object(forKey: key as NSString) as? UIImage
+    }
+
+    static func store(
+        _ image: UIImage,
+        in cache: NSCache<NSString, AnyObject>,
+        key: String
+    ) {
+        cache.setObject(
+            image, forKey: key as NSString,
+            cost: cost(of: image))
+    }
+
+    /// Pixel size from the file header, without
+    /// decoding the image.
+    static func pixelSize(ofFileAt url: URL) -> CGSize? {
+        guard let source = CGImageSourceCreateWithURL(
+            url as CFURL, nil),
+            let properties =
+                CGImageSourceCopyPropertiesAtIndex(
+                    source, 0, nil) as NSDictionary?,
+            let width = properties.object(
+                forKey: kCGImagePropertyPixelWidth)
+                as? NSNumber,
+            let height = properties.object(
+                forKey: kCGImagePropertyPixelHeight)
+                as? NSNumber
+        else { return nil }
+        return CGSize(
+            width: width.doubleValue,
+            height: height.doubleValue)
+    }
+
+    /// Longest side, in pixels, a thumbnail needs so
+    /// filling `displaySize` (points) at
+    /// `displayScale` never upscales past the source:
+    /// a wide photo in a square frame needs more than
+    /// the frame's pixel size on its long side.
+    static func thumbnailMaxPixelSize(
+        sourcePixelSize: CGSize,
+        displaySize: CGSize,
+        displayScale: CGFloat
+    ) -> Int {
+        let sourceLong = max(
+            sourcePixelSize.width, sourcePixelSize.height)
+        guard sourceLong > 0,
+              sourcePixelSize.width > 0,
+              sourcePixelSize.height > 0
+        else { return Int(sourceLong) }
+        let needed = max(
+            displaySize.width * displayScale
+                * sourceLong / sourcePixelSize.width,
+            displaySize.height * displayScale
+                * sourceLong / sourcePixelSize.height)
+        return max(1, min(
+            Int(sourceLong), Int(needed.rounded(.up))))
+    }
+
+    /// Full-size image, cached by file name. File
+    /// names are fresh UUIDs on every photo change in
+    /// both stores, so a cached copy is never stale.
+    static func fullImage(
+        cache: NSCache<NSString, AnyObject>,
+        fileName: String, fileURL: URL
+    ) -> UIImage? {
+        let key = "full|" + fileName
+        if let cached = image(in: cache, key: key) {
+            return cached
+        }
+        guard let data = try? Data(contentsOf: fileURL),
+              let image = UIImage(data: data)
+        else { return nil }
+        store(image, in: cache, key: key)
+        return image
+    }
+
+    /// The photo decoded at the size it is shown: a
+    /// small list row caches only a small thumbnail,
+    /// and a larger display reads its own size from
+    /// the file. Same picture, same crop; only the
+    /// decoded size held in memory differs.
+    static func displayImage(
+        cache: NSCache<NSString, AnyObject>,
+        fileName: String, fileURL: URL,
+        displaySize: CGSize, displayScale: CGFloat
+    ) -> UIImage? {
+        guard let sourceSize = pixelSize(ofFileAt: fileURL)
+        else {
+            return fullImage(
+                cache: cache, fileName: fileName,
+                fileURL: fileURL)
+        }
+        let maxPixelSize = thumbnailMaxPixelSize(
+            sourcePixelSize: sourceSize,
+            displaySize: displaySize,
+            displayScale: displayScale)
+        if maxPixelSize >= Int(max(
+            sourceSize.width, sourceSize.height)) {
+            return fullImage(
+                cache: cache, fileName: fileName,
+                fileURL: fileURL)
+        }
+        let key = "thumb|\(fileName)|\(maxPixelSize)"
+        if let cached = image(in: cache, key: key) {
+            return cached
+        }
+        guard let image = thumbnail(
+            ofFileAt: fileURL, maxPixelSize: maxPixelSize)
+        else {
+            return fullImage(
+                cache: cache, fileName: fileName,
+                fileURL: fileURL)
+        }
+        store(image, in: cache, key: key)
+        return image
+    }
+
+    /// Decodes only a thumbnail of the file, at most
+    /// `maxPixelSize` on the long side.
+    static func thumbnail(
+        ofFileAt url: URL, maxPixelSize: Int
+    ) -> UIImage? {
+        guard let source = CGImageSourceCreateWithURL(
+            url as CFURL, nil) else { return nil }
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways:
+                true,
+            kCGImageSourceCreateThumbnailWithTransform:
+                true,
+            kCGImageSourceThumbnailMaxPixelSize:
+                maxPixelSize,
+            kCGImageSourceShouldCacheImmediately: true
+        ]
+        guard let cgImage =
+            CGImageSourceCreateThumbnailAtIndex(
+                source, 0, options as CFDictionary)
+        else { return nil }
+        return UIImage(cgImage: cgImage)
+    }
+}
+
 // MARK: - Task photo store
 
 /// Compressed copies of photos attached to task definitions. The
@@ -93,7 +314,7 @@ enum TagKind: String, Codable, CaseIterable, Equatable {
 /// more are left for お掃除確認 (the undo-expiry prune in the store
 /// also keeps every referenced file, deleted and frozen included).
 enum TaskPhotoStore {
-    private static let cache = NSCache<NSString, UIImage>()
+    private static let cache = BoundedPhotoCache.make()
     /// Files just written by the editor or an import, not yet
     /// referenced by a saved definition. Pruning skips these so a
     /// save that happens between writing the file and upserting the
@@ -167,15 +388,33 @@ enum TaskPhotoStore {
         return try? Data(contentsOf: fileURL(fileName))
     }
 
+    /// Whether the photo file is there, without
+    /// reading or decoding it.
+    static func hasPhoto(fileName: String?) -> Bool {
+        guard let fileName, !fileName.isEmpty
+        else { return false }
+        return FileManager.default.fileExists(
+            atPath: fileURL(fileName).path)
+    }
+
     static func loadImage(fileName: String?) -> UIImage? {
         guard let fileName, !fileName.isEmpty else { return nil }
-        if let cached = cache.object(forKey: fileName as NSString) {
-            return cached
-        }
-        guard let data = loadData(fileName: fileName),
-              let image = UIImage(data: data) else { return nil }
-        cache.setObject(image, forKey: fileName as NSString)
-        return image
+        return BoundedPhotoCache.fullImage(
+            cache: cache, fileName: fileName,
+            fileURL: fileURL(fileName))
+    }
+
+    static func loadImage(
+        fileName: String?, displaySize: CGSize,
+        displayScale: CGFloat
+    ) -> UIImage? {
+        guard let fileName, !fileName.isEmpty
+        else { return nil }
+        return BoundedPhotoCache.displayImage(
+            cache: cache, fileName: fileName,
+            fileURL: fileURL(fileName),
+            displaySize: displaySize,
+            displayScale: displayScale)
     }
 
     /// Deletes every stored photo file outside `referenced`.
@@ -189,10 +428,16 @@ enum TaskPhotoStore {
         protectedLock.unlock()
         let files = (try? FileManager.default.contentsOfDirectory(
             at: directory, includingPropertiesForKeys: nil)) ?? []
+        var pruned = false
         for file in files where !keep.contains(file.lastPathComponent) {
-            cache.removeObject(forKey: file.lastPathComponent as NSString)
+            pruned = true
             try? FileManager.default.removeItem(at: file)
         }
+        // Cached copies are keyed by size as well as
+        // file name; dropping the whole bounded cache
+        // on this rare prune is simpler than tracking
+        // every size, and photos reload from file.
+        if pruned { cache.removeAllObjects() }
     }
 }
 
@@ -203,9 +448,16 @@ struct TaskPhotoView: View {
     var width: CGFloat?
     var height: CGFloat
     var cornerRadius: CGFloat = 10
+    @Environment(\.displayScale) private var displayScale
 
     var body: some View {
-        if let image = TaskPhotoStore.loadImage(fileName: fileName) {
+        if let image = TaskPhotoStore.loadImage(
+            fileName: fileName,
+            displaySize: CGSize(
+                width: width
+                    ?? UIScreen.main.bounds.width,
+                height: height),
+            displayScale: displayScale) {
             Image(uiImage: image)
                 .resizable()
                 .scaledToFill()

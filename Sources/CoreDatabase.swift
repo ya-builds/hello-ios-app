@@ -100,6 +100,18 @@ struct SavedPageCatalogEntry: Codable, Equatable, Identifiable {
     /// Kept apart from `byteCount`, whose meaning
     /// (page data bytes) other comparisons rely on.
     var extractedByteCount: Int64 = 0
+    /// Novel title / previous / next recorded at save
+    /// time, copied from the page's metadata file into
+    /// the catalogue when the page is saved, so episode
+    /// numbers can be counted from the database alone
+    /// without scanning the saved-page folders. Nil for
+    /// a page saved before these were recorded (or a
+    /// non-novel page); such a page simply carries no
+    /// relation in the catalogue.
+    var novelTitle: String? = nil
+    var novelPreviousURL: String? = nil
+    var novelNextURL: String? = nil
+    var hasNovelText: Bool = false
 
     var id: String { siteID.uuidString + "|" + normalizedURL }
 
@@ -108,7 +120,11 @@ struct SavedPageCatalogEntry: Codable, Equatable, Identifiable {
         normalizedURL: String, fileName: String,
         savedAt: Date, firstSavedAt: Date,
         etag: String?, lastModified: String?,
-        byteCount: Int64, extractedByteCount: Int64 = 0
+        byteCount: Int64, extractedByteCount: Int64 = 0,
+        novelTitle: String? = nil,
+        novelPreviousURL: String? = nil,
+        novelNextURL: String? = nil,
+        hasNovelText: Bool = false
     ) {
         self.siteID = siteID
         self.urlString = urlString
@@ -120,12 +136,18 @@ struct SavedPageCatalogEntry: Codable, Equatable, Identifiable {
         self.lastModified = lastModified
         self.byteCount = byteCount
         self.extractedByteCount = extractedByteCount
+        self.novelTitle = novelTitle
+        self.novelPreviousURL = novelPreviousURL
+        self.novelNextURL = novelNextURL
+        self.hasNovelText = hasNovelText
     }
 
     enum CodingKeys: String, CodingKey {
         case siteID, urlString, normalizedURL, fileName
         case savedAt, firstSavedAt, etag, lastModified
         case byteCount, extractedByteCount
+        case novelTitle, novelPreviousURL, novelNextURL
+        case hasNovelText
     }
 
     init(from decoder: Decoder) throws {
@@ -151,7 +173,36 @@ struct SavedPageCatalogEntry: Codable, Equatable, Identifiable {
             Int64.self, forKey: .byteCount)
         extractedByteCount = try container.decodeIfPresent(
             Int64.self, forKey: .extractedByteCount) ?? 0
+        novelTitle = try container.decodeIfPresent(
+            String.self, forKey: .novelTitle)
+        novelPreviousURL = try container.decodeIfPresent(
+            String.self, forKey: .novelPreviousURL)
+        novelNextURL = try container.decodeIfPresent(
+            String.self, forKey: .novelNextURL)
+        hasNovelText = try container.decodeIfPresent(
+            Bool.self, forKey: .hasNovelText) ?? false
     }
+}
+
+/// Episode numbers of one novel registration, held in
+/// the database so the list only reads them: current
+/// episode, known total, furthest connected saved
+/// episode, the unread difference behind the list dot,
+/// and the "現在/総数(保存済み一番先)" text. Written
+/// when a page is saved or deleted, when the reader
+/// moves, and when the base page or novel domains
+/// change; never recomputed while the list is drawn
+/// or scrolled. Derived from the saved pages and the
+/// reading position, so it is not part of a backup:
+/// a restore clears it and the next save / read (or
+/// the restore's own saved-page placement) writes it
+/// again.
+struct NovelEpisodeNumbersRecord: Codable, Equatable {
+    var currentEpisode: Int?
+    var totalEpisodes: Int?
+    var furthestSavedEpisode: Int?
+    var difference: Int = 0
+    var progressText: String?
 }
 
 /// Everything that used to be spread over the centre-data
@@ -618,6 +669,16 @@ enum CoreDatabaseSchema {
             )
             """,
             """
+            CREATE TABLE IF NOT EXISTS novel_episode_numbers (
+                site_id TEXT PRIMARY KEY,
+                current_episode INTEGER,
+                total_episodes INTEGER,
+                furthest_saved_episode INTEGER,
+                difference INTEGER NOT NULL DEFAULT 0,
+                progress_text TEXT
+            )
+            """,
+            """
             CREATE TABLE IF NOT EXISTS saved_pages (
                 site_id TEXT NOT NULL REFERENCES sites(id) ON DELETE CASCADE,
                 normalized_url TEXT NOT NULL,
@@ -629,6 +690,10 @@ enum CoreDatabaseSchema {
                 last_modified TEXT,
                 byte_count INTEGER NOT NULL DEFAULT 0,
                 extracted_byte_count INTEGER NOT NULL DEFAULT 0,
+                novel_title TEXT,
+                novel_previous_url TEXT,
+                novel_next_url TEXT,
+                has_novel_text INTEGER NOT NULL DEFAULT 0,
                 PRIMARY KEY (site_id, normalized_url)
             )
             """,
@@ -743,6 +808,22 @@ enum CoreDatabaseSchema {
                 PRIMARY KEY (site_id, chain_index, sort_order)
             )
             """)
+        // Episode numbers held for the list, added after
+        // the first schema-1 builds. Existing databases
+        // gain an empty table; a novel's numbers are
+        // written at its next save / read, and the list
+        // shows no numbers until then. Nothing already
+        // stored is converted.
+        try db.execute("""
+            CREATE TABLE IF NOT EXISTS novel_episode_numbers (
+                site_id TEXT PRIMARY KEY,
+                current_episode INTEGER,
+                total_episodes INTEGER,
+                furthest_saved_episode INTEGER,
+                difference INTEGER NOT NULL DEFAULT 0,
+                progress_text TEXT
+            )
+            """)
         try db.execute("""
             CREATE TABLE IF NOT EXISTS saved_pages (
                 site_id TEXT NOT NULL REFERENCES sites(id) ON DELETE CASCADE,
@@ -755,6 +836,10 @@ enum CoreDatabaseSchema {
                 last_modified TEXT,
                 byte_count INTEGER NOT NULL DEFAULT 0,
                 extracted_byte_count INTEGER NOT NULL DEFAULT 0,
+                novel_title TEXT,
+                novel_previous_url TEXT,
+                novel_next_url TEXT,
+                has_novel_text INTEGER NOT NULL DEFAULT 0,
                 PRIMARY KEY (site_id, normalized_url)
             )
             """)
@@ -778,6 +863,11 @@ enum CoreDatabaseSchema {
             ("last_modified", "TEXT"),
             ("byte_count", "INTEGER NOT NULL DEFAULT 0"),
             ("extracted_byte_count",
+             "INTEGER NOT NULL DEFAULT 0"),
+            ("novel_title", "TEXT"),
+            ("novel_previous_url", "TEXT"),
+            ("novel_next_url", "TEXT"),
+            ("has_novel_text",
              "INTEGER NOT NULL DEFAULT 0"),
         ]
         for (column, definition) in savedPageAdditions
@@ -3312,7 +3402,7 @@ extension CoreDatabase {
     }
 
     static func readSavedPages(
-        in db: SQLiteConnection
+        in db: SQLiteConnection, siteID: UUID? = nil
     ) throws -> [SavedPageCatalogEntry] {
         // A database that has not been through the in-place
         // migration yet (a read-only inspection before the
@@ -3332,6 +3422,11 @@ extension CoreDatabase {
         }
         let order = columns.contains("first_saved_at")
             ? "site_id,first_saved_at" : "site_id"
+        let siteFilter = siteID == nil
+            ? "" : "WHERE site_id = ? "
+        let siteValues: [CoreDatabaseValue] = siteID.map {
+            [.text($0.uuidString)]
+        } ?? []
         return try db.query(
             "SELECT site_id,\(column("url")),"
                 + "\(column("normalized_url")),"
@@ -3339,10 +3434,16 @@ extension CoreDatabase {
                 + "\(column("first_saved_at")),\(column("etag")),"
                 + "\(column("last_modified")),"
                 + "\(column("byte_count")),"
-                + "\(column("extracted_byte_count")) "
-                + "FROM saved_pages ORDER BY \(order)"
+                + "\(column("extracted_byte_count")),"
+                + "\(column("novel_title")),"
+                + "\(column("novel_previous_url")),"
+                + "\(column("novel_next_url")),"
+                + "\(column("has_novel_text")) "
+                + "FROM saved_pages \(siteFilter)"
+                + "ORDER BY \(order)",
+            values: siteValues
         ).compactMap { row in
-            guard row.count == 10,
+            guard row.count == 14,
                   let siteText = row[0].string,
                   let siteID = UUID(uuidString: siteText),
                   let url = row[1].string,
@@ -3358,7 +3459,11 @@ extension CoreDatabase {
                 etag: row[6].string,
                 lastModified: row[7].string,
                 byteCount: row[8].int ?? 0,
-                extractedByteCount: row[9].int ?? 0)
+                extractedByteCount: row[9].int ?? 0,
+                novelTitle: row[10].string,
+                novelPreviousURL: row[11].string,
+                novelNextURL: row[12].string,
+                hasNovelText: row[13].int == 1)
         }
     }
 
@@ -3395,12 +3500,18 @@ extension CoreDatabase {
             CoreJSON.text(entry.etag),
             CoreJSON.text(entry.lastModified),
             .int(entry.byteCount),
-            .int(entry.extractedByteCount)
+            .int(entry.extractedByteCount),
+            CoreJSON.text(entry.novelTitle),
+            CoreJSON.text(entry.novelPreviousURL),
+            CoreJSON.text(entry.novelNextURL),
+            .int(entry.hasNovelText ? 1 : 0)
         ]
         let existing = try db.query(
             "SELECT site_id,normalized_url,url,file_name,saved_at,"
                 + "first_saved_at,etag,last_modified,byte_count,"
-                + "extracted_byte_count "
+                + "extracted_byte_count,novel_title,"
+                + "novel_previous_url,novel_next_url,"
+                + "has_novel_text "
                 + "FROM saved_pages "
                 + "WHERE site_id = ? AND normalized_url = ?",
             values: [values[0], values[1]]).first
@@ -3410,8 +3521,10 @@ extension CoreDatabase {
             INSERT INTO saved_pages(
                 site_id,normalized_url,url,file_name,saved_at,
                 first_saved_at,etag,last_modified,byte_count,
-                extracted_byte_count)
-            VALUES(?,?,?,?,?,?,?,?,?,?)
+                extracted_byte_count,novel_title,
+                novel_previous_url,novel_next_url,
+                has_novel_text)
+            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)
             ON CONFLICT(site_id,normalized_url) DO UPDATE SET
                 url=excluded.url,
                 file_name=excluded.file_name,
@@ -3421,7 +3534,12 @@ extension CoreDatabase {
                 last_modified=excluded.last_modified,
                 byte_count=excluded.byte_count,
                 extracted_byte_count=
-                    excluded.extracted_byte_count
+                    excluded.extracted_byte_count,
+                novel_title=excluded.novel_title,
+                novel_previous_url=
+                    excluded.novel_previous_url,
+                novel_next_url=excluded.novel_next_url,
+                has_novel_text=excluded.has_novel_text
             """,
             values: values)
     }
@@ -4104,6 +4222,41 @@ extension CoreDatabase {
         return result
     }
 
+    /// Only the named registrations, decoded from
+    /// their payloads. The episode-numbers refresh
+    /// reads the changed site (and its same-URL
+    /// registrations) this way instead of loading
+    /// every site; tags are not filled in, because
+    /// counting never looks at them.
+    static func loadSites(ids: Set<UUID>) -> [LinkItem] {
+        guard !ids.isEmpty else { return [] }
+        prepareForUse()
+        let placeholders = ids.map { _ in "?" }
+            .joined(separator: ",")
+        guard databaseExists,
+              let rows = try? withDatabase({ db in
+                  try db.query(
+                      "SELECT payload_json,"
+                          + "deletion_pending_at FROM sites "
+                          + "WHERE id IN (\(placeholders))",
+                      values: ids.map {
+                          .text($0.uuidString)
+                      })
+              })
+        else { return [] }
+        var result: [LinkItem] = []
+        for row in rows {
+            guard let payload = row.first?.data,
+                  var item = try? CoreJSON.decode(
+                      LinkItem.self, from: payload)
+            else { continue }
+            item.deletionPendingAt =
+                row.count > 1 ? row[1].date : nil
+            result.append(item)
+        }
+        return result
+    }
+
     /// Row counts of the centre-data tables, for the
     /// storage breakdown screen. Read-only: tables that do
     /// not exist yet (before migration) are simply absent,
@@ -4115,7 +4268,8 @@ extension CoreDatabase {
             "task_occurrences", "task_templates",
             "day_records", "done_history",
             "novel_progress", "novel_episodes",
-            "novel_episode_chains", "saved_pages",
+            "novel_episode_chains", "novel_episode_numbers",
+            "saved_pages",
             "points_account", "point_unlocks",
             "point_awards", "health_awards",
             "reminders", "day_periods", "meta"
@@ -4147,11 +4301,136 @@ extension CoreDatabase {
         prepareForUse()
         guard databaseExists,
               let entries = try? withDatabase({
-                  try readSavedPages(in: $0)
+                  try readSavedPages(in: $0, siteID: siteID)
               })
         else { return [] }
-        guard let siteID else { return entries }
-        return entries.filter { $0.siteID == siteID }
+        return entries
+    }
+
+    // MARK: Novel episode numbers
+
+    /// Every registration's held episode numbers, by
+    /// site ID string. Empty when there is no readable
+    /// database or the table does not exist yet (a
+    /// database from before the numbers were held);
+    /// the list then shows no numbers until a save or
+    /// a read writes them.
+    static func loadNovelEpisodeNumbers()
+        -> [String: NovelEpisodeNumbersRecord]
+    {
+        prepareForUse()
+        guard databaseExists,
+              let rows = try? withDatabase({ db in
+                  let tables = try db.query(
+                      "SELECT name FROM sqlite_master "
+                          + "WHERE type = 'table' AND name = "
+                          + "'novel_episode_numbers'")
+                  guard !tables.isEmpty else {
+                      return [[CoreDatabaseValue]]()
+                  }
+                  return try db.query(
+                      "SELECT site_id,current_episode,"
+                          + "total_episodes,"
+                          + "furthest_saved_episode,"
+                          + "difference,progress_text "
+                          + "FROM novel_episode_numbers")
+              })
+        else { return [:] }
+        var result: [String: NovelEpisodeNumbersRecord] = [:]
+        for row in rows where row.count == 6 {
+            guard let key = row[0].string else { continue }
+            result[key] = NovelEpisodeNumbersRecord(
+                currentEpisode: row[1].int.map(Int.init),
+                totalEpisodes: row[2].int.map(Int.init),
+                furthestSavedEpisode:
+                    row[3].int.map(Int.init),
+                difference: Int(row[4].int ?? 0),
+                progressText: row[5].string)
+        }
+        return result
+    }
+
+    /// Writes one registration's episode numbers, or
+    /// removes its row when `record` is nil (nothing
+    /// to show). One row per registration: same-URL
+    /// registrations share saved pages but their
+    /// current episode differs.
+    static func saveNovelEpisodeNumbers(
+        siteID: UUID,
+        record: NovelEpisodeNumbersRecord?
+    ) {
+        guard !protected("novel"),
+              databaseExists || legacyDataExists
+        else { return }
+        try? transaction {
+            try withDatabase { db in
+                let tables = try db.query(
+                    "SELECT name FROM sqlite_master "
+                        + "WHERE type = 'table' AND name = "
+                        + "'novel_episode_numbers'")
+                guard !tables.isEmpty else { return }
+                guard let record else {
+                    try db.execute(
+                        "DELETE FROM novel_episode_numbers "
+                            + "WHERE site_id = ?",
+                        values: [.text(siteID.uuidString)])
+                    return
+                }
+                try db.execute(
+                    """
+                    INSERT INTO novel_episode_numbers(
+                        site_id,current_episode,total_episodes,
+                        furthest_saved_episode,difference,
+                        progress_text)
+                    VALUES(?,?,?,?,?,?)
+                    ON CONFLICT(site_id) DO UPDATE SET
+                        current_episode=
+                            excluded.current_episode,
+                        total_episodes=
+                            excluded.total_episodes,
+                        furthest_saved_episode=
+                            excluded.furthest_saved_episode,
+                        difference=excluded.difference,
+                        progress_text=excluded.progress_text
+                    """,
+                    values: [
+                        .text(siteID.uuidString),
+                        record.currentEpisode.map {
+                            .int(Int64($0))
+                        } ?? .null,
+                        record.totalEpisodes.map {
+                            .int(Int64($0))
+                        } ?? .null,
+                        record.furthestSavedEpisode.map {
+                            .int(Int64($0))
+                        } ?? .null,
+                        .int(Int64(record.difference)),
+                        CoreJSON.text(record.progressText)
+                    ])
+            }
+        }
+    }
+
+    /// Drops every held episode number. A restore does
+    /// this before its saved pages are placed, so no
+    /// number from before the restore can stand for
+    /// the restored state; placing the pages (or the
+    /// next save / read) writes fresh numbers.
+    static func clearNovelEpisodeNumbers() {
+        guard !protected("novel"),
+              databaseExists || legacyDataExists
+        else { return }
+        try? transaction {
+            try withDatabase { db in
+                let tables = try db.query(
+                    "SELECT name FROM sqlite_master "
+                        + "WHERE type = 'table' AND name = "
+                        + "'novel_episode_numbers'")
+                guard !tables.isEmpty else { return }
+                try db.execute(
+                    "DELETE FROM novel_episode_numbers")
+            }
+        }
     }
 
     @discardableResult
@@ -4380,6 +4659,10 @@ extension CoreDatabase {
                             + "WHERE site_id = ?",
                         values: [.text(id.uuidString)])
                     try db.execute(
+                        "DELETE FROM novel_episode_numbers "
+                            + "WHERE site_id = ?",
+                        values: [.text(id.uuidString)])
+                    try db.execute(
                         "DELETE FROM sites WHERE id = ?",
                         values: [.text(id.uuidString)])
                 }
@@ -4478,6 +4761,10 @@ extension CoreDatabase {
                             values: [.text(id.uuidString)])
                         try db.execute(
                             "DELETE FROM novel_episode_chains "
+                                + "WHERE site_id = ?",
+                            values: [.text(id.uuidString)])
+                        try db.execute(
+                            "DELETE FROM novel_episode_numbers "
                                 + "WHERE site_id = ?",
                             values: [.text(id.uuidString)])
                         try db.execute(
