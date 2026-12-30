@@ -4780,6 +4780,37 @@ struct ContentView: View {
             if case .site(let item) = self { return item.id }
             return nil
         }
+        /// The one 順番にやる (play / shuffle) target
+        /// judgement, for the button counts and for
+        /// every scope alike. A site is a target
+        /// whatever kind of site it is — a novel
+        /// site is a site here, exactly like an
+        /// ordinary one, and 任意サイト /
+        /// 更新対象外 do not remove it; only
+        /// today's 済み / 今日はやらない does.
+        /// A task is a target while it remains
+        /// today. Which entries are judged at all
+        /// is the displayed list's business (tag
+        /// filter, search, 今日の残りだけ, and
+        /// the schedule list's own rules), so a
+        /// displayed novel is never left out by a
+        /// second, different filter.
+        var isSequenceTarget: Bool {
+            switch self {
+            case .site(let item):
+                return !item.isDoneToday
+                    && !item.isSkippedToday
+            case .task(let card):
+                return card.isRemainingToday
+            }
+        }
+        var sequenceEntry: SequenceEntry? {
+            guard isSequenceTarget else { return nil }
+            switch self {
+            case .site(let item): return .site(item.id)
+            case .task(let card): return .task(card.id)
+            }
+        }
         /// Started and still unfinished: in 直近順 these come
         /// first, ahead of the near entries.
         var isStarted: Bool {
@@ -5073,11 +5104,20 @@ struct ContentView: View {
                 || ((!targets.isEmpty || !taskTargets.isEmpty)
                     && targets.allSatisfy(\.isSkippedToday)
                     && taskTargets.allSatisfy(\.isSkipped)),
-            sequenceSiteCount: items.filter {
-                !$0.isDoneToday && !$0.isSkippedToday
+            // Counted from the displayed entries
+            // themselves, through the one target
+            // judgement, so the buttons are enabled
+            // exactly when starting would find a
+            // target — a displayed novel site
+            // included, in the schedule list too,
+            // where search and 今日の残りだけ do
+            // not narrow the display.
+            sequenceSiteCount: entries.filter {
+                $0.siteID != nil && $0.isSequenceTarget
             }.count,
-            sequenceTaskCount: taskCards
-                .filter(\.isRemainingToday).count,
+            sequenceTaskCount: entries.filter {
+                $0.siteID == nil && $0.isSequenceTarget
+            }.count,
             roomProgress: headerRoomProgress)
     }
 
@@ -15676,32 +15716,46 @@ struct ContentView: View {
         browsingItem = item
     }
 
-    /// Sequence mode targets the currently displayed tag/search condition.
-    /// A tap keeps the old site-only behaviour; long-press chooses scope.
-    private var sequenceTargets: [LinkItem] {
-        visibleItems.filter { !$0.isDoneToday && !$0.isSkippedToday }
-    }
-
-    private var sequenceTaskTargets: [TaskCardData] {
-        visibleTaskCards.filter(\.isRemainingToday)
+    /// Sequence mode targets the entries the list
+    /// is displaying, in the displayed order: the
+    /// same entries the render snapshot counts,
+    /// judged by the one `isSequenceTarget`. The
+    /// schedule list displays under the tag filter
+    /// alone (search and 今日の残りだけ do not
+    /// narrow it), so its targets come from the
+    /// schedule entries; judging them from the
+    /// ordinary visible items instead left
+    /// displayed sites — novel sites among them,
+    /// 任意サイト ones especially, since
+    /// 今日の残りだけ never carries those — out
+    /// of the sequence. A tap keeps the old
+    /// site-only behaviour; long-press chooses
+    /// scope. Opening a novel from the sequence
+    /// is the ordinary `open`, so its resume
+    /// position, opening display, update check,
+    /// previous / next and auto-advance are the
+    /// novel screen's own, unchanged.
+    private var displayedSequenceEntries: [VisibleEntry] {
+        displayMode == .schedule
+            ? makeScheduleEntries(
+                allCards: taskStore.visibleCards())
+            : visibleEntries
     }
 
     private func startSequence(shuffled: Bool, scope: SequenceScope = .sites) {
+        let displayed = displayedSequenceEntries
         var entries: [SequenceEntry]
         switch scope {
         case .sites:
-            entries = sequenceTargets.map { .site($0.id) }
+            entries = displayed
+                .filter { $0.siteID != nil }
+                .compactMap(\.sequenceEntry)
         case .tasks:
-            entries = sequenceTaskTargets.map { .task($0.id) }
+            entries = displayed
+                .filter { $0.siteID == nil }
+                .compactMap(\.sequenceEntry)
         case .both:
-            entries = visibleEntries.compactMap { entry in
-                switch entry {
-                case .site(let item):
-                    return (!item.isDoneToday && !item.isSkippedToday) ? .site(item.id) : nil
-                case .task(let card):
-                    return card.isRemainingToday ? .task(card.id) : nil
-                }
-            }
+            entries = displayed.compactMap(\.sequenceEntry)
         }
         guard !entries.isEmpty else {
             message = scope == .tasks ? "順番にやる対象のタスクはありません。" : (scope == .sites ? "順番にやる対象のサイトはありません。タスクは長押しで選べます。" : "順番にやる対象はありません。")
@@ -16496,7 +16550,7 @@ extension URL: @retroactive Identifiable { public var id: String { absoluteStrin
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
-        ("7.113", ["バックアップ欄の表示とタップ範囲を直しました。", "診断画面の表示を見直しました。", "予定一覧の時刻が更新されない問題を直しました。", "小説の大きい文字で折り返し表示を直しました。", "サイトを追加の名前と初期値を見直しました。", "新しいタスクの既定値を見直しました。", "タスクの写真の位置を見直しました。", "目次ページだけの登録から更新を始められるようにしました。", "繰り返し設定の削除の表示を見直しました。", "サイトの長押しメニューを見直しました。", "目次から1話目を設定できるようにしました。"]),
+        ("7.113", ["バックアップ欄の表示とタップ範囲を直しました。", "診断画面の表示を見直しました。", "予定一覧の時刻が更新されない問題を直しました。", "小説の大きい文字で折り返し表示を直しました。", "サイトを追加の名前と初期値を見直しました。", "新しいタスクの既定値を見直しました。", "タスクの写真の位置を見直しました。", "目次ページだけの登録から更新を始められるようにしました。", "繰り返し設定の削除の表示を見直しました。", "サイトの長押しメニューを見直しました。", "目次から1話目を設定できるようにしました。", "小説サイトも再生の対象にしました。"]),
         ("7.112", ["予定一覧でタグ絞り込みが効くようにし、行のタグ表示を消しました。", "編集画面で実績の開始・終了時刻を直せるようにしました。", "完了した時刻と実績時間の登録を見直しました。", "テーマに合わせて行の背景色が変わるようにし、色見本を直しました。", "水色などの単色テーマと、イベントテーマを追加しました。"]),
         ("7.111", ["予定一覧を追加しました。", "完了した時刻を表示するようにしました。", "お掃除で抽出済みHTMLを消せるようにしました。", "同期コピー先の登録と、設定画面の説明文の開閉を見直しました。", "関係ないファイルの読み込みをエラーにするようにしました。"]),
         ("7.110", ["小説画面からサイトを更新できるようにしました。", "小説の更新確認と表示を見直しました。", "一覧の一括更新で、順番待ちのサイトも分かるようにしました。", "小説画面のメニューから、開いているページを登録できるようにしました。"]),
