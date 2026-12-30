@@ -14773,6 +14773,7 @@ extension URL: @retroactive Identifiable { public var id: String { absoluteStrin
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("7.104", ["小説画面の右上メニューがちらちらする問題を直しました。", "一覧から更新したときに本文テキストを抽出するようにしました。", "タスクの編集画面からタスク追加リンクを送れるようにしました。", "小説の開くときの表示をドメインとサイトの両方で設定できるようにしました。", "既定がない小説ドメインへ、他のドメインの設定を選んで追加できるようにしました。"]),
         ("7.103", ["テキスト表示の動きを見直しました。"]),
         ("7.102", ["診断画面のスイッチを上にまとめ、記録はタップするまで隠すようにしました。"]),
         ("7.101", ["保存ページが保存できない問題を直しました。"]),

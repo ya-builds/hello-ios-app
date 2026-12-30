@@ -2373,6 +2373,109 @@ struct TaskAddParameters {
 
     init() {}
 
+    /// The add-task link carrying these parameters, the
+    /// inverse of `init?(url:)` above: the same keys, with
+    /// a value left out only where the parser's default
+    /// already means the same thing. A specified empty tag
+    /// is written as `tag=` so it stays "no tag" instead
+    /// of becoming the first task tag. The 過ごし方 id is
+    /// never written:
+    /// it names a style on this device only, so a link
+    /// carrying it would land on no day elsewhere (the
+    /// sending screen refuses day-style repeats instead).
+    func linkURL() -> URL? {
+        var items: [URLQueryItem] = [
+            URLQueryItem(name: "title", value: title)
+        ]
+        if !memo.isEmpty {
+            items.append(URLQueryItem(name: "memo", value: memo))
+        }
+        if let estimateMinutes {
+            items.append(URLQueryItem(
+                name: "estimate", value: String(estimateMinutes)))
+        }
+        if let scheduledDay {
+            items.append(URLQueryItem(
+                name: "date", value: Self.dayText(scheduledDay)))
+        }
+        if let tag {
+            items.append(URLQueryItem(name: "tag", value: tag))
+        }
+        switch deadlineKind {
+        case .none:
+            break
+        case .endOfDay:
+            items.append(URLQueryItem(
+                name: "deadline", value: "endOfDay"))
+        case .time:
+            items.append(URLQueryItem(
+                name: "deadline",
+                value: Self.timeText(hour: deadlineHour ?? 23,
+                                     minute: deadlineMinute ?? 59)))
+        }
+        if autoExpire {
+            items.append(URLQueryItem(
+                name: "autoExpire", value: "1"))
+        }
+        if repeatKind != .once {
+            items.append(URLQueryItem(
+                name: "repeat", value: repeatKind.rawValue))
+        }
+        if !weekdays.isEmpty {
+            items.append(URLQueryItem(
+                name: "weekdays",
+                value: weekdays.map(String.init)
+                    .joined(separator: ",")))
+        }
+        if let monthDay {
+            items.append(URLQueryItem(
+                name: "monthDay", value: String(monthDay)))
+        }
+        if intervalValue != 1 {
+            items.append(URLQueryItem(
+                name: "interval", value: String(intervalValue)))
+        }
+        if let yearMonth {
+            items.append(URLQueryItem(
+                name: "yearMonth", value: String(yearMonth)))
+        }
+        if normalDayShift != .none {
+            items.append(URLQueryItem(
+                name: "shift", value: normalDayShift.rawValue))
+        }
+        if let endDay {
+            items.append(URLQueryItem(
+                name: "endDate", value: Self.dayText(endDay)))
+        }
+        if let startHour {
+            items.append(URLQueryItem(
+                name: "startTime",
+                value: Self.timeText(hour: startHour,
+                                     minute: startMinute ?? 0)))
+        }
+        if !skipNextIfPendingExists {
+            items.append(URLQueryItem(
+                name: "skipNextIfPending", value: "0"))
+        }
+        var components = URLComponents()
+        components.scheme = "mainichi-chotto"
+        components.host = "add-task"
+        components.queryItems = items
+        return components.url
+    }
+
+    private static func dayText(_ day: Date) -> String {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "yyyy-MM-dd"
+        return formatter.string(
+            from: Calendar.current.startOfDay(for: day))
+    }
+
+    private static func timeText(hour: Int, minute: Int) -> String {
+        String(format: "%02d:%02d", hour, minute)
+    }
+
     static func parseDay(_ text: String) -> Date? {
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")
@@ -7657,6 +7760,11 @@ struct TaskOccurrenceEditView: View {
     @State private var pendingMoveDirection: Int?
     @State private var showingReopenConfirm = false
     @State private var showingDeleteConfirm = false
+    /// The add-task link being shared by 「タスクを送る」,
+    /// built after any unsaved changes are saved. Nil
+    /// while no share sheet is up.
+    @State private var shareLinkText: String?
+    @State private var showingSendUnavailable = false
 
     /// Every editable value, used only to decide whether
     /// moving to the previous/next task needs confirmation.
@@ -7867,6 +7975,88 @@ struct TaskOccurrenceEditView: View {
     private var hasUnsavedChanges: Bool {
         mode == .editOccurrence
             && currentSnapshot != initialSnapshot
+    }
+
+    /// 「タスクを送る」: shares the add-task link for this
+    /// task, link only, through the share sheet. Unsaved
+    /// changes are saved first, like 「新規タスクを作成」,
+    /// and the link is built from the values on screen
+    /// (this occurrence's effective values) plus the
+    /// definition's repeat settings, so it carries what
+    /// was just saved even though `card` is still the
+    /// opening snapshot. A day-style repeat cannot be
+    /// sent: its 過ごし方 id names a style on this device
+    /// only, so the reason is shown instead, before
+    /// anything is saved. The photo and the shortcut
+    /// name never travel.
+    private func sendTask() {
+        let definition = card.definition
+        guard !definition.repeatKind.isDayStyleKind else {
+            showingSendUnavailable = true
+            return
+        }
+        guard validationMessage == nil else { return }
+        if hasUnsavedChanges { saveAll() }
+        let calendar = Calendar.current
+        let startParts = calendar.dateComponents(
+            [.hour, .minute], from: startTime)
+        let deadlineParts = calendar.dateComponents(
+            [.hour, .minute], from: deadlineTime)
+        var parameters = TaskAddParameters()
+        parameters.title = text
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        parameters.memo = memo
+        parameters.estimateMinutes = hasEstimate
+            ? Int(estimateText
+                .trimmingCharacters(in: .whitespacesAndNewlines))
+            : nil
+        // The date the link carries: a one-off task sends
+        // its own day (the logical day its actual date and
+        // start time fall in, as saving reads them; blank
+        // stays blank), while a repeat sends the
+        // definition's start day, the anchor its interval
+        // and month counting hang from (a blank start
+        // stays blank, so the receipt day anchors it
+        // there, like a repeat created with no start).
+        if definition.repeatKind == .once {
+            parameters.scheduledDay = occurrenceDay.map { day in
+                DayBoundary.current.logicalDay(
+                    calendarDay: day,
+                    hasStartTime: hasStartTime,
+                    hour: startParts.hour ?? definition.hour,
+                    minute: startParts.minute ?? definition.minute)
+            }
+        } else {
+            parameters.scheduledDay =
+                definition.hasScheduledDateValue
+                ? definition.startDay : nil
+        }
+        // Specified even when empty, so a tagless task
+        // stays tagless instead of taking the first tag.
+        parameters.tag = selectedTag
+        parameters.deadlineKind = deadlineKind
+        if deadlineKind == .time {
+            parameters.deadlineHour = deadlineParts.hour
+            parameters.deadlineMinute = deadlineParts.minute
+        }
+        parameters.autoExpire =
+            deadlineKind != .none && autoExpire
+        parameters.repeatKind = definition.repeatKind
+        parameters.weekdays = definition.weekdays
+        parameters.monthDay = definition.monthDay
+        parameters.intervalValue = definition.intervalValue
+        parameters.yearMonth = definition.yearMonthValue
+        parameters.normalDayShift = definition.normalDayShift
+        parameters.endDay = definition.endDay
+        if hasStartTime {
+            parameters.startHour =
+                startParts.hour ?? definition.hour
+            parameters.startMinute =
+                startParts.minute ?? definition.minute
+        }
+        parameters.skipNextIfPendingExists =
+            definition.skipsNextIfPendingExists
+        shareLinkText = parameters.linkURL()?.absoluteString
     }
 
     private func requestMove(_ direction: Int) {
@@ -8143,14 +8333,14 @@ struct TaskOccurrenceEditView: View {
                     }
                     }
                 }
-                // Making a new task from this one, or saving
-                // it as a template, without leaving the
-                // detail. Unsaved changes are saved first so
-                // the new task / template carries the values
+                // Making a new task from this one, saving
+                // it as a template, or sending it as an
+                // add-task link, without leaving the detail.
+                // Unsaved changes are saved first so the new
+                // task / template / link carries the values
                 // on screen; the caller then presents over
                 // this detail.
-                if mode == .editOccurrence,
-                   onCreateNewTask != nil || onSaveTemplate != nil {
+                if mode == .editOccurrence {
                     Section {
                         if let onCreateNewTask {
                             Button {
@@ -8169,6 +8359,12 @@ struct TaskOccurrenceEditView: View {
                                 Label("テンプレートに保存",
                                       systemImage: "doc.on.doc")
                             }
+                        }
+                        Button {
+                            sendTask()
+                        } label: {
+                            Label("タスクを送る",
+                                  systemImage: "paperplane")
                         }
                     }
                     .disabled(validationMessage != nil)
@@ -8249,8 +8445,44 @@ struct TaskOccurrenceEditView: View {
             } message: {
                 Text("保存していない変更があります。")
             }
+            .sheet(isPresented: Binding(
+                get: { shareLinkText != nil },
+                set: { if !$0 { shareLinkText = nil } }
+            )) {
+                if let shareLinkText {
+                    TaskLinkShareSheet(items: [shareLinkText])
+                }
+            }
+            .alert("タスクを送れません",
+                   isPresented: $showingSendUnavailable) {
+                Button("OK", role: .cancel) {}
+            } message: {
+                Text("増やした過ごし方を使う繰り返しのタスクは送れません。過ごし方のIDが端末ごとに違うため、相手の端末ではどの日にも出てこなくなります。")
+            }
         }
     }
+}
+
+/// The system share sheet for the add-task link, presented
+/// after 「タスクを送る」 has saved any unsaved changes.
+/// `ShareLink` cannot run that save on tap, so the link
+/// is handed to `UIActivityViewController` directly; the
+/// item is the link text alone, which LINE sends as a
+/// tappable link and AirDrop carries as text.
+private struct TaskLinkShareSheet: UIViewControllerRepresentable {
+    let items: [Any]
+
+    func makeUIViewController(
+        context: Context
+    ) -> UIActivityViewController {
+        UIActivityViewController(
+            activityItems: items, applicationActivities: nil)
+    }
+
+    func updateUIViewController(
+        _ uiViewController: UIActivityViewController,
+        context: Context
+    ) {}
 }
 
 /// Editor sequence opened from the normal or future list.
