@@ -14700,6 +14700,7 @@ extension URL: @retroactive Identifiable { public var id: String { absoluteStrin
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("7.102", ["診断画面のスイッチを上にまとめ、記録はタップするまで隠すようにしました。"]),
         ("7.101", ["保存ページが保存できない問題を直しました。"]),
         ("7.100", ["あとで知らせる通知と、診断の記録を見直しました。"]),
         ("7.99", ["過ごし方を増やせるようにしました。"]),
@@ -18443,6 +18444,12 @@ struct DataDiagnosticResetSectionsView: View {
     var body: some View {
         Section {
             DisclosureGroup("診断", isExpanded: $diagnosticExpanded) {
+                // The switches together at the top and
+                // the copy/delete row right under them:
+                // the diagnostic is mostly sent as it
+                // is, so sending it never means scrolling
+                // through the records. Each record kind
+                // below stays hidden until tapped.
                 Toggle(
                     AppSettings.label(.diagnosticEnabled),
                     isOn: $diagnosticEnabled)
@@ -18450,12 +18457,6 @@ struct DataDiagnosticResetSectionsView: View {
                         DiagnosticRecordingStore
                             .mirrorCurrentValue()
                     }
-                DiagnosticLinesView(
-                    title: "サイト・保存ページ",
-                    text: pageDiagnosticText)
-                DiagnosticLinesView(
-                    title: "ポモドーロ・Live Activity",
-                    text: pomodoroDiagnosticText)
                 Toggle(
                     AppSettings.label(.backgroundDiagnosticEnabled),
                     isOn: $backgroundDiagnosticEnabled)
@@ -18465,22 +18466,6 @@ struct DataDiagnosticResetSectionsView: View {
                         AppSettings.label(
                             .backgroundDiagnosticIncludeInBackup),
                         isOn: $backgroundDiagnosticIncludeInBackup)
-                }
-                DiagnosticLinesView(
-                    title: "裏処理",
-                    text: backgroundDiagnosticText)
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("版").font(.subheadline.weight(.semibold))
-                    ForEach(
-                        WidgetExtensionRunDiagnostic.summaryText
-                            .split(separator: "\n").map(String.init),
-                        id: \.self
-                    ) { line in
-                        Text(line)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                    }
                 }
                 HStack(spacing: 12) {
                     Button {
@@ -18513,6 +18498,19 @@ struct DataDiagnosticResetSectionsView: View {
                         .font(.caption2)
                         .foregroundStyle(.green)
                 }
+                DiagnosticLinesView(
+                    title: "サイト・保存ページ",
+                    text: pageDiagnosticText)
+                DiagnosticLinesView(
+                    title: "ポモドーロ・Live Activity",
+                    text: pomodoroDiagnosticText)
+                DiagnosticLinesView(
+                    title: "裏処理",
+                    text: backgroundDiagnosticText)
+                DiagnosticLinesView(
+                    title: "版",
+                    text: WidgetExtensionRunDiagnostic.summaryText,
+                    newestFirst: false)
                 Button {
                     rebuildingLiveActivities = true
                     onRebuildLiveActivities {
@@ -18544,58 +18542,63 @@ struct DataDiagnosticResetSectionsView: View {
     }
 }
 
-/// One diagnostic kind, shown newest first a few lines at a
-/// time so opening Settings -> Data does not lay out the
-/// whole log (up to 100 long lines) at once.
+/// One diagnostic kind, hidden until its title is
+/// tapped: the diagnostic is mostly copied and sent
+/// as it is, so opening Settings -> Data -> 診断
+/// shows the switches and the copy row, not pages
+/// of records. Tapping shows every line, newest
+/// first (the version block keeps its own order).
 private struct DiagnosticLinesView: View {
     let title: String
     let text: String
+    var newestFirst = true
     @State private var expanded = false
-
-    /// Lines shown before expanding: enough to see the
-    /// latest events of each kind while keeping the whole
-    /// section to ten rows at most.
-    private static let collapsedLineCount = 5
 
     private var lines: [String] {
         if text.isEmpty || text == "まだありません。" { return [] }
-        return text.split(separator: "\n").map(String.init).reversed()
+        let split = text.split(separator: "\n").map(String.init)
+        return newestFirst ? split.reversed() : split
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
-            HStack(spacing: 8) {
-                Text(title).font(.subheadline.weight(.semibold))
-                Spacer()
-                Text("\(lines.count)件")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
-            if lines.isEmpty {
-                Text("まだありません。")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            } else {
-                let shown = expanded
-                    ? lines
-                    : Array(lines.prefix(Self.collapsedLineCount))
-                ForEach(Array(shown.enumerated()), id: \.offset) { _, line in
-                    Text(line)
+            Button {
+                withAnimation { expanded.toggle() }
+            } label: {
+                HStack(spacing: 8) {
+                    Text(title)
+                        .font(.subheadline.weight(.semibold))
+                    Spacer()
+                    if newestFirst {
+                        Text("\(lines.count)件")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Image(
+                        systemName: expanded
+                            ? "chevron.up" : "chevron.down")
                         .font(.caption)
                         .foregroundStyle(.secondary)
-                        .frame(maxWidth: .infinity, alignment: .leading)
                 }
-                if lines.count > Self.collapsedLineCount {
-                    Button {
-                        withAnimation { expanded.toggle() }
-                    } label: {
-                        Label(
-                            expanded
-                                ? "新しい\(Self.collapsedLineCount)件だけ"
-                                : "すべて表示（\(lines.count)件）",
-                            systemImage: expanded
-                                ? "chevron.up" : "chevron.down")
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            if expanded {
+                if lines.isEmpty {
+                    Text("まだありません。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                } else {
+                    ForEach(
+                        Array(lines.enumerated()),
+                        id: \.offset
+                    ) { _, line in
+                        Text(line)
                             .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .frame(
+                                maxWidth: .infinity,
+                                alignment: .leading)
                     }
                 }
             }
