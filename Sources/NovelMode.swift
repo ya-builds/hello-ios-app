@@ -6065,6 +6065,21 @@ enum NovelLinkDetector {
         return nil
     }
 
+    /// The same style as a document-start user
+    /// script, installed before a load so the page
+    /// is styled from its first paint instead of
+    /// flashing the site's own look and then
+    /// switching. The post-load apply stays for
+    /// settings changed while reading.
+    static func styleUserScript(
+        settings: NovelSettings
+    ) -> WKUserScript {
+        WKUserScript(
+            source: styleScript(settings: settings),
+            injectionTime: .atDocumentStart,
+            forMainFrameOnly: true)
+    }
+
     static func styleScript(settings: NovelSettings) -> String {
         let percent = Int((settings.fontScale * 100).rounded())
         let background: String
@@ -8129,6 +8144,7 @@ final class NovelBrowserController: ObservableObject {
         else { return }
         lastStyleSignature = signature
         lastStyledURL = url
+        page.refreshNovelStyleUserScript()
         _ = try? await page.webView.evaluateJavaScript(NovelLinkDetector.styleScript(settings: settings))
     }
 

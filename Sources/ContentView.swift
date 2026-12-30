@@ -16720,6 +16720,7 @@ extension URL: @retroactive Identifiable { public var id: String { absoluteStrin
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("7.116", ["小説で背景色や文字サイズを変えているとき、標準の見た目がちらっと見える問題を直しました。"]),
         ("7.115", ["同期コピー先を追加できない問題を直しました。", "編集画面で実績開始時刻と実績終了時刻を消せるようにしました。終了時刻を消すと開始中に戻り、両方消すと未開始に戻ります。"]),
         ("7.114", ["ファイルを取り込む入口から、サイトと小説サイトも取り込めるようにしました。確認画面ではドメインごとの件数とスイッチで選べます。", "小説のページデータを破棄する設定で、本文テキストが保存できない問題を直しました。"]),
         ("7.113", ["バックアップ欄の表示とタップ範囲を直しました。", "診断画面の表示を見直しました。", "予定一覧の時刻が更新されない問題を直しました。", "小説の大きい文字で折り返し表示を直しました。", "サイトを追加の名前と初期値を見直しました。", "新しいタスクの既定値を見直しました。", "タスクの写真の位置を見直しました。", "目次ページだけの登録から更新を始められるようにしました。", "繰り返し設定の削除の表示を見直しました。", "サイトの長押しメニューを見直しました。", "目次から1話目を設定できるようにしました。", "小説サイトも再生の対象にしました。", "再生中のボタンの表示を見直しました。", "小説のページデータ破棄の既定値を見直しました。", "予定一覧に更新日時とページ数を表示しました。", "保存ページ削除後の話数と目次の取得を直しました。", "小説画面のスワイプでページ切替できるようにしました。", "小説のテキスト表示でHTMLが見える問題を直しました。", "直近順（更新日時）を追加しました。", "保存容量の内訳表示を見直しました。"]),
@@ -22205,6 +22206,9 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
         showingNovelText = false
         showingFailureContent = false
         lastNetworkURL = request.url
+        if let requestURL = request.url {
+            installStorageBridge(for: requestURL)
+        }
         beginDisplayCover()
         issueLoad(webView.load(request))
     }
@@ -22412,6 +22416,44 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
         let controller = webView.configuration.userContentController
         controller.removeAllUserScripts()
         controller.addUserScript(SavedPageStorageBridge.userScript(forOrigin: origin))
+        addNovelStyleUserScript(to: controller)
+    }
+
+    /// Novel pages carry the reading style (font
+    /// size / background) as a document-start user
+    /// script, so a page is styled from its first
+    /// paint instead of flashing the site's own
+    /// look and then switching when the post-load
+    /// apply runs.
+    private func addNovelStyleUserScript(
+        to controller: WKUserContentController
+    ) {
+        guard novelGateHost != nil else { return }
+        controller.addUserScript(
+            NovelLinkDetector.styleUserScript(
+                settings: NovelStore.shared.settings))
+    }
+
+    /// Reinstalls the user scripts with the
+    /// current reading style after a settings
+    /// change while reading, so the next page
+    /// also starts styled. The storage bridge is
+    /// re-added for the current origin; its
+    /// script runs from the next load, as before.
+    func refreshNovelStyleUserScript() {
+        guard novelGateHost != nil else { return }
+        let controller =
+            webView.configuration.userContentController
+        controller.removeAllUserScripts()
+        if allowArchive,
+           let url = webView.url,
+           let origin =
+            SavedPageStorageStore.origin(of: url) {
+            controller.addUserScript(
+                SavedPageStorageBridge.userScript(
+                    forOrigin: origin))
+        }
+        addNovelStyleUserScript(to: controller)
     }
 
     /// Pulls the current page's localStorage into the app's copy
@@ -22535,6 +22577,7 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
         allowNextLocalArchiveNavigation = true
         isLoading = true
         loadFailed = false
+        installStorageBridge(for: pageURL)
         issueLoad(webView.loadHTMLString(
             record.displayHTML(showImages: showImages),
             baseURL: pageURL))
