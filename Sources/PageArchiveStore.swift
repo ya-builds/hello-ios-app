@@ -1492,11 +1492,16 @@ enum PageArchiveStore {
     /// image, and the conversion table. The caller
     /// moves it into place through
     /// `installPairLocked` and removes it on failure.
-    /// Caller must hold the lock.
+    /// A record holding no readable body text builds
+    /// nothing (nil): a text file is only ever created
+    /// with a body in it, so its existence alone can
+    /// be judged everywhere else. Caller must hold
+    /// the lock.
     private static func stagedTextDirectoryLocked(
         record: NovelExtractedPage, base: String,
         in directory: URL
-    ) throws -> URL {
+    ) throws -> URL? {
+        guard record.hasBodyText else { return nil }
         var record = record
         record.assignImageFileNames()
         let staged = directory.appendingPathComponent(
@@ -1540,22 +1545,40 @@ enum PageArchiveStore {
         }
     }
 
+    /// The extraction record a novel-text file holds,
+    /// when it can be read and holds a body. Nil for
+    /// an unreadable or body-less file: such a file
+    /// is never (re)created, at save, extraction or
+    /// restore, so a held text file always holds a
+    /// body. Files already held are not judged here.
+    private static func readableNovelTextRecord(
+        at url: URL
+    ) -> NovelExtractedPage? {
+        guard let data = try? Data(contentsOf: url),
+              let record = try? JSONDecoder().decode(
+                NovelExtractedPage.self, from: data),
+              record.hasBodyText
+        else { return nil }
+        return record
+    }
+
     /// Builds a staged text-data folder from a
     /// restored novel-text file and its staged img
     /// files. An older backup's record embeds the
     /// image bytes; those are written out as img
     /// files here, so the restored page has the
-    /// current shape either way. Caller must hold
-    /// the lock.
+    /// current shape either way. An unreadable or
+    /// body-less file builds nothing (nil), exactly
+    /// like a fresh extraction with no body: the
+    /// restored page then holds no text file.
+    /// Caller must hold the lock.
     private static func stagedTextDirectoryLocked(
         stagedNovelTextURL: URL,
         stagedImages: [(fileName: String, url: URL)],
         base: String, in directory: URL
-    ) throws -> URL {
-        if let data = try? Data(
-            contentsOf: stagedNovelTextURL),
-           var record = try? JSONDecoder().decode(
-            NovelExtractedPage.self, from: data) {
+    ) throws -> URL? {
+        if var record = readableNovelTextRecord(
+            at: stagedNovelTextURL) {
             // Staged img files carry the bytes when
             // the record names them; fold them in so
             // one builder writes the folder.
@@ -1576,29 +1599,7 @@ enum PageArchiveStore {
             return try stagedTextDirectoryLocked(
                 record: record, base: base, in: directory)
         }
-        // Unreadable as a record: keep the file as it
-        // is, exactly as a restore did before.
-        let staged = directory.appendingPathComponent(
-            ".saved-page-staged-\(UUID().uuidString).text-data",
-            isDirectory: true)
-        do {
-            try FileManager.default.createDirectory(
-                at: staged, withIntermediateDirectories: true)
-            try FileManager.default.copyItem(
-                at: stagedNovelTextURL,
-                to: staged.appendingPathComponent(
-                    "\(base).noveltext"))
-            for image in stagedImages {
-                try FileManager.default.copyItem(
-                    at: image.url,
-                    to: staged.appendingPathComponent(
-                        image.fileName))
-            }
-            return staged
-        } catch {
-            try? FileManager.default.removeItem(at: staged)
-            throw error
-        }
+        return nil
     }
 
     /// A staged copy of a held page's whole
@@ -2162,6 +2163,13 @@ enum PageArchiveStore {
                      origin: SaveOrigin = .unknown) -> Bool {
         lock.lock()
         defer { lock.unlock() }
+        // An extraction holding no readable body is
+        // no extraction: no text file is created for
+        // it, and the page data is kept (discarding
+        // needs a body to read instead).
+        let novelExtraction = novelExtraction.flatMap {
+            $0.hasBodyText ? $0 : nil
+        }
         let key = normalizedURLKey(pageURL)
         let host = pageURL.host ?? "-"
         let hash = shortHash(forKey: key)
@@ -2827,7 +2835,8 @@ enum PageArchiveStore {
                 registeredURL: page.registeredURL)
         }
         var placed: [(
-            page: RestoredSavedPage, base: String)] = []
+            page: RestoredSavedPage, base: String,
+            hasNovelText: Bool)] = []
         do {
             try fileManager.createDirectory(
                 at: newTree, withIntermediateDirectories: true)
@@ -2859,6 +2868,18 @@ enum PageArchiveStore {
                     < normalizedURLKey($1.pageURL)
             }) {
                 guard let context = contexts[page.destinationID]
+                else { continue }
+                // A text file that cannot be read, or
+                // holds no body, is not recreated. With
+                // no page data either, the page holds
+                // nothing readable and is not placed.
+                let textUsable = page.stagedNovelTextURL
+                    .map {
+                        readableNovelTextRecord(at: $0)
+                            != nil
+                    } ?? false
+                guard page.stagedArchiveURL != nil
+                        || textUsable
                 else { continue }
                 let storageKey = context.normalizedRegisteredKey
                     ?? page.destinationID.uuidString
@@ -2897,15 +2918,16 @@ enum PageArchiveStore {
                         at: stagedArchiveURL,
                         to: layout.archiveURL)
                 }
-                if let stagedNovelTextURL =
-                    page.stagedNovelTextURL {
-                    let stagedText =
-                        try stagedTextDirectoryLocked(
-                            stagedNovelTextURL:
-                                stagedNovelTextURL,
-                            stagedImages:
-                                page.stagedNovelImages,
-                            base: base, in: storageDir)
+                if textUsable,
+                   let stagedNovelTextURL =
+                    page.stagedNovelTextURL,
+                   let stagedText =
+                    try stagedTextDirectoryLocked(
+                        stagedNovelTextURL:
+                            stagedNovelTextURL,
+                        stagedImages:
+                            page.stagedNovelImages,
+                        base: base, in: storageDir) {
                     try fileManager.moveItem(
                         at: stagedText,
                         to: layout.textDataDirectory)
@@ -2927,10 +2949,12 @@ enum PageArchiveStore {
                     htmlByteCount:
                         page.htmlFingerprint?.byteCount,
                     htmlHash: page.htmlFingerprint?.hash,
-                    novelTextByteCount:
-                        page.novelTextFingerprint?.byteCount,
-                    novelTextHash:
-                        page.novelTextFingerprint?.hash)
+                    novelTextByteCount: textUsable
+                        ? page.novelTextFingerprint?
+                            .byteCount : nil,
+                    novelTextHash: textUsable
+                        ? page.novelTextFingerprint?.hash
+                        : nil)
                 try JSONEncoder().encode(metadata).write(
                     to: layout.metadataURL,
                     options: .atomic)
@@ -2941,7 +2965,7 @@ enum PageArchiveStore {
                         registeredURL: registered,
                         adding: context.siblingIDs)
                 }
-                placed.append((page, base))
+                placed.append((page, base, textUsable))
             }
             // The last number used in each storage
             // folder of the new tree, recorded with
@@ -2989,7 +3013,7 @@ enum PageArchiveStore {
         try? fileManager.removeItem(at: oldTree)
         if canSyncCatalog {
             CoreDatabase.removeSavedPageCatalog(except: [])
-            for (page, base) in placed {
+            for (page, base, hasNovelText) in placed {
                 guard let context = contexts[page.destinationID]
                 else { continue }
                 for siteID in context.siblingIDs {
@@ -3006,17 +3030,16 @@ enum PageArchiveStore {
                             etag: page.etag,
                             lastModified: page.lastModified,
                             byteCount: page.byteCount,
-                            extractedByteCount:
-                                page.extractedByteCount,
+                            extractedByteCount: hasNovelText
+                                ? page.extractedByteCount
+                                : 0,
                             novelTitle: page.novelTitle,
                             novelChapterHeading:
                                 page.novelChapterHeading,
                             novelPreviousURL:
                                 page.novelPreviousURL,
                             novelNextURL: page.novelNextURL,
-                            hasNovelText:
-                                page.stagedNovelTextURL
-                                != nil))
+                            hasNovelText: hasNovelText))
                 }
             }
         }
@@ -3083,6 +3106,17 @@ enum PageArchiveStore {
             let key = normalizedURLKey(page.pageURL)
             guard existingByStorage[storageKey]?
                 .contains(key) == false else { continue }
+            // As in replace restore: an unreadable or
+            // body-less text file is not recreated, and
+            // a page holding neither page data nor a
+            // readable body is not added.
+            let textUsable = page.stagedNovelTextURL
+                .map {
+                    readableNovelTextRecord(at: $0) != nil
+                } ?? false
+            guard page.stagedArchiveURL != nil
+                    || textUsable
+            else { continue }
             let metadata = Metadata(
                 url: page.pageURL.absoluteString,
                 sourceURL: page.sourceURL?
@@ -3100,10 +3134,12 @@ enum PageArchiveStore {
                 htmlByteCount:
                     page.htmlFingerprint?.byteCount,
                 htmlHash: page.htmlFingerprint?.hash,
-                novelTextByteCount:
-                    page.novelTextFingerprint?.byteCount,
-                novelTextHash:
-                    page.novelTextFingerprint?.hash)
+                novelTextByteCount: textUsable
+                    ? page.novelTextFingerprint?.byteCount
+                    : nil,
+                novelTextHash: textUsable
+                    ? page.novelTextFingerprint?.hash
+                    : nil)
             let installed: SavedPage
             do {
                 installed = try installPageCopyLocked(
@@ -3112,14 +3148,14 @@ enum PageArchiveStore {
                         metadata: metadata,
                         archiveSourceURL:
                             page.stagedArchiveURL,
-                        textSource:
-                            page.stagedNovelTextURL.map {
+                        textSource: textUsable
+                            ? page.stagedNovelTextURL.map {
                                 .stagedFile(
                                     $0,
                                     page.stagedNovelImages)
-                            } ?? .none,
-                        removeNovelText:
-                            page.stagedNovelTextURL == nil,
+                            } ?? .none
+                            : .none,
+                        removeNovelText: !textUsable,
                         expectedArchiveBytes:
                             page.stagedArchiveURL == nil
                                 ? nil : page.byteCount),
@@ -3154,7 +3190,9 @@ enum PageArchiveStore {
                             lastModified: page.lastModified,
                             byteCount: page.byteCount,
                             extractedByteCount:
-                                page.extractedByteCount,
+                                installed.hasNovelText
+                                ? page.extractedByteCount
+                                : 0,
                             novelTitle: page.novelTitle,
                             novelChapterHeading:
                                 page.novelChapterHeading,
@@ -3490,6 +3528,45 @@ enum PageArchiveStore {
         return record
     }
 
+    /// One held page whose page data could go while
+    /// its extracted text stays: both are held.
+    struct ExtractedHTMLPage {
+        var url: URL
+        var archiveURL: URL
+        var savedAt: Date
+        /// Page-data (saved-data folder) bytes: what
+        /// deleting it frees.
+        var bytes: Int64
+    }
+
+    /// Every held page of a registration holding both
+    /// page data and an extracted text file, in
+    /// first-saved order. Registrations sharing the
+    /// same registered URL share these pages, so the
+    /// caller lists a shared group once, under any
+    /// one of its registrations. Whether the page's
+    /// domain discards page data after extraction is
+    /// the caller's judgement, per page.
+    static func extractedHTMLPages(
+        itemID: UUID, registeredURL: URL?
+    ) -> [ExtractedHTMLPage] {
+        lock.lock()
+        defer { lock.unlock() }
+        let context = makeContext(
+            itemID: itemID, registeredURL: registeredURL)
+        return savedPagesLocked(context)
+            .filter { $0.hasArchive && $0.hasNovelText }
+            .map { page in
+                ExtractedHTMLPage(
+                    url: page.pageURL,
+                    archiveURL: page.archiveURL,
+                    savedAt: page.savedAt,
+                    bytes: directoryBytes(
+                        page.archiveURL
+                            .deletingLastPathComponent()))
+            }
+    }
+
     /// Deletes only the saved-data folder of the
     /// named pages, keeping the text data and the
     /// metadata (validators included). A page with
@@ -3553,6 +3630,9 @@ enum PageArchiveStore {
         pageURL: URL, record: NovelExtractedPage,
         linkRecord: RecordedNovelLinks? = nil
     ) -> Bool {
+        // A body-less record is never written: the
+        // held text (if any) stays as it is.
+        guard record.hasBodyText else { return false }
         lock.lock()
         defer { lock.unlock() }
         let context = makeContext(

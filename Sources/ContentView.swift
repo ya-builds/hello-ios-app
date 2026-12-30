@@ -26,7 +26,13 @@ struct SettingsExplanationView: View {
 
     var body: some View {
         Button {
-            withAnimation { expanded.toggle() }
+            // Ease in and out like the standard
+            // disclosure rows: the unspecified
+            // animation is spring-like and the row
+            // overshoots its height, bouncing.
+            withAnimation(.easeInOut) {
+                expanded.toggle()
+            }
         } label: {
             HStack(alignment: .top, spacing: 8) {
                 Text(text)
@@ -83,6 +89,19 @@ struct LinkItem: Identifiable, Codable, Equatable {
     var startedAt: Date?
     /// Previous actual duration in seconds. Never changes the estimate.
     var lastActualSeconds: Int?
+    /// Actual start of the latest completion, kept after
+    /// finishing so the list can show when it really ran.
+    /// Finishing without a start tap records the finishing
+    /// moment here as both start and end. Nil in older
+    /// data and while unfinished; separate from
+    /// `startedAt`, which only means running now.
+    var actualStartedAt: Date? = nil
+    /// Actual duration of the latest completion in
+    /// seconds, only when it was started before finishing.
+    /// Nil for a startless completion (so the previous
+    /// duration in `lastActualSeconds` is never shown as
+    /// this completion's) and in older data.
+    var actualSeconds: Int? = nil
     /// Saved-page deletion scope: nil/never (default), all, read.
     var savedPageDeleteMode: String?
     /// Set only while a deletion can still be undone. The site
@@ -143,13 +162,14 @@ struct LinkItem: Identifiable, Codable, Equatable {
              isLinkBroken, createdAt, isArchived, doneAt, skippedAt,
              isOptional, isUpdateExcluded, startHour, startMinute,
              estimateMinutes, startedAt, lastActualSeconds,
+             actualStartedAt, actualSeconds,
              savedPageDeleteMode, deletionPendingAt, doneLogicalDay,
              contentsURLStrings, contentsURLString, baseEpisode,
              novelShowImages, skipRefetchIfSaved,
              novelOpeningDisplay
     }
 
-    init(id: UUID = UUID(), title: String, urlString: String, isPinned: Bool = false, lastOpenedAt: Date? = nil, category: String? = "勉強", tags: [String]? = nil, checkTiming: String? = nil, lastCheckedAt: Date? = nil, pageZoom: Double? = nil, memo: String? = nil, isLinkBroken: Bool? = nil, createdAt: Date? = nil, isArchived: Bool? = nil, doneAt: Date? = nil, skippedAt: Date? = nil, isOptional: Bool? = nil, isUpdateExcluded: Bool? = nil, startHour: Int? = nil, startMinute: Int? = nil, estimateMinutes: Int? = nil, startedAt: Date? = nil, lastActualSeconds: Int? = nil, savedPageDeleteMode: String? = nil, deletionPendingAt: Date? = nil, doneLogicalDay: Date? = nil, contentsURLString: String? = nil, baseEpisode: Int? = nil, contentsURLStrings: [String]? = nil, novelShowImages: Bool? = nil, skipRefetchIfSaved: Bool? = nil, novelOpeningDisplay: String? = nil) {
+    init(id: UUID = UUID(), title: String, urlString: String, isPinned: Bool = false, lastOpenedAt: Date? = nil, category: String? = "勉強", tags: [String]? = nil, checkTiming: String? = nil, lastCheckedAt: Date? = nil, pageZoom: Double? = nil, memo: String? = nil, isLinkBroken: Bool? = nil, createdAt: Date? = nil, isArchived: Bool? = nil, doneAt: Date? = nil, skippedAt: Date? = nil, isOptional: Bool? = nil, isUpdateExcluded: Bool? = nil, startHour: Int? = nil, startMinute: Int? = nil, estimateMinutes: Int? = nil, startedAt: Date? = nil, lastActualSeconds: Int? = nil, actualStartedAt: Date? = nil, actualSeconds: Int? = nil, savedPageDeleteMode: String? = nil, deletionPendingAt: Date? = nil, doneLogicalDay: Date? = nil, contentsURLString: String? = nil, baseEpisode: Int? = nil, contentsURLStrings: [String]? = nil, novelShowImages: Bool? = nil, skipRefetchIfSaved: Bool? = nil, novelOpeningDisplay: String? = nil) {
         self.id = id
         self.title = title
         self.urlString = urlString
@@ -173,6 +193,8 @@ struct LinkItem: Identifiable, Codable, Equatable {
         self.estimateMinutes = estimateMinutes.map { min(max($0, 1), 1440) }
         self.startedAt = startedAt
         self.lastActualSeconds = lastActualSeconds
+        self.actualStartedAt = actualStartedAt
+        self.actualSeconds = actualSeconds
         self.savedPageDeleteMode = savedPageDeleteMode
         self.deletionPendingAt = deletionPendingAt
         self.doneLogicalDay = doneLogicalDay
@@ -238,15 +260,68 @@ struct LinkItem: Identifiable, Codable, Equatable {
     var isStartedToday: Bool {
         startedAt.map { DayBoundary.isSameLogicalDay($0, Date()) } ?? false
     }
-    var timingSummaryText: String? {
-        var parts: [String] = []
-        if let startTimeText { parts.append(startTimeText) }
-        if let estimateMinutes { parts.append("目安\(estimateMinutes)分") }
-        if let lastActualSeconds { parts.append("前回\(actualDurationText(lastActualSeconds))") }
-        if isStartedToday, let startedAt {
-            parts.append("開始中 " + startedAt.formatted(.dateTime.hour(.twoDigits(amPM: .omitted)).minute(.twoDigits)))
+    /// The shared timing line's values for this site.
+    /// A finished site shows its actual start and end;
+    /// the scheduled start only judges the late colour.
+    var timingLine: TimingLineValues {
+        TimingLineValues(
+            scheduledStartText: startTimeText,
+            scheduledStart: doneAt.flatMap { done in
+                scheduledStart(
+                    on: doneLogicalDay
+                        ?? DayBoundary.logicalDate(for: done),
+                    boundary: .current)
+            },
+            estimateMinutes: estimateMinutes,
+            lastActualSeconds: lastActualSeconds,
+            runningStartedAt: isStartedToday ? startedAt : nil,
+            actualStartedAt: actualStartedAt,
+            completedAt: doneAt,
+            actualSeconds: actualSeconds)
+    }
+
+    /// Records finishing at `date`: the actual start and
+    /// end stay registered after finishing. Started today
+    /// keeps that start and its duration; finished without
+    /// starting records `date` as both start and end, with
+    /// no duration, so the previous duration is untouched.
+    /// The one completion recording for every entrance
+    /// (list, widget, Watch, notification, shortcut).
+    mutating func recordCompletion(at date: Date) {
+        if let startedAt,
+           DayBoundary.isSameLogicalDay(startedAt, date),
+           date >= startedAt {
+            actualStartedAt = startedAt
+            actualSeconds = Int(date.timeIntervalSince(startedAt))
+            lastActualSeconds = actualSeconds
+        } else {
+            actualStartedAt = date
+            actualSeconds = nil
         }
-        return parts.isEmpty ? nil : parts.joined(separator: "・")
+        doneAt = date
+        doneLogicalDay = DayBoundary.operationLogicalDay(at: date)
+        skippedAt = nil
+        startedAt = nil
+    }
+
+    /// Undoes a completion back to how it was before:
+    /// a site that had been started is running again from
+    /// its actual start, a startless one is simply
+    /// unfinished. The completion registration goes.
+    mutating func undoCompletion() {
+        startedAt = actualSeconds != nil ? actualStartedAt : nil
+        actualStartedAt = nil
+        actualSeconds = nil
+        doneAt = nil
+        doneLogicalDay = nil
+    }
+
+    /// Drops the completion registration when the site
+    /// leaves the finished state another way (starting
+    /// again, 今日はやらない).
+    mutating func clearCompletionRecord() {
+        actualStartedAt = nil
+        actualSeconds = nil
     }
 
     var url: URL? { URL(string: urlString) }
@@ -354,6 +429,12 @@ extension LinkItem {
         lastActualSeconds = container.tolerantOptional(
             Int.self, forKey: .lastActualSeconds,
             label: "サイトの前回の実際時間")
+        actualStartedAt = container.tolerantOptional(
+            Date.self, forKey: .actualStartedAt,
+            label: "サイトの実際の開始日時", recordMissing: false)
+        actualSeconds = container.tolerantOptional(
+            Int.self, forKey: .actualSeconds,
+            label: "サイトの実際時間", recordMissing: false)
         savedPageDeleteMode = container.tolerantOptional(
             String.self, forKey: .savedPageDeleteMode,
             label: "保存ページの消し方")
@@ -403,6 +484,246 @@ func actualDurationText(_ seconds: Int) -> String {
     if value < 60 { return "\(value)秒" }
     if value % 60 == 0 { return "\(value / 60)分" }
     return "\(value / 60)分\(value % 60)秒"
+}
+
+/// Values for the one timing line shared by site and task
+/// rows, cards and the simple list, so both kinds show
+/// the same form and the same late judgement.
+struct TimingLineValues {
+    /// Scheduled start as text, shown only while
+    /// unfinished (sites; a task's schedule line already
+    /// carries its start time).
+    var scheduledStartText: String? = nil
+    /// Scheduled start moment, only to judge whether the
+    /// actual start was late.
+    var scheduledStart: Date? = nil
+    var estimateMinutes: Int? = nil
+    var lastActualSeconds: Int? = nil
+    /// Start tap of a run still going.
+    var runningStartedAt: Date? = nil
+    /// Actual start recorded at completion. A startless
+    /// completion records the finishing moment here too.
+    var actualStartedAt: Date? = nil
+    var completedAt: Date? = nil
+    /// This completion's duration, only when it was
+    /// started before finishing.
+    var actualSeconds: Int? = nil
+
+    /// The actual start was later than the scheduled
+    /// start. The one late judgement for the timing
+    /// line and the schedule list's timeline alike.
+    var actualStartIsLate: Bool {
+        guard let actualStartedAt, let scheduledStart
+        else { return false }
+        return actualStartedAt > scheduledStart
+    }
+
+    /// The completion ran past the estimate from the
+    /// actual start.
+    var completedEndIsLate: Bool {
+        guard let actualStartedAt, let completedAt,
+              let estimateMinutes else { return false }
+        return completedAt > actualStartedAt
+            .addingTimeInterval(TimeInterval(estimateMinutes * 60))
+    }
+}
+
+/// Clock text shared by the timing line and the
+/// schedule list's timeline, so both write the same
+/// form.
+func timingTimeText(_ date: Date) -> String {
+    date.formatted(.dateTime.hour(.twoDigits(amPM: .omitted)).minute(.twoDigits))
+}
+
+/// The shared timing line. Finished: 「9:10-9:50・目安30分・
+/// 実績40分」, or 「9:50-9:50・目安30分」 when finished
+/// without starting. The actual start is red when it is
+/// later than the scheduled start, and the end is red
+/// when it runs past the estimate from the actual start.
+/// Unfinished keeps the older form (scheduled start,
+/// estimate, previous duration, running start). A past
+/// completion with no recorded actual start keeps that
+/// older form too; no start is guessed for it.
+struct TimingLineView: View {
+    let values: TimingLineValues
+    let secondary: Color
+
+    private var segments: [(text: String, isLate: Bool)] {
+        if let actualStartedAt = values.actualStartedAt,
+           let completedAt = values.completedAt {
+            var result: [(String, Bool)] = [
+                (timingTimeText(actualStartedAt),
+                 values.actualStartIsLate),
+                ("-", false),
+                (timingTimeText(completedAt),
+                 values.completedEndIsLate),
+            ]
+            if let estimate = values.estimateMinutes {
+                result.append(("・目安\(estimate)分", false))
+            }
+            if let actual = values.actualSeconds {
+                result.append(
+                    ("・実績\(actualDurationText(actual))", false))
+            }
+            return result
+        }
+        var parts: [String] = []
+        if let scheduled = values.scheduledStartText {
+            parts.append(scheduled)
+        }
+        if let estimate = values.estimateMinutes {
+            parts.append("目安\(estimate)分")
+        }
+        if let lastActual = values.lastActualSeconds {
+            parts.append("前回\(actualDurationText(lastActual))")
+        }
+        if let running = values.runningStartedAt {
+            parts.append("開始中 " + timingTimeText(running))
+        }
+        return parts.isEmpty
+            ? [] : [(parts.joined(separator: "・"), false)]
+    }
+
+    var body: some View {
+        let lineSegments = segments
+        if !lineSegments.isEmpty {
+            lineSegments.reduce(Text("")) { text, segment in
+                text + Text(segment.text)
+                    .foregroundColor(
+                        segment.isLate ? .red : secondary)
+            }
+            .font(.caption2)
+            .lineLimit(1)
+            .accessibilityLabel(
+                lineSegments.map(\.text).joined())
+        }
+    }
+}
+
+/// One schedule-list row's timing state, the same for
+/// a task and a site: the shared timing-line values
+/// plus the scheduled start moment (the timing line
+/// only carries it where its own display needs it).
+struct ScheduleTimingInput {
+    enum State {
+        case unstarted
+        case running
+        case completed
+        /// 今日はやらない and 期限切れ alike: finished
+        /// for today without a completion record.
+        case skipped
+    }
+    var values: TimingLineValues
+    var scheduledStart: Date?
+    var state: State
+
+    /// Entries with a start time or an estimate gather
+    /// at the top with a timeline; entries with neither
+    /// gather below without one.
+    var isUpper: Bool {
+        scheduledStart != nil || values.estimateMinutes != nil
+    }
+}
+
+/// The start / end points one schedule-list row shows
+/// at its right edge. A nil end is a single point
+/// (start time only, running without an estimate, or
+/// an old completion with no recorded actual start,
+/// whose start is never guessed).
+struct ScheduleTimeline {
+    var start: Date?
+    var end: Date?
+    var startIsLate: Bool = false
+    var endIsLate: Bool = false
+}
+
+/// Stacks the schedule list's timelines from the top:
+/// each unfinished entry's displayed start is the
+/// later of its scheduled start and the previous
+/// entry's forecast end, and its forecast end is that
+/// start plus the estimate. A scheduled start already
+/// past is displayed from now instead (the setting
+/// itself never moves), and only that shifted start
+/// is red; a forecast end never is. Running entries
+/// show the actual start and forecast from it,
+/// extended to now past the estimate. Completed,
+/// skipped and start-time-only entries never shift
+/// the next entry. Entries with neither a start time
+/// nor an estimate get no timeline and do not stack.
+enum ScheduleTimelineCalculator {
+    static func timelines(
+        for inputs: [ScheduleTimingInput], now: Date
+    ) -> [ScheduleTimeline?] {
+        var cursor: Date?
+        return inputs.map { input in
+            guard input.isUpper else { return nil }
+            let values = input.values
+            switch input.state {
+            case .completed:
+                return ScheduleTimeline(
+                    start: values.actualStartedAt,
+                    end: values.completedAt,
+                    startIsLate: values.actualStartIsLate,
+                    endIsLate: values.completedEndIsLate)
+            case .running:
+                guard let startedAt = values.runningStartedAt
+                else { return nil }
+                var end: Date?
+                var endIsLate = false
+                if let estimate = values.estimateMinutes {
+                    let forecast = startedAt.addingTimeInterval(
+                        TimeInterval(estimate * 60))
+                    end = max(now, forecast)
+                    endIsLate = now > forecast
+                }
+                let stackFrom = end ?? now
+                cursor = max(cursor ?? stackFrom, stackFrom)
+                return ScheduleTimeline(
+                    start: startedAt,
+                    end: end,
+                    startIsLate: input.scheduledStart.map {
+                        startedAt > $0
+                    } ?? false,
+                    endIsLate: endIsLate)
+            case .unstarted, .skipped:
+                let planned = plannedTimeline(
+                    input: input, now: now, cursor: cursor)
+                if input.state == .unstarted,
+                   let end = planned.end {
+                    cursor = end
+                }
+                return planned
+            }
+        }
+    }
+
+    /// An unstarted (or skipped) entry's planned
+    /// points: from the scheduled start, from now when
+    /// that start is already past or there is none, and
+    /// never before the stacked cursor. The displayed
+    /// start is red only when it lands after the
+    /// scheduled start; the forecast end never is.
+    private static func plannedTimeline(
+        input: ScheduleTimingInput, now: Date, cursor: Date?
+    ) -> ScheduleTimeline {
+        var start = input.scheduledStart ?? now
+        if start < now { start = now }
+        if let cursor, cursor > start { start = cursor }
+        let startIsLate = input.scheduledStart.map {
+            start > $0
+        } ?? false
+        guard let estimate = input.values.estimateMinutes
+        else {
+            return ScheduleTimeline(
+                start: start, end: nil,
+                startIsLate: startIsLate)
+        }
+        return ScheduleTimeline(
+            start: start,
+            end: start.addingTimeInterval(
+                TimeInterval(estimate * 60)),
+            startIsLate: startIsLate)
+    }
 }
 
 /// 取得条件, for the whole app and per site alike. The
@@ -1218,6 +1539,8 @@ final class LinkStore: ObservableObject {
         copy.skippedAt = nil
         copy.startedAt = nil
         copy.lastActualSeconds = nil
+        copy.clearCompletionRecord()
+        copy.doneLogicalDay = nil
         copy.deletionPendingAt = nil
         if let index = items.firstIndex(where: { $0.id == item.id }) {
             items.insert(copy, at: index + 1)
@@ -1258,6 +1581,8 @@ final class LinkStore: ObservableObject {
         var updated = items[index]
         updated.startedAt = date
         updated.doneAt = nil
+        updated.doneLogicalDay = nil
+        updated.clearCompletionRecord()
         updated.skippedAt = nil
         items[index] = updated
         DoneHistoryStore.remove(kind: .site, sourceID: item.id,
@@ -1270,21 +1595,12 @@ final class LinkStore: ObservableObject {
         // (same shape as markChecked).
         var updated = items[index]
         if done {
-            if let startedAt = updated.startedAt,
-               DayBoundary.isSameLogicalDay(startedAt, date), date >= startedAt {
-                updated.lastActualSeconds = Int(date.timeIntervalSince(startedAt))
-            }
-            updated.doneAt = date
-            updated.doneLogicalDay =
-                DayBoundary.operationLogicalDay(at: date)
-            updated.skippedAt = nil
-            updated.startedAt = nil
+            updated.recordCompletion(at: date)
             items[index] = updated
             DoneHistoryStore.record(kind: .site, sourceID: item.id,
                                     name: updated.title, at: date)
         } else {
-            updated.doneAt = nil
-            updated.doneLogicalDay = nil
+            updated.undoCompletion()
             items[index] = updated
             DoneHistoryStore.remove(kind: .site, sourceID: item.id,
                                     logicalDay: DayBoundary.operationLogicalDay(at: date))
@@ -1319,6 +1635,7 @@ final class LinkStore: ObservableObject {
             updated.skippedAt = date
             updated.doneAt = nil
             updated.doneLogicalDay = nil
+            updated.clearCompletionRecord()
             updated.startedAt = nil
             items[index] = updated
             DoneHistoryStore.remove(kind: .site, sourceID: item.id,
@@ -1353,21 +1670,14 @@ final class LinkStore: ObservableObject {
             data.items[index].startedAt = date
             data.items[index].doneAt = nil
             data.items[index].doneLogicalDay = nil
+            data.items[index].clearCompletionRecord()
             data.items[index].skippedAt = nil
             DoneHistoryStore.remove(kind: .site, sourceID: itemID,
                                     logicalDay: DayBoundary.operationLogicalDay(at: date))
         case "complete":
             if let skippedAt = data.items[index].skippedAt,
                DayBoundary.isSameLogicalDay(skippedAt, date) { return false }
-            if let startedAt = data.items[index].startedAt,
-               DayBoundary.isSameLogicalDay(startedAt, date), date >= startedAt {
-                data.items[index].lastActualSeconds = Int(date.timeIntervalSince(startedAt))
-            }
-            data.items[index].doneAt = date
-            data.items[index].doneLogicalDay =
-                DayBoundary.operationLogicalDay(at: date)
-            data.items[index].skippedAt = nil
-            data.items[index].startedAt = nil
+            data.items[index].recordCompletion(at: date)
             DoneHistoryStore.record(kind: .site, sourceID: itemID,
                                     name: data.items[index].title, at: date)
         case "skip":
@@ -1376,6 +1686,7 @@ final class LinkStore: ObservableObject {
             data.items[index].skippedAt = date
             data.items[index].doneAt = nil
             data.items[index].doneLogicalDay = nil
+            data.items[index].clearCompletionRecord()
             data.items[index].startedAt = nil
             DoneHistoryStore.remove(kind: .site, sourceID: itemID,
                                     logicalDay: DayBoundary.operationLogicalDay(at: date))
@@ -1616,12 +1927,6 @@ final class LinkStore: ObservableObject {
         items.insert(item, at: before ? other : other + 1)
     }
 
-    func decodeImportJSON(_ data: Data) throws -> [LinkItem] {
-        let decoder = JSONDecoder()
-        decoder.dateDecodingStrategy = .iso8601
-        return try decoder.decode([LinkItem].self, from: data)
-    }
-
     /// Imports sites. A site carrying a deletion-pending
     /// moment (from a backup made inside the undo window)
     /// goes back to the pending list, never to the visible
@@ -1660,16 +1965,13 @@ final class LinkStore: ObservableObject {
             }
         }
     }
-
-    func importJSON(_ data: Data, merge: Bool) throws {
-        importItems(try decodeImportJSON(data), merge: merge)
-    }
 }
 
 enum DisplayMode: String, CaseIterable {
     case list
     case card
     case simple
+    case schedule
 
     var label: String {
         // Choice names and order live in AppSettings (表示形式).
@@ -1681,13 +1983,15 @@ enum DisplayMode: String, CaseIterable {
         case .list: return "list.bullet"
         case .card: return "square.grid.2x2"
         case .simple: return "list.bullet.rectangle"
+        case .schedule: return "clock"
         }
     }
     var next: DisplayMode {
         switch self {
         case .list: return .card
         case .card: return .simple
-        case .simple: return .list
+        case .simple: return .schedule
+        case .schedule: return .list
         }
     }
 }
@@ -4333,11 +4637,19 @@ struct ContentView: View {
             items: visibleItems, taskCards: visibleTaskCards)
     }
 
+    /// The one entry ordering for every display form.
+    /// `forceNear` is the schedule list, whose order is
+    /// always 直近順 whatever the sort setting says;
+    /// `applyDoneDisplay` is off there because the
+    /// upper / lower gathering happens between the
+    /// ordering and the 済み・やらないの表示 handling.
     private func makeVisibleEntries(
-        items: [LinkItem], taskCards: [TaskCardData]
+        items: [LinkItem], taskCards: [TaskCardData],
+        forceNear: Bool = false,
+        applyDoneDisplay: Bool = true
     ) -> [VisibleEntry] {
         var entries = taskCards.map(VisibleEntry.task) + items.map(VisibleEntry.site)
-        if sortModeRaw == "near" {
+        if forceNear || sortModeRaw == "near" {
             // 直近順 mixes tasks and sites, using the same
             // range/priority rule as the Live Activity and the
             // widget. Started entries come first in their
@@ -4392,18 +4704,102 @@ struct ContentView: View {
                 scheduledStartAt: scheduledStartAt,
                 deadlineAt: deadlineAt)
         }
+        return applyDoneDisplay
+            ? applyingDoneDisplay(to: entries) : entries
+    }
+
+    /// 済み・やらないの表示, shared by every display
+    /// form: hidden, mixed in place, or gathered below
+    /// the unfinished entries, keeping the current
+    /// order within each part and adding no heading.
+    private func applyingDoneDisplay(
+        to entries: [VisibleEntry]
+    ) -> [VisibleEntry] {
         if hideDoneToday && finishedTodayDisplay == .hidden {
-            entries = entries.filter { !$0.isDone && !$0.isSkipped }
+            return entries.filter { !$0.isDone && !$0.isSkipped }
         } else if hideDoneToday && finishedTodayDisplay == .mixed {
             // Finished entries stay mixed in place, as now.
+            return entries
         } else if moveDoneToBottom
             || (hideDoneToday && finishedTodayDisplay == .bottom) {
-            // Finished entries below the unfinished ones,
-            // keeping the current order within each part;
-            // no extra heading is added.
-            entries = entries.filter { !$0.isDone && !$0.isSkipped } + entries.filter { $0.isDone || $0.isSkipped }
+            return entries.filter { !$0.isDone && !$0.isSkipped } + entries.filter { $0.isDone || $0.isSkipped }
         }
         return entries
+    }
+
+    /// One schedule-list row's timing input, built the
+    /// same way for a task and a site from the shared
+    /// timing-line values. A site finished on an
+    /// earlier day is unfinished today, so its old
+    /// completion record never shows here.
+    private func scheduleTimingInput(
+        for entry: VisibleEntry
+    ) -> ScheduleTimingInput {
+        let boundary = DayBoundary(
+            minutes: taskStore.dayBoundaryMinutes)
+        switch entry {
+        case .site(let item):
+            let state: ScheduleTimingInput.State =
+                item.isDoneToday ? .completed
+                : item.isSkippedToday ? .skipped
+                : item.isStartedToday ? .running
+                : .unstarted
+            var values = item.timingLine
+            if state != .completed {
+                values.actualStartedAt = nil
+                values.completedAt = nil
+                values.actualSeconds = nil
+            }
+            return ScheduleTimingInput(
+                values: values,
+                scheduledStart: item.scheduledStart(
+                    on: boundary.logicalDate(for: Date()),
+                    boundary: boundary),
+                state: state)
+        case .task(let card):
+            let state: ScheduleTimingInput.State =
+                card.isCompleted ? .completed
+                : (card.isSkipped || card.isExpired) ? .skipped
+                : (card.isPending
+                   && card.occurrence.startedAt != nil)
+                    ? .running
+                : .unstarted
+            return ScheduleTimingInput(
+                values: taskTimingLine(for: card),
+                scheduledStart: card.effective
+                    .scheduledStartDate(
+                        effectiveDay:
+                            card.occurrence.effectiveDay,
+                        boundary: boundary),
+                state: state)
+        }
+    }
+
+    /// The schedule list's entries: today's tasks and
+    /// sites, all of them, with no tag filtering and
+    /// no search carried over, in 直近順. Entries with
+    /// a start time or an estimate gather above the
+    /// entries with neither, and 済み・やらないの表示
+    /// then applies over that gathering, exactly as it
+    /// applies over the other forms' order.
+    private func makeScheduleEntries(
+        allCards: [TaskCardData]
+    ) -> [VisibleEntry] {
+        let ordered = makeVisibleEntries(
+            items: store.sortedItems.filter {
+                $0.isArchived != true
+            },
+            taskCards: allCards,
+            forceNear: true,
+            applyDoneDisplay: false)
+        let inputs = ordered.map {
+            scheduleTimingInput(for: $0)
+        }
+        let upper = zip(ordered, inputs)
+            .filter { $1.isUpper }.map { $0.0 }
+        let lower = zip(ordered, inputs)
+            .filter { !$1.isUpper }.map { $0.0 }
+        return applyingDoneDisplay(to: upper + lower)
     }
 
     /// Everything one list render needs, gathered once.
@@ -4457,8 +4853,10 @@ struct ContentView: View {
         let taskCards = filteredVisibleTaskCards(
             allCards: allCards,
             todayTargetIDs: Set(taskTargets.map(\.id)))
-        let entries = makeVisibleEntries(
-            items: items, taskCards: taskCards)
+        let entries = displayMode == .schedule
+            ? makeScheduleEntries(allCards: allCards)
+            : makeVisibleEntries(
+                items: items, taskCards: taskCards)
         let counts = makeTagCounts(allCards: allCards)
         let timings = store.effectiveTimings(
             for: items, global: globalCheckTiming)
@@ -4712,7 +5110,8 @@ struct ContentView: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .contentShape(Rectangle())
                     .highPriorityGesture(tagSwipeGesture)
-                } else if displayMode == .list || displayMode == .simple {
+                } else if displayMode == .list || displayMode == .simple
+                    || displayMode == .schedule {
                     listView(snapshot)
                 } else {
                     cardView(snapshot)
@@ -10480,10 +10879,135 @@ struct ContentView: View {
         return novelStore.heldEpisodeNumbers(for: item)
     }
 
+    /// The schedule list's duration text: the estimate,
+    /// the elapsed time while running, and the actual
+    /// time once completed, the same for a task and a
+    /// site. A completion without a recorded duration
+    /// (finished without starting, or an old completion)
+    /// keeps showing the estimate, like the timing line.
+    private func scheduleDurationText(
+        input: ScheduleTimingInput
+    ) -> String? {
+        let values = input.values
+        switch input.state {
+        case .running:
+            guard let startedAt = values.runningStartedAt
+            else { return nil }
+            return "経過" + actualDurationText(
+                Int(max(0, listNow.timeIntervalSince(startedAt))))
+        case .completed:
+            if let actual = values.actualSeconds {
+                return "実績" + actualDurationText(actual)
+            }
+            return values.estimateMinutes.map { "目安\($0)分" }
+        case .unstarted, .skipped:
+            return values.estimateMinutes.map { "目安\($0)分" }
+        }
+    }
+
+    /// One schedule-list row for a site: start / complete
+    /// icon, name, duration and tags, and the timeline
+    /// at the right edge. Opening, swipes and the long
+    /// press menu are the list's own, shared with the
+    /// simple list.
+    private func scheduleSiteRow(
+        _ item: LinkItem, input: ScheduleTimingInput,
+        timeline: ScheduleTimeline?
+    ) -> some View {
+        let icon: ScheduleRowIcon
+        if item.isDoneToday {
+            icon = .done
+        } else if item.isSkippedToday {
+            icon = .skipped
+        } else if let start = startAction(for: item) {
+            icon = .start(
+                start,
+                overdueIconColor(
+                    isOverdue: siteIsOverdue(item)))
+        } else if let complete = completeAction(for: item) {
+            icon = .complete(complete)
+        } else {
+            icon = .none
+        }
+        return ScheduleRow(
+            name: (item.isLinkBroken == true ? "⚠️ " : "")
+                + item.title,
+            nameStrikethrough: false,
+            durationText: scheduleDurationText(input: input),
+            tags: item.tagNames,
+            tagColors: store.tagColors,
+            icon: icon,
+            iconAccessibilityName: item.title,
+            timeline: timeline,
+            isDimmed: item.isDoneToday || item.isSkippedToday,
+            updateState: siteUpdateDisplayState(for: item),
+            prefetchProgressText: prefetchProgressText(for: item),
+            onStopChecking: { stopCheckItem = item })
+    }
+
+    /// One schedule-list row for a task, the same shape
+    /// as a site's. Pausing stays on the long press
+    /// menu, like completing without starting.
+    private func scheduleTaskRow(
+        _ card: TaskCardData, input: ScheduleTimingInput,
+        timeline: ScheduleTimeline?
+    ) -> some View {
+        let icon: ScheduleRowIcon
+        if card.isCompleted {
+            icon = .done
+        } else if card.isExpired {
+            icon = .expired
+        } else if card.isSkipped {
+            icon = .skipped
+        } else if card.isPending,
+                  card.occurrence.startedAt != nil {
+            icon = .complete { undoableTaskComplete(card) }
+        } else if card.isPending {
+            icon = .start(
+                { startTask(card) },
+                overdueIconColor(
+                    isOverdue: taskIsOverdue(card)))
+        } else {
+            icon = .none
+        }
+        return ScheduleRow(
+            name: card.effective.text,
+            nameStrikethrough: card.isCompleted,
+            durationText: scheduleDurationText(input: input),
+            tags: card.effective.tag.isEmpty
+                ? [] : [card.effective.tag],
+            tagColors: store.tagColors,
+            icon: icon,
+            iconAccessibilityName: card.effective.text,
+            timeline: timeline,
+            isDimmed: !(card.isPending && !card.isSkipped),
+            updateState: .idle)
+    }
+
     private func listView(
         _ snapshot: ListRenderSnapshot
     ) -> some View {
-        List {
+        // The schedule list's timelines, stacked once
+        // for this render in display order. Stacking
+        // follows the upper gathering even when
+        // 済み・やらないの表示 moves finished entries
+        // below: they never shift the next entry, so
+        // the unfinished stacking is the same either way.
+        let scheduleInputs = displayMode == .schedule
+            ? snapshot.entries.map {
+                scheduleTimingInput(for: $0)
+            } : []
+        let scheduleTimelines = ScheduleTimelineCalculator
+            .timelines(for: scheduleInputs, now: listNow)
+        let scheduleTimelineByID = Dictionary(
+            uniqueKeysWithValues: zip(
+                snapshot.entries, scheduleTimelines
+            ).map { ($0.id, $1) })
+        let scheduleInputByID = Dictionary(
+            uniqueKeysWithValues: zip(
+                snapshot.entries, scheduleInputs
+            ).map { ($0.id, $1) })
+        return List {
             ForEach(snapshot.entries) { entry in
                 Group {
                     switch entry {
@@ -10491,8 +11015,16 @@ struct ContentView: View {
                         Button {
                             open(item)
                         } label: {
-                            let heldNumbers = heldNovelNumbers(for: item)
-                            LinkRow(item: item, updateState: siteUpdateDisplayState(for: item), isSimple: displayMode == .simple, timingLabel: snapshot.timingLabels[item.id] ?? timingLabel(for: item), tagColors: store.tagColors, novelDifference: heldNumbers?.difference ?? 0, novelProgressText: heldNumbers?.progressText, overdueIconColor: overdueIconColor(isOverdue: siteIsOverdue(item)), onStart: startAction(for: item), onComplete: completeAction(for: item), prefetchProgressText: prefetchProgressText(for: item), onStopChecking: { stopCheckItem = item }) { requestCheck(item) }
+                            if displayMode == .schedule,
+                               let input = scheduleInputByID[entry.id] {
+                                scheduleSiteRow(
+                                    item, input: input,
+                                    timeline:
+                                        scheduleTimelineByID[entry.id] ?? nil)
+                            } else {
+                                let heldNumbers = heldNovelNumbers(for: item)
+                                LinkRow(item: item, updateState: siteUpdateDisplayState(for: item), isSimple: displayMode == .simple, timingLabel: snapshot.timingLabels[item.id] ?? timingLabel(for: item), tagColors: store.tagColors, novelDifference: heldNumbers?.difference ?? 0, novelProgressText: heldNumbers?.progressText, overdueIconColor: overdueIconColor(isOverdue: siteIsOverdue(item)), onStart: startAction(for: item), onComplete: completeAction(for: item), prefetchProgressText: prefetchProgressText(for: item), onStopChecking: { stopCheckItem = item }) { requestCheck(item) }
+                            }
                         }
                         .contextMenu { itemMenu(item) }
                     case .task(let card):
@@ -10502,7 +11034,15 @@ struct ContentView: View {
                                 navigationItems:
                                     snapshot.taskNavigationItems)
                         } label: {
-                            TaskRow(card: card, isSimple: displayMode == .simple, tagColors: store.tagColors, overdueIconColor: overdueIconColor(isOverdue: taskIsOverdue(card)), onStart: { startTask(card) }, onComplete: { undoableTaskComplete(card) }, onPause: { pauseTask(card) })
+                            if displayMode == .schedule,
+                               let input = scheduleInputByID[entry.id] {
+                                scheduleTaskRow(
+                                    card, input: input,
+                                    timeline:
+                                        scheduleTimelineByID[entry.id] ?? nil)
+                            } else {
+                                TaskRow(card: card, isSimple: displayMode == .simple, tagColors: store.tagColors, overdueIconColor: overdueIconColor(isOverdue: taskIsOverdue(card)), onStart: { startTask(card) }, onComplete: { undoableTaskComplete(card) }, onPause: { pauseTask(card) })
+                            }
                         }
                         .contextMenu {
                             taskMenu(
@@ -10536,6 +11076,9 @@ struct ContentView: View {
                 .listRowInsets(EdgeInsets(top: 3, leading: 14, bottom: 3, trailing: 14))
             }
             .onMove { offsets, destination in
+                // The schedule list is always 直近順 and
+                // never reorders by hand.
+                guard displayMode != .schedule else { return }
                 guard searchText.isEmpty else { return }
                 // Dragging only makes sense in manual order; in
                 // any other order it would silently change the
@@ -13953,10 +14496,14 @@ struct ContentView: View {
                 checkBatchSkippedTargetIDs.insert(item.id)
                 checkBatchSkippedCount += 1
                 startQueuedChecks()
-                if checkBatchQueue.isEmpty,
-                   browserSession.checkingIDs.isDisjoint(with: checkAllIDs) {
-                    finishCheckBatch()
-                }
+                // Settled without a checking
+                // removal to react to: advance
+                // like every other settled batch,
+                // so sites already checked and
+                // waiting for prefetch still get
+                // their prefetch phase instead of
+                // the batch ending here.
+                advanceCheckBatchIfSettled()
             }
             return
         }
@@ -15111,126 +15658,60 @@ struct ContentView: View {
                         numericCollector.unreadable)
             }
             loadDayRecords()
-            // An empty file, unrelated JSON, or an empty
-            // link list alone is not a backup: it must not
-            // be accepted as an all-initial-values backup
-            // (which a replace could turn into zero sites).
-            // A genuine backup whose written items are
-            // empty arrays still reads, because its known
-            // keys are present.
-            guard !data.isEmpty,
-                  let raw = try? JSONSerialization
-                    .jsonObject(with: data) else {
+            // An empty file or unrelated JSON is not a
+            // backup: it must not be accepted as an
+            // all-initial-values backup (which a replace
+            // could turn into zero sites). The shape
+            // judgement lives in BackupImportFileShape;
+            // a genuine backup (including an older or
+            // partial one, and one whose written lists
+            // are empty beside a real settings side)
+            // still reads.
+            guard let shape = BackupImportFileShape
+                .classify(data) else {
                 throw CocoaError(.fileReadCorruptFile)
             }
-            let combinedKeys: Set<String> = [
-                "links", "settings", "dayRecords",
-                "dailyNotePhotoDataByDayKey", "doneHistory",
-                "pomodoroRecords", "siteStorage", "cookies",
-                "deletionPendingLinks"
-            ]
-            let settingsKeys: Set<String> = [
-                "displayMode", "initialCategory",
-                "globalCheckTiming", "sortMode", "startupMode",
-                "reminders", "signingEnabled", "signingHour",
-                "signingMinute", "shortcutName", "categories",
-                "globalPageZoom", "badgeTarget",
-                "badgeTargetsByWeekday", "swipeSwapped",
-                "badgeWeekdaysByTag", "badgeDaySelectionsByTag",
-                "dayPeriodOverrides", "dayStyles",
-                "badgeCountMode",
-                "tagDisplayOrder", "tagColors",
-                "hiddenFromTagBarTags", "excludedFromAllTags",
-                "hideEmptyTags",
-                "novelSettings", "novelProgress",
-                "novelEpisodeLists", "novelEpisodeChains",
-                "novelEpisodeChainStarts",
-                "novelEpisodeChainEnds",
-                "novelContentsRecords",
-                "appearance", "behavior",
-                "tasks", "notifications", "taskAddPermissions",
-                "appLock", "shareSiteConfirmation",
-                "backupMain", "backupSync",
-                "backupSyncDestinations",
-                "backupIncludeCookies",
-                "backupCleanupAfterBackup",
-                "pointsRecordRetentionDays",
-                "photoCacheLimitMB",
-                "backupSavedPagesFrequency",
-                "backupSavedPagesEveryCount", "deletedTags",
-                "diagnosticEnabled",
-                "backgroundDiagnosticEnabled",
-                "backgroundDiagnosticIncludeInBackup",
-                "backgroundDiagnosticLines"
-            ]
             var pending: PendingBackup?
-            if let object = raw as? [String: Any] {
-                let keys = Set(object.keys)
-                if !keys.isDisjoint(with: combinedKeys) {
-                    // Only the sides actually written are
-                    // carried: a records-only file has no
-                    // links / settings side to replace with
-                    // initial values.
-                    let linksWritten = object["links"] is [Any]
-                    let settingsWritten =
-                        (object["settings"] as? [String: Any])?
-                            .isEmpty == false
-                    let recordsWritten = !keys.isDisjoint(
-                        with: ["dayRecords", "doneHistory",
-                               "pomodoroRecords",
-                               "siteStorage", "cookies",
-                               "dailyNotePhotoDataByDayKey"])
-                    let pendingWritten =
-                        object["deletionPendingLinks"] is [Any]
-                    let emptyLinksOnly = linksWritten
-                        && (object["links"] as? [Any])?.isEmpty
-                            == true
-                        && !settingsWritten && !recordsWritten
-                        && !pendingWritten
-                    if !emptyLinksOnly,
-                       linksWritten || settingsWritten
-                        || recordsWritten || pendingWritten,
-                       let result = decode(CombinedBackup.self) {
-                        let combined = result.value
-                        pending = PendingBackup(
-                            links: linksWritten
-                                ? combined.links : nil,
-                            settings: settingsWritten
-                                ? combined.settings : nil,
-                            dayRecords: combined.dayRecords,
-                            dailyNotePhotoDataByDayKey:
-                                combined
-                                    .dailyNotePhotoDataByDayKey,
-                            doneHistory: combined.doneHistory,
-                            pomodoroRecords:
-                                combined.pomodoroRecords,
-                            siteStorage: combined.siteStorage,
-                            cookies: combined.cookies,
-                            deletionPendingLinks:
-                                combined.deletionPendingLinks,
-                            missingLabels: result.missing,
-                            unreadableLabels: result.unreadable)
-                    }
-                } else if !keys.isDisjoint(with: settingsKeys),
-                          let result = decode(SettingsBackup.self) {
+            switch shape {
+            case .combined(let sides):
+                if let result = decode(CombinedBackup.self) {
+                    let combined = result.value
+                    pending = PendingBackup(
+                        links: sides.linksWritten
+                            ? combined.links : nil,
+                        settings: sides.settingsWritten
+                            ? combined.settings : nil,
+                        dayRecords: combined.dayRecords,
+                        dailyNotePhotoDataByDayKey:
+                            combined
+                                .dailyNotePhotoDataByDayKey,
+                        doneHistory: combined.doneHistory,
+                        pomodoroRecords:
+                            combined.pomodoroRecords,
+                        siteStorage: combined.siteStorage,
+                        cookies: combined.cookies,
+                        deletionPendingLinks:
+                            combined.deletionPendingLinks,
+                        missingLabels: result.missing,
+                        unreadableLabels: result.unreadable)
+                }
+            case .settings:
+                if let result = decode(SettingsBackup.self) {
                     pending = PendingBackup(
                         links: nil, settings: result.value,
                         dayRecords: nil,
                         missingLabels: result.missing,
                         unreadableLabels: result.unreadable)
                 }
-            } else if let array = raw as? [Any], !array.isEmpty,
-                      array.allSatisfy({
-                          ($0 as? [String: Any])?["urlString"]
-                              is String
-                      }),
-                      let result = decode([LinkItem].self),
-                      !result.value.isEmpty {
-                pending = PendingBackup(
-                    links: result.value, settings: nil,
-                    dayRecords: nil,
-                    missingLabels: result.missing,
-                    unreadableLabels: result.unreadable)
+            case .links:
+                if let result = decode([LinkItem].self),
+                   !result.value.isEmpty {
+                    pending = PendingBackup(
+                        links: result.value, settings: nil,
+                        dayRecords: nil,
+                        missingLabels: result.missing,
+                        unreadableLabels: result.unreadable)
+                }
             }
             guard var pending else {
                 throw CocoaError(.fileReadCorruptFile)
@@ -15250,6 +15731,220 @@ struct ContentView: View {
     }
 }
 
+
+/// The one judgement of whether a chosen file is a backup
+/// or settings file of this app at all, made before the
+/// tolerant decode. Tolerant decoding fills every missing
+/// or mistyped field with its initial value, so without
+/// this an empty file, an empty object, or unrelated JSON
+/// would read as an all-initial-values backup and a
+/// replace restore could wipe the current state with it.
+/// A file counts only when a side this app writes is
+/// actually present in the shape it is written in:
+/// a links array holding site objects (or empty beside a
+/// real settings / records side, as a genuine backup of
+/// zero sites is), a settings object holding at least
+/// one known setting in its written type, or a records
+/// side holding real entries. Older and partial files
+/// (links only, settings only, records only) keep
+/// reading; unknown keys are ignored, as they are by the
+/// tolerant decode, so a newer file still reads here.
+enum BackupImportFileShape {
+    struct CombinedSides {
+        var linksWritten: Bool
+        var settingsWritten: Bool
+    }
+
+    case combined(CombinedSides)
+    case settings
+    case links
+
+    static func classify(_ data: Data) -> BackupImportFileShape? {
+        guard !data.isEmpty,
+              let raw = try? JSONSerialization
+                .jsonObject(with: data) else {
+            return nil
+        }
+        if let array = raw as? [Any] {
+            return isSiteList(array) && !array.isEmpty
+                ? .links : nil
+        }
+        guard let object = raw as? [String: Any],
+              !object.isEmpty else {
+            return nil
+        }
+        let combinedKeys: Set<String> = [
+            "links", "settings", "dayRecords",
+            "dailyNotePhotoDataByDayKey", "doneHistory",
+            "pomodoroRecords", "siteStorage", "cookies",
+            "deletionPendingLinks"
+        ]
+        guard !Set(object.keys).isDisjoint(
+            with: combinedKeys) else {
+            return isSettingsObject(object) ? .settings : nil
+        }
+        // Only the sides actually written are carried: a
+        // records-only file has no links / settings side
+        // to replace with initial values.
+        let links = object["links"] as? [Any]
+        let linksWritten = links.map {
+            $0.isEmpty || isSiteList($0)
+        } ?? false
+        let settingsWritten = (object["settings"]
+            as? [String: Any]).map(isSettingsObject) ?? false
+        let recordsWritten = hasRealRecords(object)
+        let pendingLinks = object["deletionPendingLinks"]
+            as? [Any]
+        let pendingWritten = pendingLinks.map {
+            !$0.isEmpty && isSiteList($0)
+        } ?? false
+        // An empty link list alone, an empty settings
+        // object, empty record containers, or known keys
+        // in shapes this app never writes carry nothing
+        // to restore.
+        let hasRealSide = settingsWritten || recordsWritten
+            || pendingWritten
+            || (linksWritten && !(links?.isEmpty ?? true))
+        guard hasRealSide else { return nil }
+        return .combined(CombinedSides(
+            linksWritten: linksWritten,
+            settingsWritten: settingsWritten))
+    }
+
+    /// A written site list: every element is a site
+    /// object carrying its URL string.
+    private static func isSiteList(_ array: [Any]) -> Bool {
+        array.allSatisfy {
+            ($0 as? [String: Any])?["urlString"] is String
+        }
+    }
+
+    /// A records side holding real entries, in the
+    /// containers the backup writes them in. Empty
+    /// containers alone carry nothing.
+    private static func hasRealRecords(
+        _ object: [String: Any]
+    ) -> Bool {
+        func objectEntries(_ key: String) -> Bool {
+            guard let entries = object[key]
+                as? [String: Any], !entries.isEmpty else {
+                return false
+            }
+            return entries.values.contains {
+                $0 is [String: Any]
+            }
+        }
+        func arrayEntries(_ key: String) -> Bool {
+            guard let entries = object[key] as? [Any],
+                  !entries.isEmpty else {
+                return false
+            }
+            return entries.contains {
+                $0 is [String: Any]
+            }
+        }
+        if objectEntries("dayRecords")
+            || arrayEntries("doneHistory")
+            || arrayEntries("pomodoroRecords")
+            || arrayEntries("cookies") {
+            return true
+        }
+        if let photos = object["dailyNotePhotoDataByDayKey"]
+            as? [String: Any],
+           photos.values.contains(where: { $0 is String }) {
+            return true
+        }
+        if let storage = object["siteStorage"]
+            as? [String: Any] {
+            return storage.values.contains {
+                ($0 as? [String: Any])?.values.contains {
+                    $0 is String
+                } ?? false
+            }
+        }
+        return false
+    }
+
+    /// A settings object holding at least one known
+    /// setting in the type the backup writes it in.
+    /// A known key in a shape never written (a number
+    /// where a string belongs, and so on) does not
+    /// count; other fields may still be missing or
+    /// mistyped, which the tolerant decode reports.
+    private static func isSettingsObject(
+        _ object: [String: Any]
+    ) -> Bool {
+        let stringKeys: Set<String> = [
+            "displayMode", "initialCategory",
+            "globalCheckTiming", "sortMode", "startupMode",
+            "shortcutName", "badgeTarget", "badgeCountMode",
+            "backupSavedPagesFrequency"
+        ]
+        let boolKeys: Set<String> = [
+            "signingEnabled", "swipeSwapped", "hideEmptyTags",
+            "shareSiteConfirmation", "backupIncludeCookies",
+            "backupCleanupAfterBackup", "diagnosticEnabled",
+            "backgroundDiagnosticEnabled",
+            "backgroundDiagnosticIncludeInBackup"
+        ]
+        let numberKeys: Set<String> = [
+            "signingHour", "signingMinute", "globalPageZoom",
+            "pointsRecordRetentionDays", "photoCacheLimitMB",
+            "backupSavedPagesEveryCount"
+        ]
+        let arrayKeys: Set<String> = [
+            "reminders", "categories", "dayPeriodOverrides",
+            "dayStyles", "tagDisplayOrder",
+            "hiddenFromTagBarTags", "excludedFromAllTags",
+            "backupSyncDestinations", "deletedTags",
+            "backgroundDiagnosticLines"
+        ]
+        let objectKeys: Set<String> = [
+            "badgeTargetsByWeekday", "badgeWeekdaysByTag",
+            "badgeDaySelectionsByTag", "tagColors",
+            "novelSettings", "novelProgress",
+            "novelEpisodeLists", "novelEpisodeChains",
+            "novelEpisodeChainStarts",
+            "novelEpisodeChainEnds", "novelContentsRecords",
+            "appearance", "behavior", "tasks",
+            "notifications", "taskAddPermissions",
+            "appLock", "backupMain", "backupSync"
+        ]
+        for (key, value) in object {
+            if value is NSNull { continue }
+            if stringKeys.contains(key), value is String {
+                return true
+            }
+            if boolKeys.contains(key), isBool(value) {
+                return true
+            }
+            if numberKeys.contains(key), isNumber(value) {
+                return true
+            }
+            if arrayKeys.contains(key), value is [Any] {
+                return true
+            }
+            if objectKeys.contains(key),
+               let nested = value as? [String: Any],
+               !nested.isEmpty {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// JSONSerialization bridges both booleans and
+    /// numbers to NSNumber; the CoreFoundation type
+    /// tells them apart.
+    private static func isBool(_ value: Any) -> Bool {
+        CFGetTypeID(value as CFTypeRef)
+            == CFBooleanGetTypeID()
+    }
+
+    private static func isNumber(_ value: Any) -> Bool {
+        value is NSNumber && !isBool(value)
+    }
+}
 
 struct ImportBackupView: View {
     @Environment(\.dismiss) private var dismiss
@@ -15541,6 +16236,7 @@ extension URL: @retroactive Identifiable { public var id: String { absoluteStrin
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("7.111", ["予定一覧を追加しました。", "完了した時刻を表示するようにしました。", "お掃除で抽出済みHTMLを消せるようにしました。", "同期コピー先の登録と、設定画面の説明文の開閉を見直しました。", "関係ないファイルの読み込みをエラーにするようにしました。"]),
         ("7.110", ["小説画面からサイトを更新できるようにしました。", "小説の更新確認と表示を見直しました。", "一覧の一括更新で、順番待ちのサイトも分かるようにしました。", "小説画面のメニューから、開いているページを登録できるようにしました。"]),
         ("7.109", ["小説の目次と表示切替を見直しました。", "先取り件数を更新の種類ごとに決められるようにしました。", "開いているページを登録できるようにしました。"]),
         ("7.108", ["設定画面の説明を見直しました。"]),
@@ -17067,6 +17763,8 @@ struct TagNamesText: View {
             ForEach(tags, id: \.self) { tag in
                 Text("#" + tag)
                     .foregroundStyle(tagColor(tag))
+                    .lineLimit(1)
+                    .truncationMode(.tail)
             }
         }
         .font(.caption)
@@ -17220,12 +17918,8 @@ struct LinkRow: View {
                         .foregroundStyle(palette.secondary)
                         .lineLimit(1)
                 }
-                if let timing = item.timingSummaryText {
-                    Text(timing)
-                        .font(.caption2)
-                        .foregroundStyle(palette.secondary)
-                        .lineLimit(1)
-                }
+                TimingLineView(values: item.timingLine,
+                               secondary: palette.secondary)
                 SiteCardBottomLine(
                     item: item,
                     timingLabel: isSimple ? timingLabel : nil,
@@ -17277,6 +17971,212 @@ struct LinkRow: View {
                 prefetchProgressText: prefetchProgressText,
                 onStop: onStopChecking)
         }
+    }
+}
+
+/// The schedule list's left icon: start while
+/// unstarted, complete once started, and the same
+/// finished marks as the other rows after that.
+enum ScheduleRowIcon {
+    case start(() -> Void, Color?)
+    case complete(() -> Void)
+    case done
+    case skipped
+    case expired
+    case none
+}
+
+/// One schedule-list row, shared by tasks and sites:
+/// the start / complete icon on the left, the name
+/// (one line) over the duration and tags (one line,
+/// the tags truncating first) in the middle, and the
+/// start / end timeline at the right edge. Rows
+/// without a timeline keep the same right width empty
+/// so the names stay aligned. The timeline width
+/// grows with the text size instead of shrinking the
+/// times, so larger text makes the row taller.
+struct ScheduleRow: View {
+    @Environment(\.themePalette) private var palette
+    @ScaledMetric(relativeTo: .title3)
+    private var iconWidth: CGFloat = 32
+    @ScaledMetric(relativeTo: .caption)
+    private var timelineWidth: CGFloat = 64
+    @ScaledMetric(relativeTo: .body)
+    private var timelineHeight: CGFloat = 44
+    @ScaledMetric(relativeTo: .caption)
+    private var dotSize: CGFloat = 8
+    let name: String
+    let nameStrikethrough: Bool
+    let durationText: String?
+    let tags: [String]
+    let tagColors: [String: String]
+    let icon: ScheduleRowIcon
+    let iconAccessibilityName: String
+    let timeline: ScheduleTimeline?
+    let isDimmed: Bool
+    var updateState: SiteUpdateDisplayState = .idle
+    var prefetchProgressText: String? = nil
+    var onStopChecking: (() -> Void)? = nil
+
+    var body: some View {
+        HStack(spacing: 12) {
+            iconView
+                .frame(width: iconWidth)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(name)
+                    .font(.body.weight(.semibold))
+                    .foregroundStyle(palette.text)
+                    .strikethrough(nameStrikethrough)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .frame(maxWidth: .infinity,
+                           alignment: .leading)
+                if durationText != nil || !tags.isEmpty {
+                    HStack(spacing: 6) {
+                        if let durationText {
+                            Text(durationText)
+                                .font(.caption)
+                                .foregroundStyle(palette.secondary)
+                                .lineLimit(1)
+                                .fixedSize()
+                        }
+                        if !tags.isEmpty {
+                            TagNamesText(
+                                tags: tags,
+                                tagColors: tagColors)
+                                .frame(maxWidth: .infinity,
+                                       alignment: .leading)
+                        }
+                    }
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .layoutPriority(1)
+            timelineView
+                .frame(width: timelineWidth,
+                       height: timelineHeight)
+        }
+        .contentShape(Rectangle())
+        .padding(.vertical, 1)
+        .opacity(updateState.showsSpinner ? 0.55
+                 : (isDimmed ? 0.5 : 1))
+        .overlay {
+            SiteUpdateSpinnerOverlay(
+                state: updateState,
+                prefetchProgressText: prefetchProgressText,
+                onStop: onStopChecking)
+        }
+    }
+
+    @ViewBuilder
+    private var iconView: some View {
+        switch icon {
+        case .start(let action, let overdueColor):
+            Button { action() } label: {
+                Image(systemName: "play.circle.fill")
+                    .font(.title3)
+                    .foregroundStyle(overdueColor ?? .teal)
+            }
+            .buttonStyle(.borderless)
+            .fixedSize()
+            .accessibilityLabel("\(iconAccessibilityName)を開始")
+        case .complete(let action):
+            Button { action() } label: {
+                Image(systemName: "checkmark.circle.fill")
+                    .font(.title3)
+                    .foregroundStyle(.green)
+            }
+            .buttonStyle(.borderless)
+            .fixedSize()
+            .accessibilityLabel("\(iconAccessibilityName)を完了")
+        case .done:
+            Image(systemName: "checkmark.circle.fill")
+                .font(.title3)
+                .foregroundStyle(.green)
+                .accessibilityLabel("完了")
+        case .skipped:
+            Image(systemName: "moon.fill")
+                .font(.title3)
+                .foregroundStyle(.indigo)
+                .accessibilityLabel("やらない")
+        case .expired:
+            Image(systemName: "clock.badge.xmark")
+                .font(.title3)
+                .foregroundStyle(.red)
+                .accessibilityLabel("期限切れ")
+        case .none:
+            Color.clear
+        }
+    }
+
+    @ViewBuilder
+    private var timelineView: some View {
+        if let timeline,
+           timeline.start != nil || timeline.end != nil {
+            HStack(alignment: .center, spacing: 6) {
+                VStack(spacing: 0) {
+                    if timeline.start != nil {
+                        dot(isLate: timeline.startIsLate)
+                    }
+                    if timeline.start != nil,
+                       timeline.end != nil {
+                        Rectangle()
+                            .fill(palette.secondary)
+                            .frame(width: 1)
+                            .frame(maxHeight: .infinity)
+                    }
+                    if timeline.end != nil {
+                        dot(isLate: timeline.endIsLate)
+                    }
+                }
+                VStack(alignment: .leading, spacing: 0) {
+                    if let start = timeline.start {
+                        timeText(start, isLate: timeline.startIsLate)
+                    }
+                    if timeline.start != nil,
+                       timeline.end != nil {
+                        Spacer(minLength: 0)
+                    }
+                    if let end = timeline.end {
+                        timeText(end, isLate: timeline.endIsLate)
+                    }
+                }
+            }
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(timelineAccessibilityLabel(timeline))
+        } else {
+            Color.clear
+        }
+    }
+
+    private func dot(isLate: Bool) -> some View {
+        Circle()
+            .fill(isLate ? Color.red : palette.secondary)
+            .frame(width: dotSize, height: dotSize)
+    }
+
+    private func timeText(
+        _ date: Date, isLate: Bool
+    ) -> some View {
+        Text(timingTimeText(date))
+            .font(.caption.monospacedDigit())
+            .foregroundStyle(
+                isLate ? Color.red : palette.secondary)
+            .lineLimit(1)
+            .fixedSize()
+    }
+
+    private func timelineAccessibilityLabel(
+        _ timeline: ScheduleTimeline
+    ) -> String {
+        var parts: [String] = []
+        if let start = timeline.start {
+            parts.append("開始 \(timingTimeText(start))")
+        }
+        if let end = timeline.end {
+            parts.append("終了 \(timingTimeText(end))")
+        }
+        return parts.joined(separator: "、")
     }
 }
 
@@ -17378,12 +18278,8 @@ struct LinkCard: View {
                     .foregroundStyle(palette.secondary)
                     .lineLimit(isLargerText ? nil : 1)
             }
-            if let timing = item.timingSummaryText {
-                Text(timing)
-                    .font(.caption2)
-                    .foregroundStyle(palette.secondary)
-                    .lineLimit(1)
-            }
+            TimingLineView(values: item.timingLine,
+                           secondary: palette.secondary)
             SiteCardBottomLine(
                 item: item,
                 timingLabel: nil,
@@ -18098,6 +18994,8 @@ struct LinkEditView: View {
                 estimateMinutes: estimateMinutes,
                 startedAt: original?.startedAt,
                 lastActualSeconds: original?.lastActualSeconds,
+                actualStartedAt: original?.actualStartedAt,
+                actualSeconds: original?.actualSeconds,
                 savedPageDeleteMode: draft.savedPageDeleteMode,
                 deletionPendingAt: original?.deletionPendingAt,
                 doneLogicalDay: original?.doneLogicalDay,

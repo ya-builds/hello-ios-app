@@ -34,6 +34,23 @@ struct NovelExtractedPage: Codable, Equatable {
     var blocks: [Block] = []
     var extractedAt: Date = Date()
 
+    /// Whether the record holds readable body text:
+    /// at least one paragraph or heading block with
+    /// non-whitespace text. Judged in this one place
+    /// wherever a text file is created, so a file
+    /// that exists always holds a body; the cleanup
+    /// screen and the HTML削除 menu keep judging by
+    /// the file's existence alone.
+    var hasBodyText: Bool {
+        blocks.contains {
+            ($0.kind == "paragraph" || $0.kind == "heading")
+                && !($0.text ?? "")
+                    .trimmingCharacters(
+                        in: .whitespacesAndNewlines)
+                    .isEmpty
+        }
+    }
+
     struct Block: Codable, Equatable {
         /// "paragraph", "heading" or "image".
         var kind: String
@@ -386,10 +403,10 @@ enum NovelTextExtractor {
             keepImages: settings.keepsBodyImages,
             pageURL: pageURL,
             imageResources: imageResources)
-        guard blocks.contains(where: {
-            ($0.kind == "paragraph" || $0.kind == "heading")
-                && !($0.text ?? "").isEmpty
-        }) else { return nil }
+        guard NovelExtractedPage(
+            pageURLString: pageURL.absoluteString,
+            blocks: blocks).hasBodyText
+        else { return nil }
         let links = NovelLinkDetector.judgeHTML(
             html: html, currentURL: pageURL, item: item,
             store: store)
@@ -856,7 +873,6 @@ private struct HTMLDocument {
         var blocks: [NovelExtractedPage.Block] = []
         var current = ""
         var currentIsHeading = false
-        var inRange = false
         var finished = false
 
         func flush() {
@@ -1544,7 +1560,6 @@ enum NovelBodyExtractionService {
     static func reextractSavedPage(
         item: LinkItem, pageURL: URL
     ) async -> Bool {
-        let store = NovelStore.shared
         guard let saved = PageArchiveStore.load(
             itemID: item.id, registeredURL: item.url,
             expectedURL: pageURL)

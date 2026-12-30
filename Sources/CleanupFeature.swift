@@ -15,18 +15,22 @@ struct CleanupSavedPage: Identifiable, Equatable {
     }
 }
 
-/// One orphaned bundle that the cleanup screen can delete: all
-/// saved pages of a site that no longer exists, or a single photo
-/// file no record references any more.
+/// One bundle that the cleanup screen can delete: all
+/// saved pages of a site that no longer exists, a single photo
+/// file no record references any more, or one registered
+/// site's extracted pages' HTML (page data) whose body text
+/// stays.
 struct CleanupItem: Identifiable, Equatable {
     enum Kind: String, CaseIterable, Equatable {
         case savedPages
+        case extractedHTML
         case taskPhoto
         case dailyPhoto
 
         var label: String {
             switch self {
             case .savedPages: return "保存ページ"
+            case .extractedHTML: return "抽出済みHTML"
             case .taskPhoto: return "タスクの写真"
             case .dailyPhoto: return "日別記録の写真"
             }
@@ -67,10 +71,19 @@ struct CleanupItem: Identifiable, Equatable {
     /// automatic path never grows without the user
     /// deciding it.
     var manualOnly: Bool = false
+    /// Extracted HTML only: the registration's base
+    /// page URL, which `removeSavedDataOnly` needs to
+    /// resolve the shared saved pages. `siteID` is
+    /// that registration; `urls` are the pages whose
+    /// page data goes. The catalogue and the body
+    /// text stay, unlike an orphaned saved-page group.
+    var registeredURLString: String? = nil
 }
 
 /// Finds stored files whose referencing record is gone, so
-/// the user can review and delete them. References are
+/// the user can review and delete them, plus the page data
+/// of extracted novel pages on domains set to discard it
+/// after extraction (the body text stays). References are
 /// judged from the SQLite centre database. Nothing here
 /// runs on its own: the only automatic path is
 /// `runAutomaticAfterBackupIfAllowed()`, which requires its
@@ -108,6 +121,7 @@ enum OrphanCleanup {
             items += orphanedSavedPages(
                 referencedSiteIDs: referenced.ids,
                 referencedRegisteredURLKeys: referenced.keys)
+            items += extractedHTMLItems()
         }
         let photoNames = CoreDatabase.referencedPhotoNames()
         if !StartupGuard.isProtected("tasks") {
@@ -170,6 +184,30 @@ enum OrphanCleanup {
         var deletedCount = 0
         var deletedBytes: Int64 = 0
         for item in items {
+            // Extracted HTML goes through the same
+            // deletion as the novel screen's HTML削除:
+            // page data only, catalogue and body text
+            // kept. The orphan path below removes the
+            // catalogue too and must never take these.
+            if item.kind == .extractedHTML {
+                guard let siteID = item.siteID else {
+                    continue
+                }
+                let result = PageArchiveStore
+                    .removeSavedDataOnly(
+                        itemID: siteID,
+                        registeredURL:
+                            item.registeredURLString
+                            .flatMap { URL(string: $0) },
+                        pageURLs: item.urls,
+                        caller: "お掃除確認")
+                deletedBytes += result.removedBytes
+                if result.removedFileCount
+                    == item.urls.count {
+                    deletedCount += 1
+                }
+                continue
+            }
             let targets = item.deletionURLs.isEmpty
                 ? [item.dirURL, item.fileURL].compactMap { $0 }
                 : item.deletionURLs
@@ -258,6 +296,102 @@ enum OrphanCleanup {
             }
         })
         return (Set(sites.map(\.id)), keys)
+    }
+
+    // MARK: - Extracted HTML
+
+    /// One item per registration (shared registrations
+    /// once) holding extracted pages whose page data
+    /// is still there, on a domain set to discard page
+    /// data after extraction. The judgement is per
+    /// page, by the page's own host, exactly like the
+    /// extraction that would have discarded it; the
+    /// contents and base pages are included like any
+    /// other page holding a body text file. A group
+    /// whose registrations are all deletion-pending
+    /// is not listed: undoing the deletion must bring
+    /// the site back whole. Listed only while the
+    /// sites unit is readable (the caller checks),
+    /// like the orphaned saved pages.
+    private static func extractedHTMLItems()
+        -> [CleanupItem]
+    {
+        let settings = NovelStore.storedSettings()
+        guard settings.domains.contains(where: {
+            settings.domainSettings[$0]?
+                .discardsPageDataAfterExtraction == true
+        }) else { return [] }
+        let data = CoreDatabase.loadLinkData()
+        // Group registrations sharing saved pages (the
+        // same registered URL) so their pages are
+        // judged and counted once, under the first
+        // registration that is not deletion-pending.
+        var groups: [[LinkItem]] = []
+        var groupIndexByKey: [String: Int] = [:]
+        for site in data.items
+            + data.deletionPendingItems {
+            let key = site.url.map {
+                PageArchiveStore
+                    .normalizedRegisteredURLKey($0)
+            } ?? site.id.uuidString
+            if let index = groupIndexByKey[key] {
+                groups[index].append(site)
+            } else {
+                groupIndexByKey[key] = groups.count
+                groups.append([site])
+            }
+        }
+        var items: [CleanupItem] = []
+        for group in groups {
+            guard let representative = group.first(
+                where: { $0.deletionPendingAt == nil }),
+                // Only novel-domain registrations can
+                // hold extracted pages; other sites'
+                // folders are never scanned for this.
+                settings.registeredDomain(
+                    forHost: representative.url?.host)
+                    != nil
+            else { continue }
+            let pages = PageArchiveStore
+                .extractedHTMLPages(
+                    itemID: representative.id,
+                    registeredURL: representative.url)
+                .filter { page in
+                    settings.domainSettings(
+                        forHost: page.url.host)
+                        .discardsPageDataAfterExtraction
+                }
+            guard !pages.isEmpty else { continue }
+            let key = representative.url.map {
+                PageArchiveStore
+                    .normalizedRegisteredURLKey($0)
+            } ?? representative.id.uuidString
+            items.append(CleanupItem(
+                id: "extractedHTML-" + key,
+                kind: .extractedHTML,
+                title: representative.title,
+                detail: "\(pages.count)話分",
+                bytes: pages.reduce(Int64(0)) {
+                    $0 + $1.bytes
+                },
+                date: pages.map(\.savedAt).max(),
+                urls: pages.map(\.url),
+                fileURL: pages.first?.archiveURL,
+                dirURL: nil,
+                thumbnailFileURL: nil,
+                savedPages: pages.map { page in
+                    CleanupSavedPage(
+                        url: page.url,
+                        archiveURL: page.archiveURL,
+                        savedAt: page.savedAt)
+                },
+                pageCount: pages.count,
+                deletionURLs: [],
+                siteID: representative.id,
+                registeredURLString:
+                    representative.urlString))
+        }
+        return items
     }
 
     // MARK: - Saved pages
@@ -730,7 +864,7 @@ struct CleanupView: View {
                 pendingDelete = nil
             }
         } message: {
-            Text("別のバックアップをリストアすれば必要になる可能性があります。削除した保存ページや写真は戻せません。")
+            Text(deleteConfirmationMessage)
         }
         .confirmationDialog(
             "保存待ちをやめますか？",
@@ -860,7 +994,8 @@ struct CleanupView: View {
                 }
                 .buttonStyle(.plain)
 
-                if item.kind == .savedPages {
+                if item.kind == .savedPages
+                    || item.kind == .extractedHTML {
                     Image(systemName: expandedIDs.contains(item.id)
                           ? "chevron.up" : "chevron.down")
                         .font(.footnote)
@@ -868,7 +1003,9 @@ struct CleanupView: View {
                 }
             }
 
-            if item.kind == .savedPages, expandedIDs.contains(item.id) {
+            if item.kind == .savedPages
+                || item.kind == .extractedHTML,
+               expandedIDs.contains(item.id) {
                 savedPageList(for: item)
             }
         }
@@ -934,6 +1071,9 @@ struct CleanupView: View {
                 parts.append(firstURL.absoluteString)
             }
         }
+        if item.kind == .extractedHTML {
+            parts.append("\(item.pageCount)話分")
+        }
         parts.append(byteText(item.bytes))
         if let date = item.date {
             parts.append(dateText(date))
@@ -945,7 +1085,7 @@ struct CleanupView: View {
 
     private func activate(_ item: CleanupItem) {
         switch item.kind {
-        case .savedPages:
+        case .savedPages, .extractedHTML:
             if expandedIDs.contains(item.id) {
                 expandedIDs.remove(item.id)
             } else {
@@ -962,6 +1102,27 @@ struct CleanupView: View {
         } else {
             selectedIDs.insert(item.id)
         }
+    }
+
+    /// The confirmation wording: the restore warning
+    /// always, plus what deleting extracted HTML
+    /// means when it is among the targets.
+    private var deleteConfirmationMessage: String {
+        let targets: [CleanupItem]
+        switch pendingDelete {
+        case .selected: targets = selectedItems
+        case .all: targets = items
+        case nil: targets = []
+        }
+        var message =
+            "別のバックアップをリストアすれば必要になる可能性があります。削除した保存ページや写真は戻せません。"
+        if targets.contains(where: {
+            $0.kind == .extractedHTML
+        }) {
+            message +=
+                "抽出済みHTMLを消すと、本文テキストは残りますがページ表示に戻れなくなります。サイトから取り直せない場合があります。"
+        }
+        return message
     }
 
     private var deleteConfirmationTitle: String {

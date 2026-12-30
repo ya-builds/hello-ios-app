@@ -1517,12 +1517,6 @@ struct TaskDefinition: Identifiable, Codable, Equatable {
         return text
     }
 
-    var timingSummaryText: String? {
-        var parts: [String] = []
-        if let estimateMinutes { parts.append("目安\(estimateMinutes)分") }
-        if let lastActualSeconds { parts.append("前回\(actualDurationText(lastActualSeconds))") }
-        return parts.isEmpty ? nil : parts.joined(separator: "・")
-    }
 }
 
 enum TaskOccurrenceStatus: String, Codable, Equatable {
@@ -1550,6 +1544,14 @@ struct TaskOccurrence: Identifiable, Codable, Equatable {
     /// Actual duration in seconds for this occurrence, when completed
     /// after a start tap.
     var actualSeconds: Int?
+    /// Actual start recorded at completion, kept after
+    /// finishing so the list can show when it really ran.
+    /// Finishing without a start tap records the finishing
+    /// moment here as both start and end (and leaves
+    /// `actualSeconds` nil). Nil in older data and while
+    /// unfinished; separate from `startedAt`, which only
+    /// means running now.
+    var actualStartedAt: Date? = nil
     /// When it expired past its deadline, if it did.
     var expiredAt: Date?
     /// Day this occurrence was moved to by 「明日にする」. The
@@ -1654,6 +1656,7 @@ struct TaskOccurrence: Identifiable, Codable, Equatable {
          skippedAt: Date? = nil,
          startedAt: Date? = nil,
          actualSeconds: Int? = nil,
+         actualStartedAt: Date? = nil,
          expiredAt: Date? = nil,
          postponedToDay: Date? = nil,
          overrideText: String? = nil,
@@ -1688,6 +1691,7 @@ struct TaskOccurrence: Identifiable, Codable, Equatable {
         self.skippedAt = skippedAt
         self.startedAt = startedAt
         self.actualSeconds = actualSeconds
+        self.actualStartedAt = actualStartedAt
         self.expiredAt = expiredAt
         self.postponedToDay = postponedToDay.map {
             Calendar.current.startOfDay(for: $0)
@@ -1761,6 +1765,7 @@ struct TaskOccurrence: Identifiable, Codable, Equatable {
     private enum CodingKeys: String, CodingKey {
         case id, definitionID, scheduledDay, status, extraMemo
         case completedAt, skippedAt, startedAt, actualSeconds
+        case actualStartedAt
         case expiredAt, postponedToDay
         case overrideText, overrideTag, overrideHasStartTime
         case overrideHour, overrideMinute, overrideEstimateSet
@@ -1804,6 +1809,9 @@ struct TaskOccurrence: Identifiable, Codable, Equatable {
         actualSeconds = container.tolerantOptional(
             Int.self, forKey: .actualSeconds, label: "タスク回の実際時間",
             recordMissing: false)
+        actualStartedAt = container.tolerantOptional(
+            Date.self, forKey: .actualStartedAt,
+            label: "タスク回の実際の開始日時", recordMissing: false)
         expiredAt = container.tolerantOptional(
             Date.self, forKey: .expiredAt, label: "タスク回の期限切れ日時",
             recordMissing: false)
@@ -3474,6 +3482,47 @@ final class TaskStore: ObservableObject {
         generateOccurrences()
     }
 
+    /// The one completion recording for every entrance
+    /// (list, widget, Watch, Live Activity, notification,
+    /// shortcut, pause): the actual start and end stay
+    /// registered after finishing. Started before finishing
+    /// keeps that start and its duration; finished without
+    /// starting records `date` as both start and end, with
+    /// no duration, so the definition's previous duration
+    /// is untouched. Freezes the definition version first,
+    /// exactly as the in-app actions do.
+    private nonisolated static func recordCompletionInState(
+        _ state: inout State, at index: Int, date: Date,
+        paused: Bool = false
+    ) {
+        if let startedAt = state.occurrences[index].startedAt,
+           date >= startedAt {
+            let actual = Int(date.timeIntervalSince(startedAt))
+            state.occurrences[index].actualStartedAt = startedAt
+            state.occurrences[index].actualSeconds = actual
+            if let definitionIndex = state.definitions.firstIndex(
+                where: {
+                    $0.id == state.occurrences[index].definitionID
+                }) {
+                state.definitions[definitionIndex]
+                    .lastActualSeconds = actual
+            }
+        } else {
+            state.occurrences[index].actualStartedAt = date
+            state.occurrences[index].actualSeconds = nil
+        }
+        freezeOccurrence(at: index, in: &state)
+        state.occurrences[index].status = .completed
+        if paused {
+            state.occurrences[index].pausedCompletion = true
+        }
+        state.occurrences[index].completedAt = date
+        state.occurrences[index].finishedLogicalDay =
+            DayBoundary.operationLogicalDay(at: date)
+        state.occurrences[index].skippedAt = nil
+        state.occurrences[index].startedAt = nil
+    }
+
     /// Applies a notification action directly to the stored state, without
     /// needing a live store. `action` is "start", "pause", "complete" or "skip".
     /// Ending an occurrence freezes its definition version here
@@ -3499,24 +3548,7 @@ final class TaskStore: ObservableObject {
             state.occurrences[index].startedAt = date
         case "complete", "completed", "done":
             guard state.occurrences[index].status == .pending else { return false }
-            if let startedAt = state.occurrences[index].startedAt, date >= startedAt {
-                let actual = Int(date.timeIntervalSince(startedAt))
-                state.occurrences[index].actualSeconds = actual
-                if let definitionIndex = state.definitions.firstIndex(where: {
-                    $0.id == state.occurrences[index].definitionID
-                }) {
-                    state.definitions[definitionIndex].lastActualSeconds = actual
-                }
-            }
-            // Freeze before the status flips, at the
-            // definition this occurrence is shown with now.
-            freezeOccurrence(at: index, in: &state)
-            state.occurrences[index].status = .completed
-            state.occurrences[index].completedAt = date
-            state.occurrences[index].finishedLogicalDay =
-                DayBoundary.operationLogicalDay(at: date)
-            state.occurrences[index].skippedAt = nil
-            state.occurrences[index].startedAt = nil
+            recordCompletionInState(&state, at: index, date: date)
             if let definition = state.displayDefinition(
                 for: state.occurrences[index]) {
                 DoneHistoryStore.record(
@@ -3535,6 +3567,8 @@ final class TaskStore: ObservableObject {
                 DayBoundary.operationLogicalDay(at: date)
             state.occurrences[index].completedAt = nil
             state.occurrences[index].startedAt = nil
+            state.occurrences[index].actualStartedAt = nil
+            state.occurrences[index].actualSeconds = nil
             DoneHistoryStore.removeAll(kind: .task, sourceID: occurrenceID)
         default:
             return false
@@ -4692,6 +4726,7 @@ final class TaskStore: ObservableObject {
             state.occurrences[index].finishedLogicalDay =
                 boundary.operationLogicalDay(at: deadline)
             state.occurrences[index].startedAt = nil
+            state.occurrences[index].actualStartedAt = nil
             DoneHistoryStore.removeAll(kind: .task, sourceID: occurrence.id)
             changed = true
         }
@@ -5661,31 +5696,13 @@ final class TaskStore: ObservableObject {
             where: { $0.id == occurrenceID }),
               state.occurrences[index].status == .pending
         else { return }
-        var actual: Int?
-        if let startedAt = state.occurrences[index].startedAt,
-           date >= startedAt {
-            actual = Int(date.timeIntervalSince(startedAt))
-            state.occurrences[index].actualSeconds = actual
-        }
         // Freeze the whole definition (repeat conditions and
         // tag name included) as it stands at completion;
         // later definition edits never rewrite this record.
-        Self.freezeOccurrence(at: index, in: &state)
-        state.occurrences[index].status = .completed
-        state.occurrences[index].completedAt = date
-        state.occurrences[index].finishedLogicalDay =
-            DayBoundary.operationLogicalDay(at: date)
-        state.occurrences[index].skippedAt = nil
-        state.occurrences[index].startedAt = nil
+        Self.recordCompletionInState(&state, at: index, date: date)
         let completedOccurrence = state.occurrences[index]
         let shownDefinition = state.displayDefinition(
             for: completedOccurrence)
-        if let actual,
-           let definitionIndex = state.definitions.firstIndex(
-               where: { $0.id == completedOccurrence.definitionID }) {
-            state.definitions[definitionIndex]
-                .lastActualSeconds = actual
-        }
         adopt(state)
         save()
         if let shownDefinition {
@@ -5757,20 +5774,8 @@ final class TaskStore: ObservableObject {
         let remainingSeconds = max(0, estimateSeconds - actual)
         let remainingMinutes = (remainingSeconds + 59) / 60
 
-        state.occurrences[occurrenceIndex].actualSeconds = actual
-        freezeOccurrence(at: occurrenceIndex, in: &state)
-        state.occurrences[occurrenceIndex].status = .completed
-        state.occurrences[occurrenceIndex].pausedCompletion = true
-        state.occurrences[occurrenceIndex].completedAt = date
-        state.occurrences[occurrenceIndex].finishedLogicalDay =
-            DayBoundary.operationLogicalDay(at: date)
-        state.occurrences[occurrenceIndex].skippedAt = nil
-        state.occurrences[occurrenceIndex].startedAt = nil
-        if let definitionIndex = state.definitions.firstIndex(
-            where: { $0.id == occurrence.definitionID }) {
-            state.definitions[definitionIndex]
-                .lastActualSeconds = actual
-        }
+        recordCompletionInState(
+            &state, at: occurrenceIndex, date: date, paused: true)
 
         // The effective memo already includes the extra memo (or
         // replaces it), and the new occurrence starts with no
@@ -5821,6 +5826,8 @@ final class TaskStore: ObservableObject {
                definition: definition) {
             state.occurrences[index].skippedAt = date
             state.occurrences[index].startedAt = nil
+            state.occurrences[index].actualStartedAt = nil
+            state.occurrences[index].actualSeconds = nil
             adopt(state)
             save()
             return
@@ -5832,6 +5839,8 @@ final class TaskStore: ObservableObject {
             DayBoundary.operationLogicalDay(at: date)
         state.occurrences[index].completedAt = nil
         state.occurrences[index].startedAt = nil
+        state.occurrences[index].actualStartedAt = nil
+        state.occurrences[index].actualSeconds = nil
         adopt(state)
         save()
         DoneHistoryStore.removeAll(kind: .task, sourceID: occurrenceID)
@@ -5909,7 +5918,15 @@ final class TaskStore: ObservableObject {
         state.occurrences[index].skippedAt = nil
         state.occurrences[index].expiredAt = nil
         state.occurrences[index].finishedLogicalDay = nil
-        state.occurrences[index].startedAt = nil
+        // Back to how it was before finishing: a task that
+        // had been started is running again from its actual
+        // start, a startless one is simply unfinished. The
+        // completion registration goes either way.
+        state.occurrences[index].startedAt =
+            state.occurrences[index].actualSeconds != nil
+                && state.occurrences[index].pausedCompletion != true
+            ? state.occurrences[index].actualStartedAt : nil
+        state.occurrences[index].actualStartedAt = nil
         state.occurrences[index].actualSeconds = nil
         state.occurrences[index].hasFinishedBefore = true
         adopt(state)
@@ -6346,18 +6363,25 @@ private func taskScheduleText(for card: TaskCardData) -> String {
     return parts.joined(separator: " ")
 }
 
-func taskTimingText(for card: TaskCardData) -> String? {
-    var parts: [String] = []
-    if let estimate = card.effective.estimateMinutes {
-        parts.append("目安\(estimate)分")
-    }
-    if let lastActual = card.definition.lastActualSeconds {
-        parts.append("前回\(actualDurationText(lastActual))")
-    }
-    if let startedAt = card.occurrence.startedAt, card.isPending {
-        parts.append("開始中 " + startedAt.formatted(.dateTime.hour(.twoDigits(amPM: .omitted)).minute(.twoDigits)))
-    }
-    return parts.isEmpty ? nil : parts.joined(separator: "・")
+/// The shared timing line's values for this task. A
+/// finished task shows its actual start and end; the
+/// scheduled start only judges the late colour (the
+/// schedule line above already carries its text).
+func taskTimingLine(for card: TaskCardData) -> TimingLineValues {
+    TimingLineValues(
+        scheduledStart: card.effective.scheduledStartDate(
+            effectiveDay: card.occurrence.effectiveDay,
+            boundary: .current),
+        estimateMinutes: card.effective.estimateMinutes,
+        lastActualSeconds: card.definition.lastActualSeconds,
+        runningStartedAt: card.isPending
+            ? card.occurrence.startedAt : nil,
+        actualStartedAt: card.isCompleted
+            ? card.occurrence.actualStartedAt : nil,
+        completedAt: card.isCompleted
+            ? card.occurrence.completedAt : nil,
+        actualSeconds: card.isCompleted
+            ? card.occurrence.actualSeconds : nil)
 }
 
 /// Icon-only status mark, the same shape as the site
@@ -6438,12 +6462,8 @@ struct TaskRow: View {
                         .lineLimit(3)
                         .fixedSize(horizontal: false, vertical: true)
                 }
-                if let timing = taskTimingText(for: card) {
-                    Text(timing)
-                        .font(.caption2)
-                        .foregroundStyle(palette.secondary)
-                        .lineLimit(1)
-                }
+                TimingLineView(values: taskTimingLine(for: card),
+                               secondary: palette.secondary)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             if card.isPending, card.occurrence.startedAt == nil, let onStart {
@@ -6568,12 +6588,8 @@ struct TaskCard: View {
                     .foregroundStyle(palette.secondary)
                     .lineLimit(1)
             }
-            if let timing = taskTimingText(for: card) {
-                Text(timing)
-                    .font(.caption2)
-                    .foregroundStyle(palette.secondary)
-                    .lineLimit(1)
-            }
+            TimingLineView(values: taskTimingLine(for: card),
+                           secondary: palette.secondary)
         }
         .frame(maxWidth: .infinity, minHeight: cardMinHeight,
                alignment: .leading)

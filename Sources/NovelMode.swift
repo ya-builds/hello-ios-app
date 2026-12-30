@@ -943,6 +943,34 @@ struct NovelSettings: Codable, Equatable {
         NovelSettings()
     }
 
+    /// The registered domain a host belongs to: an exact
+    /// match, or the longest registered domain the host
+    /// is a subdomain of. Settings registered for a
+    /// domain are inherited by its subdomains. Judged
+    /// on the settings value alone, so callers without
+    /// the main-actor store (the cleanup scan) judge
+    /// exactly like the store does.
+    func registeredDomain(forHost host: String?) -> String? {
+        guard let host = host?.lowercased() else { return nil }
+        return domains
+            .filter { host == $0 || host.hasSuffix("." + $0) }
+            .max { $0.count < $1.count }
+    }
+
+    /// Settings for one host, inherited from the
+    /// registered domain it belongs to (subdomains
+    /// included). A host under no registered domain, or
+    /// a domain with nothing stored yet, gets the plain
+    /// defaults: wordings empty, never auto-registered.
+    func domainSettings(
+        forHost host: String?
+    ) -> NovelDomainSettings {
+        guard let domain = registeredDomain(forHost: host)
+        else { return NovelDomainSettings() }
+        return domainSettings[domain]
+            ?? NovelDomainSettings()
+    }
+
     enum CodingKeys: String, CodingKey {
         case enabled, domains, domainSettings, barPosition, autoMode, autoSeconds, fontScale, background, confirmUnsavedEpisodeOnMobile
     }
@@ -1427,9 +1455,7 @@ final class NovelStore: ObservableObject {
     }
 
     func isContentsURL(_ url: URL, for item: LinkItem) -> Bool {
-        contentsURLs(for: item).contains {
-            NovelLinkDetector.isSamePage(url, $0)
-        }
+        contentsIndex(of: url, for: item) != nil
     }
 
     /// Which registered contents page this URL is
@@ -2833,15 +2859,8 @@ final class NovelStore: ObservableObject {
         return host
     }
 
-    /// The registered domain a host belongs to: an exact
-    /// match, or the longest registered domain the host
-    /// is a subdomain of. Settings registered for a
-    /// domain are inherited by its subdomains.
     func registeredDomain(forHost host: String?) -> String? {
-        guard let host = host?.lowercased() else { return nil }
-        return settings.domains
-            .filter { host == $0 || host.hasSuffix("." + $0) }
-            .max { $0.count < $1.count }
+        settings.registeredDomain(forHost: host)
     }
 
     func matchesDomain(_ url: URL?) -> Bool {
@@ -2856,16 +2875,22 @@ final class NovelStore: ObservableObject {
         matchesDomain(URL(string: urlString))
     }
 
-    /// Settings for one host, inherited from the
-    /// registered domain it belongs to (subdomains
-    /// included). A host under no registered domain, or
-    /// a domain with nothing stored yet, gets the plain
-    /// defaults: wordings empty, never auto-registered.
     func domainSettings(forHost host: String?) -> NovelDomainSettings {
-        guard let domain = registeredDomain(forHost: host)
-        else { return NovelDomainSettings() }
-        return settings.domainSettings[domain]
-            ?? NovelDomainSettings()
+        settings.domainSettings(forHost: host)
+    }
+
+    /// The stored settings as they stand, read without
+    /// the main-actor store: the cleanup scan runs off
+    /// the main actor (automatic cleanup after a
+    /// backup, the reminder condition) and judges the
+    /// per-domain discard setting from this snapshot,
+    /// through the same `NovelSettings` judgement the
+    /// store uses. Nothing stored yet means the plain
+    /// defaults, exactly like the store's first read.
+    nonisolated static func storedSettings() -> NovelSettings {
+        StoredJSON.load(
+            NovelSettings.self, key: settingsKey,
+            defaults: .standard) ?? NovelSettings()
     }
 
     func domainSettings(for item: LinkItem) -> NovelDomainSettings {
@@ -4404,7 +4429,9 @@ enum NovelLinkDetector {
             store.contentsURLs(for: $0)
         } ?? []
         func isRegisteredContents(_ url: URL) -> Bool {
-            contentsURLs.contains { isSamePage(url, $0) }
+            item.map {
+                store.isContentsURL(url, for: $0)
+            } ?? false
         }
         func sharesContentsPath(_ url: URL) -> Bool {
             contentsURLs.contains { samePath(url, $0) }
@@ -9288,7 +9315,7 @@ struct NovelDomainSettingsView: View {
                     count: bodyWordingCount)
             }
         } footer: {
-            SettingsExplanationView("本文テキスト抽出：目印の範囲を本文として保存します。ページを保存するとき、話タイトル目印の要素を話タイトルとして別に記録し、本文開始目印の要素から本文終了目印の要素の終わりまでを本文テキストとして抽出します。章見出し目印は、保存済みの話の目次で章の見出しをリンクなしで出すための目印です。目次ページを保存したときと、章の最初のページを保存・抽出したときに記録し、目次はその記録だけを見て作ります。見出しが変わったときだけ目次へ追加し、同じ見出しが続く間は追加しません。作品名など本文の範囲の外にあるものは入りません。話タイトルがないページは本文だけになります。目印は要素のid・class・文言のどれかで指定でき、上から順に判定します。本文開始と本文終了の両方が登録されているときだけ抽出します。目印に合わないページは抽出せず、保存ページをそのまま表示します。「画像を残す」がオンのときは、本文範囲の画像URLを取得して画像データを抽出結果へ保存します（取得はサイトの取得条件に従います。取得できない画像はURLだけが残ります）。「抽出できたらページデータを破棄する」がオンでも、抽出できなかったページと、画像データが取れていない画像があるページのページデータは残ります。残した画像を表示するかは、表示切替（画像あり／画像なし）で決まります。「本文抽出までの待ち時間」は、ページの読み込みが終わってから保存・抽出する前に待つ秒数で、本文が後から読み込まれるサイト用です（初期値は0秒、アルファポリスだけ3秒）。")
+            SettingsExplanationView("本文テキスト抽出：目印の範囲を本文として保存します。ページを保存するとき、話タイトル目印の要素を話タイトルとして別に記録し、本文開始目印の要素から本文終了目印の要素の終わりまでを本文テキストとして抽出します。章見出し目印は、保存済みの話の目次で章の見出しをリンクなしで出すための目印です。目次ページを保存したときと、章の最初のページを保存・抽出したときに記録し、目次はその記録だけを見て作ります。見出しが変わったときだけ目次へ追加し、同じ見出しが続く間は追加しません。作品名など本文の範囲の外にあるものは入りません。話タイトルがないページは本文だけになります。目印は要素のid・class・文言のどれかで指定でき、上から順に判定します。本文開始と本文終了の両方が登録されているときだけ抽出します。目印に合わないページは抽出せず、保存ページをそのまま表示します。「画像を残す」がオンのときは、保存データの中にある本文範囲の画像を抽出結果へ保存します（保存データの中にない画像は本文テキストに入らず、取り直しもされません）。「抽出できたらページデータを破棄する」がオンのときは、抽出できたページのページデータを破棄します。抽出できなかったページのページデータは残ります。画像データが取れていない画像があっても破棄します。残した画像を表示するかは、表示切替（画像あり／画像なし）で決まります。「本文抽出までの待ち時間」は、ページの読み込みが終わってから保存・抽出する前に待つ秒数で、本文が後から読み込まれるサイト用です（初期値は0秒、アルファポリスだけ3秒）。")
         }
     }
 

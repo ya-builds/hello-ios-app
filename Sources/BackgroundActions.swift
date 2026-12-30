@@ -3634,9 +3634,20 @@ struct BackupSettingsSection: View {
     /// save anything back over those changes.
     var onCleanupFinished: @MainActor () -> Void = {}
     @ObservedObject private var store = BackupSettingsStore.shared
-    @State private var showingFolderPicker = false
-    @State private var showingSyncFolderPicker = false
+    /// One folder picker for both purposes. Two
+    /// fileImporters and a sheet on this one section
+    /// competed for presentation inside the settings
+    /// sheet: choosing a sync folder dismissed the
+    /// whole settings sheet back to the list instead
+    /// of showing the name entry.
+    @State private var folderPickerPurpose:
+        FolderPickerPurpose?
     @State private var pendingSyncFolder: PendingSyncFolder?
+
+    private enum FolderPickerPurpose {
+        case backupFolder
+        case syncDestination
+    }
     @State private var syncEditMode: EditMode = .inactive
     /// Orphan-cleanup count / size for the row below. Loaded
     /// when the row appears (and after a backup finishes), not
@@ -3657,7 +3668,7 @@ struct BackupSettingsSection: View {
     var body: some View {
         Section("バックアップ") {
             Button {
-                showingFolderPicker = true
+                folderPickerPurpose = .backupFolder
             } label: {
                 HStack {
                     Label("保存先フォルダ", systemImage: "folder")
@@ -3817,7 +3828,8 @@ struct BackupSettingsSection: View {
                 }
                 HStack {
                     Button {
-                        showingSyncFolderPicker = true
+                        folderPickerPurpose =
+                            .syncDestination
                     } label: {
                         Label(
                             "同期コピー先を追加",
@@ -3881,22 +3893,33 @@ struct BackupSettingsSection: View {
             SettingsExplanationView("ポイント記録の保持：精算済みだけ、期限を過ぎたら消します。操作した日からこの日数を過ぎた分を、日替わり処理で消します。未精算のウィジェット／Watch操作は消しません。お掃除確認からまとめて消すこともできます。")
         }
         .fileImporter(
-            isPresented: $showingFolderPicker,
+            isPresented: Binding(
+                get: { folderPickerPurpose != nil },
+                set: {
+                    if !$0 { folderPickerPurpose = nil }
+                }),
             allowedContentTypes: [.folder]
         ) { result in
-            if case .success(let url) = result {
+            let purpose = folderPickerPurpose
+            folderPickerPurpose = nil
+            guard case .success(let url) = result
+            else { return }
+            switch purpose {
+            case .backupFolder:
                 store.setFolder(url)
+            case .syncDestination:
+                pendingSyncFolder =
+                    PendingSyncFolder(url: url)
+            case nil:
+                break
             }
         }
-        .fileImporter(
-            isPresented: $showingSyncFolderPicker,
-            allowedContentTypes: [.folder]
-        ) { result in
-            if case .success(let url) = result {
-                pendingSyncFolder = PendingSyncFolder(url: url)
-            }
-        }
-        .sheet(item: $pendingSyncFolder) { pending in
+        // The name entry is pushed, not sheeted: a
+        // sheet presented from this section right
+        // after the folder picker dismissed the
+        // settings sheet itself back to the list.
+        .navigationDestination(item: $pendingSyncFolder) {
+            pending in
             SyncDestinationAddView(folderURL: pending.url)
         }
     }
@@ -3904,7 +3927,7 @@ struct BackupSettingsSection: View {
 
 /// A folder just chosen for a new sync-copy destination,
 /// waiting for its name.
-private struct PendingSyncFolder: Identifiable {
+private struct PendingSyncFolder: Identifiable, Hashable {
     let id = UUID()
     let url: URL
 }
@@ -3923,48 +3946,46 @@ private struct SyncDestinationAddView: View {
     @State private var saveError: String?
 
     var body: some View {
-        NavigationStack {
-            Form {
-                Section {
-                    HStack {
-                        Label("フォルダ", systemImage: "folder")
-                        Spacer()
-                        Text(folderURL.lastPathComponent)
-                            .foregroundStyle(.secondary)
-                    }
-                    TextField("名前", text: $name)
-                    if let error = store
-                        .syncDestinationNameError(name) {
-                        Text(error)
-                            .font(.footnote)
-                            .foregroundStyle(.red)
-                    }
-                    if let saveError {
-                        Text(saveError)
-                            .font(.footnote)
-                            .foregroundStyle(.red)
-                    }
+        Form {
+            Section {
+                HStack {
+                    Label("フォルダ", systemImage: "folder")
+                    Spacer()
+                    Text(folderURL.lastPathComponent)
+                        .foregroundStyle(.secondary)
+                }
+                TextField("名前", text: $name)
+                if let error = store
+                    .syncDestinationNameError(name) {
+                    Text(error)
+                        .font(.footnote)
+                        .foregroundStyle(.red)
+                }
+                if let saveError {
+                    Text(saveError)
+                        .font(.footnote)
+                        .foregroundStyle(.red)
                 }
             }
-            .navigationTitle("同期コピー先を追加")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("キャンセル") { dismiss() }
-                }
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("追加") {
-                        if let error = store.addSyncDestination(
-                            name: name, folder: folderURL) {
-                            saveError = error
-                        } else {
-                            dismiss()
-                        }
+        }
+        .navigationTitle("同期コピー先を追加")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .cancellationAction) {
+                Button("キャンセル") { dismiss() }
+            }
+            ToolbarItem(placement: .confirmationAction) {
+                Button("追加") {
+                    if let error = store.addSyncDestination(
+                        name: name, folder: folderURL) {
+                        saveError = error
+                    } else {
+                        dismiss()
                     }
-                    .disabled(
-                        store.syncDestinationNameError(name)
-                            != nil)
                 }
+                .disabled(
+                    store.syncDestinationNameError(name)
+                        != nil)
             }
         }
     }
