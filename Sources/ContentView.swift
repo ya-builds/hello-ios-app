@@ -4659,6 +4659,14 @@ struct ContentView: View {
     @State private var showingChangelog = false
     @State private var showingPhrasePopup = false
     @State private var siteTimingFilterRaw = "all"
+    /// Site-settings tag filter: nil shows every
+    /// tag, "" shows tagless sites only, anything
+    /// else is the one tag to show. Like the timing
+    /// filter it is not persisted.
+    @State private var siteTagFilter: String? = nil
+    /// Site-settings name search, combined with
+    /// the timing and tag filters.
+    @State private var siteNameSearch = ""
     /// Missing on an existing install means off. A genuine first
     /// launch seeds this on before ContentView is created, and
     /// resetting settings turns it back on.
@@ -8702,7 +8710,7 @@ struct ContentView: View {
     }
 
     private var archiveSheetView: some View {
-        ArchiveListView(items: store.items.filter { $0.isArchived == true }, onRestore: { store.setArchived($0, false) }, onDelete: { item in
+        ArchiveListView(items: store.items.filter { $0.isArchived == true }, categories: normalCategories, onRestore: { store.setArchived($0, false) }, onDelete: { item in
             // From settings, keep the archive (and settings) open; the
             // undo bar is shown inside settings instead.
             if !showingSettings { showingArchive = false }
@@ -8712,7 +8720,11 @@ struct ContentView: View {
     }
 
     private var bulkTagsSheetView: some View {
-        BulkTagView(items: store.items.filter { $0.isArchived != true }, categories: normalCategories) { ids, tags in store.applyTags(tags, to: ids) }
+        // Bulk tagging targets the sites the
+        // settings list is showing, so the timing
+        // and tag filters narrow it too; unfiltered
+        // it is every non-archived site, as before.
+        BulkTagView(items: siteSettingsItems, categories: normalCategories) { ids, tags in store.applyTags(tags, to: ids) }
             .preferredColorScheme(appearanceColorScheme)
     }
 
@@ -9947,6 +9959,13 @@ struct ContentView: View {
     private var siteSettingsItems: [LinkItem] {
         let base = store.items.filter { item in
             item.isArchived != true &&
+            (siteNameSearch.isEmpty ||
+             item.title.localizedStandardContains(
+                siteNameSearch)) &&
+            (siteTagFilter == nil ||
+             (siteTagFilter == ""
+                ? item.tagNames.isEmpty
+                : item.tagNames.contains(siteTagFilter!))) &&
             (siteTimingFilterRaw == "all" ||
              (siteTimingFilterRaw == "excluded" ? item.isUpdateExcludedSite :
               (!item.isUpdateExcludedSite && store.effectiveTiming(for: item, global: globalCheckTiming).rawValue == siteTimingFilterRaw)))
@@ -10002,7 +10021,7 @@ struct ContentView: View {
     private var siteSettingsForm: some View {
     Form {
         Section {
-            Button { showingArchive = true } label: { Label("アーカイブ", systemImage: "archivebox") }
+            Button { showingArchive = true } label: { Label("アーカイブ一覧", systemImage: "archivebox") }
             Button { showingBulkTags = true } label: { Label("一括タグ付け", systemImage: "tag") }
             Button { requestCheckUncheckedToday() } label: {
                 Label("今日未確認をまとめて最新確認（\(uncheckedTodayItems.count)件）", systemImage: "arrow.clockwise")
@@ -10010,8 +10029,24 @@ struct ContentView: View {
             .disabled(uncheckedTodayItems.isEmpty || isBulkUpdateStartBlocked)
         }
         Section {
+            HStack {
+                Image(systemName: "magnifyingglass")
+                    .foregroundStyle(.secondary)
+                TextField("名前で検索", text: $siteNameSearch)
+                    .autocorrectionDisabled()
+                if !siteNameSearch.isEmpty {
+                    Button {
+                        siteNameSearch = ""
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("検索を消す")
+                }
+            }
             if siteSettingsItems.isEmpty {
-                Text(siteTimingFilterRaw == "all" ? "サイトはありません。" : "この取得条件のサイトはありません。")
+                Text(siteTimingFilterRaw == "all" && siteTagFilter == nil && siteNameSearch.isEmpty ? "サイトはありません。" : "絞り込みに当てはまるサイトはありません。")
                     .foregroundStyle(.secondary)
             }
             ForEach(siteSettingsItems) { item in
@@ -10057,6 +10092,22 @@ struct ContentView: View {
                 }
                 .tint(.primary)
                 .accessibilityLabel("取得条件で絞り込む")
+                Menu {
+                    Picker("タグ", selection: $siteTagFilter) {
+                        Text("すべて").tag(String?.none)
+                        ForEach(normalCategories, id: \.self) { tag in
+                            Text(tag).tag(String?.some(tag))
+                        }
+                        Text("タグなし").tag(String?.some(""))
+                    }
+                    .tint(.primary)
+                } label: {
+                    Image(systemName: "tag")
+                        .frame(width: 30, height: 30)
+                        .background((siteTagFilter == nil ? Color.secondary.opacity(0.20) : themeColor.opacity(0.35)), in: Circle())
+                }
+                .tint(.primary)
+                .accessibilityLabel("タグで絞り込む")
             }
             .textCase(nil)
         }
@@ -12402,6 +12453,8 @@ struct ContentView: View {
         badgeCountModeRaw = AppSettings.resetString(.badgeCountMode)
         siteSettingsSortRaw = AppSettings.resetString(.siteSettingsSort)
         siteTimingFilterRaw = "all"
+        siteTagFilter = nil
+        siteNameSearch = ""
         swipeSwapped = AppSettings.resetBool(.swipeSwapped)
         linkTaskAddAllowed = AppSettings.resetBool(.linkTaskAddAllowed)
         linkTaskAddConfirmation = AppSettings.resetBool(.linkTaskAddConfirmation)
@@ -16720,6 +16773,7 @@ extension URL: @retroactive Identifiable { public var id: String { absoluteStrin
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("7.117", ["設定のサイト一覧をタグで絞り込めるようにしました。", "一括タグ付けの対象を、表示中のサイトにしました。", "設定のサイトの「アーカイブ」を「アーカイブ一覧」に変えました。", "アーカイブ一覧もタグで絞り込めるようにしました。", "設定のサイト一覧とアーカイブ一覧を、名前で検索できるようにしました。"]),
         ("7.116", ["小説で背景色や文字サイズを変えているとき、標準の見た目がちらっと見える問題を直しました。"]),
         ("7.115", ["同期コピー先を追加できない問題を直しました。", "編集画面で実績開始時刻と実績終了時刻を消せるようにしました。終了時刻を消すと開始中に戻り、両方消すと未開始に戻ります。"]),
         ("7.114", ["ファイルを取り込む入口から、サイトと小説サイトも取り込めるようにしました。確認画面ではドメインごとの件数とスイッチで選べます。", "小説のページデータを破棄する設定で、本文テキストが保存できない問題を直しました。"]),
@@ -18205,13 +18259,50 @@ struct RecordCalendarView: View {
 struct ArchiveListView: View {
     @Environment(\.dismiss) private var dismiss
     let items: [LinkItem]
+    let categories: [String]
     let onRestore: (LinkItem) -> Void
     let onDelete: (LinkItem) -> Void
+    /// Same tag filter as the site settings list:
+    /// nil shows every tag, "" tagless only.
+    @State private var tagFilter: String? = nil
+    @State private var nameSearch = ""
+    private var filteredItems: [LinkItem] {
+        items.filter { item in
+            (nameSearch.isEmpty ||
+             item.title.localizedStandardContains(
+                nameSearch)) &&
+            (tagFilter == nil ||
+            (tagFilter == ""
+                ? item.tagNames.isEmpty
+                : item.tagNames.contains(tagFilter!)))
+        }
+    }
     var body: some View {
         NavigationStack {
             List {
-                if items.isEmpty { Text("アーカイブはありません。").foregroundStyle(.secondary) }
-                ForEach(items) { item in
+                HStack {
+                    Image(systemName: "magnifyingglass")
+                        .foregroundStyle(.secondary)
+                    TextField("名前で検索", text: $nameSearch)
+                        .autocorrectionDisabled()
+                    if !nameSearch.isEmpty {
+                        Button {
+                            nameSearch = ""
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .foregroundStyle(.secondary)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("検索を消す")
+                    }
+                }
+                if filteredItems.isEmpty {
+                    Text(tagFilter == nil && nameSearch.isEmpty
+                        ? "アーカイブはありません。"
+                        : "絞り込みに当てはまるアーカイブはありません。")
+                        .foregroundStyle(.secondary)
+                }
+                ForEach(filteredItems) { item in
                     VStack(alignment: .leading, spacing: 3) {
                         Text(item.title)
                         Text(item.host).font(.caption).foregroundStyle(.secondary)
@@ -18231,9 +18322,26 @@ struct ArchiveListView: View {
                     }
                 }
             }
-            .navigationTitle("アーカイブ")
+            .navigationTitle("アーカイブ一覧")
             .navigationBarTitleDisplayMode(.inline)
-            .toolbar { ToolbarItem(placement: .cancellationAction) { Button("閉じる") { dismiss() } } }
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("閉じる") { dismiss() } }
+                ToolbarItem(placement: .primaryAction) {
+                    Menu {
+                        Picker("タグ", selection: $tagFilter) {
+                            Text("すべて").tag(String?.none)
+                            ForEach(categories, id: \.self) { tag in
+                                Text(tag).tag(String?.some(tag))
+                            }
+                            Text("タグなし").tag(String?.some(""))
+                        }
+                    } label: {
+                        Image(systemName: tagFilter == nil
+                            ? "tag" : "tag.fill")
+                    }
+                    .accessibilityLabel("タグで絞り込む")
+                }
+            }
         }
     }
 }
