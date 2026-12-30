@@ -16401,6 +16401,7 @@ extension URL: @retroactive Identifiable { public var id: String { absoluteStrin
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("7.113", ["バックアップ欄の表示とタップ範囲を直しました。", "診断画面の表示を見直しました。"]),
         ("7.112", ["予定一覧でタグ絞り込みが効くようにし、行のタグ表示を消しました。", "編集画面で実績の開始・終了時刻を直せるようにしました。", "完了した時刻と実績時間の登録を見直しました。", "テーマに合わせて行の背景色が変わるようにし、色見本を直しました。", "水色などの単色テーマと、イベントテーマを追加しました。"]),
         ("7.111", ["予定一覧を追加しました。", "完了した時刻を表示するようにしました。", "お掃除で抽出済みHTMLを消せるようにしました。", "同期コピー先の登録と、設定画面の説明文の開閉を見直しました。", "関係ないファイルの読み込みをエラーにするようにしました。"]),
         ("7.110", ["小説画面からサイトを更新できるようにしました。", "小説の更新確認と表示を見直しました。", "一覧の一括更新で、順番待ちのサイトも分かるようにしました。", "小説画面のメニューから、開いているページを登録できるようにしました。"]),
@@ -20597,12 +20598,15 @@ struct DataDiagnosticResetSectionsView: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
-        }
-        .alert("診断を消しますか？", isPresented: $showingClearConfirm) {
-            Button("やめる", role: .cancel) {}
-            Button("消す", role: .destructive) { onClearDiagnostics() }
-        } message: {
-            Text("サイト・保存ページとポモドーロ・Live Activityと裏処理の診断を消します。タスクや保存ページは消えません。消した診断は戻せません。")
+            // On the row, not the section: a presentation
+            // modifier on a Form section makes SwiftUI
+            // treat the whole section as one row.
+            .alert("診断を消しますか？", isPresented: $showingClearConfirm) {
+                Button("やめる", role: .cancel) {}
+                Button("消す", role: .destructive) { onClearDiagnostics() }
+            } message: {
+                Text("サイト・保存ページとポモドーロ・Live Activityと裏処理の診断を消します。タスクや保存ページは消えません。消した診断は戻せません。")
+            }
         }
         Section("初期化") {
             // Adding the missing initial sites back deletes

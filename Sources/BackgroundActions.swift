@@ -3620,6 +3620,30 @@ enum BackupCookieStore {
     }
 }
 
+extension View {
+    /// A settings action row label: left-aligned like the
+    /// other settings rows, with the whole row width as
+    /// the tap area. A plain Label button in a Form is
+    /// centered and only its icon and text take taps, so
+    /// the empty sides of the row look tappable but do
+    /// nothing. No background or extra padding: once the
+    /// section itself renders as a normal Form section,
+    /// the row already has the same spacing and separators
+    /// as the other settings rows, and adding a button
+    /// background would double that up.
+    func settingsActionRowLabel() -> some View {
+        modifier(SettingsActionRowLabelModifier())
+    }
+}
+
+private struct SettingsActionRowLabelModifier: ViewModifier {
+    func body(content: Content) -> some View {
+        content
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .contentShape(Rectangle())
+    }
+}
+
 /// Backup settings section for the data settings tab.
 struct BackupSettingsSection: View {
     var onRestore: () -> Void = {}
@@ -3635,11 +3659,17 @@ struct BackupSettingsSection: View {
     var onCleanupFinished: @MainActor () -> Void = {}
     @ObservedObject private var store = BackupSettingsStore.shared
     /// One folder picker for both purposes. Two
-    /// fileImporters and a sheet on this one section
-    /// competed for presentation inside the settings
-    /// sheet: choosing a sync folder dismissed the
-    /// whole settings sheet back to the list instead
-    /// of showing the name entry.
+    /// fileImporters and a sheet competed for
+    /// presentation inside the settings sheet:
+    /// choosing a sync folder dismissed the whole
+    /// settings sheet back to the list instead of
+    /// showing the name entry. The picker and the
+    /// name-entry push hang off the first row, not
+    /// the section: a presentation modifier on a
+    /// Form section makes SwiftUI treat the whole
+    /// section as one row, which put the header
+    /// inside the card, dropped the separators and
+    /// centered the buttons.
     @State private var folderPickerPurpose:
         FolderPickerPurpose?
     @State private var pendingSyncFolder: PendingSyncFolder?
@@ -3676,6 +3706,37 @@ struct BackupSettingsSection: View {
                     Text(store.folderName ?? "未設定")
                         .foregroundStyle(.secondary)
                 }
+                .settingsActionRowLabel()
+            }
+            .fileImporter(
+                isPresented: Binding(
+                    get: { folderPickerPurpose != nil },
+                    set: {
+                        if !$0 { folderPickerPurpose = nil }
+                    }),
+                allowedContentTypes: [.folder]
+            ) { result in
+                let purpose = folderPickerPurpose
+                folderPickerPurpose = nil
+                guard case .success(let url) = result
+                else { return }
+                switch purpose {
+                case .backupFolder:
+                    store.setFolder(url)
+                case .syncDestination:
+                    pendingSyncFolder =
+                        PendingSyncFolder(url: url)
+                case nil:
+                    break
+                }
+            }
+            // The name entry is pushed, not sheeted: a
+            // sheet presented right after the folder
+            // picker dismissed the settings sheet
+            // itself back to the list.
+            .navigationDestination(item: $pendingSyncFolder) {
+                pending in
+                SyncDestinationAddView(folderURL: pending.url)
             }
             Picker("世代数", selection: $store.generations) {
                 ForEach(
@@ -3732,11 +3793,14 @@ struct BackupSettingsSection: View {
             Button {
                 Task { await store.run(respectWeekday: false) }
             } label: {
-                if store.isRunning {
-                    Label("バックアップ中", systemImage: "hourglass")
-                } else {
-                    Label("今すぐバックアップ", systemImage: "externaldrive.badge.plus")
+                Group {
+                    if store.isRunning {
+                        Label("バックアップ中", systemImage: "hourglass")
+                    } else {
+                        Label("今すぐバックアップ", systemImage: "externaldrive.badge.plus")
+                    }
                 }
+                .settingsActionRowLabel()
             }
             .disabled(store.isRunning || !store.isConfigured)
             Button {
@@ -3749,14 +3813,17 @@ struct BackupSettingsSection: View {
                 Label(
                     "保存ページも含めてバックアップ",
                     systemImage: "archivebox")
+                    .settingsActionRowLabel()
             }
             .disabled(store.isRunning || !store.isConfigured)
             SettingsExplanationView("バックアップの中身：ZIPで、保存ページは頻度設定に従います。「保存ページも含めてバックアップ」では頻度に関係なく、その時点の保存ページを全部含め、ファイル名の末尾が「-full」になります。新しいウィジェットの初期値は含みますが、長押しで個別に変えたウィジェット設定は、設定の初期化とバックアップの対象外です。")
             Button { onRestore() } label: {
                 Label("リストア", systemImage: "arrow.counterclockwise")
+                    .settingsActionRowLabel()
             }
             Button { onImportTasks() } label: {
                 Label("タスクを取り込む", systemImage: "square.and.arrow.down")
+                    .settingsActionRowLabel()
             }
             SettingsExplanationView("タスク取り込み：追加だけで、今あるタスクは消えません。JSONファイルを選ぶと、内容を確認してから追加します。今あるタスクが置き換わることもありません。")
             Toggle("Cookieを含める", isOn: $store.includeCookies)
@@ -3891,36 +3958,6 @@ struct BackupSettingsSection: View {
                 }
             }
             SettingsExplanationView("ポイント記録の保持：精算済みだけ、期限を過ぎたら消します。操作した日からこの日数を過ぎた分を、日替わり処理で消します。未精算のウィジェット／Watch操作は消しません。お掃除確認からまとめて消すこともできます。")
-        }
-        .fileImporter(
-            isPresented: Binding(
-                get: { folderPickerPurpose != nil },
-                set: {
-                    if !$0 { folderPickerPurpose = nil }
-                }),
-            allowedContentTypes: [.folder]
-        ) { result in
-            let purpose = folderPickerPurpose
-            folderPickerPurpose = nil
-            guard case .success(let url) = result
-            else { return }
-            switch purpose {
-            case .backupFolder:
-                store.setFolder(url)
-            case .syncDestination:
-                pendingSyncFolder =
-                    PendingSyncFolder(url: url)
-            case nil:
-                break
-            }
-        }
-        // The name entry is pushed, not sheeted: a
-        // sheet presented from this section right
-        // after the folder picker dismissed the
-        // settings sheet itself back to the list.
-        .navigationDestination(item: $pendingSyncFolder) {
-            pending in
-            SyncDestinationAddView(folderURL: pending.url)
         }
     }
 }
