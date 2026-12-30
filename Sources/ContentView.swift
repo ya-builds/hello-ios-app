@@ -5983,7 +5983,9 @@ struct ContentView: View {
                 taskStore.clearOccurrenceOverrides(cardID: card.id)
                 refreshNotifications()
             }, onSaveActualTiming: {
-                card, actualStartedAt, completedAt in
+                (card: TaskCardData,
+                 actualStartedAt: Date?,
+                 completedAt: Date?) in
                 taskStore.applyActualTimingEdit(
                     cardID: card.id,
                     actualStartedAt: actualStartedAt,
@@ -18677,6 +18679,72 @@ struct LinkEditView: View {
     var body: some View {
         NavigationStack {
             Form {
+                editorFormSections
+            }
+            .navigationTitle(original == nil ? "リンクを追加" : "リンクを編集")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("キャンセル") { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("保存") { save() }
+                        .disabled(normalizedURL == nil)
+                }
+            }
+            .alert("URLの変更",
+                   isPresented: $showingURLChangeConfirmation) {
+                Button("キャンセル", role: .cancel) {}
+                Button("変更する") {
+                    save(confirmedURLChange: true)
+                }
+            } message: {
+                Text("基準ページURLを変更します。保存ページ、続き位置、話一覧、前後のつながりは消えません。別の作品の場合は、新しく小説サイトを登録し直してください。よろしいですか？")
+            }
+            .alert("保存ページを削除しますか？",
+                   isPresented: $showingSavedPageDeleteConfirmation) {
+                Button("キャンセル", role: .cancel) {}
+                Button("削除", role: .destructive) {
+                    guard let original else { return }
+                    var target = original
+                    target.savedPageDeleteMode = draft.savedPageDeleteMode
+                    if effectiveDeleteScope == "read" {
+                        let result = NovelStore.shared
+                            .deleteReadSavedPages(for: target)
+                        if let newBaseURL = result.newBaseURL,
+                           let newBaseEpisode = result.newBaseEpisode {
+                            NovelStore.shared.requestBasePageChange(
+                                item: target,
+                                newBaseURL: newBaseURL,
+                                newBaseEpisode: newBaseEpisode,
+                                reason: .readDeletion)
+                            draft.urlString = newBaseURL.absoluteString
+                            draft.baseEpisodeText = String(newBaseEpisode)
+                        }
+                        savedPageDeleteResult = result.message
+                    } else if effectiveDeleteScope != "never" {
+                        PageArchiveStore.remove(
+                            itemID: target.id,
+                            registeredURL: target.url,
+                            scope: .deleteForAllRegistrations,
+                            caller: "保存ページ削除")
+                        NovelStore.shared.noteSavedPagesChanged(for: target)
+                        savedPageDeleteResult = "保存ページを削除しました。続き位置と総数は残っています。"
+                    }
+                    onCardChanged()
+                }
+            } message: {
+                Text(effectiveDeleteScope == "read"
+                     ? "現在のページより前の既読分の保存ページだけを削除し、基準ページURLを現在のページへ移します。別の登録が必要とする分は消しません。総数は減りません。"
+                     : "このサイトの保存ページを全部削除し、保存待ちも取り消します。続き位置と総数は残ります。")
+            }
+        }
+    }
+
+    // Split out of `body` so the Form contents type-check
+    // separately from the navigation and alert modifiers.
+    @ViewBuilder
+    private var editorFormSections: some View {
                 editLinkSection
                 Section("タグ") {
                     ScrollView(.horizontal, showsIndicators: false) {
@@ -18806,65 +18874,6 @@ struct LinkEditView: View {
                             .foregroundStyle(.red)
                     }
                 }
-            }
-            .navigationTitle(original == nil ? "リンクを追加" : "リンクを編集")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("キャンセル") { dismiss() }
-                }
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("保存") { save() }
-                        .disabled(normalizedURL == nil)
-                }
-            }
-            .alert("URLの変更",
-                   isPresented: $showingURLChangeConfirmation) {
-                Button("キャンセル", role: .cancel) {}
-                Button("変更する") {
-                    save(confirmedURLChange: true)
-                }
-            } message: {
-                Text("基準ページURLを変更します。保存ページ、続き位置、話一覧、前後のつながりは消えません。別の作品の場合は、新しく小説サイトを登録し直してください。よろしいですか？")
-            }
-            .alert("保存ページを削除しますか？",
-                   isPresented: $showingSavedPageDeleteConfirmation) {
-                Button("キャンセル", role: .cancel) {}
-                Button("削除", role: .destructive) {
-                    guard let original else { return }
-                    var target = original
-                    target.savedPageDeleteMode = draft.savedPageDeleteMode
-                    if effectiveDeleteScope == "read" {
-                        let result = NovelStore.shared
-                            .deleteReadSavedPages(for: target)
-                        if let newBaseURL = result.newBaseURL,
-                           let newBaseEpisode = result.newBaseEpisode {
-                            NovelStore.shared.requestBasePageChange(
-                                item: target,
-                                newBaseURL: newBaseURL,
-                                newBaseEpisode: newBaseEpisode,
-                                reason: .readDeletion)
-                            draft.urlString = newBaseURL.absoluteString
-                            draft.baseEpisodeText = String(newBaseEpisode)
-                        }
-                        savedPageDeleteResult = result.message
-                    } else if effectiveDeleteScope != "never" {
-                        PageArchiveStore.remove(
-                            itemID: target.id,
-                            registeredURL: target.url,
-                            scope: .deleteForAllRegistrations,
-                            caller: "保存ページ削除")
-                        NovelStore.shared.noteSavedPagesChanged(for: target)
-                        savedPageDeleteResult = "保存ページを削除しました。続き位置と総数は残っています。"
-                    }
-                    onCardChanged()
-                }
-            } message: {
-                Text(effectiveDeleteScope == "read"
-                     ? "現在のページより前の既読分の保存ページだけを削除し、基準ページURLを現在のページへ移します。別の登録が必要とする分は消しません。総数は減りません。"
-                     : "このサイトの保存ページを全部削除し、保存待ちも取り消します。続き位置と総数は残ります。")
-            }
-        }
     }
 
     /// A field whose heading stays visible after text is

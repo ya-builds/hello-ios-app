@@ -8338,9 +8338,9 @@ struct TaskOccurrenceEditView: View {
             occurrenceDay
         )
         if mode == .editOccurrence,
-           actualStartedAt != initialSnapshot.actualStartedAt
+           (actualStartedAt != initialSnapshot.actualStartedAt
             || actualCompletedAt
-                != initialSnapshot.actualCompletedAt {
+                != initialSnapshot.actualCompletedAt) {
             onSaveActualTiming?(
                 actualStartedAt, actualCompletedAt)
         }
@@ -8539,6 +8539,104 @@ struct TaskOccurrenceEditView: View {
             VStack(spacing: 0) {
                 navigationStrip
                 Form {
+                    editorFormSections
+                }
+                .disabled(mode == .preview)
+            }
+            .navigationTitle(mode == .createFromRepeat
+                ? "タスクを作成"
+                : (mode == .preview
+                    ? "作成予定"
+                    : (card.definition.repeatKind == .once
+                        ? "タスクを編集" : "今回分を編集")))
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button(mode == .preview ? "閉じる" : "キャンセル") {
+                        dismiss()
+                    }
+                }
+                if mode != .preview {
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button(mode == .createFromRepeat ? "作成" : "保存") {
+                            saveAll()
+                            dismiss()
+                        }
+                        .disabled(validationMessage != nil)
+                    }
+                }
+            }
+            .confirmationDialog(
+                "このタスクを未完了に戻しますか？",
+                isPresented: $showingReopenConfirm,
+                titleVisibility: .visible) {
+                Button("戻す") {
+                    onReopen?()
+                    dismiss()
+                }
+                Button("キャンセル", role: .cancel) {}
+            } message: {
+                Text("この回だけ未完了に戻ります。消えたタグは復活せず、「すべて」の一覧で見えます。保存していない変更は保存されません。")
+            }
+            .confirmationDialog(
+                deleteConfirmTitle,
+                isPresented: $showingDeleteConfirm,
+                titleVisibility: .visible) {
+                Button("削除する", role: .destructive) {
+                    onDeleteOccurrence?()
+                    dismiss()
+                }
+                Button("キャンセル", role: .cancel) {}
+            } message: {
+                Text("この回だけ削除します。繰り返しや他の回は消えません。保存していない変更は保存されません。")
+            }
+            .confirmationDialog(
+                "変更を保存しますか？",
+                isPresented: Binding(
+                    get: { pendingMoveDirection != nil },
+                    set: { if !$0 { pendingMoveDirection = nil } }),
+                titleVisibility: .visible) {
+                Button("保存して移動") {
+                    guard let direction = pendingMoveDirection
+                    else { return }
+                    pendingMoveDirection = nil
+                    saveAll()
+                    navigationContext?.onMove(direction)
+                }
+                .disabled(validationMessage != nil)
+                Button("保存せず移動", role: .destructive) {
+                    guard let direction = pendingMoveDirection
+                    else { return }
+                    pendingMoveDirection = nil
+                    navigationContext?.onMove(direction)
+                }
+                Button("キャンセル", role: .cancel) {
+                    pendingMoveDirection = nil
+                }
+            } message: {
+                Text("保存していない変更があります。")
+            }
+            .sheet(isPresented: Binding(
+                get: { shareLinkText != nil },
+                set: { if !$0 { shareLinkText = nil } }
+            )) {
+                if let shareLinkText {
+                    TaskLinkShareSheet(items: [shareLinkText])
+                }
+            }
+            .alert("タスクを送れません",
+                   isPresented: $showingSendUnavailable) {
+                Button("OK", role: .cancel) {}
+            } message: {
+                Text("増やした過ごし方を使う繰り返しのタスクは送れません。過ごし方のIDが端末ごとに違うため、相手の端末ではどの日にも出てこなくなります。")
+            }
+        }
+    }
+
+    // Split out of `body` so the Form contents type-check
+    // separately from the navigation and dialog modifiers.
+    @ViewBuilder
+    private var editorFormSections: some View {
                 if card.effective.photoFileName != nil {
                     Section {
                         TaskPhotoView(fileName: card.effective.photoFileName,
@@ -8777,97 +8875,6 @@ struct TaskOccurrenceEditView: View {
                     }
                     .disabled(validationMessage != nil)
                 }
-                }
-                .disabled(mode == .preview)
-            }
-            .navigationTitle(mode == .createFromRepeat
-                ? "タスクを作成"
-                : (mode == .preview
-                    ? "作成予定"
-                    : (card.definition.repeatKind == .once
-                        ? "タスクを編集" : "今回分を編集")))
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button(mode == .preview ? "閉じる" : "キャンセル") {
-                        dismiss()
-                    }
-                }
-                if mode != .preview {
-                    ToolbarItem(placement: .confirmationAction) {
-                        Button(mode == .createFromRepeat ? "作成" : "保存") {
-                            saveAll()
-                            dismiss()
-                        }
-                        .disabled(validationMessage != nil)
-                    }
-                }
-            }
-            .confirmationDialog(
-                "このタスクを未完了に戻しますか？",
-                isPresented: $showingReopenConfirm,
-                titleVisibility: .visible) {
-                Button("戻す") {
-                    onReopen?()
-                    dismiss()
-                }
-                Button("キャンセル", role: .cancel) {}
-            } message: {
-                Text("この回だけ未完了に戻ります。消えたタグは復活せず、「すべて」の一覧で見えます。保存していない変更は保存されません。")
-            }
-            .confirmationDialog(
-                deleteConfirmTitle,
-                isPresented: $showingDeleteConfirm,
-                titleVisibility: .visible) {
-                Button("削除する", role: .destructive) {
-                    onDeleteOccurrence?()
-                    dismiss()
-                }
-                Button("キャンセル", role: .cancel) {}
-            } message: {
-                Text("この回だけ削除します。繰り返しや他の回は消えません。保存していない変更は保存されません。")
-            }
-            .confirmationDialog(
-                "変更を保存しますか？",
-                isPresented: Binding(
-                    get: { pendingMoveDirection != nil },
-                    set: { if !$0 { pendingMoveDirection = nil } }),
-                titleVisibility: .visible) {
-                Button("保存して移動") {
-                    guard let direction = pendingMoveDirection
-                    else { return }
-                    pendingMoveDirection = nil
-                    saveAll()
-                    navigationContext?.onMove(direction)
-                }
-                .disabled(validationMessage != nil)
-                Button("保存せず移動", role: .destructive) {
-                    guard let direction = pendingMoveDirection
-                    else { return }
-                    pendingMoveDirection = nil
-                    navigationContext?.onMove(direction)
-                }
-                Button("キャンセル", role: .cancel) {
-                    pendingMoveDirection = nil
-                }
-            } message: {
-                Text("保存していない変更があります。")
-            }
-            .sheet(isPresented: Binding(
-                get: { shareLinkText != nil },
-                set: { if !$0 { shareLinkText = nil } }
-            )) {
-                if let shareLinkText {
-                    TaskLinkShareSheet(items: [shareLinkText])
-                }
-            }
-            .alert("タスクを送れません",
-                   isPresented: $showingSendUnavailable) {
-                Button("OK", role: .cancel) {}
-            } message: {
-                Text("増やした過ごし方を使う繰り返しのタスクは送れません。過ごし方のIDが端末ごとに違うため、相手の端末ではどの日にも出てこなくなります。")
-            }
-        }
     }
 }
 
@@ -9089,6 +9096,46 @@ struct TaskOccurrenceNavigationView: View {
         return editableDefinition(card)
     }
 
+    // Split out of `editor(for:)` so this closure
+    // type-checks on its own, apart from the editor's
+    // other callbacks.
+    private func actualTimingSaver(
+        for card: TaskCardData
+    ) -> ((Date?, Date?) -> Void)? {
+        guard let save = onSaveActualTiming else { return nil }
+        return { (startedAt: Date?, completedAt: Date?) in
+            save(card, startedAt, completedAt)
+            // Keep this sequence's card in step,
+            // so coming back shows the saved
+            // actual times, not the opening ones.
+            if let savedIndex = items.firstIndex(
+                where: {
+                    if case .card(let itemCard) = $0 {
+                        return itemCard.id == card.id
+                    }
+                    return false
+                }),
+               case .card(var saved) =
+                   items[savedIndex] {
+                if saved.isCompleted {
+                    saved.occurrence
+                        .actualStartedAt = startedAt
+                    saved.occurrence.completedAt =
+                        completedAt
+                    saved.occurrence.actualSeconds =
+                        editedActualSeconds(
+                            startedAt: startedAt,
+                            completedAt: completedAt)
+                } else if saved.isPending,
+                          let startedAt {
+                    saved.occurrence.applyStart(
+                        at: startedAt)
+                }
+                items[savedIndex] = .card(saved)
+            }
+        }
+    }
+
     @ViewBuilder
     private func editor(for item: TaskEditNavigationItem) -> some View {
         switch item {
@@ -9143,40 +9190,8 @@ struct TaskOccurrenceNavigationView: View {
                 onResetOverrides: onResetOverrides.map { reset in
                     { reset(card) }
                 },
-                onSaveActualTiming: onSaveActualTiming.map {
-                    save in
-                    { startedAt, completedAt in
-                        save(card, startedAt, completedAt)
-                        // Keep this sequence's card in step,
-                        // so coming back shows the saved
-                        // actual times, not the opening ones.
-                        if let savedIndex = items.firstIndex(
-                            where: {
-                                if case .card(let itemCard) = $0 {
-                                    return itemCard.id == card.id
-                                }
-                                return false
-                            }),
-                           case .card(var saved) =
-                               items[savedIndex] {
-                            if saved.isCompleted {
-                                saved.occurrence
-                                    .actualStartedAt = startedAt
-                                saved.occurrence.completedAt =
-                                    completedAt
-                                saved.occurrence.actualSeconds =
-                                    editedActualSeconds(
-                                        startedAt: startedAt,
-                                        completedAt: completedAt)
-                            } else if saved.isPending,
-                                      let startedAt {
-                                saved.occurrence.applyStart(
-                                    at: startedAt)
-                            }
-                            items[savedIndex] = .card(saved)
-                        }
-                    }
-                },
+                onSaveActualTiming:
+                    actualTimingSaver(for: card),
                 onReopen: onReopen.map { reopen in
                     { reopen(card) }
                 },
