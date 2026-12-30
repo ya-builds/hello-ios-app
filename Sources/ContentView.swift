@@ -16306,6 +16306,26 @@ struct TagNamesText: View {
     }
 }
 
+/// Blue dot on the update mark, shared by the row
+/// and card layouts: unread episodes ahead, or
+/// episodes up to the known total not saved yet.
+struct NovelUpdateDot: View {
+    let difference: Int
+
+    var body: some View {
+        if difference >= 1 {
+            Circle()
+                .fill(Color.blue)
+                .frame(width: 8, height: 8)
+                .overlay(Circle().stroke(Color(.systemBackground), lineWidth: 1))
+                .offset(x: 3, y: -3)
+                .allowsHitTesting(false)
+                .accessibilityLabel(
+                    "未読または未保存が\(difference)話あります")
+        }
+    }
+}
+
 struct LinkRow: View {
     @Environment(\.themePalette) private var palette
     let item: LinkItem
@@ -16410,15 +16430,7 @@ struct LinkRow: View {
             .buttonStyle(.borderless)
             .fixedSize()
             .overlay(alignment: .topTrailing) {
-                if novelDifference >= 1 {
-                    Circle()
-                        .fill(Color.blue)
-                        .frame(width: 8, height: 8)
-                        .overlay(Circle().stroke(Color(.systemBackground), lineWidth: 1))
-                        .offset(x: 3, y: -3)
-                        .allowsHitTesting(false)
-                        .accessibilityLabel("進んだ先まであと\(novelDifference)話")
-                }
+                NovelUpdateDot(difference: novelDifference)
             }
             .accessibilityLabel("最新確認")
             Image(systemName: "chevron.right")
@@ -16508,15 +16520,7 @@ struct LinkCard: View {
                 }
                 .buttonStyle(.borderless)
                 .overlay(alignment: .topTrailing) {
-                    if novelDifference >= 1 {
-                        Circle()
-                            .fill(Color.blue)
-                            .frame(width: 8, height: 8)
-                            .overlay(Circle().stroke(Color(.systemBackground), lineWidth: 1))
-                            .offset(x: 3, y: -3)
-                            .allowsHitTesting(false)
-                            .accessibilityLabel("進んだ先まであと\(novelDifference)話")
-                    }
+                    NovelUpdateDot(difference: novelDifference)
                 }
                 .accessibilityLabel("最新確認")
                 if item.isDoneToday {
@@ -16858,7 +16862,7 @@ struct LinkEditView: View {
                         SiteIndividualSettings
                             .skipRefetchIfSavedTitle,
                         isOn: $draft.skipRefetchIfSaved)
-                    SettingsExplanationView("オンでは、保存してあるページは更新確認で取り直しません。ただし最後のページだけは、次へを見つけるために確認します。まだ保存していないページの取得と、手動の再取得はします。オフでは、保存してあるかどうかに関係なく取得して変更がないか確認します。")
+                    SettingsExplanationView("オンでは、保存してあるページは開くときも更新確認でも取り直しません。ただし更新確認では、最後のページだけは次へを見つけるために確認します。まだ保存していないページの取得と、手動の再取得はします。オフでは、保存してあるかどうかに関係なく取得して変更がないか確認します。")
                     Picker("保存ページの消し方", selection: $draft.savedPageDeleteMode) {
                         Text("全部消せる").tag("all")
                         Text("既読は消せる").tag("read")
@@ -19125,6 +19129,18 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
     /// (archive load, then possibly the HTML fallback) while offline
     /// archive mode blocks every other http/https navigation.
     private var allowNextLocalArchiveNavigation = false
+    /// Returning from body text to a saved page in
+    /// an online session loads the archive under
+    /// offline-archive protection, then restores
+    /// the online session once it is shown, so the
+    /// next explicit move can still fetch under
+    /// the site's fetch condition. A session that
+    /// was already offline stays offline.
+    private var restoreOnlineAfterArchiveDisplay = false
+    /// Guards the asynchronous storage capture
+    /// before a display load: a newer display
+    /// choice supersedes a load still capturing.
+    private var displayLoadGeneration = 0
     /// Set when a check reloads an already-open novel page: that
     /// reload is not a page the user opened, so it is not saved.
     private var suppressNextArchiveSave = false
@@ -19217,19 +19233,51 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
             // Checking page: loadFromNetwork() performs the single load.
             isLoading = false
         } else if let loadURL = initialURL ?? url {
-            // Offline display uses the archive saved in the app's own
-            // storage; WebKit's automatic cache alone was not reliable.
-            // Nothing is fetched from the network in these cases.
+            // Opening follows the same saved-page rule
+            // as the update check: while the site
+            // setting ページが保存してある場合は再取得しない
+            // is on, a saved page (or its extracted
+            // text) is shown from the app's own
+            // storage and nothing is fetched, whatever
+            // the fetch condition — manual included.
+            // The fetch condition still decides what
+            // happens around that display: a condition
+            // that may fetch (常時, Wi-Fi時のみ on
+            // Wi-Fi) gets its online session back once
+            // the saved page is shown, so a later
+            // explicit move to an unsaved page fetches
+            // as before; a condition that may not
+            // (キャッシュ利用, Wi-Fi時のみ on mobile,
+            // 手動) stays in offline saved-page
+            // display. With the setting off, opening
+            // is as before: saved display only under
+            // a condition that may not fetch, and the
+            // latest check otherwise. WebKit's
+            // automatic cache alone was not reliable,
+            // so the saved display always uses the
+            // app's archive.
             let offline = timing == .cache || (timing == .wifiOnly && !isWiFi)
-            var savedPage = (offline && allowArchive)
+            let mayFetchOnOpen = timing == .always
+                || (timing == .wifiOnly && isWiFi)
+            let showsSavedOnOpen = allowArchive
+                && (offline || item.skipsRefetchIfSaved)
+            var savedPage = showsSavedOnOpen
                 ? groupSavedPage(expectedURL: loadURL) : nil
-            var savedNovelText = (offline && allowArchive
+            var savedNovelText = (showsSavedOnOpen
                 && savedPage == nil)
                 ? groupSavedNovelText(expectedURL: loadURL)
                 : nil
             var effectiveLoadURL = loadURL
             var unsavedResumeURL: URL?
-            if offline, allowArchive, savedPage == nil,
+            // The resume page is not saved and opening
+            // may not fetch it: under a condition that
+            // may not fetch, or manual with the
+            // saved-page setting on. (常時 / Wi-Fi
+            // opening fetches the unsaved resume page
+            // itself, setting on or off: the rule only
+            // spares pages already saved.)
+            if !mayFetchOnOpen, showsSavedOnOpen,
+               savedPage == nil,
                savedNovelText == nil,
                let registeredURL = url,
                PageArchiveStore.normalizedPageKey(loadURL)
@@ -19258,7 +19306,7 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
             if savedPage != nil || savedNovelText != nil {
                 archiveState = "読み込み開始"
             }
-            else if offline && allowArchive { archiveState = "なし" }
+            else if showsSavedOnOpen { archiveState = "なし" }
             else if offline { archiveState = "対象外" }
             else { archiveState = "通常読み込み" }
             PageDiagnostic.record("新規ページ host=" + (loadURL.host ?? "-") + " Wi-Fi判定=" + String(isWiFi) + " 実効タイミング=" + timing.label + " 保存ページ=" + archiveState)
@@ -19270,6 +19318,14 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
                 pageOrigin = .archive
                 loadedFromArchive = true
                 offlineArchiveMode = true
+                // Shown without fetching under a
+                // condition that may fetch: the
+                // online session returns once the
+                // saved page is shown (see
+                // didFinish), as with a display
+                // switch back from body text.
+                restoreOnlineAfterArchiveDisplay =
+                    mayFetchOnOpen
                 archiveFallback = saved
                 archivePageURL = saved.pageURL
                 allowNextLocalArchiveNavigation = true
@@ -19282,6 +19338,8 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
                 pageOrigin = .archive
                 loadedFromArchive = true
                 offlineArchiveMode = true
+                restoreOnlineAfterArchiveDisplay =
+                    mayFetchOnOpen
                 archivePageURL = novelText.pageURL
                 allowNextLocalArchiveNavigation = true
                 pendingNetworkCheck = false
@@ -19470,6 +19528,8 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
         _ record: NovelExtractedPage, pageURL: URL,
         showImages: Bool
     ) {
+        displayLoadGeneration += 1
+        restoreOnlineAfterArchiveDisplay = false
         showingNovelText = true
         loadedFromArchive = true
         archivePageURL = pageURL
@@ -19483,24 +19543,24 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
     }
 
     /// Back from body text to the page itself.
-    /// Offline that is the saved page; a text-only
-    /// page has no page data to go back to and
-    /// returns false. Online the page loads again.
+    /// Switching the display is not a reload: a
+    /// held saved page is shown from storage and
+    /// nothing is fetched, online or offline.
+    /// Without page data (discarded after
+    /// extraction, or never saved) there is
+    /// nothing to switch back to, so this returns
+    /// false and the caller says why; fetching
+    /// the page again is the explicit reload,
+    /// under its fetch condition and Wi-Fi
+    /// confirmation.
     @discardableResult
     func showPageDisplay(pageURL: URL) -> Bool {
-        if offlineArchiveMode {
-            guard groupSavedPage(expectedURL: pageURL)
-                != nil else { return false }
-            showingNovelText = false
-            return loadSavedPage(url: pageURL)
-        }
-        showingNovelText = false
-        loadedFromArchive = false
-        pageOrigin = .manual
-        var request = URLRequest(url: pageURL)
-        request.cachePolicy = .useProtocolCachePolicy
-        loadManualGated(request)
-        return true
+        guard let saved = groupSavedPage(
+            expectedURL: pageURL) else { return false }
+        return showSavedArchive(
+            saved,
+            restoreOnlineAfterDisplay:
+                !offlineArchiveMode)
     }
 
     /// Queues an unsaved page the user tried to open
@@ -19665,6 +19725,43 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
             decisionHandler(.allow)
             return
         }
+        // A tapped link to a held saved page is
+        // shown from storage, online too: the link
+        // and the saved page are already connected,
+        // so following it is not a re-fetch. An
+        // unsaved target keeps the existing flow
+        // below (fetch condition, domain slot,
+        // saved-pending on failure). Same-page
+        // anchor links stay in the page.
+        if allowArchive,
+           navigationAction.navigationType
+            == .linkActivated,
+           let currentURL = webView.url,
+           PageArchiveStore.normalizedPageKey(currentURL)
+               != PageArchiveStore.normalizedPageKey(
+                   targetURL),
+           let ownerID = savedPageOwnerID(
+               for: targetURL) {
+            decisionHandler(.cancel)
+            let leaveFirst = pageOrigin == .manual
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                if leaveFirst {
+                    await self.leaveCurrentPage()
+                }
+                guard self.webView.url == currentURL
+                else { return }
+                self.lastNavigationType = .linkActivated
+                if !self.loadSavedPage(
+                    url: targetURL, ownerID: ownerID,
+                    restoreOnlineAfterDisplay:
+                        !self.offlineArchiveMode) {
+                    self.registerSavedPagePending(
+                        url: targetURL, force: true)
+                }
+            }
+            return
+        }
         lastNavigationType = navigationAction.navigationType
         let request = navigationAction.request
         let proceed = { [weak self] in
@@ -19755,9 +19852,18 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
             // Shown successfully; the archive bytes are no longer
             // needed. offlineArchiveMode stays on until an explicit
             // network load, so the page cannot be lost to a later
-            // navigation failure.
+            // navigation failure. The exception is a display
+            // switch back from body text in an online session:
+            // the archive was shown without fetching, and the
+            // session is online again from here, so the next
+            // explicit move follows the fetch condition as
+            // it did before the switch.
             archiveFallback = nil
             allowNextLocalArchiveNavigation = false
+            if restoreOnlineAfterArchiveDisplay {
+                restoreOnlineAfterArchiveDisplay = false
+                offlineArchiveMode = false
+            }
         }
         let shouldCheck = pendingNetworkCheck
         pendingNetworkCheck = false
@@ -19882,10 +19988,63 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
         return true
     }
 
-    /// Shows the saved archive for a specific page of this site,
-    /// staying in offline archive mode.
+    /// Shows the saved copy of a page when one is
+    /// held, fetching nothing. Moving to a saved
+    /// episode (previous / next, jump, contents,
+    /// auto advance) is reading what is held, not
+    /// a re-fetch: the online session is given
+    /// back once the saved page is shown, so a
+    /// later explicit move to an unsaved page
+    /// still follows the fetch condition as
+    /// before. False when nothing is held, and
+    /// the caller decides whether to fetch.
     @discardableResult
-    func loadSavedPage(url: URL, ownerID: UUID? = nil) -> Bool {
+    func showSavedPageIfHeld(url: URL) -> Bool {
+        guard savedPageOwnerID(for: url) != nil
+        else { return false }
+        return loadSavedPage(
+            url: url,
+            restoreOnlineAfterDisplay:
+                !offlineArchiveMode)
+    }
+
+    /// Fetches an unsaved page the user approved
+    /// moving to (Wi-Fi-only confirmation on
+    /// mobile data, or that confirmation turned
+    /// off in the novel settings). Leaves offline
+    /// saved-page display and takes a novel
+    /// domain slot like every manual load.
+    func loadUnsavedPage(url: URL) {
+        endNetworkActivity()
+        displayLoadGeneration += 1
+        restoreOnlineAfterArchiveDisplay = false
+        showingNovelText = false
+        loadedFromArchive = false
+        offlineArchiveMode = false
+        archiveFallback = nil
+        archivePageURL = nil
+        allowNextLocalArchiveNavigation = false
+        pageOrigin = .manual
+        lastNavigationType = .linkActivated
+        lastNetworkURL = url
+        savedPageFallbackAttempted = false
+        needsAccessPrompt = false
+        loadFailed = false
+        isLoading = true
+        installStorageBridge(for: url)
+        var request = URLRequest(url: url)
+        request.cachePolicy = .useProtocolCachePolicy
+        loadManualGated(request)
+    }
+
+    /// Shows the saved archive for a specific page of this site,
+    /// staying in offline archive mode unless the
+    /// caller asks for its online session back.
+    @discardableResult
+    func loadSavedPage(
+        url: URL, ownerID: UUID? = nil,
+        restoreOnlineAfterDisplay: Bool = false
+    ) -> Bool {
         endNetworkActivity()
         guard let saved = PageArchiveStore.load(
             itemID: ownerID ?? itemID, registeredURL: self.url,
@@ -19896,6 +20055,10 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
                 itemID: ownerID ?? itemID,
                 registeredURL: self.url, pageURL: url)
             else { return false }
+            displayLoadGeneration += 1
+            let generation = displayLoadGeneration
+            restoreOnlineAfterArchiveDisplay =
+                restoreOnlineAfterDisplay
             pageOrigin = .archive
             loadedFromArchive = true
             offlineArchiveMode = true
@@ -19914,7 +20077,9 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
                         .openingTextShowsImages(for: $0)
                 } ?? true
             captureCurrentStorage { [weak self] in
-                guard let self else { return }
+                guard let self,
+                      self.displayLoadGeneration
+                        == generation else { return }
                 self.installStorageBridge(for: url)
                 self.webView.loadHTMLString(
                     record.displayHTML(
@@ -19923,6 +20088,30 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
             }
             return true
         }
+        return showSavedArchive(
+            saved,
+            restoreOnlineAfterDisplay:
+                restoreOnlineAfterDisplay)
+    }
+
+    /// Shows a held saved archive under
+    /// offline-archive protection, so showing it
+    /// fetches nothing. The one caller that
+    /// returns an online session to the page
+    /// display asks for the online session back
+    /// once the archive is shown; every other
+    /// saved-page display stays offline until an
+    /// explicit network load.
+    @discardableResult
+    private func showSavedArchive(
+        _ saved: (data: Data, pageURL: URL),
+        restoreOnlineAfterDisplay: Bool = false
+    ) -> Bool {
+        endNetworkActivity()
+        displayLoadGeneration += 1
+        let generation = displayLoadGeneration
+        restoreOnlineAfterArchiveDisplay =
+            restoreOnlineAfterDisplay
         showingNovelText = false
         pageOrigin = .archive
         loadedFromArchive = true
@@ -19937,7 +20126,9 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
         isLoading = true
         PageDiagnostic.record("保存ページ移動 host=" + (saved.pageURL.host ?? "-"))
         captureCurrentStorage { [weak self] in
-            guard let self else { return }
+            guard let self,
+                  self.displayLoadGeneration
+                    == generation else { return }
             self.installStorageBridge(for: saved.pageURL)
             self.webView.load(saved.data, mimeType: "application/x-webarchive", characterEncodingName: "utf-8", baseURL: saved.pageURL)
         }
@@ -19955,6 +20146,10 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
         else {
             return false
         }
+        // Shown because fetching failed: this
+        // display stays offline, whatever display
+        // switch came before it.
+        restoreOnlineAfterArchiveDisplay = false
         guard let saved = groupSavedPage(
             expectedURL: targetURL) else {
             // Text-only saved page: the extracted
@@ -20040,6 +20235,9 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
         loadFailed = false
         loadedFromArchive = false
         offlineArchiveMode = false
+        restoreOnlineAfterArchiveDisplay = false
+        displayLoadGeneration += 1
+        let generation = displayLoadGeneration
         showingNovelText = false
         archiveFallback = nil
         archivePageURL = nil
@@ -20048,7 +20246,9 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
         mainFrameStatusCode = nil
         pendingNetworkCheck = true
         captureCurrentStorage { [weak self] in
-            guard let self else { return }
+            guard let self,
+                  self.displayLoadGeneration
+                    == generation else { return }
             self.installStorageBridge(for: targetURL)
             var request = URLRequest(url: targetURL)
             request.cachePolicy = .reloadRevalidatingCacheData
@@ -20109,6 +20309,7 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
         if loadedFromArchive {
             loadedFromArchive = false
             offlineArchiveMode = false
+            restoreOnlineAfterArchiveDisplay = false
             archiveFallback = nil
             archivePageURL = nil
             allowNextLocalArchiveNavigation = false
@@ -20147,6 +20348,7 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
         if loadedFromArchive {
             loadedFromArchive = false
             offlineArchiveMode = false
+            restoreOnlineAfterArchiveDisplay = false
             archiveFallback = nil
             archivePageURL = nil
             allowNextLocalArchiveNavigation = false
@@ -20186,17 +20388,42 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
             return nil
         }
         if navigationAction.targetFrame == nil,
-           let url = navigationAction.request.url {
-            // Leaving the current page for this link:
-            // collect records and re-save it first.
+           let url = navigationAction.request.url,
+           url.scheme == "http" || url.scheme == "https" {
+            // A new-window link is a link like any
+            // other: a held saved target opens from
+            // storage without fetching, and an
+            // unsaved target goes through the same
+            // manual load (novel domain slot
+            // included) as a tapped link, instead
+            // of loading directly.
             let currentURL = webView.url
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 await self.leaveCurrentPage()
                 guard self.webView.url == currentURL else { return }
-                self.pageOrigin = .manual
                 self.lastNavigationType = .linkActivated
-                self.webView.load(URLRequest(url: url))
+                if let ownerID = self.savedPageOwnerID(
+                    for: url),
+                   self.loadSavedPage(
+                    url: url, ownerID: ownerID,
+                    restoreOnlineAfterDisplay:
+                        !self.offlineArchiveMode) {
+                    return
+                }
+                self.showingNovelText = false
+                self.loadedFromArchive = false
+                self.offlineArchiveMode = false
+                self.restoreOnlineAfterArchiveDisplay =
+                    false
+                self.pageOrigin = .manual
+                self.lastNetworkURL = url
+                self.savedPageFallbackAttempted = false
+                self.installStorageBridge(for: url)
+                var request = URLRequest(url: url)
+                request.cachePolicy =
+                    .useProtocolCachePolicy
+                self.loadManualGated(request)
             }
         }
         return nil
@@ -20353,6 +20580,16 @@ struct BrowserView: View {
     }
 
     private func startNovelControllerIfNeeded() {
+        // One Wi-Fi-only judgement for the reload
+        // button and unsaved-episode moves.
+        let session = session
+        let effectiveTiming = effectiveTiming
+        novelController.needsNetworkConfirmation = {
+            item in
+            session.refreshWiFiJudgement()
+            return effectiveTiming(item) == .wifiOnly
+                && !session.isWiFi
+        }
         if novelStore.isNovel(currentItem) {
             let page = session.page(for: currentItem, timing: effectiveTiming(currentItem), globalPageZoom: globalPageZoom, onChecked: onChecked)
             novelController.start(item: currentItem, page: page)
@@ -20368,10 +20605,7 @@ struct BrowserView: View {
             VStack(spacing: 0) {
                 if isNovel && novelStore.settings.barPosition == "top" {
                     NovelBarView(
-                        controller: novelController,
-                        needsNetworkConfirmation: {
-                            needsNetworkConfirmation()
-                        })
+                        controller: novelController)
                 }
                 ZStack(alignment: .top) {
                     if currentItem.url != nil {
@@ -20388,10 +20622,7 @@ struct BrowserView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 if isNovel && novelStore.settings.barPosition != "top" {
                     NovelBarView(
-                        controller: novelController,
-                        needsNetworkConfirmation: {
-                            needsNetworkConfirmation()
-                        })
+                        controller: novelController)
                 }
             }
             .onAppear {
@@ -20586,7 +20817,7 @@ private struct BrowserSiteTitleView: View {
                                vertical: true)
             }
             .frame(maxHeight: 180)
-            if isNovel, let pageURL = controller.currentURL {
+            if isNovel, let pageURL = controller.currentPageURL {
                 Button("このページを基準ページとする") {
                     showingBasePageConfirm = true
                 }
@@ -20639,7 +20870,7 @@ private struct BrowserSiteTitleView: View {
         .alert("基準ページの変更", isPresented: $showingBasePageConfirm) {
             Button("キャンセル", role: .cancel) {}
             Button("変更する") {
-                guard let pageURL = controller.currentURL else { return }
+                guard let pageURL = controller.currentPageURL else { return }
                 var updated = item
                 updated.urlString = pageURL.absoluteString
                 if let episode = controller.currentEpisode {
@@ -20680,78 +20911,86 @@ private struct BrowserSiteMenuView: View {
     @State private var showingNovelTextSample = false
     @State private var showingHTMLDeleteConfirm = false
 
+    private var zoomMenu: some View {
+        Menu {
+            Picker("サイトの文字サイズ", selection: Binding<Double>(
+                get: { item.pageZoom ?? 0 },
+                set: { zoom in
+                    let value = zoom == 0 ? globalPageZoom : zoom
+                    if page.webView.pageZoom != value {
+                        page.webView.pageZoom = value
+                    }
+                    onZoomChanged(item.id, zoom == 0 ? nil : zoom)
+                }
+            )) {
+                Text("全体設定に従う").tag(0.0)
+                ForEach(SiteIndividualSettings.zoomOptions, id: \.value) { option in
+                    Text(option.label).tag(option.value)
+                }
+            }
+            .tint(.primary)
+        } label: {
+            Label("サイトの文字サイズ", systemImage: "textformat.size")
+        }
+    }
+
+    private var openingDisplayMenu: some View {
+        Menu {
+            Picker(
+                "開くときの表示",
+                selection: Binding<String>(
+                    get: {
+                        item.novelOpeningDisplayChoice
+                    },
+                    set: { choice in
+                        var updated = item
+                        updated.novelOpeningDisplay =
+                            choice == "domain"
+                            ? nil : choice
+                        // The opening choice
+                        // now carries image
+                        // visibility, so the
+                        // older image choice
+                        // stops applying.
+                        updated.novelShowImages =
+                            nil
+                        onUpdateItem(updated)
+                    })
+            ) {
+                Text("ドメインの設定に従う")
+                    .tag("domain")
+                ForEach(
+                    NovelOpeningDisplay.allCases
+                ) { display in
+                    Text(display.label)
+                        .tag(display.rawValue)
+                }
+            }
+            .tint(.primary)
+        } label: {
+            Label(
+                "開くときの表示",
+                systemImage: "doc.richtext")
+        }
+    }
+
     var body: some View {
         if let url = item.url {
             Menu {
-                Menu {
-                    Picker("サイトの文字サイズ", selection: Binding(
-                        get: { item.pageZoom ?? 0 },
-                        set: { zoom in
-                            let value = zoom == 0 ? globalPageZoom : zoom
-                            if page.webView.pageZoom != value {
-                                page.webView.pageZoom = value
-                            }
-                            onZoomChanged(item.id, zoom == 0 ? nil : zoom)
-                        }
-                    )) {
-                        Text("全体設定に従う").tag(0.0)
-                        ForEach(SiteIndividualSettings.zoomOptions, id: \.value) { option in
-                            Text(option.label).tag(option.value)
-                        }
-                    }
-                    .tint(.primary)
-                } label: {
-                    Label("サイトの文字サイズ", systemImage: "textformat.size")
-                }
+                zoomMenu
                 if isNovel {
                     Divider()
                     Button {
                         controller.toggleTextDisplay()
                     } label: {
                         Label(
-                            controller.isTextDisplay
+                            page.showingNovelText
                                 ? "ページ表示にする"
                                 : "テキスト表示にする",
-                            systemImage: controller.isTextDisplay
+                            systemImage: page.showingNovelText
                                 ? "doc.richtext" : "text.alignleft")
                     }
-                    Menu {
-                        Picker(
-                            "開くときの表示",
-                            selection: Binding(
-                                get: {
-                                    item.novelOpeningDisplayChoice
-                                },
-                                set: { choice in
-                                    var updated = item
-                                    updated.novelOpeningDisplay =
-                                        choice == "domain"
-                                        ? nil : choice
-                                    // The opening choice
-                                    // now carries image
-                                    // visibility, so the
-                                    // older image choice
-                                    // stops applying.
-                                    updated.novelShowImages =
-                                        nil
-                                    onUpdateItem(updated)
-                                })
-                        ) {
-                            Text("ドメインの設定に従う")
-                                .tag("domain")
-                            ForEach(
-                                NovelOpeningDisplay.allCases
-                            ) { display in
-                                Text(display.label)
-                                    .tag(display.rawValue)
-                            }
-                        }
-                        .tint(.primary)
-                    } label: {
-                        Label(
-                            "開くときの表示",
-                            systemImage: "doc.richtext")
-                    }
+                    openingDisplayMenu
                 }
                 Button {
                     onEdit()
@@ -20782,7 +21021,7 @@ private struct BrowserSiteMenuView: View {
                             "本文テキストのサンプル",
                             systemImage: "text.magnifyingglass")
                     }
-                    if let pageURL = controller.currentURL {
+                    if let pageURL = controller.currentPageURL {
                         let state = PageArchiveStore
                             .savedPageState(
                                 itemID: item.id,
@@ -20880,7 +21119,7 @@ private struct BrowserSiteMenuView: View {
                 Image(systemName: "ellipsis.circle")
             }
             .sheet(isPresented: $showingNovelTextSample) {
-                if let pageURL = controller.currentURL {
+                if let pageURL = controller.currentPageURL {
                     NovelTextSampleView(
                         item: item, pageURL: pageURL)
                 }
@@ -20892,7 +21131,7 @@ private struct BrowserSiteMenuView: View {
                 Button("キャンセル", role: .cancel) {}
                 Button("削除する", role: .destructive) {
                     guard let pageURL =
-                        controller.currentURL
+                        controller.currentPageURL
                     else { return }
                     let result = PageArchiveStore
                         .removeSavedDataOnly(

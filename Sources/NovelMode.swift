@@ -711,6 +711,11 @@ struct NovelSettings: Codable, Equatable {
     var autoSeconds: Int = 30
     var fontScale: Double = 0 // 0 = 変更しない
     var background: String = "default" // default / white / cream / mint / dark
+    /// Wi-Fi時のみ設定でモバイル通信のとき、未保存の
+    /// 話へ移る前に確認する。初期値は確認する。
+    /// キャッシュ利用・手動は自動では取りに行かない
+    /// 既存仕様のままで、この設定の対象ではない。
+    var confirmUnsavedEpisodeOnMobile: Bool = true
 
     /// Brand-new / settings-reset value: the initial
     /// domains carry the initial previous/next wordings.
@@ -753,7 +758,7 @@ struct NovelSettings: Codable, Equatable {
     }
 
     enum CodingKeys: String, CodingKey {
-        case enabled, domains, domainSettings, barPosition, autoMode, autoSeconds, fontScale, background
+        case enabled, domains, domainSettings, barPosition, autoMode, autoSeconds, fontScale, background, confirmUnsavedEpisodeOnMobile
     }
 
     init(from decoder: Decoder) throws {
@@ -806,6 +811,13 @@ struct NovelSettings: Codable, Equatable {
                 "小説モードの背景色")
             background = "default"
         }
+        // Older data without the field reads as the
+        // initial value (confirm), with no conversion.
+        confirmUnsavedEpisodeOnMobile = container.tolerant(
+            Bool.self,
+            forKey: .confirmUnsavedEpisodeOnMobile,
+            default: true,
+            label: "未保存の話へ移る前の確認")
     }
 
     /// Normalises domain names and domain-settings keys the
@@ -2368,8 +2380,12 @@ final class NovelStore: ObservableObject {
     /// last are skipped without any check. Off, a
     /// saved page is fetched and checked for changes
     /// whether it is saved or not, as before.
-    /// Manual fetching (opening a page, HTML再取得)
-    /// never asks this.
+    /// Opening a site follows the same setting
+    /// without the last-page exception: a saved
+    /// page is shown without fetching while the
+    /// setting is on (WebPage's initial load), and
+    /// only an explicit re-fetch (再読み込み,
+    /// HTML再取得) fetches it again.
     func isSkippedSavedPage(
         for item: LinkItem, pageURL: URL
     ) -> Bool {
@@ -2397,8 +2413,10 @@ final class NovelStore: ObservableObject {
     /// included) is checked setting on or off, and
     /// only a novel page saved before the last saved
     /// page is skipped, and only while the setting
-    /// is on. Manual opening and manual re-fetch
-    /// never ask this.
+    /// is on. Opening never asks this: it shows a
+    /// saved page without fetching while the
+    /// setting is on, last page and non-novel
+    /// sites included.
     func skipsAutomaticSavedCheck(
         for item: LinkItem, targetURL: URL?
     ) -> Bool {
@@ -2665,13 +2683,22 @@ final class NovelStore: ObservableObject {
             failureReason: nil)
     }
 
-    /// Difference shown in the list: total - current, only when >= 1.
+    /// Difference shown by the dot on the list's
+    /// update mark: episodes ahead of the reading
+    /// position, or episodes up to the known total
+    /// that are not saved yet, whichever is larger.
+    /// Deleting every saved page keeps the position
+    /// and total (e.g. "1/1(0)"), so without the
+    /// unsaved side a caught-up novel showed no dot
+    /// even though nothing was fetched.
     func unreadDifference(_ item: LinkItem) -> Int {
         guard isNovel(item) else { return 0 }
         let numbers = episodeNumbers(for: item)
-        guard let current = numbers.current,
-              let total = numbers.total else { return 0 }
-        let difference = total - current
+        guard let total = numbers.total else { return 0 }
+        let unread = numbers.current.map { total - $0 } ?? 0
+        let unsaved = numbers.furthestSavedConnected
+            .map { total - $0 } ?? 0
+        let difference = max(unread, unsaved)
         return difference >= 1 ? difference : 0
     }
 
@@ -3912,7 +3939,26 @@ final class NovelBrowserController: ObservableObject {
     /// moves; each new page shows its extracted text
     /// when it has one, and the page itself when not.
     @Published private(set) var isTextDisplay = false
+    /// An unsaved-episode move waiting for the
+    /// Wi-Fi-only confirmation (mobile data). The
+    /// bar presents the same confirmation as the
+    /// reload button; auto advance waits here
+    /// instead of fetching or counting down.
+    @Published private(set) var
+        isConfirmingUnsavedMove = false
+    private var pendingUnsavedMoveAction:
+        (() -> Void)?
+    /// Whether fetching now needs the Wi-Fi-only
+    /// confirmation, judged by the owner with the
+    /// same effective timing and Wi-Fi judgement
+    /// as the reload button. Set by BrowserView.
+    var needsNetworkConfirmation: (LinkItem) -> Bool = { _ in false }
     private var pendingTextScrollRatio: Double?
+    /// Reading place carried back from body text
+    /// to the saved page by ratio, applied by
+    /// the judgement scan of the shown archive.
+    private var pendingPageScrollRatio:
+        (url: URL, ratio: Double)?
     /// Whether body text in this reading session
     /// shows its kept images, from the opening
     /// display settings when the site was opened.
@@ -3945,6 +3991,95 @@ final class NovelBrowserController: ObservableObject {
                 || contentsIndex < contentsURLs.count - 1
             : links.next != nil
     }
+    /// Whether moving to this page fetches an
+    /// unsaved episode under the Wi-Fi-only
+    /// setting on mobile data, and the novel
+    /// setting asks to confirm first. One
+    /// judgement for previous / next, the
+    /// saved-episodes contents and auto advance.
+    /// Cache-only and manual never fetch here:
+    /// needsNetworkConfirmation is false for
+    /// them, so their existing saved-page /
+    /// saved-pending flow stands.
+    func shouldConfirmUnsavedMove(to url: URL) -> Bool {
+        guard NovelStore.shared.settings
+            .confirmUnsavedEpisodeOnMobile,
+            let item,
+            needsNetworkConfirmation(item)
+        else { return false }
+        return !PageArchiveStore.hasSavedPage(
+            itemID: item.id, registeredURL: item.url,
+            pageURL: url)
+    }
+
+    /// Runs a move to `url`, asking first when it
+    /// fetches an unsaved episode on mobile data
+    /// under the Wi-Fi-only setting. The action
+    /// receives whether an unsaved fetch is
+    /// approved (confirmed, or confirmation is
+    /// off in the novel settings), so navigate
+    /// can fetch instead of queueing the page as
+    /// saved-pending. Returns the action's
+    /// result, or nil while the confirmation is
+    /// waiting; the caller then treats the move
+    /// as accepted and the bar presents the
+    /// confirmation. Cancelling stays on the
+    /// episode being read and stops auto advance,
+    /// so it does not ask again at once.
+    private func requestMove(
+        to url: URL?,
+        action: @escaping (Bool) -> Bool
+    ) -> Bool? {
+        guard let url, let item,
+              !PageArchiveStore.hasSavedPage(
+                itemID: item.id,
+                registeredURL: item.url,
+                pageURL: url),
+              needsNetworkConfirmation(item)
+        else { return action(false) }
+        guard NovelStore.shared.settings
+            .confirmUnsavedEpisodeOnMobile
+        else { return action(true) }
+        guard !isConfirmingUnsavedMove else {
+            return nil
+        }
+        pendingUnsavedMoveAction = { [weak self] in
+            guard let self else { return }
+            _ = action(true)
+            self.wake()
+        }
+        countdown = nil
+        setRemainingSeconds(nil)
+        isConfirmingUnsavedMove = true
+        return nil
+    }
+
+    /// The bar's confirmation for an unsaved move.
+    func confirmUnsavedMove() {
+        guard pendingUnsavedMoveAction != nil else {
+            return
+        }
+        let action = pendingUnsavedMoveAction
+        pendingUnsavedMoveAction = nil
+        isConfirmingUnsavedMove = false
+        action?()
+    }
+
+    func cancelUnsavedMove() {
+        // The alert binding also reports dismissal
+        // after アクセスする; that is not a cancel.
+        guard pendingUnsavedMoveAction != nil else {
+            return
+        }
+        pendingUnsavedMoveAction = nil
+        isConfirmingUnsavedMove = false
+        pendingBaseShift = nil
+        isAutoRunning = false
+        countdown = nil
+        setRemainingSeconds(nil)
+        wake()
+    }
+
     /// Judgement material of the page being shown, for
     /// the "前へ・次へ判定を確認" screen.
     var linkInspection: NovelLinkInspection {
@@ -3952,7 +4087,20 @@ final class NovelBrowserController: ObservableObject {
     }
     /// Page shown, for registering it as the base page
     /// or the contents page from the title popup.
-    var currentPageURL: URL? { currentURL }
+    /// The displayed page's own URL comes first:
+    /// currentURL is only set once the link judgement
+    /// (scan) has run, and actions on the shown page
+    /// must not wait for that judgement. The judged
+    /// URL stands in only while the web view has no
+    /// http/https URL of its own.
+    var currentPageURL: URL? {
+        if let shown = page?.webView.url,
+           ["http", "https"].contains(
+               shown.scheme?.lowercased() ?? "") {
+            return shown
+        }
+        return currentURL
+    }
 
     /// The owner applied a base-page move (or edited the
     /// registration): adopt the fresh registration.
@@ -3977,10 +4125,31 @@ final class NovelBrowserController: ObservableObject {
     /// Extracted body text held for the page being
     /// read, when the save extracted one.
     var currentNovelText: NovelExtractedPage? {
-        guard let item, let currentURL else { return nil }
+        guard let item, let pageURL = currentPageURL
+        else { return nil }
         return PageArchiveStore.loadNovelText(
             itemID: item.id, registeredURL: item.url,
-            pageURL: currentURL)
+            pageURL: pageURL)
+    }
+
+    /// Back from body text to the held saved
+    /// page, keeping the reading place by ratio
+    /// for the scan of the shown archive. False
+    /// when no page data is held; the text stays.
+    private func switchToPageDisplay(
+        page: WebPage, pageURL: URL
+    ) -> Bool {
+        pendingPageScrollRatio = (
+            url: pageURL,
+            ratio: scrollMetrics(page: page).ratio)
+        guard page.showPageDisplay(pageURL: pageURL)
+        else {
+            pendingPageScrollRatio = nil
+            return false
+        }
+        scannedURL = nil
+        scanAttempts = 0
+        return true
     }
 
     /// Page display / body-text display switch for
@@ -3989,17 +4158,41 @@ final class NovelBrowserController: ObservableObject {
     /// page cannot go back to page data it no
     /// longer holds.
     func toggleTextDisplay() {
-        guard let page, let item, let currentURL,
-              !isBrowsingContents else { return }
-        if isTextDisplay {
-            if page.showPageDisplay(pageURL: currentURL) {
+        guard let page, let item else { return }
+        // Act on the page being shown, judged or not:
+        // waiting for the link judgement (scan) made
+        // this menu item silently do nothing while a
+        // page was still loading or its judgement had
+        // not run yet.
+        guard let pageURL = currentPageURL else {
+            page.showTransientMessage(
+                "ページの読み込みが終わっていないため、"
+                    + "表示を切り替えられません")
+            return
+        }
+        if !page.showingNovelText,
+           NovelStore.shared.isContentsURL(
+               pageURL, for: item) {
+            page.showTransientMessage(
+                "目次ページではテキスト表示に"
+                    + "切り替えられません")
+            return
+        }
+        // The shown display decides the direction,
+        // not the session flag: a text-only page can
+        // be on screen while the flag still says page
+        // display (before the first judgement), and
+        // switching "to text" then changed nothing.
+        if page.showingNovelText {
+            if switchToPageDisplay(
+                page: page, pageURL: pageURL) {
                 isTextDisplay = false
-                scannedURL = nil
-                scanAttempts = 0
+                isBrowsingContents = false
                 // Judgement restarts for the page
                 // display; the loop may be waiting.
                 wake()
             } else {
+                isTextDisplay = true
                 page.showTransientMessage(
                     "ページデータは残っていないため、"
                         + "本文テキストを表示しています")
@@ -4014,9 +4207,11 @@ final class NovelBrowserController: ObservableObject {
         }
         pendingTextScrollRatio =
             scrollMetrics(page: page).ratio
+        pendingPageScrollRatio = nil
         isTextDisplay = true
+        isBrowsingContents = false
         page.showNovelText(
-            record, pageURL: currentURL,
+            record, pageURL: pageURL,
             showImages: textShowsImages)
         wake()
     }
@@ -4027,7 +4222,7 @@ final class NovelBrowserController: ObservableObject {
     /// was shown, so the deleted HTML is not left on
     /// screen to be saved again on leaving).
     func showHeldTextAfterMenuAction() {
-        if isTextDisplay {
+        if page?.showingNovelText == true {
             reloadTextDisplay()
         } else {
             toggleTextDisplay()
@@ -4038,13 +4233,13 @@ final class NovelBrowserController: ObservableObject {
     /// image-display setting changed, keeping the
     /// reading place by ratio.
     private func reloadTextDisplay() {
-        guard let page, let item, let currentURL,
+        guard let page, let pageURL = currentPageURL,
               page.showingNovelText,
               let record = currentNovelText else { return }
         pendingTextScrollRatio =
             scrollMetrics(page: page).ratio
         page.showNovelText(
-            record, pageURL: currentURL,
+            record, pageURL: pageURL,
             showImages: textShowsImages)
         wake()
     }
@@ -4085,14 +4280,15 @@ final class NovelBrowserController: ObservableObject {
     /// page moves wake it through the observations
     /// below (URL / loading / scroll / settings).
     private let wakeStream: AsyncStream<Void>
-    private let wakeYield: AsyncStream<Void>.Continuation
+    private nonisolated let wakeYield:
+        AsyncStream<Void>.Continuation
     private var pageObservations: [NSKeyValueObservation] = []
     private var pageCancellables: Set<AnyCancellable> = []
     private var scheduledWakeTask: Task<Void, Never>?
 
     init() {
         var yield: AsyncStream<Void>.Continuation?
-        wakeStream = AsyncStream(
+        wakeStream = AsyncStream<Void>(
             bufferingPolicy: .bufferingNewest(1)
         ) { yield = $0 }
         wakeYield = yield!
@@ -4123,7 +4319,8 @@ final class NovelBrowserController: ObservableObject {
     /// is reached). Auto advance waiting for the
     /// bottom is woken by scrolling instead.
     private var needsPeriodicCheck: Bool {
-        guard isAutoRunning, isDetermined, let page,
+        guard !isConfirmingUnsavedMove,
+              isAutoRunning, isDetermined, let page,
               !page.isLoading, !page.loadFailed
         else { return false }
         let canAdvance = isBrowsingContents
@@ -4277,7 +4474,10 @@ final class NovelBrowserController: ObservableObject {
         textShowsImages = NovelStore.shared
             .openingTextShowsImages(for: item)
         pendingTextScrollRatio = nil
+        pendingPageScrollRatio = nil
         pendingBaseShift = nil
+        pendingUnsavedMoveAction = nil
+        isConfirmingUnsavedMove = false
         returnTarget = nil
         pendingRestoreY = nil
         wasLoading = false
@@ -4325,6 +4525,8 @@ final class NovelBrowserController: ObservableObject {
         pageObservations.forEach { $0.invalidate() }
         pageObservations = []
         pageCancellables.removeAll()
+        pendingUnsavedMoveAction = nil
+        isConfirmingUnsavedMove = false
         isAutoRunning = false
         countdown = nil
         setRemainingSeconds(nil)
@@ -4334,6 +4536,8 @@ final class NovelBrowserController: ObservableObject {
     /// There is no pause state; auto advance is simply on or off.
     func handleInterruption() {
         saveCurrentProgress(force: true)
+        pendingUnsavedMoveAction = nil
+        isConfirmingUnsavedMove = false
         isAutoRunning = false
         countdown = nil
         setRemainingSeconds(nil)
@@ -4354,15 +4558,48 @@ final class NovelBrowserController: ObservableObject {
     }
 
     func goNext() {
+        guard !isConfirmingUnsavedMove else { return }
         if isBrowsingContents {
-            goContentsLink(links.contentsNext, by: 1)
+            let target = links.contentsNext
+                ?? (contentsURLs.indices.contains(
+                    contentsIndex + 1)
+                    ? contentsURLs[contentsIndex + 1]
+                    : nil)
+            _ = requestMove(to: target) {
+                [weak self] approved in
+                guard let self else { return false }
+                return self.goContentsLink(
+                    self.links.contentsNext, by: 1,
+                    allowUnsavedFetch: approved)
+            }
             return
         }
-        if navigate(to: links.next) { returnTarget = nil }
+        _ = requestMove(to: links.next) {
+            [weak self] approved in
+            guard let self else { return false }
+            if self.navigate(
+                to: self.links.next,
+                allowUnsavedFetch: approved) {
+                self.returnTarget = nil
+                return true
+            }
+            return false
+        }
     }
     func goPrevious() {
+        guard !isConfirmingUnsavedMove else { return }
         if isBrowsingContents {
-            goContentsLink(links.contentsPrevious, by: -1)
+            let target = links.contentsPrevious
+                ?? (contentsIndex > 0
+                    ? contentsURLs[contentsIndex - 1]
+                    : nil)
+            _ = requestMove(to: target) {
+                [weak self] approved in
+                guard let self else { return false }
+                return self.goContentsLink(
+                    self.links.contentsPrevious, by: -1,
+                    allowUnsavedFetch: approved)
+            }
             return
         }
         // Leaving the base page backwards shifts the
@@ -4379,9 +4616,20 @@ final class NovelBrowserController: ObservableObject {
                 baseEpisode: NovelStore.shared
                     .baseEpisode(for: item))
         }
-        if navigate(to: links.previous) {
-            returnTarget = nil
-        } else {
+        let result = requestMove(to: links.previous) {
+            [weak self] approved in
+            guard let self else { return false }
+            if self.navigate(
+                to: self.links.previous,
+                allowUnsavedFetch: approved) {
+                self.returnTarget = nil
+                return true
+            }
+            return false
+        }
+        // nil means the confirmation is waiting;
+        // cancelling clears the base shift there.
+        if result == false {
             pendingBaseShift = nil
         }
     }
@@ -4392,35 +4640,50 @@ final class NovelBrowserController: ObservableObject {
     /// contents pages in order only when no such link
     /// was judged. Nothing here updates the reading
     /// position, total or prefetch basis.
+    @discardableResult
     private func goContentsLink(
-        _ url: URL?, by offset: Int
-    ) {
+        _ url: URL?, by offset: Int,
+        allowUnsavedFetch: Bool = false
+    ) -> Bool {
         if let url {
-            if navigate(to: url, force: true) {
+            if navigate(
+                to: url, force: true,
+                allowUnsavedFetch: allowUnsavedFetch) {
                 isBrowsingContents = true
                 if let item,
                    let index = NovelStore.shared
                     .contentsIndex(of: url, for: item) {
                     contentsIndex = index
                 }
+                return true
             }
-            return
+            return false
         }
-        goContentsPage(by: offset)
+        return goContentsPage(
+            by: offset,
+            allowUnsavedFetch: allowUnsavedFetch)
     }
 
     /// Switches the registered contents pages in
     /// registration order.
-    private func goContentsPage(by offset: Int) {
+    @discardableResult
+    private func goContentsPage(
+        by offset: Int,
+        allowUnsavedFetch: Bool = false
+    ) -> Bool {
         let urls = contentsURLs
         let destination = contentsIndex + offset
         guard urls.indices.contains(destination) else {
-            return
+            return false
         }
-        if navigate(to: urls[destination], force: true) {
+        if navigate(
+            to: urls[destination], force: true,
+            allowUnsavedFetch: allowUnsavedFetch) {
             contentsIndex = destination
             isBrowsingContents = true
+            return true
         }
+        return false
     }
 
     /// Contents pages (目次), registered separately and
@@ -4495,20 +4758,37 @@ final class NovelBrowserController: ObservableObject {
            let target = connected.first(where: {
                $0.episode == number
            }) {
-            if navigate(to: target.url, force: true) {
-                returnTarget = nil
-                canReturnFromTop = false
-                return nil
+            let result = requestMove(to: target.url) {
+                [weak self] approved in
+                guard let self else { return false }
+                if self.navigate(
+                    to: target.url, force: true,
+                    allowUnsavedFetch: approved) {
+                    self.returnTarget = nil
+                    self.canReturnFromTop = false
+                    return true
+                }
+                return false
             }
+            // nil: confirmation waiting in the bar.
+            if result != false { return nil }
             return "その話は保存されていないため、保存ページでは移動できません。"
         }
         if number <= episodeURLs.count {
-            if navigate(
-                to: episodeURLs[number - 1], force: true) {
-                returnTarget = nil
-                canReturnFromTop = false
-                return nil
+            let target = episodeURLs[number - 1]
+            let result = requestMove(to: target) {
+                [weak self] approved in
+                guard let self else { return false }
+                if self.navigate(
+                    to: target, force: true,
+                    allowUnsavedFetch: approved) {
+                    self.returnTarget = nil
+                    self.canReturnFromTop = false
+                    return true
+                }
+                return false
             }
+            if result != false { return nil }
             return "その話は保存されていないため、保存ページでは移動できません。"
         }
         if let total = totalEpisodes, number > total {
@@ -4554,7 +4834,18 @@ final class NovelBrowserController: ObservableObject {
             applyOpeningDisplayToCurrentPage()
             return true
         }
-        if navigate(to: url, force: true) {
+        // The bar already confirmed (or the novel
+        // setting turns confirmation off) when
+        // this fetches an unsaved episode on
+        // mobile data under the Wi-Fi-only
+        // setting, so the fetch is approved here.
+        // Cache-only / manual do not reach this:
+        // needsNetworkConfirmation is false and
+        // navigate queues the page as before.
+        if navigate(
+            to: url, force: true,
+            allowUnsavedFetch:
+                needsNetworkConfirmation(item)) {
             returnTarget = nil
             canReturnFromTop = false
             isBrowsingContents = false
@@ -4573,31 +4864,34 @@ final class NovelBrowserController: ObservableObject {
                let record = currentNovelText {
                 pendingTextScrollRatio =
                     scrollMetrics(page: page).ratio
+                pendingPageScrollRatio = nil
                 page.showNovelText(
                     record, pageURL: currentURL,
                     showImages: textShowsImages)
             }
-        } else if page.showingNovelText {
-            if page.showPageDisplay(pageURL: currentURL) {
-                scannedURL = nil
-                scanAttempts = 0
-            } else {
-                // Text-only page: the text is all
-                // that is held, so it stays shown.
-                isTextDisplay = true
-            }
+        } else if page.showingNovelText,
+                  !switchToPageDisplay(
+                    page: page, pageURL: currentURL) {
+            // Text-only page: the text is all
+            // that is held, so it stays shown.
+            isTextDisplay = true
         }
         wake()
     }
 
     @discardableResult
-    private func navigate(to url: URL?, force: Bool = false, restoreY: Double? = nil) -> Bool {
+    private func navigate(
+        to url: URL?, force: Bool = false,
+        restoreY: Double? = nil,
+        allowUnsavedFetch: Bool = false
+    ) -> Bool {
         guard let url, let page, !page.isLoading else { return false }
         // Offline saved-page display can only move to pages that are
         // saved. Starting the navigation anyway would be cancelled
         // by the page, and the rescan of the current page would
         // then scroll it back to the top, losing the reading place.
-        if page.isOfflineArchiveMode, let item,
+        if page.isOfflineArchiveMode, !allowUnsavedFetch,
+           let item,
            !PageArchiveStore.hasSavedPage(itemID: item.id, registeredURL: item.url, pageURL: url) {
             // Not saved and cannot be fetched now: queue
             // it for the next update opportunity and say
@@ -4609,6 +4903,7 @@ final class NovelBrowserController: ObservableObject {
             guard Date().timeIntervalSince(lastAdvanceAt) > 1 else { return false }
         }
         lastAdvanceAt = Date()
+        pendingPageScrollRatio = nil
         saveCurrentProgress(force: true)
         links = NovelLinkSet()
         isDetermined = false
@@ -4634,7 +4929,18 @@ final class NovelBrowserController: ObservableObject {
             self.isLeavingPage = false
             guard self.item?.id == targetItemID,
                   self.page === page else { return }
-            page.webView.load(request)
+            // A saved episode is shown from storage,
+            // online or offline: moving to it is not
+            // a re-fetch. Only an unsaved page is
+            // fetched here, through the page's own
+            // navigation policy and fetch condition.
+            if !page.showSavedPageIfHeld(url: url) {
+                if allowUnsavedFetch {
+                    page.loadUnsavedPage(url: url)
+                } else {
+                    page.webView.load(request)
+                }
+            }
             self.wake()
         }
         wake()
@@ -4895,7 +5201,26 @@ final class NovelBrowserController: ObservableObject {
             setRemainingSeconds(nil)
             return
         }
-        if let restoreY = pendingRestoreY {
+        if let pending = pendingPageScrollRatio,
+           !NovelLinkDetector.isSamePage(
+               pending.url, url)
+               || !links.isEpisodePage {
+            // A move superseded the display switch
+            // that queued this place, or the shown
+            // page is not an episode to place.
+            pendingPageScrollRatio = nil
+        }
+        if let pending = pendingPageScrollRatio,
+           links.isEpisodePage {
+            pendingPageScrollRatio = nil
+            pendingRestoreY = nil
+            reloadRestoreY = nil
+            scrollToTopOnScan = false
+            await restoreScroll(
+                page: page, currentURL: url,
+                y: maxScrollOffset(page: page)
+                    * pending.ratio)
+        } else if let restoreY = pendingRestoreY {
             pendingRestoreY = nil
             reloadRestoreY = nil
             scrollToTopOnScan = false
@@ -5050,9 +5375,14 @@ final class NovelBrowserController: ObservableObject {
         lastSavedY = y
     }
 
+    private func maxScrollOffset(page: WebPage) -> Double {
+        let scrollView = page.webView.scrollView
+        return max(0, scrollView.contentSize.height - scrollView.bounds.height + scrollView.adjustedContentInset.bottom)
+    }
+
     private func scrollMetrics(page: WebPage) -> (y: Double, ratio: Double, atBottom: Bool, overscrolled: Bool) {
         let scrollView = page.webView.scrollView
-        let maxOffset = max(0, scrollView.contentSize.height - scrollView.bounds.height + scrollView.adjustedContentInset.bottom)
+        let maxOffset = maxScrollOffset(page: page)
         let y = Double(scrollView.contentOffset.y)
         let ratio = maxOffset > 0 ? min(1, max(0, y / maxOffset)) : 0
         return (y, ratio, y >= Double(maxOffset) - 8, y > Double(maxOffset) + 50)
@@ -5087,6 +5417,14 @@ final class NovelBrowserController: ObservableObject {
     }
 
     private func updateAutoAdvance(page: WebPage, settings: NovelSettings) {
+        // Waiting for the unsaved-move
+        // confirmation: auto advance stops here
+        // and does not count down or fetch.
+        guard !isConfirmingUnsavedMove else {
+            countdown = nil
+            setRemainingSeconds(nil)
+            return
+        }
         guard isAutoRunning, isDetermined,
               isBrowsingContents
                 ? canGoNext
@@ -5134,11 +5472,6 @@ struct NovelBarView: View {
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @ObservedObject var controller: NovelBrowserController
     @ObservedObject private var store = NovelStore.shared
-    /// Whether fetching an unsaved episode now needs
-    /// the Wi-Fi-only confirmation, judged by the
-    /// owner with the same effective timing and
-    /// Wi-Fi judgement as the reload button.
-    var needsNetworkConfirmation: () -> Bool = { false }
     @State private var showingSeconds = false
     @State private var showingEpisodeJump = false
     @State private var showingSavedContents = false
@@ -5262,6 +5595,27 @@ struct NovelBarView: View {
         .sheet(isPresented: $showingEpisodeJump) { episodeSheet }
         .sheet(isPresented: $showingSavedContents) {
             savedContentsSheet
+        }
+        .alert(
+            "アクセスしますか？",
+            isPresented: Binding(
+                get: {
+                    controller.isConfirmingUnsavedMove
+                },
+                set: {
+                    if !$0 {
+                        controller.cancelUnsavedMove()
+                    }
+                })
+        ) {
+            Button("やめる", role: .cancel) {
+                controller.cancelUnsavedMove()
+            }
+            Button("アクセスする") {
+                controller.confirmUnsavedMove()
+            }
+        } message: {
+            Text("Wi-Fi時のみ確認する設定です。モバイル通信で最新確認しますか？")
         }
     }
 
@@ -5398,7 +5752,8 @@ struct NovelBarView: View {
     /// total, unsaved ones as frames, opened at the
     /// episode being read.
     private var savedContentsSheet: some View {
-        let entries = controller.savedContentsEntries
+        let entries: [NovelStore.SavedContentsEntry] =
+            controller.savedContentsEntries
         return NavigationStack {
             Group {
                 if entries.isEmpty {
@@ -5476,12 +5831,13 @@ struct NovelBarView: View {
     ) -> some View {
         let isCurrent =
             entry.episode == controller.currentEpisode
-        let mark = !entry.isSaved
+        let mark: String = !entry.isSaved
             ? "未保存"
             : entry.hasNovelText ? "抽出済み" : "未抽出"
         return Button {
-            if !entry.isSaved,
-               needsNetworkConfirmation() {
+            if !entry.isSaved, let entryURL = entry.url,
+               controller.shouldConfirmUnsavedMove(
+                to: entryURL) {
                 // Same confirmation as reloading on
                 // mobile data under the Wi-Fi-only
                 // setting; cancelling stays on the
@@ -6385,8 +6741,12 @@ struct NovelSettingsSection: View {
                     Text("暗め").tag("dark")
                 }
                 .tint(.primary)
+                Toggle(
+                    "未保存の話へ移る前に確認する",
+                    isOn: binding(
+                        \.confirmUnsavedEpisodeOnMobile))
             }
-            SettingsExplanationView("登録ドメインのサイトを開くと、前へ・目次・次へのバーと続き位置が使えます。自動送りはバーのボタンを押したときだけ始まり、秒数はバーで変えます。次ページの判定はサイトによって当たらないことがあります。小説モードの文字サイズと背景色を変えると、ページの配置が崩れることがあります。")
+            SettingsExplanationView("登録ドメインのサイトを開くと、前へ・目次・次へのバーと続き位置が使えます。自動送りはバーのボタンを押したときだけ始まり、秒数はバーで変えます。次ページの判定はサイトによって当たらないことがあります。小説モードの文字サイズと背景色を変えると、ページの配置が崩れることがあります。未保存の話へ移る前の確認は、Wi-Fi時のみ確認する設定でモバイル通信のときに、前へ・次へ、目次からの選択、自動送りで未保存の話を取りに行く前に確認します。キャッシュ利用と手動では自動で取りに行かないままです。")
 
             if store.settings.enabled {
                 Text("小説モードにするドメイン")
@@ -7151,17 +7511,18 @@ struct NovelDomainSettingsView: View {
     ) -> some View {
         Text(title)
             .font(.subheadline.weight(.semibold))
-        ForEach(entries) { $entry in
+        ForEach(entries) { entryBinding in
+            let entryID = entryBinding.wrappedValue.id
             let index = entries.wrappedValue.firstIndex {
-                $0.id == entry.id
+                $0.id == entryID
             } ?? 0
             VStack(alignment: .leading, spacing: 4) {
                 HStack(spacing: 6) {
-                    TextField("文言", text: $entry.text)
+                    TextField("文言", text: entryBinding.text)
                         .autocorrectionDisabled()
                     Button(role: .destructive) {
                         entries.wrappedValue.removeAll {
-                            $0.id == entry.id
+                            $0.id == entryID
                         }
                     } label: {
                         Image(systemName: "trash")
@@ -7173,7 +7534,7 @@ struct NovelDomainSettingsView: View {
                 HStack(spacing: 6) {
                     Picker(
                         "一致の種類",
-                        selection: $entry.matchKind
+                        selection: entryBinding.matchKind
                     ) {
                         ForEach(
                             NovelWordingMatchKind.allCases
@@ -7223,227 +7584,290 @@ struct NovelDomainSettingsView: View {
         .buttonStyle(.borderless)
     }
 
+    private var initialDialogTitle: String {
+        confirmingInitialGroup.map {
+            "\($0.title)の初期を登録しますか？"
+        } ?? ""
+    }
+
+    private var clearDialogTitle: String {
+        confirmingClearGroup.map {
+            "\($0.title)をクリアしますか？"
+        } ?? ""
+    }
+
+    private var clearDialogButtonTitle: String {
+        confirmingClearGroup.map {
+            "\($0.title)をクリア"
+        } ?? "クリア"
+    }
+
+    @ViewBuilder
+    private var loginSection: some View {
+        if !registeredSites.isEmpty {
+            Section {
+                ForEach(registeredSites) { site in
+                    Button {
+                        confirmationSite = site
+                    } label: {
+                        HStack(spacing: 8) {
+                            Text(site.title)
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                            Spacer(minLength: 8)
+                            Text("開く")
+                                .foregroundStyle(.secondary)
+                            Image(systemName: "chevron.right")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(
+                        "\(site.title)を開いてログインや確認をする")
+                }
+            } header: {
+                Text("ログイン・確認")
+            } footer: {
+                SettingsExplanationView("登録済みサイトを開いて、ログインや確認画面を進められます。Cookieはアプリのブラウザに保存され、更新確認や先取りでも使われます。ここで開いただけでは保存ページや続き位置は変わらず、閉じても自動更新しません。")
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var displaySection: some View {
+        Section {
+            Picker(
+                "開くときの表示",
+                selection: openingDisplayBinding
+            ) {
+                ForEach(
+                    NovelOpeningDisplay.allCases
+                ) { display in
+                    Text(display.label)
+                        .tag(display.rawValue)
+                }
+            }
+            .tint(.primary)
+        } header: {
+            Text("表示")
+        } footer: {
+            SettingsExplanationView("このドメインの小説を開くときの表示です。サイトごとに開くときの表示が決められている場合は、サイトの設定が優先します。テキスト表示は画像あり／画像なしから選べます。抽出できていないページは、テキスト表示が選ばれていてもページ表示になります。")
+        }
+    }
+
+    @ViewBuilder
+    private var fetchSection: some View {
+        Section("取得") {
+            Picker("同時アクセス最大数", selection: binding(\.maxConcurrent)) {
+                Text("1").tag(1)
+                Text("2").tag(2)
+                Text("3").tag(3)
+            }
+            .tint(.primary)
+            Picker("待ち時間", selection: binding(\.waitSeconds)) {
+                ForEach(1...10, id: \.self) { seconds in
+                    Text("\(seconds)秒").tag(seconds)
+                }
+            }
+            .tint(.primary)
+            Text("前景の更新、裏の全更新、先取りの全部に効きます。1ページ取って次へ行く前に待ちます。")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+    }
+
+    @ViewBuilder
+    private var autoUpdateSection: some View {
+        Section("自動更新") {
+            Picker("自動更新間隔", selection: binding(\.autoUpdateIntervalMinutes)) {
+                Text("更新しない").tag(0)
+                Text("30分").tag(30)
+                Text("60分").tag(60)
+                Text("120分").tag(120)
+                Text("360分").tag(360)
+                Text("720分").tag(720)
+            }
+            .tint(.primary)
+            Text("画面を開いたときの自動更新は、この間隔がたってから行います。「更新しない」でも手動更新はできます。")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+    }
+
+    @ViewBuilder
+    private var prefetchSection: some View {
+        Section("先取り") {
+            Picker("先取り件数", selection: binding(\.prefetchCount)) {
+                Text("0件").tag(0)
+                Text("1件").tag(1)
+                Text("5件").tag(5)
+                Text("10件").tag(10)
+                Text("20件").tag(20)
+            }
+            .tint(.primary)
+            Picker("先取りの基準", selection: binding(\.prefetchBasis)) {
+                Text("現在のページ").tag("current")
+                Text("保存済みのページ").tag("loaded")
+            }
+            .tint(.primary)
+            SettingsExplanationView("更新したときに、次のページを裏で取って保存します。現在のページが基準なら現在から先の分だけを保ち、保存済みのページが基準なら更新のたびに増えていきます。")
+        }
+    }
+
+    @ViewBuilder
+    private var wordingSection: some View {
+        Section {
+            DisclosureGroup(
+                isExpanded: $wordingExpanded
+            ) {
+                wordingList(
+                    title: "次へ文言",
+                    entries: $nextWordings)
+                wordingList(
+                    title: "前へ文言",
+                    entries: $previousWordings)
+                groupActions(.wording)
+            } label: {
+                collapsibleHeading(
+                    "前へ・次へ文言",
+                    count: wordingCount)
+            }
+        } footer: {
+            SettingsExplanationView("本文の前へ・次へ判定に使います。文言は上から順に判定し、最初に一致した文言のリンクを使います。一致の種類は完全一致・前方一致・後方一致・部分一致から選べます。文言はそのままの文字として扱うため、「*」も普通の文字です。登録されていない文言では判定しません（rel=\"prev\"／\"next\"は文言より優先します）。サブドメインにもこの設定が引き継がれます。")
+        }
+    }
+
+    @ViewBuilder
+    private var contentsWordingSection: some View {
+        Section {
+            DisclosureGroup(
+                isExpanded:
+                    $contentsWordingExpanded
+            ) {
+                wordingList(
+                    title: "目次次へ文言",
+                    entries:
+                        $contentsNextWordings)
+                wordingList(
+                    title: "目次前へ文言",
+                    entries:
+                        $contentsPreviousWordings)
+                groupActions(.contentsWording)
+            } label: {
+                collapsibleHeading(
+                    "目次前へ・次へ文言",
+                    count: contentsWordingCount)
+            }
+        } footer: {
+            SettingsExplanationView("目次を表示している間のページ送りに使います。本文の文言とは別に判定し、リンク先はページ内のリンクをそのまま使います。目次用のリンクが見つからないときは、登録した目次ページの順番で切り替えます。")
+        }
+    }
+
+    @ViewBuilder
+    private var bodyTextSection: some View {
+        Section {
+            DisclosureGroup(
+                isExpanded: $bodyExpanded
+            ) {
+                wordingList(
+                    title: "チャプタータイトル目印",
+                    entries: $chapterTitleWordings)
+                wordingList(
+                    title: "本文開始目印",
+                    entries: $bodyStartWordings)
+                wordingList(
+                    title: "本文終了目印",
+                    entries: $bodyEndWordings)
+                Toggle(
+                    "ふりがなを残す",
+                    isOn: bodyToggle(
+                        get: { settings.keepsFurigana },
+                        set: {
+                            $0.bodyKeepFurigana = $1
+                        }))
+                Toggle(
+                    "画像を残す",
+                    isOn: bodyToggle(
+                        get: {
+                            settings.keepsBodyImages
+                        },
+                        set: {
+                            $0.bodyKeepImages = $1
+                        }))
+                Picker(
+                    "本文抽出までの待ち時間",
+                    selection: bodyWaitBinding) {
+                    ForEach(0...10, id: \.self) {
+                        seconds in
+                        Text("\(seconds)秒")
+                            .tag(seconds)
+                    }
+                }
+                .tint(.primary)
+                Toggle(
+                    "抽出できたらページデータを破棄する",
+                    isOn: bodyToggle(
+                        get: {
+                            settings
+                                .discardsPageDataAfterExtraction
+                        },
+                        set: {
+                            $0.bodyDiscardPageData = $1
+                        }))
+                groupActions(.bodyText)
+            } label: {
+                collapsibleHeading(
+                    "本文テキスト",
+                    count: bodyWordingCount)
+            }
+        } footer: {
+            SettingsExplanationView("ページを保存するとき、チャプタータイトル目印の要素をチャプタータイトルとして別に記録し、本文開始目印の要素から本文終了目印の要素の終わりまでを本文テキストとして抽出します。作品名など本文の範囲の外にあるものは入りません。チャプタータイトルがないページは本文だけになります。目印は要素のid・class・文言のどれかで指定でき、上から順に判定します。本文開始と本文終了の両方が登録されているときだけ抽出します。目印に合わないページは抽出せず、保存ページをそのまま表示します。「画像を残す」がオンのときは、本文範囲の画像URLを取得して画像データを抽出結果へ保存します（取得はサイトの取得条件に従います。取得できない画像はURLだけが残ります）。「抽出できたらページデータを破棄する」がオンでも、抽出できなかったページと、画像データが取れていない画像があるページのページデータは残ります。残した画像を表示するかは、開くときの表示（画像あり／画像なし）で決まります。「本文抽出までの待ち時間」は、ページの読み込みが終わってから保存・抽出する前に待つ秒数で、本文が後から読み込まれるサイト用です（初期値は0秒、アルファポリスだけ3秒）。")
+        }
+    }
+
+    @ViewBuilder
+    private var regexSection: some View {
+        Section {
+            DisclosureGroup(
+                isExpanded: $regexExpanded
+            ) {
+                TextEditor(text: $regexText)
+                    .frame(minHeight: 70)
+                    .font(.subheadline.monospaced())
+                    .autocorrectionDisabled()
+                    .textInputAutocapitalization(.never)
+                ForEach(
+                    invalidRegexPatterns, id: \.self
+                ) { pattern in
+                    Text("正規表現「\(pattern)」は使えないため、この1件だけ無効です。他の正規表現はそのまま使われます。")
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                }
+                groupActions(.regex)
+            } label: {
+                collapsibleHeading(
+                    "小説ページ正規表現（1行に1つ）",
+                    count: regexCount)
+            }
+        } footer: {
+            SettingsExplanationView("前へ・次へ文言に一致しても、リンク先（パス＋クエリ、またはドメインを含むURL全体）が登録した正規表現のどれにも当たらない候補は飛ばして次を探します。未登録なら絞り込みません。")
+        }
+    }
+
     var body: some View {
         NavigationStack {
             Form {
-                if !registeredSites.isEmpty {
-                    Section {
-                        ForEach(registeredSites) { site in
-                            Button {
-                                confirmationSite = site
-                            } label: {
-                                HStack(spacing: 8) {
-                                    Text(site.title)
-                                        .lineLimit(1)
-                                        .truncationMode(.tail)
-                                    Spacer(minLength: 8)
-                                    Text("開く")
-                                        .foregroundStyle(.secondary)
-                                    Image(systemName: "chevron.right")
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
-                                }
-                                .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain)
-                            .accessibilityLabel(
-                                "\(site.title)を開いてログインや確認をする")
-                        }
-                    } header: {
-                        Text("ログイン・確認")
-                    } footer: {
-                        SettingsExplanationView("登録済みサイトを開いて、ログインや確認画面を進められます。Cookieはアプリのブラウザに保存され、更新確認や先取りでも使われます。ここで開いただけでは保存ページや続き位置は変わらず、閉じても自動更新しません。")
-                    }
-                }
-                Section {
-                    Picker(
-                        "開くときの表示",
-                        selection: openingDisplayBinding
-                    ) {
-                        ForEach(
-                            NovelOpeningDisplay.allCases
-                        ) { display in
-                            Text(display.label)
-                                .tag(display.rawValue)
-                        }
-                    }
-                    .tint(.primary)
-                } header: {
-                    Text("表示")
-                } footer: {
-                    SettingsExplanationView("このドメインの小説を開くときの表示です。サイトごとに開くときの表示が決められている場合は、サイトの設定が優先します。テキスト表示は画像あり／画像なしから選べます。抽出できていないページは、テキスト表示が選ばれていてもページ表示になります。")
-                }
-                Section("取得") {
-                    Picker("同時アクセス最大数", selection: binding(\.maxConcurrent)) {
-                        Text("1").tag(1)
-                        Text("2").tag(2)
-                        Text("3").tag(3)
-                    }
-                    .tint(.primary)
-                    Picker("待ち時間", selection: binding(\.waitSeconds)) {
-                        ForEach(1...10, id: \.self) { seconds in
-                            Text("\(seconds)秒").tag(seconds)
-                        }
-                    }
-                    .tint(.primary)
-                    Text("前景の更新、裏の全更新、先取りの全部に効きます。1ページ取って次へ行く前に待ちます。")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-                Section("自動更新") {
-                    Picker("自動更新間隔", selection: binding(\.autoUpdateIntervalMinutes)) {
-                        Text("更新しない").tag(0)
-                        Text("30分").tag(30)
-                        Text("60分").tag(60)
-                        Text("120分").tag(120)
-                        Text("360分").tag(360)
-                        Text("720分").tag(720)
-                    }
-                    .tint(.primary)
-                    Text("画面を開いたときの自動更新は、この間隔がたってから行います。「更新しない」でも手動更新はできます。")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-                Section("先取り") {
-                    Picker("先取り件数", selection: binding(\.prefetchCount)) {
-                        Text("0件").tag(0)
-                        Text("1件").tag(1)
-                        Text("5件").tag(5)
-                        Text("10件").tag(10)
-                        Text("20件").tag(20)
-                    }
-                    .tint(.primary)
-                    Picker("先取りの基準", selection: binding(\.prefetchBasis)) {
-                        Text("現在のページ").tag("current")
-                        Text("保存済みのページ").tag("loaded")
-                    }
-                    .tint(.primary)
-                    SettingsExplanationView("更新したときに、次のページを裏で取って保存します。現在のページが基準なら現在から先の分だけを保ち、保存済みのページが基準なら更新のたびに増えていきます。")
-                }
-                Section {
-                    DisclosureGroup(
-                        isExpanded: $wordingExpanded
-                    ) {
-                        wordingList(
-                            title: "次へ文言",
-                            entries: $nextWordings)
-                        wordingList(
-                            title: "前へ文言",
-                            entries: $previousWordings)
-                        groupActions(.wording)
-                    } label: {
-                        collapsibleHeading(
-                            "前へ・次へ文言",
-                            count: wordingCount)
-                    }
-                } footer: {
-                    SettingsExplanationView("本文の前へ・次へ判定に使います。文言は上から順に判定し、最初に一致した文言のリンクを使います。一致の種類は完全一致・前方一致・後方一致・部分一致から選べます。文言はそのままの文字として扱うため、「*」も普通の文字です。登録されていない文言では判定しません（rel=\"prev\"／\"next\"は文言より優先します）。サブドメインにもこの設定が引き継がれます。")
-                }
-                Section {
-                    DisclosureGroup(
-                        isExpanded:
-                            $contentsWordingExpanded
-                    ) {
-                        wordingList(
-                            title: "目次次へ文言",
-                            entries:
-                                $contentsNextWordings)
-                        wordingList(
-                            title: "目次前へ文言",
-                            entries:
-                                $contentsPreviousWordings)
-                        groupActions(.contentsWording)
-                    } label: {
-                        collapsibleHeading(
-                            "目次前へ・次へ文言",
-                            count: contentsWordingCount)
-                    }
-                } footer: {
-                    SettingsExplanationView("目次を表示している間のページ送りに使います。本文の文言とは別に判定し、リンク先はページ内のリンクをそのまま使います。目次用のリンクが見つからないときは、登録した目次ページの順番で切り替えます。")
-                }
-                Section {
-                    DisclosureGroup(
-                        isExpanded: $bodyExpanded
-                    ) {
-                        wordingList(
-                            title: "チャプタータイトル目印",
-                            entries: $chapterTitleWordings)
-                        wordingList(
-                            title: "本文開始目印",
-                            entries: $bodyStartWordings)
-                        wordingList(
-                            title: "本文終了目印",
-                            entries: $bodyEndWordings)
-                        Toggle(
-                            "ふりがなを残す",
-                            isOn: bodyToggle(
-                                get: { settings.keepsFurigana },
-                                set: {
-                                    $0.bodyKeepFurigana = $1
-                                }))
-                        Toggle(
-                            "画像を残す",
-                            isOn: bodyToggle(
-                                get: {
-                                    settings.keepsBodyImages
-                                },
-                                set: {
-                                    $0.bodyKeepImages = $1
-                                }))
-                        Picker(
-                            "本文抽出までの待ち時間",
-                            selection: bodyWaitBinding) {
-                            ForEach(0...10, id: \.self) {
-                                seconds in
-                                Text("\(seconds)秒")
-                                    .tag(seconds)
-                            }
-                        }
-                        .tint(.primary)
-                        Toggle(
-                            "抽出できたらページデータを破棄する",
-                            isOn: bodyToggle(
-                                get: {
-                                    settings
-                                        .discardsPageDataAfterExtraction
-                                },
-                                set: {
-                                    $0.bodyDiscardPageData = $1
-                                }))
-                        groupActions(.bodyText)
-                    } label: {
-                        collapsibleHeading(
-                            "本文テキスト",
-                            count: bodyWordingCount)
-                    }
-                } footer: {
-                    SettingsExplanationView("ページを保存するとき、チャプタータイトル目印の要素をチャプタータイトルとして別に記録し、本文開始目印の要素から本文終了目印の要素の終わりまでを本文テキストとして抽出します。作品名など本文の範囲の外にあるものは入りません。チャプタータイトルがないページは本文だけになります。目印は要素のid・class・文言のどれかで指定でき、上から順に判定します。本文開始と本文終了の両方が登録されているときだけ抽出します。目印に合わないページは抽出せず、保存ページをそのまま表示します。「画像を残す」がオンのときは、本文範囲の画像URLを取得して画像データを抽出結果へ保存します（取得はサイトの取得条件に従います。取得できない画像はURLだけが残ります）。「抽出できたらページデータを破棄する」がオンでも、抽出できなかったページと、画像データが取れていない画像があるページのページデータは残ります。残した画像を表示するかは、開くときの表示（画像あり／画像なし）で決まります。「本文抽出までの待ち時間」は、ページの読み込みが終わってから保存・抽出する前に待つ秒数で、本文が後から読み込まれるサイト用です（初期値は0秒、アルファポリスだけ3秒）。")
-                }
-                Section {
-                    DisclosureGroup(
-                        isExpanded: $regexExpanded
-                    ) {
-                        TextEditor(text: $regexText)
-                            .frame(minHeight: 70)
-                            .font(.subheadline.monospaced())
-                            .autocorrectionDisabled()
-                            .textInputAutocapitalization(.never)
-                        ForEach(
-                            invalidRegexPatterns, id: \.self
-                        ) { pattern in
-                            Text("正規表現「\(pattern)」は使えないため、この1件だけ無効です。他の正規表現はそのまま使われます。")
-                                .font(.caption)
-                                .foregroundStyle(.red)
-                        }
-                        groupActions(.regex)
-                    } label: {
-                        collapsibleHeading(
-                            "小説ページ正規表現（1行に1つ）",
-                            count: regexCount)
-                    }
-                } footer: {
-                    SettingsExplanationView("前へ・次へ文言に一致しても、リンク先（パス＋クエリ、またはドメインを含むURL全体）が登録した正規表現のどれにも当たらない候補は飛ばして次を探します。未登録なら絞り込みません。")
-                }
+                loginSection
+                displaySection
+                fetchSection
+                autoUpdateSection
+                prefetchSection
+                wordingSection
+                contentsWordingSection
+                bodyTextSection
+                regexSection
             }
             .onAppear {
                 guard !wordingLoaded else { return }
@@ -7465,9 +7889,7 @@ struct NovelDomainSettingsView: View {
             }
             .onDisappear { saveWording() }
             .confirmationDialog(
-                confirmingInitialGroup.map {
-                    "\($0.title)の初期を登録しますか？"
-                } ?? "",
+                initialDialogTitle,
                 isPresented: Binding(
                     get: { confirmingInitialGroup != nil },
                     set: {
@@ -7490,9 +7912,7 @@ struct NovelDomainSettingsView: View {
                 } ?? "")
             }
             .confirmationDialog(
-                confirmingClearGroup.map {
-                    "\($0.title)をクリアしますか？"
-                } ?? "",
+                clearDialogTitle,
                 isPresented: Binding(
                     get: { confirmingClearGroup != nil },
                     set: {
@@ -7503,9 +7923,7 @@ struct NovelDomainSettingsView: View {
                 titleVisibility: .visible
             ) {
                 Button(
-                    confirmingClearGroup.map {
-                        "\($0.title)をクリア"
-                    } ?? "クリア",
+                    clearDialogButtonTitle,
                     role: .destructive
                 ) {
                     if let group = confirmingClearGroup {
