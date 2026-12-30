@@ -6379,7 +6379,10 @@ final class TaskStore: ObservableObject {
     /// A completed occurrence edits its recorded
     /// start/end, the duration is recalculated, and
     /// the finished logical day and done-history
-    /// entry follow the corrected end. Skipped and
+    /// entry follow the corrected end. Clearing the
+    /// end lands where reopening lands: running
+    /// from the kept start, unstarted when both are
+    /// cleared. Skipped and
     /// expired occurrences are not touched here:
     /// whether entering a start revives them is not
     /// decided, and the editor does not offer it.
@@ -6391,11 +6394,42 @@ final class TaskStore: ObservableObject {
         var occurrence = occurrences[index]
         switch occurrence.status {
         case .pending:
-            guard let actualStartedAt else { return }
-            occurrence.applyStart(at: actualStartedAt)
+            if let actualStartedAt {
+                occurrence.applyStart(at: actualStartedAt)
+            } else {
+                // The running start was cleared in
+                // the editor: back to unstarted.
+                occurrence.startedAt = nil
+                occurrence.actualStartedAt = nil
+                occurrence.actualSeconds = nil
+            }
             occurrences[index] = occurrence
             save()
         case .completed:
+            if completedAt == nil {
+                // The end was cleared in the editor:
+                // back to running from the kept
+                // start, or unstarted when both were
+                // cleared. The same landing as
+                // reopening a completed occurrence,
+                // except the kept start runs even
+                // when it equalled the old end,
+                // because keeping it was explicit.
+                occurrence.status = .pending
+                occurrence.completedAt = nil
+                occurrence.skippedAt = nil
+                occurrence.expiredAt = nil
+                occurrence.finishedLogicalDay = nil
+                occurrence.startedAt = actualStartedAt
+                occurrence.actualStartedAt = nil
+                occurrence.actualSeconds = nil
+                occurrence.hasFinishedBefore = true
+                occurrences[index] = occurrence
+                save()
+                DoneHistoryStore.removeAll(
+                    kind: .task, sourceID: cardID)
+                return
+            }
             let oldEnd = occurrence.completedAt
             let oldDay = occurrence.finishedLogicalDay
                 ?? oldEnd.map {

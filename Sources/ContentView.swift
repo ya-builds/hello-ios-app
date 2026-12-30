@@ -759,6 +759,9 @@ func editedActualSeconds(startedAt: Date?,
 func actualTimingValidationMessage(
     startedAt: Date?, completedAt: Date?
 ) -> String? {
+    if startedAt == nil, completedAt != nil {
+        return "実績終了時刻だけでは登録できません。開始時刻も入れるか、終了時刻を消してください。"
+    }
     if let startedAt, let completedAt,
        startedAt > completedAt {
         return "実績の開始時刻は終了時刻より前にしてください。"
@@ -767,12 +770,15 @@ func actualTimingValidationMessage(
 }
 
 /// One actual date-time row in an editor: a date-time
-/// picker when a value is recorded, an empty field
-/// that tapping fills with the current moment when
-/// adding is allowed, and the same empty field
-/// without the tap when it is not. There is no clear
-/// button: removing a recorded start or end (and
-/// what state that would land in) is not decided.
+/// picker with a clear button when a value is
+/// recorded, an empty field that tapping fills with
+/// the current moment when adding is allowed, and
+/// the same empty field without the tap when it is
+/// not. Clearing only the end returns the entry to
+/// running from the kept start, clearing both
+/// returns it to unstarted, and an end without a
+/// start is a validation error; the save paths land
+/// in the same state as undoing a completion.
 private struct ActualTimingRow: View {
     let label: String
     @Binding var value: Date?
@@ -789,6 +795,14 @@ private struct ActualTimingRow: View {
                         set: { value = $0 }),
                     displayedComponents: [.date, .hourAndMinute])
                     .labelsHidden()
+                Button {
+                    value = nil
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("\(label)を消す")
             } else if canAdd {
                 Button {
                     value = Date()
@@ -16706,7 +16720,7 @@ extension URL: @retroactive Identifiable { public var id: String { absoluteStrin
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
-        ("7.115", ["同期コピー先を追加できない問題を直しました。"]),
+        ("7.115", ["同期コピー先を追加できない問題を直しました。", "編集画面で実績開始時刻と実績終了時刻を消せるようにしました。終了時刻を消すと開始中に戻り、両方消すと未開始に戻ります。"]),
         ("7.114", ["ファイルを取り込む入口から、サイトと小説サイトも取り込めるようにしました。確認画面ではドメインごとの件数とスイッチで選べます。", "小説のページデータを破棄する設定で、本文テキストが保存できない問題を直しました。"]),
         ("7.113", ["バックアップ欄の表示とタップ範囲を直しました。", "診断画面の表示を見直しました。", "予定一覧の時刻が更新されない問題を直しました。", "小説の大きい文字で折り返し表示を直しました。", "サイトを追加の名前と初期値を見直しました。", "新しいタスクの既定値を見直しました。", "タスクの写真の位置を見直しました。", "目次ページだけの登録から更新を始められるようにしました。", "繰り返し設定の削除の表示を見直しました。", "サイトの長押しメニューを見直しました。", "目次から1話目を設定できるようにしました。", "小説サイトも再生の対象にしました。", "再生中のボタンの表示を見直しました。", "小説のページデータ破棄の既定値を見直しました。", "予定一覧に更新日時とページ数を表示しました。", "保存ページ削除後の話数と目次の取得を直しました。", "小説画面のスワイプでページ切替できるようにしました。", "小説のテキスト表示でHTMLが見える問題を直しました。", "直近順（更新日時）を追加しました。", "保存容量の内訳表示を見直しました。"]),
         ("7.112", ["予定一覧でタグ絞り込みが効くようにし、行のタグ表示を消しました。", "編集画面で実績の開始・終了時刻を直せるようにしました。", "完了した時刻と実績時間の登録を見直しました。", "テーマに合わせて行の背景色が変わるようにし、色見本を直しました。", "水色などの単色テーマと、イベントテーマを追加しました。"]),
@@ -19660,34 +19674,76 @@ struct LinkEditView: View {
                 != draft.initialActualCompletedAt
         if actualTouched, let original {
             if original.isDoneToday {
-                actualItem.actualStartedAt =
-                    draft.actualStartedAt
-                actualItem.doneAt = draft.actualCompletedAt
-                actualItem.actualSeconds =
-                    editedActualSeconds(
-                        startedAt: draft.actualStartedAt,
-                        completedAt: draft.actualCompletedAt)
-                actualItem.doneLogicalDay =
-                    draft.actualCompletedAt.map {
-                        DayBoundary.operationLogicalDay(at: $0)
-                    }
-                if draft.actualCompletedAt
-                    != draft.initialActualCompletedAt,
-                   let newEnd = draft.actualCompletedAt {
-                    if let oldDay = original.doneLogicalDay
-                        ?? draft.initialActualCompletedAt.map({
-                            DayBoundary
-                                .operationLogicalDay(at: $0)
-                        }) {
+                if draft.actualCompletedAt == nil {
+                    // The end was cleared in the
+                    // editor: back to running from
+                    // the kept start, or unstarted
+                    // when both were cleared, the
+                    // same landing as undoing a
+                    // completion.
+                    actualItem.startedAt =
+                        draft.actualStartedAt
+                    actualItem.actualStartedAt = nil
+                    actualItem.actualSeconds = nil
+                    actualItem.doneAt = nil
+                    actualItem.doneLogicalDay = nil
+                    if let oldDay =
+                        original.doneLogicalDay
+                        ?? draft
+                            .initialActualCompletedAt
+                            .map({
+                                DayBoundary
+                                    .operationLogicalDay(
+                                        at: $0)
+                            }) {
                         DoneHistoryStore.remove(
-                            kind: .site, sourceID: original.id,
+                            kind: .site,
+                            sourceID: original.id,
                             logicalDay: oldDay)
                     }
-                    DoneHistoryStore.record(
-                        kind: .site, sourceID: original.id,
-                        name: finalTitle.isEmpty
-                            ? (url.host ?? "リンク") : finalTitle,
-                        at: newEnd)
+                } else {
+                    actualItem.actualStartedAt =
+                        draft.actualStartedAt
+                    actualItem.doneAt =
+                        draft.actualCompletedAt
+                    actualItem.actualSeconds =
+                        editedActualSeconds(
+                            startedAt:
+                                draft.actualStartedAt,
+                            completedAt:
+                                draft.actualCompletedAt)
+                    actualItem.doneLogicalDay =
+                        draft.actualCompletedAt.map {
+                            DayBoundary
+                                .operationLogicalDay(at: $0)
+                        }
+                    if draft.actualCompletedAt
+                        != draft
+                            .initialActualCompletedAt,
+                       let newEnd =
+                        draft.actualCompletedAt {
+                        if let oldDay =
+                            original.doneLogicalDay
+                            ?? draft
+                                .initialActualCompletedAt
+                                .map({
+                                    DayBoundary
+                                        .operationLogicalDay(
+                                            at: $0)
+                                }) {
+                            DoneHistoryStore.remove(
+                                kind: .site,
+                                sourceID: original.id,
+                                logicalDay: oldDay)
+                        }
+                        DoneHistoryStore.record(
+                            kind: .site,
+                            sourceID: original.id,
+                            name: finalTitle.isEmpty
+                                ? (url.host ?? "リンク")
+                                : finalTitle,
+                            at: newEnd)
+                    }
                 }
             } else if let newStart = draft.actualStartedAt {
                 actualItem.applyStart(at: newStart)
@@ -19695,6 +19751,12 @@ struct LinkEditView: View {
                     kind: .site, sourceID: original.id,
                     logicalDay: DayBoundary
                         .operationLogicalDay(at: newStart))
+            } else {
+                // The running start was cleared:
+                // back to unstarted.
+                actualItem.startedAt = nil
+                actualItem.actualStartedAt = nil
+                actualItem.actualSeconds = nil
             }
         }
         if let fetchedContentsURL = draft.fetchedContentsURL {
