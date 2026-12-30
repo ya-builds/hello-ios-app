@@ -1242,6 +1242,11 @@ enum NovelBaseChangeReason: Equatable {
     case manual
     case readDeletion
     case movedBeforeBase
+    /// A contents-only registration (the top /
+    /// contents page registered as the base page)
+    /// resolved its first episode from the
+    /// contents at update time.
+    case contentsOnlyFirstEpisode
 }
 
 /// A request to move a registration's base page. The
@@ -1253,6 +1258,13 @@ struct NovelBaseChangeRequest: Equatable {
     var newBaseURL: URL
     var newBaseEpisode: Int
     var reason: NovelBaseChangeReason
+    /// The contents list to register together with
+    /// the move, when the move also records the
+    /// contents page it came from (a contents-only
+    /// registration keeps its top page as the
+    /// contents page). Nil leaves the registered
+    /// contents list as it is.
+    var contentsURLStrings: [String]? = nil
 }
 
 /// Result of deleting the read saved pages. On success
@@ -4995,8 +5007,12 @@ enum NovelLinkDetector {
         body p, body li { color: \(foreground) !important; }
         """
         // fontScale 0 = 変更しない: leave the site's own size and line height.
+        // When the size is enlarged, also keep the
+        // text inside the screen width: long lines,
+        // long URLs and wide elements wrap or shrink
+        // instead of running off the side.
         let fontRule = settings.fontScale > 0
-            ? "body { font-size: \(percent)% !important; line-height: 1.8 !important; }"
+            ? "html, body { max-width: 100% !important; overflow-x: hidden !important; } body { font-size: \(percent)% !important; line-height: 1.8 !important; overflow-wrap: anywhere !important; word-break: break-all !important; -webkit-text-size-adjust: 100% !important; } body p, body li, body h1, body h2, body h3 { max-width: 100% !important; overflow-wrap: anywhere !important; word-break: break-all !important; } body img { max-width: 100% !important; height: auto !important; }"
             : ""
         return """
         (function() {

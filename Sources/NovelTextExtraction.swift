@@ -292,10 +292,11 @@ struct NovelExtractedPage: Codable, Equatable {
         <html lang="ja"><head><meta charset="utf-8">
         <meta name="viewport" content="width=device-width, initial-scale=1">
         <style>
-        body { font-family: -apple-system, sans-serif; line-height: 1.8; margin: 0; padding: 16px; word-wrap: break-word; }
-        h1 { font-size: 1.25em; line-height: 1.5; }
-        h2 { font-size: 1.1em; line-height: 1.5; }
-        p { margin: 0 0 1em 0; }
+        html, body { max-width: 100%; overflow-x: hidden; }
+        body { font-family: -apple-system, sans-serif; line-height: 1.8; margin: 0; padding: 16px; box-sizing: border-box; overflow-wrap: anywhere; word-break: break-all; -webkit-text-size-adjust: 100%; }
+        h1 { font-size: 1.25em; line-height: 1.5; overflow-wrap: anywhere; word-break: break-all; }
+        h2 { font-size: 1.1em; line-height: 1.5; overflow-wrap: anywhere; word-break: break-all; }
+        p { margin: 0 0 1em 0; max-width: 100%; overflow-wrap: anywhere; word-break: break-all; }
         .novel-image { text-align: center; }
         .novel-image img { max-width: 100%; height: auto; }
         </style></head><body>
@@ -1312,12 +1313,18 @@ enum NovelBodyExtractionService {
     /// the earlier ones records its own headings
     /// and leaves the carried heading to be filled
     /// when the earlier page is saved.
-    private static func recordContentsPage(
-        item: LinkItem, pageURL: URL,
-        contentsIndex: Int, html: String,
-        settings: NovelDomainSettings,
-        store: NovelStore
-    ) {
+    /// Episode addresses already known for this
+    /// work, from every record that names one: the
+    /// remembered list, the previous/next chains,
+    /// the saved-page catalogue and earlier
+    /// contents records. The one set both the
+    /// contents recording and the contents-only
+    /// first-episode judgement read, so a link
+    /// known as an episode in one place is known
+    /// in the other too.
+    private static func knownEpisodeKeys(
+        item: LinkItem, store: NovelStore
+    ) -> Set<String> {
         var knownKeys = Set(
             store.episodeList(for: item.id).map(
                 PageArchiveStore.normalizedURLKey))
@@ -1335,11 +1342,57 @@ enum NovelBodyExtractionService {
             siteID: item.id) {
             knownKeys.insert(entry.normalizedURL)
         }
-        let held = CoreDatabase
-            .loadNovelContentsRecords(siteID: item.id)
-        for record in held {
+        for record in CoreDatabase
+            .loadNovelContentsRecords(siteID: item.id) {
             knownKeys.insert(record.normalizedURL)
         }
+        return knownKeys
+    }
+
+    /// The episode links one contents page names,
+    /// in the page's own order, judged by the same
+    /// parser that records chapter headings and
+    /// episode titles when the page is saved. A
+    /// contents-only registration reads its first
+    /// episode from here: the first link is the
+    /// first episode, and no separate first-episode
+    /// definition is consulted. The judgement is
+    /// the existing one — a link already known as
+    /// an episode, a link under a registered
+    /// contents page's own path, or a link matching
+    /// the domain's novel-page patterns.
+    static func contentsEpisodeURLs(
+        item: LinkItem, pageURL: URL, html: String,
+        settings: NovelDomainSettings,
+        store: NovelStore
+    ) -> [URL] {
+        let assignments = NovelContentsChapterParser
+            .parse(
+                page: (html: html, pageURL: pageURL,
+                       contentsIndex: 0),
+                settings: settings,
+                knownEpisodeKeys: knownEpisodeKeys(
+                    item: item, store: store),
+                contentsURLs:
+                    store.contentsURLs(for: item),
+                initialHeading: nil)
+        return assignments.values
+            .sorted {
+                $0.contentsOrder < $1.contentsOrder
+            }
+            .compactMap { URL(string: $0.urlString) }
+    }
+
+    private static func recordContentsPage(
+        item: LinkItem, pageURL: URL,
+        contentsIndex: Int, html: String,
+        settings: NovelDomainSettings,
+        store: NovelStore
+    ) {
+        let knownKeys = knownEpisodeKeys(
+            item: item, store: store)
+        let held = CoreDatabase
+            .loadNovelContentsRecords(siteID: item.id)
         let initialHeading = held
             .filter {
                 ($0.contentsIndex ?? Int.max)
