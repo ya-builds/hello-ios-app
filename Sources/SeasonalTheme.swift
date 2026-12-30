@@ -825,6 +825,28 @@ struct SeasonalThemeSettingsSection: View {
         }
     }
 
+    /// The swatch beside a theme name. Plain colour themes are
+    /// named after their background colour, so the square shows
+    /// that colour (with an outline so white stays visible);
+    /// their accent colour is chosen for text on that background
+    /// and reads as the opposite colour. Seasonal and event
+    /// themes keep their symbol in the theme accent colour.
+    @ViewBuilder
+    private func themeSwatch(_ theme: SeasonalThemeDefinition) -> some View {
+        if theme.isPlain, theme.id != SeasonalThemeCatalog.none.id {
+            RoundedRectangle(cornerRadius: 4)
+                .fill(Color(hex: theme.backgroundHex.first ?? theme.accentHex))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 4)
+                        .stroke(Color.secondary.opacity(0.5), lineWidth: 1)
+                )
+                .frame(width: 18, height: 18)
+        } else {
+            Image(systemName: theme.symbol)
+                .foregroundStyle(Color(hex: theme.accentHex))
+        }
+    }
+
     private func themeRow(_ theme: SeasonalThemeDefinition) -> some View {
         let available = points.isThemeAvailable(theme.id)
         let selected = points.themeMode == "manual" && points.selectedThemeID == theme.id
@@ -838,8 +860,7 @@ struct SeasonalThemeSettingsSection: View {
             onChange()
         } label: {
             HStack(spacing: 10) {
-                Image(systemName: theme.symbol)
-                    .foregroundStyle(Color(hex: theme.accentHex))
+                themeSwatch(theme)
                     .frame(width: 24)
                 VStack(alignment: .leading, spacing: 2) {
                     Text(theme.title).foregroundStyle(available ? Color.primary : Color.secondary)

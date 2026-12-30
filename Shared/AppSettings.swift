@@ -690,7 +690,7 @@ enum AppSettings {
         .init(id: .bearName, label: "キャラクターの名前",
               defaultsKey: "pocketLink.bearName",
               defaultValue: .string("くま"), backup: .included),
-        .init(id: .themeColor, label: "テーマ色",
+        .init(id: .themeColor, label: "アクセントカラー",
               defaultsKey: "pocketLink.themeColor",
               defaultValue: .string("teal"), backup: .included,
               note: "選択肢は解放カタログが正"),

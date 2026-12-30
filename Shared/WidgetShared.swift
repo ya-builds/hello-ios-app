@@ -28,7 +28,7 @@ struct SeasonalThemeDefinition: Codable, Equatable, Identifiable {
     var isPlain: Bool { decorationSymbols.isEmpty }
     var isDarkPlain: Bool { ["plainBlack", "plainGray", "plainNavy", "plainDeepGreen"].contains(id) }
     /// Text colour on the theme background itself. `inkHex` stays
-    /// dark for the white cards drawn on top of the background.
+    /// dark for the pale cards drawn on top of the background.
     var onBackgroundHex: String { isDarkPlain ? "FFFFFF" : inkHex }
 
     /// Card colours derived from the theme, shared by the app and
@@ -36,9 +36,12 @@ struct SeasonalThemeDefinition: Codable, Equatable, Identifiable {
     /// white) against a theme background they clash with.
     /// `darkAppearance` is the system appearance; plain dark/grey
     /// themes use dark cards either way, plain white always light,
-    /// "テーマなし" follows the appearance, and seasonal themes
-    /// use white cards in light mode and a darkened theme tint in
-    /// dark mode (matching their darkened background).
+    /// "テーマなし" follows the appearance, and seasonal / event
+    /// themes use a pale tint of the theme background in light
+    /// mode and a darkened theme tint in dark mode (matching
+    /// their darkened background). The pale tint keeps the ink
+    /// text readable while letting the row colour follow the
+    /// chosen theme instead of staying white for every theme.
     func cardPaletteHex(darkAppearance: Bool)
         -> (background: String, text: String, secondary: String, isDark: Bool) {
         switch id {
@@ -54,6 +57,15 @@ struct SeasonalThemeDefinition: Codable, Equatable, Identifiable {
             return ("48484A", "FFFFFF", "E5E5EA", true)
         case "plainNavy":
             return ("2E4E78", "FFFFFF", "D6E4F5", true)
+        case "plainLightBlue", "plainSakura", "plainMint",
+             "plainLavender", "plainCream":
+            // Pale tint of the plain background with the theme's
+            // dark ink, so rows follow the theme colour in both
+            // appearances (plain backgrounds are not darkened in
+            // dark mode).
+            return (Self.mixHex(backgroundHex.first ?? accentHex,
+                                toward: "FFFFFF", amount: 0.45),
+                    inkHex, accentHex, false)
         case "plainDeepGreen":
             return ("1F6B3E", "FFFFFF", "D8F0E0", true)
         default:
@@ -62,7 +74,9 @@ struct SeasonalThemeDefinition: Codable, Equatable, Identifiable {
                                     toward: "000000", amount: 0.72),
                         "FFFFFF", "EDEDED", true)
             }
-            return ("FFFFFF", inkHex,
+            return (Self.mixHex(backgroundHex.first ?? accentHex,
+                                toward: "FFFFFF", amount: 0.45),
+                    inkHex,
                     Self.mixHex(inkHex, toward: "FFFFFF", amount: 0.22), false)
         }
     }
@@ -93,6 +107,19 @@ struct SeasonalThemeDefinition: Codable, Equatable, Identifiable {
         case "tanabata": return ["FFFFFF", "FFC93C", "FF8FB2", "9BE7FF"]
         case "halloween": return ["FF7A00", "FFC93C", "FFFFFF", "5B2A86"]
         case "christmas": return ["D92B2B", "FFFFFF", "FFC93C", "14532D"]
+        case "comingOfAge": return ["FFFFFF", "FFC93C", "FF8FB2", "6D4C9F"]
+        case "setsubun": return ["C0392B", "FFFFFF", "E8A812", "2E7D4F"]
+        case "valentine": return ["D6336C", "FFFFFF", "FF8FB2", "8A4B2A"]
+        case "hinamatsuri": return ["C94F7C", "FFFFFF", "FFC93C", "3E9B4F"]
+        case "graduation": return ["FFFFFF", "FF8FB2", "2E4E78", "FFC93C"]
+        case "entrance": return ["E75480", "FFFFFF", "FFC93C", "3E9B4F"]
+        case "childrensDay": return ["E4572E", "FFFFFF", "2E7D4F", "FFC93C"]
+        case "goldenWeek": return ["E07A2F", "FFFFFF", "3E9B4F", "FF8FB2"]
+        case "mothersDay": return ["D94F6A", "FFFFFF", "FF8FB2", "3E9B4F"]
+        case "fathersDay": return ["2E6DA4", "FFFFFF", "FFC93C", "3E9B4F"]
+        case "marineDay": return ["FFFFFF", "FFC93C", "0B6FA4", "FF8FB2"]
+        case "mountainDay": return ["FFFFFF", "2E7D4F", "FFC93C", "8A5A2B"]
+        case "silverWeek": return ["B85C38", "FFFFFF", "FFC93C", "7A3B12"]
         default: return ["FFFFFF", accentHex, "FFC93C"]
         }
     }
@@ -135,9 +162,34 @@ enum SeasonalThemeCatalog {
         backgroundHex: ["1F3A5F", "1F3A5F"], accentHex: "7FB2E5", inkHex: "1C1C1E",
         decorationSymbols: [],
         eventStart: nil, eventEnd: nil)
+    static let plainLightBlue = SeasonalThemeDefinition(
+        id: "plainLightBlue", title: "水色", symbol: "square.fill", isEvent: false,
+        backgroundHex: ["7FB2E5", "7FB2E5"], accentHex: "2E4E78", inkHex: "1F3A5F",
+        decorationSymbols: [],
+        eventStart: nil, eventEnd: nil)
     static let plainDeepGreen = SeasonalThemeDefinition(
         id: "plainDeepGreen", title: "深緑", symbol: "square.fill", isEvent: false,
         backgroundHex: ["14532D", "14532D"], accentHex: "6FBF8A", inkHex: "1C1C1E",
+        decorationSymbols: [],
+        eventStart: nil, eventEnd: nil)
+    static let plainSakura = SeasonalThemeDefinition(
+        id: "plainSakura", title: "さくら色", symbol: "square.fill", isEvent: false,
+        backgroundHex: ["FCE7EE", "FCE7EE"], accentHex: "A84A68", inkHex: "6B3A2A",
+        decorationSymbols: [],
+        eventStart: nil, eventEnd: nil)
+    static let plainMint = SeasonalThemeDefinition(
+        id: "plainMint", title: "ミント", symbol: "square.fill", isEvent: false,
+        backgroundHex: ["BEE8D2", "BEE8D2"], accentHex: "256B4D", inkHex: "274435",
+        decorationSymbols: [],
+        eventStart: nil, eventEnd: nil)
+    static let plainLavender = SeasonalThemeDefinition(
+        id: "plainLavender", title: "ラベンダー", symbol: "square.fill", isEvent: false,
+        backgroundHex: ["DCD6F7", "DCD6F7"], accentHex: "6C5BB5", inkHex: "46304F",
+        decorationSymbols: [],
+        eventStart: nil, eventEnd: nil)
+    static let plainCream = SeasonalThemeDefinition(
+        id: "plainCream", title: "クリーム", symbol: "square.fill", isEvent: false,
+        backgroundHex: ["F7EBC8", "F7EBC8"], accentHex: "8A6520", inkHex: "5C3A21",
         decorationSymbols: [],
         eventStart: nil, eventEnd: nil)
 
@@ -181,10 +233,86 @@ enum SeasonalThemeCatalog {
         backgroundHex: ["A8D8B9", "6FBF8A"], accentHex: "C94F5E", inkHex: "274435",
         decorationSymbols: ["gift.fill", "snowflake", "star.fill", "sparkles"],
         eventStart: 1218, eventEnd: 1225)
+    // Event windows are month/day ranges. Holidays that move by
+    // year (second/third Monday or Sunday) use the full span of
+    // dates they can fall on, so the window always covers the
+    // day itself; Golden Week and Silver Week use the usual
+    // holiday span. The events list below is in calendar order,
+    // and `eventInPeriod` takes the first match, so a specific
+    // day inside a longer span (Children's Day inside Golden
+    // Week) is listed before the longer span and wins there.
+    static let comingOfAge = SeasonalThemeDefinition(
+        id: "comingOfAge", title: "成人の日", symbol: "sparkles", isEvent: true,
+        backgroundHex: ["C9B8E8", "A78BDB"], accentHex: "6D4C9F", inkHex: "35224F",
+        decorationSymbols: ["sparkles", "star.fill", "camera.macro", "heart.fill"],
+        eventStart: 108, eventEnd: 114)
+    static let setsubun = SeasonalThemeDefinition(
+        id: "setsubun", title: "節分", symbol: "circle.fill", isEvent: true,
+        backgroundHex: ["F5D6A0", "E8B86B"], accentHex: "C0392B", inkHex: "4A2E18",
+        decorationSymbols: ["circle.fill", "sparkles", "leaf.fill", "star.fill"],
+        eventStart: 201, eventEnd: 204)
+    static let valentine = SeasonalThemeDefinition(
+        id: "valentine", title: "バレンタインデー", symbol: "heart.fill", isEvent: true,
+        backgroundHex: ["FBD3E0", "F7A8B8"], accentHex: "D6336C", inkHex: "5C2434",
+        decorationSymbols: ["heart.fill", "sparkles", "gift.fill", "star.fill"],
+        eventStart: 208, eventEnd: 214)
+    static let hinamatsuri = SeasonalThemeDefinition(
+        id: "hinamatsuri", title: "おひなさま", symbol: "camera.macro", isEvent: true,
+        backgroundHex: ["F6D7E8", "EFA8C8"], accentHex: "C94F7C", inkHex: "5C2E3E",
+        decorationSymbols: ["camera.macro", "heart.fill", "sparkles", "leaf.fill"],
+        eventStart: 225, eventEnd: 303)
+    static let graduation = SeasonalThemeDefinition(
+        id: "graduation", title: "卒業", symbol: "graduationcap.fill", isEvent: true,
+        backgroundHex: ["D6E4F5", "A9C6E8"], accentHex: "2E4E78", inkHex: "1F3A5F",
+        decorationSymbols: ["graduationcap.fill", "camera.macro", "sparkles", "book.fill"],
+        eventStart: 315, eventEnd: 331)
+    static let entrance = SeasonalThemeDefinition(
+        id: "entrance", title: "入学", symbol: "backpack.fill", isEvent: true,
+        backgroundHex: ["FCE7EE", "F8BBD0"], accentHex: "E75480", inkHex: "6B3A2A",
+        decorationSymbols: ["backpack.fill", "camera.macro", "sparkles", "pencil"],
+        eventStart: 401, eventEnd: 410)
+    static let childrensDay = SeasonalThemeDefinition(
+        id: "childrensDay", title: "子供の日", symbol: "flag.fill", isEvent: true,
+        backgroundHex: ["A8D8F0", "6FB7E8"], accentHex: "E4572E", inkHex: "1F3A5F",
+        decorationSymbols: ["flag.fill", "wind", "star.fill", "sparkles"],
+        eventStart: 503, eventEnd: 505)
+    static let goldenWeek = SeasonalThemeDefinition(
+        id: "goldenWeek", title: "ゴールデンウィーク", symbol: "sun.max.fill", isEvent: true,
+        backgroundHex: ["FDE8A9", "F9C74F"], accentHex: "E07A2F", inkHex: "5C3A10",
+        decorationSymbols: ["sun.max.fill", "sparkles", "leaf.fill", "heart.fill"],
+        eventStart: 429, eventEnd: 506)
+    static let mothersDay = SeasonalThemeDefinition(
+        id: "mothersDay", title: "母の日", symbol: "heart.fill", isEvent: true,
+        backgroundHex: ["FBDCE5", "F5A9BC"], accentHex: "D94F6A", inkHex: "5C2434",
+        decorationSymbols: ["heart.fill", "camera.macro", "sparkles", "leaf.fill"],
+        eventStart: 508, eventEnd: 514)
+    static let fathersDay = SeasonalThemeDefinition(
+        id: "fathersDay", title: "父の日", symbol: "heart.fill", isEvent: true,
+        backgroundHex: ["C7DDF2", "8FB8DD"], accentHex: "2E6DA4", inkHex: "1F3A5F",
+        decorationSymbols: ["heart.fill", "star.fill", "sparkles", "leaf.fill"],
+        eventStart: 615, eventEnd: 621)
+    static let marineDay = SeasonalThemeDefinition(
+        id: "marineDay", title: "海の日", symbol: "drop.fill", isEvent: true,
+        backgroundHex: ["A7E8E0", "4FC3D9"], accentHex: "0B6FA4", inkHex: "0F3D57",
+        decorationSymbols: ["drop.fill", "sun.max.fill", "sparkles", "star.fill"],
+        eventStart: 715, eventEnd: 721)
+    static let mountainDay = SeasonalThemeDefinition(
+        id: "mountainDay", title: "山の日", symbol: "mountain.2.fill", isEvent: true,
+        backgroundHex: ["CDEAC0", "8FCB9B"], accentHex: "2E7D4F", inkHex: "1E4030",
+        decorationSymbols: ["mountain.2.fill", "leaf.fill", "sun.max.fill", "sparkles"],
+        eventStart: 808, eventEnd: 812)
+    static let silverWeek = SeasonalThemeDefinition(
+        id: "silverWeek", title: "シルバーウィーク", symbol: "leaf.fill", isEvent: true,
+        backgroundHex: ["F2D5B8", "E8A87C"], accentHex: "B85C38", inkHex: "4F2E1F",
+        decorationSymbols: ["leaf.fill", "moon.fill", "sparkles", "star.fill"],
+        eventStart: 919, eventEnd: 923)
 
-    static let plains: [SeasonalThemeDefinition] = [none, plainWhite, plainBlack, plainGray, plainNavy, plainDeepGreen]
+    static let plains: [SeasonalThemeDefinition] = [none, plainWhite, plainBlack, plainGray, plainNavy, plainLightBlue, plainDeepGreen, plainSakura, plainMint, plainLavender, plainCream]
     static let seasons: [SeasonalThemeDefinition] = [spring, summer, autumn, winter]
-    static let events: [SeasonalThemeDefinition] = [newYear, tanabata, halloween, christmas]
+    // Calendar order; the first in-period event wins in auto
+    // mode, so Children's Day (May 3-5) precedes Golden Week
+    // (Apr 29-May 6) and shows during those three days.
+    static let events: [SeasonalThemeDefinition] = [newYear, comingOfAge, setsubun, valentine, hinamatsuri, graduation, entrance, childrensDay, goldenWeek, mothersDay, fathersDay, tanabata, marineDay, mountainDay, silverWeek, halloween, christmas]
     static let all: [SeasonalThemeDefinition] = plains + seasons + events
 
     static func definition(id: String) -> SeasonalThemeDefinition {

@@ -97,10 +97,12 @@ struct LinkItem: Identifiable, Codable, Equatable {
     /// `startedAt`, which only means running now.
     var actualStartedAt: Date? = nil
     /// Actual duration of the latest completion in
-    /// seconds, only when it was started before finishing.
-    /// Nil for a startless completion (so the previous
-    /// duration in `lastActualSeconds` is never shown as
-    /// this completion's) and in older data.
+    /// seconds. Finishing without a start tap registers
+    /// zero, matching its start and end both being the
+    /// finishing moment; `lastActualSeconds` is left
+    /// untouched then, so a measured previous duration
+    /// is not replaced by that zero. Nil only in older
+    /// data and while unfinished.
     var actualSeconds: Int? = nil
     /// Saved-page deletion scope: nil/never (default), all, read.
     var savedPageDeleteMode: String?
@@ -282,11 +284,13 @@ struct LinkItem: Identifiable, Codable, Equatable {
 
     /// Records finishing at `date`: the actual start and
     /// end stay registered after finishing. Started today
-    /// keeps that start and its duration; finished without
-    /// starting records `date` as both start and end, with
-    /// no duration, so the previous duration is untouched.
-    /// The one completion recording for every entrance
-    /// (list, widget, Watch, notification, shortcut).
+    /// keeps that start, registers `date` as the end and
+    /// its duration; finished without starting registers
+    /// `date` as both start and end and zero seconds as
+    /// the duration, leaving the previous measured
+    /// duration untouched. The one completion recording
+    /// for every entrance (list, widget, Watch,
+    /// notification, shortcut).
     mutating func recordCompletion(at date: Date) {
         if let startedAt,
            DayBoundary.isSameLogicalDay(startedAt, date),
@@ -296,7 +300,7 @@ struct LinkItem: Identifiable, Codable, Equatable {
             lastActualSeconds = actualSeconds
         } else {
             actualStartedAt = date
-            actualSeconds = nil
+            actualSeconds = 0
         }
         doneAt = date
         doneLogicalDay = DayBoundary.operationLogicalDay(at: date)
@@ -309,7 +313,16 @@ struct LinkItem: Identifiable, Codable, Equatable {
     /// its actual start, a startless one is simply
     /// unfinished. The completion registration goes.
     mutating func undoCompletion() {
-        startedAt = actualSeconds != nil ? actualStartedAt : nil
+        // A startless completion registered the same
+        // moment as start and end (zero seconds), so
+        // only a start strictly before the end was
+        // really running before finishing.
+        if let actualStartedAt, let doneAt,
+           actualStartedAt < doneAt {
+            startedAt = actualStartedAt
+        } else {
+            startedAt = nil
+        }
         actualStartedAt = nil
         actualSeconds = nil
         doneAt = nil
@@ -322,6 +335,21 @@ struct LinkItem: Identifiable, Codable, Equatable {
     mutating func clearCompletionRecord() {
         actualStartedAt = nil
         actualSeconds = nil
+    }
+
+    /// The one running state every start entrance
+    /// lands in (start tap, notification, entering an
+    /// actual start in the editor): running from
+    /// `date`, no longer done or skipped, and the old
+    /// completion registration gone. Guards about
+    /// whether a start may happen stay with each
+    /// entrance.
+    mutating func applyStart(at date: Date) {
+        startedAt = date
+        doneAt = nil
+        doneLogicalDay = nil
+        clearCompletionRecord()
+        skippedAt = nil
     }
 
     var url: URL? { URL(string: urlString) }
@@ -505,9 +533,23 @@ struct TimingLineValues {
     /// completion records the finishing moment here too.
     var actualStartedAt: Date? = nil
     var completedAt: Date? = nil
-    /// This completion's duration, only when it was
-    /// started before finishing.
+    /// This completion's registered duration; a
+    /// startless completion registers zero seconds.
     var actualSeconds: Int? = nil
+
+    /// The duration the displays show for a completion:
+    /// the registered duration. The derivation below
+    /// only covers completions recorded before the
+    /// zero-second registration existed (start and end
+    /// recorded, duration left empty); those records
+    /// are not converted, and new completions never
+    /// rely on it.
+    var displayActualSeconds: Int? {
+        if let actualSeconds { return actualSeconds }
+        guard let actualStartedAt, let completedAt,
+              completedAt >= actualStartedAt else { return nil }
+        return Int(completedAt.timeIntervalSince(actualStartedAt))
+    }
 
     /// The actual start was later than the scheduled
     /// start. The one late judgement for the timing
@@ -536,8 +578,8 @@ func timingTimeText(_ date: Date) -> String {
 }
 
 /// The shared timing line. Finished: 「9:10-9:50・目安30分・
-/// 実績40分」, or 「9:50-9:50・目安30分」 when finished
-/// without starting. The actual start is red when it is
+/// 実績40分」, or 「9:50-9:50・目安30分・実績0秒」 when
+/// finished without starting. The actual start is red when it is
 /// later than the scheduled start, and the end is red
 /// when it runs past the estimate from the actual start.
 /// Unfinished keeps the older form (scheduled start,
@@ -561,7 +603,7 @@ struct TimingLineView: View {
             if let estimate = values.estimateMinutes {
                 result.append(("・目安\(estimate)分", false))
             }
-            if let actual = values.actualSeconds {
+            if let actual = values.displayActualSeconds {
                 result.append(
                     ("・実績\(actualDurationText(actual))", false))
             }
@@ -596,6 +638,110 @@ struct TimingLineView: View {
             .lineLimit(1)
             .accessibilityLabel(
                 lineSegments.map(\.text).joined())
+        }
+    }
+}
+
+/// Actual duration for edited start/end values, the
+/// same for a task and a site. Equal start and end is
+/// the startless-completion form and registers zero
+/// seconds, exactly as completing without a start
+/// does; no end (or no start) registers nothing.
+func editedActualSeconds(startedAt: Date?,
+                         completedAt: Date?) -> Int? {
+    guard let startedAt, let completedAt,
+          completedAt >= startedAt else { return nil }
+    return Int(completedAt.timeIntervalSince(startedAt))
+}
+
+/// The one validation for edited actual times, shared
+/// by the task and site editors.
+func actualTimingValidationMessage(
+    startedAt: Date?, completedAt: Date?
+) -> String? {
+    if let startedAt, let completedAt,
+       startedAt > completedAt {
+        return "実績の開始時刻は終了時刻より前にしてください。"
+    }
+    return nil
+}
+
+/// One actual date-time row in an editor: a date-time
+/// picker when a value is recorded, an empty field
+/// that tapping fills with the current moment when
+/// adding is allowed, and the same empty field
+/// without the tap when it is not. There is no clear
+/// button: removing a recorded start or end (and
+/// what state that would land in) is not decided.
+private struct ActualTimingRow: View {
+    let label: String
+    @Binding var value: Date?
+    var canAdd: Bool
+
+    var body: some View {
+        HStack {
+            Text(label)
+            Spacer()
+            if value != nil {
+                DatePicker(
+                    "", selection: Binding(
+                        get: { value ?? Date() },
+                        set: { value = $0 }),
+                    displayedComponents: [.date, .hourAndMinute])
+                    .labelsHidden()
+            } else if canAdd {
+                Button {
+                    value = Date()
+                } label: {
+                    Text("")
+                        .frame(minWidth: 110, minHeight: 28)
+                        .background(
+                            Color.secondary.opacity(0.12),
+                            in: RoundedRectangle(cornerRadius: 8))
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("\(label)を選ぶ")
+            } else {
+                Text("")
+                    .frame(minWidth: 110, minHeight: 28)
+                    .background(
+                        Color.secondary.opacity(0.12),
+                        in: RoundedRectangle(cornerRadius: 8))
+                    .accessibilityLabel("\(label)は未登録")
+            }
+        }
+    }
+}
+
+/// The 実績 section shared by the task occurrence
+/// editor and the site editor, so both show and edit
+/// the actual start and end in the same form. The
+/// end can be changed only where a completion is
+/// already recorded (`canEditEnd`); entering an end
+/// while unfinished is not offered, because whether
+/// that completes the entry is not decided.
+struct ActualTimingEditSection: View {
+    @Binding var startedAt: Date?
+    @Binding var completedAt: Date?
+    var canAddStart: Bool
+    var canEditEnd: Bool
+
+    var body: some View {
+        Section("実績") {
+            ActualTimingRow(
+                label: "実績開始時刻", value: $startedAt,
+                canAdd: canAddStart)
+            ActualTimingRow(
+                label: "実績終了時刻", value: $completedAt,
+                canAdd: false)
+                .disabled(!canEditEnd)
+            if let actual = editedActualSeconds(
+                startedAt: startedAt,
+                completedAt: completedAt) {
+                LabeledContent(
+                    "実績時間",
+                    value: actualDurationText(actual))
+            }
         }
     }
 }
@@ -1579,11 +1725,7 @@ final class LinkStore: ObservableObject {
         // One assignment, so one publish and one save
         // (same shape as markChecked).
         var updated = items[index]
-        updated.startedAt = date
-        updated.doneAt = nil
-        updated.doneLogicalDay = nil
-        updated.clearCompletionRecord()
-        updated.skippedAt = nil
+        updated.applyStart(at: date)
         items[index] = updated
         DoneHistoryStore.remove(kind: .site, sourceID: item.id,
                                 logicalDay: DayBoundary.operationLogicalDay(at: date))
@@ -1667,11 +1809,7 @@ final class LinkStore: ObservableObject {
                DayBoundary.isSameLogicalDay(existing, date), existing <= date {
                 return true
             }
-            data.items[index].startedAt = date
-            data.items[index].doneAt = nil
-            data.items[index].doneLogicalDay = nil
-            data.items[index].clearCompletionRecord()
-            data.items[index].skippedAt = nil
+            data.items[index].applyStart(at: date)
             DoneHistoryStore.remove(kind: .site, sourceID: itemID,
                                     logicalDay: DayBoundary.operationLogicalDay(at: date))
         case "complete":
@@ -4497,6 +4635,23 @@ struct ContentView: View {
             todayTargetIDs: Set(badgeTargetItems.map(\.id)))
     }
 
+    /// The one tag-bar filter for every display form,
+    /// the schedule list included. 「すべて」 (no tag
+    /// selected) leaves out entries carrying a tag
+    /// switched off for it; selecting that tag shows
+    /// them again. Only sites can be untagged, so a
+    /// task never matches 「なし」.
+    private func matchesTagFilter(
+        tags: [String], allowsUntagged: Bool
+    ) -> Bool {
+        let selectedMatches = showUntaggedOnly
+            ? (allowsUntagged && tags.isEmpty)
+            : selectedTags.isSubset(of: Set(tags))
+        return selectedMatches
+            && (!selectedTags.isEmpty || showUntaggedOnly
+                || store.isShownInAll(tags: tags))
+    }
+
     /// `todayTargetIDs` is an autoclosure so the badge
     /// targets are only gathered when 今日の残りだけ is on,
     /// as before; the list snapshot passes the targets it
@@ -4507,12 +4662,8 @@ struct ContentView: View {
         let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
         let filtered = store.sortedItems.filter { item in
             item.isArchived != true &&
-            (showUntaggedOnly ? item.tagNames.isEmpty : selectedTags.isSubset(of: Set(item.tagNames))) &&
-            // 「すべて」 (no tag selected) leaves out entries
-            // carrying a tag switched off for it, search
-            // included; selecting that tag shows them again.
-            (!selectedTags.isEmpty || showUntaggedOnly
-             || store.isShownInAll(tags: item.tagNames)) &&
+            matchesTagFilter(
+                tags: item.tagNames, allowsUntagged: true) &&
             (query.isEmpty ||
              item.title.localizedCaseInsensitiveContains(query) || (item.memo?.localizedCaseInsensitiveContains(query) ?? false) ||
              item.urlString.localizedCaseInsensitiveContains(query) ||
@@ -4581,10 +4732,9 @@ struct ContentView: View {
         return allCards.filter { card in
             (targetIDs?.contains(card.id) ?? true) &&
             (!showingTodayRemainingOnly || card.isRemainingToday) &&
-            !showUntaggedOnly &&
-            selectedTags.isSubset(of: [card.effective.tag]) &&
-            (!selectedTags.isEmpty
-             || store.isShownInAll(tags: [card.effective.tag])) &&
+            matchesTagFilter(
+                tags: [card.effective.tag],
+                allowsUntagged: false) &&
             (query.isEmpty ||
              card.effective.text.localizedCaseInsensitiveContains(query) ||
              card.effective.memo.localizedCaseInsensitiveContains(query) ||
@@ -4776,20 +4926,30 @@ struct ContentView: View {
     }
 
     /// The schedule list's entries: today's tasks and
-    /// sites, all of them, with no tag filtering and
-    /// no search carried over, in 直近順. Entries with
-    /// a start time or an estimate gather above the
-    /// entries with neither, and 済み・やらないの表示
-    /// then applies over that gathering, exactly as it
-    /// applies over the other forms' order.
+    /// sites under the tag bar's filter, with no
+    /// search and no 今日の残りだけ carried over, in
+    /// 直近順. Entries with a start time or an
+    /// estimate gather above the entries with neither,
+    /// and 済み・やらないの表示 then applies over that
+    /// gathering, exactly as it applies over the other
+    /// forms' order. The timeline stacking reads only
+    /// these entries, so filtered-out rows never shift
+    /// the displayed ones.
     private func makeScheduleEntries(
         allCards: [TaskCardData]
     ) -> [VisibleEntry] {
         let ordered = makeVisibleEntries(
             items: store.sortedItems.filter {
                 $0.isArchived != true
+                    && matchesTagFilter(
+                        tags: $0.tagNames,
+                        allowsUntagged: true)
             },
-            taskCards: allCards,
+            taskCards: allCards.filter {
+                matchesTagFilter(
+                    tags: [$0.effective.tag],
+                    allowsUntagged: false)
+            },
             forceNear: true,
             applyDoneDisplay: false)
         let inputs = ordered.map {
@@ -5821,6 +5981,13 @@ struct ContentView: View {
                 return savedCard
             }, onResetOverrides: { card in
                 taskStore.clearOccurrenceOverrides(cardID: card.id)
+                refreshNotifications()
+            }, onSaveActualTiming: {
+                card, actualStartedAt, completedAt in
+                taskStore.applyActualTimingEdit(
+                    cardID: card.id,
+                    actualStartedAt: actualStartedAt,
+                    completedAt: completedAt)
                 refreshNotifications()
             }, onReopen: fromPast ? { card in
                 // No undo bar from the past list: the
@@ -8453,7 +8620,7 @@ struct ContentView: View {
             SeasonalThemeSettingsSection(points: rewardPoints, stampProgress: headerRoomProgress) { publishWidgetSnapshot(); refreshNotifications() }
                 .specialBackgroundDisclosure
             DisclosureGroup("アイコン") { iconMenuRow }
-            DisclosureGroup("テーマカラー") { themeColorMenuRow }
+            DisclosureGroup("アクセントカラー") { themeColorMenuRow }
             DisclosureGroup("フォント") { fontMenuRow }
             Button {
                 bearNameText = characterName
@@ -9744,7 +9911,7 @@ struct ContentView: View {
             }
         }
     } message: {
-        Text("次の設定が初期値に戻ります。表示・動作（表示形式、最初に表示するタグ、取得条件、並び替え、起動時、アプリの文字サイズ、サイトの文字サイズ、標準のバッジ対象とタグごとの過ごし方、過ごし方の期間、過ごし方ごとの通知開始時刻、休みの日の予定名と登録先カレンダー（カレンダー側に入れた予定は消えません）、スワイプ左右を入れ替え、済み・やらないの表示、自動更新・保存、繰り返しの作成予定を表示、サイト設定の並び替えと絞り込み）、キャラクター・テーマ色・テーマ選択と特別背景・背景画像（写真も削除されます）・アプリアイコン、ウィジェット／Live Activity／Dynamic Island（ウィジェットの文字サイズ・色を含む新しいウィジェットの初期値、背景写真も削除されます）、Apple Watch、ポモドーロ（プリセットも消えます）、ヘルスケア、天気、未完了通知ルール、時報（全部消えます）、日替わり処理で昨日分の通知を消す設定、リマインダー（全部消えます）、署名通知とバックアップ通知、自動バックアップ（保存先・世代・曜日、保存ページを含める頻度・回数、Cookieを含めるかどうか、バックアップ後に自動お掃除）と同期コピー先、診断の記録（全体と裏処理、バックアップに含めるかどうか）、タイムアウト、タグ色・タグバー非表示・タグ表示順、日替わり時刻、小説モードの文字サイズと小説ドメイン設定を含む小説モード設定、タスク追加許可、共有シート追加の確認画面、Face IDロック。\n消えないもの: 過ごし方（名前・色・印と、増やした過ごし方の登録先カレンダー・予定名）、登録サイト、タスク、済み記録・スタンプ、ポイント・解放、各サイトの記録（保存ページや小説の続き位置も消えません）、長押しで個別に変えたウィジェット設定（初期化とバックアップの対象外です）、ダウンロード済みのポモドーロ環境音。")
+        Text("次の設定が初期値に戻ります。表示・動作（表示形式、最初に表示するタグ、取得条件、並び替え、起動時、アプリの文字サイズ、サイトの文字サイズ、標準のバッジ対象とタグごとの過ごし方、過ごし方の期間、過ごし方ごとの通知開始時刻、休みの日の予定名と登録先カレンダー（カレンダー側に入れた予定は消えません）、スワイプ左右を入れ替え、済み・やらないの表示、自動更新・保存、繰り返しの作成予定を表示、サイト設定の並び替えと絞り込み）、キャラクター・アクセントカラー・テーマ選択と特別背景・背景画像（写真も削除されます）・アプリアイコン、ウィジェット／Live Activity／Dynamic Island（ウィジェットの文字サイズ・色を含む新しいウィジェットの初期値、背景写真も削除されます）、Apple Watch、ポモドーロ（プリセットも消えます）、ヘルスケア、天気、未完了通知ルール、時報（全部消えます）、日替わり処理で昨日分の通知を消す設定、リマインダー（全部消えます）、署名通知とバックアップ通知、自動バックアップ（保存先・世代・曜日、保存ページを含める頻度・回数、Cookieを含めるかどうか、バックアップ後に自動お掃除）と同期コピー先、診断の記録（全体と裏処理、バックアップに含めるかどうか）、タイムアウト、タグ色・タグバー非表示・タグ表示順、日替わり時刻、小説モードの文字サイズと小説ドメイン設定を含む小説モード設定、タスク追加許可、共有シート追加の確認画面、Face IDロック。\n消えないもの: 過ごし方（名前・色・印と、増やした過ごし方の登録先カレンダー・予定名）、登録サイト、タスク、済み記録・スタンプ、ポイント・解放、各サイトの記録（保存ページや小説の続き位置も消えません）、長押しで個別に変えたウィジェット設定（初期化とバックアップの対象外です）、ダウンロード済みのポモドーロ環境音。")
     }
     .onAppear {
         pageDiagnosticText = PageDiagnostic.text
@@ -10177,7 +10344,7 @@ struct ContentView: View {
         ("none", "小物：なし", true)
     ]
     static let scarfColorOptions: [(id: String, title: String, isFree: Bool)] = [
-        ("theme", "マフラー色：テーマカラー", true),
+        ("theme", "マフラー色：アクセントカラー", true),
         ("red", "マフラー色：赤", true),
         ("pink", "マフラー色：ピンク", false),
         ("blue", "マフラー色：青", false),
@@ -10187,20 +10354,20 @@ struct ContentView: View {
         ("strawberry", "マフラー色：いちごミルク", false)
     ]
     static let themeColorOptions: [(id: String, title: String, isFree: Bool)] = [
-        ("teal", "テーマカラー：ティール", true),
-        ("pink", "テーマカラー：ピンク", false),
-        ("orange", "テーマカラー：オレンジ", false),
-        ("blue", "テーマカラー：ブルー", false),
-        ("green", "テーマカラー：グリーン", false),
-        ("purple", "テーマカラー：パープル", false),
-        ("pastelPink", "テーマカラー：パステルピンク", false),
-        ("mint", "テーマカラー：ミント", false),
-        ("lavender", "テーマカラー：ラベンダー", false),
-        ("pastelYellow", "テーマカラー：パステルイエロー", false),
-        ("strawberry", "テーマカラー：いちご", false),
-        ("skySoda", "テーマカラー：そらソーダ", false),
-        ("cocoa", "テーマカラー：ココア", false),
-        ("grapeSoda", "テーマカラー：ぶどうソーダ", false)
+        ("teal", "アクセントカラー：ティール", true),
+        ("pink", "アクセントカラー：ピンク", false),
+        ("orange", "アクセントカラー：オレンジ", false),
+        ("blue", "アクセントカラー：ブルー", false),
+        ("green", "アクセントカラー：グリーン", false),
+        ("purple", "アクセントカラー：パープル", false),
+        ("pastelPink", "アクセントカラー：パステルピンク", false),
+        ("mint", "アクセントカラー：ミント", false),
+        ("lavender", "アクセントカラー：ラベンダー", false),
+        ("pastelYellow", "アクセントカラー：パステルイエロー", false),
+        ("strawberry", "アクセントカラー：いちご", false),
+        ("skySoda", "アクセントカラー：そらソーダ", false),
+        ("cocoa", "アクセントカラー：ココア", false),
+        ("grapeSoda", "アクセントカラー：ぶどうソーダ", false)
     ]
     static let iconOptions: [(iconName: String?, title: String, isFree: Bool)] = [
         (nil, "ちゃくま", true),
@@ -10882,9 +11049,10 @@ struct ContentView: View {
     /// The schedule list's duration text: the estimate,
     /// the elapsed time while running, and the actual
     /// time once completed, the same for a task and a
-    /// site. A completion without a recorded duration
-    /// (finished without starting, or an old completion)
-    /// keeps showing the estimate, like the timing line.
+    /// site. A startless completion shows its
+    /// registered 実績0秒, like the timing line; only
+    /// an old completion with no recorded actual start
+    /// keeps showing the estimate.
     private func scheduleDurationText(
         input: ScheduleTimingInput
     ) -> String? {
@@ -10896,7 +11064,7 @@ struct ContentView: View {
             return "経過" + actualDurationText(
                 Int(max(0, listNow.timeIntervalSince(startedAt))))
         case .completed:
-            if let actual = values.actualSeconds {
+            if let actual = values.displayActualSeconds {
                 return "実績" + actualDurationText(actual)
             }
             return values.estimateMinutes.map { "目安\($0)分" }
@@ -10906,7 +11074,7 @@ struct ContentView: View {
     }
 
     /// One schedule-list row for a site: start / complete
-    /// icon, name, duration and tags, and the timeline
+    /// icon, name, duration, and the timeline
     /// at the right edge. Opening, swipes and the long
     /// press menu are the list's own, shared with the
     /// simple list.
@@ -10934,8 +11102,6 @@ struct ContentView: View {
                 + item.title,
             nameStrikethrough: false,
             durationText: scheduleDurationText(input: input),
-            tags: item.tagNames,
-            tagColors: store.tagColors,
             icon: icon,
             iconAccessibilityName: item.title,
             timeline: timeline,
@@ -10974,9 +11140,6 @@ struct ContentView: View {
             name: card.effective.text,
             nameStrikethrough: card.isCompleted,
             durationText: scheduleDurationText(input: input),
-            tags: card.effective.tag.isEmpty
-                ? [] : [card.effective.tag],
-            tagColors: store.tagColors,
             icon: icon,
             iconAccessibilityName: card.effective.text,
             timeline: timeline,
@@ -16236,6 +16399,7 @@ extension URL: @retroactive Identifiable { public var id: String { absoluteStrin
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("7.112", ["予定一覧でタグ絞り込みが効くようにし、行のタグ表示を消しました。", "編集画面で実績の開始・終了時刻を直せるようにしました。", "完了した時刻と実績時間の登録を見直しました。", "テーマに合わせて行の背景色が変わるようにし、色見本を直しました。", "水色などの単色テーマと、イベントテーマを追加しました。"]),
         ("7.111", ["予定一覧を追加しました。", "完了した時刻を表示するようにしました。", "お掃除で抽出済みHTMLを消せるようにしました。", "同期コピー先の登録と、設定画面の説明文の開閉を見直しました。", "関係ないファイルの読み込みをエラーにするようにしました。"]),
         ("7.110", ["小説画面からサイトを更新できるようにしました。", "小説の更新確認と表示を見直しました。", "一覧の一括更新で、順番待ちのサイトも分かるようにしました。", "小説画面のメニューから、開いているページを登録できるようにしました。"]),
         ("7.109", ["小説の目次と表示切替を見直しました。", "先取り件数を更新の種類ごとに決められるようにしました。", "開いているページを登録できるようにしました。"]),
@@ -17988,8 +18152,8 @@ enum ScheduleRowIcon {
 
 /// One schedule-list row, shared by tasks and sites:
 /// the start / complete icon on the left, the name
-/// (one line) over the duration and tags (one line,
-/// the tags truncating first) in the middle, and the
+/// (one line) over the duration (one line)
+/// in the middle, and the
 /// start / end timeline at the right edge. Rows
 /// without a timeline keep the same right width empty
 /// so the names stay aligned. The timeline width
@@ -18008,8 +18172,6 @@ struct ScheduleRow: View {
     let name: String
     let nameStrikethrough: Bool
     let durationText: String?
-    let tags: [String]
-    let tagColors: [String: String]
     let icon: ScheduleRowIcon
     let iconAccessibilityName: String
     let timeline: ScheduleTimeline?
@@ -18031,23 +18193,12 @@ struct ScheduleRow: View {
                     .truncationMode(.tail)
                     .frame(maxWidth: .infinity,
                            alignment: .leading)
-                if durationText != nil || !tags.isEmpty {
-                    HStack(spacing: 6) {
-                        if let durationText {
-                            Text(durationText)
-                                .font(.caption)
-                                .foregroundStyle(palette.secondary)
-                                .lineLimit(1)
-                                .fixedSize()
-                        }
-                        if !tags.isEmpty {
-                            TagNamesText(
-                                tags: tags,
-                                tagColors: tagColors)
-                                .frame(maxWidth: .infinity,
-                                       alignment: .leading)
-                        }
-                    }
+                if let durationText {
+                    Text(durationText)
+                        .font(.caption)
+                        .foregroundStyle(palette.secondary)
+                        .lineLimit(1)
+                        .fixedSize()
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -18432,6 +18583,18 @@ final class LinkEditDraft: ObservableObject {
     /// NovelOpeningDisplay raw value. The same
     /// recorded choice the reading menu switches.
     @Published var novelDisplayChoice: String
+    /// Actual start/end as the editor shows them: a
+    /// site done today shows its recorded actual
+    /// start and end; any other site shows today's
+    /// running start (or blank) and no end, so an old
+    /// completion is never mistaken for today's.
+    /// The initial values decide on save whether the
+    /// actual times were touched at all; untouched,
+    /// the stored record is preserved exactly.
+    @Published var actualStartedAt: Date?
+    @Published var actualCompletedAt: Date?
+    let initialActualStartedAt: Date?
+    let initialActualCompletedAt: Date?
 
     init(item: LinkItem?, categories: [String],
          initialTitle: String = "",
@@ -18459,6 +18622,17 @@ final class LinkEditDraft: ObservableObject {
         skipRefetchIfSaved = item?.skipsRefetchIfSaved ?? true
         novelDisplayChoice =
             item?.novelOpeningDisplayChoice ?? "domain"
+        if let item, item.isDoneToday {
+            actualStartedAt = item.actualStartedAt
+            actualCompletedAt = item.doneAt
+        } else {
+            actualStartedAt =
+                (item?.isStartedToday == true)
+                ? item?.startedAt : nil
+            actualCompletedAt = nil
+        }
+        initialActualStartedAt = actualStartedAt
+        initialActualCompletedAt = actualCompletedAt
     }
 }
 
@@ -18566,6 +18740,15 @@ struct LinkEditView: View {
                     if let lastActual = original?.lastActualSeconds {
                         LabeledContent("前回の実際時間", value: actualDurationText(lastActual))
                     }
+                }
+                if original != nil {
+                    ActualTimingEditSection(
+                        startedAt: $draft.actualStartedAt,
+                        completedAt: $draft.actualCompletedAt,
+                        canAddStart:
+                            draft.initialActualStartedAt == nil,
+                        canEditEnd:
+                            original?.isDoneToday == true)
                 }
                 editTimingSection
                 Section("保存ページ") {
@@ -18939,6 +19122,12 @@ struct LinkEditView: View {
             draft.errorMessage = "URLを確認してください。"
             return
         }
+        if let message = actualTimingValidationMessage(
+            startedAt: draft.actualStartedAt,
+            completedAt: draft.actualCompletedAt) {
+            draft.errorMessage = message
+            return
+        }
         var estimateMinutes: Int?
         if draft.hasEstimate {
             guard let estimate = Int(draft.estimateText.trimmingCharacters(in: .whitespacesAndNewlines)),
@@ -18970,6 +19159,58 @@ struct LinkEditView: View {
         }
         let startParts = Calendar.current.dateComponents([.hour, .minute], from: draft.startTime)
         let finalTitle = draft.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        // Actual times: untouched keeps the stored
+        // record exactly. A site done today edits its
+        // recorded start/end and the duration is
+        // recalculated. Any other site that gained or
+        // moved a start lands in the same running
+        // state as a start tap, through applyStart.
+        var actualItem = original ?? LinkItem(
+            title: "", urlString: url.absoluteString)
+        let actualTouched =
+            draft.actualStartedAt
+                != draft.initialActualStartedAt
+            || draft.actualCompletedAt
+                != draft.initialActualCompletedAt
+        if actualTouched, let original {
+            if original.isDoneToday {
+                actualItem.actualStartedAt =
+                    draft.actualStartedAt
+                actualItem.doneAt = draft.actualCompletedAt
+                actualItem.actualSeconds =
+                    editedActualSeconds(
+                        startedAt: draft.actualStartedAt,
+                        completedAt: draft.actualCompletedAt)
+                actualItem.doneLogicalDay =
+                    draft.actualCompletedAt.map {
+                        DayBoundary.operationLogicalDay(at: $0)
+                    }
+                if draft.actualCompletedAt
+                    != draft.initialActualCompletedAt,
+                   let newEnd = draft.actualCompletedAt {
+                    if let oldDay = original.doneLogicalDay
+                        ?? draft.initialActualCompletedAt.map({
+                            DayBoundary
+                                .operationLogicalDay(at: $0)
+                        }) {
+                        DoneHistoryStore.remove(
+                            kind: .site, sourceID: original.id,
+                            logicalDay: oldDay)
+                    }
+                    DoneHistoryStore.record(
+                        kind: .site, sourceID: original.id,
+                        name: finalTitle.isEmpty
+                            ? (url.host ?? "リンク") : finalTitle,
+                        at: newEnd)
+                }
+            } else if let newStart = draft.actualStartedAt {
+                actualItem.applyStart(at: newStart)
+                DoneHistoryStore.remove(
+                    kind: .site, sourceID: original.id,
+                    logicalDay: DayBoundary
+                        .operationLogicalDay(at: newStart))
+            }
+        }
         onSave(LinkItem(
             id: original?.id ?? UUID(),
             title: finalTitle.isEmpty ? (url.host ?? "リンク") : finalTitle,
@@ -18985,20 +19226,20 @@ struct LinkEditView: View {
                 isLinkBroken: original?.isLinkBroken,
                 createdAt: original?.createdAt ?? Date(),
                 isArchived: original?.isArchived,
-                doneAt: original?.doneAt,
-                skippedAt: original?.skippedAt,
+                doneAt: actualItem.doneAt,
+                skippedAt: actualItem.skippedAt,
                 isOptional: draft.isOptional,
                 isUpdateExcluded: draft.isUpdateExcluded,
                 startHour: draft.hasStartTime ? startParts.hour : nil,
                 startMinute: draft.hasStartTime ? startParts.minute : nil,
                 estimateMinutes: estimateMinutes,
-                startedAt: original?.startedAt,
+                startedAt: actualItem.startedAt,
                 lastActualSeconds: original?.lastActualSeconds,
-                actualStartedAt: original?.actualStartedAt,
-                actualSeconds: original?.actualSeconds,
+                actualStartedAt: actualItem.actualStartedAt,
+                actualSeconds: actualItem.actualSeconds,
                 savedPageDeleteMode: draft.savedPageDeleteMode,
                 deletionPendingAt: original?.deletionPendingAt,
-                doneLogicalDay: original?.doneLogicalDay,
+                doneLogicalDay: actualItem.doneLogicalDay,
                 contentsURLString:
                     contentsURLs.first?.absoluteString,
                 baseEpisode: Int(draft.baseEpisodeText.trimmingCharacters(in: .whitespacesAndNewlines)),

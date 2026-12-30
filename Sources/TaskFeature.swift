@@ -1529,6 +1529,19 @@ enum TaskOccurrenceStatus: String, Codable, Equatable {
     case expired
 }
 
+extension TaskOccurrence {
+    /// The one running state every start entrance
+    /// lands in (start tap, notification, entering an
+    /// actual start in the editor): running from
+    /// `date`, and no longer 今日はやらない for a
+    /// dateless occurrence. Whether a start may
+    /// happen (pending only) stays with each entrance.
+    mutating func applyStart(at date: Date) {
+        skippedAt = nil
+        startedAt = date
+    }
+}
+
 struct TaskOccurrence: Identifiable, Codable, Equatable {
     var id: UUID
     var definitionID: UUID
@@ -1541,16 +1554,18 @@ struct TaskOccurrence: Identifiable, Codable, Equatable {
     var skippedAt: Date?
     /// When the user pressed start for this occurrence.
     var startedAt: Date?
-    /// Actual duration in seconds for this occurrence, when completed
-    /// after a start tap.
+    /// Actual duration in seconds for this occurrence.
+    /// Finishing without a start tap registers zero,
+    /// matching its start and end both being the
+    /// finishing moment; the definition's previous
+    /// measured duration is left untouched then.
     var actualSeconds: Int?
     /// Actual start recorded at completion, kept after
     /// finishing so the list can show when it really ran.
     /// Finishing without a start tap records the finishing
-    /// moment here as both start and end (and leaves
-    /// `actualSeconds` nil). Nil in older data and while
-    /// unfinished; separate from `startedAt`, which only
-    /// means running now.
+    /// moment here as both start and end. Nil in older
+    /// data and while unfinished; separate from
+    /// `startedAt`, which only means running now.
     var actualStartedAt: Date? = nil
     /// When it expired past its deadline, if it did.
     var expiredAt: Date?
@@ -3486,11 +3501,12 @@ final class TaskStore: ObservableObject {
     /// (list, widget, Watch, Live Activity, notification,
     /// shortcut, pause): the actual start and end stay
     /// registered after finishing. Started before finishing
-    /// keeps that start and its duration; finished without
-    /// starting records `date` as both start and end, with
-    /// no duration, so the definition's previous duration
-    /// is untouched. Freezes the definition version first,
-    /// exactly as the in-app actions do.
+    /// keeps that start, registers `date` as the end and
+    /// its duration; finished without starting registers
+    /// `date` as both start and end and zero seconds as
+    /// the duration, leaving the definition's previous
+    /// measured duration untouched. Freezes the definition
+    /// version first, exactly as the in-app actions do.
     private nonisolated static func recordCompletionInState(
         _ state: inout State, at index: Int, date: Date,
         paused: Bool = false
@@ -3509,7 +3525,7 @@ final class TaskStore: ObservableObject {
             }
         } else {
             state.occurrences[index].actualStartedAt = date
-            state.occurrences[index].actualSeconds = nil
+            state.occurrences[index].actualSeconds = 0
         }
         freezeOccurrence(at: index, in: &state)
         state.occurrences[index].status = .completed
@@ -3545,7 +3561,7 @@ final class TaskStore: ObservableObject {
             if let existing = state.occurrences[index].startedAt, existing <= date {
                 return true
             }
-            state.occurrences[index].startedAt = date
+            state.occurrences[index].applyStart(at: date)
         case "complete", "completed", "done":
             guard state.occurrences[index].status == .pending else { return false }
             recordCompletionInState(&state, at: index, date: date)
@@ -5682,9 +5698,8 @@ final class TaskStore: ObservableObject {
             guard occurrence.status == .pending else { return }
             // Starting a dateless task taken out for today
             // puts it back into today's targets, like a site.
-            occurrence.skippedAt = nil
             if let existing = occurrence.startedAt, existing <= date { return }
-            occurrence.startedAt = date
+            occurrence.applyStart(at: date)
         }
     }
 
@@ -5913,19 +5928,31 @@ final class TaskStore: ObservableObject {
             // keep that version as its one-off definition.
             Self.freezeOccurrence(at: index, in: &state)
         }
+        // Back to how it was before finishing: a task that
+        // had been started is running again from its actual
+        // start, a startless one is simply unfinished. A
+        // startless completion registered the same moment
+        // as start and end (zero seconds), so only a start
+        // strictly before the end was really running. The
+        // completion registration goes either way. Judged
+        // before the end is cleared below.
+        let runningStart: Date?
+        if let actualStartedAt =
+            state.occurrences[index].actualStartedAt,
+           let completedAt =
+            state.occurrences[index].completedAt,
+           actualStartedAt < completedAt,
+           state.occurrences[index].pausedCompletion != true {
+            runningStart = actualStartedAt
+        } else {
+            runningStart = nil
+        }
         state.occurrences[index].status = .pending
         state.occurrences[index].completedAt = nil
         state.occurrences[index].skippedAt = nil
         state.occurrences[index].expiredAt = nil
         state.occurrences[index].finishedLogicalDay = nil
-        // Back to how it was before finishing: a task that
-        // had been started is running again from its actual
-        // start, a startless one is simply unfinished. The
-        // completion registration goes either way.
-        state.occurrences[index].startedAt =
-            state.occurrences[index].actualSeconds != nil
-                && state.occurrences[index].pausedCompletion != true
-            ? state.occurrences[index].actualStartedAt : nil
+        state.occurrences[index].startedAt = runningStart
         state.occurrences[index].actualStartedAt = nil
         state.occurrences[index].actualSeconds = nil
         state.occurrences[index].hasFinishedBefore = true
@@ -6314,6 +6341,69 @@ final class TaskStore: ObservableObject {
                 kind: .task, sourceID: cardID, name: newText)
         }
         return currentState.card(for: occurrence)
+    }
+
+    /// Saves edited actual start/end for one
+    /// occurrence, from the occurrence editor's 実績
+    /// section. A pending occurrence that gained or
+    /// moved its start lands in the same running
+    /// state as a start tap, through applyStart; the
+    /// earliest-start guard of a start tap does not
+    /// apply, because this is an explicit correction.
+    /// A completed occurrence edits its recorded
+    /// start/end, the duration is recalculated, and
+    /// the finished logical day and done-history
+    /// entry follow the corrected end. Skipped and
+    /// expired occurrences are not touched here:
+    /// whether entering a start revives them is not
+    /// decided, and the editor does not offer it.
+    func applyActualTimingEdit(cardID: UUID,
+                               actualStartedAt: Date?,
+                               completedAt: Date?) {
+        guard let index = occurrences.firstIndex(
+            where: { $0.id == cardID }) else { return }
+        var occurrence = occurrences[index]
+        switch occurrence.status {
+        case .pending:
+            guard let actualStartedAt else { return }
+            occurrence.applyStart(at: actualStartedAt)
+            occurrences[index] = occurrence
+            save()
+        case .completed:
+            let oldEnd = occurrence.completedAt
+            let oldDay = occurrence.finishedLogicalDay
+                ?? oldEnd.map {
+                    DayBoundary.operationLogicalDay(at: $0)
+                }
+            occurrence.actualStartedAt = actualStartedAt
+            occurrence.completedAt = completedAt
+            occurrence.actualSeconds = editedActualSeconds(
+                startedAt: actualStartedAt,
+                completedAt: completedAt)
+            occurrence.finishedLogicalDay = completedAt.map {
+                DayBoundary.operationLogicalDay(at: $0)
+            }
+            occurrences[index] = occurrence
+            save()
+            if completedAt != oldEnd, let completedAt {
+                if let oldDay {
+                    DoneHistoryStore.remove(
+                        kind: .task, sourceID: cardID,
+                        logicalDay: oldDay)
+                }
+                if let definition = currentState
+                    .displayDefinition(for: occurrence) {
+                    DoneHistoryStore.record(
+                        kind: .task, sourceID: cardID,
+                        name: EffectiveTaskValues(
+                            definition: definition,
+                            occurrence: occurrence).text,
+                        at: completedAt)
+                }
+            }
+        case .skipped, .expired, .deleted:
+            return
+        }
     }
 
     /// 「繰り返し設定に戻す」: drops every override of one
@@ -7984,6 +8074,9 @@ struct TaskOccurrenceEditView: View {
                       String, Date?) -> Void)? = nil
     /// 「繰り返し設定に戻す」: clears this occurrence's overrides.
     var onResetOverrides: (() -> Void)? = nil
+    /// Edited actual start/end from the 実績 section,
+    /// called on save only when they changed.
+    var onSaveActualTiming: ((Date?, Date?) -> Void)? = nil
     /// Past list only: reopen / delete this finished
     /// occurrence, from this screen only (no swipe or
     /// long-press route), each behind its confirmation.
@@ -8018,6 +8111,13 @@ struct TaskOccurrenceEditView: View {
     @State private var autoExpire: Bool
     @State private var memo: String
     @State private var shortcutName: String
+    /// Actual start/end as the 実績 section shows
+    /// them: a completed occurrence shows its
+    /// recorded start and end; a pending one shows
+    /// its running start (or blank) and no end;
+    /// skipped/expired show both blank.
+    @State private var actualStartedAt: Date?
+    @State private var actualCompletedAt: Date?
     /// The day this occurrence belongs to (its effective
     /// day), or nil when its date field is blank.
     @State private var occurrenceDay: Date?
@@ -8051,6 +8151,8 @@ struct TaskOccurrenceEditView: View {
         var memo: String
         var shortcutName: String
         var occurrenceDay: Date?
+        var actualStartedAt: Date?
+        var actualCompletedAt: Date?
     }
 
     init(card: TaskCardData,
@@ -8065,6 +8167,7 @@ struct TaskOccurrenceEditView: View {
                        TaskDeadlineKind, Int?, Int?, Bool, String,
                        String, Date?) -> Void)? = nil,
          onResetOverrides: (() -> Void)? = nil,
+         onSaveActualTiming: ((Date?, Date?) -> Void)? = nil,
          onReopen: (() -> Void)? = nil,
          onDeleteOccurrence: (() -> Void)? = nil,
          mode: Mode = .editOccurrence,
@@ -8084,6 +8187,7 @@ struct TaskOccurrenceEditView: View {
         self.taskTags = taskTags
         self.onSaveEdit = onSaveEdit
         self.onResetOverrides = onResetOverrides
+        self.onSaveActualTiming = onSaveActualTiming
         self.onReopen = onReopen
         self.onDeleteOccurrence = onDeleteOccurrence
         self.navigationContext = navigationContext
@@ -8115,6 +8219,18 @@ struct TaskOccurrenceEditView: View {
         _autoExpire = State(initialValue: effective.storedAutoExpires)
         _memo = State(initialValue: effective.memo)
         _shortcutName = State(initialValue: effective.shortcutName ?? "")
+        let initialActualStartedAt: Date? =
+            card.isCompleted
+            ? card.occurrence.actualStartedAt
+            : (card.isPending
+                ? card.occurrence.startedAt : nil)
+        let initialActualCompletedAt: Date? =
+            card.isCompleted
+            ? card.occurrence.completedAt : nil
+        _actualStartedAt = State(
+            initialValue: initialActualStartedAt)
+        _actualCompletedAt = State(
+            initialValue: initialActualCompletedAt)
         // The date field shows the actual calendar date of
         // the logical day plus start time, so a task for the
         // 12/26 logical day starting 12/27 3:00 (4:00
@@ -8148,7 +8264,9 @@ struct TaskOccurrenceEditView: View {
             shortcutName: effective.shortcutName ?? "",
             occurrenceDay: initialOccurrenceDay.map {
                 calendar.startOfDay(for: $0)
-            }))
+            },
+            actualStartedAt: initialActualStartedAt,
+            actualCompletedAt: initialActualCompletedAt))
         _pendingMoveDirection = State(initialValue: nil)
     }
 
@@ -8179,6 +8297,12 @@ struct TaskOccurrenceEditView: View {
     private var validationMessage: String? {
         if text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             return "名前を入力してください。"
+        }
+        if mode == .editOccurrence,
+           let message = actualTimingValidationMessage(
+               startedAt: actualStartedAt,
+               completedAt: actualCompletedAt) {
+            return message
         }
         if hasEstimate {
             guard let estimate = Int(estimateText
@@ -8213,6 +8337,13 @@ struct TaskOccurrenceEditView: View {
             shortcutName,
             occurrenceDay
         )
+        if mode == .editOccurrence,
+           actualStartedAt != initialSnapshot.actualStartedAt
+            || actualCompletedAt
+                != initialSnapshot.actualCompletedAt {
+            onSaveActualTiming?(
+                actualStartedAt, actualCompletedAt)
+        }
     }
 
     private var currentSnapshot: EditSnapshot {
@@ -8237,7 +8368,9 @@ struct TaskOccurrenceEditView: View {
             shortcutName: shortcutName,
             occurrenceDay: occurrenceDay.map {
                 calendar.startOfDay(for: $0)
-            })
+            },
+            actualStartedAt: actualStartedAt,
+            actualCompletedAt: actualCompletedAt)
     }
 
     private var hasUnsavedChanges: Bool {
@@ -8437,14 +8570,16 @@ struct TaskOccurrenceEditView: View {
                         LabeledContent("前回の実際時間",
                                        value: actualDurationText(lastActual))
                     }
-                    if mode == .editOccurrence,
-                       let startedAt = card.occurrence.startedAt, card.isPending {
-                        LabeledContent(
-                            "開始",
-                            value: startedAt.formatted(
-                                .dateTime.hour(.twoDigits(amPM: .omitted))
-                                    .minute(.twoDigits)))
-                    }
+                }
+                if mode == .editOccurrence {
+                    ActualTimingEditSection(
+                        startedAt: $actualStartedAt,
+                        completedAt: $actualCompletedAt,
+                        canAddStart:
+                            initialSnapshot.actualStartedAt == nil
+                            && (card.isPending
+                                || card.isCompleted),
+                        canEditEnd: card.isCompleted)
                 }
                 Section {
                     OptionalTaskDateRow(
@@ -8770,6 +8905,8 @@ struct TaskOccurrenceNavigationView: View {
                       Int?, TaskDeadlineKind, Int?, Int?, Bool,
                       String, String, Date?) -> TaskCardData?)? = nil
     var onResetOverrides: ((TaskCardData) -> Void)? = nil
+    var onSaveActualTiming:
+        ((TaskCardData, Date?, Date?) -> Void)? = nil
     var onReopen: ((TaskCardData) -> Void)? = nil
     var onDeleteOccurrence: ((TaskCardData) -> Void)? = nil
     /// The latest repeat definition behind a card, when it
@@ -8828,6 +8965,8 @@ struct TaskOccurrenceNavigationView: View {
                        Int?, TaskDeadlineKind, Int?, Int?, Bool,
                        String, String, Date?) -> TaskCardData?)? = nil,
          onResetOverrides: ((TaskCardData) -> Void)? = nil,
+         onSaveActualTiming:
+            ((TaskCardData, Date?, Date?) -> Void)? = nil,
          onReopen: ((TaskCardData) -> Void)? = nil,
          onDeleteOccurrence: ((TaskCardData) -> Void)? = nil,
          editableDefinition: @escaping (TaskCardData)
@@ -8850,6 +8989,7 @@ struct TaskOccurrenceNavigationView: View {
         self.canEditDefinition = canEditDefinition
         self.onSaveEdit = onSaveEdit
         self.onResetOverrides = onResetOverrides
+        self.onSaveActualTiming = onSaveActualTiming
         self.onReopen = onReopen
         self.onDeleteOccurrence = onDeleteOccurrence
         self.editableDefinition = editableDefinition
@@ -8997,6 +9137,40 @@ struct TaskOccurrenceNavigationView: View {
                 },
                 onResetOverrides: onResetOverrides.map { reset in
                     { reset(card) }
+                },
+                onSaveActualTiming: onSaveActualTiming.map {
+                    save in
+                    { startedAt, completedAt in
+                        save(card, startedAt, completedAt)
+                        // Keep this sequence's card in step,
+                        // so coming back shows the saved
+                        // actual times, not the opening ones.
+                        if let savedIndex = items.firstIndex(
+                            where: {
+                                if case .card(let itemCard) = $0 {
+                                    return itemCard.id == card.id
+                                }
+                                return false
+                            }),
+                           case .card(var saved) =
+                               items[savedIndex] {
+                            if saved.isCompleted {
+                                saved.occurrence
+                                    .actualStartedAt = startedAt
+                                saved.occurrence.completedAt =
+                                    completedAt
+                                saved.occurrence.actualSeconds =
+                                    editedActualSeconds(
+                                        startedAt: startedAt,
+                                        completedAt: completedAt)
+                            } else if saved.isPending,
+                                      let startedAt {
+                                saved.occurrence.applyStart(
+                                    at: startedAt)
+                            }
+                            items[savedIndex] = .card(saved)
+                        }
+                    }
                 },
                 onReopen: onReopen.map { reopen in
                     { reopen(card) }
