@@ -432,7 +432,7 @@ struct PomodoroView: View {
                         alert: model.settings
                             .effectiveBreakEndAlert,
                         keyPath: \.breakEndAlert)
-                    SettingsExplanationView("音だけ鳴らすは、アプリが動いているときだけ鳴ります。アプリが止められていると鳴らないことがあります。通常通知と音だけ鳴らすは通知全体スイッチに従い、マナーモードでも音源を鳴らすは通知全体がオフでも鳴ります。マナーモードでも鳴らす場合はアラーム表示と停止ボタンが出て、止めるまで音が繰り返されることがあります。")
+                    SettingsExplanationView("終了時の知らせ：鳴らし方で、止められているときの扱いが変わります。「音だけ鳴らす」はアプリが動いているときだけ鳴り、アプリが止められていると鳴らないことがあります。通常通知と「音だけ鳴らす」は通知全体スイッチに従います。「マナーモードでも音源を鳴らす」は通知全体がオフでも鳴り、アラーム表示と停止ボタンが出て、止めるまで音が繰り返されることがあります。")
                     if model.settings.effectiveFocusEndAlert.mode
                             == .alarm
                         || model.settings.effectiveBreakEndAlert.mode

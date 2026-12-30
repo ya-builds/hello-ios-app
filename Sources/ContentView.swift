@@ -8037,7 +8037,7 @@ struct ContentView: View {
         } header: {
             Text("テーマ・アイコン・キャラクター")
         } footer: {
-            SettingsExplanationView("自動の季節テーマは季節とイベント期間に合わせて変わります。スタンプで解放されるものは今までどおりで、ポイントを使うと欲しいものから先に解放できます。")
+            SettingsExplanationView("テーマ解放：自動は季節・イベントで変わります。スタンプで解放されるものは今までどおりで、ポイントを使うと欲しいものから先に解放できます。")
         }
     }
 
@@ -8081,7 +8081,7 @@ struct ContentView: View {
             .tint(.primary)
             .pickerStyle(.menu)
             OverdueColorPicker(selection: listOverdueColorBinding)
-            SettingsExplanationView("開始時刻や期限を過ぎたとき、一覧の再生・一時停止アイコンの色です。ロック画面・Dynamic Island・ウィジェットの超過の色とは別に設定できます。")
+            SettingsExplanationView("一覧の超過色：開始・期限を過ぎたアイコンの色です。ロック画面・Dynamic Island・ウィジェットの超過の色とは別に設定できます。")
             Toggle("一言を表示", isOn: $showPhrase)
             Toggle("済みの進捗を表示", isOn: $showDoneProgress)
             Toggle("バーを表示", isOn: $showProgressBar)
@@ -8385,7 +8385,7 @@ struct ContentView: View {
                         .font(.caption)
                         .foregroundStyle(shortcutTaskAddConfirmation ? Color.secondary : Color.orange)
                 }
-                SettingsExplanationView("どちらも最初はオフです。許可したときだけ、リンクやショートカットからタスクを追加できます。確認画面は最初は「あり」です（共有シートからのサイト追加は最初は「なし」で、意図して違います）。リンクからの追加は1分間に3件までです。確認画面を開いている間は次のリンクを受け付けません。ショートカットからの追加も同じく1分間に3件までです。")
+                SettingsExplanationView("外部からのタスク追加：許可した入口だけ、最初はオフです。リンクとショートカットは別々に許可します。確認画面は最初は「あり」です（共有シートからのサイト追加は最初は「なし」で、意図して違います）。追加はどちらも1分間に3件までで、確認画面を開いている間は次のリンクを受け付けません。")
             }
             DisclosureGroup("共有シート", isExpanded: behaviorExpansion("shareSite")) {
                 Picker("共有シート追加の確認画面", selection: $shareSiteConfirmation) {
@@ -8509,7 +8509,7 @@ struct ContentView: View {
                     get: { appLockEnabled },
                     set: { on in Task { await setAppLockEnabled(on) } }
                 ))
-                SettingsExplanationView("オンにすると、アプリを開くときにFace ID（使えないときはパスコード）で確認します。共有シートやショートカットから追加するときも確認します。最初はオフです。")
+                SettingsExplanationView("Face IDロック：開くときと追加時に確認します。Face IDが使えないときはパスコードで確認し、共有シートやショートカットから追加するときも確認します。最初はオフです。")
                 if appLockEnabled {
                     Picker("ロックするタイミング", selection: $appLockDelayMinutes) {
                         ForEach(AppSettings.choices(.appLockDelayMinutes),
@@ -8568,7 +8568,7 @@ struct ContentView: View {
         Section {
             Toggle("対象がないタグを隠す", isOn: $hideEmptyTags)
         } footer: {
-            SettingsExplanationView("オンにすると、通常一覧のタグ選択で、対象のサイトもタスクもないタグを隠します。「なし」も対象で、「すべて」は常に出ます。選択中のタグがなくなったら「すべて」に戻ります。")
+            SettingsExplanationView("空タグを隠す：対象がないタグだけ隠します。オンにすると、通常一覧のタグ選択で対象のサイトもタスクもないタグを隠します。「なし」も対象で、「すべて」は常に出ます。選択中のタグがなくなったら「すべて」に戻ります。")
         }
         Section {
             ForEach(order, id: \.self) { category in
@@ -8593,7 +8593,7 @@ struct ContentView: View {
         } header: {
             Text("タグとバッジ対象")
         } footer: {
-            SettingsExplanationView("行を押すとタグ編集が開きます。ドラッグで並び替えられます。順番はタグバーに反映されます。各タグの下に、今日は済みの対象が出ます。「すべてと連動」のタグは「すべて」の過ごし方をそのまま使います。過ごし方は土日・祝日と設定→動作→基本動作で登録した期間で決まり、平日・土日は曜日のみです。ここで設定すると、標準のバッジ対象よりこの設定が優先されます。任意サイトは入りません。")
+            SettingsExplanationView("タグとバッジ対象：並び・過ごし方・優先順位の設定です。行を押すとタグ編集が開き、ドラッグで並び替えられます。順番はタグバーに反映され、各タグの下に「今日は済み」の対象が出ます。「すべてと連動」のタグは「すべて」の過ごし方をそのまま使います。過ごし方は土日・祝日と、設定→動作→基本動作で登録した期間で決まり、平日・土日は曜日のみです。ここで設定すると、標準のバッジ対象よりこの設定が優先されます。任意サイトは入りません。")
         }
     }
     .environment(\.editMode, .constant(.active))
@@ -8796,7 +8796,7 @@ struct ContentView: View {
                                 publishWidgetSnapshot()
                                 publishWatchSnapshot()
                             }))
-                        SettingsExplanationView("オフにすると、このタグが付いたサイト・タスクは「すべて」の一覧に出なくなります。このタグ自体を選んだときは出ます。バッジ・通知・記録は変わりません。")
+                        SettingsExplanationView("「すべて」に含める：オフのタグは「すべて」に出ません。このタグ自体を選んだときは出ます。バッジ・通知・記録は変わりません。")
                     }
                 }
                 Section {
@@ -9239,7 +9239,7 @@ struct ContentView: View {
                 }
             }
             .tint(.primary)
-            SettingsExplanationView("タスクの写真と今日の一言の写真を、表示のためにメモリへためておく量の上限です。それぞれこの上限までため、超えた分は古いものから手放して、必要になったら写真ファイルから読み直します。写真ファイル自体は消えません。上の「キャッシュ掃除」はサイト側の記録（Webキャッシュ）の掃除で、こちらとは別です。")
+            SettingsExplanationView("写真キャッシュ上限：メモリにためる量で、写真は消えません。タスクの写真と今日の一言の写真を、それぞれこの上限までためます。超えた分は古いものから手放し、必要になったら写真ファイルから読み直します。上の「キャッシュ掃除」はサイト側の記録（Webキャッシュ）の掃除で、こちらとは別です。")
         }
         DataDiagnosticResetSectionsView(
             diagnosticExpanded: $diagnosticSectionExpanded,
@@ -9581,7 +9581,7 @@ struct ContentView: View {
                             if !name.isEmpty { setCharacterName(name) }
                         }
                     }
-                    SettingsExplanationView("解放前でも姿が見えます。解放はどれも\(PointPrices.character)ポイント／スタンプ\(StampPrices.character)個で、系統ごとに1体は最初から選べます（今\(rewardPoints.balance)ポイント）。")
+                    SettingsExplanationView("キャラクター解放：解放前も姿が見えます。解放はどれも\(PointPrices.character)ポイント／スタンプ\(StampPrices.character)個で、系統ごとに1体は最初から選べます（今\(rewardPoints.balance)ポイント）。")
                     ForEach(CharacterCatalog.groups) { group in
                         Text(group.title).font(.caption.weight(.semibold)).foregroundStyle(.secondary)
                         LazyVGrid(columns: [GridItem(.adaptive(minimum: 72), spacing: 8)], spacing: 10) {
@@ -15166,6 +15166,7 @@ extension URL: @retroactive Identifiable { public var id: String { absoluteStrin
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("7.108", ["設定画面の説明を見直しました。"]),
         ("7.107", ["過ごし方の期間変更と編集を見直しました。", "過ごし方の全体確認カレンダーを追加しました。"]),
         ("7.106", ["同期コピー先を複数登録できるようにしました。", "小説画面の表示切替と、ちらちらする問題を見直しました。", "設定画面の説明を見直しました。"]),
         ("7.105", ["一覧画面のスクロールを見直しました。", "小説の話数をテーブルに持ち、保存したページごとに一覧の数字が変わるようにしました。", "設定に「写真キャッシュの上限」を追加しました。", "背景写真の読み直しを見直しました。"]),
@@ -17266,7 +17267,7 @@ struct LinkEditView: View {
                         SiteIndividualSettings
                             .skipRefetchIfSavedTitle,
                         isOn: $draft.skipRefetchIfSaved)
-                    SettingsExplanationView("オンでは、保存してあるページは開くときも更新確認でも取り直しません。ただし更新確認では、最後のページだけは次へを見つけるために確認します。まだ保存していないページの取得と、手動の再取得はします。オフでは、保存してあるかどうかに関係なく取得して変更がないか確認します。")
+                    SettingsExplanationView("保存ページ再取得：オンでは保存済みを取り直しません。開くときも更新確認でも取り直しませんが、更新確認では最後のページだけ、次へを見つけるために確認します。まだ保存していないページの取得と、手動の再取得はします。オフでは、保存してあるかどうかに関係なく取得して変更がないか確認します。")
                     Picker("保存ページの消し方", selection: $draft.savedPageDeleteMode) {
                         Text("全部消せる").tag("all")
                         Text("既読は消せる").tag("read")
@@ -17274,7 +17275,7 @@ struct LinkEditView: View {
                     }
                     .tint(.primary)
                     .pickerStyle(.menu)
-                    SettingsExplanationView("自動では消えません。既読は現在のページより前だけを消します。「消さない」は通常の保存ページ削除メニューで消せないための設定で、サイト削除が確定したときや設定の全削除では保存ページも消えます。")
+                    SettingsExplanationView("保存ページの消し方：自動では消えず、選んだ範囲だけ消せます。「既読は消せる」は現在のページより前だけを消します。「消さない」は通常の保存ページ削除メニューで消せないための設定で、サイト削除が確定したときや設定の全削除では保存ページも消えます。")
                 }
                 if NovelStore.shared.isNovelURLString(draft.urlString) {
                     Section("小説モード") {
@@ -17294,7 +17295,7 @@ struct LinkEditView: View {
                             }
                         }
                         .tint(.primary)
-                        SettingsExplanationView("このサイトの表示です。サイトの設定が優先し、「ドメインの設定に従う」のときはドメインの表示を使います。テキスト表示は画像あり／画像なしから選べます。抽出できていないページは、テキスト表示が選ばれていてもページ表示になります。読んでいる画面の右上メニューの「表示切替」と同じ設定で、どちらで変えても連動します。")
+                        SettingsExplanationView("サイトの表示切替：サイト設定が優先し、右上メニューと連動します。「ドメインの設定に従う」のときはドメインの表示を使います。テキスト表示は画像あり／画像なしから選べます。抽出できていないページは、テキスト表示が選ばれていてもページ表示になります。")
                         if original != nil {
                         Button(role: .destructive) {
                             showingSavedPageDeleteConfirmation = true
@@ -18469,7 +18470,7 @@ struct ReminderListView: View, Equatable {
                 } header: {
                     Text("未完了通知")
                 } footer: {
-                    SettingsExplanationView("残りがなくなると止まります。あとから追加した場合、今日の通知タイミングが残っていればその時刻に、残っていなければ追加した時点で通知します。ルールを右へスワイプすると複製できます。複製はオフで元の真下に入ります。")
+                    SettingsExplanationView("未完了通知：回数が尽きると止まります。あとから追加した場合、今日の通知タイミングが残っていればその時刻に、残っていなければ追加した時点で通知します。ルールを右へスワイプすると複製でき、複製はオフで元の真下に入ります。")
                 }
 
                 Section("署名更新") {
@@ -18520,7 +18521,7 @@ struct ReminderListView: View, Equatable {
                 } header: {
                     Text("バックアップ")
                 } footer: {
-                    SettingsExplanationView("バックアップすると数え直します。まだバックアップしていない場合は、オンにした日から数えます。通知をタップするとデータ画面のバックアップ欄が開きます。")
+                    SettingsExplanationView("バックアップ通知：最後のバックアップから数えます。バックアップすると数え直し、まだバックアップしていない場合はオンにした日から数えます。通知をタップすると、データ画面のバックアップ欄が開きます。")
                 }
 
                 Section("リマインダー") {
@@ -18599,7 +18600,7 @@ struct ReminderListView: View, Equatable {
                 } header: {
                     Text("時報")
                 } footer: {
-                    SettingsExplanationView("決めた時刻に音で知らせます。同じ時刻の時報を複数登録でき、時刻順（同じ時刻では過ごし方順）に並びます。右へスワイプすると複製できます。複製はオフで元の真下に入ります。「音だけ鳴らす」と通常通知は通知全体スイッチに従い、音だけはアプリが止められていると鳴らないことがあります。「マナーモードでも音源を鳴らす」は通知全体がオフでも鳴り、アラーム表示と停止ボタンが出て、止めるまで繰り返されることがあります。日替わり時刻より前の時報は、前日分の過ごし方で判定します。")
+                    SettingsExplanationView("時報：決めた時刻に音で知らせます。同じ時刻の時報を複数登録でき、時刻順（同じ時刻では過ごし方順）に並びます。右へスワイプすると複製でき、複製はオフで元の真下に入ります。「音だけ鳴らす」と通常通知は通知全体スイッチに従い、音だけはアプリが止められていると鳴らないことがあります。「マナーモードでも音源を鳴らす」は通知全体がオフでも鳴り、アラーム表示と停止ボタンが出て、止めるまで繰り返されることがあります。日替わり時刻より前の時報は、前日分の過ごし方で判定します。")
                 }
 
                 Section {
@@ -18648,7 +18649,7 @@ struct ReminderListView: View, Equatable {
                 } header: {
                     Text("通知の整理")
                 } footer: {
-                    SettingsExplanationView("オンにすると、日替わり処理で昨日までの未完了通知・リマインダー・時報・ポモドーロ終了通知を消します。今日分、署名期限、バックアップ通知は消えません。クリアしても通知設定は消えません。再作成で今の設定から作り直せます。ポモドーロの通知と時報のアラームは消えません。")
+                    SettingsExplanationView("通知の整理：昨日までの古い通知を日替わりで消します。オンにすると、昨日までの未完了通知・リマインダー・時報・ポモドーロ終了通知を消します。今日分、署名期限、バックアップ通知は消えません。「通知をクリア」しても通知設定は消えず、「通知を再作成」で今の設定から作り直せます。手動クリアでは、ポモドーロの通知と時報のアラームは消えません。")
                 }
 
                 Section("通知許可") {

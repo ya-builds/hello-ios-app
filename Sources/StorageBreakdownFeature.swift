@@ -613,7 +613,7 @@ struct StorageBreakdownView: View {
         } header: {
             Text("カテゴリ別")
         } footer: {
-            SettingsExplanationView("合計は概算で、iPhoneの設定画面のアプリ容量とは一致しません。削除はこの画面では行わず、設定→データの各ボタンやお掃除確認から行ってください。")
+            SettingsExplanationView("保存内容の合計：概算で、iPhoneの容量表示とは一致しません。削除はこの画面では行わず、設定→データの各ボタンやお掃除確認から行ってください。")
         }
     }
 
@@ -838,7 +838,7 @@ struct StoragePageListView: View {
             } header: {
                 Text("\(group.pageCount)ページ")
             } footer: {
-                SettingsExplanationView("最初に保存した順です。URLをタップするとコピーできます。「目録のみ」は、目録には残っているが保存ファイルがないページです。")
+                SettingsExplanationView("保存ページ一覧：保存した順で、URLはコピーできます。最初に保存した順に並び、URLをタップするとコピーできます。「目録のみ」は、目録には残っているが保存ファイルがないページです。")
             }
         }
         .navigationTitle(group.title)

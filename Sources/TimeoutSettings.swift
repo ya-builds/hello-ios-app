@@ -301,7 +301,7 @@ struct TimeoutSettingsView: View {
                         }
                     }
                 } footer: {
-                    SettingsExplanationView("更新は同じ処理で、画面とバッチでこの値だけが変わります。制限時間を過ぎた取得は失敗として捨て、次回の更新で再試行します。ドメイン枠の期限を過ぎた取得結果も保存しません。")
+                    SettingsExplanationView("制限時間：画面とバッチで値だけ変えられます。更新は同じ処理で、画面とバッチでこの値だけが変わります。制限時間を過ぎた取得は失敗として捨て、次回の更新で再試行します。ドメイン枠の期限を過ぎた取得結果も保存しません。")
                 }
                 Section {
                     Button("初期値に戻す", role: .destructive) {

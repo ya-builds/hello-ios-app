@@ -647,7 +647,7 @@ struct TimeSignalEditView: View {
                     Text("鳴らし方")
                 } footer: {
                     VStack(alignment: .leading, spacing: 4) {
-                        SettingsExplanationView("「音だけ鳴らす」は通知を出さずに音だけ鳴らします。アプリが止められていると鳴らないことがあります（通常通知には変わりません）。\n\n「マナーモードでも音源を鳴らす」はアラーム表示と停止ボタンが出て、止めるまで繰り返されることがあります。通知全体がオフでも鳴ります。")
+                        SettingsExplanationView("鳴らし方：音だけ／マナーモードでも鳴らすの違いです。「音だけ鳴らす」は通知を出さずに音だけ鳴らします。アプリが止められていると鳴らないことがあります（通常通知には変わりません）。\n\n「マナーモードでも音源を鳴らす」は通知全体がオフでも鳴り、アラーム表示と停止ボタンが出て、止めるまで繰り返されることがあります。")
                         if draft.announcement.mode == .alarm {
                             Text(AnnouncementAlarmScheduler
                                 .authorizationNote(

@@ -3723,14 +3723,14 @@ struct BackupSettingsSection: View {
                     systemImage: "archivebox")
             }
             .disabled(store.isRunning || !store.isConfigured)
-            SettingsExplanationView("バックアップはZIPファイルです。保存ページは頻度設定に従って含め、「保存ページも含めてバックアップ」では頻度に関係なく、その時点の保存ページを全部含めます。含めたファイルの名前の末尾は「-full」になります。新しいウィジェットの初期値は含みますが、長押しで個別に変えたウィジェット設定は、設定の初期化とバックアップの対象外です。")
+            SettingsExplanationView("バックアップの中身：ZIPで、保存ページは頻度設定に従います。「保存ページも含めてバックアップ」では頻度に関係なく、その時点の保存ページを全部含め、ファイル名の末尾が「-full」になります。新しいウィジェットの初期値は含みますが、長押しで個別に変えたウィジェット設定は、設定の初期化とバックアップの対象外です。")
             Button { onRestore() } label: {
                 Label("リストア", systemImage: "arrow.counterclockwise")
             }
             Button { onImportTasks() } label: {
                 Label("タスクを取り込む", systemImage: "square.and.arrow.down")
             }
-            SettingsExplanationView("タスク取り込みファイル（JSON）を選ぶと、内容を確認してから追加だけ行います。今あるタスクは消えたり置き換わったりしません。")
+            SettingsExplanationView("タスク取り込み：追加だけで、今あるタスクは消えません。JSONファイルを選ぶと、内容を確認してから追加します。今あるタスクが置き換わることもありません。")
             Toggle("Cookieを含める", isOn: $store.includeCookies)
             if store.includeCookies {
                 Text("サイトにログインした状態（Cookie）がバックアップファイルに入ります。ファイルが漏れると、ログインを乗っ取られる危険があります。")
@@ -3747,7 +3747,7 @@ struct BackupSettingsSection: View {
                     .font(.footnote)
                     .foregroundStyle(.red)
             }
-            SettingsExplanationView("ショートカットの「バックアップする（裏）」で、選んだ曜日だけ実行されます。今すぐバックアップは曜日を無視します。古い分は世代数まで減らしますが、このアプリが作ったファイルだけが対象です。")
+            SettingsExplanationView("裏バックアップの曜日：選んだ曜日だけ実行します。「今すぐバックアップ」は曜日を無視します。古いバックアップは世代数まで減らしますが、このアプリが作ったファイルだけが対象です。")
             DisclosureGroup("同期コピー先") {
                 if store.syncDestinations.isEmpty {
                     Text("未設定")
@@ -3819,7 +3819,7 @@ struct BackupSettingsSection: View {
                         }
                     }
                 }
-                SettingsExplanationView("バックアップのあと、保存先フォルダのバックアップを上から順に各同期コピー先へ合わせます。オフのコピー先と、Wi-Fi時のみがオンでWi-Fiでないコピー先は飛ばし、次回のバックアップで合わせます。このアプリが作ったファイルだけが対象です。")
+                SettingsExplanationView("同期コピー：バックアップ後、上から順に合わせます。オフのコピー先と、「Wi-Fi時のみ」がオンでWi-Fiでないコピー先は飛ばし、次回のバックアップで合わせます。このアプリが作ったファイルだけが対象です。")
             }
             .environment(\.editMode, $syncEditMode)
             NavigationLink {
@@ -3861,7 +3861,7 @@ struct BackupSettingsSection: View {
                         .tag(Int(choice.value) ?? 7)
                 }
             }
-            SettingsExplanationView("精算済みのポイント付与記録を、操作した日からこの日数を過ぎたら日替わり処理で消します。未精算のウィジェット／Watch操作は消しません。お掃除確認からまとめて消すこともできます。")
+            SettingsExplanationView("ポイント記録の保持：精算済みだけ、期限を過ぎたら消します。操作した日からこの日数を過ぎた分を、日替わり処理で消します。未精算のウィジェット／Watch操作は消しません。お掃除確認からまとめて消すこともできます。")
         }
         .fileImporter(
             isPresented: $showingFolderPicker,
@@ -4109,7 +4109,7 @@ struct BackgroundShortcutGuideSection: View {
         Section {
             DisclosureGroup("裏で動くショートカットの作り方",
                             isExpanded: $isExpanded) {
-                SettingsExplanationView("ショートカットアプリの「オートメーション」で、時刻を指定してこのアプリのアクションを実行する形にします。オートメーションは「すぐに実行」にし、実行通知はオフにすると静かです。複数を続けて実行するときは、日替わり処理→サイト全更新→ホーム画面更新→バックアップの順にしてください。サイト全更新で最新を取ってから、ホーム画面更新で表示を合わせるためです。")
+                SettingsExplanationView("裏ショートカット：オートメーションで時刻を指定して実行します。「すぐに実行」にし、実行通知をオフにすると静かです。複数を続けて実行するときは、日替わり処理→サイト全更新→ホーム画面更新→バックアップの順にしてください。サイト全更新で最新を取ってから、ホーム画面更新で表示を合わせるためです。")
                 guideRow(
                     "日替わり処理（裏）",
                     "アプリの日の区切り時刻の少しあとに実行します。ウィジェット／Watchで押した操作の反映、期限切れの終了、昨日の記録、今日のタスク作成、天気の確認、通知予約の作り直しをします。通知設定で「日替わり処理で昨日分の通知を消す」がオンのときは、昨日までの未完了通知・リマインダー・ポモドーロ終了通知も消します。")

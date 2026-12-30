@@ -528,7 +528,7 @@ struct DayPeriodManagementView: View {
                             }
                     }
 
-                    SettingsExplanationView("登録先を選ぶと、\(style.name)の期間を追加・変更・削除したときに、そのカレンダーへ1日ごとの終日予定として反映します。すでに登録済みの期間はまとめて入れません。")
+                    SettingsExplanationView("カレンダー登録：期間の変更を終日予定へ反映します。登録先を選ぶと、\(style.name)の期間を追加・変更・削除したときに、そのカレンダーへ1日ごとの終日予定として反映します。すでに登録済みの期間はまとめて入れません。")
                 }
 
                 Button {
@@ -867,7 +867,7 @@ struct DayPeriodManagementView: View {
         NavigationStack {
             ScrollView {
                 VStack(spacing: 16) {
-                    SettingsExplanationView("登録していない日は、土日と祝日が\(restStyleName)、それ以外の平日が\(normalStyleName)です。年末年始など自分の予定に合わせて期間を登録できます。")
+                    SettingsExplanationView("過ごし方の決まり方：未登録日は土日・祝日と平日で決まります。登録していない日は、土日と祝日が\(restStyleName)、それ以外の平日が\(normalStyleName)です。年末年始など、自分の予定に合わせて期間を登録できます。")
 
                     styleTabs
 
@@ -1321,7 +1321,7 @@ struct DayKindNotificationStartEditor: View {
                             displayedComponents: .hourAndMinute)
                     }
                 } footer: {
-                    SettingsExplanationView("\(kind.label)の未完了通知だけを、指定した時刻まで止めます。時報とリマインダーは今まで通りです。日替わり時刻より前の時刻は「いつも通り」と同じです。")
+                    SettingsExplanationView("通知開始時刻：未完了通知だけ指定時刻まで止めます。\(kind.label)の未完了通知だけを止め、時報とリマインダーは今まで通りです。日替わり時刻より前の時刻は「いつも通り」と同じです。")
                 }
             }
             .navigationTitle("\(kind.label)の通知開始時刻")
