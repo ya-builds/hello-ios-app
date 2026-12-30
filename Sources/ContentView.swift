@@ -157,6 +157,14 @@ struct LinkItem: Identifiable, Codable, Equatable {
     /// into existing sites. A recorded choice wins
     /// over the domain default.
     var novelOpeningDisplay: String? = nil
+    /// When this site's pages last increased: for a
+    /// novel, when its known total or furthest saved
+    /// episode rose; for an ordinary site, when a
+    /// newly fetched page was first saved. Nil in
+    /// data from before this field existed and until
+    /// the next such increase; nothing backfills it
+    /// from older saved pages.
+    var lastPageIncreasedAt: Date? = nil
 
     enum CodingKeys: String, CodingKey {
         case id, title, urlString, isPinned, lastOpenedAt, category,
@@ -168,10 +176,10 @@ struct LinkItem: Identifiable, Codable, Equatable {
              savedPageDeleteMode, deletionPendingAt, doneLogicalDay,
              contentsURLStrings, contentsURLString, baseEpisode,
              novelShowImages, skipRefetchIfSaved,
-             novelOpeningDisplay
+             novelOpeningDisplay, lastPageIncreasedAt
     }
 
-    init(id: UUID = UUID(), title: String, urlString: String, isPinned: Bool = false, lastOpenedAt: Date? = nil, category: String? = "勉強", tags: [String]? = nil, checkTiming: String? = nil, lastCheckedAt: Date? = nil, pageZoom: Double? = nil, memo: String? = nil, isLinkBroken: Bool? = nil, createdAt: Date? = nil, isArchived: Bool? = nil, doneAt: Date? = nil, skippedAt: Date? = nil, isOptional: Bool? = nil, isUpdateExcluded: Bool? = nil, startHour: Int? = nil, startMinute: Int? = nil, estimateMinutes: Int? = nil, startedAt: Date? = nil, lastActualSeconds: Int? = nil, actualStartedAt: Date? = nil, actualSeconds: Int? = nil, savedPageDeleteMode: String? = nil, deletionPendingAt: Date? = nil, doneLogicalDay: Date? = nil, contentsURLString: String? = nil, baseEpisode: Int? = nil, contentsURLStrings: [String]? = nil, novelShowImages: Bool? = nil, skipRefetchIfSaved: Bool? = nil, novelOpeningDisplay: String? = nil) {
+    init(id: UUID = UUID(), title: String, urlString: String, isPinned: Bool = false, lastOpenedAt: Date? = nil, category: String? = "勉強", tags: [String]? = nil, checkTiming: String? = nil, lastCheckedAt: Date? = nil, pageZoom: Double? = nil, memo: String? = nil, isLinkBroken: Bool? = nil, createdAt: Date? = nil, isArchived: Bool? = nil, doneAt: Date? = nil, skippedAt: Date? = nil, isOptional: Bool? = nil, isUpdateExcluded: Bool? = nil, startHour: Int? = nil, startMinute: Int? = nil, estimateMinutes: Int? = nil, startedAt: Date? = nil, lastActualSeconds: Int? = nil, actualStartedAt: Date? = nil, actualSeconds: Int? = nil, savedPageDeleteMode: String? = nil, deletionPendingAt: Date? = nil, doneLogicalDay: Date? = nil, contentsURLString: String? = nil, baseEpisode: Int? = nil, contentsURLStrings: [String]? = nil, novelShowImages: Bool? = nil, skipRefetchIfSaved: Bool? = nil, novelOpeningDisplay: String? = nil, lastPageIncreasedAt: Date? = nil) {
         self.id = id
         self.title = title
         self.urlString = urlString
@@ -206,9 +214,91 @@ struct LinkItem: Identifiable, Codable, Equatable {
         self.novelShowImages = novelShowImages
         self.skipRefetchIfSaved = skipRefetchIfSaved
         self.novelOpeningDisplay = novelOpeningDisplay
+        self.lastPageIncreasedAt = lastPageIncreasedAt
         // Keep the list and the single-URL form in step
         // whichever one the caller supplied.
         setContentsURLStrings(registeredContentsURLStrings)
+    }
+
+    /// The one site ordering for the list sort modes,
+    /// shared by the iPhone list, the widget snapshot
+    /// (foreground and background) and the Watch
+    /// snapshot, so the surfaces cannot drift apart.
+    /// Pinned sites stay first in every mode; ties
+    /// keep manual order (`manualOrder`, or the pool's
+    /// own order when the caller already holds it).
+    /// 直近順 and 手動順 are pinned-then-manual here:
+    /// the near mixing with tasks happens afterwards,
+    /// over this order. 直近順（更新日時） puts sites
+    /// whose pages increased most recently first,
+    /// with unrecorded sites behind the recorded
+    /// ones.
+    static func sortedForList(
+        _ pool: [LinkItem], mode: String,
+        manualOrder: [UUID: Int]? = nil
+    ) -> [LinkItem] {
+        pool.enumerated().sorted { lhs, rhs in
+            let left = lhs.element
+            let right = rhs.element
+            if left.isPinned != right.isPinned {
+                return left.isPinned && !right.isPinned
+            }
+            switch mode {
+            case "nearUpdated":
+                switch (left.lastPageIncreasedAt,
+                        right.lastPageIncreasedAt) {
+                case let (leftDate?, rightDate?)
+                    where leftDate != rightDate:
+                    return leftDate > rightDate
+                case (_?, nil):
+                    return true
+                case (nil, _?):
+                    return false
+                default:
+                    break
+                }
+            case "recent":
+                let leftDate = left.lastOpenedAt
+                    ?? .distantPast
+                let rightDate = right.lastOpenedAt
+                    ?? .distantPast
+                if leftDate != rightDate {
+                    return leftDate > rightDate
+                }
+            case "oldestChecked":
+                let leftDate = left.lastCheckedAt
+                    ?? .distantPast
+                let rightDate = right.lastCheckedAt
+                    ?? .distantPast
+                if leftDate != rightDate {
+                    return leftDate < rightDate
+                }
+            case "name":
+                let order = left.title
+                    .localizedStandardCompare(right.title)
+                if order != .orderedSame {
+                    return order == .orderedAscending
+                }
+            case "added":
+                let leftDate = left.createdAt
+                    ?? .distantPast
+                let rightDate = right.createdAt
+                    ?? .distantPast
+                if leftDate != rightDate {
+                    return leftDate > rightDate
+                }
+            default:
+                break
+            }
+            let leftOrder = manualOrder?[left.id]
+                ?? lhs.offset
+            let rightOrder = manualOrder?[right.id]
+                ?? rhs.offset
+            if leftOrder != rightOrder {
+                return leftOrder < rightOrder
+            }
+            return lhs.offset < rhs.offset
+        }.map(\.element)
     }
 
     var tagNames: [String] {
@@ -498,6 +588,10 @@ extension LinkItem {
         novelOpeningDisplay = container.tolerantOptional(
             String.self, forKey: .novelOpeningDisplay,
             label: "小説の表示切替",
+            recordMissing: false)
+        lastPageIncreasedAt = container.tolerantOptional(
+            Date.self, forKey: .lastPageIncreasedAt,
+            label: "ページが増えた日時",
             recordMissing: false)
         if let novelOpeningDisplay,
            NovelOpeningDisplay(
@@ -1902,10 +1996,14 @@ final class LinkStore: ObservableObject {
                 != item.registeredContentsURLStrings {
             if !oldSiblingIDs.isEmpty {
                 NovelStore.shared
-                    .handleSavedPagesChanged(oldSiblingIDs)
+                    .handleSavedPagesChanged(
+                        oldSiblingIDs,
+                        recordsPageIncrease: false)
             }
             NovelStore.shared
-                .refreshEpisodeNumbers(for: item)
+                .refreshEpisodeNumbers(
+                    for: item,
+                    recordsPageIncrease: false)
         }
     }
 
@@ -4681,31 +4779,8 @@ struct ContentView: View {
              item.urlString.localizedCaseInsensitiveContains(query) ||
              item.tagNames.contains { $0.localizedCaseInsensitiveContains(query) })
         }
-        let sorted: [LinkItem]
-        switch sortModeRaw {
-        case "recent":
-            sorted = filtered.sorted {
-                if $0.isPinned != $1.isPinned { return $0.isPinned && !$1.isPinned }
-                return ($0.lastOpenedAt ?? .distantPast) > ($1.lastOpenedAt ?? .distantPast)
-            }
-        case "oldestChecked":
-            sorted = filtered.sorted {
-                if $0.isPinned != $1.isPinned { return $0.isPinned && !$1.isPinned }
-                return ($0.lastCheckedAt ?? .distantPast) < ($1.lastCheckedAt ?? .distantPast)
-            }
-        case "name":
-            sorted = filtered.sorted {
-                if $0.isPinned != $1.isPinned { return $0.isPinned && !$1.isPinned }
-                return $0.title.localizedStandardCompare($1.title) == .orderedAscending
-            }
-        case "added":
-            sorted = filtered.sorted {
-                if $0.isPinned != $1.isPinned { return $0.isPinned && !$1.isPinned }
-                return ($0.createdAt ?? .distantPast) > ($1.createdAt ?? .distantPast)
-            }
-        default:
-            sorted = filtered
-        }
+        let sorted = LinkItem.sortedForList(
+            filtered, mode: sortModeRaw)
         if showingTodayRemainingOnly {
             let targetIDs = todayTargetIDs()
             return sorted.filter { targetIDs.contains($0.id) && !$0.isDoneToday && !$0.isSkippedToday }
@@ -4842,7 +4917,8 @@ struct ContentView: View {
         applyDoneDisplay: Bool = true
     ) -> [VisibleEntry] {
         var entries = taskCards.map(VisibleEntry.task) + items.map(VisibleEntry.site)
-        if forceNear || sortModeRaw == "near" {
+        if forceNear || sortModeRaw == "near"
+            || sortModeRaw == "nearUpdated" {
             // 直近順 mixes tasks and sites, using the same
             // range/priority rule as the Live Activity and the
             // widget. Started entries come first in their
@@ -4981,13 +5057,22 @@ struct ContentView: View {
     private func makeScheduleEntries(
         allCards: [TaskCardData]
     ) -> [VisibleEntry] {
+        let scheduleSites = store.sortedItems.filter {
+            $0.isArchived != true
+                && matchesTagFilter(
+                    tags: $0.tagNames,
+                    allowsUntagged: true)
+        }
         let ordered = makeVisibleEntries(
-            items: store.sortedItems.filter {
-                $0.isArchived != true
-                    && matchesTagFilter(
-                        tags: $0.tagNames,
-                        allowsUntagged: true)
-            },
+            // The schedule list keeps the near mixing
+            // whatever the sort setting says; with
+            // 直近順（更新日時） chosen, its sites enter
+            // that mixing in page-increase order, as in
+            // the other forms.
+            items: sortModeRaw == "nearUpdated"
+                ? LinkItem.sortedForList(
+                    scheduleSites, mode: sortModeRaw)
+                : scheduleSites,
             taskCards: allCards.filter {
                 matchesTagFilter(
                     tags: [$0.effective.tag],
@@ -6957,31 +7042,11 @@ struct ContentView: View {
     }
 
     private func widgetSortedSites(_ pool: [LinkItem]) -> [LinkItem] {
-        switch sortModeRaw {
-        case "recent":
-            return pool.sorted {
-                if $0.isPinned != $1.isPinned { return $0.isPinned && !$1.isPinned }
-                return ($0.lastOpenedAt ?? .distantPast) > ($1.lastOpenedAt ?? .distantPast)
-            }
-        case "oldestChecked":
-            return pool.sorted {
-                if $0.isPinned != $1.isPinned { return $0.isPinned && !$1.isPinned }
-                return ($0.lastCheckedAt ?? .distantPast) < ($1.lastCheckedAt ?? .distantPast)
-            }
-        case "name":
-            return pool.sorted {
-                if $0.isPinned != $1.isPinned { return $0.isPinned && !$1.isPinned }
-                return $0.title.localizedStandardCompare($1.title) == .orderedAscending
-            }
-        case "added":
-            return pool.sorted {
-                if $0.isPinned != $1.isPinned { return $0.isPinned && !$1.isPinned }
-                return ($0.createdAt ?? .distantPast) > ($1.createdAt ?? .distantPast)
-            }
-        default:
-            let order = Dictionary(uniqueKeysWithValues: store.sortedItems.enumerated().map { ($1.id, $0) })
-            return pool.sorted { (order[$0.id] ?? 0) < (order[$1.id] ?? 0) }
-        }
+        LinkItem.sortedForList(
+            pool, mode: sortModeRaw,
+            manualOrder: Dictionary(
+                uniqueKeysWithValues: store.sortedItems
+                    .enumerated().map { ($1.id, $0) }))
     }
 
     /// Snapshot for the iPhone widget: today plus the next seven
@@ -16556,7 +16621,7 @@ extension URL: @retroactive Identifiable { public var id: String { absoluteStrin
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
-        ("7.113", ["バックアップ欄の表示とタップ範囲を直しました。", "診断画面の表示を見直しました。", "予定一覧の時刻が更新されない問題を直しました。", "小説の大きい文字で折り返し表示を直しました。", "サイトを追加の名前と初期値を見直しました。", "新しいタスクの既定値を見直しました。", "タスクの写真の位置を見直しました。", "目次ページだけの登録から更新を始められるようにしました。", "繰り返し設定の削除の表示を見直しました。", "サイトの長押しメニューを見直しました。", "目次から1話目を設定できるようにしました。", "小説サイトも再生の対象にしました。", "再生中のボタンの表示を見直しました。", "小説のページデータ破棄の既定値を見直しました。", "予定一覧に更新日時とページ数を表示しました。", "保存ページ削除後の話数と目次の取得を直しました。", "小説画面のスワイプでページ切替できるようにしました。", "小説のテキスト表示でHTMLが見える問題を直しました。"]),
+        ("7.113", ["バックアップ欄の表示とタップ範囲を直しました。", "診断画面の表示を見直しました。", "予定一覧の時刻が更新されない問題を直しました。", "小説の大きい文字で折り返し表示を直しました。", "サイトを追加の名前と初期値を見直しました。", "新しいタスクの既定値を見直しました。", "タスクの写真の位置を見直しました。", "目次ページだけの登録から更新を始められるようにしました。", "繰り返し設定の削除の表示を見直しました。", "サイトの長押しメニューを見直しました。", "目次から1話目を設定できるようにしました。", "小説サイトも再生の対象にしました。", "再生中のボタンの表示を見直しました。", "小説のページデータ破棄の既定値を見直しました。", "予定一覧に更新日時とページ数を表示しました。", "保存ページ削除後の話数と目次の取得を直しました。", "小説画面のスワイプでページ切替できるようにしました。", "小説のテキスト表示でHTMLが見える問題を直しました。", "直近順（更新日時）を追加しました。"]),
         ("7.112", ["予定一覧でタグ絞り込みが効くようにし、行のタグ表示を消しました。", "編集画面で実績の開始・終了時刻を直せるようにしました。", "完了した時刻と実績時間の登録を見直しました。", "テーマに合わせて行の背景色が変わるようにし、色見本を直しました。", "水色などの単色テーマと、イベントテーマを追加しました。"]),
         ("7.111", ["予定一覧を追加しました。", "完了した時刻を表示するようにしました。", "お掃除で抽出済みHTMLを消せるようにしました。", "同期コピー先の登録と、設定画面の説明文の開閉を見直しました。", "関係ないファイルの読み込みをエラーにするようにしました。"]),
         ("7.110", ["小説画面からサイトを更新できるようにしました。", "小説の更新確認と表示を見直しました。", "一覧の一括更新で、順番待ちのサイトも分かるようにしました。", "小説画面のメニューから、開いているページを登録できるようにしました。"]),
@@ -19597,7 +19662,9 @@ struct LinkEditView: View {
                 skipRefetchIfSaved: draft.skipRefetchIfSaved,
                 novelOpeningDisplay:
                     draft.novelDisplayChoice == "domain"
-                    ? nil : draft.novelDisplayChoice
+                    ? nil : draft.novelDisplayChoice,
+                lastPageIncreasedAt:
+                    original?.lastPageIncreasedAt
         ))
         dismiss()
     }

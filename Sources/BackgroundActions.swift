@@ -1548,32 +1548,12 @@ todayTags.includes(tags: item.tagNames)
         let calendar = Calendar.current
         let sortMode = AppSettings.string(.sortMode)
         func sortedSites(_ pool: [LinkItem]) -> [LinkItem] {
-            switch sortMode {
-            case "recent":
-                return pool.sorted {
-                    if $0.isPinned != $1.isPinned { return $0.isPinned && !$1.isPinned }
-                    return ($0.lastOpenedAt ?? .distantPast) > ($1.lastOpenedAt ?? .distantPast)
-                }
-            case "oldestChecked":
-                return pool.sorted {
-                    if $0.isPinned != $1.isPinned { return $0.isPinned && !$1.isPinned }
-                    return ($0.lastCheckedAt ?? .distantPast) < ($1.lastCheckedAt ?? .distantPast)
-                }
-            case "name":
-                return pool.sorted {
-                    if $0.isPinned != $1.isPinned { return $0.isPinned && !$1.isPinned }
-                    return $0.title.localizedStandardCompare($1.title) == .orderedAscending
-                }
-            case "added":
-                return pool.sorted {
-                    if $0.isPinned != $1.isPinned { return $0.isPinned && !$1.isPinned }
-                    return ($0.createdAt ?? .distantPast) > ($1.createdAt ?? .distantPast)
-                }
-            default:
-                let order = Dictionary(uniqueKeysWithValues:
-                    linkStore.sortedItems.enumerated().map { ($1.id, $0) })
-                return pool.sorted { (order[$0.id] ?? 0) < (order[$1.id] ?? 0) }
-            }
+            LinkItem.sortedForList(
+                pool, mode: sortMode,
+                manualOrder: Dictionary(
+                    uniqueKeysWithValues:
+                        linkStore.sortedItems.enumerated()
+                            .map { ($1.id, $0) }))
         }
 
         // Today's finished count and target total for the

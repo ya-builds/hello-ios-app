@@ -2109,7 +2109,8 @@ final class NovelStore: ObservableObject {
                 object: nil)
         }
         groupCache = nil
-        refreshEpisodeNumbers(for: updated)
+        refreshEpisodeNumbers(
+            for: updated, recordsPageIncrease: false)
         return registration(for: item.id) ?? updated
     }
 
@@ -2133,7 +2134,8 @@ final class NovelStore: ObservableObject {
         CoreDatabase.copyNovelContentsRecords(
             from: sourceID, to: targetID)
         if let target = registration(for: targetID) {
-            refreshEpisodeNumbers(for: target)
+            refreshEpisodeNumbers(
+                for: target, recordsPageIncrease: false)
         }
     }
 
@@ -2144,6 +2146,25 @@ final class NovelStore: ObservableObject {
     /// the version; the archive store's own signal
     /// (`handleSavedPagesChanged`) refreshes the
     /// numbers for every entrance, including those.
+    /// Whether a numbers refresh may stamp a site's
+    /// page-increase date. `numbersChange` is an
+    /// entrance that can learn a larger total /
+    /// furthest saved episode (acquisition, unified
+    /// check, prefetch, contents, movement): it
+    /// stamps only against a held numbers row, so
+    /// merely counting a site for the first time
+    /// (opening it after an upgrade, a restore, a
+    /// domain change) never invents an increase.
+    /// `savedPageIncrease` is the archive store's
+    /// signal that a fetched page was first saved:
+    /// with no held row yet, that save itself is the
+    /// increase the date records.
+    private enum PageIncreaseRecord {
+        case none
+        case numbersChange
+        case savedPageIncrease(Set<UUID>)
+    }
+
     func noteSavedPagesChanged(for item: LinkItem? = nil) {
         savedPagesVersion += 1
         if let item {
@@ -2174,7 +2195,11 @@ final class NovelStore: ObservableObject {
     /// Each saved page signals separately, so during
     /// prefetch the row's total / furthest saved /
     /// difference move one episode at a time.
-    func handleSavedPagesChanged(_ ids: Set<UUID>?) {
+    func handleSavedPagesChanged(
+        _ ids: Set<UUID>?,
+        increasedSiteIDs: Set<UUID> = [],
+        recordsPageIncrease: Bool = true
+    ) {
         savedPagesVersion += 1
         guard let ids else {
             refreshAllEpisodeNumbers()
@@ -2187,7 +2212,28 @@ final class NovelStore: ObservableObject {
             // its held numbers go with it.
             storeEpisodeNumbers(nil, for: id)
         }
-        refreshEpisodeNumbers(clustersOf: items)
+        if recordsPageIncrease {
+            // An ordinary site has no total / furthest
+            // figures: a newly fetched page first
+            // saved is its page increase. A novel
+            // site stamps inside the numbers refresh
+            // below, only when its total or furthest
+            // saved episode actually rose, so saving
+            // a contents page alone does not count.
+            let ordinaryIncreased = Set(items.filter {
+                increasedSiteIDs.contains($0.id)
+                    && !isNovel($0)
+            }.map(\.id))
+            if !ordinaryIncreased.isEmpty {
+                stampPageIncrease(
+                    ids: ordinaryIncreased, at: Date())
+            }
+        }
+        refreshEpisodeNumbers(
+            clustersOf: items,
+            record: recordsPageIncrease
+                ? .savedPageIncrease(increasedSiteIDs)
+                : .none)
     }
 
     /// Refreshes one registration and its same-URL
@@ -2195,7 +2241,10 @@ final class NovelStore: ObservableObject {
     /// taken as current (a just-edited base page is
     /// not read back from the database); siblings are
     /// loaded by ID only.
-    func refreshEpisodeNumbers(for item: LinkItem) {
+    func refreshEpisodeNumbers(
+        for item: LinkItem,
+        recordsPageIncrease: Bool = true
+    ) {
         var group = [item]
         if let key = SameURLSiteGroup.key(for: item) {
             let siblingIDs = Set(
@@ -2212,7 +2261,10 @@ final class NovelStore: ObservableObject {
                     })
             group += CoreDatabase.loadSites(ids: siblingIDs)
         }
-        refreshEpisodeNumbers(group: group)
+        refreshEpisodeNumbers(
+            group: group,
+            record: recordsPageIncrease
+                ? .numbersChange : .none)
     }
 
     /// Every registration, for the changes that can
@@ -2229,7 +2281,8 @@ final class NovelStore: ObservableObject {
                 storeEpisodeNumbers(nil, for: id)
             }
         }
-        refreshEpisodeNumbers(clustersOf: items)
+        refreshEpisodeNumbers(
+            clustersOf: items, record: .none)
     }
 
     private func registrationsExpandingSameURL(
@@ -2257,7 +2310,8 @@ final class NovelStore: ObservableObject {
     }
 
     private func refreshEpisodeNumbers(
-        clustersOf items: [LinkItem]
+        clustersOf items: [LinkItem],
+        record: PageIncreaseRecord
     ) {
         var clusters: [String: [LinkItem]] = [:]
         for item in items {
@@ -2266,7 +2320,8 @@ final class NovelStore: ObservableObject {
             clusters[key, default: []].append(item)
         }
         for cluster in clusters.values {
-            refreshEpisodeNumbers(group: cluster)
+            refreshEpisodeNumbers(
+                group: cluster, record: record)
         }
     }
 
@@ -2332,7 +2387,8 @@ final class NovelStore: ObservableObject {
     /// relations make the connected range undecided
     /// exactly as before, never guessed.
     private func refreshEpisodeNumbers(
-        group: [LinkItem]
+        group: [LinkItem],
+        record: PageIncreaseRecord
     ) {
         guard !group.isEmpty else { return }
         let contentsKeys = Set(group.flatMap {
@@ -2355,6 +2411,7 @@ final class NovelStore: ObservableObject {
         let rawSegments = catalogueChainSegments(
             group: group, entryByKey: entryByKey,
             contentsKeys: contentsKeys)
+        var pageIncreasedIDs: Set<UUID> = []
         for target in group {
             guard isNovel(target) else {
                 storeEpisodeNumbers(nil, for: target.id)
@@ -2436,17 +2493,104 @@ final class NovelStore: ObservableObject {
             } else {
                 progressText = episodeNumbers.text
             }
+            let numbersRecord = NovelEpisodeNumbersRecord(
+                currentEpisode: current,
+                totalEpisodes:
+                    episodeNumbers.total,
+                furthestSavedEpisode: episodeNumbers
+                    .furthestSavedConnected,
+                difference: difference,
+                progressText: progressText)
+            // The page-increase date moves only when
+            // the known total or the furthest saved
+            // episode rose (1/20(10): the 20 or the
+            // 10 grew). A deletion lowering the
+            // furthest figure, or a total corrected
+            // downwards, is not a page increase.
+            let previous =
+                episodeNumbersByItem[target.id.uuidString]
+            let figuresRose =
+                (numbersRecord.totalEpisodes ?? 0)
+                    > (previous?.totalEpisodes ?? 0)
+                || (numbersRecord.furthestSavedEpisode
+                        ?? 0)
+                    > (previous?.furthestSavedEpisode
+                        ?? 0)
+            let qualifies: Bool
+            switch record {
+            case .none:
+                qualifies = false
+            case .numbersChange:
+                qualifies = previous != nil && figuresRose
+            case .savedPageIncrease(let increasedIDs):
+                qualifies = increasedIDs.contains(target.id)
+                    && (previous != nil
+                        ? figuresRose
+                        : (numbersRecord.totalEpisodes
+                                ?? 0) > 0
+                            || (numbersRecord
+                                    .furthestSavedEpisode
+                                    ?? 0) > 0)
+            }
+            if qualifies {
+                pageIncreasedIDs.insert(target.id)
+            }
             storeEpisodeNumbers(
-                NovelEpisodeNumbersRecord(
-                    currentEpisode: current,
-                    totalEpisodes:
-                        episodeNumbers.total,
-                    furthestSavedEpisode: episodeNumbers
-                        .furthestSavedConnected,
-                    difference: difference,
-                    progressText: progressText),
-                for: target.id)
+                numbersRecord, for: target.id)
         }
+        if !pageIncreasedIDs.isEmpty {
+            stampPageIncrease(
+                ids: pageIncreasedIDs, at: Date())
+        }
+    }
+
+    /// Stamps the page-increase date on the named
+    /// registrations (deletion-pending included, so
+    /// same-URL siblings stay in step), reading the
+    /// latest centre data inside one transaction so
+    /// a parallel check cannot clobber it, and
+    /// announces the change the same way the other
+    /// database entrances do, so the live list and
+    /// the surfaces reload instead of writing a
+    /// stale copy back. A stamp never moves
+    /// backwards.
+    private func stampPageIncrease(
+        ids: Set<UUID>, at date: Date
+    ) {
+        guard !ids.isEmpty else { return }
+        var changed = false
+        try? CoreDatabase.transaction {
+            var data = CoreDatabase.loadLinkData()
+            guard data.hasData else { return }
+            for index in data.items.indices
+            where ids.contains(data.items[index].id) {
+                if date > (data.items[index]
+                    .lastPageIncreasedAt ?? .distantPast) {
+                    data.items[index]
+                        .lastPageIncreasedAt = date
+                    changed = true
+                }
+            }
+            for index in data.deletionPendingItems.indices
+            where ids.contains(
+                data.deletionPendingItems[index].id) {
+                if date > (data.deletionPendingItems[index]
+                    .lastPageIncreasedAt ?? .distantPast) {
+                    data.deletionPendingItems[index]
+                        .lastPageIncreasedAt = date
+                    changed = true
+                }
+            }
+            if changed {
+                CoreDatabase.saveLinkData(data)
+            }
+        }
+        guard changed else { return }
+        groupCache = nil
+        NotificationCenter.default.post(
+            name: Notification.Name(
+                "pocketLink.notificationsChanged"),
+            object: nil)
     }
 
     /// Writes one registration's numbers to the
@@ -2513,10 +2657,13 @@ final class NovelStore: ObservableObject {
         // fetches, so each page's refresh lands before
         // the next page and the list row moves one
         // episode at a time.
-        PageArchiveStore.savedPagesChangedHandler = { ids in
+        PageArchiveStore.savedPagesChangedHandler = {
+            ids, increasedIDs in
             Task { @MainActor in
                 NovelStore.shared
-                    .handleSavedPagesChanged(ids)
+                    .handleSavedPagesChanged(
+                        ids,
+                        increasedSiteIDs: increasedIDs)
             }
         }
     }

@@ -171,32 +171,11 @@ enum WatchEntryBuilder {
             !$0.isDoneToday && !$0.isSkippedToday
                 && linkStore.isShownInAll(tags: $0.tagNames)
         }
-        let sortedSites: [LinkItem]
-        switch sortMode {
-        case "recent":
-            sortedSites = remainingSites.sorted {
-                if $0.isPinned != $1.isPinned { return $0.isPinned && !$1.isPinned }
-                return ($0.lastOpenedAt ?? .distantPast) > ($1.lastOpenedAt ?? .distantPast)
-            }
-        case "oldestChecked":
-            sortedSites = remainingSites.sorted {
-                if $0.isPinned != $1.isPinned { return $0.isPinned && !$1.isPinned }
-                return ($0.lastCheckedAt ?? .distantPast) < ($1.lastCheckedAt ?? .distantPast)
-            }
-        case "name":
-            sortedSites = remainingSites.sorted {
-                if $0.isPinned != $1.isPinned { return $0.isPinned && !$1.isPinned }
-                return $0.title.localizedStandardCompare($1.title) == .orderedAscending
-            }
-        case "added":
-            sortedSites = remainingSites.sorted {
-                if $0.isPinned != $1.isPinned { return $0.isPinned && !$1.isPinned }
-                return ($0.createdAt ?? .distantPast) > ($1.createdAt ?? .distantPast)
-            }
-        default:
-            let order = Dictionary(uniqueKeysWithValues: linkStore.sortedItems.enumerated().map { ($1.id, $0) })
-            sortedSites = remainingSites.sorted { (order[$0.id] ?? 0) < (order[$1.id] ?? 0) }
-        }
+        let sortedSites = LinkItem.sortedForList(
+            remainingSites, mode: sortMode,
+            manualOrder: Dictionary(
+                uniqueKeysWithValues: linkStore.sortedItems
+                    .enumerated().map { ($1.id, $0) }))
         let boundary = DayBoundary(minutes: dayBoundaryMinutes)
         let logicalToday = boundary.logicalDate(for: Date())
         let taskCandidates = taskPool.filter(\.isRemainingToday).map { card in
@@ -236,7 +215,8 @@ enum WatchEntryBuilder {
                 isCandidate: !item.isStartedToday && item.hasStartTime)
         }
         let candidates = taskCandidates + siteCandidates
-        if sortMode == "near" {
+        if sortMode == "near"
+            || sortMode == "nearUpdated" {
             let settings = PomodoroStore.loadSettings()
             return WatchEntryOrdering.nearOrdered(
                 candidates,

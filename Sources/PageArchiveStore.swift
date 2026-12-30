@@ -312,7 +312,11 @@ enum PageArchiveStore {
     /// entrance here (save, deletion, extraction,
     /// transfer, restore placement), with the site IDs
     /// whose pages changed, or nil when every site may
-    /// have changed (all-pages clear, replace restore).
+    /// have changed (all-pages clear, replace restore),
+    /// and the IDs for which this change first saved a
+    /// page that was not held before (a fetched page
+    /// increasing the saved pages, as opposed to an
+    /// overwrite, deletion, transfer or restore).
     /// This is the one signal the novel episode numbers
     /// are refreshed from, so an entrance that forgets
     /// to announce itself cannot leave the list numbers
@@ -322,12 +326,14 @@ enum PageArchiveStore {
     /// synchronously; NovelStore hops to the main actor
     /// and counts from the database catalogue there.
     static var savedPagesChangedHandler:
-        ((Set<UUID>?) -> Void)?
+        ((Set<UUID>?, Set<UUID>) -> Void)?
 
     private static func notifySavedPagesChanged(
-        _ siteIDs: Set<UUID>?
+        _ siteIDs: Set<UUID>?,
+        increasedSiteIDs: Set<UUID> = []
     ) {
-        savedPagesChangedHandler?(siteIDs)
+        savedPagesChangedHandler?(
+            siteIDs, increasedSiteIDs)
     }
 
     /// Proof of when a save began, for the clear race above.
@@ -2503,7 +2509,10 @@ enum PageArchiveStore {
                 + " 重複候補=\(candidates.count) 重複削除=\(duplicateDeleted)/\(duplicateBytes)"
                 + " 重複失敗=\(duplicateFailed) owners=\(ownersSucceeded)"
                 + " 目録更新=\(catalogAttempted)/\(catalogSucceeded)")
-        notifySavedPagesChanged(Set(context.siblingIDs))
+        notifySavedPagesChanged(
+            Set(context.siblingIDs),
+            increasedSiteIDs: existing == nil
+                ? Set(context.siblingIDs) : [])
         return true
     }
 
