@@ -19607,7 +19607,7 @@ struct LinkEditView: View {
                         .operationLogicalDay(at: newStart))
             }
         }
-        if let fetchedContentsURL {
+        if let fetchedContentsURL = draft.fetchedContentsURL {
             // The contents page fetched by
             // 「目次から1話目を設定」 was saved under
             // the contents URL; hand it across to
