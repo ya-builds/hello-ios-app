@@ -6353,8 +6353,14 @@ final class NovelBrowserController: ObservableObject {
             }
             return
         }
+        // Failing to switch this page (no text
+        // held) must not cancel a text choice
+        // already in force: the next episode
+        // would then open as HTML and stay there,
+        // although text display is still chosen.
         switchToTextDisplay(
-            page: page, pageURL: pageURL, item: item)
+            page: page, pageURL: pageURL, item: item,
+            keepTextChoice: isTextDisplay)
     }
 
     /// After the site menu deleted this page's HTML
@@ -6557,6 +6563,12 @@ final class NovelBrowserController: ObservableObject {
                 self?.mergeRecordedLinks()
             }
             .store(in: &pageCancellables)
+        NovelStore.shared.$savedPagesVersion
+            .dropFirst()
+            .sink { [weak self] _ in
+                self?.showTextIfRecordArrived()
+            }
+            .store(in: &pageCancellables)
     }
     private var scannedURL: URL?
     private var restoredURL: URL?
@@ -6593,6 +6605,40 @@ final class NovelBrowserController: ObservableObject {
     /// the base page shifts to that page.
     private var pendingBaseShift:
         (target: URL, baseEpisode: Int)?
+
+    /// Body text for the episode being read was
+    /// saved behind the shown page (the unified
+    /// check, prefetch, or extraction of a held
+    /// page finishing after the display was
+    /// decided): when text display is chosen and
+    /// the HTML is still showing only because no
+    /// text was held at decision time, switch to
+    /// the text now, keeping the reading place
+    /// by ratio. While the gate is up the display
+    /// decision itself handles it, and a page
+    /// display choice is never overridden.
+    private func showTextIfRecordArrived() {
+        guard let page, let item, let currentURL,
+              isTextDisplay, isDetermined,
+              links.isEpisodePage, !isBrowsingContents,
+              scannedURL == currentURL,
+              !page.showingNovelText,
+              !page.showingFailureContent,
+              !page.isLoading, !page.isDisplayCovered,
+              let record = PageArchiveStore.loadNovelText(
+                  itemID: item.id, registeredURL: item.url,
+                  pageURL: currentURL)
+        else { return }
+        pendingTextScrollRatio =
+            scrollMetrics(page: page).ratio
+        pendingPageScrollRatio = nil
+        page.showNovelText(
+            record, pageURL: currentURL,
+            showImages: textShowsImages)
+        countdown = nil
+        setRemainingSeconds(nil)
+        wake()
+    }
 
     /// The unified check (or prefetch) recorded
     /// new previous / next relations behind the

@@ -16556,7 +16556,7 @@ extension URL: @retroactive Identifiable { public var id: String { absoluteStrin
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
-        ("7.113", ["バックアップ欄の表示とタップ範囲を直しました。", "診断画面の表示を見直しました。", "予定一覧の時刻が更新されない問題を直しました。", "小説の大きい文字で折り返し表示を直しました。", "サイトを追加の名前と初期値を見直しました。", "新しいタスクの既定値を見直しました。", "タスクの写真の位置を見直しました。", "目次ページだけの登録から更新を始められるようにしました。", "繰り返し設定の削除の表示を見直しました。", "サイトの長押しメニューを見直しました。", "目次から1話目を設定できるようにしました。", "小説サイトも再生の対象にしました。", "再生中のボタンの表示を見直しました。", "小説のページデータ破棄の既定値を見直しました。", "予定一覧に更新日時とページ数を表示しました。", "保存ページ削除後の話数と目次の取得を直しました。", "小説画面のスワイプでページ切替できるようにしました。"]),
+        ("7.113", ["バックアップ欄の表示とタップ範囲を直しました。", "診断画面の表示を見直しました。", "予定一覧の時刻が更新されない問題を直しました。", "小説の大きい文字で折り返し表示を直しました。", "サイトを追加の名前と初期値を見直しました。", "新しいタスクの既定値を見直しました。", "タスクの写真の位置を見直しました。", "目次ページだけの登録から更新を始められるようにしました。", "繰り返し設定の削除の表示を見直しました。", "サイトの長押しメニューを見直しました。", "目次から1話目を設定できるようにしました。", "小説サイトも再生の対象にしました。", "再生中のボタンの表示を見直しました。", "小説のページデータ破棄の既定値を見直しました。", "予定一覧に更新日時とページ数を表示しました。", "保存ページ削除後の話数と目次の取得を直しました。", "小説画面のスワイプでページ切替できるようにしました。", "小説のテキスト表示でHTMLが見える問題を直しました。"]),
         ("7.112", ["予定一覧でタグ絞り込みが効くようにし、行のタグ表示を消しました。", "編集画面で実績の開始・終了時刻を直せるようにしました。", "完了した時刻と実績時間の登録を見直しました。", "テーマに合わせて行の背景色が変わるようにし、色見本を直しました。", "水色などの単色テーマと、イベントテーマを追加しました。"]),
         ("7.111", ["予定一覧を追加しました。", "完了した時刻を表示するようにしました。", "お掃除で抽出済みHTMLを消せるようにしました。", "同期コピー先の登録と、設定画面の説明文の開閉を見直しました。", "関係ないファイルの読み込みをエラーにするようにしました。"]),
         ("7.110", ["小説画面からサイトを更新できるようにしました。", "小説の更新確認と表示を見直しました。", "一覧の一括更新で、順番待ちのサイトも分かるようにしました。", "小説画面のメニューから、開いているページを登録できるようにしました。"]),
@@ -22028,6 +22028,16 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
         showingFailureContent = false
         displayCoverGeneration += 1
         displayExtractionPending = extractionPending
+        // Hide the web view itself in the same
+        // turn, not only through the SwiftUI cover:
+        // a navigation allowed below (a link, back /
+        // forward to a cached page) can render the
+        // fetched HTML before SwiftUI draws the
+        // cover over it, and that one frame is the
+        // flash of the method that was not chosen.
+        // The cover still draws the spinner above
+        // the hidden view.
+        webView.isHidden = true
         isDisplayCovered = true
     }
 
@@ -22043,6 +22053,7 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
         }
         displayExtractionPending = false
         isDisplayCovered = false
+        webView.isHidden = false
     }
 
     /// A display load replacing whatever the
@@ -22067,18 +22078,29 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
     /// page itself if none can be (no markers,
     /// a login screen, a contents page). Nothing
     /// is fetched.
+    @discardableResult
     func beginDisplayExtraction(
         pageURL: URL
-    ) {
+    ) -> Bool {
+        // The page's own host decides, through the
+        // registered-domain judgement extraction
+        // itself uses: a saved page under a sibling
+        // host of the registered one (www. against
+        // the bare host, a redirect's host) still
+        // extracts, instead of showing its HTML
+        // with no extraction ever tried. A page
+        // outside every registered domain (an
+        // external page, the contents page) is not
+        // extracted and shows as the page it is.
         guard novelTextPriority,
-              let host = novelGateHost,
-              pageURL.host?.lowercased()
-                  == host.lowercased(),
+              novelGateHost != nil,
+              NovelStore.shared.registeredDomain(
+                  forHost: pageURL.host) != nil,
               let item = NovelStore.shared
                   .registration(for: itemID),
               !NovelStore.shared.isContentsURL(
                   pageURL, for: item)
-        else { return }
+        else { return false }
         raiseDisplayCover(extractionPending: true)
         let generation = displayLoadGeneration
         let coverGeneration = displayCoverGeneration
@@ -22093,9 +22115,28 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
                   self.displayCoverGeneration
                       == coverGeneration
             else { return }
-            if extracted,
-               let text = self.groupSavedNovelText(
-                   expectedURL: pageURL) {
+            // A held text record decides even when
+            // re-extraction itself made none (the
+            // page data is already gone, or the
+            // markers no longer match): the chosen
+            // display is the text that is held, not
+            // the HTML under the gate. The one
+            // exception is a login screen, which
+            // must show for signing in instead of
+            // being covered by older text.
+            var text = self.groupSavedNovelText(
+                expectedURL: pageURL)
+            if !extracted, text != nil,
+               let html = PageArchiveStore.savedHTML(
+                   itemID: self.itemID,
+                   registeredURL: self.url,
+                   pageURL: pageURL),
+               LoginPageDetector.assess(
+                   url: pageURL, html: html)
+                   .isLikelyLoginPage {
+                text = nil
+            }
+            if let text {
                 // The text load takes the gate
                 // over and lifts it when it
                 // finishes; lifting here would
@@ -22110,6 +22151,7 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
                     generation: coverGeneration)
             }
         }
+        return true
     }
 
     /// Nothing displayable is held and fetching
@@ -22540,15 +22582,37 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
                 decisionHandler(.cancel)
                 return
             }
-            self.showingNovelText = false
-            self.showingFailureContent = false
+            // A move inside the shown page (only
+            // the fragment differs) replaces
+            // nothing: the chosen display stays,
+            // body text included, and no gate
+            // rises for a navigation that may
+            // never report finishing.
             if let currentURL = self.webView.url,
                PageArchiveStore.normalizedPageKey(
                    currentURL)
-                   != PageArchiveStore
-                       .normalizedPageKey(targetURL) {
-                self.beginDisplayCover()
+                   == PageArchiveStore
+                       .normalizedPageKey(targetURL),
+               currentURL.fragment
+                   != targetURL.fragment {
+                decisionHandler(.allow)
+                return
             }
+            self.showingNovelText = false
+            self.showingFailureContent = false
+            // Every other main-frame navigation
+            // fetches a page whose display method
+            // is not decided yet — another
+            // episode, and equally back / forward
+            // or a reload landing on the same
+            // address as the text being read,
+            // whose history entry is the HTML
+            // itself. The gate rises for all of
+            // them; exempting the same address
+            // showed that HTML until the save and
+            // extraction finished, and for good
+            // when keeping the page failed.
+            self.beginDisplayCover()
             self.lastNetworkURL = targetURL
             self.savedPageFallbackAttempted = false
             // Re-seed for the destination origin so
@@ -22772,27 +22836,66 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
                     // it or lifts a gate extraction
                     // is still holding.
                 } else if self.novelTextPriority,
-                   outcome == .kept,
+                   outcome == .kept
+                       || outcome == .saveFailed,
                    self.displayCoverGeneration
                        == coverGeneration,
                    self.displayLoadGeneration
                        == loadGeneration,
                    let targetURL,
-                   let text = self.groupSavedNovelText(
-                       expectedURL: targetURL),
                    let item = NovelStore.shared
                        .registration(for: self.itemID),
                    !NovelStore.shared.isContentsURL(
                        targetURL, for: item) {
-                    // The text load takes the gate
-                    // over and lifts it when it
-                    // finishes.
-                    self.showNovelText(
-                        text.record,
-                        pageURL: text.pageURL,
-                        showImages: NovelStore.shared
-                            .openingTextShowsImages(
-                                for: item))
+                    // Keeping the page can report
+                    // failure while its text is in
+                    // fact held — the save landed
+                    // but could not be verified as
+                    // newer (identical bytes, a
+                    // concurrent check saving the
+                    // same episode first), or the
+                    // archive could not be created
+                    // over a held copy. The held
+                    // text is still the chosen
+                    // display; requiring a verified
+                    // save left the HTML on screen
+                    // for good. A login screen is
+                    // the exception, as in the
+                    // saved-page extraction: it
+                    // shows for signing in.
+                    var text = self.groupSavedNovelText(
+                        expectedURL: targetURL)
+                    if outcome == .saveFailed,
+                       text != nil,
+                       let html = await self.currentHTML(),
+                       LoginPageDetector.assess(
+                           url: targetURL, html: html)
+                           .isLikelyLoginPage {
+                        text = nil
+                    }
+                    if let text {
+                        // The text load takes the
+                        // gate over and lifts it
+                        // when it finishes.
+                        self.showNovelText(
+                            text.record,
+                            pageURL: text.pageURL,
+                            showImages: NovelStore.shared
+                                .openingTextShowsImages(
+                                    for: item))
+                    } else if outcome == .saveFailed,
+                              self.beginDisplayExtraction(
+                                  pageURL: targetURL) {
+                        // No text is held, but a
+                        // held saved page may still
+                        // extract: that extraction
+                        // is part of processing and
+                        // decides under the gate it
+                        // just took over.
+                    } else {
+                        self.endDisplayCover(
+                            generation: coverGeneration)
+                    }
                 } else {
                     self.endDisplayCover(
                         generation: coverGeneration)
