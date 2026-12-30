@@ -6,13 +6,14 @@ import UserNotifications
 import Network
 import WidgetKit
 
-/// One long explanation on a settings screen,
-/// hidden behind a tappable "説明" row until
-/// opened: settings screens stay compact, and the
-/// explanation is one tap away where it belongs.
-/// Every settings screen uses this one component
-/// for its long explanations instead of showing
-/// them all the time or growing its own open/close
+/// One long explanation on a settings screen:
+/// its first line stays visible and a tap expands
+/// the whole text, so settings screens stay
+/// compact without hiding what the explanation
+/// is about behind a bare "説明" row. Every
+/// settings screen uses this one component for
+/// its long explanations instead of showing them
+/// all the time or growing its own open/close
 /// row. Short one-to-two-line notes stay as plain
 /// text beside their setting.
 struct SettingsExplanationView: View {
@@ -24,34 +25,32 @@ struct SettingsExplanationView: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Button {
-                withAnimation { expanded.toggle() }
-            } label: {
-                HStack(spacing: 8) {
-                    Text("説明")
-                    Spacer(minLength: 8)
-                    Image(
-                        systemName: expanded
-                            ? "chevron.up"
-                            : "chevron.down")
-                }
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel(
-                expanded ? "説明を隠す" : "説明を表示する")
-            if expanded {
+        Button {
+            withAnimation { expanded.toggle() }
+        } label: {
+            HStack(alignment: .top, spacing: 8) {
                 Text(text)
                     .font(.caption)
                     .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.leading)
+                    .lineLimit(expanded ? nil : 1)
+                    .truncationMode(.tail)
                     .fixedSize(
                         horizontal: false,
                         vertical: true)
+                Spacer(minLength: 8)
+                Image(
+                    systemName: expanded
+                        ? "chevron.up"
+                        : "chevron.down")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             }
+            .contentShape(Rectangle())
         }
+        .buttonStyle(.plain)
+        .accessibilityLabel(
+            expanded ? "説明を隠す" : "説明を表示する")
     }
 }
 
@@ -212,7 +211,7 @@ struct LinkItem: Identifiable, Codable, Equatable {
     var skipsRefetchIfSaved: Bool {
         skipRefetchIfSaved ?? true
     }
-    /// The site's opening-display choice as the
+    /// The site's display-switch choice as the
     /// menu picker shows it: "domain" while the
     /// site follows its domain's default (nothing
     /// recorded, or an unreadable value), otherwise
@@ -383,13 +382,13 @@ extension LinkItem {
             recordMissing: false)
         novelOpeningDisplay = container.tolerantOptional(
             String.self, forKey: .novelOpeningDisplay,
-            label: "小説の開くときの表示",
+            label: "小説の表示切替",
             recordMissing: false)
         if let novelOpeningDisplay,
            NovelOpeningDisplay(
                rawValue: novelOpeningDisplay) == nil {
             decoder.decodeIssues?.recordUnreadable(
-                "小説の開くときの表示")
+                "小説の表示切替")
             self.novelOpeningDisplay = nil
         }
         // An old backup carries only the single URL: it
@@ -1980,10 +1979,16 @@ struct SettingsBackup: Codable {
     /// Optional so older backup files still decode; missing
     /// keeps this device's current values.
     var backupMain: BackupMainSettings? = nil
-    /// Backup iCloud sync-copy settings. Optional so older
-    /// backup files still decode; missing keeps this
-    /// device's current values.
+    /// The old single sync-copy destination. Kept only so
+    /// older backup files still decode; it is never written
+    /// any more and never restored.
     var backupSync: BackupSyncSettings? = nil
+    /// Sync-copy destinations in execution order. Optional
+    /// so older backup files still decode; missing keeps
+    /// this device's current registrations, while a written
+    /// empty list replaces them with none.
+    var backupSyncDestinations:
+        [BackupSyncDestinationSettings]? = nil
     /// Whether backups include the in-app browser's cookies
     /// (login state). Optional so older backup files still
     /// decode; missing keeps the current value (off unless
@@ -2045,6 +2050,7 @@ struct SettingsBackup: Codable {
              novelEpisodeChainEnds, appearance, behavior,
              tasks, notifications, taskAddPermissions, appLock,
              shareSiteConfirmation, backupMain, backupSync,
+             backupSyncDestinations,
              backupIncludeCookies,
              backupCleanupAfterBackup, pointsRecordRetentionDays,
              photoCacheLimitMB,
@@ -2111,6 +2117,25 @@ struct BackupSyncSettings: Codable {
     }
 }
 
+/// One sync-copy destination as written in a backup: name,
+/// folder (name and security-scoped bookmark), generations
+/// (0 = same as the main backup), Wi-Fi only and the on/off
+/// switch. The last sync time and failure stay on the
+/// device that recorded them.
+struct BackupSyncDestinationSettings: Codable {
+    var name: String = ""
+    var folderName: String = ""
+    var folderBookmark: Data? = nil
+    var generations: Int? = nil
+    var wifiOnly: Bool? = nil
+    var isEnabled: Bool? = nil
+
+    enum CodingKeys: String, CodingKey {
+        case name, folderName, folderBookmark, generations,
+             wifiOnly, isEnabled
+    }
+}
+
 struct CombinedBackup: Codable {
     var links: [LinkItem]
     var settings: SettingsBackup
@@ -2148,6 +2173,32 @@ struct CombinedBackup: Codable {
         case links, settings, dayRecords, dailyNotePhotoDataByDayKey,
              doneHistory, pomodoroRecords, siteStorage, cookies,
              deletionPendingLinks
+    }
+}
+
+extension BackupSyncDestinationSettings {
+    init(from decoder: Decoder) throws {
+        _ = decoder.decodeIssues
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        name = container.tolerant(
+            String.self, forKey: .name, default: "",
+            label: "同期コピー先の名前")
+        folderName = container.tolerant(
+            String.self, forKey: .folderName, default: "",
+            label: "同期コピー先フォルダ")
+        folderBookmark = container.tolerantOptional(
+            Data.self, forKey: .folderBookmark,
+            label: "同期コピー先フォルダ（ブックマーク）")
+        generations = container.tolerantOptionalInt(
+            forKey: .generations,
+            label: "同期コピーの世代数",
+            range: 0...100)
+        wifiOnly = container.tolerantOptional(
+            Bool.self, forKey: .wifiOnly,
+            label: "同期コピーはWi-Fi時のみ")
+        isEnabled = container.tolerantOptional(
+            Bool.self, forKey: .isEnabled,
+            label: "同期コピー先のオンオフ")
     }
 }
 
@@ -2612,6 +2663,7 @@ extension SettingsBackup {
             shareSiteConfirmation: nil,
             backupMain: nil,
             backupSync: nil,
+            backupSyncDestinations: nil,
             backupIncludeCookies: nil,
             backupCleanupAfterBackup: nil,
             pointsRecordRetentionDays: nil,
@@ -2767,9 +2819,15 @@ extension SettingsBackup {
         backupMain = container.tolerantOptional(
             BackupMainSettings.self, forKey: .backupMain,
             label: "本体バックアップ設定")
+        // Read only so an older backup still decodes; the
+        // old single destination is never restored.
         backupSync = container.tolerantOptional(
             BackupSyncSettings.self, forKey: .backupSync,
             label: "同期コピー設定")
+        backupSyncDestinations = container.tolerantOptionalArray(
+            BackupSyncDestinationSettings.self,
+            forKey: .backupSyncDestinations,
+            label: "同期コピー先")
         backupIncludeCookies = container.tolerantOptional(
             Bool.self, forKey: .backupIncludeCookies,
             label: AppSettings.label(.autoBackupIncludeCookies))
@@ -2907,11 +2965,11 @@ extension BackupSyncSettings {
             label: "同期コピー先フォルダ（ブックマーク）")
         generations = container.tolerantOptionalInt(
             forKey: .generations,
-            label: AppSettings.label(.autoBackupSyncGenerations),
+            label: "同期コピーの世代数",
             range: 0...100)
         wifiOnly = container.tolerantOptional(
             Bool.self, forKey: .wifiOnly,
-            label: AppSettings.label(.autoBackupSyncWifiOnly))
+            label: "同期コピーはWi-Fi時のみ")
     }
 }
 
@@ -3504,10 +3562,13 @@ extension PendingBackup {
                 AppSettings.label(.badgeCountMode),
                 "見た目設定", "動作設定",
                 AppSettings.label(.shareSiteConfirmation),
-                "同期コピー設定", "同期コピー先フォルダ",
+                "同期コピー設定", "同期コピー先",
+                "同期コピー先の名前",
+                "同期コピー先フォルダ",
                 "同期コピー先フォルダ（ブックマーク）",
-                AppSettings.label(.autoBackupSyncGenerations),
-                AppSettings.label(.autoBackupSyncWifiOnly),
+                "同期コピーの世代数",
+                "同期コピーはWi-Fi時のみ",
+                "同期コピー先のオンオフ",
                 "本体バックアップ設定", "本体バックアップ先フォルダ",
                 "本体バックアップ先フォルダ（ブックマーク）",
                 AppSettings.label(.autoBackupGenerations),
@@ -13145,7 +13206,8 @@ struct ContentView: View {
             restoreNotices += BackupSettingsStore.shared
                 .importMainSettings(settings.backupMain)
             restoreNotices += BackupSettingsStore.shared
-                .importSyncSettings(settings.backupSync)
+                .importSyncDestinations(
+                    settings.backupSyncDestinations)
             // Missing in an older backup keeps the current
             // value (cookie inclusion stays off unless it
             // was turned on here).
@@ -13807,16 +13869,36 @@ struct ContentView: View {
                 }
                 let deadline = checkBatchDeadline
                 Task {
+                    // Each site's spinner ends when
+                    // its own prefetch ends, not when
+                    // every site's does. The set is
+                    // the one release ledger: the
+                    // per-item callback removes its
+                    // site, and whatever is left after
+                    // the run (a site the run never
+                    // reached) is released once here,
+                    // so no site is released twice or
+                    // left spinning.
+                    var heldIDs = Set(
+                        prefetchItems.map(\.id))
+                    let releaseHeld: (UUID) -> Void = {
+                        id in
+                        if heldIDs.remove(id) != nil {
+                            browserSession
+                                .releaseChecking(id)
+                        }
+                    }
                     let failed = await novelPrefetch.run(
                         items: prefetchItems, mode: .screen,
-                        deadline: deadline
-                    ) { itemID, done, _ in
-                        checkBatchEpisodeDone[itemID] = done
-                        refreshCheckBatchProgress()
-                    }
+                        deadline: deadline,
+                        onItemFinished: releaseHeld,
+                        onProgress: { itemID, done, _ in
+                            checkBatchEpisodeDone[itemID] = done
+                            refreshCheckBatchProgress()
+                        })
                     prefetchBodyFailureIDs.formUnion(failed)
-                    for item in prefetchItems {
-                        browserSession.releaseChecking(item.id)
+                    for id in heldIDs {
+                        browserSession.releaseChecking(id)
                     }
                 }
             } else {
@@ -14695,6 +14777,7 @@ struct ContentView: View {
                 "tasks", "notifications", "taskAddPermissions",
                 "appLock", "shareSiteConfirmation",
                 "backupMain", "backupSync",
+                "backupSyncDestinations",
                 "backupIncludeCookies",
                 "backupCleanupAfterBackup",
                 "pointsRecordRetentionDays",
@@ -15083,6 +15166,7 @@ extension URL: @retroactive Identifiable { public var id: String { absoluteStrin
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("7.106", ["同期コピー先を複数登録できるようにしました。", "小説画面の表示切替と、ちらちらする問題を見直しました。", "設定画面の説明を見直しました。"]),
         ("7.105", ["一覧画面のスクロールを見直しました。", "小説の話数をテーブルに持ち、保存したページごとに一覧の数字が変わるようにしました。", "設定に「写真キャッシュの上限」を追加しました。", "背景写真の読み直しを見直しました。"]),
         ("7.104", ["小説画面の右上メニューがちらちらする問題を直しました。", "一覧から更新したときに本文テキストを抽出するようにしました。", "タスクの編集画面からタスク追加リンクを送れるようにしました。", "小説の開くときの表示をドメインとサイトの両方で設定できるようにしました。", "既定がない小説ドメインへ、他のドメインの設定を選んで追加できるようにしました。"]),
         ("7.103", ["テキスト表示の動きを見直しました。"]),
@@ -17037,6 +17121,11 @@ final class LinkEditDraft: ObservableObject {
     @Published var novelCacheCleared = false
     @Published var savedPageDeleteMode: String
     @Published var skipRefetchIfSaved: Bool
+    /// 表示切替 for this site: "domain" follows the
+    /// domain's choice, otherwise a
+    /// NovelOpeningDisplay raw value. The same
+    /// recorded choice the reading menu switches.
+    @Published var novelDisplayChoice: String
 
     init(item: LinkItem?, categories: [String]) {
         title = item?.title ?? ""
@@ -17060,6 +17149,8 @@ final class LinkEditDraft: ObservableObject {
         estimateText = String(item?.estimateMinutes ?? 10)
         savedPageDeleteMode = item?.savedPageDeleteScope ?? "never"
         skipRefetchIfSaved = item?.skipsRefetchIfSaved ?? true
+        novelDisplayChoice =
+            item?.novelOpeningDisplayChoice ?? "domain"
     }
 }
 
@@ -17184,8 +17275,26 @@ struct LinkEditView: View {
                     .pickerStyle(.menu)
                     SettingsExplanationView("自動では消えません。既読は現在のページより前だけを消します。「消さない」は通常の保存ページ削除メニューで消せないための設定で、サイト削除が確定したときや設定の全削除では保存ページも消えます。")
                 }
-                if let original, NovelStore.shared.isNovelURLString(draft.urlString) {
+                if NovelStore.shared.isNovelURLString(draft.urlString) {
                     Section("小説モード") {
+                        Picker(
+                            "表示切替",
+                            selection: $draft
+                                .novelDisplayChoice
+                        ) {
+                            Text("ドメインの設定に従う")
+                                .tag("domain")
+                            ForEach(
+                                NovelOpeningDisplay
+                                    .allCases
+                            ) { display in
+                                Text(display.label)
+                                    .tag(display.rawValue)
+                            }
+                        }
+                        .tint(.primary)
+                        SettingsExplanationView("このサイトの表示です。サイトの設定が優先し、「ドメインの設定に従う」のときはドメインの表示を使います。テキスト表示は画像あり／画像なしから選べます。抽出できていないページは、テキスト表示が選ばれていてもページ表示になります。読んでいる画面の右上メニューの「表示切替」と同じ設定で、どちらで変えても連動します。")
+                        if original != nil {
                         Button(role: .destructive) {
                             showingSavedPageDeleteConfirmation = true
                         } label: {
@@ -17196,6 +17305,7 @@ struct LinkEditView: View {
                             Text(savedPageDeleteResult)
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
+                        }
                         }
                     }
                 }
@@ -17584,10 +17694,13 @@ struct LinkEditView: View {
                 baseEpisode: Int(draft.baseEpisodeText.trimmingCharacters(in: .whitespacesAndNewlines)),
                 contentsURLStrings:
                     contentsURLs.map(\.absoluteString),
-                novelShowImages: original?.novelShowImages,
+                novelShowImages:
+                    draft.novelDisplayChoice == "domain"
+                    ? original?.novelShowImages : nil,
                 skipRefetchIfSaved: draft.skipRefetchIfSaved,
                 novelOpeningDisplay:
-                    original?.novelOpeningDisplay
+                    draft.novelDisplayChoice == "domain"
+                    ? nil : draft.novelDisplayChoice
         ))
         dismiss()
     }
@@ -18845,9 +18958,16 @@ struct DataDiagnosticResetSectionsView: View {
                         DiagnosticRecordingStore
                             .mirrorCurrentValue()
                     }
-                Toggle(
-                    AppSettings.label(.backgroundDiagnosticEnabled),
-                    isOn: $backgroundDiagnosticEnabled)
+                // The background switch only means
+                // anything while the overall switch
+                // is on, so it is hidden with it off,
+                // like the backup switch below.
+                if diagnosticEnabled {
+                    Toggle(
+                        AppSettings.label(
+                            .backgroundDiagnosticEnabled),
+                        isOn: $backgroundDiagnosticEnabled)
+                }
                 if diagnosticEnabled
                     && backgroundDiagnosticEnabled {
                     Toggle(
@@ -19845,8 +19965,13 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
         showingNovelText = true
         loadedFromArchive = true
         archivePageURL = pageURL
-        allowNextLocalArchiveNavigation =
-            offlineArchiveMode
+        // The body-text HTML is a local display
+        // load under the page's own URL, online
+        // too: allow that one navigation, or it
+        // is judged a manual novel-page load and
+        // the page itself is fetched back over
+        // the text.
+        allowNextLocalArchiveNavigation = true
         isLoading = true
         loadFailed = false
         webView.loadHTMLString(
@@ -19972,27 +20097,31 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
         let isMainFrame = navigationAction.targetFrame?.isMainFrame == true
         let isHTTP = targetURL?.scheme == "http"
             || targetURL?.scheme == "https"
+        // A local display load (saved page, or the
+        // extracted body text shown in its place)
+        // arrives as a main-frame navigation to the
+        // page's own URL; let that one through,
+        // online or offline. Only that page itself,
+        // never another page of the same host: a
+        // script or redirect inside the shown page
+        // must not slip an unsaved page in as if it
+        // were the held one. The allowance is
+        // consumed by this one navigation.
+        if allowNextLocalArchiveNavigation,
+           let targetURL, isHTTP,
+           navigationAction.navigationType == .other,
+           isMainFrame,
+           let archivePageURL,
+           NovelLinkDetector.samePath(
+               targetURL, archivePageURL) {
+            allowNextLocalArchiveNavigation = false
+            decisionHandler(.allow)
+            return
+        }
         if offlineArchiveMode, let targetURL, isHTTP {
-            // The saved page itself arrives as a local
-            // main-frame navigation to its original URL;
-            // let that one through. Links, redirects,
-            // script navigations and subframes must not
-            // fetch from the network while offline.
-            if allowNextLocalArchiveNavigation,
-               navigationAction.navigationType == .other,
-               isMainFrame,
-               let archivePageURL,
-               NovelLinkDetector.samePath(
-                   targetURL, archivePageURL) {
-                // Only the saved page itself, never another
-                // page of the same host: a script or
-                // redirect inside the saved page must not
-                // slip an unsaved page in as if it were
-                // the saved one.
-                allowNextLocalArchiveNavigation = false
-                decisionHandler(.allow)
-                return
-            }
+            // Links, redirects, script navigations
+            // and subframes must not fetch from the
+            // network while offline.
             // Moving to another saved page of the same
             // site (next / previous episode, TOP, episode
             // jump) is served from storage instead of the
@@ -20928,6 +21057,7 @@ struct BrowserView: View {
                 ZStack(alignment: .top) {
                     if currentItem.url != nil {
                         RetainedWebView(page: page)
+                            .equatable()
                             .id(currentItem.id)
                     } else {
                         ContentUnavailableView("URLを開けません", systemImage: "link.badge.plus")
@@ -21074,6 +21204,7 @@ struct BrowserView: View {
                             session.close(currentItem.id)
                             dismiss()
                         })
+                    .equatable()
                 }
             }
             .alert("アクセスしますか？", isPresented: Binding(
@@ -21212,7 +21343,25 @@ private struct BrowserSiteTitleView: View {
 /// Deliberately observes nothing: the novel controller
 /// publishes while reading, and an open menu must not
 /// be rebuilt by those updates.
-private struct BrowserSiteMenuView: View {
+private struct BrowserSiteMenuView: View, Equatable {
+    /// The menu rebuilds only when what it shows
+    /// changes. Parent redraws from update /
+    /// prefetch / connectivity publishes must not
+    /// rebuild (flicker) an open menu; the
+    /// controller and page are the same objects
+    /// for the shown site, and the closures are
+    /// rebuilt by the parent every redraw.
+    static func == (
+        lhs: BrowserSiteMenuView,
+        rhs: BrowserSiteMenuView
+    ) -> Bool {
+        lhs.item == rhs.item
+            && lhs.isNovel == rhs.isNovel
+            && lhs.controller === rhs.controller
+            && lhs.page === rhs.page
+            && lhs.globalPageZoom
+                == rhs.globalPageZoom
+    }
     let item: LinkItem
     let isNovel: Bool
     /// Held without observing, like the rest of this
@@ -21252,10 +21401,10 @@ private struct BrowserSiteMenuView: View {
         }
     }
 
-    private var openingDisplayMenu: some View {
+    private var displaySwitchMenu: some View {
         Menu {
             Picker(
-                "開くときの表示",
+                "表示切替",
                 selection: Binding<String>(
                     get: {
                         item.novelOpeningDisplayChoice
@@ -21265,7 +21414,7 @@ private struct BrowserSiteMenuView: View {
                         updated.novelOpeningDisplay =
                             choice == "domain"
                             ? nil : choice
-                        // The opening choice
+                        // The display choice
                         // now carries image
                         // visibility, so the
                         // older image choice
@@ -21273,6 +21422,12 @@ private struct BrowserSiteMenuView: View {
                         updated.novelShowImages =
                             nil
                         onUpdateItem(updated)
+                        // The same choice switches
+                        // the page being read now;
+                        // there is no separate
+                        // text/page button.
+                        controller.applyDisplaySwitch(
+                            item: updated)
                     })
             ) {
                 Text("ドメインの設定に従う")
@@ -21287,7 +21442,7 @@ private struct BrowserSiteMenuView: View {
             .tint(.primary)
         } label: {
             Label(
-                "開くときの表示",
+                "表示切替",
                 systemImage: "doc.richtext")
         }
     }
@@ -21298,17 +21453,7 @@ private struct BrowserSiteMenuView: View {
                 zoomMenu
                 if isNovel {
                     Divider()
-                    Button {
-                        controller.toggleTextDisplay()
-                    } label: {
-                        Label(
-                            page.showingNovelText
-                                ? "ページ表示にする"
-                                : "テキスト表示にする",
-                            systemImage: page.showingNovelText
-                                ? "doc.richtext" : "text.alignleft")
-                    }
-                    openingDisplayMenu
+                    displaySwitchMenu
                 }
                 Button {
                     onEdit()
@@ -21474,8 +21619,14 @@ private struct BrowserSiteMenuView: View {
     }
 }
 
-struct RetainedWebView: UIViewRepresentable {
+struct RetainedWebView: UIViewRepresentable, Equatable {
     let page: WebPage
+
+    static func == (
+        lhs: RetainedWebView, rhs: RetainedWebView
+    ) -> Bool {
+        lhs.page === rhs.page
+    }
 
     func makeUIView(context: Context) -> WKWebView {
         page.webView

@@ -1813,6 +1813,24 @@ todayTags.includes(tags: item.tagNames)
 
 // MARK: - Backup settings and writer (バックアップする（裏）)
 
+/// One registered sync-copy destination. The name is required
+/// and unique among destinations; the folder name is only the
+/// chosen folder's last path component, kept for display.
+/// Generations 0 means "same as the main backup". The last
+/// sync time and failure stay on this device: they are not
+/// part of a backup.
+struct BackupSyncDestination: Identifiable, Codable, Equatable {
+    var id: UUID
+    var name: String
+    var folderName: String
+    var folderBookmark: Data
+    var generations: Int
+    var wifiOnly: Bool
+    var isEnabled: Bool
+    var lastSyncAt: Date?
+    var lastSyncError: String?
+}
+
 /// Folder / generations / weekday settings for the background
 /// backup. Unset folder means not configured: the Shortcut action
 /// then does nothing. Only files this app created (the fixed name
@@ -1866,25 +1884,22 @@ final class BackupSettingsStore: ObservableObject {
     @Published private(set) var isRunning = false
     @Published private(set) var lastSuccessAt: Date?
     @Published private(set) var lastError: String?
-    /// iCloud sync-copy destination (separate from the backup
-    /// folder). Unset means sync copy does not run.
-    @Published private(set) var syncFolderName: String?
-    /// Sync-copy generations. 0 means "same as the main backup".
-    @Published var syncGenerations: Int {
+    /// Sync-copy destinations in execution order. Empty means
+    /// sync copy does not run. The old single-destination
+    /// settings are deliberately not carried over: this list
+    /// starts empty and the user registers destinations again.
+    @Published private(set) var syncDestinations:
+        [BackupSyncDestination] {
         didSet {
-            AppSettings.set(
-                .int(min(max(syncGenerations, 0), 100)),
-                for: .autoBackupSyncGenerations)
+            StoredJSON.save(
+                syncDestinations,
+                key: Self.syncDestinationsKey,
+                defaults: .standard)
         }
     }
-    @Published var syncWifiOnly: Bool {
-        didSet {
-            AppSettings.set(
-                .bool(syncWifiOnly), for: .autoBackupSyncWifiOnly)
-        }
-    }
-    @Published private(set) var lastSyncAt: Date?
-    @Published private(set) var lastSyncError: String?
+
+    static let syncDestinationsKey =
+        "pocketLink.autoBackup.syncDestinations.v1"
     /// Include the in-app browser's cookies (login state) in
     /// backups. Defaults to off; the settings screen warns that
     /// a leaked file would let someone reuse the logins.
@@ -1958,15 +1973,10 @@ final class BackupSettingsStore: ObservableObject {
         let lastSuccess = defaults.double(forKey: "pocketLink.autoBackup.lastSuccessAt")
         lastSuccessAt = lastSuccess > 0 ? Date(timeIntervalSince1970: lastSuccess) : nil
         lastError = defaults.string(forKey: "pocketLink.autoBackup.lastError")
-        syncFolderName = defaults.string(
-            forKey: "pocketLink.autoBackup.syncFolderName")
-        syncGenerations = min(max(AppSettings.int(
-            .autoBackupSyncGenerations, defaults: defaults), 0), 100)
-        syncWifiOnly = AppSettings.bool(
-            .autoBackupSyncWifiOnly, defaults: defaults)
-        let lastSync = defaults.double(forKey: "pocketLink.autoBackup.lastSyncAt")
-        lastSyncAt = lastSync > 0 ? Date(timeIntervalSince1970: lastSync) : nil
-        lastSyncError = defaults.string(forKey: "pocketLink.autoBackup.lastSyncError")
+        syncDestinations = StoredJSON.load(
+            [BackupSyncDestination].self,
+            key: Self.syncDestinationsKey,
+            defaults: defaults) ?? []
         includeCookies = AppSettings.bool(
             .autoBackupIncludeCookies, defaults: defaults)
         cleanupAfterBackup = AppSettings.bool(
@@ -1984,13 +1994,11 @@ final class BackupSettingsStore: ObservableObject {
             defaults: defaults), 2), 99)
     }
 
-    var isSyncConfigured: Bool {
-        UserDefaults.standard.data(
-            forKey: "pocketLink.autoBackup.syncFolderBookmark") != nil
-    }
-
-    var effectiveSyncGenerations: Int {
-        syncGenerations > 0 ? syncGenerations : generations
+    func effectiveSyncGenerations(
+        for destination: BackupSyncDestination
+    ) -> Int {
+        destination.generations > 0
+            ? destination.generations : generations
     }
 
     var isConfigured: Bool {
@@ -2008,12 +2016,21 @@ final class BackupSettingsStore: ObservableObject {
         weekdays = [1]
         lastError = nil
         defaults.removeObject(forKey: "pocketLink.autoBackup.lastError")
-        defaults.removeObject(forKey: "pocketLink.autoBackup.syncFolderBookmark")
-        defaults.removeObject(forKey: "pocketLink.autoBackup.syncFolderName")
-        syncFolderName = nil
-        syncGenerations = AppSettings.resetInt(
-            .autoBackupSyncGenerations)
-        syncWifiOnly = AppSettings.resetBool(.autoBackupSyncWifiOnly)
+        // Every sync-copy destination goes, and so do the old
+        // single-destination settings left from before the
+        // multiple-destination form.
+        syncDestinations = []
+        defaults.removeObject(forKey: Self.syncDestinationsKey)
+        for key in [
+            "pocketLink.autoBackup.syncFolderBookmark",
+            "pocketLink.autoBackup.syncFolderName",
+            "pocketLink.autoBackup.syncGenerations",
+            "pocketLink.autoBackup.syncWifiOnly",
+            "pocketLink.autoBackup.lastSyncAt",
+            "pocketLink.autoBackup.lastSyncError"
+        ] {
+            defaults.removeObject(forKey: key)
+        }
         includeCookies = AppSettings.resetBool(
             .autoBackupIncludeCookies)
         cleanupAfterBackup = AppSettings.resetBool(
@@ -2022,8 +2039,6 @@ final class BackupSettingsStore: ObservableObject {
             .autoBackupSavedPagesFrequency)
         savedPagesEveryCount = AppSettings.resetInt(
             .autoBackupSavedPagesEveryCount)
-        lastSyncError = nil
-        defaults.removeObject(forKey: "pocketLink.autoBackup.lastSyncError")
     }
 
     /// Applies main backup settings restored from a backup:
@@ -2052,36 +2067,107 @@ final class BackupSettingsStore: ObservableObject {
         ) { folderName = $0 }
     }
 
-    /// Applies sync-copy settings restored from a backup,
-    /// like `importMainSettings`: unwritten fields keep
-    /// their current values.
-    func importSyncSettings(
-        _ settings: BackupSyncSettings?
+    /// Applies the sync-copy destinations restored from a
+    /// backup. Nil (a backup written before destinations
+    /// were recorded, including one carrying only the old
+    /// single destination) keeps the current registrations;
+    /// a written empty list replaces them with none. Each
+    /// destination is kept only when its name is present and
+    /// not already used by an earlier kept one and its
+    /// folder can actually be opened on this device;
+    /// dropped ones are reported by name (the folder name
+    /// when the name itself is missing).
+    func importSyncDestinations(
+        _ settings: [BackupSyncDestinationSettings]?
     ) -> [String] {
         guard let settings else { return [] }
-        if let value = settings.generations {
-            syncGenerations = value
+        var kept: [BackupSyncDestination] = []
+        var notices: [String] = []
+        for setting in settings {
+            let name = setting.name.trimmingCharacters(
+                in: .whitespacesAndNewlines)
+            let displayName = name.isEmpty
+                ? setting.folderName : name
+            guard !name.isEmpty else {
+                notices.append(
+                    "同期コピー先「\(displayName)」は名前がないため登録しませんでした。")
+                continue
+            }
+            guard !kept.contains(where: { $0.name == name })
+            else {
+                notices.append(
+                    "同期コピー先「\(name)」は同じ名前の登録があるため登録しませんでした。")
+                continue
+            }
+            guard let opened = Self.openedRestoredFolder(
+                bookmark: setting.folderBookmark) else {
+                notices.append(
+                    "同期コピー先「\(name)」を開けなかったため登録しませんでした。選び直してください。")
+                continue
+            }
+            kept.append(BackupSyncDestination(
+                id: UUID(),
+                name: name,
+                folderName: setting.folderName.isEmpty
+                    ? opened.folder.lastPathComponent
+                    : setting.folderName,
+                folderBookmark: opened.bookmark,
+                generations: min(
+                    max(setting.generations ?? 0, 0), 100),
+                wifiOnly: setting.wifiOnly ?? true,
+                isEnabled: setting.isEnabled ?? true,
+                lastSyncAt: nil,
+                lastSyncError: nil))
         }
-        if let value = settings.wifiOnly {
-            syncWifiOnly = value
-        }
-        guard settings.folderPresent else { return [] }
-        return applyRestoredFolder(
-            bookmark: settings.folderBookmark,
-            name: settings.folderName,
-            bookmarkKey:
-                "pocketLink.autoBackup.syncFolderBookmark",
-            nameKey: "pocketLink.autoBackup.syncFolderName",
-            displayName: "同期コピー先フォルダ"
-        ) { syncFolderName = $0 }
+        syncDestinations = kept
+        return notices
     }
 
     /// A restored folder is judged only by whether it can
     /// actually be opened on this device — never by which
-    /// device wrote the backup. When it opens, it is kept
-    /// quietly; when it does not, it returns to unset and
-    /// the user is told to choose again. Nothing is created
-    /// at a place that cannot be opened. A written "no
+    /// device wrote the backup. Returns the folder and the
+    /// bookmark to store (refreshed when stale), or nil when
+    /// it cannot be opened. Nothing is created at a place
+    /// that cannot be opened.
+    private static func openedRestoredFolder(
+        bookmark: Data?
+    ) -> (folder: URL, bookmark: Data)? {
+        guard let bookmark else { return nil }
+        var isStale = false
+        guard let folder = try? URL(
+            resolvingBookmarkData: bookmark,
+            options: [],
+            relativeTo: nil,
+            bookmarkDataIsStale: &isStale) else {
+            return nil
+        }
+        let accessing = folder.startAccessingSecurityScopedResource()
+        defer {
+            if accessing {
+                folder.stopAccessingSecurityScopedResource()
+            }
+        }
+        var isDirectory: ObjCBool = false
+        let opens = FileManager.default.fileExists(
+            atPath: folder.path, isDirectory: &isDirectory)
+            && isDirectory.boolValue
+            && (try? FileManager.default.contentsOfDirectory(
+                atPath: folder.path)) != nil
+        guard opens else { return nil }
+        var storedBookmark = bookmark
+        if isStale,
+           let refreshed = try? folder.bookmarkData(
+               options: .minimalBookmark,
+               includingResourceValuesForKeys: nil,
+               relativeTo: nil) {
+            storedBookmark = refreshed
+        }
+        return (folder, storedBookmark)
+    }
+
+    /// Applies a restored main folder: when it opens it is
+    /// kept quietly; when it does not, it returns to unset
+    /// and the user is told to choose again. A written "no
     /// folder" (both nil) simply unsets it.
     private func applyRestoredFolder(
         bookmark: Data?,
@@ -2097,52 +2183,22 @@ final class BackupSettingsStore: ObservableObject {
             defaults.removeObject(forKey: nameKey)
             setName(nil)
         }
-        guard let bookmark else {
+        guard bookmark != nil else {
             unset()
             // A name without a bookmark cannot be opened.
             return name == nil ? [] : [
                 "\(displayName)を開けなかったため未設定に戻しました。選び直してください。"
             ]
         }
-        var isStale = false
-        guard let folder = try? URL(
-            resolvingBookmarkData: bookmark,
-            options: [],
-            relativeTo: nil,
-            bookmarkDataIsStale: &isStale) else {
+        guard let opened = Self.openedRestoredFolder(
+            bookmark: bookmark) else {
             unset()
             return [
                 "\(displayName)を開けなかったため未設定に戻しました。選び直してください。"
             ]
         }
-        let accessing = folder.startAccessingSecurityScopedResource()
-        defer {
-            if accessing {
-                folder.stopAccessingSecurityScopedResource()
-            }
-        }
-        var isDirectory: ObjCBool = false
-        let opens = FileManager.default.fileExists(
-            atPath: folder.path, isDirectory: &isDirectory)
-            && isDirectory.boolValue
-            && (try? FileManager.default.contentsOfDirectory(
-                atPath: folder.path)) != nil
-        guard opens else {
-            unset()
-            return [
-                "\(displayName)を開けなかったため未設定に戻しました。選び直してください。"
-            ]
-        }
-        var storedBookmark = bookmark
-        if isStale,
-           let refreshed = try? folder.bookmarkData(
-               options: .minimalBookmark,
-               includingResourceValuesForKeys: nil,
-               relativeTo: nil) {
-            storedBookmark = refreshed
-        }
-        defaults.set(storedBookmark, forKey: bookmarkKey)
-        let storedName = name ?? folder.lastPathComponent
+        defaults.set(opened.bookmark, forKey: bookmarkKey)
+        let storedName = name ?? opened.folder.lastPathComponent
         defaults.set(storedName, forKey: nameKey)
         setName(storedName)
         return []
@@ -2275,35 +2331,140 @@ final class BackupSettingsStore: ObservableObject {
         }
     }
 
-    func setSyncFolder(_ url: URL) {
-        let accessing = url.startAccessingSecurityScopedResource()
-        defer { if accessing { url.stopAccessingSecurityScopedResource() } }
+    // MARK: Sync-copy destinations
+
+    /// Why a destination name cannot be saved, or nil when
+    /// it can. The name is required; an empty name and a
+    /// name another destination already uses are both
+    /// errors, never silently replaced.
+    func syncDestinationNameError(
+        _ name: String, excluding id: UUID? = nil
+    ) -> String? {
+        let trimmed = name.trimmingCharacters(
+            in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            return "名前を入れてください。"
+        }
+        if syncDestinations.contains(where: {
+            $0.id != id && $0.name == trimmed
+        }) {
+            return "同じ名前の同期コピー先があります。"
+        }
+        return nil
+    }
+
+    /// Registers a destination for the chosen folder with
+    /// the initial values: generations the same as the main
+    /// backup, Wi-Fi only on, switch on. The same folder may
+    /// be registered more than once, and may be the main
+    /// backup folder; only the name must be new. Returns an
+    /// error message when nothing was registered.
+    func addSyncDestination(name: String, folder url: URL) -> String? {
+        if let error = syncDestinationNameError(name) {
+            return error
+        }
         do {
-            let bookmark = try url.bookmarkData(
-                options: .minimalBookmark,
-                includingResourceValuesForKeys: nil,
-                relativeTo: nil)
-            UserDefaults.standard.set(
-                bookmark, forKey: "pocketLink.autoBackup.syncFolderBookmark")
-            UserDefaults.standard.set(
-                url.lastPathComponent, forKey: "pocketLink.autoBackup.syncFolderName")
-            syncFolderName = url.lastPathComponent
-            lastSyncError = nil
-            UserDefaults.standard.removeObject(
-                forKey: "pocketLink.autoBackup.lastSyncError")
+            let bookmark = try Self.folderBookmark(for: url)
+            syncDestinations.append(BackupSyncDestination(
+                id: UUID(),
+                name: name.trimmingCharacters(
+                    in: .whitespacesAndNewlines),
+                folderName: url.lastPathComponent,
+                folderBookmark: bookmark,
+                generations: 0,
+                wifiOnly: true,
+                isEnabled: true,
+                lastSyncAt: nil,
+                lastSyncError: nil))
+            return nil
         } catch {
-            recordSyncError("同期コピー先フォルダを記録できませんでした。")
+            return "同期コピー先フォルダを記録できませんでした。"
         }
     }
 
-    func setFolder(_ url: URL) {
-        let accessing = url.startAccessingSecurityScopedResource()
-        defer { if accessing { url.stopAccessingSecurityScopedResource() } }
+    /// Renames a destination. Returns an error message when
+    /// the name was not saved.
+    func renameSyncDestination(
+        id: UUID, name: String
+    ) -> String? {
+        if let error = syncDestinationNameError(
+            name, excluding: id) {
+            return error
+        }
+        updateSyncDestination(id: id) {
+            $0.name = name.trimmingCharacters(
+                in: .whitespacesAndNewlines)
+        }
+        return nil
+    }
+
+    /// Points a destination at another folder. The name is
+    /// kept as it is. Returns an error message when the
+    /// folder was not recorded.
+    func setSyncDestinationFolder(
+        id: UUID, folder url: URL
+    ) -> String? {
         do {
-            let bookmark = try url.bookmarkData(
-                options: .minimalBookmark,
-                includingResourceValuesForKeys: nil,
-                relativeTo: nil)
+            let bookmark = try Self.folderBookmark(for: url)
+            updateSyncDestination(id: id) {
+                $0.folderName = url.lastPathComponent
+                $0.folderBookmark = bookmark
+                $0.lastSyncError = nil
+            }
+            return nil
+        } catch {
+            return "同期コピー先フォルダを記録できませんでした。"
+        }
+    }
+
+    /// Removes a registration only; files in the folder are
+    /// never touched.
+    func removeSyncDestination(id: UUID) {
+        syncDestinations.removeAll { $0.id == id }
+    }
+
+    /// The list order is the execution order.
+    func moveSyncDestinations(
+        fromOffsets: IndexSet, toOffset: Int
+    ) {
+        syncDestinations.move(
+            fromOffsets: fromOffsets, toOffset: toOffset)
+    }
+
+    func updateSyncDestination(
+        id: UUID,
+        _ change: (inout BackupSyncDestination) -> Void
+    ) {
+        guard let index = syncDestinations.firstIndex(
+            where: { $0.id == id }) else { return }
+        var destination = syncDestinations[index]
+        change(&destination)
+        destination.generations = min(
+            max(destination.generations, 0), 100)
+        syncDestinations[index] = destination
+    }
+
+    /// The security-scoped bookmark for a folder the user
+    /// just chose, shared by the main folder and every
+    /// sync-copy destination.
+    private static func folderBookmark(
+        for url: URL
+    ) throws -> Data {
+        let accessing = url.startAccessingSecurityScopedResource()
+        defer {
+            if accessing {
+                url.stopAccessingSecurityScopedResource()
+            }
+        }
+        return try url.bookmarkData(
+            options: .minimalBookmark,
+            includingResourceValuesForKeys: nil,
+            relativeTo: nil)
+    }
+
+    func setFolder(_ url: URL) {
+        do {
+            let bookmark = try Self.folderBookmark(for: url)
             UserDefaults.standard.set(
                 bookmark, forKey: "pocketLink.autoBackup.folderBookmark")
             UserDefaults.standard.set(
@@ -2461,51 +2622,85 @@ final class BackupSettingsStore: ObservableObject {
             counts: "保存ページ含む=\(includeSavedPages ? 1 : 0)")
     }
 
+    /// Copies to every registered destination in list
+    /// order, inside this same backup run. One destination
+    /// failing (or being off, or Wi-Fi only while not on
+    /// Wi-Fi) never stops the rest, and never turns the
+    /// main backup into a failure. The diagnostic carries
+    /// the destination number in execution order and its
+    /// own elapsed time; names and folder names stay out.
     private func runSyncCopyIfNeeded(
         diagnostic: BackgroundDiagnosticRun
     ) async {
-        guard isSyncConfigured else {
+        guard !syncDestinations.isEmpty else {
             diagnostic.skip(
                 stage: "同期コピー", reason: "同期先未設定")
             return
         }
-        if syncWifiOnly, await !BackgroundSiteChecker.currentIsWiFi() {
-            // Skipped this time; the next backup on Wi-Fi catches up.
-            diagnostic.skip(
-                stage: "同期コピー", reason: "Wi-Fiでない")
-            return
-        }
-        diagnostic.stage("同期コピー", result: "開始")
-        do {
-            try syncCopy()
-            lastSyncAt = Date()
-            lastSyncError = nil
-            UserDefaults.standard.set(
-                lastSyncAt!.timeIntervalSince1970,
-                forKey: "pocketLink.autoBackup.lastSyncAt")
-            UserDefaults.standard.removeObject(
-                forKey: "pocketLink.autoBackup.lastSyncError")
+        var isWiFi: Bool?
+        for (index, destination) in syncDestinations.enumerated() {
+            let number = index + 1
+            let startedAt = Date()
+            func elapsedText() -> String {
+                String(
+                    format: "%.1f",
+                    Date().timeIntervalSince(startedAt))
+            }
+            guard destination.isEnabled else {
+                diagnostic.skip(
+                    stage: "同期コピー", reason: "オフ",
+                    counts: "コピー先=\(number) 所要=\(elapsedText())秒")
+                continue
+            }
+            if destination.wifiOnly {
+                if isWiFi == nil {
+                    isWiFi = await BackgroundSiteChecker
+                        .currentIsWiFi()
+                }
+                if isWiFi != true {
+                    // Skipped this time; the next backup on
+                    // Wi-Fi catches this destination up.
+                    diagnostic.skip(
+                        stage: "同期コピー",
+                        reason: "Wi-Fiでない",
+                        counts: "コピー先=\(number) 所要=\(elapsedText())秒")
+                    continue
+                }
+            }
+            let generations = effectiveSyncGenerations(
+                for: destination)
             diagnostic.stage(
-                "同期コピー",
-                counts: "世代数=\(effectiveSyncGenerations)")
-        } catch {
-            diagnostic.fail(
-                stage: "同期コピー",
-                reason: BackgroundDiagnostic.reasonCode(for: error))
-            recordSyncError(error.localizedDescription)
+                "同期コピー", result: "開始",
+                counts: "コピー先=\(number) 世代数=\(generations)")
+            do {
+                try syncCopy(to: destination)
+                updateSyncDestination(id: destination.id) {
+                    $0.lastSyncAt = Date()
+                    $0.lastSyncError = nil
+                }
+                diagnostic.stage(
+                    "同期コピー",
+                    counts: "コピー先=\(number) 世代数=\(generations) 所要=\(elapsedText())秒")
+            } catch {
+                diagnostic.fail(
+                    stage: "同期コピー",
+                    reason: BackgroundDiagnostic.reasonCode(
+                        for: error),
+                    counts: "コピー先=\(number) 所要=\(elapsedText())秒")
+                updateSyncDestination(id: destination.id) {
+                    $0.lastSyncError = error.localizedDescription
+                }
+            }
         }
     }
 
-    private func recordSyncError(_ message: String) {
-        lastSyncError = message
-        UserDefaults.standard.set(
-            message, forKey: "pocketLink.autoBackup.lastSyncError")
-    }
-
-    private func resolveFolder(bookmarkKey: String) throws -> URL {
-        guard let bookmark = UserDefaults.standard.data(forKey: bookmarkKey) else {
-            throw BackupError.folderNotConfigured
-        }
+    /// Resolves a stored folder bookmark, refreshing it
+    /// through `onRefresh` when it has gone stale. Shared by
+    /// the main folder and every sync-copy destination.
+    private func resolveFolder(
+        bookmark: Data,
+        onRefresh: (Data) -> Void
+    ) throws -> URL {
         var isStale = false
         let folder = try URL(
             resolvingBookmarkData: bookmark,
@@ -2517,37 +2712,55 @@ final class BackupSettingsStore: ObservableObject {
                options: .minimalBookmark,
                includingResourceValuesForKeys: nil,
                relativeTo: nil) {
-            UserDefaults.standard.set(refreshed, forKey: bookmarkKey)
+            onRefresh(refreshed)
         }
         return folder
     }
 
-    /// Mirrors this app's backup files from the backup folder to
-    /// the sync-copy folder, keeping the chosen number of
-    /// generations. Only files matching the fixed name pattern
-    /// are copied or deleted; anything else in either folder is
-    /// left alone.
-    private func syncCopy() throws {
+    private func resolveFolder(bookmarkKey: String) throws -> URL {
+        guard let bookmark = UserDefaults.standard.data(forKey: bookmarkKey) else {
+            throw BackupError.folderNotConfigured
+        }
+        return try resolveFolder(bookmark: bookmark) {
+            UserDefaults.standard.set($0, forKey: bookmarkKey)
+        }
+    }
+
+    /// Mirrors this app's backup files from the backup folder
+    /// to one sync-copy destination, keeping that
+    /// destination's number of generations. Only files
+    /// matching the fixed name pattern are copied or
+    /// deleted; anything else in either folder is left
+    /// alone. Every destination goes through this one path.
+    private func syncCopy(
+        to destination: BackupSyncDestination
+    ) throws {
         let source = try resolveFolder(
             bookmarkKey: "pocketLink.autoBackup.folderBookmark")
-        let destination = try resolveFolder(
-            bookmarkKey: "pocketLink.autoBackup.syncFolderBookmark")
+        let destinationFolder = try resolveFolder(
+            bookmark: destination.folderBookmark
+        ) { refreshed in
+            updateSyncDestination(id: destination.id) {
+                $0.folderBookmark = refreshed
+            }
+        }
         let sourceAccess = source.startAccessingSecurityScopedResource()
         defer { if sourceAccess { source.stopAccessingSecurityScopedResource() } }
-        let destinationAccess = destination.startAccessingSecurityScopedResource()
+        let destinationAccess = destinationFolder.startAccessingSecurityScopedResource()
         defer {
             if destinationAccess {
-                destination.stopAccessingSecurityScopedResource()
+                destinationFolder.stopAccessingSecurityScopedResource()
             }
         }
         let fileManager = FileManager.default
         let sourceNames = try fileManager.contentsOfDirectory(atPath: source.path)
         let desired = Array(sourceNames.filter(Self.isBackupFileName)
-            .sorted(by: >).prefix(max(1, effectiveSyncGenerations)))
+            .sorted(by: >).prefix(max(
+                1, effectiveSyncGenerations(for: destination))))
         let desiredSet = Set(desired)
         for name in desired {
             let from = source.appendingPathComponent(name)
-            let to = destination.appendingPathComponent(name)
+            let to = destinationFolder.appendingPathComponent(name)
             let sourceSize = (try? fileManager.attributesOfItem(
                 atPath: from.path))?[.size] as? NSNumber
             let destinationSize = (try? fileManager.attributesOfItem(
@@ -2556,7 +2769,7 @@ final class BackupSettingsStore: ObservableObject {
                sourceSize == destinationSize {
                 continue
             }
-            let temporary = destination.appendingPathComponent(
+            let temporary = destinationFolder.appendingPathComponent(
                 ".mainichi-chotto-backup-\(UUID().uuidString).tmp")
             do {
                 try fileManager.copyItem(at: from, to: temporary)
@@ -2570,11 +2783,11 @@ final class BackupSettingsStore: ObservableObject {
             }
         }
         let destinationNames = (try? fileManager.contentsOfDirectory(
-            atPath: destination.path)) ?? []
+            atPath: destinationFolder.path)) ?? []
         for name in destinationNames.filter(Self.isBackupFileName)
         where !desiredSet.contains(name) {
             try? fileManager.removeItem(
-                at: destination.appendingPathComponent(name))
+                at: destinationFolder.appendingPathComponent(name))
         }
     }
 
@@ -2617,26 +2830,10 @@ final class BackupSettingsStore: ObservableObject {
     private func writeAndPrune(
         zipURL: URL, includeSavedPages: Bool, date: Date
     ) throws {
-        guard let bookmark = UserDefaults.standard.data(
-            forKey: "pocketLink.autoBackup.folderBookmark") else {
-            throw BackupError.folderNotConfigured
-        }
-        var isStale = false
-        let folder = try URL(
-            resolvingBookmarkData: bookmark,
-            options: [],
-            relativeTo: nil,
-            bookmarkDataIsStale: &isStale)
-        if isStale {
-            // Refresh the bookmark while we still can reach it.
-            if let refreshed = try? folder.bookmarkData(
-                options: .minimalBookmark,
-                includingResourceValuesForKeys: nil,
-                relativeTo: nil) {
-                UserDefaults.standard.set(
-                    refreshed, forKey: "pocketLink.autoBackup.folderBookmark")
-            }
-        }
+        // Refreshes the bookmark while it can still be
+        // reached, through the shared resolver.
+        let folder = try resolveFolder(
+            bookmarkKey: "pocketLink.autoBackup.folderBookmark")
         let accessing = folder.startAccessingSecurityScopedResource()
         defer { if accessing { folder.stopAccessingSecurityScopedResource() } }
 
@@ -3142,14 +3339,22 @@ enum CombinedBackupBuilder {
                     forKey: "pocketLink.autoBackup.folderBookmark"),
                 generations: BackupSettingsStore.shared.generations,
                 weekdays: BackupSettingsStore.shared.weekdays.sorted()),
-            backupSync: BackupSyncSettings(
-                folderName: defaults.string(
-                    forKey: "pocketLink.autoBackup.syncFolderName"),
-                folderBookmark: defaults.data(
-                    forKey: "pocketLink.autoBackup.syncFolderBookmark"),
-                generations: AppSettings.int(
-                    .autoBackupSyncGenerations),
-                wifiOnly: AppSettings.bool(.autoBackupSyncWifiOnly)),
+            // The old single destination is not written any
+            // more; the registrations travel as the list
+            // below (empty included, so a restore can tell
+            // "none" from an older backup). Last sync times
+            // and failures stay on this device.
+            backupSync: nil,
+            backupSyncDestinations:
+                BackupSettingsStore.shared.syncDestinations.map {
+                    BackupSyncDestinationSettings(
+                        name: $0.name,
+                        folderName: $0.folderName,
+                        folderBookmark: $0.folderBookmark,
+                        generations: $0.generations,
+                        wifiOnly: $0.wifiOnly,
+                        isEnabled: $0.isEnabled)
+                },
             backupIncludeCookies: AppSettings.bool(.autoBackupIncludeCookies),
             backupCleanupAfterBackup: AppSettings.bool(.autoBackupCleanupAfterBackup),
             pointsRecordRetentionDays: AppSettings.int(.pointsRecordRetentionDays),
@@ -3414,6 +3619,8 @@ struct BackupSettingsSection: View {
     @ObservedObject private var store = BackupSettingsStore.shared
     @State private var showingFolderPicker = false
     @State private var showingSyncFolderPicker = false
+    @State private var pendingSyncFolder: PendingSyncFolder?
+    @State private var syncEditMode: EditMode = .inactive
     /// Orphan-cleanup count / size for the row below. Loaded
     /// when the row appears (and after a backup finishes), not
     /// on every render, since it scans the stored files.
@@ -3541,39 +3748,80 @@ struct BackupSettingsSection: View {
                     .foregroundStyle(.red)
             }
             SettingsExplanationView("ショートカットの「バックアップする（裏）」で、選んだ曜日だけ実行されます。今すぐバックアップは曜日を無視します。古い分は世代数まで減らしますが、このアプリが作ったファイルだけが対象です。")
-            DisclosureGroup("iCloudへ同期コピー") {
-                Button {
-                    showingSyncFolderPicker = true
-                } label: {
-                    HStack {
-                        Label("同期コピー先フォルダ", systemImage: "icloud")
-                        Spacer()
-                        Text(store.syncFolderName ?? "未設定")
-                            .foregroundStyle(.secondary)
-                    }
-                }
-                Picker("同期コピーの世代数", selection: $store.syncGenerations) {
-                    Text("本体と同じ").tag(0)
-                    ForEach(
-                        BackupSettingsStore.generationChoices,
-                        id: \.self
-                    ) { count in
-                        Text("\(count)世代").tag(count)
-                    }
-                }
-                Toggle("Wi-Fi時のみ同期コピー", isOn: $store.syncWifiOnly)
-                if let lastSyncAt = store.lastSyncAt {
-                    Text("最後の同期コピー \(lastSyncAt.formatted(date: .abbreviated, time: .shortened))")
-                        .font(.footnote)
+            DisclosureGroup("同期コピー先") {
+                if store.syncDestinations.isEmpty {
+                    Text("未設定")
                         .foregroundStyle(.secondary)
                 }
-                if let lastSyncError = store.lastSyncError {
-                    Text("同期コピー失敗: \(lastSyncError)")
-                        .font(.footnote)
-                        .foregroundStyle(.red)
+                ForEach(store.syncDestinations) { destination in
+                    HStack(spacing: 10) {
+                        Toggle(
+                            "同期コピー先「\(destination.name)」",
+                            isOn: Binding(
+                                get: { destination.isEnabled },
+                                set: { enabled in
+                                    store.updateSyncDestination(
+                                        id: destination.id
+                                    ) { $0.isEnabled = enabled }
+                                }))
+                            .labelsHidden()
+                        NavigationLink {
+                            SyncDestinationDetailView(
+                                destinationID: destination.id,
+                                initialName: destination.name)
+                        } label: {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(destination.name)
+                                    .lineLimit(1)
+                                HStack(spacing: 6) {
+                                    Text(destination.folderName)
+                                        .lineLimit(1)
+                                    if let error =
+                                        destination.lastSyncError {
+                                        Text("失敗: \(error)")
+                                            .foregroundStyle(.red)
+                                            .lineLimit(1)
+                                    } else if let lastSyncAt =
+                                        destination.lastSyncAt {
+                                        Text("最後の同期コピー \(lastSyncAt.formatted(date: .abbreviated, time: .shortened))")
+                                            .lineLimit(1)
+                                    }
+                                }
+                                .font(.footnote)
+                                .foregroundStyle(.secondary)
+                            }
+                        }
+                    }
                 }
-                SettingsExplanationView("バックアップのあと、保存先フォルダのバックアップを同期コピー先へ合わせます。Wi-Fi時のみがオンでWi-Fiでないときは飛ばし、次回のバックアップで合わせます。このアプリが作ったファイルだけが対象です。")
+                .onMove { offsets, destination in
+                    store.moveSyncDestinations(
+                        fromOffsets: offsets,
+                        toOffset: destination)
+                }
+                HStack {
+                    Button {
+                        showingSyncFolderPicker = true
+                    } label: {
+                        Label(
+                            "同期コピー先を追加",
+                            systemImage: "plus")
+                    }
+                    Spacer()
+                    if store.syncDestinations.count > 1 {
+                        Button(
+                            syncEditMode == .active
+                                ? "完了" : "並び替え") {
+                            withAnimation {
+                                syncEditMode =
+                                    syncEditMode == .active
+                                    ? .inactive : .active
+                            }
+                        }
+                    }
+                }
+                SettingsExplanationView("バックアップのあと、保存先フォルダのバックアップを上から順に各同期コピー先へ合わせます。オフのコピー先と、Wi-Fi時のみがオンでWi-Fiでないコピー先は飛ばし、次回のバックアップで合わせます。このアプリが作ったファイルだけが対象です。")
             }
+            .environment(\.editMode, $syncEditMode)
             NavigationLink {
                 CleanupView()
                     .onDisappear { onCleanupFinished() }
@@ -3628,8 +3876,223 @@ struct BackupSettingsSection: View {
             allowedContentTypes: [.folder]
         ) { result in
             if case .success(let url) = result {
-                store.setSyncFolder(url)
+                pendingSyncFolder = PendingSyncFolder(url: url)
             }
+        }
+        .sheet(item: $pendingSyncFolder) { pending in
+            SyncDestinationAddView(folderURL: pending.url)
+        }
+    }
+}
+
+/// A folder just chosen for a new sync-copy destination,
+/// waiting for its name.
+private struct PendingSyncFolder: Identifiable {
+    let id = UUID()
+    let url: URL
+}
+
+/// Naming a new sync-copy destination. The name is the
+/// user's own label for the destination, separate from
+/// the folder name, so the field starts empty and the
+/// folder name is never filled in as the name. The name
+/// is required, and a name another destination uses
+/// cannot be saved.
+private struct SyncDestinationAddView: View {
+    let folderURL: URL
+    @ObservedObject private var store = BackupSettingsStore.shared
+    @Environment(\.dismiss) private var dismiss
+    @State private var name = ""
+    @State private var saveError: String?
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    HStack {
+                        Label("フォルダ", systemImage: "folder")
+                        Spacer()
+                        Text(folderURL.lastPathComponent)
+                            .foregroundStyle(.secondary)
+                    }
+                    TextField("名前", text: $name)
+                    if let error = store
+                        .syncDestinationNameError(name) {
+                        Text(error)
+                            .font(.footnote)
+                            .foregroundStyle(.red)
+                    }
+                    if let saveError {
+                        Text(saveError)
+                            .font(.footnote)
+                            .foregroundStyle(.red)
+                    }
+                }
+            }
+            .navigationTitle("同期コピー先を追加")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("キャンセル") { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("追加") {
+                        if let error = store.addSyncDestination(
+                            name: name, folder: folderURL) {
+                            saveError = error
+                        } else {
+                            dismiss()
+                        }
+                    }
+                    .disabled(
+                        store.syncDestinationNameError(name)
+                            != nil)
+                }
+            }
+        }
+    }
+}
+
+/// One sync-copy destination: name, folder, generations,
+/// Wi-Fi only and deletion. Deleting asks first, because
+/// the registration (including its settings) goes away;
+/// files in the folder are never touched.
+private struct SyncDestinationDetailView: View {
+    let destinationID: UUID
+    @ObservedObject private var store = BackupSettingsStore.shared
+    @Environment(\.dismiss) private var dismiss
+    @State private var name: String
+    @State private var showingFolderPicker = false
+    @State private var showingDeleteConfirm = false
+    @State private var saveError: String?
+
+    init(destinationID: UUID, initialName: String) {
+        self.destinationID = destinationID
+        _name = State(initialValue: initialName)
+    }
+
+    private var destination: BackupSyncDestination? {
+        store.syncDestinations.first { $0.id == destinationID }
+    }
+
+    var body: some View {
+        Form {
+            if let destination {
+                Section {
+                    TextField("名前", text: $name)
+                    if let error = store
+                        .syncDestinationNameError(
+                            name, excluding: destinationID) {
+                        Text(error)
+                            .font(.footnote)
+                            .foregroundStyle(.red)
+                    }
+                    Button("名前を保存") {
+                        saveError = store.renameSyncDestination(
+                            id: destinationID, name: name)
+                    }
+                    .disabled(
+                        store.syncDestinationNameError(
+                            name, excluding: destinationID)
+                            != nil
+                            || name.trimmingCharacters(
+                                in: .whitespacesAndNewlines)
+                                == destination.name)
+                    Button {
+                        showingFolderPicker = true
+                    } label: {
+                        HStack {
+                            Label(
+                                "同期コピー先フォルダ",
+                                systemImage: "folder")
+                            Spacer()
+                            Text(destination.folderName)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    Picker(
+                        "同期コピーの世代数",
+                        selection: Binding(
+                            get: { destination.generations },
+                            set: { generations in
+                                store.updateSyncDestination(
+                                    id: destinationID
+                                ) { $0.generations = generations }
+                            })) {
+                        Text("本体と同じ").tag(0)
+                        ForEach(
+                            BackupSettingsStore
+                                .generationChoices,
+                            id: \.self
+                        ) { count in
+                            Text("\(count)世代").tag(count)
+                        }
+                    }
+                    Toggle(
+                        "Wi-Fi時のみ同期コピー",
+                        isOn: Binding(
+                            get: { destination.wifiOnly },
+                            set: { wifiOnly in
+                                store.updateSyncDestination(
+                                    id: destinationID
+                                ) { $0.wifiOnly = wifiOnly }
+                            }))
+                    if let lastSyncAt = destination.lastSyncAt {
+                        Text("最後の同期コピー \(lastSyncAt.formatted(date: .abbreviated, time: .shortened))")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                    }
+                    if let lastSyncError =
+                        destination.lastSyncError {
+                        Text("同期コピー失敗: \(lastSyncError)")
+                            .font(.footnote)
+                            .foregroundStyle(.red)
+                    }
+                    if let saveError {
+                        Text(saveError)
+                            .font(.footnote)
+                            .foregroundStyle(.red)
+                    }
+                }
+                Section {
+                    Button(
+                        role: .destructive
+                    ) {
+                        showingDeleteConfirm = true
+                    } label: {
+                        Label(
+                            "この同期コピー先を削除",
+                            systemImage: "trash")
+                    }
+                }
+            } else {
+                Text("この同期コピー先は削除されています。")
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .navigationTitle(destination?.name ?? "同期コピー先")
+        .navigationBarTitleDisplayMode(.inline)
+        .fileImporter(
+            isPresented: $showingFolderPicker,
+            allowedContentTypes: [.folder]
+        ) { result in
+            if case .success(let url) = result {
+                saveError = store.setSyncDestinationFolder(
+                    id: destinationID, folder: url)
+            }
+        }
+        .confirmationDialog(
+            "同期コピー先「\(destination?.name ?? "")」を削除しますか",
+            isPresented: $showingDeleteConfirm,
+            titleVisibility: .visible
+        ) {
+            Button("削除", role: .destructive) {
+                store.removeSyncDestination(id: destinationID)
+                dismiss()
+            }
+            Button("キャンセル", role: .cancel) {}
+        } message: {
+            Text("登録だけを消します。フォルダの中のファイルは消えません。")
         }
     }
 }

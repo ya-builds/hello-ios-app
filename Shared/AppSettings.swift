@@ -68,7 +68,6 @@ enum AppSettingID: String, CaseIterable {
     case backupReminderHour, backupReminderMinute
     // Automatic backup
     case autoBackupGenerations, autoBackupWeekdays
-    case autoBackupSyncGenerations, autoBackupSyncWifiOnly
     case autoBackupIncludeCookies
     case autoBackupCleanupAfterBackup
     case autoBackupSavedPagesFrequency
@@ -80,6 +79,7 @@ enum AppSettingID: String, CaseIterable {
     // Structured groups (fields owned by their types)
     case pomodoroSettings, novelSettings, healthSteps
     case weatherTasks, timeoutSettings, themeSettings
+    case autoBackupSyncDestinations
 }
 
 enum AppSettingValue: Equatable {
@@ -879,14 +879,6 @@ enum AppSettings {
               defaultsKey: "pocketLink.autoBackup.weekdays",
               defaultValue: nil, backup: .included,
               reset: .owner, note: "初期値は日曜だけ"),
-        .init(id: .autoBackupSyncGenerations, label: "同期コピーの世代数",
-              defaultsKey: "pocketLink.autoBackup.syncGenerations",
-              defaultValue: .int(0), backup: .included,
-              note: "0は本体と同じ"),
-        .init(id: .autoBackupSyncWifiOnly,
-              label: "同期コピーはWi-Fi時のみ",
-              defaultsKey: "pocketLink.autoBackup.syncWifiOnly",
-              defaultValue: .bool(true), backup: .included),
         .init(id: .autoBackupIncludeCookies,
               label: "バックアップにCookieを含める",
               defaultsKey: "pocketLink.autoBackup.includeCookies",
@@ -975,6 +967,13 @@ enum AppSettings {
               defaultsKey: "pocketLink.timeoutSettings.v1",
               defaultValue: nil, backup: .included,
               reset: .owner, note: "TimeoutSettingsが項目と初期値の正"),
+        .init(id: .autoBackupSyncDestinations,
+              label: "同期コピー先",
+              defaultsKey:
+                "pocketLink.autoBackup.syncDestinations.v1",
+              defaultValue: nil, backup: .included,
+              reset: .owner,
+              note: "BackupSyncDestinationが項目と初期値の正。世代数0は本体と同じ、Wi-Fi時のみとオンオフの初期値はオン。名前は必須で重複不可"),
         .init(id: .themeSettings, label: "ポイント・テーマ",
               defaultsKey: "pocketLink.themeSettings.v1",
               defaultValue: nil, backup: .included,

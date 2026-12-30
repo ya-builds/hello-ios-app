@@ -596,13 +596,13 @@ struct NovelDomainSettings: Codable, Equatable {
             range: 0...10)
         openingDisplay = c.tolerantOptional(
             String.self, forKey: .openingDisplay,
-            label: "小説ドメイン別設定（開くときの表示）",
+            label: "小説ドメイン別設定（表示切替）",
             recordMissing: false)
         if let openingDisplay,
            NovelOpeningDisplay(
                rawValue: openingDisplay) == nil {
             decoder.decodeIssues?.recordUnreadable(
-                "小説ドメイン別設定（開くときの表示）")
+                "小説ドメイン別設定（表示切替）")
             self.openingDisplay = nil
         }
     }
@@ -1069,8 +1069,52 @@ final class NovelStore: ObservableObject {
     @Published private(set) var settings: NovelSettings {
         didSet { saveSettings() }
     }
-    @Published private(set) var progressByItem: [String: NovelProgress] {
+    /// Reading positions. Not @Published: while
+    /// reading, the scroll position is saved every
+    /// few seconds, and publishing each save
+    /// redrew the whole reading screen (toolbar
+    /// menu included) under the reader. A change
+    /// that moves a position (page, episode,
+    /// has-next, totals, added/removed site) still
+    /// publishes through objectWillChange; a
+    /// scroll-only save (scrollY / ratio / time)
+    /// is written to storage silently.
+    private var progressStorage:
+        [String: NovelProgress] = [:] {
         didSet { saveProgress() }
+    }
+    private(set) var progressByItem:
+        [String: NovelProgress] {
+        get { progressStorage }
+        set {
+            if Self.progressChangeIsVisible(
+                from: progressStorage, to: newValue) {
+                objectWillChange.send()
+            }
+            progressStorage = newValue
+        }
+    }
+    private static func progressChangeIsVisible(
+        from old: [String: NovelProgress],
+        to new: [String: NovelProgress]
+    ) -> Bool {
+        guard old.count == new.count else { return true }
+        for (key, value) in new {
+            guard let before = old[key] else {
+                return true
+            }
+            if before.urlString != value.urlString
+                || before.hasNext != value.hasNext
+                || before.currentEpisode
+                    != value.currentEpisode
+                || before.maxEpisode
+                    != value.maxEpisode
+                || before.rememberedTotalEpisodes
+                    != value.rememberedTotalEpisodes {
+                return true
+            }
+        }
+        return false
     }
     @Published private(set) var episodeListsByItem: [String: [String]] {
         didSet { saveEpisodeLists() }
@@ -1543,7 +1587,7 @@ final class NovelStore: ObservableObject {
             settings = NovelSettings()
         }
         let novel = CoreDatabase.loadNovelData()
-        progressByItem = novel.progressByItem
+        progressStorage = novel.progressByItem
         episodeListsByItem = novel.episodeListsByItem
         episodeChainsByItem = novel.episodeChainsByItem
         episodeChainStartsByItem =
@@ -4695,8 +4739,104 @@ final class NovelBrowserController: ObservableObject {
         return true
     }
 
-    /// Page display / body-text display switch for
-    /// the site menu. Without an extraction the page
+    /// The 表示切替 choice was just recorded for
+    /// this site (reading menu or site edit share
+    /// the one recorded choice): switch the page
+    /// being read to it now. The site's choice
+    /// wins; a site following its domain uses the
+    /// domain's value. Without extracted text the
+    /// recorded choice stays as chosen and the
+    /// page itself is shown.
+    func applyDisplaySwitch(item updated: LinkItem) {
+        guard item?.id == updated.id else { return }
+        item = updated
+        let display = NovelStore.shared
+            .openingDisplay(for: updated)
+        textShowsImages = NovelStore.shared
+            .openingTextShowsImages(for: updated)
+        guard let page, let pageURL = currentPageURL
+        else {
+            isTextDisplay = display.isText
+            wake()
+            return
+        }
+        if display.isText {
+            if page.showingNovelText {
+                // Already text: only the image
+                // choice may have changed.
+                reloadTextDisplay()
+            } else {
+                switchToTextDisplay(
+                    page: page, pageURL: pageURL,
+                    item: updated,
+                    keepTextChoice: true)
+            }
+        } else if page.showingNovelText {
+            if switchToPageDisplay(
+                page: page, pageURL: pageURL) {
+                isTextDisplay = false
+                isBrowsingContents = false
+                wake()
+            } else {
+                // Text-only page: the text is all
+                // that is held, so it stays shown;
+                // the recorded choice is page
+                // display from here on.
+                isTextDisplay = false
+                page.showTransientMessage(
+                    "ページデータは残っていないため、"
+                        + "本文テキストを表示しています")
+            }
+        } else {
+            isTextDisplay = false
+        }
+    }
+
+    /// Into body-text display for the shown page.
+    /// Without an extraction (or on the contents
+    /// page) the page stays, the recorded choice
+    /// is untouched, and the reason is shown.
+    private func switchToTextDisplay(
+        page: WebPage, pageURL: URL, item: LinkItem,
+        keepTextChoice: Bool = false
+    ) {
+        if NovelStore.shared.isContentsURL(
+            pageURL, for: item) {
+            // A recorded text choice stays the
+            // choice for the next episode; only
+            // this contents page shows as a page.
+            isTextDisplay = keepTextChoice
+            page.showTransientMessage(
+                "目次ページではテキスト表示に"
+                    + "切り替えられません")
+            return
+        }
+        guard let record = currentNovelText else {
+            // Same: the recorded choice stays,
+            // this page shows as a page, and a
+            // later episode with text switches.
+            isTextDisplay = keepTextChoice
+            page.showTransientMessage(
+                "このページの本文テキストは"
+                    + "抽出されていません")
+            return
+        }
+        pendingTextScrollRatio =
+            scrollMetrics(page: page).ratio
+        pendingPageScrollRatio = nil
+        isTextDisplay = true
+        isBrowsingContents = false
+        page.showNovelText(
+            record, pageURL: pageURL,
+            showImages: textShowsImages)
+        wake()
+    }
+
+    /// Page display / body-text display switch,
+    /// kept for showing held text after a menu
+    /// action (HTML削除 / テキスト抽出): the
+    /// reading menu itself switches through
+    /// 表示切替. Without an extraction the page
     /// stays and the reason is shown; a text-only
     /// page cannot go back to page data it no
     /// longer holds.
@@ -4742,21 +4882,8 @@ final class NovelBrowserController: ObservableObject {
             }
             return
         }
-        guard let record = currentNovelText else {
-            page.showTransientMessage(
-                "このページの本文テキストは"
-                    + "抽出されていません")
-            return
-        }
-        pendingTextScrollRatio =
-            scrollMetrics(page: page).ratio
-        pendingPageScrollRatio = nil
-        isTextDisplay = true
-        isBrowsingContents = false
-        page.showNovelText(
-            record, pageURL: pageURL,
-            showImages: textShowsImages)
-        wake()
+        switchToTextDisplay(
+            page: page, pageURL: pageURL, item: item)
     }
 
     /// After the site menu deleted this page's HTML
@@ -4955,6 +5082,7 @@ final class NovelBrowserController: ObservableObject {
     private var lastSavedY: Double = -1
     private var lastSavedAt = Date.distantPast
     private var lastStyleSignature = ""
+    private var lastStyledURL: URL?
     private var scrollToTopOnScan = false
     private var returnTarget: (url: URL, scrollY: Double)?
     private var pendingRestoreY: Double?
@@ -5030,6 +5158,7 @@ final class NovelBrowserController: ObservableObject {
         isLeavingPage = false
         lastSavedY = -1
         lastStyleSignature = ""
+        lastStyledURL = nil
         observePage(page)
         task = Task { [weak self] in
             guard let self else { return }
@@ -5608,10 +5737,13 @@ final class NovelBrowserController: ObservableObject {
         }
         if let result = try? await page.webView.evaluateJavaScript(NovelLinkDetector.extractScript),
            let json = result as? String {
-            links = NovelLinkDetector.classify(
+            let classified = NovelLinkDetector.classify(
                 json: json, currentURL: url, item: item,
                 browsingContents: isBrowsingContents,
                 store: store)
+            if classified != links {
+                links = classified
+            }
             scanAttempts = 0
         } else if scanAttempts < 4 {
             scanAttempts += 1
@@ -5640,7 +5772,9 @@ final class NovelBrowserController: ObservableObject {
                 }
             }
         }
-        if page.showingNovelText {
+        if page.showingNovelText,
+           NovelStore.shared
+               .openingDisplay(for: item).isText {
             isTextDisplay = true
         }
         scannedURL = url
@@ -5888,8 +6022,17 @@ final class NovelBrowserController: ObservableObject {
     private func applyStyleIfNeeded(page: WebPage, force: Bool = false) async {
         let settings = NovelStore.shared.settings
         let signature = "\(settings.fontScale)-\(settings.background)"
-        guard force || signature != lastStyleSignature else { return }
+        // Force means "a scan ran", not "restyle the
+        // document being read": injecting the style
+        // again shifts layout under the reader.
+        // Only a new document (URL changed since
+        // styling) or a changed setting restyles.
+        let url = page.webView.url
+        guard signature != lastStyleSignature
+            || (force && lastStyledURL != url)
+        else { return }
         lastStyleSignature = signature
+        lastStyledURL = url
         _ = try? await page.webView.evaluateJavaScript(NovelLinkDetector.styleScript(settings: settings))
     }
 
@@ -5898,7 +6041,14 @@ final class NovelBrowserController: ObservableObject {
         let targetY = max(0, y)
         _ = try? await page.webView.evaluateJavaScript("window.scrollTo(0, \(targetY)); true")
         try? await Task.sleep(for: .milliseconds(700))
-        if page.webView.url == currentURL {
+        // Second apply only for layout settling:
+        // never pull the page back while the
+        // reader is already scrolling it.
+        let scrollView = page.webView.scrollView
+        if page.webView.url == currentURL,
+           !scrollView.isDragging,
+           !scrollView.isDecelerating,
+           !scrollView.isTracking {
             _ = try? await page.webView.evaluateJavaScript("window.scrollTo(0, \(targetY)); true")
         }
         lastSavedY = targetY
@@ -5915,9 +6065,14 @@ final class NovelBrowserController: ObservableObject {
         restoredURL = currentURL
         let y = max(0, progress.scrollY)
         _ = try? await page.webView.evaluateJavaScript("window.scrollTo(0, \(y)); true")
-        // Layout can shift after fonts/images settle; apply once more.
+        // Layout can shift after fonts/images settle; apply once more,
+        // unless the reader is already scrolling.
         try? await Task.sleep(for: .milliseconds(700))
-        if page.webView.url == currentURL {
+        let scrollView = page.webView.scrollView
+        if page.webView.url == currentURL,
+           !scrollView.isDragging,
+           !scrollView.isDecelerating,
+           !scrollView.isTracking {
             _ = try? await page.webView.evaluateJavaScript("window.scrollTo(0, \(y)); true")
         }
         lastSavedY = y
@@ -6666,6 +6821,7 @@ final class NovelPrefetchCoordinator: ObservableObject {
         items: [LinkItem], mode: UpdateMode = .screen,
         deadline: Date? = nil,
         diagnostic: BackgroundDiagnosticRun? = nil,
+        onItemFinished: ((UUID) -> Void)? = nil,
         onProgress: ((UUID, Int, Int) -> Void)? = nil
     ) async -> Set<UUID> {
         let parameters = TimeoutSettingsStore.parameters(for: mode)
@@ -6738,6 +6894,15 @@ final class NovelPrefetchCoordinator: ObservableObject {
                         for item in works {
                             await self.prefetchOne(
                                 item, mode: mode, deadline: deadline)
+                            // This site's prefetch is
+                            // over however it ended
+                            // (done, failed, no next
+                            // episode, deadline,
+                            // cancelled): tell the
+                            // caller now so its
+                            // spinner ends with this
+                            // site, not with the run.
+                            onItemFinished?(item.id)
                         }
                     }
                 }
@@ -8218,7 +8383,7 @@ struct NovelDomainSettingsView: View {
     private var displaySection: some View {
         Section {
             Picker(
-                "開くときの表示",
+                "表示切替",
                 selection: openingDisplayBinding
             ) {
                 ForEach(
@@ -8232,7 +8397,7 @@ struct NovelDomainSettingsView: View {
         } header: {
             Text("表示")
         } footer: {
-            SettingsExplanationView("このドメインの小説を開くときの表示です。サイトごとに開くときの表示が決められている場合は、サイトの設定が優先します。テキスト表示は画像あり／画像なしから選べます。抽出できていないページは、テキスト表示が選ばれていてもページ表示になります。")
+            SettingsExplanationView("このドメインの小説の表示です。サイトごとに表示切替が決められている場合は、サイトの設定が優先します。テキスト表示は画像あり／画像なしから選べます。抽出できていないページは、テキスト表示が選ばれていてもページ表示になります。")
         }
     }
 
@@ -8402,7 +8567,7 @@ struct NovelDomainSettingsView: View {
                     count: bodyWordingCount)
             }
         } footer: {
-            SettingsExplanationView("ページを保存するとき、チャプタータイトル目印の要素をチャプタータイトルとして別に記録し、本文開始目印の要素から本文終了目印の要素の終わりまでを本文テキストとして抽出します。作品名など本文の範囲の外にあるものは入りません。チャプタータイトルがないページは本文だけになります。目印は要素のid・class・文言のどれかで指定でき、上から順に判定します。本文開始と本文終了の両方が登録されているときだけ抽出します。目印に合わないページは抽出せず、保存ページをそのまま表示します。「画像を残す」がオンのときは、本文範囲の画像URLを取得して画像データを抽出結果へ保存します（取得はサイトの取得条件に従います。取得できない画像はURLだけが残ります）。「抽出できたらページデータを破棄する」がオンでも、抽出できなかったページと、画像データが取れていない画像があるページのページデータは残ります。残した画像を表示するかは、開くときの表示（画像あり／画像なし）で決まります。「本文抽出までの待ち時間」は、ページの読み込みが終わってから保存・抽出する前に待つ秒数で、本文が後から読み込まれるサイト用です（初期値は0秒、アルファポリスだけ3秒）。")
+            SettingsExplanationView("ページを保存するとき、チャプタータイトル目印の要素をチャプタータイトルとして別に記録し、本文開始目印の要素から本文終了目印の要素の終わりまでを本文テキストとして抽出します。作品名など本文の範囲の外にあるものは入りません。チャプタータイトルがないページは本文だけになります。目印は要素のid・class・文言のどれかで指定でき、上から順に判定します。本文開始と本文終了の両方が登録されているときだけ抽出します。目印に合わないページは抽出せず、保存ページをそのまま表示します。「画像を残す」がオンのときは、本文範囲の画像URLを取得して画像データを抽出結果へ保存します（取得はサイトの取得条件に従います。取得できない画像はURLだけが残ります）。「抽出できたらページデータを破棄する」がオンでも、抽出できなかったページと、画像データが取れていない画像があるページのページデータは残ります。残した画像を表示するかは、表示切替（画像あり／画像なし）で決まります。「本文抽出までの待ち時間」は、ページの読み込みが終わってから保存・抽出する前に待つ秒数で、本文が後から読み込まれるサイト用です（初期値は0秒、アルファポリスだけ3秒）。")
         }
     }
 
@@ -8644,7 +8809,7 @@ struct NovelDomainSettingsView: View {
             })
     }
 
-    /// Picker over the optional opening display:
+    /// Picker over the optional display switch:
     /// reading shows its effective value (unrecorded
     /// = page display), writing records the choice
     /// for this domain.
