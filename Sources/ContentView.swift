@@ -4349,9 +4349,9 @@ struct ContentView: View {
     /// from the Dynamic Island one. Defaults to light red.
     @AppStorage(AppSettings.key(.listOverdueColor))
     private var listOverdueColorRaw = AppSettings.defaultString(.listOverdueColor)
-    /// Refreshed by the existing once-a-minute timer so an open
-    /// list recolours its play/pause icons when a start time or
-    /// deadline passes, without any new polling.
+    /// Refreshed once a minute on the minute boundary so an
+    /// open list (including the schedule timeline) follows
+    /// the current time, without any faster polling.
     @State private var listNow = Date()
     @AppStorage(AppSettings.key(.seenUnlockIDs)) private var seenUnlockIDsRaw = AppSettings.defaultString(.seenUnlockIDs)
     @AppStorage(AppSettings.key(.unseenUnlockIDs)) private var unseenUnlockIDsRaw = AppSettings.defaultString(.unseenUnlockIDs)
@@ -5304,6 +5304,7 @@ struct ContentView: View {
             .fontDesign((fontStyleRaw == "rounded" || fontStyleRaw == "soft") ? .rounded : (fontStyleRaw == "serif" ? .serif : .default))
             .dynamicTypeSize(effectiveDynamicTypeSize)
             .onAppear {
+                refreshListNow()
                 // Base-page moves (moving before the base
                 // page) apply to the registration here,
                 // deleting nothing.
@@ -5427,36 +5428,22 @@ struct ContentView: View {
                 saveTodayRecord()
                 refreshNotifications()
             }
-            .onReceive(Timer.publish(every: 60, on: .main, in: .common).autoconnect()) { _ in
-                // Recolour overdue play/pause icons in the open
-                // list; at most about a minute after the moment.
-                listNow = Date()
-                _ = store.finalizeExpiredSiteDeletions()
-                // Deadline expiry is checked every minute while the
-                // app is open; a started task that expires stops the
-                // Pomodoro timer (Live Activities reconcile in
-                // refreshNotifications).
-                if taskStore.expireOverdueTasks() {
-                    PomodoroStore.perform(action: "end")
-                }
-                let day = DayBoundary.logicalDay(for: Date())
-                guard day != lastLogicalDay else { return }
-                lastLogicalDay = day
-                taskStore.generateOccurrences()
-                applyPendingWidgetActions()
-                reconcilePoints()
-                checkHealthSteps()
-                checkWeatherTasks()
-                updateBadge()
-                saveTodayRecord()
-                wasAllDone = isAllBadgeTargetsDone
-                refreshNotifications()
+            .task {
+                // One minute-aligned loop for the life of this
+                // view. It is not recreated by redraws, unlike
+                // a Timer publisher built inside the view body,
+                // whose 60-second wait restarted on every
+                // redraw and could starve listNow.
+                await runMinuteTimer()
             }
             .onReceive(NotificationCenter.default.publisher(for: Notification.Name("pocketLink.pendingIntentAction"))) { _ in if !appLockGate.isLocked { handlePendingIntentAction() } }
             .onReceive(NotificationCenter.default.publisher(for: Notification.Name("pocketLink.pendingTaskConfirmation"))) { _ in if !appLockGate.isLocked { showPendingTaskConfirmation() } }
             .onReceive(NotificationCenter.default.publisher(for: Notification.Name("pocketLink.openSettings"))) { _ in if !appLockGate.isLocked { openSettingsFromNotification() } }
             .onReceive(NotificationCenter.default.publisher(for: Notification.Name("pocketLink.openPomodoro"))) { _ in if !appLockGate.isLocked { openPomodoroIfNeeded() } }
             .onReceive(NotificationCenter.default.publisher(for: Notification.Name("pocketLink.connectivityRestored"))) { _ in processSavedPagePendingOnConnectivity() }
+            .onChange(of: displayModeRaw) { _, _ in
+                refreshListNow()
+            }
             .onChange(of: doneDisplayModeRaw) { _, value in
                 if !value.isEmpty { applyDoneDisplayMode(value) }
             }
@@ -5482,7 +5469,7 @@ struct ContentView: View {
                     if taskStore.reloadFromDefaults() {
                         PomodoroStore.perform(action: "end")
                     }
-                    listNow = Date()
+                    refreshListNow()
                     lastLogicalDay = DayBoundary.logicalDay(for: Date())
                     updateBadge()
                     saveTodayRecord()
@@ -5820,6 +5807,71 @@ struct ContentView: View {
             || pendingUndo != nil
     }
 
+    /// The one place listNow is refreshed: the minute
+    /// timer, returning to this screen, switching the
+    /// display mode, sheet dismissal and foregrounding
+    /// all come through here.
+    private func refreshListNow() {
+        listNow = Date()
+    }
+
+    /// Waits until the next minute boundary (00 seconds),
+    /// runs the once-a-minute work, then repeats every
+    /// 60 seconds, staying aligned to the minute. The
+    /// delay is recomputed from the clock each round, so
+    /// time spent suspended in the background does not
+    /// drift the alignment.
+    @MainActor
+    private func runMinuteTimer() async {
+        while !Task.isCancelled {
+            let now = Date()
+            let calendar = Calendar.current
+            let nextMinute = calendar.date(
+                byAdding: .minute, value: 1,
+                to: calendar.date(
+                    from: calendar.dateComponents(
+                        [.year, .month, .day, .hour, .minute],
+                        from: now)) ?? now) ?? now
+            let delay = max(
+                0.05, nextMinute.timeIntervalSince(now))
+            do {
+                try await Task.sleep(
+                    nanoseconds: UInt64(delay * 1_000_000_000))
+            } catch {
+                return
+            }
+            guard !Task.isCancelled else { return }
+            handleMinuteTick()
+        }
+    }
+
+    /// The once-a-minute work, unchanged from the former
+    /// Timer publisher: refresh the list clock, expire
+    /// deletions and deadlines, and roll the logical day.
+    private func handleMinuteTick() {
+        refreshListNow()
+        _ = store.finalizeExpiredSiteDeletions()
+        // Deadline expiry is checked every minute while the
+        // app is open; a started task that expires stops the
+        // Pomodoro timer (Live Activities reconcile in
+        // refreshNotifications).
+        if taskStore.expireOverdueTasks() {
+            PomodoroStore.perform(action: "end")
+        }
+        let day = DayBoundary.logicalDay(for: Date())
+        guard day != lastLogicalDay else { return }
+        lastLogicalDay = day
+        taskStore.generateOccurrences()
+        applyPendingWidgetActions()
+        reconcilePoints()
+        checkHealthSteps()
+        checkWeatherTasks()
+        updateBadge()
+        saveTodayRecord()
+        wasAllDone = isAllBadgeTargetsDone
+        refreshNotifications()
+    }
+
     private func presentations<V: View>(_ content: V) -> some View {
         alertPresentations(sheetPresentations(content))
     }
@@ -6025,7 +6077,7 @@ struct ContentView: View {
 
     private func sheetPresentations<V: View>(_ content: V) -> some View {
         content
-        .sheet(isPresented: $showingRecords) {
+        .sheet(isPresented: $showingRecords, onDismiss: { refreshListNow() }) {
             RecordCalendarView(records: dayRecords, doneHistory: DoneHistoryStore.load(), themeColor: themeColor, bearName: characterName, accessory: bearAccessory, scarfColor: bearScarfColor, character: characterRaw, characterSymbol: characterSymbol, hiddenTodayItems: hiddenTodayItems, onRestoreToday: { item in
                 store.setDoneToday(item, false)
                 store.setSkippedToday(item, false)
@@ -6036,7 +6088,7 @@ struct ContentView: View {
             })
             .preferredColorScheme(appearanceColorScheme)
         }
-        .sheet(item: $dailyNoteEditorTarget) { target in
+        .sheet(item: $dailyNoteEditorTarget, onDismiss: { refreshListNow() }) { target in
             let record = dayRecords[Self.dayKey(forLogicalDay: target.logicalDay)]
             DailyNoteEditorView(logicalDay: target.logicalDay,
                                 memo: record?.memo,
@@ -6050,6 +6102,7 @@ struct ContentView: View {
             .preferredColorScheme(appearanceColorScheme)
         }
         .sheet(isPresented: $showingSettings, onDismiss: {
+            refreshListNow()
             pomodoroSettings = PomodoroStore.loadSettings()
             settingsSessionActive = false
             visitedSettingsTabs = []
@@ -6057,21 +6110,22 @@ struct ContentView: View {
             diagnosticSectionExpanded = false
         }) { settingsSheet.preferredColorScheme(appearanceColorScheme) }
         .sheet(isPresented: presentedBinding($showingPomodoro, fromSettings: false), onDismiss: {
+            refreshListNow()
             pomodoroSettings = PomodoroStore.loadSettings()
         }) { PomodoroView().preferredColorScheme(appearanceColorScheme) }
-        .sheet(isPresented: presentedBinding($showingChangelog, fromSettings: false)) { ChangelogView().preferredColorScheme(appearanceColorScheme) }
-        .sheet(isPresented: presentedBinding($showingCharacter, fromSettings: false)) { characterSheet.preferredColorScheme(appearanceColorScheme) }
-        .sheet(isPresented: presentedBinding($showingArchive, fromSettings: false)) { archiveSheetView }
-        .sheet(isPresented: presentedBinding($showingReminders, fromSettings: false)) { remindersSheetView }
-        .sheet(isPresented: presentedBinding($showingBulkTags, fromSettings: false)) { bulkTagsSheetView }
-        .sheet(item: presentedItemBinding($pendingBackup, fromSettings: false)) { backup in importBackupSheetView(backup) }
-        .sheet(item: presentedItemBinding($pendingTaskImport, fromSettings: false)) { preview in taskImportSheetView(preview) }
-        .sheet(isPresented: $showingAdd) {
+        .sheet(isPresented: presentedBinding($showingChangelog, fromSettings: false), onDismiss: { refreshListNow() }) { ChangelogView().preferredColorScheme(appearanceColorScheme) }
+        .sheet(isPresented: presentedBinding($showingCharacter, fromSettings: false), onDismiss: { refreshListNow() }) { characterSheet.preferredColorScheme(appearanceColorScheme) }
+        .sheet(isPresented: presentedBinding($showingArchive, fromSettings: false), onDismiss: { refreshListNow() }) { archiveSheetView }
+        .sheet(isPresented: presentedBinding($showingReminders, fromSettings: false), onDismiss: { refreshListNow() }) { remindersSheetView }
+        .sheet(isPresented: presentedBinding($showingBulkTags, fromSettings: false), onDismiss: { refreshListNow() }) { bulkTagsSheetView }
+        .sheet(item: presentedItemBinding($pendingBackup, fromSettings: false), onDismiss: { refreshListNow() }) { backup in importBackupSheetView(backup) }
+        .sheet(item: presentedItemBinding($pendingTaskImport, fromSettings: false), onDismiss: { refreshListNow() }) { preview in taskImportSheetView(preview) }
+        .sheet(isPresented: $showingAdd, onDismiss: { refreshListNow() }) {
             LinkEditView(item: nil, categories: normalCategories) { store.upsert($0) }
                 .id("add-link")
                 .preferredColorScheme(appearanceColorScheme)
         }
-        .sheet(item: $editingItem) { item in
+        .sheet(item: $editingItem, onDismiss: { refreshListNow() }) { item in
             LinkEditView(
                 item: item, categories: normalCategories,
                 onSave: { store.upsert($0) },
@@ -6092,7 +6146,7 @@ struct ContentView: View {
                 .id(item.id)
                 .preferredColorScheme(appearanceColorScheme)
         }
-        .sheet(isPresented: $showingAddTask) {
+        .sheet(isPresented: $showingAddTask, onDismiss: { refreshListNow() }) {
             TaskDefinitionEditView(
                 definition: nil,
                 taskTags: taskCategories,
@@ -6109,11 +6163,11 @@ struct ContentView: View {
             }
             .preferredColorScheme(appearanceColorScheme)
         }
-        .sheet(isPresented: $showingPasteLink) {
+        .sheet(isPresented: $showingPasteLink, onDismiss: { refreshListNow() }) {
             pasteLinkSheet
                 .preferredColorScheme(appearanceColorScheme)
         }
-        .sheet(item: $pendingTaskConfirmation) { definition in
+        .sheet(item: $pendingTaskConfirmation, onDismiss: { refreshListNow() }) { definition in
             TaskDefinitionEditView(
                 definition: definition,
                 taskTags: taskCategories,
@@ -6126,6 +6180,7 @@ struct ContentView: View {
             .preferredColorScheme(appearanceColorScheme)
         }
         .sheet(item: $editingTaskDefinition, onDismiss: {
+            refreshListNow()
             definitionEditNotice = nil
         }) { definition in
             definitionEditorView(
@@ -6135,7 +6190,7 @@ struct ContentView: View {
                     creatingTaskDefinition = saved
                 })
         }
-        .sheet(item: $creatingTaskDefinition) { definition in
+        .sheet(item: $creatingTaskDefinition, onDismiss: { refreshListNow() }) { definition in
             TaskManualCreationView(
                 definition: definition,
                 taskTags: taskCategories,
@@ -6147,10 +6202,10 @@ struct ContentView: View {
                 })
             .preferredColorScheme(appearanceColorScheme)
         }
-        .sheet(item: $creatingFromCard) { card in
+        .sheet(item: $creatingFromCard, onDismiss: { refreshListNow() }) { card in
             newTaskCreatorView(card: card)
         }
-        .sheet(item: $editingTaskOccurrence) { card in
+        .sheet(item: $editingTaskOccurrence, onDismiss: { refreshListNow() }) { card in
             repeatTagSaveConfirmation(
                 occurrenceNavigationView(
                     card: card,
@@ -6159,7 +6214,7 @@ struct ContentView: View {
                     fromPast: false))
             .preferredColorScheme(appearanceColorScheme)
         }
-        .sheet(isPresented: $showingPastTasks) {
+        .sheet(isPresented: $showingPastTasks, onDismiss: { refreshListNow() }) {
             // The tag confirmation also rides on the list
             // sheet itself: the definition editor opened
             // inside the list dismisses itself on save, so
@@ -6187,7 +6242,7 @@ struct ContentView: View {
                 })
             .preferredColorScheme(appearanceColorScheme))
         }
-        .sheet(isPresented: $showingFutureTasks) {
+        .sheet(isPresented: $showingFutureTasks, onDismiss: { refreshListNow() }) {
             repeatTagSaveConfirmation(
             TaskDefinitionListView(
                 kind: .future,
@@ -6226,7 +6281,7 @@ struct ContentView: View {
                 })
             .preferredColorScheme(appearanceColorScheme))
         }
-        .sheet(isPresented: $showingRepeatingTasks) {
+        .sheet(isPresented: $showingRepeatingTasks, onDismiss: { refreshListNow() }) {
             // Same as the past/future lists: the list's own
             // definition editor dismisses itself on save, so
             // the repeat-tag confirmation is presented from
@@ -6252,7 +6307,7 @@ struct ContentView: View {
                 })
             .preferredColorScheme(appearanceColorScheme))
         }
-        .fullScreenCover(item: $browsingItem) { item in
+        .fullScreenCover(item: $browsingItem, onDismiss: { refreshListNow() }) { item in
             BrowserView(item: item, session: browserSession, items: store.items, effectiveTiming: { effectiveTiming(for: $0) }, globalPageZoom: globalPageZoom, sequenceRemaining: sequenceQueue.count, onSequenceAction: sequenceQueue.isEmpty ? nil : { action in sequenceAdvance(action) }, onExitSequence: { sequenceQueue = [] }, onChecked: { id, date, kind in handleChecked(id, at: date, kind: kind) }, onZoomChanged: { id, zoom in store.setZoom(id, zoom: zoom) }, onUpdateItem: { store.upsert($0) }, editCategories: normalCategories, editGroupInfo: { item in
                 let group = SameURLSiteGroup.registrations(of: item, in: store.allRegistrations)
                 let scope = group.filter { $0.id != item.id }.map(\.savedPageDeleteScope).max {
@@ -6262,7 +6317,7 @@ struct ContentView: View {
             }, onCardChanged: { cardDidChange() }, updateResultText: checkResultText, requestSiteUpdate: { requestSiteUpdateFromNovelScreen($0) }, confirmSiteUpdate: { confirmSiteUpdateFromNovelScreen($0) }, requestAllSitesUpdate: { requestAllSitesUpdateFromNovelScreen() }, confirmAllSitesUpdate: { confirmAllSitesUpdateFromNovelScreen(includeWiFiOnly: $0) })
                 .preferredColorScheme(appearanceColorScheme)
         }
-        .fullScreenCover(item: $sequenceTaskCard) { card in
+        .fullScreenCover(item: $sequenceTaskCard, onDismiss: { refreshListNow() }) { card in
             SequenceTaskView(card: card, remaining: sequenceQueue.count,
                              onStart: {
                                  startTask(card)
@@ -16401,7 +16456,7 @@ extension URL: @retroactive Identifiable { public var id: String { absoluteStrin
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
-        ("7.113", ["バックアップ欄の表示とタップ範囲を直しました。", "診断画面の表示を見直しました。"]),
+        ("7.113", ["バックアップ欄の表示とタップ範囲を直しました。", "診断画面の表示を見直しました。", "予定一覧の時刻が更新されない問題を直しました。"]),
         ("7.112", ["予定一覧でタグ絞り込みが効くようにし、行のタグ表示を消しました。", "編集画面で実績の開始・終了時刻を直せるようにしました。", "完了した時刻と実績時間の登録を見直しました。", "テーマに合わせて行の背景色が変わるようにし、色見本を直しました。", "水色などの単色テーマと、イベントテーマを追加しました。"]),
         ("7.111", ["予定一覧を追加しました。", "完了した時刻を表示するようにしました。", "お掃除で抽出済みHTMLを消せるようにしました。", "同期コピー先の登録と、設定画面の説明文の開閉を見直しました。", "関係ないファイルの読み込みをエラーにするようにしました。"]),
         ("7.110", ["小説画面からサイトを更新できるようにしました。", "小説の更新確認と表示を見直しました。", "一覧の一括更新で、順番待ちのサイトも分かるようにしました。", "小説画面のメニューから、開いているページを登録できるようにしました。"]),
