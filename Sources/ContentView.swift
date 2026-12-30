@@ -18624,17 +18624,21 @@ final class LinkEditDraft: ObservableObject {
         skipRefetchIfSaved = item?.skipsRefetchIfSaved ?? true
         novelDisplayChoice =
             item?.novelOpeningDisplayChoice ?? "domain"
+        let initialStartedAt: Date?
+        let initialCompletedAt: Date?
         if let item, item.isDoneToday {
-            actualStartedAt = item.actualStartedAt
-            actualCompletedAt = item.doneAt
+            initialStartedAt = item.actualStartedAt
+            initialCompletedAt = item.doneAt
         } else {
-            actualStartedAt =
+            initialStartedAt =
                 (item?.isStartedToday == true)
                 ? item?.startedAt : nil
-            actualCompletedAt = nil
+            initialCompletedAt = nil
         }
-        initialActualStartedAt = actualStartedAt
-        initialActualCompletedAt = actualCompletedAt
+        actualStartedAt = initialStartedAt
+        actualCompletedAt = initialCompletedAt
+        initialActualStartedAt = initialStartedAt
+        initialActualCompletedAt = initialCompletedAt
     }
 }
 
