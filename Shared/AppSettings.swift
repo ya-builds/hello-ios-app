@@ -26,6 +26,7 @@ enum AppSettingID: String, CaseIterable {
     case badgeTargetsByWeekday, badgeWeekdaysByTag
     case badgeDaySelectionsByTag, badgeCountMode
     case siteSettingsSort, swipeSwapped, hideEmptyTags
+    case scheduleFreeTimeMinutes
     case dayBoundaryMinutes, dayPeriods
     case holidayCalendarEventTitle, holidayCalendarID
     case holidayCalendarName, dayKindNotificationStarts, dayStyles
@@ -441,6 +442,11 @@ enum AppSettings {
                         choice("tag", "タグ順"),
                         choice("pinned", "ピン留めが先")],
               backup: .included),
+        .init(id: .scheduleFreeTimeMinutes,
+              label: "空き時間を表示する間隔",
+              defaultsKey: "pocketLink.scheduleFreeTimeMinutes",
+              defaultValue: .int(30), backup: .included,
+              note: "予定一覧で、この分数以上の空きがあるところに空き時間の行を出す。1分以上"),
         .init(id: .swipeSwapped, label: "スワイプ左右を入れ替え",
               defaultsKey: "pocketLink.swipeSwapped",
               defaultValue: .bool(false), backup: .included),

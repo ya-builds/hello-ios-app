@@ -897,6 +897,20 @@ struct ScheduleTimeline {
     var endIsLate: Bool = false
 }
 
+/// Free time before one schedule-list entry: the
+/// previous entry's end to this entry's start,
+/// shown as its own row when it reaches the
+/// configured minutes. Never red: a gap is not a
+/// delay, and it shrinks as the previous entry's
+/// forecast end moves later.
+struct ScheduleFreeTime {
+    var start: Date
+    var end: Date
+    var minutes: Int {
+        Int(end.timeIntervalSince(start) / 60)
+    }
+}
+
 /// Stacks the schedule list's timelines from the top:
 /// each unfinished entry's displayed start is the
 /// later of its scheduled start and the previous
@@ -911,23 +925,47 @@ struct ScheduleTimeline {
 /// the next entry. Entries with neither a start time
 /// nor an estimate get no timeline and do not stack.
 enum ScheduleTimelineCalculator {
+    /// Timelines in display order, plus the free
+    /// time before each entry (nil where there is
+    /// none worth showing). Free time is only
+    /// between entries, never before the first,
+    /// and only before an unstarted entry whose
+    /// start is still ahead: a start already past
+    /// is a delay, not free time.
     static func timelines(
-        for inputs: [ScheduleTimingInput], now: Date
-    ) -> [ScheduleTimeline?] {
+        for inputs: [ScheduleTimingInput], now: Date,
+        freeTimeMinutes: Int
+    ) -> (timelines: [ScheduleTimeline?],
+          freeTimes: [ScheduleFreeTime?]) {
         var cursor: Date?
-        return inputs.map { input in
-            guard input.isUpper else { return nil }
+        var lastEnd: Date?
+        var timelines: [ScheduleTimeline?] = []
+        var freeTimes: [ScheduleFreeTime?] = []
+        for input in inputs {
+            guard input.isUpper else {
+                timelines.append(nil)
+                freeTimes.append(nil)
+                continue
+            }
             let values = input.values
             switch input.state {
             case .completed:
-                return ScheduleTimeline(
+                if let end = values.completedAt {
+                    lastEnd = max(lastEnd ?? end, end)
+                }
+                timelines.append(ScheduleTimeline(
                     start: values.actualStartedAt,
                     end: values.completedAt,
                     startIsLate: values.actualStartIsLate,
-                    endIsLate: values.completedEndIsLate)
+                    endIsLate: values.completedEndIsLate))
+                freeTimes.append(nil)
             case .running:
                 guard let startedAt = values.runningStartedAt
-                else { return nil }
+                else {
+                    timelines.append(nil)
+                    freeTimes.append(nil)
+                    continue
+                }
                 var end: Date?
                 var endIsLate = false
                 if let estimate = values.estimateMinutes {
@@ -938,23 +976,41 @@ enum ScheduleTimelineCalculator {
                 }
                 let stackFrom = end ?? now
                 cursor = max(cursor ?? stackFrom, stackFrom)
-                return ScheduleTimeline(
+                if let end {
+                    lastEnd = max(lastEnd ?? end, end)
+                }
+                timelines.append(ScheduleTimeline(
                     start: startedAt,
                     end: end,
                     startIsLate: input.scheduledStart.map {
                         startedAt > $0
                     } ?? false,
-                    endIsLate: endIsLate)
+                    endIsLate: endIsLate))
+                freeTimes.append(nil)
             case .unstarted, .skipped:
                 let planned = plannedTimeline(
                     input: input, now: now, cursor: cursor)
+                var freeTime: ScheduleFreeTime?
+                if input.state == .unstarted,
+                   let lastEnd,
+                   let start = planned.start,
+                   start > now,
+                   start.timeIntervalSince(lastEnd)
+                    >= TimeInterval(
+                        max(1, freeTimeMinutes) * 60) {
+                    freeTime = ScheduleFreeTime(
+                        start: lastEnd, end: start)
+                }
                 if input.state == .unstarted,
                    let end = planned.end {
                     cursor = end
+                    lastEnd = max(lastEnd ?? end, end)
                 }
-                return planned
+                timelines.append(planned)
+                freeTimes.append(freeTime)
             }
         }
+        return (timelines, freeTimes)
     }
 
     /// An unstarted (or skipped) entry's planned
@@ -2591,6 +2647,10 @@ struct SettingsBackup: Codable {
     /// backup files still decode; missing keeps the
     /// current value.
     var photoCacheLimitMB: Int? = nil
+    /// Schedule-list free-time threshold in minutes.
+    /// Optional so older backup files still decode;
+    /// missing keeps the current value.
+    var scheduleFreeTimeMinutes: Int? = nil
     /// How often backups include every saved page, and the
     /// every-N count. Optional so older backup files still
     /// decode; missing keeps the current values.
@@ -2640,7 +2700,7 @@ struct SettingsBackup: Codable {
              backupSyncDestinations,
              backupIncludeCookies,
              backupCleanupAfterBackup, pointsRecordRetentionDays,
-             photoCacheLimitMB,
+             photoCacheLimitMB, scheduleFreeTimeMinutes,
              backupSavedPagesFrequency,
              backupSavedPagesEveryCount, deletedTags,
              diagnosticEnabled, backgroundDiagnosticEnabled,
@@ -3256,6 +3316,7 @@ extension SettingsBackup {
             backupCleanupAfterBackup: nil,
             pointsRecordRetentionDays: nil,
             photoCacheLimitMB: nil,
+            scheduleFreeTimeMinutes: nil,
             backupSavedPagesFrequency: nil,
             backupSavedPagesEveryCount: nil,
             deletedTags: nil,
@@ -3435,6 +3496,12 @@ extension SettingsBackup {
             forKey: .photoCacheLimitMB,
             label: AppSettings.label(.photoCacheLimitMB),
             range: 1...1024)
+        scheduleFreeTimeMinutes =
+            container.tolerantOptionalInt(
+                forKey: .scheduleFreeTimeMinutes,
+                label: AppSettings.label(
+                    .scheduleFreeTimeMinutes),
+                range: 1...10080)
         backupSavedPagesFrequency = container.tolerantOptional(
             String.self, forKey: .backupSavedPagesFrequency,
             label: AppSettings.label(
@@ -4156,6 +4223,7 @@ extension PendingBackup {
                 AppSettings.label(.badgeTargetsByWeekday),
                 AppSettings.label(.swipeSwapped),
                 AppSettings.label(.badgeCountMode),
+                AppSettings.label(.scheduleFreeTimeMinutes),
                 "見た目設定", "動作設定",
                 AppSettings.label(.shareSiteConfirmation),
                 "同期コピー設定", "同期コピー先",
@@ -4678,6 +4746,9 @@ struct ContentView: View {
     @AppStorage(AppSettings.key(.photoCacheLimitMB))
     private var photoCacheLimitMB =
         AppSettings.defaultInt(.photoCacheLimitMB)
+    @AppStorage(AppSettings.key(.scheduleFreeTimeMinutes))
+    private var scheduleFreeTimeMinutes =
+        AppSettings.defaultInt(.scheduleFreeTimeMinutes)
     @AppStorage("pocketLink.defaultTaskTagEnsured") private var defaultTaskTagEnsured = false
     @State private var pendingCheckAllIDs: Set<UUID>?
     @State private var showingCharacter = false
@@ -8948,6 +9019,19 @@ struct ContentView: View {
                 }
             }
             .tint(.primary)
+            Stepper(
+                value: $scheduleFreeTimeMinutes,
+                in: 1...10080
+            ) {
+                HStack {
+                    Text(AppSettings.label(
+                        .scheduleFreeTimeMinutes))
+                    Spacer()
+                    Text("\(scheduleFreeTimeMinutes)分")
+                        .foregroundStyle(.secondary)
+                }
+            }
+            SettingsExplanationView("空き時間を表示する間隔：予定一覧で、予定と予定の間にこの分数以上の空きがあるところに、空き時間の行を出します。")
             Picker("並び替え", selection: $sortModeRaw) {
                 ForEach(AppSettings.choices(.sortMode),
                         id: \.value) { choice in
@@ -10237,7 +10321,7 @@ struct ContentView: View {
             }
         }
     } message: {
-        Text("次の設定が初期値に戻ります。表示・動作（表示形式、最初に表示するタグ、取得条件、並び替え、起動時、アプリの文字サイズ、サイトの文字サイズ、標準のバッジ対象とタグごとの過ごし方、過ごし方の期間、過ごし方ごとの通知開始時刻、休みの日の予定名と登録先カレンダー（カレンダー側に入れた予定は消えません）、スワイプ左右を入れ替え、済み・やらないの表示、自動更新・保存、繰り返しの作成予定を表示、サイト設定の並び替えと絞り込み）、キャラクター・アクセントカラー・テーマ選択と特別背景・背景画像（写真も削除されます）・アプリアイコン、ウィジェット／Live Activity／Dynamic Island（ウィジェットの文字サイズ・色を含む新しいウィジェットの初期値、背景写真も削除されます）、Apple Watch、ポモドーロ（プリセットも消えます）、ヘルスケア、天気、未完了通知ルール、時報（全部消えます）、日替わり処理で昨日分の通知を消す設定、リマインダー（全部消えます）、署名通知とバックアップ通知、自動バックアップ（保存先・世代・曜日、保存ページを含める頻度・回数、Cookieを含めるかどうか、バックアップ後に自動お掃除）と同期コピー先、診断の記録（全体と裏処理、バックアップに含めるかどうか）、タイムアウト、タグ色・タグバー非表示・タグ表示順、日替わり時刻、小説モードの文字サイズと小説ドメイン設定を含む小説モード設定、タスク追加許可、共有シート追加の確認画面、Face IDロック。\n消えないもの: 過ごし方（名前・色・印と、増やした過ごし方の登録先カレンダー・予定名）、登録サイト、タスク、済み記録・スタンプ、ポイント・解放、各サイトの記録（保存ページや小説の続き位置も消えません）、長押しで個別に変えたウィジェット設定（初期化とバックアップの対象外です）、ダウンロード済みのポモドーロ環境音。")
+        Text("次の設定が初期値に戻ります。表示・動作（表示形式、最初に表示するタグ、取得条件、並び替え、起動時、アプリの文字サイズ、サイトの文字サイズ、標準のバッジ対象とタグごとの過ごし方、過ごし方の期間、過ごし方ごとの通知開始時刻、休みの日の予定名と登録先カレンダー（カレンダー側に入れた予定は消えません）、スワイプ左右を入れ替え、済み・やらないの表示、自動更新・保存、繰り返しの作成予定を表示、サイト設定の並び替えと絞り込み、空き時間を表示する間隔）、キャラクター・アクセントカラー・テーマ選択と特別背景・背景画像（写真も削除されます）・アプリアイコン、ウィジェット／Live Activity／Dynamic Island（ウィジェットの文字サイズ・色を含む新しいウィジェットの初期値、背景写真も削除されます）、Apple Watch、ポモドーロ（プリセットも消えます）、ヘルスケア、天気、未完了通知ルール、時報（全部消えます）、日替わり処理で昨日分の通知を消す設定、リマインダー（全部消えます）、署名通知とバックアップ通知、自動バックアップ（保存先・世代・曜日、保存ページを含める頻度・回数、Cookieを含めるかどうか、バックアップ後に自動お掃除）と同期コピー先、診断の記録（全体と裏処理、バックアップに含めるかどうか）、タイムアウト、タグ色・タグバー非表示・タグ表示順、日替わり時刻、小説モードの文字サイズと小説ドメイン設定を含む小説モード設定、タスク追加許可、共有シート追加の確認画面、Face IDロック。\n消えないもの: 過ごし方（名前・色・印と、増やした過ごし方の登録先カレンダー・予定名）、登録サイト、タスク、済み記録・スタンプ、ポイント・解放、各サイトの記録（保存ページや小説の続き位置も消えません）、長押しで個別に変えたウィジェット設定（初期化とバックアップの対象外です）、ダウンロード済みのポモドーロ環境音。")
     }
     .onAppear {
         pageDiagnosticText = PageDiagnostic.text
@@ -11492,8 +11576,15 @@ struct ContentView: View {
             ? snapshot.entries.map {
                 scheduleTimingInput(for: $0)
             } : []
-        let scheduleTimelines = ScheduleTimelineCalculator
-            .timelines(for: scheduleInputs, now: listNow)
+        let scheduleResult = ScheduleTimelineCalculator
+            .timelines(
+                for: scheduleInputs, now: listNow,
+                freeTimeMinutes: scheduleFreeTimeMinutes)
+        let scheduleTimelines = scheduleResult.timelines
+        let scheduleFreeTimeByID = Dictionary(
+            uniqueKeysWithValues: zip(
+                snapshot.entries, scheduleResult.freeTimes
+            ).map { ($0.id, $1) })
         let scheduleTimelineByID = Dictionary(
             uniqueKeysWithValues: zip(
                 snapshot.entries, scheduleTimelines
@@ -11504,6 +11595,20 @@ struct ContentView: View {
             ).map { ($0.id, $1) })
         return List {
             ForEach(snapshot.entries) { entry in
+                if displayMode == .schedule,
+                   let freeTime =
+                    scheduleFreeTimeByID[entry.id] ?? nil {
+                    ScheduleFreeTimeRow(freeTime: freeTime)
+                        .listRowBackground(
+                            RoundedRectangle(cornerRadius: 14)
+                                .fill(themePalette.card.opacity(0.96))
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 3))
+                        .listRowSeparator(.hidden)
+                        .listRowInsets(EdgeInsets(
+                            top: 3, leading: 14,
+                            bottom: 3, trailing: 14))
+                }
                 Group {
                     switch entry {
                     case .site(let item):
@@ -12514,6 +12619,8 @@ struct ContentView: View {
             AppSettings.resetInt(.pointsRecordRetentionDays)
         photoCacheLimitMB =
             AppSettings.resetInt(.photoCacheLimitMB)
+        scheduleFreeTimeMinutes =
+            AppSettings.resetInt(.scheduleFreeTimeMinutes)
         watchScopeRaw = AppSettings.resetString(.watchScope)
         watchIncludeOptional = AppSettings.resetBool(.watchIncludeOptional)
         widgetTag = AppSettings.resetString(.widgetTag)
@@ -14425,6 +14532,11 @@ struct ContentView: View {
                BoundedPhotoCache.limitChoicesMB
                    .contains(megabytes) {
                 photoCacheLimitMB = megabytes
+            }
+            if let minutes =
+                settings.scheduleFreeTimeMinutes,
+               minutes >= 1 {
+                scheduleFreeTimeMinutes = minutes
             }
             BackupSettingsStore.shared.importSavedPagesFrequency(
                 frequency: settings.backupSavedPagesFrequency,
@@ -16427,6 +16539,7 @@ enum BackupImportFileShape {
         let numberKeys: Set<String> = [
             "signingHour", "signingMinute", "globalPageZoom",
             "pointsRecordRetentionDays", "photoCacheLimitMB",
+            "scheduleFreeTimeMinutes",
             "backupSavedPagesEveryCount"
         ]
         let arrayKeys: Set<String> = [
@@ -16773,6 +16886,7 @@ extension URL: @retroactive Identifiable { public var id: String { absoluteStrin
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("7.118", ["予定一覧で、予定と予定の間の空き時間を表示できるようにしました。表示する間隔は設定の「表示」で変えられます。"]),
         ("7.117", ["設定のサイト一覧をタグで絞り込めるようにしました。", "一括タグ付けの対象を、表示中のサイトにしました。", "設定のサイトの「アーカイブ」を「アーカイブ一覧」に変えました。", "アーカイブ一覧もタグで絞り込めるようにしました。", "設定のサイト一覧とアーカイブ一覧を、名前で検索できるようにしました。"]),
         ("7.116", ["小説で背景色や文字サイズを変えているとき、標準の見た目がちらっと見える問題を直しました。"]),
         ("7.115", ["同期コピー先を追加できない問題を直しました。", "編集画面で実績開始時刻と実績終了時刻を消せるようにしました。終了時刻を消すと開始中に戻り、両方消すと未開始に戻ります。"]),
@@ -18607,6 +18721,83 @@ enum ScheduleRowIcon {
 /// so the names stay aligned. The timeline width
 /// grows with the text size instead of shrinking the
 /// times, so larger text makes the row taller.
+/// One free-time row in the schedule list, the
+/// same shape as a schedule row: the label and
+/// length in the middle, a dashed timeline with
+/// the gap's start and end at the right edge.
+/// Never red.
+struct ScheduleFreeTimeRow: View {
+    @Environment(\.themePalette) private var palette
+    @ScaledMetric(relativeTo: .title3)
+    private var iconWidth: CGFloat = 32
+    @ScaledMetric(relativeTo: .caption)
+    private var timelineWidth: CGFloat = 64
+    @ScaledMetric(relativeTo: .body)
+    private var timelineHeight: CGFloat = 44
+    @ScaledMetric(relativeTo: .caption)
+    private var dotSize: CGFloat = 8
+    let freeTime: ScheduleFreeTime
+
+    var body: some View {
+        HStack(spacing: 12) {
+            Image(systemName: "cup.and.saucer")
+                .font(.title3)
+                .foregroundStyle(palette.secondary)
+                .frame(width: iconWidth)
+            VStack(alignment: .leading, spacing: 3) {
+                Text("空き時間")
+                    .font(.body.weight(.semibold))
+                    .foregroundStyle(palette.secondary)
+                    .lineLimit(1)
+                Text(actualDurationText(
+                    freeTime.minutes * 60))
+                    .font(.caption)
+                    .foregroundStyle(palette.secondary)
+                    .lineLimit(1)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .layoutPriority(1)
+            HStack(alignment: .center, spacing: 6) {
+                VStack(spacing: 0) {
+                    Circle()
+                        .stroke(
+                            palette.secondary, lineWidth: 1)
+                        .frame(
+                            width: dotSize, height: dotSize)
+                    Rectangle()
+                        .fill(palette.secondary.opacity(0.5))
+                        .frame(width: 1)
+                        .frame(maxHeight: .infinity)
+                    Circle()
+                        .stroke(
+                            palette.secondary, lineWidth: 1)
+                        .frame(
+                            width: dotSize, height: dotSize)
+                }
+                VStack(alignment: .leading, spacing: 0) {
+                    Text(timingTimeText(freeTime.start))
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(palette.secondary)
+                        .lineLimit(1)
+                        .fixedSize()
+                    Spacer(minLength: 0)
+                    Text(timingTimeText(freeTime.end))
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(palette.secondary)
+                        .lineLimit(1)
+                        .fixedSize()
+                }
+            }
+            .frame(width: timelineWidth,
+                   height: timelineHeight)
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(
+                "空き時間 \(actualDurationText(freeTime.minutes * 60))、\(timingTimeText(freeTime.start))から\(timingTimeText(freeTime.end))")
+        }
+        .padding(.vertical, 1)
+    }
+}
+
 struct ScheduleRow: View {
     @Environment(\.themePalette) private var palette
     @ScaledMetric(relativeTo: .title3)
