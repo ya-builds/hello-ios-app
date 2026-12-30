@@ -8641,6 +8641,10 @@ struct TaskOccurrenceEditView: View {
                         }
                     }
                 }
+                // Grouped so this Form stays within the
+                // ViewBuilder child limit: the 実績 section
+                // above took it one past the limit.
+                Group {
                 Section("メモ") {
                     TextEditor(text: $memo)
                         .frame(minHeight: 80)
@@ -8651,6 +8655,7 @@ struct TaskOccurrenceEditView: View {
                             .font(.caption)
                             .foregroundStyle(.red)
                     }
+                }
                 }
                 if mode == .editOccurrence, card.isPending,
                    card.occurrence.startedAt != nil, let onPause {
