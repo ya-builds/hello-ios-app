@@ -2531,6 +2531,25 @@ struct TaskTemplate: Identifiable, Codable, Equatable {
     }
 }
 
+/// Defaults for a brand-new task, shared by the add screen
+/// and by parameter additions (link / Shortcut) that leave
+/// the fields unspecified: a start time set to the current
+/// time, and a 10-minute estimate. Existing tasks, repeat
+/// settings and templates keep their recorded values; these
+/// defaults only seed a new task.
+enum NewTaskDefaults {
+    static let hasStartTime = true
+    static let hasEstimate = true
+    static let estimateMinutes = 10
+
+    static func startHourMinute(now: Date = Date())
+        -> (hour: Int, minute: Int) {
+        let calendar = Calendar.current
+        return (calendar.component(.hour, from: now),
+                calendar.component(.minute, from: now))
+    }
+}
+
 // MARK: - Adding a task from parameters
 
 /// Values for adding a task from outside the ordinary editor: a
@@ -2807,9 +2826,14 @@ struct TaskAddParameters {
         let validEndDay = clampedDay(endDay).flatMap {
             specifiedDay == nil || $0 >= day ? $0 : nil
         }
+        // Unspecified (or unusable) fields take the new-task
+        // defaults, like the add screen: start time on at the
+        // current time, estimate on at 10 minutes. Specified
+        // values are kept as given.
         let validEstimate = estimateMinutes.flatMap {
             (1...10080).contains($0) ? $0 : nil
-        }
+        } ?? NewTaskDefaults.estimateMinutes
+        let defaultStart = NewTaskDefaults.startHourMinute(now: now)
         var validWeekdays = Array(Set(weekdays.filter { (1...7).contains($0) })).sorted()
         // Weekday-specified / monthly repeats without a specified
         // weekday or day use the receipt day, like the add screen,
@@ -2822,8 +2846,10 @@ struct TaskAddParameters {
             tag: resolvedTag,
             text: String(title.trimmingCharacters(in: .whitespacesAndNewlines).prefix(200)),
             memo: String(memo.trimmingCharacters(in: .whitespacesAndNewlines).prefix(2000)),
-            hour: startHour.map { min(max($0, 0), 23) } ?? 9,
-            minute: startMinute.map { min(max($0, 0), 59) } ?? 0,
+            hour: startHour.map { min(max($0, 0), 23) }
+                ?? defaultStart.hour,
+            minute: startMinute.map { min(max($0, 0), 59) }
+                ?? (startHour == nil ? defaultStart.minute : 0),
             repeatKind: repeatKind,
             weekdays: validWeekdays,
             monthDay: min(max(resolvedMonthDay, 1), 31),
@@ -2839,7 +2865,7 @@ struct TaskAddParameters {
             createdAt: now,
             estimateMinutes: validEstimate,
             skipNextIfPendingExists: skipNextIfPendingExists,
-            hasStartTime: startHour != nil,
+            hasStartTime: NewTaskDefaults.hasStartTime,
             deadlineKind: deadlineKind,
             deadlineHour: deadlineHour.map { min(max($0, 0), 23) },
             deadlineMinute: deadlineMinute.map { min(max($0, 0), 59) },
@@ -7233,8 +7259,16 @@ struct TaskDefinitionEditView: View {
         self.tagOptions = options
 
         let calendar = Calendar.current
-        let logicalToday = DayBoundary.current.logicalDate(for: Date())
+        let now = Date()
+        let logicalToday = DayBoundary.current.logicalDate(for: now)
         let start = definition?.startDay ?? logicalToday
+        // A brand-new task (no definition) starts with the
+        // shared new-task defaults; an existing task, a
+        // confirmation draft and a template keep their
+        // recorded values.
+        let defaultStart = NewTaskDefaults.startHourMinute(now: now)
+        let initialHour = definition?.hour ?? defaultStart.hour
+        let initialMinute = definition?.minute ?? defaultStart.minute
         _text = State(initialValue: definition?.text ?? "")
         _memo = State(initialValue: definition?.memo ?? "")
         _shortcutName = State(initialValue: definition?.shortcutName ?? "")
@@ -7248,10 +7282,10 @@ struct TaskDefinitionEditView: View {
                 ? ""
                 : (options.first ?? Self.newTagValue)))
         _newTag = State(initialValue: "")
-        _time = State(initialValue: calendar.date(bySettingHour: definition?.hour ?? 9,
-                                                  minute: definition?.minute ?? 0,
+        _time = State(initialValue: calendar.date(bySettingHour: initialHour,
+                                                  minute: initialMinute,
                                                   second: 0,
-                                                  of: Date()) ?? Date())
+                                                  of: now) ?? now)
         _repeatKind = State(initialValue: definition?.repeatKind ?? .once)
         _weekdays = State(initialValue: Set(definition?.weekdays
             ?? [calendar.component(.weekday, from: logicalToday)]))
@@ -7275,12 +7309,18 @@ struct TaskDefinitionEditView: View {
         _skipNextIfPendingExists = State(
             initialValue: definition?.skipsNextIfPendingExists ?? true
         )
-        _hasEstimate = State(initialValue: definition?.estimateMinutes != nil)
-        _estimateText = State(initialValue: String(definition?.estimateMinutes ?? 10))
-        // A brand-new task starts without a start time; an existing
-        // task (including one saved before start times became
-        // optional) keeps the time it has.
-        _hasStartTime = State(initialValue: definition?.hasStartTimeValue ?? false)
+        _hasEstimate = State(initialValue: definition == nil
+            ? NewTaskDefaults.hasEstimate
+            : definition?.estimateMinutes != nil)
+        _estimateText = State(initialValue: String(
+            definition?.estimateMinutes
+                ?? NewTaskDefaults.estimateMinutes))
+        // A brand-new task starts with a start time at the
+        // current time; an existing task (including one saved
+        // before start times became optional) keeps the time
+        // it has.
+        _hasStartTime = State(initialValue: definition?.hasStartTimeValue
+            ?? NewTaskDefaults.hasStartTime)
         _deadlineKind = State(initialValue: definition?.deadlineKind ?? .none)
         _deadlineTime = State(initialValue: calendar.date(
             bySettingHour: definition?.deadlineHour ?? 23,
@@ -7290,8 +7330,8 @@ struct TaskDefinitionEditView: View {
         _autoExpire = State(initialValue: definition?.autoExpires ?? false)
         _scheduledDateTime = State(initialValue: DayBoundary.current.notificationStart(
             scheduledDay: start,
-            hour: definition?.hour ?? 9,
-            minute: definition?.minute ?? 0
+            hour: initialHour,
+            minute: initialMinute
         ))
         _photoData = State(initialValue: TaskPhotoStore.loadData(
             fileName: definition?.photoFileName
@@ -7310,6 +7350,37 @@ struct TaskDefinitionEditView: View {
         guard definition != nil else { return "新しいタスク" }
         return repeatKind == .once
             ? "タスクを編集" : "繰り返し設定を編集"
+    }
+
+    /// Deleting from this editor removes only the stored
+    /// definition (or the template): occurrences already
+    /// made, including today's and past ones, stay. The
+    /// label follows the stored definition, not the
+    /// repeat kind currently chosen on screen, because
+    /// unsaved edits are not what gets deleted.
+    private var deleteButtonTitle: String {
+        if editingTemplate != nil { return "このテンプレートを削除" }
+        return definition?.repeatKind == .once
+            ? "このタスクの設定を削除" : "繰り返し設定を削除"
+    }
+
+    private var deleteConfirmationTitle: String {
+        if editingTemplate != nil {
+            return "このテンプレートを削除しますか？"
+        }
+        return definition?.repeatKind == .once
+            ? "このタスクの設定を削除しますか？"
+            : "繰り返し設定を削除しますか？"
+    }
+
+    private var deleteConfirmationMessage: String {
+        if editingTemplate != nil {
+            return "登録済みのタスクは消えません。"
+        }
+        if definition?.repeatKind == .once {
+            return "表示中のタスクは消えません。"
+        }
+        return "今回分と過去分は消えません。新しい回は作られなくなります。"
     }
 
     private var tagName: String {
@@ -7394,6 +7465,55 @@ struct TaskDefinitionEditView: View {
             })
     }
 
+    /// Photo picker section, shared by every task editor
+    /// that shows it (new task, repeat settings, template).
+    private var photoSection: some View {
+        Section("写真") {
+                if let photoData, let image = UIImage(data: photoData) {
+                    Image(uiImage: image)
+                        .resizable()
+                        .scaledToFill()
+                        .frame(height: 180)
+                        .frame(maxWidth: .infinity)
+                        .clipped()
+                        .clipShape(RoundedRectangle(cornerRadius: 12))
+                        .listRowInsets(EdgeInsets())
+                }
+                PhotosPicker(selection: $pickerItem, matching: .images) {
+                    Label(photoData == nil ? "写真を選ぶ" : "写真を変える",
+                          systemImage: "photo")
+                }
+                .onChange(of: pickerItem) { _, item in
+                    guard let item else { return }
+                    Task {
+                        if let data = try? await item.loadTransferable(type: Data.self),
+                           let compressed = TaskPhotoStore.compressedData(from: data) {
+                            photoData = compressed
+                            photoChanged = true
+                            photoMessage = nil
+                        } else {
+                            photoMessage = "写真を読み込めませんでした。"
+                        }
+                        pickerItem = nil
+                    }
+                }
+                if photoData != nil {
+                    Button(role: .destructive) {
+                        photoData = nil
+                        photoChanged = true
+                        photoMessage = nil
+                    } label: {
+                        Label("写真を外す", systemImage: "trash")
+                    }
+                }
+                if let photoMessage {
+                    Text(photoMessage)
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                }
+        }
+    }
+
     var body: some View {
         NavigationStack {
             Form {
@@ -7425,50 +7545,6 @@ struct TaskDefinitionEditView: View {
                             .trimmingCharacters(
                                 in: .whitespacesAndNewlines)
                             .isEmpty)
-                    }
-                }
-                Section("写真") {
-                    if let photoData, let image = UIImage(data: photoData) {
-                        Image(uiImage: image)
-                            .resizable()
-                            .scaledToFill()
-                            .frame(height: 180)
-                            .frame(maxWidth: .infinity)
-                            .clipped()
-                            .clipShape(RoundedRectangle(cornerRadius: 12))
-                            .listRowInsets(EdgeInsets())
-                    }
-                    PhotosPicker(selection: $pickerItem, matching: .images) {
-                        Label(photoData == nil ? "写真を選ぶ" : "写真を変える",
-                              systemImage: "photo")
-                    }
-                    .onChange(of: pickerItem) { _, item in
-                        guard let item else { return }
-                        Task {
-                            if let data = try? await item.loadTransferable(type: Data.self),
-                               let compressed = TaskPhotoStore.compressedData(from: data) {
-                                photoData = compressed
-                                photoChanged = true
-                                photoMessage = nil
-                            } else {
-                                photoMessage = "写真を読み込めませんでした。"
-                            }
-                            pickerItem = nil
-                        }
-                    }
-                    if photoData != nil {
-                        Button(role: .destructive) {
-                            photoData = nil
-                            photoChanged = true
-                            photoMessage = nil
-                        } label: {
-                            Label("写真を外す", systemImage: "trash")
-                        }
-                    }
-                    if let photoMessage {
-                        Text(photoMessage)
-                            .font(.caption)
-                            .foregroundStyle(.red)
                     }
                 }
                 Section("タグ") {
@@ -7582,6 +7658,7 @@ struct TaskDefinitionEditView: View {
                         }
                     }
                 }
+                photoSection
                 if let validationMessage {
                     Section {
                         Text(validationMessage)
@@ -7619,8 +7696,7 @@ struct TaskDefinitionEditView: View {
                 }
                 if definition != nil, onDelete != nil, !isNewDraft {
                     Section {
-                        Button(editingTemplate == nil
-                                   ? "このタスクを削除" : "このテンプレートを削除",
+                        Button(deleteButtonTitle,
                                role: .destructive) {
                             showsDeleteConfirmation = true
                         }
@@ -7638,9 +7714,7 @@ struct TaskDefinitionEditView: View {
                         .disabled(validationMessage != nil)
                 }
             }
-            .confirmationDialog(editingTemplate == nil
-                                    ? "このタスクを削除しますか？"
-                                    : "このテンプレートを削除しますか？",
+            .confirmationDialog(deleteConfirmationTitle,
                                 isPresented: $showsDeleteConfirmation,
                                 titleVisibility: .visible) {
                 Button("削除", role: .destructive) {
@@ -7648,6 +7722,8 @@ struct TaskDefinitionEditView: View {
                     dismiss()
                 }
                 Button("キャンセル", role: .cancel) {}
+            } message: {
+                Text(deleteConfirmationMessage)
             }
             .sheet(item: $editingTemplateItem) { template in
                 TaskDefinitionEditView(
@@ -7778,7 +7854,7 @@ struct TaskDefinitionEditView: View {
                             Button(role: .destructive) {
                                 deleteTemplate(template)
                             } label: {
-                                Label("削除", systemImage: "trash")
+                                Label("テンプレートを削除", systemImage: "trash")
                             }
                         }
                         .contextMenu {
@@ -8588,7 +8664,9 @@ struct TaskOccurrenceEditView: View {
                 }
                 Button("キャンセル", role: .cancel) {}
             } message: {
-                Text("この回だけ削除します。繰り返しや他の回は消えません。保存していない変更は保存されません。")
+                Text(card.definition.repeatKind == .once
+                    ? "このタスクだけ削除します。保存していない変更は保存されません。"
+                    : "この回だけ削除します。繰り返しや他の回は消えません。保存していない変更は保存されません。")
             }
             .confirmationDialog(
                 "変更を保存しますか？",
@@ -8792,7 +8870,9 @@ struct TaskOccurrenceEditView: View {
                             Button(role: .destructive) {
                                 showingDeleteConfirm = true
                             } label: {
-                                Label("この回を削除",
+                                Label(card.definition.repeatKind == .once
+                                          ? "このタスクを削除"
+                                          : "この回を削除",
                                       systemImage: "trash")
                             }
                         }
@@ -10082,7 +10162,9 @@ struct TaskDefinitionListView: View {
                 Button(role: .destructive) {
                     onDeleteOccurrence?(card)
                 } label: {
-                    Label("削除", systemImage: "trash")
+                    Label(card.definition.repeatKind == .once
+                              ? "このタスクを削除" : "この回を削除",
+                          systemImage: "trash")
                 }
             }
             .listRowInsets(EdgeInsets(top: 4, leading: 16,
@@ -10254,7 +10336,7 @@ struct TaskDefinitionListView: View {
             Button(role: .destructive) {
                 onDeleteDefinition(definition)
             } label: {
-                Label("削除", systemImage: "trash")
+                Label("繰り返し設定を削除", systemImage: "trash")
             }
         }
         .listRowInsets(EdgeInsets(top: 4, leading: 16,
@@ -10308,7 +10390,9 @@ struct TaskDefinitionListView: View {
         Button(role: .destructive) {
             onDeleteOccurrence?(card)
         } label: {
-            Label("削除", systemImage: "trash")
+            Label(card.definition.repeatKind == .once
+                      ? "このタスクを削除" : "この回を削除",
+                  systemImage: "trash")
         }
     }
 
@@ -10359,7 +10443,7 @@ struct TaskDefinitionListView: View {
         Button(role: .destructive) {
             onDeleteDefinition(definition)
         } label: {
-            Label("削除", systemImage: "trash")
+            Label("繰り返し設定を削除", systemImage: "trash")
         }
     }
 }

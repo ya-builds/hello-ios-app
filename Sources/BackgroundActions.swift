@@ -1275,7 +1275,8 @@ enum ShareSiteImporter {
                 urlString: entry.urlString,
                 category: entry.tags.first,
                 tags: entry.tags,
-                createdAt: entry.createdAt
+                createdAt: entry.createdAt,
+                isOptional: LinkItem.newSiteIsOptional
             ))
             imported = true
         }

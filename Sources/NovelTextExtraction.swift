@@ -1383,7 +1383,7 @@ enum NovelBodyExtractionService {
             .compactMap { URL(string: $0.urlString) }
     }
 
-    private static func recordContentsPage(
+    static func recordContentsPage(
         item: LinkItem, pageURL: URL,
         contentsIndex: Int, html: String,
         settings: NovelDomainSettings,

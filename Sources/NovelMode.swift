@@ -1451,11 +1451,14 @@ final class NovelStore: ObservableObject {
     }
 
     /// The contents pages, registered separately (in
-    /// the order the user added them) and used only for
-    /// viewing: never a prefetch / jump entry, never
-    /// counted, and the first episode is never
-    /// identified from them. Contents pages are never
-    /// fetched automatically to follow pagination.
+    /// the order the user added them) and used for
+    /// viewing: never a prefetch / jump entry and
+    /// never counted. The one exception is a
+    /// contents-only registration (below), whose
+    /// first contents page is fetched at update
+    /// time to identify the first episode.
+    /// Contents pages are never fetched
+    /// automatically to follow pagination.
     func contentsURLs(for item: LinkItem) -> [URL] {
         item.contentsURLs
     }
@@ -1478,6 +1481,400 @@ final class NovelStore: ObservableObject {
         contentsURLs(for: item).firstIndex {
             NovelLinkDetector.isSamePage(url, $0)
         }
+    }
+
+    // MARK: - Contents-only registration
+
+    /// The result of resolving a contents-only
+    /// registration before an update: the
+    /// registration to update (its base page moved
+    /// to the first episode when one was found),
+    /// and why it could not be resolved when the
+    /// registration is known to hold only the
+    /// contents page. A fetch failure carries no
+    /// message of its own; the update itself
+    /// reports the failure as usual.
+    struct ContentsOnlyResolution {
+        var item: LinkItem
+        var failureMessage: String? = nil
+        var fetchFailed = false
+    }
+
+    private enum ContentsOnlyCandidate {
+        /// The base page is itself the first
+        /// registered contents page: the user
+        /// registered the top / contents page in
+        /// both places, so it is known not to be
+        /// an episode.
+        case explicit(contentsURL: URL)
+        /// No contents page is registered and
+        /// nothing is read or saved yet: the base
+        /// page may be the top / contents page
+        /// alone, or the first episode as usual.
+        /// Fetching it decides; finding no first
+        /// episode there leaves it as the base
+        /// episode page, unchanged.
+        case implicit(contentsURL: URL)
+
+        var contentsURL: URL {
+            switch self {
+            case .explicit(let url), .implicit(let url):
+                return url
+            }
+        }
+        var isExplicit: Bool {
+            if case .explicit = self { return true }
+            return false
+        }
+    }
+
+    private func contentsOnlyCandidate(
+        for item: LinkItem
+    ) -> ContentsOnlyCandidate? {
+        guard isNovel(item), let base = baseURL(for: item)
+        else { return nil }
+        if let index = contentsIndex(of: base, for: item) {
+            // Only the first contents page names the
+            // first episode; a later contents page
+            // registered as the base page is left
+            // alone rather than guessed from.
+            return index == 0
+                ? .explicit(contentsURL: base) : nil
+        }
+        guard contentsURLs(for: item).isEmpty,
+              (item.baseEpisode ?? 1) == 1,
+              progress(for: item) == nil,
+              episodeList(for: item.id).isEmpty,
+              (episodeChainsByItem[item.id.uuidString]
+                  ?? []).isEmpty
+        else { return nil }
+        // A base page matching the domain's
+        // novel-page patterns is an episode page.
+        let settings = domainSettings(for: item)
+        if !settings.compiledEpisodeRegexPatterns.isEmpty,
+           settings.matchesEpisodeRegexPatterns(base) {
+            return nil
+        }
+        // Saved pages beyond the base page itself
+        // mean reading already started from an
+        // episode base; never reinterpret it.
+        let otherSaved = savedEpisodeURLs(for: item)
+            .contains {
+                !NovelLinkDetector.isSamePage($0, base)
+            }
+        guard !otherSaved else { return nil }
+        return .implicit(contentsURL: base)
+    }
+
+    /// Resolves a contents-only registration at
+    /// update time: fetch the contents page (and
+    /// save it, like every opened page), read its
+    /// first episode link with the existing
+    /// contents judgement, and move the base page
+    /// to that episode, keeping the contents page
+    /// registered as the contents page. From
+    /// there the ordinary update check, prefetch,
+    /// reading position and episode numbers run
+    /// on the first episode exactly as a
+    /// registration that named it from the start.
+    ///
+    /// No new first-episode definition is used:
+    /// the link judgement is the contents parser's
+    /// existing one (known episode, under the
+    /// contents page's own path, or matching the
+    /// domain's novel-page patterns). The contents
+    /// wordings page inside the contents and the
+    /// episode-title markers name titles; neither
+    /// identifies an episode link.
+    ///
+    /// A registration whose base page is already
+    /// an episode is returned unchanged and
+    /// fetches nothing here. An implicit candidate
+    /// whose page names no first episode is the
+    /// first episode itself and is also unchanged.
+    /// An explicit contents-only registration
+    /// whose contents page names no first episode
+    /// fails with a message instead of guessing
+    /// another page as the base.
+    func resolveContentsOnlyRegistration(
+        _ item: LinkItem, mode: UpdateMode,
+        deadline: Date?,
+        priority: NovelFetchPriority
+    ) async -> ContentsOnlyResolution {
+        var current = registration(for: item.id) ?? item
+        guard let candidate = contentsOnlyCandidate(
+            for: current)
+        else { return ContentsOnlyResolution(item: current) }
+        let contentsURL = candidate.contentsURL
+        guard let host = contentsURL.host else {
+            return ContentsOnlyResolution(
+                item: current, fetchFailed: true)
+        }
+        let settings = domainSettings(forHost: host)
+        // The first episode named by one contents
+        // page, judged as the contents page it is
+        // whether or not it was registered as one
+        // yet. An implicit candidate needs at
+        // least two episode links before its base
+        // page is reinterpreted as the contents
+        // page: one link under an episode page (a
+        // sub-page) must not move the base. An
+        // explicit contents-only registration is
+        // known to be the contents page, so one
+        // episode is enough there.
+        func firstEpisode(
+            html: String, pageURL: URL
+        ) -> URL? {
+            var parseItem = current
+            var parseContents = contentsURLs(for: current)
+            if !parseContents.contains(where: {
+                NovelLinkDetector.isSamePage(
+                    $0, contentsURL)
+            }) {
+                parseContents.insert(contentsURL, at: 0)
+            }
+            if !NovelLinkDetector.isSamePage(
+                pageURL, contentsURL),
+               !parseContents.contains(where: {
+                   NovelLinkDetector.isSamePage(
+                       $0, pageURL)
+               }) {
+                parseContents.append(pageURL)
+            }
+            parseItem.setContentsURLStrings(
+                parseContents.map(\.absoluteString))
+            let episodeURLs = NovelBodyExtractionService
+                .contentsEpisodeURLs(
+                    item: parseItem, pageURL: pageURL,
+                    html: html, settings: settings,
+                    store: self)
+                .filter {
+                    !NovelLinkDetector.isSamePage(
+                        $0, contentsURL)
+                        && !NovelLinkDetector.isSamePage(
+                            $0, pageURL)
+                        && matchesDomain($0)
+                        && !isContentsURL(
+                            $0, for: parseItem)
+                }
+            return candidate.isExplicit
+                ? episodeURLs.first
+                : (episodeURLs.count >= 2
+                    ? episodeURLs.first : nil)
+        }
+        func finish(
+            firstEpisode: URL, html: String,
+            pageURL: URL
+        ) -> ContentsOnlyResolution {
+            let updated = applyContentsOnlyRegistration(
+                current, firstEpisode: firstEpisode,
+                contentsURL: contentsURL)
+            if !candidate.isExplicit {
+                // The page was saved before it was
+                // registered as the contents page,
+                // so its chapter headings and
+                // episode titles were not recorded
+                // then; record them now.
+                NovelBodyExtractionService
+                    .recordContentsPage(
+                        item: updated, pageURL: pageURL,
+                        contentsIndex: 0, html: html,
+                        settings: settings, store: self)
+            }
+            noteSavedPagesChanged(for: updated)
+            PageDiagnostic.record(
+                "目次だけ登録 結果=1話目解決")
+            return ContentsOnlyResolution(item: updated)
+        }
+        // A held saved copy decides without another
+        // fetch: a contents page already saved
+        // names its first episode from the copy,
+        // and an implicit candidate whose saved
+        // page names none is the first episode
+        // itself, so later updates never fetch it
+        // twice. Only an explicit contents page
+        // whose copy names no first episode is
+        // fetched again, in case the first episode
+        // has been posted since.
+        if let savedHTML = PageArchiveStore.savedHTML(
+            itemID: current.id,
+            registeredURL: current.url,
+            pageURL: contentsURL) {
+            if let first = firstEpisode(
+                html: savedHTML, pageURL: contentsURL) {
+                return finish(
+                    firstEpisode: first, html: savedHTML,
+                    pageURL: contentsURL)
+            }
+            if !candidate.isExplicit {
+                return ContentsOnlyResolution(item: current)
+            }
+        } else if !candidate.isExplicit,
+                  PageArchiveStore.loadNovelText(
+                      itemID: current.id,
+                      registeredURL: current.url,
+                      pageURL: contentsURL) != nil {
+            // Body text held with no page data: an
+            // episode page, not the contents.
+            return ContentsOnlyResolution(item: current)
+        }
+        guard let token = await NovelDomainGate.acquire(
+            host: host, settings: settings,
+            priority: priority, mode: mode,
+            deadline: deadline)
+        else {
+            return ContentsOnlyResolution(
+                item: current, fetchFailed: true)
+        }
+        defer {
+            NovelDomainGate.release(host: host, token: token)
+        }
+        // Another entrance may have resolved this
+        // registration while this one waited for
+        // the domain slot.
+        current = registration(for: item.id) ?? current
+        guard let candidate = contentsOnlyCandidate(
+            for: current),
+              NovelLinkDetector.isSamePage(
+                  candidate.contentsURL, contentsURL)
+        else { return ContentsOnlyResolution(item: current) }
+        let configuredTimeout = TimeInterval(
+            priority == .update
+                ? TimeoutSettingsStore
+                    .parameters(for: mode)
+                    .updateCheckSeconds
+                : TimeoutSettingsStore
+                    .parameters(for: mode)
+                    .prefetchSeconds)
+        guard let timeout = UpdateDeadline.timeout(
+            configured: configuredTimeout,
+            deadline: deadline)
+        else {
+            return ContentsOnlyResolution(
+                item: current, fetchFailed: true)
+        }
+        // The contents page is fetched and saved
+        // through the shared automatic path: a
+        // 400-or-more response and a login screen
+        // are failures and overwrite nothing.
+        let outcome = await AutoPageFetcher.fetchAndSave(
+            itemID: current.id,
+            registeredURL: current.url,
+            url: contentsURL, timeout: timeout,
+            origin: priority == .prefetch
+                ? .prefetch : .autoUpdate,
+            acceptResult: {
+                NovelDomainGate.isLeaseValid(
+                    host: host, token: token)
+                    && !Task.isCancelled
+            })
+        guard case .saved(let loaded) = outcome else {
+            PageDiagnostic.record(
+                "目次だけ登録 結果=取得失敗")
+            return ContentsOnlyResolution(
+                item: current,
+                failureMessage: candidate.isExplicit
+                    ? "目次ページを取得できませんでした。"
+                    : nil,
+                fetchFailed: true)
+        }
+        guard let first = firstEpisode(
+            html: loaded.html,
+            pageURL: loaded.finalURL)
+        else {
+            if candidate.isExplicit {
+                PageDiagnostic.record(
+                    "目次だけ登録 結果=1話目なし")
+                return ContentsOnlyResolution(
+                    item: current,
+                    failureMessage:
+                        "目次から1話目が見つかりませんでした。"
+                        + "基準ページURLに1話目を登録してください。")
+            }
+            return ContentsOnlyResolution(item: current)
+        }
+        return finish(
+            firstEpisode: first, html: loaded.html,
+            pageURL: loaded.finalURL)
+    }
+
+    /// Moves a contents-only registration's base
+    /// page to its first episode, keeping the
+    /// contents page registered. The registration
+    /// owner applies it when wired up (saved
+    /// pages carried across, numbers rewritten);
+    /// a background update with no owner applies
+    /// the same change to the database directly
+    /// and tells the foreground to reload, so the
+    /// resolution does not depend on the list
+    /// screen having appeared.
+    private func applyContentsOnlyRegistration(
+        _ item: LinkItem, firstEpisode: URL,
+        contentsURL: URL
+    ) -> LinkItem {
+        var updated = item
+        updated.urlString = firstEpisode.absoluteString
+        updated.baseEpisode = 1
+        var contents = contentsURLs(for: item)
+        if !contents.contains(where: {
+            NovelLinkDetector.isSamePage($0, contentsURL)
+        }) {
+            contents.insert(contentsURL, at: 0)
+        }
+        updated.setContentsURLStrings(
+            contents.map(\.absoluteString))
+        if let onBasePageChangeRequested {
+            onBasePageChangeRequested(
+                NovelBaseChangeRequest(
+                    itemID: item.id,
+                    newBaseURL: firstEpisode,
+                    newBaseEpisode: 1,
+                    reason: .contentsOnlyFirstEpisode,
+                    contentsURLStrings: updated
+                        .registeredContentsURLStrings))
+        } else {
+            if let oldURL = item.url {
+                PageArchiveStore.transferSavedPages(
+                    itemID: item.id,
+                    fromRegisteredURL: oldURL,
+                    toRegisteredURL: firstEpisode)
+            }
+            try? CoreDatabase.transaction {
+                var data = CoreDatabase.loadLinkData()
+                guard data.hasData else { return }
+                if let index = data.items.firstIndex(
+                    where: { $0.id == item.id }) {
+                    data.items[index].urlString =
+                        updated.urlString
+                    data.items[index].baseEpisode = 1
+                    data.items[index]
+                        .setContentsURLStrings(
+                            updated
+                                .registeredContentsURLStrings)
+                } else if let index = data
+                    .deletionPendingItems.firstIndex(
+                        where: { $0.id == item.id }) {
+                    data.deletionPendingItems[index]
+                        .urlString = updated.urlString
+                    data.deletionPendingItems[index]
+                        .baseEpisode = 1
+                    data.deletionPendingItems[index]
+                        .setContentsURLStrings(
+                            updated
+                                .registeredContentsURLStrings)
+                } else {
+                    return
+                }
+                CoreDatabase.saveLinkData(data)
+            }
+            NotificationCenter.default.post(
+                name: Notification.Name(
+                    "pocketLink.notificationsChanged"),
+                object: nil)
+        }
+        groupCache = nil
+        refreshEpisodeNumbers(for: updated)
+        return registration(for: item.id) ?? updated
     }
 
     /// Copies reading position, remembered total,
@@ -3704,6 +4101,13 @@ final class NovelStore: ObservableObject {
         }
         var kind: Kind
         var isLinkBroken: Bool?
+        /// Why the check failed, when the reason
+        /// is worth showing as it stands (a
+        /// contents-only registration whose
+        /// contents page names no first episode).
+        /// Nil for ordinary failures, which the
+        /// update result counts as 失敗.
+        var failureMessage: String? = nil
     }
 
     /// How an update check was entered. A manual
@@ -3825,8 +4229,42 @@ final class NovelStore: ObservableObject {
         let failed = NovelUpdateCheckOutcome(
             kind: .failed, isLinkBroken: nil)
         guard isNovel(item),
-              let targetURL = updateCheckTargetURL(
-                  for: item),
+              let initialTargetURL =
+                  updateCheckTargetURL(for: item),
+              initialTargetURL.host != nil
+        else { return failed }
+        if case .display(
+            let timing, let isWiFi, let isOnline
+        ) = entrance,
+           !displayCheckMayFetch(
+               item, targetURL: initialTargetURL,
+               timing: timing, isWiFi: isWiFi,
+               isOnline: isOnline) {
+            return NovelUpdateCheckOutcome(
+                kind: .skipped, isLinkBroken: nil)
+        }
+        // A contents-only registration resolves its
+        // first episode from the contents page
+        // first, so the check below confirms the
+        // first episode, never the contents page
+        // as if it were an episode. A display
+        // entrance reaches here only when it may
+        // fetch, so the contents fetch follows the
+        // same fetch condition.
+        let resolution =
+            await resolveContentsOnlyRegistration(
+                item, mode: mode, deadline: deadline,
+                priority: .update)
+        if resolution.fetchFailed
+            || resolution.failureMessage != nil {
+            return NovelUpdateCheckOutcome(
+                kind: .failed, isLinkBroken: nil,
+                failureMessage:
+                    resolution.failureMessage)
+        }
+        let item = resolution.item
+        guard let targetURL = updateCheckTargetURL(
+            for: item),
               targetURL.host != nil
         else { return failed }
         // The same episode is never checked twice
@@ -3841,16 +4279,6 @@ final class NovelStore: ObservableObject {
                 targetURL)
         if let running = updateCheckTasks[key] {
             return await running.value
-        }
-        if case .display(
-            let timing, let isWiFi, let isOnline
-        ) = entrance,
-           !displayCheckMayFetch(
-               item, targetURL: targetURL,
-               timing: timing, isWiFi: isWiFi,
-               isOnline: isOnline) {
-            return NovelUpdateCheckOutcome(
-                kind: .skipped, isLinkBroken: nil)
         }
         let generation =
             (updateCheckGenerations[item.id] ?? 0) + 1
@@ -7770,13 +8198,21 @@ final class NovelPrefetchCoordinator: ObservableObject {
         reporter(itemID, done, plannedProgressTotal[itemID] ?? 0)
     }
 
-    private func prefetchOne(_ item: LinkItem, mode: UpdateMode,
+    private func prefetchOne(_ passedItem: LinkItem,
+                             mode: UpdateMode,
                              context: NovelPrefetchContext,
                              deadline: Date) async {
         let store = NovelStore.shared
-        let settings = store.domainSettings(for: item)
-        let count = settings.prefetchCount(for: context)
-        guard count > 0, let host = item.url?.host else { return }
+        // The caller may hold the registration as
+        // it was before the update check resolved
+        // a contents-only base page to its first
+        // episode; prefetch from the current
+        // registration, never the stale copy.
+        var item = store.registration(for: passedItem.id)
+            ?? passedItem
+        let count = store.domainSettings(for: item)
+            .prefetchCount(for: context)
+        guard count > 0, item.url?.host != nil else { return }
         runningIDs.insert(item.id)
         progress[item.id] = NovelPrefetchProgress(done: 0, total: count)
         reportEpisodeProgress(item.id)
@@ -7800,11 +8236,27 @@ final class NovelPrefetchCoordinator: ObservableObject {
             progress[item.id] = nil
             reportEpisodeProgress(item.id)
         }
+        // A contents-only registration resolves its
+        // first episode from the contents page
+        // first (the update check usually did this
+        // already; a prefetch-only entrance does it
+        // here), so prefetch starts at the first
+        // episode, never at the contents page.
+        let resolution =
+            await store.resolveContentsOnlyRegistration(
+                item, mode: mode, deadline: deadline,
+                priority: .prefetch)
+        if resolution.fetchFailed
+            || resolution.failureMessage != nil {
+            bodyFailureIDs.insert(item.id)
+            return
+        }
+        item = resolution.item
+        let settings = store.domainSettings(for: item)
+        guard let host = item.url?.host else { return }
         // Prefetch entry is limited to the base page,
         // the reading position, or the furthest saved
-        // page connected to the base page. The contents
-        // page is never an entry and the first episode
-        // is never identified from it.
+        // page connected to the base page.
         let baseURL = store.baseURL(for: item)
         let progressURL = store.progress(for: item)
             .flatMap { URL(string: $0.urlString) }

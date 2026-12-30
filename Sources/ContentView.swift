@@ -225,6 +225,12 @@ struct LinkItem: Identifiable, Codable, Equatable {
     var isDoneToday: Bool { doneAt.map { DayBoundary.isSameLogicalDay($0, Date()) } ?? false }
     var isSkippedToday: Bool { skippedAt.map { DayBoundary.isSameLogicalDay($0, Date()) } ?? false }
     var isOptionalSite: Bool { isOptional == true }
+    /// Initial value for a site the user newly adds,
+    /// through the editor or the share sheet. Existing
+    /// registrations, restored backups and the curated
+    /// initial sites keep the value recorded for them;
+    /// this default is never written back into them.
+    static let newSiteIsOptional = true
     var savedPageDeleteScope: String {
         savedPageDeleteMode == "read" || savedPageDeleteMode == "all"
             ? savedPageDeleteMode! : "never"
@@ -4372,6 +4378,12 @@ struct ContentView: View {
     @State private var novelUpdateCheckGenerations:
         [UUID: Int] = [:]
     @State private var individualCheckKinds: [UUID: CheckFetchKind] = [:]
+    /// Why an update failed, when the reason is
+    /// shown as it stands in the update result
+    /// (a contents-only registration whose
+    /// contents page names no first episode).
+    @State private var updateFailureMessages:
+        [UUID: String] = [:]
     @State private var successfulCheckIDs: Set<UUID> = []
     /// Sites being manually updated; their 手動 saved-page
     /// pending entries are fetched when the update ends.
@@ -5315,6 +5327,11 @@ struct ContentView: View {
                     target.urlString =
                         request.newBaseURL.absoluteString
                     target.baseEpisode = request.newBaseEpisode
+                    if let contentsURLStrings =
+                        request.contentsURLStrings {
+                        target.setContentsURLStrings(
+                            contentsURLStrings)
+                    }
                     store.upsert(target)
                 }
                 appLockGate.onUnlock = { processDeferredAfterUnlock() }
@@ -12039,7 +12056,9 @@ struct ContentView: View {
     }
 
     private func deleteTaskDefinitionWithUndo(_ definition: TaskDefinition) {
-        performUndoable(message: "「\(definition.text)」を削除しました") {
+        performUndoable(message: definition.repeatKind == .once
+                        ? "「\(definition.text)」の設定を削除しました"
+                        : "「\(definition.text)」の繰り返し設定を削除しました") {
             taskStore.deleteDefinition(definition)
             refreshNotifications()
         }
@@ -12689,6 +12708,9 @@ struct ContentView: View {
         checkBatchPrefetchStarted = false
         checkBatchManual = manual
         prefetchBodyFailureIDs.subtract(targets.map(\.id))
+        for target in targets {
+            updateFailureMessages[target.id] = nil
+        }
         checkAllIDs = Set(targets.map(\.id))
         checkBatchUnfinishedIDs = checkAllIDs
         checkBatchStartedIDs = []
@@ -12787,7 +12809,19 @@ struct ContentView: View {
                     + " 対象=\(checkBatchTargetCount) 取得=\(fresh)"
                     + " キャッシュ=\(cache) 失敗=\(failed)"
                     + " 見送り=\(checkBatchSkippedCount)")
-            showCheckResult("更新 対象\(checkBatchTargetCount)・取得\(fresh)・キャッシュ\(cache)・失敗\(failed)・見送り\(checkBatchSkippedCount)")
+            let failureMessages = Array(Set(
+                checkAllIDs.compactMap {
+                    updateFailureMessages[$0]
+                })).sorted()
+            showCheckResult(
+                "更新 対象\(checkBatchTargetCount)・取得\(fresh)・キャッシュ\(cache)・失敗\(failed)・見送り\(checkBatchSkippedCount)"
+                + (failureMessages.isEmpty
+                    ? ""
+                    : " " + failureMessages
+                        .joined(separator: " ")))
+        }
+        for id in checkAllIDs {
+            updateFailureMessages[id] = nil
         }
         successfulCheckIDs.subtract(checkAllIDs)
         if let progressID = checkBatchProgressID {
@@ -14730,6 +14764,7 @@ struct ContentView: View {
         if individual {
             pendingIndividualCheckIDs.insert(item.id)
             individualCheckKinds[item.id] = nil
+            updateFailureMessages[item.id] = nil
             successfulCheckIDs.remove(item.id)
             prefetchBodyFailureIDs.remove(item.id)
             let expected = expectedPrefetchEpisodes(
@@ -14786,6 +14821,11 @@ struct ContentView: View {
                         // skips; nothing to record.
                         break
                     case .failed:
+                        if let failureMessage =
+                            outcome.failureMessage {
+                            updateFailureMessages[item.id] =
+                                failureMessage
+                        }
                         if let broken =
                             outcome.isLinkBroken {
                             store.applyLinkBrokenResults(
@@ -15006,7 +15046,17 @@ struct ContentView: View {
             }.count
             let failed = max(0, finishedIndividualIDs.count - fresh - cache)
             prefetchBodyFailureIDs.subtract(finishedIndividualIDs)
-            showCheckResult("更新 対象\(finishedIndividualIDs.count)・取得\(fresh)・キャッシュ\(cache)・失敗\(failed)・見送り0")
+            let failureMessages = finishedIndividualIDs
+                .compactMap { updateFailureMessages[$0] }
+            for id in finishedIndividualIDs {
+                updateFailureMessages[id] = nil
+            }
+            showCheckResult(
+                "更新 対象\(finishedIndividualIDs.count)・取得\(fresh)・キャッシュ\(cache)・失敗\(failed)・見送り0"
+                + (failureMessages.isEmpty
+                    ? ""
+                    : " " + failureMessages
+                        .joined(separator: " ")))
             Task { await updateWebsiteDataSize() }
             // Individual update (check + prefetch) ended.
             cardDidChange()
@@ -16456,7 +16506,7 @@ extension URL: @retroactive Identifiable { public var id: String { absoluteStrin
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
-        ("7.113", ["バックアップ欄の表示とタップ範囲を直しました。", "診断画面の表示を見直しました。", "予定一覧の時刻が更新されない問題を直しました。", "小説の大きい文字で折り返し表示を直しました。"]),
+        ("7.113", ["バックアップ欄の表示とタップ範囲を直しました。", "診断画面の表示を見直しました。", "予定一覧の時刻が更新されない問題を直しました。", "小説の大きい文字で折り返し表示を直しました。", "サイトを追加の名前と初期値を見直しました。", "新しいタスクの既定値を見直しました。", "タスクの写真の位置を見直しました。", "目次ページだけの登録から更新を始められるようにしました。", "繰り返し設定の削除の表示を見直しました。"]),
         ("7.112", ["予定一覧でタグ絞り込みが効くようにし、行のタグ表示を消しました。", "編集画面で実績の開始・終了時刻を直せるようにしました。", "完了した時刻と実績時間の登録を見直しました。", "テーマに合わせて行の背景色が変わるようにし、色見本を直しました。", "水色などの単色テーマと、イベントテーマを追加しました。"]),
         ("7.111", ["予定一覧を追加しました。", "完了した時刻を表示するようにしました。", "お掃除で抽出済みHTMLを消せるようにしました。", "同期コピー先の登録と、設定画面の説明文の開閉を見直しました。", "関係ないファイルの読み込みをエラーにするようにしました。"]),
         ("7.110", ["小説画面からサイトを更新できるようにしました。", "小説の更新確認と表示を見直しました。", "一覧の一括更新で、順番待ちのサイトも分かるようにしました。", "小説画面のメニューから、開いているページを登録できるようにしました。"]),
@@ -18664,7 +18714,8 @@ final class LinkEditDraft: ObservableObject {
             item?.registeredContentsURLStrings ?? []
         baseEpisodeText = item?.baseEpisode.map(String.init) ?? ""
         isPinned = item?.isPinned ?? false
-        isOptional = item?.isOptionalSite ?? false
+        isOptional = item?.isOptionalSite
+            ?? LinkItem.newSiteIsOptional
         isUpdateExcluded = item?.isUpdateExcludedSite ?? false
         selectedTags = Set(item?.tagNames ?? [categories.first ?? "勉強"])
         checkTimingRaw = item?.checkTiming ?? "inherit"
@@ -18741,7 +18792,7 @@ struct LinkEditView: View {
             Form {
                 editorFormSections
             }
-            .navigationTitle(original == nil ? "リンクを追加" : "リンクを編集")
+            .navigationTitle(original == nil ? "サイトを追加" : "サイトを編集")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
@@ -19033,6 +19084,7 @@ struct LinkEditView: View {
                         || normalizedURL == nil)
             }
             Section("目次") {
+                SettingsExplanationView("目次ページだけの登録：小説のトップページ（目次ページ）だけを基準ページURLに入れた場合や、基準ページURLと目次1 URLに同じ目次ページを入れた場合は、更新のときに目次から1話目を見つけて基準ページにし、目次ページは目次として残します。1話目が見つからないときは、別のページを基準にせず更新を失敗にします。")
                 // Contents pages in registration order:
                 // the order added is 目次1・2・3ページ目.
                 // Each row can be edited, moved or removed.
