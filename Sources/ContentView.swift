@@ -20008,10 +20008,11 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
                 !offlineArchiveMode)
     }
 
-    /// Fetches an unsaved page the user approved
-    /// moving to (Wi-Fi-only confirmation on
-    /// mobile data, or that confirmation turned
-    /// off in the novel settings). Leaves offline
+    /// Fetches an unsaved page an explicit move
+    /// approved: mobile-data confirmation passed
+    /// or turned off in the novel settings, or
+    /// cache-only / manual on Wi-Fi where no
+    /// mobile data is used. Leaves offline
     /// saved-page display and takes a novel
     /// domain slot like every manual load.
     func loadUnsavedPage(url: URL) {
@@ -20568,11 +20569,13 @@ struct BrowserView: View {
         items.first(where: { $0.id == session.currentID }) ?? item
     }
 
-    /// Wi-Fi-only setting on mobile data: fetching
-    /// needs the confirmation first. One judgement
-    /// for the reload button's flow and for opening
-    /// an unsaved episode from the saved-episodes
-    /// contents.
+    /// Wi-Fi-only setting on mobile data: the
+    /// reload button confirms before fetching.
+    /// Unsaved-episode moves judge mobile-data
+    /// use in the novel controller from the
+    /// context below, across every fetch
+    /// condition that does not use mobile data
+    /// as a matter of course.
     private func needsNetworkConfirmation() -> Bool {
         session.refreshWiFiJudgement()
         return effectiveTiming(currentItem) == .wifiOnly
@@ -20580,15 +20583,18 @@ struct BrowserView: View {
     }
 
     private func startNovelControllerIfNeeded() {
-        // One Wi-Fi-only judgement for the reload
-        // button and unsaved-episode moves.
+        // One effective-timing / Wi-Fi judgement
+        // for the reload button and unsaved-episode
+        // moves.
         let session = session
         let effectiveTiming = effectiveTiming
-        novelController.needsNetworkConfirmation = {
+        novelController.unsavedMoveContext = {
             item in
             session.refreshWiFiJudgement()
-            return effectiveTiming(item) == .wifiOnly
-                && !session.isWiFi
+            return NovelUnsavedMoveContext(
+                timing: effectiveTiming(item),
+                isOnline: session.isOnline,
+                isWiFi: session.isWiFi)
         }
         if novelStore.isNovel(currentItem) {
             let page = session.page(for: currentItem, timing: effectiveTiming(currentItem), globalPageZoom: globalPageZoom, onChecked: onChecked)

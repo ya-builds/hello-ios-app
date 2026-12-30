@@ -711,10 +711,15 @@ struct NovelSettings: Codable, Equatable {
     var autoSeconds: Int = 30
     var fontScale: Double = 0 // 0 = 変更しない
     var background: String = "default" // default / white / cream / mint / dark
-    /// Wi-Fi時のみ設定でモバイル通信のとき、未保存の
-    /// 話へ移る前に確認する。初期値は確認する。
-    /// キャッシュ利用・手動は自動では取りに行かない
-    /// 既存仕様のままで、この設定の対象ではない。
+    /// 未保存の話へ移るとき、モバイル回線を使う
+    /// 前に確認する。初期値は確認する。常時は
+    /// モバイル回線を使う設定なので確認せず、
+    /// Wi-Fiのときもモバイル回線を使わないため
+    /// 確認しない。対象はWi-Fi時のみ・
+    /// キャッシュ利用・手動でモバイル通信のとき。
+    /// オフは「確認しなくてよい」なので、そのまま
+    /// 取得する。自動の最新確認・先読み・
+    /// 更新確認の取得条件は変えない。
     var confirmUnsavedEpisodeOnMobile: Bool = true
 
     /// Brand-new / settings-reset value: the initial
@@ -3891,6 +3896,45 @@ enum NovelLinkDetector {
 
 // MARK: - Reading controller (bar state, auto advance, resume position)
 
+/// Fetch condition and connectivity at the moment
+/// an explicit move to an unsaved episode is
+/// requested, judged by BrowserView with the same
+/// effective timing and Wi-Fi judgement as the
+/// reload button.
+struct NovelUnsavedMoveContext {
+    var timing: CheckTiming
+    var isOnline: Bool
+    var isWiFi: Bool
+}
+
+/// What an explicit move to a page does about
+/// fetching. The confirmation is about using
+/// mobile data: 常時 already allows it and Wi-Fi
+/// does not use it, so neither confirms. Under
+/// Wi-Fi時のみ・キャッシュ利用・手動 on mobile
+/// data, the novel setting decides between
+/// confirming first and fetching at once.
+enum NovelUnsavedMoveDecision: Equatable {
+    /// Held already: show the saved page / text.
+    case savedPage
+    /// Fetch now. The flag says the fetch must
+    /// leave offline saved-page display through
+    /// loadUnsavedPage (cache-only / manual, or
+    /// an approved mobile fetch); otherwise the
+    /// page's normal online load is used.
+    case fetch(allowUnsavedFetch: Bool)
+    /// Ask before using mobile data. Cancelling
+    /// queues the page as saved-pending and
+    /// stays on the episode being read, whatever
+    /// the fetch condition (Wi-Fi時のみ,
+    /// キャッシュ利用 or 手動).
+    case confirm(message: String)
+    /// No usable network path: keep the existing
+    /// saved-pending flow instead of confirming
+    /// mobile data that is not there.
+    case queue
+}
+
 @MainActor
 final class NovelBrowserController: ObservableObject {
     @Published private(set) var links = NovelLinkSet()
@@ -3940,19 +3984,29 @@ final class NovelBrowserController: ObservableObject {
     /// when it has one, and the page itself when not.
     @Published private(set) var isTextDisplay = false
     /// An unsaved-episode move waiting for the
-    /// Wi-Fi-only confirmation (mobile data). The
-    /// bar presents the same confirmation as the
-    /// reload button; auto advance waits here
-    /// instead of fetching or counting down.
+    /// mobile-data confirmation. The bar presents
+    /// it; auto advance waits here instead of
+    /// fetching or counting down.
     @Published private(set) var
         isConfirmingUnsavedMove = false
+    /// Confirmation wording for the waiting move,
+    /// by fetch condition.
+    @Published private(set) var
+        pendingUnsavedMoveMessage: String?
     private var pendingUnsavedMoveAction:
         (() -> Void)?
-    /// Whether fetching now needs the Wi-Fi-only
-    /// confirmation, judged by the owner with the
+    private var pendingUnsavedMoveCancelAction:
+        (() -> Void)?
+    /// Fetch condition and connectivity for an
+    /// unsaved move, judged by the owner with the
     /// same effective timing and Wi-Fi judgement
     /// as the reload button. Set by BrowserView.
-    var needsNetworkConfirmation: (LinkItem) -> Bool = { _ in false }
+    var unsavedMoveContext:
+        (LinkItem) -> NovelUnsavedMoveContext = { _ in
+            NovelUnsavedMoveContext(
+                timing: .always, isOnline: true,
+                isWiFi: false)
+        }
     private var pendingTextScrollRatio: Double?
     /// Reading place carried back from body text
     /// to the saved page by ratio, applied by
@@ -3991,67 +4045,138 @@ final class NovelBrowserController: ObservableObject {
                 || contentsIndex < contentsURLs.count - 1
             : links.next != nil
     }
-    /// Whether moving to this page fetches an
-    /// unsaved episode under the Wi-Fi-only
-    /// setting on mobile data, and the novel
-    /// setting asks to confirm first. One
-    /// judgement for previous / next, the
-    /// saved-episodes contents and auto advance.
-    /// Cache-only and manual never fetch here:
-    /// needsNetworkConfirmation is false for
-    /// them, so their existing saved-page /
-    /// saved-pending flow stands.
-    func shouldConfirmUnsavedMove(to url: URL) -> Bool {
-        guard NovelStore.shared.settings
-            .confirmUnsavedEpisodeOnMobile,
-            let item,
-            needsNetworkConfirmation(item)
-        else { return false }
-        return !PageArchiveStore.hasSavedPage(
+    /// The one judgement for an explicit move to
+    /// `url`: previous / next, episode jump, the
+    /// saved-episodes contents and auto advance
+    /// all read it. Confirmation is about using
+    /// mobile data, so 常時 (mobile data already
+    /// allowed) and Wi-Fi (no mobile data) never
+    /// confirm; Wi-Fi時のみ・キャッシュ利用・
+    /// 手動 on mobile data confirm when the novel
+    /// setting is on and fetch at once when it is
+    /// off. Cache-only / manual on Wi-Fi fetch
+    /// the explicitly chosen episode without
+    /// confirming: no mobile data is used, and
+    /// their no-fetch rule is about automatic
+    /// checks, prefetch and update checks, which
+    /// this does not change.
+    func unsavedMoveDecision(
+        to url: URL
+    ) -> NovelUnsavedMoveDecision {
+        guard let item else { return .queue }
+        if PageArchiveStore.hasSavedPage(
             itemID: item.id, registeredURL: item.url,
-            pageURL: url)
+            pageURL: url) {
+            return .savedPage
+        }
+        let context = unsavedMoveContext(item)
+        guard context.isOnline else { return .queue }
+        if context.timing == .always {
+            return .fetch(allowUnsavedFetch: false)
+        }
+        if context.isWiFi {
+            return .fetch(
+                allowUnsavedFetch:
+                    context.timing == .cache
+                    || context.timing == .manual)
+        }
+        // Mobile data under a fetch condition that
+        // does not use it as a matter of course.
+        guard NovelStore.shared.settings
+            .confirmUnsavedEpisodeOnMobile
+        else { return .fetch(allowUnsavedFetch: true) }
+        let message: String
+        switch context.timing {
+        case .always:
+            message = ""
+        case .wifiOnly:
+            message = "Wi-Fi時のみ確認する設定です。"
+                + "モバイル通信で最新確認しますか？"
+        case .cache:
+            message = "キャッシュ利用の設定です。"
+                + "モバイル通信で未保存の話を取得しますか？"
+        case .manual:
+            message = "手動の設定です。"
+                + "モバイル通信で未保存の話を取得しますか？"
+        }
+        return .confirm(message: message)
     }
 
-    /// Runs a move to `url`, asking first when it
-    /// fetches an unsaved episode on mobile data
-    /// under the Wi-Fi-only setting. The action
-    /// receives whether an unsaved fetch is
-    /// approved (confirmed, or confirmation is
-    /// off in the novel settings), so navigate
-    /// can fetch instead of queueing the page as
+    /// Confirmation wording for this page, by
+    /// fetch condition, when one is needed.
+    func unsavedMoveConfirmationMessage(
+        to url: URL
+    ) -> String? {
+        if case .confirm(let message) =
+            unsavedMoveDecision(to: url) {
+            return message
+        }
+        return nil
+    }
+
+    /// Cancelling the contents sheet's mobile-data
+    /// confirmation: the chosen page queues as
+    /// saved-pending and the episode being read
+    /// stays shown, whatever the fetch condition.
+    func queueUnsavedMoveOnCancel(to url: URL) {
+        if case .confirm =
+            unsavedMoveDecision(to: url) {
+            page?.registerSavedPagePending(url: url)
+        }
+    }
+
+    /// Runs a move to `url` under the judgement
+    /// above. The action receives whether an
+    /// unsaved fetch is approved to leave offline
+    /// saved-page display, so navigate can fetch
+    /// instead of queueing the page as
     /// saved-pending. Returns the action's
     /// result, or nil while the confirmation is
     /// waiting; the caller then treats the move
     /// as accepted and the bar presents the
-    /// confirmation. Cancelling stays on the
-    /// episode being read and stops auto advance,
-    /// so it does not ask again at once.
+    /// confirmation. Cancelling queues the page
+    /// as saved-pending, stays on the episode
+    /// being read and stops auto advance, so it
+    /// does not ask again at once, whatever the
+    /// fetch condition.
     private func requestMove(
         to url: URL?,
         action: @escaping (Bool) -> Bool
     ) -> Bool? {
-        guard let url, let item,
-              !PageArchiveStore.hasSavedPage(
-                itemID: item.id,
-                registeredURL: item.url,
-                pageURL: url),
-              needsNetworkConfirmation(item)
-        else { return action(false) }
-        guard NovelStore.shared.settings
-            .confirmUnsavedEpisodeOnMobile
-        else { return action(true) }
-        guard !isConfirmingUnsavedMove else {
+        guard let url else { return action(false) }
+        switch unsavedMoveDecision(to: url) {
+        case .savedPage, .queue:
+            return action(false)
+        case .fetch(let allowUnsavedFetch):
+            return action(allowUnsavedFetch)
+        case .confirm(let message):
+            guard !isConfirmingUnsavedMove else {
+                return nil
+            }
+            pendingUnsavedMoveAction = { [weak self] in
+                guard let self else { return }
+                _ = action(true)
+                self.wake()
+            }
+            pendingUnsavedMoveCancelAction = {
+                [weak self] in
+                self?.page?
+                    .registerSavedPagePending(
+                        url: url)
+            }
+            pendingUnsavedMoveMessage = message
+            countdown = nil
+            setRemainingSeconds(nil)
+            isConfirmingUnsavedMove = true
             return nil
         }
-        pendingUnsavedMoveAction = { [weak self] in
-            guard let self else { return }
-            _ = action(true)
-            self.wake()
-        }
-        countdown = nil
-        setRemainingSeconds(nil)
-        isConfirmingUnsavedMove = true
-        return nil
+    }
+
+    private func clearPendingUnsavedMove() {
+        pendingUnsavedMoveAction = nil
+        pendingUnsavedMoveCancelAction = nil
+        pendingUnsavedMoveMessage = nil
+        isConfirmingUnsavedMove = false
     }
 
     /// The bar's confirmation for an unsaved move.
@@ -4060,8 +4185,7 @@ final class NovelBrowserController: ObservableObject {
             return
         }
         let action = pendingUnsavedMoveAction
-        pendingUnsavedMoveAction = nil
-        isConfirmingUnsavedMove = false
+        clearPendingUnsavedMove()
         action?()
     }
 
@@ -4071,12 +4195,14 @@ final class NovelBrowserController: ObservableObject {
         guard pendingUnsavedMoveAction != nil else {
             return
         }
-        pendingUnsavedMoveAction = nil
-        isConfirmingUnsavedMove = false
+        let cancelAction =
+            pendingUnsavedMoveCancelAction
+        clearPendingUnsavedMove()
         pendingBaseShift = nil
         isAutoRunning = false
         countdown = nil
         setRemainingSeconds(nil)
+        cancelAction?()
         wake()
     }
 
@@ -4476,8 +4602,7 @@ final class NovelBrowserController: ObservableObject {
         pendingTextScrollRatio = nil
         pendingPageScrollRatio = nil
         pendingBaseShift = nil
-        pendingUnsavedMoveAction = nil
-        isConfirmingUnsavedMove = false
+        clearPendingUnsavedMove()
         returnTarget = nil
         pendingRestoreY = nil
         wasLoading = false
@@ -4525,8 +4650,7 @@ final class NovelBrowserController: ObservableObject {
         pageObservations.forEach { $0.invalidate() }
         pageObservations = []
         pageCancellables.removeAll()
-        pendingUnsavedMoveAction = nil
-        isConfirmingUnsavedMove = false
+        clearPendingUnsavedMove()
         isAutoRunning = false
         countdown = nil
         setRemainingSeconds(nil)
@@ -4536,8 +4660,7 @@ final class NovelBrowserController: ObservableObject {
     /// There is no pause state; auto advance is simply on or off.
     func handleInterruption() {
         saveCurrentProgress(force: true)
-        pendingUnsavedMoveAction = nil
-        isConfirmingUnsavedMove = false
+        clearPendingUnsavedMove()
         isAutoRunning = false
         countdown = nil
         setRemainingSeconds(nil)
@@ -4814,12 +4937,13 @@ final class NovelBrowserController: ObservableObject {
     /// setting changed while reading applies to the
     /// chosen episode. An unsaved episode is fetched
     /// by that same navigation, which saves and
-    /// extracts it on arrival; the Wi-Fi-only
+    /// extracts it on arrival; the mobile-data
     /// confirmation before fetching is the caller's
     /// (the bar asks before calling this).
     @discardableResult
     func openSavedContentsEntry(
-        _ entry: NovelStore.SavedContentsEntry
+        _ entry: NovelStore.SavedContentsEntry,
+        mobileFetchConfirmed: Bool = false
     ) -> Bool {
         guard let item, let url = entry.url else {
             return false
@@ -4834,18 +4958,25 @@ final class NovelBrowserController: ObservableObject {
             applyOpeningDisplayToCurrentPage()
             return true
         }
-        // The bar already confirmed (or the novel
-        // setting turns confirmation off) when
-        // this fetches an unsaved episode on
-        // mobile data under the Wi-Fi-only
-        // setting, so the fetch is approved here.
-        // Cache-only / manual do not reach this:
-        // needsNetworkConfirmation is false and
-        // navigate queues the page as before.
+        // Same judgement as every explicit move.
+        // A confirmation decision only fetches when
+        // the caller says the user already approved
+        // using mobile data in the sheet.
+        let allowUnsavedFetch: Bool
+        switch unsavedMoveDecision(to: url) {
+        case .savedPage, .queue:
+            allowUnsavedFetch = false
+        case .fetch(let approved):
+            allowUnsavedFetch = approved
+        case .confirm:
+            guard mobileFetchConfirmed else {
+                return false
+            }
+            allowUnsavedFetch = true
+        }
         if navigate(
             to: url, force: true,
-            allowUnsavedFetch:
-                needsNetworkConfirmation(item)) {
+            allowUnsavedFetch: allowUnsavedFetch) {
             returnTarget = nil
             canReturnFromTop = false
             isBrowsingContents = false
@@ -5477,6 +5608,7 @@ struct NovelBarView: View {
     @State private var showingSavedContents = false
     @State private var pendingUnsavedEntry:
         NovelStore.SavedContentsEntry?
+    @State private var pendingUnsavedMessage: String?
     @State private var contentsError: String?
     @State private var episodeText = ""
     @State private var episodeSliderValue = 1.0
@@ -5615,7 +5747,8 @@ struct NovelBarView: View {
                 controller.confirmUnsavedMove()
             }
         } message: {
-            Text("Wi-Fi時のみ確認する設定です。モバイル通信で最新確認しますか？")
+            Text(controller.pendingUnsavedMoveMessage
+                ?? "モバイル通信で未保存の話を取得しますか？")
         }
     }
 
@@ -5808,20 +5941,26 @@ struct NovelBarView: View {
                 isPresented: Binding(
                     get: { pendingUnsavedEntry != nil },
                     set: {
-                        if !$0 { pendingUnsavedEntry = nil }
+                        if !$0 {
+                            cancelPendingUnsavedEntry()
+                        }
                     })
             ) {
                 Button("やめる", role: .cancel) {
-                    pendingUnsavedEntry = nil
+                    cancelPendingUnsavedEntry()
                 }
                 Button("アクセスする") {
                     if let entry = pendingUnsavedEntry {
                         pendingUnsavedEntry = nil
-                        openContentsEntry(entry)
+                        pendingUnsavedMessage = nil
+                        openContentsEntry(
+                            entry,
+                            mobileFetchConfirmed: true)
                     }
                 }
             } message: {
-                Text("Wi-Fi時のみ確認する設定です。モバイル通信で最新確認しますか？")
+                Text(pendingUnsavedMessage
+                    ?? "モバイル通信で未保存の話を取得しますか？")
             }
         }
     }
@@ -5834,14 +5973,28 @@ struct NovelBarView: View {
         let mark: String = !entry.isSaved
             ? "未保存"
             : entry.hasNovelText ? "抽出済み" : "未抽出"
+        var rowLabel = "\(entry.episode)話"
+        if let title = entry.title {
+            rowLabel += " \(title)"
+        }
+        rowLabel += " \(mark)"
+        if isCurrent {
+            rowLabel += " 今読んでいる話"
+        }
+        if entry.url == nil {
+            rowLabel +=
+                " 移動先が分からないため開けません"
+        }
         return Button {
             if !entry.isSaved, let entryURL = entry.url,
-               controller.shouldConfirmUnsavedMove(
-                to: entryURL) {
-                // Same confirmation as reloading on
-                // mobile data under the Wi-Fi-only
-                // setting; cancelling stays on the
-                // episode being read.
+               let message = controller
+                .unsavedMoveConfirmationMessage(
+                    to: entryURL) {
+                // Mobile-data confirmation by fetch
+                // condition; cancelling queues the
+                // page as saved-pending and stays on
+                // the episode being read.
+                pendingUnsavedMessage = message
                 pendingUnsavedEntry = entry
             } else {
                 openContentsEntry(entry)
@@ -5872,20 +6025,29 @@ struct NovelBarView: View {
         .buttonStyle(.plain)
         .disabled(entry.url == nil)
         .opacity(entry.url == nil ? 0.45 : 1)
-        .accessibilityLabel(
-            "\(entry.episode)話"
-                + (entry.title.map { " \($0)" } ?? "")
-                + " \(mark)"
-                + (isCurrent ? " 今読んでいる話" : "")
-                + (entry.url == nil
-                    ? " 移動先が分からないため開けません"
-                    : ""))
+        .accessibilityLabel(rowLabel)
+    }
+
+    private func cancelPendingUnsavedEntry() {
+        guard let entry = pendingUnsavedEntry else {
+            return
+        }
+        pendingUnsavedEntry = nil
+        pendingUnsavedMessage = nil
+        if let url = entry.url {
+            controller.queueUnsavedMoveOnCancel(
+                to: url)
+        }
     }
 
     private func openContentsEntry(
-        _ entry: NovelStore.SavedContentsEntry
+        _ entry: NovelStore.SavedContentsEntry,
+        mobileFetchConfirmed: Bool = false
     ) {
-        if controller.openSavedContentsEntry(entry) {
+        if controller.openSavedContentsEntry(
+            entry,
+            mobileFetchConfirmed:
+                mobileFetchConfirmed) {
             contentsError = nil
             showingSavedContents = false
         } else {
@@ -6746,7 +6908,7 @@ struct NovelSettingsSection: View {
                     isOn: binding(
                         \.confirmUnsavedEpisodeOnMobile))
             }
-            SettingsExplanationView("登録ドメインのサイトを開くと、前へ・目次・次へのバーと続き位置が使えます。自動送りはバーのボタンを押したときだけ始まり、秒数はバーで変えます。次ページの判定はサイトによって当たらないことがあります。小説モードの文字サイズと背景色を変えると、ページの配置が崩れることがあります。未保存の話へ移る前の確認は、Wi-Fi時のみ確認する設定でモバイル通信のときに、前へ・次へ、目次からの選択、自動送りで未保存の話を取りに行く前に確認します。キャッシュ利用と手動では自動で取りに行かないままです。")
+            SettingsExplanationView("登録ドメインのサイトを開くと、前へ・目次・次へのバーと続き位置が使えます。自動送りはバーのボタンを押したときだけ始まり、秒数はバーで変えます。次ページの判定はサイトによって当たらないことがあります。小説モードの文字サイズと背景色を変えると、ページの配置が崩れることがあります。未保存の話へ移る前の確認は、モバイル回線を使うかどうかを確認します。取得条件が常時のときとWi-Fiのときは確認しません。Wi-Fi時のみ・キャッシュ利用・手動でモバイル通信のときに、前へ・次へ、目次からの選択、自動送りで未保存の話を取りに行く前に確認します。確認をやめた場合は、取得条件によらず保存待ちへ登録して今の話のままにします。オフのときは確認せずに取得します。自動の最新確認・先読み・更新確認の取得条件は変わりません。")
 
             if store.settings.enabled {
                 Text("小説モードにするドメイン")
