@@ -11781,16 +11781,6 @@ struct ContentView: View {
             Label(item.isSkippedToday ? "やらない解除" : "今日はやらない", systemImage: item.isSkippedToday ? "arrow.uturn.backward" : "moon.fill")
         }
         Button {
-            store.setOptional(item, !item.isOptionalSite)
-        } label: {
-            Label(SiteIndividualSettings.optionalMenuTitle(isOptional: item.isOptionalSite), systemImage: item.isOptionalSite ? "star.slash" : "star")
-        }
-        Button {
-            store.setUpdateExcluded(item, !item.isUpdateExcludedSite)
-        } label: {
-            Label(SiteIndividualSettings.updateExcludedMenuTitle(isExcluded: item.isUpdateExcludedSite), systemImage: item.isUpdateExcludedSite ? "arrow.clockwise" : "bell.slash")
-        }
-        Button {
             requestCheck(item)
         } label: {
             Label("最新確認", systemImage: "arrow.clockwise")
@@ -16506,7 +16496,7 @@ extension URL: @retroactive Identifiable { public var id: String { absoluteStrin
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
-        ("7.113", ["バックアップ欄の表示とタップ範囲を直しました。", "診断画面の表示を見直しました。", "予定一覧の時刻が更新されない問題を直しました。", "小説の大きい文字で折り返し表示を直しました。", "サイトを追加の名前と初期値を見直しました。", "新しいタスクの既定値を見直しました。", "タスクの写真の位置を見直しました。", "目次ページだけの登録から更新を始められるようにしました。", "繰り返し設定の削除の表示を見直しました。"]),
+        ("7.113", ["バックアップ欄の表示とタップ範囲を直しました。", "診断画面の表示を見直しました。", "予定一覧の時刻が更新されない問題を直しました。", "小説の大きい文字で折り返し表示を直しました。", "サイトを追加の名前と初期値を見直しました。", "新しいタスクの既定値を見直しました。", "タスクの写真の位置を見直しました。", "目次ページだけの登録から更新を始められるようにしました。", "繰り返し設定の削除の表示を見直しました。", "サイトの長押しメニューを見直しました。"]),
         ("7.112", ["予定一覧でタグ絞り込みが効くようにし、行のタグ表示を消しました。", "編集画面で実績の開始・終了時刻を直せるようにしました。", "完了した時刻と実績時間の登録を見直しました。", "テーマに合わせて行の背景色が変わるようにし、色見本を直しました。", "水色などの単色テーマと、イベントテーマを追加しました。"]),
         ("7.111", ["予定一覧を追加しました。", "完了した時刻を表示するようにしました。", "お掃除で抽出済みHTMLを消せるようにしました。", "同期コピー先の登録と、設定画面の説明文の開閉を見直しました。", "関係ないファイルの読み込みをエラーにするようにしました。"]),
         ("7.110", ["小説画面からサイトを更新できるようにしました。", "小説の更新確認と表示を見直しました。", "一覧の一括更新で、順番待ちのサイトも分かるようにしました。", "小説画面のメニューから、開いているページを登録できるようにしました。"]),
@@ -16849,8 +16839,9 @@ struct WeekdayToggleRowView: View {
 /// The one place defining a site's individual settings (取得条件,
 /// サイトの文字サイズ, 任意サイト, もう更新対象にしない, 上に固定): option
 /// lists and labels shared by the edit screen, 設定→サイト, the list
-/// long-press menu and the site screen's … menu, so the entrances
-/// cannot drift apart. Entrances and visible behaviour stay as-is.
+/// long-press menu (上に固定) and the site screen's … menu, so the
+/// entrances cannot drift apart. Entrances and visible behaviour
+/// stay as-is.
 enum SiteIndividualSettings {
     static let zoomOptions: [(value: Double, label: String)] = [
         (0.85, "小"), (1.0, "標準"), (1.15, "大"), (1.3, "特大")
@@ -16867,12 +16858,6 @@ enum SiteIndividualSettings {
     static let updateExcludedTitle = "もう更新対象にしない"
     static let skipRefetchIfSavedTitle =
         "ページが保存してある場合は再取得しない"
-    static func optionalMenuTitle(isOptional: Bool) -> String {
-        isOptional ? "任意を外す" : "任意サイトにする"
-    }
-    static func updateExcludedMenuTitle(isExcluded: Bool) -> String {
-        isExcluded ? "更新対象に戻す" : updateExcludedTitle
-    }
     static func pinnedMenuTitle(isPinned: Bool) -> String {
         isPinned ? "固定を外す" : pinnedTitle
     }
