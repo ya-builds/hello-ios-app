@@ -1335,9 +1335,7 @@ struct WeatherTaskSettingsSection: View {
                         .foregroundStyle(.secondary)
                 }
             }
-            Text("朝にアプリを開いたときと、日替わり処理（裏）のときに、その日の予報を確認します。降水確率\(WeatherTaskStore.rainProbabilityThreshold)%以上で「傘を持っていく」をその日だけ出します。期限はその日の終わりで、過ぎたら自動で終了します。場所は複数登録でき、現在地も同じリストに入れられます。条件に当たった場所のうち一番上の場所がタスク名に入ります。現在地は確認のときだけ使い、取得できないときはその場所だけ飛ばします。天気予報：気象庁（取得できないときのみOpen-Meteo）")
-                .font(.caption)
-                .foregroundStyle(.secondary)
+            SettingsExplanationView("朝にアプリを開いたときと、日替わり処理（裏）のときに、その日の予報を確認します。降水確率\(WeatherTaskStore.rainProbabilityThreshold)%以上で「傘を持っていく」をその日だけ出します。期限はその日の終わりで、過ぎたら自動で終了します。場所は複数登録でき、現在地も同じリストに入れられます。条件に当たった場所のうち一番上の場所がタスク名に入ります。現在地は確認のときだけ使い、取得できないときはその場所だけ飛ばします。天気予報：気象庁（取得できないときのみOpen-Meteo）")
         }
     }
 

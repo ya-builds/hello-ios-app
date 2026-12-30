@@ -1,3 +1,4 @@
+import Combine
 import SwiftUI
 import WebKit
 
@@ -145,6 +146,41 @@ struct NovelWording: Codable, Equatable, Identifiable {
     }
 }
 
+/// Which display a novel page opens in: the page
+/// itself, or its extracted body text. One choice
+/// type for the domain default and the per-site
+/// choice, so the two never name the displays
+/// differently. A site may also follow its domain
+/// (stored as no choice on the site); that state
+/// belongs to the site, not to this type.
+enum NovelOpeningDisplay: String, Codable,
+    CaseIterable, Identifiable {
+    case page
+    case textWithImages
+    case textWithoutImages
+    var id: String { rawValue }
+    var label: String {
+        switch self {
+        case .page: return "ページ表示"
+        case .textWithImages:
+            return "テキスト表示（画像あり）"
+        case .textWithoutImages:
+            return "テキスト表示（画像なし）"
+        }
+    }
+    /// Whether this choice opens in body-text
+    /// display at all.
+    var isText: Bool { self != .page }
+    /// Whether body text shown under this choice
+    /// carries its kept images. Page display says
+    /// nothing about images; the caller decides
+    /// that case (see
+    /// NovelStore.openingTextShowsImages).
+    var showsImages: Bool {
+        self == .textWithImages
+    }
+}
+
 struct NovelDomainSettings: Codable, Equatable {
     var maxConcurrent: Int = 1
     var waitSeconds: Int = 1
@@ -230,6 +266,14 @@ struct NovelDomainSettings: Codable, Equatable {
     /// initial value is 0 except アルファポリス,
     /// whose body arrives after load and starts at 3.
     var bodyExtractionWaitSeconds: Int? = nil
+    /// Display a page of this domain opens in
+    /// (NovelOpeningDisplay raw value). Nil (older
+    /// data, never chosen) means page display, the
+    /// display before this setting existed; nothing
+    /// writes the default back into existing
+    /// domains. A site choice wins over this; a
+    /// site following its domain uses this value.
+    var openingDisplay: String? = nil
 
     var effectiveChapterTitleWording: [NovelWording] {
         (chapterTitleWording ?? []).filter { !$0.isEmpty }
@@ -248,6 +292,14 @@ struct NovelDomainSettings: Codable, Equatable {
     var effectiveBodyExtractionWaitSeconds: Int {
         bodyExtractionWaitSeconds ?? 0
     }
+    /// The display pages of this domain open in:
+    /// page display unless body-text display was
+    /// chosen for the domain.
+    var openingDisplayValue: NovelOpeningDisplay {
+        openingDisplay
+            .flatMap(NovelOpeningDisplay.init(rawValue:))
+            ?? .page
+    }
     /// Whether extraction can run at all for this
     /// domain: both markers must be registered.
     var canExtractBodyText: Bool {
@@ -257,7 +309,7 @@ struct NovelDomainSettings: Codable, Equatable {
 
     /// The initial wording set, kept only as the initial
     /// value for a brand-new / reset settings and for the
-    /// explicit "初期文言を登録" button. Never filled in
+    /// explicit "初期を登録" button. Never filled in
     /// by decoding. It is only the Kakuyomu previous/next
     /// link ids and the Shosetsuka ni Naro previous/next
     /// link classes, all contains matches judged against
@@ -450,7 +502,7 @@ struct NovelDomainSettings: Codable, Equatable {
         }
     }
 
-    enum CodingKeys: String, CodingKey { case maxConcurrent, waitSeconds, prefetchCount, prefetchBasis, autoUpdateIntervalMinutes, previousWording, nextWording, contentsPreviousWording, contentsNextWording, episodeRegexPatterns, chapterTitleWording, bodyStartWording, bodyEndWording, bodyKeepFurigana, bodyKeepImages, bodyDiscardPageData, bodyExtractionWaitSeconds }
+    enum CodingKeys: String, CodingKey { case maxConcurrent, waitSeconds, prefetchCount, prefetchBasis, autoUpdateIntervalMinutes, previousWording, nextWording, contentsPreviousWording, contentsNextWording, episodeRegexPatterns, chapterTitleWording, bodyStartWording, bodyEndWording, bodyKeepFurigana, bodyKeepImages, bodyDiscardPageData, bodyExtractionWaitSeconds, openingDisplay }
     init(from decoder: Decoder) throws {
         _ = decoder.decodeIssues
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -542,6 +594,17 @@ struct NovelDomainSettings: Codable, Equatable {
             forKey: .bodyExtractionWaitSeconds,
             label: "小説ドメイン別設定（本文抽出までの待ち時間）",
             range: 0...10)
+        openingDisplay = c.tolerantOptional(
+            String.self, forKey: .openingDisplay,
+            label: "小説ドメイン別設定（開くときの表示）",
+            recordMissing: false)
+        if let openingDisplay,
+           NovelOpeningDisplay(
+               rawValue: openingDisplay) == nil {
+            decoder.decodeIssues?.recordUnreadable(
+                "小説ドメイン別設定（開くときの表示）")
+            self.openingDisplay = nil
+        }
     }
     mutating func normalized() {
         maxConcurrent = min(3, max(1, maxConcurrent))
@@ -554,6 +617,11 @@ struct NovelDomainSettings: Codable, Equatable {
         if let bodyExtractionWaitSeconds {
             self.bodyExtractionWaitSeconds =
                 min(10, max(0, bodyExtractionWaitSeconds))
+        }
+        if let openingDisplay,
+           NovelOpeningDisplay(
+               rawValue: openingDisplay) == nil {
+            self.openingDisplay = nil
         }
         // Wording entries and pattern lines are left as
         // written (order included: it is the priority
@@ -623,6 +691,9 @@ struct NovelDomainSettings: Codable, Equatable {
         if bodyExtractionWaitSeconds == nil {
             bodyExtractionWaitSeconds =
                 current.bodyExtractionWaitSeconds
+        }
+        if openingDisplay == nil {
+            openingDisplay = current.openingDisplay
         }
     }
 }
@@ -1678,6 +1749,107 @@ final class NovelStore: ObservableObject {
         connectedSavedEpisodes(for: item)?.map(\.url)
     }
 
+    /// One row of the saved-episodes contents shown
+    /// in text display: every episode from the first
+    /// to the known total, saved or not. `url` is nil
+    /// when no known relation or remembered list
+    /// names that episode's page, so the row is a
+    /// frame only and cannot be opened.
+    struct SavedContentsEntry: Identifiable, Equatable {
+        var episode: Int
+        var url: URL?
+        var title: String?
+        var isSaved: Bool
+        var hasNovelText: Bool
+        var id: Int { episode }
+    }
+
+    /// The saved-episodes contents, built from the
+    /// same chain numbering, remembered episode list
+    /// and save-time records as everything else: no
+    /// separate episode judgement. Unsaved episodes
+    /// appear as frames up to the known total; their
+    /// URL comes from the chain (a saved page's
+    /// recorded next page, and so on) or from the
+    /// remembered list, the same sources episode
+    /// jumps use. Episodes neither source names stay
+    /// frames without a URL. When the chain relations
+    /// conflict, numbering falls back to the
+    /// remembered list alone, like episode jumps do.
+    func savedContentsEntries(
+        for item: LinkItem
+    ) -> [SavedContentsEntry] {
+        let contentsKeys = Set(
+            sameURLRegistrations(for: item).flatMap {
+                contentsURLs(for: $0).map(
+                    PageArchiveStore.normalizedURLKey)
+            })
+        var savedByKey:
+            [String: PageArchiveStore.RecordedNovelLinks]
+            = [:]
+        for registration in sameURLRegistrations(for: item) {
+            for recorded in PageArchiveStore
+                .recordedNovelLinks(
+                    itemID: registration.id,
+                    registeredURL: registration.url) {
+                let key = PageArchiveStore
+                    .normalizedURLKey(recorded.pageURL)
+                if contentsKeys.contains(key) { continue }
+                if savedByKey[key] == nil {
+                    savedByKey[key] = recorded
+                }
+            }
+        }
+        var urlByEpisode: [Int: URL] = [:]
+        if let numbers = connectedEpisodeNumbers(for: item) {
+            for segment in chainSegments(for: item) {
+                for url in segment {
+                    if let episode = numbers[
+                        PageArchiveStore
+                            .normalizedURLKey(url)],
+                       urlByEpisode[episode] == nil {
+                        urlByEpisode[episode] = url
+                    }
+                }
+            }
+            // A saved page's own URL wins over a
+            // neighbour's recorded spelling of it.
+            for recorded in savedByKey.values {
+                if let episode = numbers[
+                    PageArchiveStore.normalizedURLKey(
+                        recorded.pageURL)] {
+                    urlByEpisode[episode] = recorded.pageURL
+                }
+            }
+        }
+        for (index, url) in episodeList(for: item.id)
+            .enumerated() where urlByEpisode[index + 1] == nil {
+            urlByEpisode[index + 1] = url
+        }
+        let total = [
+            episodeNumbers(for: item).total ?? 0,
+            urlByEpisode.keys.max() ?? 0
+        ].max() ?? 0
+        guard total > 0 else { return [] }
+        return (1...total).map { episode in
+            let url = urlByEpisode[episode]
+            let saved = url.flatMap {
+                savedByKey[
+                    PageArchiveStore.normalizedURLKey($0)]
+            }
+            let title = saved?.title?
+                .trimmingCharacters(
+                    in: .whitespacesAndNewlines)
+            return SavedContentsEntry(
+                episode: episode,
+                url: url,
+                title: (title?.isEmpty == false)
+                    ? title : nil,
+                isSaved: saved != nil,
+                hasNovelText: saved?.hasNovelText ?? false)
+        }
+    }
+
     /// Actual episode number of a page, from the base
     /// page along the chain. Nil when the page is not
     /// connected to the base page (including pages
@@ -1913,13 +2085,58 @@ final class NovelStore: ObservableObject {
         domainSettings(forHost: item.url?.host)
     }
 
-    /// Registers the initial wordings for one domain,
-    /// filling only the lists that are still empty, so
-    /// wordings the user already registered (episode
-    /// or contents) are never overwritten. Only ever
-    /// called from the explicit button on the settings
-    /// screen; nothing registers them automatically
-    /// for an existing user.
+    /// The display a site opens in, decided in one
+    /// place: the site's own choice when it has one,
+    /// otherwise its domain's default (page display
+    /// when the domain never chose). The menu switch
+    /// while reading is separate and never writes
+    /// either setting.
+    func openingDisplay(
+        for item: LinkItem
+    ) -> NovelOpeningDisplay {
+        if let raw = item.novelOpeningDisplay,
+           let choice = NovelOpeningDisplay(
+               rawValue: raw) {
+            return choice
+        }
+        return domainSettings(for: item)
+            .openingDisplayValue
+    }
+
+    /// Whether body text for this site shows its
+    /// kept images, decided in one place with
+    /// openingDisplay: an explicit site text choice
+    /// (画像あり／画像なし) decides; a site
+    /// following a domain set to 画像なし hides
+    /// them; otherwise the site's older
+    /// 「画像を表示する」 value stands (shown
+    /// unless it was turned off), so a site that
+    /// had images off keeps them off without any
+    /// conversion, until its opening display is
+    /// chosen explicitly, which clears that older
+    /// value. Page display as the opening choice
+    /// says nothing about images, so the older
+    /// value decides there too, for the menu
+    /// switch into body text while reading.
+    func openingTextShowsImages(
+        for item: LinkItem
+    ) -> Bool {
+        if let raw = item.novelOpeningDisplay,
+           let choice = NovelOpeningDisplay(
+               rawValue: raw) {
+            if choice.isText {
+                return choice.showsImages
+            }
+            return item.novelShowImages ?? true
+        }
+        if domainSettings(for: item)
+            .openingDisplayValue
+            == .textWithoutImages {
+            return false
+        }
+        return item.novelShowImages ?? true
+    }
+
     /// Adds the initial domains that are not registered
     /// yet, with their initial settings. Registered
     /// domains and their settings are untouched.
@@ -1937,50 +2154,6 @@ final class NovelStore: ObservableObject {
             }
         }
         return added
-    }
-
-    func registerInitialWording(forDomain domain: String) {
-        updateSettings { all in
-            var next = all.domainSettings[domain]
-                ?? NovelDomainSettings()
-            if next.previousWording.allSatisfy(\.isEmpty) {
-                next.previousWording =
-                    NovelDomainSettings.initialPreviousWording
-            }
-            if next.nextWording.allSatisfy(\.isEmpty) {
-                next.nextWording =
-                    NovelDomainSettings.initialNextWording
-            }
-            if next.contentsPreviousWording
-                .allSatisfy(\.isEmpty) {
-                next.contentsPreviousWording =
-                    NovelDomainSettings.initialPreviousWording
-            }
-            if next.contentsNextWording
-                .allSatisfy(\.isEmpty) {
-                next.contentsNextWording =
-                    NovelDomainSettings.initialNextWording
-            }
-            all.domainSettings[domain] = next
-        }
-    }
-
-    /// Clears every wording list of one domain
-    /// (episode and contents). Only ever called from
-    /// the explicit clear button (after its
-    /// confirmation) on the settings screen; clearing
-    /// is what makes the initial wordings registrable
-    /// again.
-    func clearWording(forDomain domain: String) {
-        updateSettings { all in
-            var next = all.domainSettings[domain]
-                ?? NovelDomainSettings()
-            next.previousWording = []
-            next.nextWording = []
-            next.contentsPreviousWording = []
-            next.contentsNextWording = []
-            all.domainSettings[domain] = next
-        }
     }
 
     /// The initial body markers for one domain, when
@@ -2008,55 +2181,6 @@ final class NovelStore: ObservableObject {
                 initial.effectiveBodyStartWording,
                 initial.effectiveBodyEndWording,
                 initial.effectiveBodyExtractionWaitSeconds)
-    }
-
-    /// Registers the initial body markers for one
-    /// domain, filling only the lists that are still
-    /// empty. Only ever called from the explicit
-    /// button on the settings screen; nothing
-    /// registers them automatically for an existing
-    /// user.
-    func registerInitialBodyWording(forDomain domain: String) {
-        guard let initial = initialBodyWording(
-            forDomain: domain) else { return }
-        updateSettings { all in
-            var next = all.domainSettings[domain]
-                ?? NovelDomainSettings()
-            if next.effectiveChapterTitleWording.isEmpty {
-                next.chapterTitleWording =
-                    initial.chapterTitle
-            }
-            if next.effectiveBodyStartWording.isEmpty {
-                next.bodyStartWording = initial.start
-            }
-            if next.effectiveBodyEndWording.isEmpty {
-                next.bodyEndWording = initial.end
-            }
-            // The initial wait enters with the initial
-            // markers, only while no wait is recorded:
-            // a wait the user already set (0 included)
-            // is never overwritten.
-            if next.bodyExtractionWaitSeconds == nil {
-                next.bodyExtractionWaitSeconds =
-                    initial.waitSeconds
-            }
-            all.domainSettings[domain] = next
-        }
-    }
-
-    /// Clears the chapter-title and body markers of
-    /// one domain. Only ever called from the explicit
-    /// clear button (after its confirmation) on the
-    /// settings screen.
-    func clearBodyWording(forDomain domain: String) {
-        updateSettings { all in
-            var next = all.domainSettings[domain]
-                ?? NovelDomainSettings()
-            next.chapterTitleWording = []
-            next.bodyStartWording = []
-            next.bodyEndWording = []
-            all.domainSettings[domain] = next
-        }
     }
 
     /// Adds one wording to the domain a host belongs to
@@ -2754,7 +2878,28 @@ final class NovelStore: ObservableObject {
     /// that holds extracted text is fetched and saved
     /// again, so its text is re-extracted and updated
     /// with it.
+    /// The list update's novel part, shared by the
+    /// individual update, the batch update and the
+    /// background update: the next-episode check,
+    /// then body-text extraction for saved pages
+    /// that hold no text yet (from the saved data,
+    /// no fetch), within the same deadline.
     func checkNextEpisode(
+        _ item: LinkItem, mode: UpdateMode = .screen,
+        deadline: Date? = nil,
+        heldGateHost: String? = nil,
+        heldGateToken: String? = nil
+    ) async {
+        await checkNextEpisodeBody(
+            item, mode: mode, deadline: deadline,
+            heldGateHost: heldGateHost,
+            heldGateToken: heldGateToken)
+        await NovelBodyExtractionService
+            .extractMissingSavedPages(
+                item: item, deadline: deadline)
+    }
+
+    private func checkNextEpisodeBody(
         _ item: LinkItem, mode: UpdateMode = .screen,
         deadline: Date? = nil,
         heldGateHost: String? = nil,
@@ -3768,7 +3913,13 @@ final class NovelBrowserController: ObservableObject {
     /// when it has one, and the page itself when not.
     @Published private(set) var isTextDisplay = false
     private var pendingTextScrollRatio: Double?
-    private var lastShowsNovelImages: Bool?
+    /// Whether body text in this reading session
+    /// shows its kept images, from the opening
+    /// display settings when the site was opened.
+    /// Changing the setting while reading applies
+    /// from the next opening, like the display
+    /// itself.
+    private var textShowsImages = true
 
     var currentItem: LinkItem? { item }
     var contentsURLs: [URL] {
@@ -3819,13 +3970,8 @@ final class NovelBrowserController: ObservableObject {
             isBrowsingContents = true
         }
         if count == 0 { isBrowsingContents = false }
-        if lastShowsNovelImages != nil,
-           lastShowsNovelImages != newItem.showsNovelImages,
-           isTextDisplay {
-            reloadTextDisplay()
-        }
-        lastShowsNovelImages = newItem.showsNovelImages
         updateCurrentEpisode()
+        wake()
     }
 
     /// Extracted body text held for the page being
@@ -3850,6 +3996,9 @@ final class NovelBrowserController: ObservableObject {
                 isTextDisplay = false
                 scannedURL = nil
                 scanAttempts = 0
+                // Judgement restarts for the page
+                // display; the loop may be waiting.
+                wake()
             } else {
                 page.showTransientMessage(
                     "ページデータは残っていないため、"
@@ -3866,10 +4015,10 @@ final class NovelBrowserController: ObservableObject {
         pendingTextScrollRatio =
             scrollMetrics(page: page).ratio
         isTextDisplay = true
-        lastShowsNovelImages = item.showsNovelImages
         page.showNovelText(
             record, pageURL: currentURL,
-            showImages: item.showsNovelImages)
+            showImages: textShowsImages)
+        wake()
     }
 
     /// After the site menu deleted this page's HTML
@@ -3896,7 +4045,8 @@ final class NovelBrowserController: ObservableObject {
             scrollMetrics(page: page).ratio
         page.showNovelText(
             record, pageURL: currentURL,
-            showImages: item.showsNovelImages)
+            showImages: textShowsImages)
+        wake()
     }
 
     /// Total known from successful saves, per
@@ -3924,6 +4074,139 @@ final class NovelBrowserController: ObservableObject {
     private weak var page: WebPage?
     private var item: LinkItem?
     private var task: Task<Void, Never>?
+    /// Wake signal for the check loop. The loop only
+    /// runs while something needs checking: a page
+    /// loading, previous/next judgement (including
+    /// its delayed rescans), or auto advance. Once
+    /// judgement is done and auto advance is off —
+    /// text display included, where judgement came
+    /// from the save-time record — the loop waits
+    /// here instead of re-checking every 250ms, and
+    /// page moves wake it through the observations
+    /// below (URL / loading / scroll / settings).
+    private let wakeStream: AsyncStream<Void>
+    private let wakeYield: AsyncStream<Void>.Continuation
+    private var pageObservations: [NSKeyValueObservation] = []
+    private var pageCancellables: Set<AnyCancellable> = []
+    private var scheduledWakeTask: Task<Void, Never>?
+
+    init() {
+        var yield: AsyncStream<Void>.Continuation?
+        wakeStream = AsyncStream(
+            bufferingPolicy: .bufferingNewest(1)
+        ) { yield = $0 }
+        wakeYield = yield!
+    }
+
+    /// Yielding is thread-safe, so observations on
+    /// any queue can wake the loop directly.
+    private nonisolated func wake() {
+        wakeYield.yield(())
+    }
+
+    /// Wakes the check loop after a delay, for the
+    /// judgement retries that are spaced one second
+    /// apart. A newer schedule replaces the old one.
+    private func scheduleWake(after seconds: TimeInterval) {
+        scheduledWakeTask?.cancel()
+        scheduledWakeTask = Task { [weak self] in
+            try? await Task.sleep(
+                for: .seconds(max(0, seconds)))
+            guard !Task.isCancelled else { return }
+            self?.wake()
+        }
+    }
+
+    /// Whether the check loop must keep running on
+    /// its 250ms cadence: only auto advance counting
+    /// down (time mode, or page mode once the bottom
+    /// is reached). Auto advance waiting for the
+    /// bottom is woken by scrolling instead.
+    private var needsPeriodicCheck: Bool {
+        guard isAutoRunning, isDetermined, let page,
+              !page.isLoading, !page.loadFailed
+        else { return false }
+        let canAdvance = isBrowsingContents
+            ? canGoNext
+            : links.isEpisodePage && links.next != nil
+        guard canAdvance else { return false }
+        if NovelStore.shared.settings.autoMode == "time" {
+            return true
+        }
+        let metrics = scrollMetrics(page: page)
+        return metrics.atBottom || metrics.overscrolled
+    }
+
+    /// Delay until the next judgement retry, or nil
+    /// when no retry is pending: a failed scan is
+    /// retried a few times one second apart, and a
+    /// page missing a previous/next link is rescanned
+    /// up to four times, also one second apart.
+    private var judgementRetryDelay: TimeInterval? {
+        guard let page, !page.isLoading, !page.loadFailed,
+              let url = page.webView.url
+        else { return nil }
+        if scannedURL != url {
+            guard scanAttempts > 0, scanAttempts < 5
+            else { return nil }
+            return max(
+                0,
+                1 - Date().timeIntervalSince(
+                    lastScanAttemptAt))
+        }
+        let missingLink = isBrowsingContents
+            ? links.contentsPrevious == nil
+                || links.contentsNext == nil
+            : links.previous == nil || links.next == nil
+        guard isDetermined, missingLink,
+              rescanAttempts < 4
+        else { return nil }
+        return max(
+            0,
+            1 - Date().timeIntervalSince(lastRescanAt))
+    }
+
+    /// Observes the shown page so moves wake the
+    /// check loop without polling: URL and loading
+    /// changes (link taps, reloads, back/forward),
+    /// scrolling (auto advance reaching the bottom,
+    /// and saving the reading position as it moves),
+    /// and novel settings (style, auto seconds/mode).
+    private func observePage(_ page: WebPage) {
+        pageObservations.forEach { $0.invalidate() }
+        pageObservations = []
+        pageCancellables.removeAll()
+        pageObservations.append(
+            page.webView.observe(\.url, options: [.new]) {
+                [weak self] _, _ in
+                Task { @MainActor in self?.wake() }
+            })
+        pageObservations.append(
+            page.webView.scrollView.observe(
+                \.contentOffset, options: [.new]
+            ) { [weak self] _, _ in
+                Task { @MainActor in
+                    guard let self else { return }
+                    // The reading position is saved as
+                    // it moves (throttled inside), so
+                    // stopping the periodic check does
+                    // not lose it; leaving, stopping and
+                    // interruption still save forced.
+                    self.saveCurrentProgress(force: false)
+                    if self.isAutoRunning {
+                        self.wake()
+                    }
+                }
+            })
+        page.$isLoading
+            .dropFirst()
+            .sink { [weak self] _ in self?.wake() }
+            .store(in: &pageCancellables)
+        NovelStore.shared.$settings
+            .dropFirst()
+            .sink { [weak self] _ in self?.wake() }
+            .store(in: &pageCancellables)
+    }
     private var scannedURL: URL?
     private var restoredURL: URL?
     private var countdown: Double?
@@ -3961,6 +4244,7 @@ final class NovelBrowserController: ObservableObject {
 
     func start(item: LinkItem, page: WebPage) {
         if self.item?.id == item.id, self.page === page, task != nil {
+            wake()
             return
         }
         stop(save: true)
@@ -3982,9 +4266,17 @@ final class NovelBrowserController: ObservableObject {
         isAtTop = false
         isBrowsingContents = false
         contentsIndex = 0
-        isTextDisplay = false
+        // Opening display from the settings: the
+        // site's choice first, then its domain's
+        // default. A page without extracted text
+        // still shows the page itself (the scan
+        // only switches when a record is held), and
+        // a text-only page shows its text as before.
+        isTextDisplay = NovelStore.shared
+            .openingDisplay(for: item).isText
+        textShowsImages = NovelStore.shared
+            .openingTextShowsImages(for: item)
         pendingTextScrollRatio = nil
-        lastShowsNovelImages = item.showsNovelImages
         pendingBaseShift = nil
         returnTarget = nil
         pendingRestoreY = nil
@@ -3996,10 +4288,30 @@ final class NovelBrowserController: ObservableObject {
         isLeavingPage = false
         lastSavedY = -1
         lastStyleSignature = ""
+        observePage(page)
         task = Task { [weak self] in
+            guard let self else { return }
+            var iterator = self.wakeStream
+                .makeAsyncIterator()
             while !Task.isCancelled {
-                await self?.tick()
-                try? await Task.sleep(for: .milliseconds(250))
+                await self.tick()
+                if Task.isCancelled { break }
+                if self.needsPeriodicCheck {
+                    try? await Task.sleep(
+                        for: .milliseconds(250))
+                } else {
+                    // Judgement done and auto advance
+                    // not counting: wait for a page
+                    // move, a scroll, a settings
+                    // change, or the next judgement
+                    // retry, instead of re-checking
+                    // every 250ms.
+                    if let delay =
+                        self.judgementRetryDelay {
+                        self.scheduleWake(after: delay)
+                    }
+                    _ = await iterator.next()
+                }
             }
         }
     }
@@ -4008,6 +4320,11 @@ final class NovelBrowserController: ObservableObject {
         if save { saveCurrentProgress(force: true) }
         task?.cancel()
         task = nil
+        scheduledWakeTask?.cancel()
+        scheduledWakeTask = nil
+        pageObservations.forEach { $0.invalidate() }
+        pageObservations = []
+        pageCancellables.removeAll()
         isAutoRunning = false
         countdown = nil
         setRemainingSeconds(nil)
@@ -4028,10 +4345,12 @@ final class NovelBrowserController: ObservableObject {
         isAutoRunning.toggle()
         countdown = nil
         setRemainingSeconds(nil)
+        wake()
     }
 
     func setAutoSeconds(_ seconds: Int) {
         NovelStore.shared.updateSettings { $0.autoSeconds = min(999, max(1, seconds)) }
+        wake()
     }
 
     func goNext() {
@@ -4198,6 +4517,79 @@ final class NovelBrowserController: ObservableObject {
         return "その話への移動先が分からないため、話数指定では移動できません。"
     }
 
+    /// Rows of the saved-episodes contents for the
+    /// site being read (text display's 目次).
+    var savedContentsEntries:
+        [NovelStore.SavedContentsEntry] {
+        item.map {
+            NovelStore.shared.savedContentsEntries(for: $0)
+        } ?? []
+    }
+
+    /// Opens one episode chosen from the
+    /// saved-episodes contents, through the same
+    /// navigation as episode moves and jumps. The
+    /// display follows the opening-display settings
+    /// (site first, then domain), re-read here so a
+    /// setting changed while reading applies to the
+    /// chosen episode. An unsaved episode is fetched
+    /// by that same navigation, which saves and
+    /// extracts it on arrival; the Wi-Fi-only
+    /// confirmation before fetching is the caller's
+    /// (the bar asks before calling this).
+    @discardableResult
+    func openSavedContentsEntry(
+        _ entry: NovelStore.SavedContentsEntry
+    ) -> Bool {
+        guard let item, let url = entry.url else {
+            return false
+        }
+        isTextDisplay = NovelStore.shared
+            .openingDisplay(for: item).isText
+        textShowsImages = NovelStore.shared
+            .openingTextShowsImages(for: item)
+        if let currentURL,
+           NovelLinkDetector.isSamePage(currentURL, url),
+           links.isEpisodePage {
+            applyOpeningDisplayToCurrentPage()
+            return true
+        }
+        if navigate(to: url, force: true) {
+            returnTarget = nil
+            canReturnFromTop = false
+            isBrowsingContents = false
+            return true
+        }
+        return false
+    }
+
+    /// The contents chose the episode already shown:
+    /// only the display may need to follow the
+    /// opening-display settings.
+    private func applyOpeningDisplayToCurrentPage() {
+        guard let page, let currentURL else { return }
+        if isTextDisplay {
+            if !page.showingNovelText,
+               let record = currentNovelText {
+                pendingTextScrollRatio =
+                    scrollMetrics(page: page).ratio
+                page.showNovelText(
+                    record, pageURL: currentURL,
+                    showImages: textShowsImages)
+            }
+        } else if page.showingNovelText {
+            if page.showPageDisplay(pageURL: currentURL) {
+                scannedURL = nil
+                scanAttempts = 0
+            } else {
+                // Text-only page: the text is all
+                // that is held, so it stays shown.
+                isTextDisplay = true
+            }
+        }
+        wake()
+    }
+
     @discardableResult
     private func navigate(to url: URL?, force: Bool = false, restoreY: Double? = nil) -> Bool {
         guard let url, let page, !page.isLoading else { return false }
@@ -4243,7 +4635,9 @@ final class NovelBrowserController: ObservableObject {
             guard self.item?.id == targetItemID,
                   self.page === page else { return }
             page.webView.load(request)
+            self.wake()
         }
+        wake()
         return true
     }
 
@@ -4496,7 +4890,7 @@ final class NovelBrowserController: ObservableObject {
             pendingTextScrollRatio = ratio
             page.showNovelText(
                 record, pageURL: url,
-                showImages: item.showsNovelImages)
+                showImages: textShowsImages)
             countdown = nil
             setRemainingSeconds(nil)
             return
@@ -4740,8 +5134,17 @@ struct NovelBarView: View {
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @ObservedObject var controller: NovelBrowserController
     @ObservedObject private var store = NovelStore.shared
+    /// Whether fetching an unsaved episode now needs
+    /// the Wi-Fi-only confirmation, judged by the
+    /// owner with the same effective timing and
+    /// Wi-Fi judgement as the reload button.
+    var needsNetworkConfirmation: () -> Bool = { false }
     @State private var showingSeconds = false
     @State private var showingEpisodeJump = false
+    @State private var showingSavedContents = false
+    @State private var pendingUnsavedEntry:
+        NovelStore.SavedContentsEntry?
+    @State private var contentsError: String?
     @State private var episodeText = ""
     @State private var episodeSliderValue = 1.0
     @State private var jumpError: String?
@@ -4759,8 +5162,23 @@ struct NovelBarView: View {
                     controller.goBackFromTop()
                 }
             } else {
-                barButton(title: "目次", systemImage: "list.bullet", enabled: controller.canGoContents) {
-                    controller.goTop()
+                // 目次 follows the display: page display
+                // opens the site's contents page as
+                // before, text display opens the
+                // saved-episodes contents. There is no
+                // direct choice between the two.
+                barButton(
+                    title: "目次",
+                    systemImage: "list.bullet",
+                    enabled: controller.isTextDisplay
+                        || controller.canGoContents
+                ) {
+                    if controller.isTextDisplay {
+                        contentsError = nil
+                        showingSavedContents = true
+                    } else {
+                        controller.goTop()
+                    }
                 }
             }
             barButton(
@@ -4842,6 +5260,9 @@ struct NovelBarView: View {
         .overlay(alignment: .bottom) { Divider() }
         .sheet(isPresented: $showingSeconds) { secondsSheet }
         .sheet(isPresented: $showingEpisodeJump) { episodeSheet }
+        .sheet(isPresented: $showingSavedContents) {
+            savedContentsSheet
+        }
     }
 
     private var remainingText: String {
@@ -4970,6 +5391,152 @@ struct NovelBarView: View {
             }
         }
         .presentationDetents([.height(340)])
+    }
+
+    /// Saved-episodes contents (text display's 目次):
+    /// every episode from the first to the known
+    /// total, unsaved ones as frames, opened at the
+    /// episode being read.
+    private var savedContentsSheet: some View {
+        let entries = controller.savedContentsEntries
+        return NavigationStack {
+            Group {
+                if entries.isEmpty {
+                    ContentUnavailableView(
+                        "保存済みの話がありません",
+                        systemImage: "list.bullet")
+                } else {
+                    ScrollViewReader { proxy in
+                        List(entries) { entry in
+                            savedContentsRow(entry)
+                                .id(entry.episode)
+                        }
+                        .onAppear {
+                            if let current =
+                                controller.currentEpisode,
+                               entries.contains(where: {
+                                   $0.episode == current
+                               }) {
+                                DispatchQueue.main.async {
+                                    proxy.scrollTo(
+                                        current,
+                                        anchor: .center)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            .navigationTitle("目次")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(
+                    placement: .cancellationAction
+                ) {
+                    Button("閉じる") {
+                        showingSavedContents = false
+                    }
+                }
+            }
+            .safeAreaInset(edge: .bottom) {
+                if let contentsError {
+                    Text(contentsError)
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 6)
+                        .background(.bar)
+                }
+            }
+            .alert(
+                "アクセスしますか？",
+                isPresented: Binding(
+                    get: { pendingUnsavedEntry != nil },
+                    set: {
+                        if !$0 { pendingUnsavedEntry = nil }
+                    })
+            ) {
+                Button("やめる", role: .cancel) {
+                    pendingUnsavedEntry = nil
+                }
+                Button("アクセスする") {
+                    if let entry = pendingUnsavedEntry {
+                        pendingUnsavedEntry = nil
+                        openContentsEntry(entry)
+                    }
+                }
+            } message: {
+                Text("Wi-Fi時のみ確認する設定です。モバイル通信で最新確認しますか？")
+            }
+        }
+    }
+
+    private func savedContentsRow(
+        _ entry: NovelStore.SavedContentsEntry
+    ) -> some View {
+        let isCurrent =
+            entry.episode == controller.currentEpisode
+        let mark = !entry.isSaved
+            ? "未保存"
+            : entry.hasNovelText ? "抽出済み" : "未抽出"
+        return Button {
+            if !entry.isSaved,
+               needsNetworkConfirmation() {
+                // Same confirmation as reloading on
+                // mobile data under the Wi-Fi-only
+                // setting; cancelling stays on the
+                // episode being read.
+                pendingUnsavedEntry = entry
+            } else {
+                openContentsEntry(entry)
+            }
+        } label: {
+            HStack(spacing: 8) {
+                Text("\(entry.episode)話")
+                    .monospacedDigit()
+                    .fontWeight(
+                        isCurrent ? .bold : .regular)
+                if let title = entry.title {
+                    Text(title)
+                        .lineLimit(1)
+                        .fontWeight(
+                            isCurrent ? .bold : .regular)
+                }
+                Spacer()
+                Text(mark)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                if isCurrent {
+                    Image(systemName: "checkmark")
+                        .foregroundStyle(.tint)
+                }
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(entry.url == nil)
+        .opacity(entry.url == nil ? 0.45 : 1)
+        .accessibilityLabel(
+            "\(entry.episode)話"
+                + (entry.title.map { " \($0)" } ?? "")
+                + " \(mark)"
+                + (isCurrent ? " 今読んでいる話" : "")
+                + (entry.url == nil
+                    ? " 移動先が分からないため開けません"
+                    : ""))
+    }
+
+    private func openContentsEntry(
+        _ entry: NovelStore.SavedContentsEntry
+    ) {
+        if controller.openSavedContentsEntry(entry) {
+            contentsError = nil
+            showingSavedContents = false
+        } else {
+            contentsError = entry.isSaved
+                ? "その話へ移動できませんでした。"
+                : "その話は保存されていないため、今は移動できません。"
+        }
     }
 
     private func barButton(title: String, systemImage: String, enabled: Bool, action: @escaping () -> Void) -> some View {
@@ -5819,9 +6386,7 @@ struct NovelSettingsSection: View {
                 }
                 .tint(.primary)
             }
-            Text("登録ドメインのサイトを開くと、前へ・目次・次へのバーと続き位置が使えます。自動送りはバーのボタンを押したときだけ始まり、秒数はバーで変えます。次ページの判定はサイトによって当たらないことがあります。小説モードの文字サイズと背景色を変えると、ページの配置が崩れることがあります。")
-                .font(.caption)
-                .foregroundStyle(.secondary)
+            SettingsExplanationView("登録ドメインのサイトを開くと、前へ・目次・次へのバーと続き位置が使えます。自動送りはバーのボタンを押したときだけ始まり、秒数はバーで変えます。次ページの判定はサイトによって当たらないことがあります。小説モードの文字サイズと背景色を変えると、ページの配置が崩れることがあります。")
 
             if store.settings.enabled {
                 Text("小説モードにするドメイン")
@@ -5932,6 +6497,33 @@ struct NovelDomainSheetItem: Identifiable {
 
 /// Per-domain fetch settings, opened by tapping a domain in the
 /// novel domain list.
+/// One frame of the domain settings screen that
+/// carries wording / marker / pattern lists. Every
+/// frame offers the same three actions in the same
+/// order inside its disclosure (add from another
+/// domain, register the initial set, clear), so
+/// registering and clearing never change shape
+/// between frames.
+private enum NovelDomainSettingGroup:
+    String, Identifiable {
+    case wording
+    case contentsWording
+    case bodyText
+    case regex
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .wording: return "前へ・次へ文言"
+        case .contentsWording:
+            return "目次前へ・次へ文言"
+        case .bodyText: return "本文テキスト"
+        case .regex: return "小説ページ正規表現"
+        }
+    }
+}
+
 struct NovelDomainSettingsView: View {
     @Environment(\.dismiss) private var dismiss
     @ObservedObject private var store = NovelStore.shared
@@ -5952,10 +6544,12 @@ struct NovelDomainSettingsView: View {
     @State private var bodyStartWordings: [NovelWording] = []
     @State private var bodyEndWordings: [NovelWording] = []
     @State private var wordingLoaded = false
-    @State private var confirmingInitialWording = false
-    @State private var confirmingClearWording = false
-    @State private var confirmingInitialBodyWording = false
-    @State private var confirmingClearBodyWording = false
+    @State private var addingGroup:
+        NovelDomainSettingGroup?
+    @State private var confirmingInitialGroup:
+        NovelDomainSettingGroup?
+    @State private var confirmingClearGroup:
+        NovelDomainSettingGroup?
     @State private var wordingExpanded = false
     @State private var contentsWordingExpanded = false
     @State private var regexExpanded = false
@@ -5992,30 +6586,6 @@ struct NovelDomainSettingsView: View {
         }.count + settings.contentsNextWording.filter {
             !$0.isEmpty
         }.count
-    }
-
-    /// Whether any wording list (episode or contents)
-    /// is still empty, judging the edited rows once
-    /// they are loaded. This offers the initial
-    /// wordings, which fill only the empty lists.
-    private var anyWordingListEmpty: Bool {
-        let lists = wordingLoaded
-            ? [previousWordings, nextWordings,
-               contentsPreviousWordings,
-               contentsNextWordings]
-            : [settings.previousWording,
-               settings.nextWording,
-               settings.contentsPreviousWording,
-               settings.contentsNextWording]
-        return lists.contains {
-            $0.allSatisfy { $0.isEmpty }
-        }
-    }
-
-    /// Whether any wording is registered at all. This
-    /// offers clearing every list.
-    private var anyWordingRegistered: Bool {
-        wordingCount > 0 || contentsWordingCount > 0
     }
 
     private var bodyWordingCount: Int {
@@ -6070,6 +6640,485 @@ struct NovelDomainSettingsView: View {
             !NovelLinkDetector
                 .trimmedWording(String($0)).isEmpty
         }.count
+    }
+
+    /// This domain's initial settings, when it is one
+    /// of the initial domains. Nil for other domains:
+    /// they have no initial set to register, and fill
+    /// their frames from another domain instead.
+    private var initialSettings: NovelDomainSettings? {
+        NovelSettings.initialDomainSettings.first {
+            $0.domain == domain
+        }?.settings
+    }
+
+    private func groupCount(
+        _ group: NovelDomainSettingGroup
+    ) -> Int {
+        switch group {
+        case .wording: return wordingCount
+        case .contentsWording:
+            return contentsWordingCount
+        case .bodyText: return bodyWordingCount
+        case .regex: return regexCount
+        }
+    }
+
+    /// Whether the initial set can still fill
+    /// something in this frame: an empty list the
+    /// initial set carries entries for (for the body
+    /// frame, also an unrecorded initial wait).
+    /// Registering fills only the empty lists, so
+    /// entries already registered are never
+    /// overwritten.
+    private func canRegisterInitial(
+        _ group: NovelDomainSettingGroup
+    ) -> Bool {
+        guard let initial = initialSettings else {
+            return false
+        }
+        func fillable(
+            _ current: [NovelWording],
+            _ initialList: [NovelWording]
+        ) -> Bool {
+            current.allSatisfy { $0.isEmpty }
+                && initialList.contains { !$0.isEmpty }
+        }
+        switch group {
+        case .wording:
+            return fillable(
+                    previousWordings,
+                    initial.previousWording)
+                || fillable(
+                    nextWordings, initial.nextWording)
+        case .contentsWording:
+            return fillable(
+                    contentsPreviousWordings,
+                    initial.contentsPreviousWording)
+                || fillable(
+                    contentsNextWordings,
+                    initial.contentsNextWording)
+        case .bodyText:
+            return store.initialBodyWording(
+                    forDomain: domain) != nil
+                && (anyBodyWordingListEmpty
+                    || initialBodyWaitUnrecorded)
+        case .regex:
+            return regexCount == 0
+                && initial.episodeRegexPatterns.contains {
+                    !NovelLinkDetector
+                        .trimmedWording($0).isEmpty
+                }
+        }
+    }
+
+    /// Entries of `source` that adding to `current`
+    /// would actually add: non-empty, not already in
+    /// `current`, and not repeated inside `source`.
+    /// The same entry means the same wording text
+    /// and the same match kind.
+    private func addableWordings(
+        from source: [NovelWording],
+        to current: [NovelWording]
+    ) -> [NovelWording] {
+        var seen = Set(current.filter { !$0.isEmpty }
+            .map { "\($0.trimmedText)\u{1}\($0.matchKind.rawValue)" })
+        var result: [NovelWording] = []
+        for entry in source where !entry.isEmpty {
+            let key = "\(entry.trimmedText)\u{1}\(entry.matchKind.rawValue)"
+            if seen.insert(key).inserted {
+                result.append(entry)
+            }
+        }
+        return result
+    }
+
+    /// `current` with the addable entries of `source`
+    /// appended (fresh identities, trimmed text).
+    /// Nothing already registered is removed or
+    /// replaced; replacing is clearing first, then
+    /// adding.
+    private func mergedWordings(
+        _ current: [NovelWording],
+        adding source: [NovelWording]
+    ) -> [NovelWording] {
+        current.filter { !$0.isEmpty }
+            + addableWordings(from: source, to: current)
+                .map {
+                    NovelWording(
+                        text: $0.trimmedText,
+                        matchKind: $0.matchKind)
+                }
+    }
+
+    private func regexLines(_ text: String) -> [String] {
+        text.split(separator: "\n").map {
+            NovelLinkDetector.trimmedWording(String($0))
+        }.filter { !$0.isEmpty }
+    }
+
+    private func addableRegexLines(
+        from source: [String]
+    ) -> [String] {
+        var seen = Set(regexLines(regexText))
+        var result: [String] = []
+        for line in source {
+            let trimmed = NovelLinkDetector
+                .trimmedWording(line)
+            if !trimmed.isEmpty,
+               seen.insert(trimmed).inserted {
+                result.append(trimmed)
+            }
+        }
+        return result
+    }
+
+    /// Domains that can be chosen as an addition
+    /// source: the registered domains plus the
+    /// initial domains, minus this domain itself.
+    private var sourceDomains: [String] {
+        var domains = store.settings.domains
+        for initial in NovelSettings.initialDomainSettings
+        where !domains.contains(initial.domain) {
+            domains.append(initial.domain)
+        }
+        return domains.filter {
+            $0.lowercased() != domain.lowercased()
+        }
+    }
+
+    /// The settings an addition from `sourceDomain`
+    /// copies: its registered settings, with any
+    /// list it has not registered yet filled from
+    /// its initial set when it is an initial domain,
+    /// so a known default is offered even before
+    /// that domain registers it.
+    private func sourceSettings(
+        forDomain sourceDomain: String
+    ) -> NovelDomainSettings {
+        var result = store.settings
+            .domainSettings[sourceDomain]
+            ?? NovelDomainSettings()
+        guard let initial = NovelSettings
+            .initialDomainSettings.first(where: {
+                $0.domain == sourceDomain
+            })?.settings else { return result }
+        if result.previousWording
+            .allSatisfy({ $0.isEmpty }) {
+            result.previousWording =
+                initial.previousWording
+        }
+        if result.nextWording.allSatisfy({ $0.isEmpty }) {
+            result.nextWording = initial.nextWording
+        }
+        if result.contentsPreviousWording
+            .allSatisfy({ $0.isEmpty }) {
+            result.contentsPreviousWording =
+                initial.contentsPreviousWording
+        }
+        if result.contentsNextWording
+            .allSatisfy({ $0.isEmpty }) {
+            result.contentsNextWording =
+                initial.contentsNextWording
+        }
+        if result.episodeRegexPatterns.allSatisfy({
+            NovelLinkDetector.trimmedWording($0).isEmpty
+        }) {
+            result.episodeRegexPatterns =
+                initial.episodeRegexPatterns
+        }
+        if result.effectiveChapterTitleWording.isEmpty {
+            result.chapterTitleWording =
+                initial.effectiveChapterTitleWording
+        }
+        if result.effectiveBodyStartWording.isEmpty {
+            result.bodyStartWording =
+                initial.effectiveBodyStartWording
+        }
+        if result.effectiveBodyEndWording.isEmpty {
+            result.bodyEndWording =
+                initial.effectiveBodyEndWording
+        }
+        return result
+    }
+
+    /// How many entries adding this frame from
+    /// `sourceDomain` would add. Zero means the
+    /// source has nothing for this frame, or
+    /// everything it has is already registered here.
+    private func addableCount(
+        from sourceDomain: String,
+        group: NovelDomainSettingGroup
+    ) -> Int {
+        let source = sourceSettings(
+            forDomain: sourceDomain)
+        switch group {
+        case .wording:
+            return addableWordings(
+                    from: source.previousWording,
+                    to: previousWordings).count
+                + addableWordings(
+                    from: source.nextWording,
+                    to: nextWordings).count
+        case .contentsWording:
+            return addableWordings(
+                    from: source.contentsPreviousWording,
+                    to: contentsPreviousWordings).count
+                + addableWordings(
+                    from: source.contentsNextWording,
+                    to: contentsNextWordings).count
+        case .bodyText:
+            return addableWordings(
+                    from: source
+                        .effectiveChapterTitleWording,
+                    to: chapterTitleWordings).count
+                + addableWordings(
+                    from: source.effectiveBodyStartWording,
+                    to: bodyStartWordings).count
+                + addableWordings(
+                    from: source.effectiveBodyEndWording,
+                    to: bodyEndWordings).count
+        case .regex:
+            return addableRegexLines(
+                from: source.episodeRegexPatterns).count
+        }
+    }
+
+    /// Adds one frame's entries from another domain
+    /// to the editors, duplicates excluded. The
+    /// editors save when the screen closes, like
+    /// hand-edited rows.
+    private func addFromDomain(
+        _ sourceDomain: String,
+        group: NovelDomainSettingGroup
+    ) {
+        let source = sourceSettings(
+            forDomain: sourceDomain)
+        switch group {
+        case .wording:
+            previousWordings = mergedWordings(
+                previousWordings,
+                adding: source.previousWording)
+            nextWordings = mergedWordings(
+                nextWordings, adding: source.nextWording)
+        case .contentsWording:
+            contentsPreviousWordings = mergedWordings(
+                contentsPreviousWordings,
+                adding: source.contentsPreviousWording)
+            contentsNextWordings = mergedWordings(
+                contentsNextWordings,
+                adding: source.contentsNextWording)
+        case .bodyText:
+            chapterTitleWordings = mergedWordings(
+                chapterTitleWordings,
+                adding: source
+                    .effectiveChapterTitleWording)
+            bodyStartWordings = mergedWordings(
+                bodyStartWordings,
+                adding: source.effectiveBodyStartWording)
+            bodyEndWordings = mergedWordings(
+                bodyEndWordings,
+                adding: source.effectiveBodyEndWording)
+        case .regex:
+            regexText = (regexLines(regexText)
+                + addableRegexLines(
+                    from: source.episodeRegexPatterns))
+                .joined(separator: "\n")
+        }
+    }
+
+    /// Registers this domain's initial set into one
+    /// frame, filling only the lists that are still
+    /// empty. The body frame also records the
+    /// initial extraction wait while no wait is
+    /// recorded; a wait already set (0 included) is
+    /// never overwritten.
+    private func registerInitial(
+        _ group: NovelDomainSettingGroup
+    ) {
+        guard let initial = initialSettings else {
+            return
+        }
+        func filled(
+            _ current: [NovelWording],
+            _ initialList: [NovelWording]
+        ) -> [NovelWording] {
+            guard current.allSatisfy({ $0.isEmpty })
+            else { return current }
+            return initialList.filter { !$0.isEmpty }
+                .map {
+                    NovelWording(
+                        text: $0.trimmedText,
+                        matchKind: $0.matchKind)
+                }
+        }
+        switch group {
+        case .wording:
+            previousWordings = filled(
+                previousWordings, initial.previousWording)
+            nextWordings = filled(
+                nextWordings, initial.nextWording)
+        case .contentsWording:
+            contentsPreviousWordings = filled(
+                contentsPreviousWordings,
+                initial.contentsPreviousWording)
+            contentsNextWordings = filled(
+                contentsNextWordings,
+                initial.contentsNextWording)
+        case .bodyText:
+            chapterTitleWordings = filled(
+                chapterTitleWordings,
+                initial.effectiveChapterTitleWording)
+            bodyStartWordings = filled(
+                bodyStartWordings,
+                initial.effectiveBodyStartWording)
+            bodyEndWordings = filled(
+                bodyEndWordings,
+                initial.effectiveBodyEndWording)
+            if settings.bodyExtractionWaitSeconds == nil,
+               let wait = store.initialBodyWording(
+                    forDomain: domain)?.waitSeconds {
+                store.updateSettings { all in
+                    var next = all.domainSettings[domain]
+                        ?? NovelDomainSettings()
+                    next.bodyExtractionWaitSeconds = wait
+                    all.domainSettings[domain] = next
+                }
+            }
+        case .regex:
+            if regexCount == 0 {
+                regexText = initial.episodeRegexPatterns
+                    .joined(separator: "\n")
+            }
+        }
+    }
+
+    /// Empties one frame's editors. The editors save
+    /// when the screen closes, like hand-edited rows.
+    private func clearGroup(
+        _ group: NovelDomainSettingGroup
+    ) {
+        switch group {
+        case .wording:
+            previousWordings = []
+            nextWordings = []
+        case .contentsWording:
+            contentsPreviousWordings = []
+            contentsNextWordings = []
+        case .bodyText:
+            chapterTitleWordings = []
+            bodyStartWordings = []
+            bodyEndWordings = []
+        case .regex:
+            regexText = ""
+        }
+    }
+
+    /// The three actions every frame carries, in the
+    /// same order: add from another domain, register
+    /// the initial set (initial domains only, while
+    /// it can still fill something), and clear (while
+    /// the frame holds anything).
+    @ViewBuilder
+    private func groupActions(
+        _ group: NovelDomainSettingGroup
+    ) -> some View {
+        Button("他のドメインから追加") {
+            addingGroup = group
+        }
+        if canRegisterInitial(group) {
+            Button("初期を登録") {
+                confirmingInitialGroup = group
+            }
+        }
+        if groupCount(group) > 0 {
+            Button("クリア", role: .destructive) {
+                confirmingClearGroup = group
+            }
+        }
+    }
+
+    /// Choosing the domain to add one frame from.
+    /// Each row says how many entries adding would
+    /// actually add; a domain with nothing to add
+    /// for this frame cannot be chosen.
+    private func addFromDomainSheet(
+        _ group: NovelDomainSettingGroup
+    ) -> some View {
+        NavigationStack {
+            List {
+                Section {
+                    ForEach(
+                        sourceDomains, id: \.self
+                    ) { sourceDomain in
+                        let addable = addableCount(
+                            from: sourceDomain,
+                            group: group)
+                        Button {
+                            addFromDomain(
+                                sourceDomain,
+                                group: group)
+                            addingGroup = nil
+                        } label: {
+                            HStack(spacing: 8) {
+                                Text(sourceDomain)
+                                Spacer(minLength: 8)
+                                Text(addable > 0
+                                    ? "\(addable)件追加できます"
+                                    : "追加できる分はありません")
+                                    .foregroundStyle(
+                                        .secondary)
+                            }
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(addable == 0)
+                    }
+                } footer: {
+                    Text("同じ文言・目印・正規表現は除いて追加します。今ある分は消えません。")
+                }
+            }
+            .navigationTitle(
+                "\(group.title)を他のドメインから追加")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(
+                    placement: .cancellationAction
+                ) {
+                    Button("閉じる") { addingGroup = nil }
+                }
+            }
+        }
+    }
+
+    private func initialConfirmationMessage(
+        _ group: NovelDomainSettingGroup
+    ) -> String {
+        switch group {
+        case .wording:
+            return "空になっている前へ文言・次へ文言に、このドメインの初期文言を登録します。すでに登録されている文言はそのまま残ります。登録したあとは自由に編集できます。"
+        case .contentsWording:
+            return "空になっている目次前へ文言・目次次へ文言に、このドメインの初期文言を登録します。すでに登録されている文言はそのまま残ります。登録したあとは自由に編集できます。"
+        case .bodyText:
+            return "空になっているチャプタータイトル目印・本文開始目印・本文終了目印に、このドメインの初期目印を部分一致で登録します。本文抽出までの待ち時間が未設定なら、初期値も登録します。すでに登録されている目印と待ち時間はそのまま残ります。登録したあとは自由に編集できます。"
+        case .regex:
+            return "小説ページ正規表現に、このドメインの初期の正規表現を登録します。登録したあとは自由に編集できます。"
+        }
+    }
+
+    private func clearConfirmationMessage(
+        _ group: NovelDomainSettingGroup
+    ) -> String {
+        switch group {
+        case .wording:
+            return "このドメインの前へ文言と次へ文言を全部空にします。目次前へ・次へ文言、本文目印、小説ページ正規表現は消えません。クリアしたあと、初期を登録したり他のドメインから追加したりできます。"
+        case .contentsWording:
+            return "このドメインの目次前へ文言と目次次へ文言を全部空にします。前へ・次へ文言、本文目印、小説ページ正規表現は消えません。クリアしたあと、初期を登録したり他のドメインから追加したりできます。"
+        case .bodyText:
+            return "このドメインのチャプタータイトル目印と本文開始目印・本文終了目印を全部空にします。抽出済みの本文テキストと保存ページは消えません。前へ・次へ文言、目次前へ・次へ文言、小説ページ正規表現、ふりがな・画像・待ち時間などの本文テキスト設定も消えません。"
+        case .regex:
+            return "このドメインの小説ページ正規表現を全部空にします。前へ・次へ文言、目次前へ・次へ文言、本文目印は消えません。クリアしたあと、初期を登録したり他のドメインから追加したりできます。"
+        }
     }
 
     /// Collapsed-section heading: the title may wrap at
@@ -6203,8 +7252,26 @@ struct NovelDomainSettingsView: View {
                     } header: {
                         Text("ログイン・確認")
                     } footer: {
-                        Text("登録済みサイトを開いて、ログインや確認画面を進められます。Cookieはアプリのブラウザに保存され、更新確認や先取りでも使われます。ここで開いただけでは保存ページや続き位置は変わらず、閉じても自動更新しません。")
+                        SettingsExplanationView("登録済みサイトを開いて、ログインや確認画面を進められます。Cookieはアプリのブラウザに保存され、更新確認や先取りでも使われます。ここで開いただけでは保存ページや続き位置は変わらず、閉じても自動更新しません。")
                     }
+                }
+                Section {
+                    Picker(
+                        "開くときの表示",
+                        selection: openingDisplayBinding
+                    ) {
+                        ForEach(
+                            NovelOpeningDisplay.allCases
+                        ) { display in
+                            Text(display.label)
+                                .tag(display.rawValue)
+                        }
+                    }
+                    .tint(.primary)
+                } header: {
+                    Text("表示")
+                } footer: {
+                    SettingsExplanationView("このドメインの小説を開くときの表示です。サイトごとに開くときの表示が決められている場合は、サイトの設定が優先します。テキスト表示は画像あり／画像なしから選べます。抽出できていないページは、テキスト表示が選ばれていてもページ表示になります。")
                 }
                 Section("取得") {
                     Picker("同時アクセス最大数", selection: binding(\.maxConcurrent)) {
@@ -6251,9 +7318,7 @@ struct NovelDomainSettingsView: View {
                         Text("保存済みのページ").tag("loaded")
                     }
                     .tint(.primary)
-                    Text("更新したときに、次のページを裏で取って保存します。現在のページが基準なら現在から先の分だけを保ち、保存済みのページが基準なら更新のたびに増えていきます。")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                    SettingsExplanationView("更新したときに、次のページを裏で取って保存します。現在のページが基準なら現在から先の分だけを保ち、保存済みのページが基準なら更新のたびに増えていきます。")
                 }
                 Section {
                     DisclosureGroup(
@@ -6265,13 +7330,14 @@ struct NovelDomainSettingsView: View {
                         wordingList(
                             title: "前へ文言",
                             entries: $previousWordings)
+                        groupActions(.wording)
                     } label: {
                         collapsibleHeading(
                             "前へ・次へ文言",
                             count: wordingCount)
                     }
                 } footer: {
-                    Text("本文の前へ・次へ判定に使います。文言は上から順に判定し、最初に一致した文言のリンクを使います。一致の種類は完全一致・前方一致・後方一致・部分一致から選べます。文言はそのままの文字として扱うため、「*」も普通の文字です。登録されていない文言では判定しません（rel=\"prev\"／\"next\"は文言より優先します）。サブドメインにもこの設定が引き継がれます。")
+                    SettingsExplanationView("本文の前へ・次へ判定に使います。文言は上から順に判定し、最初に一致した文言のリンクを使います。一致の種類は完全一致・前方一致・後方一致・部分一致から選べます。文言はそのままの文字として扱うため、「*」も普通の文字です。登録されていない文言では判定しません（rel=\"prev\"／\"next\"は文言より優先します）。サブドメインにもこの設定が引き継がれます。")
                 }
                 Section {
                     DisclosureGroup(
@@ -6286,39 +7352,14 @@ struct NovelDomainSettingsView: View {
                             title: "目次前へ文言",
                             entries:
                                 $contentsPreviousWordings)
+                        groupActions(.contentsWording)
                     } label: {
                         collapsibleHeading(
                             "目次前へ・次へ文言",
                             count: contentsWordingCount)
                     }
                 } footer: {
-                    Text("目次を表示している間のページ送りに使います。本文の文言とは別に判定し、リンク先はページ内のリンクをそのまま使います。目次用のリンクが見つからないときは、登録した目次ページの順番で切り替えます。")
-                }
-                // In their own section below both wording
-                // sections: these buttons act on the body
-                // and contents wordings together, so they
-                // do not belong inside either one. The
-                // initial wordings fill only the lists
-                // that are still empty.
-                if anyWordingListEmpty
-                    || anyWordingRegistered {
-                    Section {
-                        if anyWordingListEmpty {
-                            Button("初期文言を登録") {
-                                confirmingInitialWording
-                                    = true
-                            }
-                        }
-                        if anyWordingRegistered {
-                            Button(
-                                "本文・目次の文言をクリア",
-                                role: .destructive
-                            ) {
-                                confirmingClearWording
-                                    = true
-                            }
-                        }
-                    }
+                    SettingsExplanationView("目次を表示している間のページ送りに使います。本文の文言とは別に判定し、リンク先はページ内のリンクをそのまま使います。目次用のリンクが見つからないときは、登録した目次ページの順番で切り替えます。")
                 }
                 Section {
                     DisclosureGroup(
@@ -6369,31 +7410,14 @@ struct NovelDomainSettingsView: View {
                                 set: {
                                     $0.bodyDiscardPageData = $1
                                 }))
-                        if store.initialBodyWording(
-                            forDomain: domain) != nil,
-                           anyBodyWordingListEmpty
-                            || initialBodyWaitUnrecorded {
-                            Button("初期の本文目印を登録") {
-                                confirmingInitialBodyWording
-                                    = true
-                            }
-                        }
-                        if bodyWordingCount > 0 {
-                            Button(
-                                "本文目印をクリア",
-                                role: .destructive
-                            ) {
-                                confirmingClearBodyWording
-                                    = true
-                            }
-                        }
+                        groupActions(.bodyText)
                     } label: {
                         collapsibleHeading(
                             "本文テキスト",
                             count: bodyWordingCount)
                     }
                 } footer: {
-                    Text("ページを保存するとき、チャプタータイトル目印の要素をチャプタータイトルとして別に記録し、本文開始目印の要素から本文終了目印の要素の終わりまでを本文テキストとして抽出します。作品名など本文の範囲の外にあるものは入りません。チャプタータイトルがないページは本文だけになります。目印は要素のid・class・文言のどれかで指定でき、上から順に判定します。本文開始と本文終了の両方が登録されているときだけ抽出します。目印に合わないページは抽出せず、保存ページをそのまま表示します。「画像を残す」がオンのときは、本文範囲の画像URLを取得して画像データを抽出結果へ保存します（取得はサイトの取得条件に従います。取得できない画像はURLだけが残ります）。「抽出できたらページデータを破棄する」がオンでも、抽出できなかったページと、画像データが取れていない画像があるページのページデータは残ります。残した画像を表示するかは、登録サイトごとのメニューで切り替えます。「本文抽出までの待ち時間」は、ページの読み込みが終わってから保存・抽出する前に待つ秒数で、本文が後から読み込まれるサイト用です（初期値は0秒、アルファポリスだけ3秒）。")
+                    SettingsExplanationView("ページを保存するとき、チャプタータイトル目印の要素をチャプタータイトルとして別に記録し、本文開始目印の要素から本文終了目印の要素の終わりまでを本文テキストとして抽出します。作品名など本文の範囲の外にあるものは入りません。チャプタータイトルがないページは本文だけになります。目印は要素のid・class・文言のどれかで指定でき、上から順に判定します。本文開始と本文終了の両方が登録されているときだけ抽出します。目印に合わないページは抽出せず、保存ページをそのまま表示します。「画像を残す」がオンのときは、本文範囲の画像URLを取得して画像データを抽出結果へ保存します（取得はサイトの取得条件に従います。取得できない画像はURLだけが残ります）。「抽出できたらページデータを破棄する」がオンでも、抽出できなかったページと、画像データが取れていない画像があるページのページデータは残ります。残した画像を表示するかは、開くときの表示（画像あり／画像なし）で決まります。「本文抽出までの待ち時間」は、ページの読み込みが終わってから保存・抽出する前に待つ秒数で、本文が後から読み込まれるサイト用です（初期値は0秒、アルファポリスだけ3秒）。")
                 }
                 Section {
                     DisclosureGroup(
@@ -6411,13 +7435,14 @@ struct NovelDomainSettingsView: View {
                                 .font(.caption)
                                 .foregroundStyle(.red)
                         }
+                        groupActions(.regex)
                     } label: {
                         collapsibleHeading(
                             "小説ページ正規表現（1行に1つ）",
                             count: regexCount)
                     }
                 } footer: {
-                    Text("前へ・次へ文言に一致しても、リンク先（パス＋クエリ、またはドメインを含むURL全体）が登録した正規表現のどれにも当たらない候補は飛ばして次を探します。未登録なら絞り込みません。")
+                    SettingsExplanationView("前へ・次へ文言に一致しても、リンク先（パス＋クエリ、またはドメインを含むURL全体）が登録した正規表現のどれにも当たらない候補は飛ばして次を探します。未登録なら絞り込みません。")
                 }
             }
             .onAppear {
@@ -6440,85 +7465,62 @@ struct NovelDomainSettingsView: View {
             }
             .onDisappear { saveWording() }
             .confirmationDialog(
-                "初期文言を登録しますか？",
-                isPresented: $confirmingInitialWording,
+                confirmingInitialGroup.map {
+                    "\($0.title)の初期を登録しますか？"
+                } ?? "",
+                isPresented: Binding(
+                    get: { confirmingInitialGroup != nil },
+                    set: {
+                        if !$0 {
+                            confirmingInitialGroup = nil
+                        }
+                    }),
                 titleVisibility: .visible
             ) {
-                Button("初期文言を登録") {
-                    store.registerInitialWording(
-                        forDomain: domain)
-                    let registered = store.domainSettings(
-                        forHost: domain)
-                    previousWordings = registered
-                        .previousWording
-                    nextWordings = registered.nextWording
-                    contentsPreviousWordings = registered
-                        .contentsPreviousWording
-                    contentsNextWordings = registered
-                        .contentsNextWording
+                Button("初期を登録") {
+                    if let group = confirmingInitialGroup {
+                        registerInitial(group)
+                    }
+                    confirmingInitialGroup = nil
                 }
                 Button("キャンセル", role: .cancel) {}
             } message: {
-                Text("空になっている文言の一覧（本文の前へ・次へ、目次の前へ・次へ）に、このドメインの初期文言を登録します。すでに登録されている文言はそのまま残ります。登録したあとは自由に編集できます。")
+                Text(confirmingInitialGroup.map {
+                    initialConfirmationMessage($0)
+                } ?? "")
             }
             .confirmationDialog(
-                "本文・目次の文言をクリアしますか？",
-                isPresented: $confirmingClearWording,
+                confirmingClearGroup.map {
+                    "\($0.title)をクリアしますか？"
+                } ?? "",
+                isPresented: Binding(
+                    get: { confirmingClearGroup != nil },
+                    set: {
+                        if !$0 {
+                            confirmingClearGroup = nil
+                        }
+                    }),
                 titleVisibility: .visible
             ) {
                 Button(
-                    "本文・目次の文言をクリア",
+                    confirmingClearGroup.map {
+                        "\($0.title)をクリア"
+                    } ?? "クリア",
                     role: .destructive
                 ) {
-                    store.clearWording(forDomain: domain)
-                    previousWordings = []
-                    nextWordings = []
-                    contentsPreviousWordings = []
-                    contentsNextWordings = []
+                    if let group = confirmingClearGroup {
+                        clearGroup(group)
+                    }
+                    confirmingClearGroup = nil
                 }
                 Button("キャンセル", role: .cancel) {}
             } message: {
-                Text("このドメインの本文の前へ・次へ文言と、目次の前へ・次へ文言を全部空にします。クリアしたあと、初期文言を登録できます。")
+                Text(confirmingClearGroup.map {
+                    clearConfirmationMessage($0)
+                } ?? "")
             }
-            .confirmationDialog(
-                "初期の本文目印を登録しますか？",
-                isPresented: $confirmingInitialBodyWording,
-                titleVisibility: .visible
-            ) {
-                Button("初期の本文目印を登録") {
-                    store.registerInitialBodyWording(
-                        forDomain: domain)
-                    let registered = store.domainSettings(
-                        forHost: domain)
-                    chapterTitleWordings = registered
-                        .effectiveChapterTitleWording
-                    bodyStartWordings = registered
-                        .effectiveBodyStartWording
-                    bodyEndWordings = registered
-                        .effectiveBodyEndWording
-                }
-                Button("キャンセル", role: .cancel) {}
-            } message: {
-                Text("空になっているチャプタータイトル目印・本文開始目印・本文終了目印に、このドメインの初期目印を部分一致で登録します。本文抽出までの待ち時間が未設定なら、初期値も登録します。すでに登録されている目印と待ち時間はそのまま残ります。登録したあとは自由に編集できます。")
-            }
-            .confirmationDialog(
-                "本文目印をクリアしますか？",
-                isPresented: $confirmingClearBodyWording,
-                titleVisibility: .visible
-            ) {
-                Button(
-                    "本文目印をクリア",
-                    role: .destructive
-                ) {
-                    store.clearBodyWording(
-                        forDomain: domain)
-                    chapterTitleWordings = []
-                    bodyStartWordings = []
-                    bodyEndWordings = []
-                }
-                Button("キャンセル", role: .cancel) {}
-            } message: {
-                Text("このドメインのチャプタータイトル目印と本文開始目印・本文終了目印を全部空にします。抽出済みの本文テキストと保存ページは消えません。")
+            .sheet(item: $addingGroup) { group in
+                addFromDomainSheet(group)
             }
             .navigationTitle(domain)
             .navigationBarTitleDisplayMode(.inline)
@@ -6640,6 +7642,25 @@ struct NovelDomainSettingsView: View {
                     var next = all.domainSettings[domain]
                         ?? NovelDomainSettings()
                     next.bodyExtractionWaitSeconds = value
+                    all.domainSettings[domain] = next
+                }
+            })
+    }
+
+    /// Picker over the optional opening display:
+    /// reading shows its effective value (unrecorded
+    /// = page display), writing records the choice
+    /// for this domain.
+    private var openingDisplayBinding: Binding<String> {
+        Binding(
+            get: {
+                settings.openingDisplayValue.rawValue
+            },
+            set: { value in
+                store.updateSettings { all in
+                    var next = all.domainSettings[domain]
+                        ?? NovelDomainSettings()
+                    next.openingDisplay = value
                     all.domainSettings[domain] = next
                 }
             })

@@ -486,9 +486,7 @@ struct LiveActivityCommonSettingsSection: View {
                     ) { onPhotoChange() }
                 }
                 .disabled(!pomodoroSettings.allLiveActivitiesEnabled)
-                Text("ロック画面とDynamic Islandに表示します。タスク名を隠すと「タスク1」のような表示になりますが、ボタンはそのまま使えます。未完了と開始中の表示は、下の2つの入口から設定できます。どちらも同じ設定画面で、選んだ方だけを表示します。")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                SettingsExplanationView("ロック画面とDynamic Islandに表示します。タスク名を隠すと「タスク1」のような表示になりますが、ボタンはそのまま使えます。未完了と開始中の表示は、下の2つの入口から設定できます。どちらも同じ設定画面で、選んだ方だけを表示します。")
             }
         }
     }
@@ -944,9 +942,7 @@ struct RemainingStartedKindSettingsSection: View {
                 editingSide: zeroEditingSideBinding)
                 .disabled(!isEnabled || !keepWhenZero)
         }
-        Text("一覧に出す内容が0件のときのDynamic Islandだけの設定です。ロック画面とウィジェットは変わりません。「0件でも表示し続ける」がオフのときは表示自体が消えるため、設定できません。")
-            .font(.caption)
-            .foregroundStyle(.secondary)
+        SettingsExplanationView("一覧に出す内容が0件のときのDynamic Islandだけの設定です。ロック画面とウィジェットは変わりません。「0件でも表示し続ける」がオフのときは表示自体が消えるため、設定できません。")
     }
 
     private var zeroModeBinding:
@@ -1101,9 +1097,7 @@ struct RemainingStartedCommonRows: View {
             }
             .tint(.primary)
             .disabled(!nearEnabled)
-            Text("開始時刻か期限が範囲内（過ぎたものも含む）のタスクと、開始時刻のあるサイトを近い順に出します。優先する時刻がないものは後ろに回ります。ウィジェットでも同じ並びになります。")
-                .font(.caption)
-                .foregroundStyle(.secondary)
+            SettingsExplanationView("開始時刻か期限が範囲内（過ぎたものも含む）のタスクと、開始時刻のあるサイトを近い順に出します。優先する時刻がないものは後ろに回ります。ウィジェットでも同じ並びになります。")
             OverdueColorPicker(selection: $overdueColor)
             Text(commonExplanation)
                 .font(.caption)
@@ -1161,9 +1155,7 @@ struct WidgetKindSettingsRows: View {
 
     var body: some View {
         Toggle("時刻を表示", isOn: $showsTime)
-        Text("開始時刻があるものは、名前の横に「9:00」のように出ます。期限は出ません。置いたウィジェットを長押ししたときの「時刻表示」で、そのウィジェットだけ表示する・表示しないに変えられます。長押しで変えた設定は、設定の初期化とバックアップの対象外です。開始時刻のないサイトもウィジェットには出ますが、直近の対象にはなりません。")
-            .font(.caption)
-            .foregroundStyle(.secondary)
+        SettingsExplanationView("開始時刻があるものは、名前の横に「9:00」のように出ます。期限は出ません。置いたウィジェットを長押ししたときの「時刻表示」で、そのウィジェットだけ表示する・表示しないに変えられます。長押しで変えた設定は、設定の初期化とバックアップの対象外です。開始時刻のないサイトもウィジェットには出ますが、直近の対象にはなりません。")
     }
 }
 
@@ -1388,9 +1380,7 @@ struct LiveActivityLockSettingsRows: View {
             }
             .tint(.primary)
             .padding(.leading, 16)
-            Text("再生と済み（肉球）は常に出ます。一時停止と追加の操作は、ロック画面とDynamic Islandの展開表示だけに効きます（小さい表示・最小表示にはボタンがありません）。サイトでは「明日にする」の代わりに「今日はやらない」が出て、日付なしタスクでは出ません。ウィジェットの長押し設定とは別です。")
-                .font(.caption)
-                .foregroundStyle(.secondary)
+            SettingsExplanationView("再生と済み（肉球）は常に出ます。一時停止と追加の操作は、ロック画面とDynamic Islandの展開表示だけに効きます（小さい表示・最小表示にはボタンがありません）。サイトでは「明日にする」の代わりに「今日はやらない」が出て、日付なしタスクでは出ません。ウィジェットの長押し設定とは別です。")
                 .padding(.leading, 16)
             LockCharacterSizePicker(
                 selection: $settings.lockCharacterSize)
@@ -1400,9 +1390,7 @@ struct LiveActivityLockSettingsRows: View {
                 Toggle("トマトを表示",
                        isOn: remainingTomatoButton)
                     .padding(.leading, 16)
-                Text("オフにすると、未完了のロック画面でトマトの場所も残しません。キャラクターの大きさも「なし」のときは、一番下の行がなくなって上の行に高さが回ります。Dynamic Islandは変わりません。")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                SettingsExplanationView("オフにすると、未完了のロック画面でトマトの場所も残しません。キャラクターの大きさも「なし」のときは、一番下の行がなくなって上の行に高さが回ります。Dynamic Islandは変わりません。")
                     .padding(.leading, 16)
             }
         }
@@ -1852,9 +1840,7 @@ struct PhoneWidgetSettingsSection: View {
                 }
             }
             .tint(.primary)
-            Text("ウィジェットの文字サイズ・色はアプリ本体の文字サイズとは別設定です。ここでは新しいウィジェットの初期値を決めます。置いたウィジェットは長押しで個別に変えられます。長押しで個別に変えた設定は、設定の初期化とバックアップの対象外です。再生と肉球（済み）は、表示のみのとき以外は常に表示されます。一時停止は長押しで表示に変えられます（最初は表示しません）。追加操作は長押しで、なし（最初）・今日はやらない（月）・明日にする（カレンダー）から1つ選べます。サイトでは明日にするの代わりに今日はやらないになり、日付のないタスクでは明日にするは表示されません。アイコンサイズは、一覧・ポモドーロ・歩数・今日の一言の長押しで、自動（最初、文字サイズに合わせます）・小・標準・大・特大から選べます。自動以外は文字サイズを変えてもアイコンの大きさは変わりません。キャラクターと写真の大きさは変わりません。")
-                .font(.caption)
-                .foregroundStyle(.secondary)
+            SettingsExplanationView("ウィジェットの文字サイズ・色はアプリ本体の文字サイズとは別設定です。ここでは新しいウィジェットの初期値を決めます。置いたウィジェットは長押しで個別に変えられます。長押しで個別に変えた設定は、設定の初期化とバックアップの対象外です。再生と肉球（済み）は、表示のみのとき以外は常に表示されます。一時停止は長押しで表示に変えられます（最初は表示しません）。追加操作は長押しで、なし（最初）・今日はやらない（月）・明日にする（カレンダー）から1つ選べます。サイトでは明日にするの代わりに今日はやらないになり、日付のないタスクでは明日にするは表示されません。アイコンサイズは、一覧・ポモドーロ・歩数・今日の一言の長押しで、自動（最初、文字サイズに合わせます）・小・標準・大・特大から選べます。自動以外は文字サイズを変えてもアイコンの大きさは変わりません。キャラクターと写真の大きさは変わりません。")
         }
         DisclosureGroup("Live Activity", isExpanded: $liveActivityExpanded) {
             LiveActivitySettingsRows(

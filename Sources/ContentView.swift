@@ -6,6 +6,55 @@ import UserNotifications
 import Network
 import WidgetKit
 
+/// One long explanation on a settings screen,
+/// hidden behind a tappable "説明" row until
+/// opened: settings screens stay compact, and the
+/// explanation is one tap away where it belongs.
+/// Every settings screen uses this one component
+/// for its long explanations instead of showing
+/// them all the time or growing its own open/close
+/// row. Short one-to-two-line notes stay as plain
+/// text beside their setting.
+struct SettingsExplanationView: View {
+    let text: String
+    @State private var expanded = false
+
+    init(_ text: String) {
+        self.text = text
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Button {
+                withAnimation { expanded.toggle() }
+            } label: {
+                HStack(spacing: 8) {
+                    Text("説明")
+                    Spacer(minLength: 8)
+                    Image(
+                        systemName: expanded
+                            ? "chevron.up"
+                            : "chevron.down")
+                }
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(
+                expanded ? "説明を隠す" : "説明を表示する")
+            if expanded {
+                Text(text)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(
+                        horizontal: false,
+                        vertical: true)
+            }
+        }
+    }
+}
+
 struct LinkItem: Identifiable, Codable, Equatable {
     var id: UUID
     var title: String
@@ -64,9 +113,14 @@ struct LinkItem: Identifiable, Codable, Equatable {
     /// Nil means the first episode / unknown, counted
     /// from the base page. Nil in older data.
     var baseEpisode: Int? = nil
-    /// Whether extracted novel body text shows its
-    /// kept images for this registration. Nil (older
-    /// data, older backups) means show them.
+    /// The older per-site 「画像を表示する」
+    /// choice. Image visibility now lives in the
+    /// opening-display choice (画像あり／画像なし),
+    /// so nothing sets this any more; a recorded
+    /// off is still read, and keeps images hidden
+    /// until the site's opening display is chosen
+    /// explicitly, which clears it. Nil means the
+    /// older choice never hid images.
     var novelShowImages: Bool? = nil
     /// ページが保存してある場合は再取得しない, for
     /// every site, novel or not. Nil (older data,
@@ -75,6 +129,14 @@ struct LinkItem: Identifiable, Codable, Equatable {
     /// nothing writes the default back into existing
     /// sites. Only an explicit off is stored as false.
     var skipRefetchIfSaved: Bool? = nil
+    /// Display this site opens in, as a
+    /// NovelOpeningDisplay raw value ("page" /
+    /// "text"). Nil (older data, older backups, a
+    /// site never set) means follow the domain's
+    /// default; nothing writes that state back
+    /// into existing sites. A recorded choice wins
+    /// over the domain default.
+    var novelOpeningDisplay: String? = nil
 
     enum CodingKeys: String, CodingKey {
         case id, title, urlString, isPinned, lastOpenedAt, category,
@@ -84,10 +146,11 @@ struct LinkItem: Identifiable, Codable, Equatable {
              estimateMinutes, startedAt, lastActualSeconds,
              savedPageDeleteMode, deletionPendingAt, doneLogicalDay,
              contentsURLStrings, contentsURLString, baseEpisode,
-             novelShowImages, skipRefetchIfSaved
+             novelShowImages, skipRefetchIfSaved,
+             novelOpeningDisplay
     }
 
-    init(id: UUID = UUID(), title: String, urlString: String, isPinned: Bool = false, lastOpenedAt: Date? = nil, category: String? = "勉強", tags: [String]? = nil, checkTiming: String? = nil, lastCheckedAt: Date? = nil, pageZoom: Double? = nil, memo: String? = nil, isLinkBroken: Bool? = nil, createdAt: Date? = nil, isArchived: Bool? = nil, doneAt: Date? = nil, skippedAt: Date? = nil, isOptional: Bool? = nil, isUpdateExcluded: Bool? = nil, startHour: Int? = nil, startMinute: Int? = nil, estimateMinutes: Int? = nil, startedAt: Date? = nil, lastActualSeconds: Int? = nil, savedPageDeleteMode: String? = nil, deletionPendingAt: Date? = nil, doneLogicalDay: Date? = nil, contentsURLString: String? = nil, baseEpisode: Int? = nil, contentsURLStrings: [String]? = nil, novelShowImages: Bool? = nil, skipRefetchIfSaved: Bool? = nil) {
+    init(id: UUID = UUID(), title: String, urlString: String, isPinned: Bool = false, lastOpenedAt: Date? = nil, category: String? = "勉強", tags: [String]? = nil, checkTiming: String? = nil, lastCheckedAt: Date? = nil, pageZoom: Double? = nil, memo: String? = nil, isLinkBroken: Bool? = nil, createdAt: Date? = nil, isArchived: Bool? = nil, doneAt: Date? = nil, skippedAt: Date? = nil, isOptional: Bool? = nil, isUpdateExcluded: Bool? = nil, startHour: Int? = nil, startMinute: Int? = nil, estimateMinutes: Int? = nil, startedAt: Date? = nil, lastActualSeconds: Int? = nil, savedPageDeleteMode: String? = nil, deletionPendingAt: Date? = nil, doneLogicalDay: Date? = nil, contentsURLString: String? = nil, baseEpisode: Int? = nil, contentsURLStrings: [String]? = nil, novelShowImages: Bool? = nil, skipRefetchIfSaved: Bool? = nil, novelOpeningDisplay: String? = nil) {
         self.id = id
         self.title = title
         self.urlString = urlString
@@ -119,6 +182,7 @@ struct LinkItem: Identifiable, Codable, Equatable {
         self.baseEpisode = baseEpisode
         self.novelShowImages = novelShowImages
         self.skipRefetchIfSaved = skipRefetchIfSaved
+        self.novelOpeningDisplay = novelOpeningDisplay
         // Keep the list and the single-URL form in step
         // whichever one the caller supplied.
         setContentsURLStrings(registeredContentsURLStrings)
@@ -143,13 +207,20 @@ struct LinkItem: Identifiable, Codable, Equatable {
             ? savedPageDeleteMode! : "never"
     }
     var isUpdateExcludedSite: Bool { isUpdateExcluded == true }
-    /// Extracted novel text shows images unless this
-    /// registration turned them off.
-    var showsNovelImages: Bool { novelShowImages ?? true }
     /// ページが保存してある場合は再取得しない:
     /// on unless this site turned it off.
     var skipsRefetchIfSaved: Bool {
         skipRefetchIfSaved ?? true
+    }
+    /// The site's opening-display choice as the
+    /// menu picker shows it: "domain" while the
+    /// site follows its domain's default (nothing
+    /// recorded, or an unreadable value), otherwise
+    /// the recorded display's raw value.
+    var novelOpeningDisplayChoice: String {
+        novelOpeningDisplay.flatMap {
+            NovelOpeningDisplay(rawValue: $0)?.rawValue
+        } ?? "domain"
     }
     var hasStartTime: Bool { startHour != nil && startMinute != nil }
     var startTimeText: String? {
@@ -310,6 +381,17 @@ extension LinkItem {
             Bool.self, forKey: .skipRefetchIfSaved,
             label: "ページが保存してある場合は再取得しない",
             recordMissing: false)
+        novelOpeningDisplay = container.tolerantOptional(
+            String.self, forKey: .novelOpeningDisplay,
+            label: "小説の開くときの表示",
+            recordMissing: false)
+        if let novelOpeningDisplay,
+           NovelOpeningDisplay(
+               rawValue: novelOpeningDisplay) == nil {
+            decoder.decodeIssues?.recordUnreadable(
+                "小説の開くときの表示")
+            self.novelOpeningDisplay = nil
+        }
         // An old backup carries only the single URL: it
         // becomes a one-page list. A new backup's list
         // wins and the single form follows its head.
@@ -7660,7 +7742,7 @@ struct ContentView: View {
         } header: {
             Text("テーマ・アイコン・キャラクター")
         } footer: {
-            Text("自動の季節テーマは季節とイベント期間に合わせて変わります。スタンプで解放されるものは今までどおりで、ポイントを使うと欲しいものから先に解放できます。")
+            SettingsExplanationView("自動の季節テーマは季節とイベント期間に合わせて変わります。スタンプで解放されるものは今までどおりで、ポイントを使うと欲しいものから先に解放できます。")
         }
     }
 
@@ -7704,9 +7786,7 @@ struct ContentView: View {
             .tint(.primary)
             .pickerStyle(.menu)
             OverdueColorPicker(selection: listOverdueColorBinding)
-            Text("開始時刻や期限を過ぎたとき、一覧の再生・一時停止アイコンの色です。ロック画面・Dynamic Island・ウィジェットの超過の色とは別に設定できます。")
-                .font(.caption)
-                .foregroundStyle(.secondary)
+            SettingsExplanationView("開始時刻や期限を過ぎたとき、一覧の再生・一時停止アイコンの色です。ロック画面・Dynamic Island・ウィジェットの超過の色とは別に設定できます。")
             Toggle("一言を表示", isOn: $showPhrase)
             Toggle("済みの進捗を表示", isOn: $showDoneProgress)
             Toggle("バーを表示", isOn: $showProgressBar)
@@ -8010,9 +8090,7 @@ struct ContentView: View {
                         .font(.caption)
                         .foregroundStyle(shortcutTaskAddConfirmation ? Color.secondary : Color.orange)
                 }
-                Text("どちらも最初はオフです。許可したときだけ、リンクやショートカットからタスクを追加できます。確認画面は最初は「あり」です（共有シートからのサイト追加は最初は「なし」で、意図して違います）。リンクからの追加は1分間に3件までです。確認画面を開いている間は次のリンクを受け付けません。ショートカットからの追加も同じく1分間に3件までです。")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                SettingsExplanationView("どちらも最初はオフです。許可したときだけ、リンクやショートカットからタスクを追加できます。確認画面は最初は「あり」です（共有シートからのサイト追加は最初は「なし」で、意図して違います）。リンクからの追加は1分間に3件までです。確認画面を開いている間は次のリンクを受け付けません。ショートカットからの追加も同じく1分間に3件までです。")
             }
             DisclosureGroup("共有シート", isExpanded: behaviorExpansion("shareSite")) {
                 Picker("共有シート追加の確認画面", selection: $shareSiteConfirmation) {
@@ -8136,9 +8214,7 @@ struct ContentView: View {
                     get: { appLockEnabled },
                     set: { on in Task { await setAppLockEnabled(on) } }
                 ))
-                Text("オンにすると、アプリを開くときにFace ID（使えないときはパスコード）で確認します。共有シートやショートカットから追加するときも確認します。最初はオフです。")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                SettingsExplanationView("オンにすると、アプリを開くときにFace ID（使えないときはパスコード）で確認します。共有シートやショートカットから追加するときも確認します。最初はオフです。")
                 if appLockEnabled {
                     Picker("ロックするタイミング", selection: $appLockDelayMinutes) {
                         ForEach(AppSettings.choices(.appLockDelayMinutes),
@@ -8192,7 +8268,7 @@ struct ContentView: View {
         Section {
             Toggle("対象がないタグを隠す", isOn: $hideEmptyTags)
         } footer: {
-            Text("オンにすると、通常一覧のタグ選択で、対象のサイトもタスクもないタグを隠します。「なし」も対象で、「すべて」は常に出ます。選択中のタグがなくなったら「すべて」に戻ります。")
+            SettingsExplanationView("オンにすると、通常一覧のタグ選択で、対象のサイトもタスクもないタグを隠します。「なし」も対象で、「すべて」は常に出ます。選択中のタグがなくなったら「すべて」に戻ります。")
         }
         Section {
             ForEach(tagDisplayOrder, id: \.self) { category in
@@ -8215,7 +8291,7 @@ struct ContentView: View {
         } header: {
             Text("タグとバッジ対象")
         } footer: {
-            Text("行を押すとタグ編集が開きます。ドラッグで並び替えられます。順番はタグバーに反映されます。各タグの下に、今日は済みの対象が出ます。「すべてと連動」のタグは「すべて」の過ごし方をそのまま使います。過ごし方は土日・祝日と設定→動作→基本動作で登録した期間で決まり、平日・土日は曜日のみです。ここで設定すると、標準のバッジ対象よりこの設定が優先されます。任意サイトは入りません。")
+            SettingsExplanationView("行を押すとタグ編集が開きます。ドラッグで並び替えられます。順番はタグバーに反映されます。各タグの下に、今日は済みの対象が出ます。「すべてと連動」のタグは「すべて」の過ごし方をそのまま使います。過ごし方は土日・祝日と設定→動作→基本動作で登録した期間で決まり、平日・土日は曜日のみです。ここで設定すると、標準のバッジ対象よりこの設定が優先されます。任意サイトは入りません。")
         }
     }
     .environment(\.editMode, .constant(.active))
@@ -8433,9 +8509,7 @@ struct ContentView: View {
                                 publishWidgetSnapshot()
                                 publishWatchSnapshot()
                             }))
-                        Text("オフにすると、このタグが付いたサイト・タスクは「すべて」の一覧に出なくなります。このタグ自体を選んだときは出ます。バッジ・通知・記録は変わりません。")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
+                        SettingsExplanationView("オフにすると、このタグが付いたサイト・タスクは「すべて」の一覧に出なくなります。このタグ自体を選んだときは出ます。バッジ・通知・記録は変わりません。")
                     }
                 }
                 Section {
@@ -9210,8 +9284,7 @@ struct ContentView: View {
                             if !name.isEmpty { setCharacterName(name) }
                         }
                     }
-                    Text("解放前でも姿が見えます。解放はどれも\(PointPrices.character)ポイント／スタンプ\(StampPrices.character)個で、系統ごとに1体は最初から選べます（今\(rewardPoints.balance)ポイント）。")
-                        .font(.caption).foregroundStyle(.secondary)
+                    SettingsExplanationView("解放前でも姿が見えます。解放はどれも\(PointPrices.character)ポイント／スタンプ\(StampPrices.character)個で、系統ごとに1体は最初から選べます（今\(rewardPoints.balance)ポイント）。")
                     ForEach(CharacterCatalog.groups) { group in
                         Text(group.title).font(.caption.weight(.semibold)).foregroundStyle(.secondary)
                         LazyVGrid(columns: [GridItem(.adaptive(minimum: 72), spacing: 8)], spacing: 10) {
@@ -14700,6 +14773,7 @@ extension URL: @retroactive Identifiable { public var id: String { absoluteStrin
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
+        ("7.103", ["テキスト表示の動きを見直しました。"]),
         ("7.102", ["診断画面のスイッチを上にまとめ、記録はタップするまで隠すようにしました。"]),
         ("7.101", ["保存ページが保存できない問題を直しました。"]),
         ("7.100", ["あとで知らせる通知と、診断の記録を見直しました。"]),
@@ -16784,9 +16858,7 @@ struct LinkEditView: View {
                         SiteIndividualSettings
                             .skipRefetchIfSavedTitle,
                         isOn: $draft.skipRefetchIfSaved)
-                    Text("オンでは、保存してあるページは更新確認で取り直しません。ただし最後のページだけは、次へを見つけるために確認します。まだ保存していないページの取得と、手動の再取得はします。オフでは、保存してあるかどうかに関係なく取得して変更がないか確認します。")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                    SettingsExplanationView("オンでは、保存してあるページは更新確認で取り直しません。ただし最後のページだけは、次へを見つけるために確認します。まだ保存していないページの取得と、手動の再取得はします。オフでは、保存してあるかどうかに関係なく取得して変更がないか確認します。")
                     Picker("保存ページの消し方", selection: $draft.savedPageDeleteMode) {
                         Text("全部消せる").tag("all")
                         Text("既読は消せる").tag("read")
@@ -16794,9 +16866,7 @@ struct LinkEditView: View {
                     }
                     .tint(.primary)
                     .pickerStyle(.menu)
-                    Text("自動では消えません。既読は現在のページより前だけを消します。「消さない」は通常の保存ページ削除メニューで消せないための設定で、サイト削除が確定したときや設定の全削除では保存ページも消えます。")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                    SettingsExplanationView("自動では消えません。既読は現在のページより前だけを消します。「消さない」は通常の保存ページ削除メニューで消せないための設定で、サイト削除が確定したときや設定の全削除では保存ページも消えます。")
                 }
                 if let original, NovelStore.shared.isNovelURLString(draft.urlString) {
                     Section("小説モード") {
@@ -17199,7 +17269,9 @@ struct LinkEditView: View {
                 contentsURLStrings:
                     contentsURLs.map(\.absoluteString),
                 novelShowImages: original?.novelShowImages,
-                skipRefetchIfSaved: draft.skipRefetchIfSaved
+                skipRefetchIfSaved: draft.skipRefetchIfSaved,
+                novelOpeningDisplay:
+                    original?.novelOpeningDisplay
         ))
         dismiss()
     }
@@ -17967,7 +18039,7 @@ struct ReminderListView: View, Equatable {
                 } header: {
                     Text("未完了通知")
                 } footer: {
-                    Text("残りがなくなると止まります。あとから追加した場合、今日の通知タイミングが残っていればその時刻に、残っていなければ追加した時点で通知します。ルールを右へスワイプすると複製できます。複製はオフで元の真下に入ります。")
+                    SettingsExplanationView("残りがなくなると止まります。あとから追加した場合、今日の通知タイミングが残っていればその時刻に、残っていなければ追加した時点で通知します。ルールを右へスワイプすると複製できます。複製はオフで元の真下に入ります。")
                 }
 
                 Section("署名更新") {
@@ -18018,7 +18090,7 @@ struct ReminderListView: View, Equatable {
                 } header: {
                     Text("バックアップ")
                 } footer: {
-                    Text("バックアップすると数え直します。まだバックアップしていない場合は、オンにした日から数えます。通知をタップするとデータ画面のバックアップ欄が開きます。")
+                    SettingsExplanationView("バックアップすると数え直します。まだバックアップしていない場合は、オンにした日から数えます。通知をタップするとデータ画面のバックアップ欄が開きます。")
                 }
 
                 Section("リマインダー") {
@@ -18097,7 +18169,7 @@ struct ReminderListView: View, Equatable {
                 } header: {
                     Text("時報")
                 } footer: {
-                    Text("決めた時刻に音で知らせます。同じ時刻の時報を複数登録でき、時刻順（同じ時刻では過ごし方順）に並びます。右へスワイプすると複製できます。複製はオフで元の真下に入ります。「音だけ鳴らす」と通常通知は通知全体スイッチに従い、音だけはアプリが止められていると鳴らないことがあります。「マナーモードでも音源を鳴らす」は通知全体がオフでも鳴り、アラーム表示と停止ボタンが出て、止めるまで繰り返されることがあります。日替わり時刻より前の時報は、前日分の過ごし方で判定します。")
+                    SettingsExplanationView("決めた時刻に音で知らせます。同じ時刻の時報を複数登録でき、時刻順（同じ時刻では過ごし方順）に並びます。右へスワイプすると複製できます。複製はオフで元の真下に入ります。「音だけ鳴らす」と通常通知は通知全体スイッチに従い、音だけはアプリが止められていると鳴らないことがあります。「マナーモードでも音源を鳴らす」は通知全体がオフでも鳴り、アラーム表示と停止ボタンが出て、止めるまで繰り返されることがあります。日替わり時刻より前の時報は、前日分の過ごし方で判定します。")
                 }
 
                 Section {
@@ -18146,7 +18218,7 @@ struct ReminderListView: View, Equatable {
                 } header: {
                     Text("通知の整理")
                 } footer: {
-                    Text("オンにすると、日替わり処理で昨日までの未完了通知・リマインダー・時報・ポモドーロ終了通知を消します。今日分、署名期限、バックアップ通知は消えません。クリアしても通知設定は消えません。再作成で今の設定から作り直せます。ポモドーロの通知と時報のアラームは消えません。")
+                    SettingsExplanationView("オンにすると、日替わり処理で昨日までの未完了通知・リマインダー・時報・ポモドーロ終了通知を消します。今日分、署名期限、バックアップ通知は消えません。クリアしても通知設定は消えません。再作成で今の設定から作り直せます。ポモドーロの通知と時報のアラームは消えません。")
                 }
 
                 Section("通知許可") {
@@ -19217,7 +19289,9 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
                 installStorageBridge(for: novelText.pageURL)
                 webView.loadHTMLString(
                     novelText.record.displayHTML(
-                        showImages: item.showsNovelImages),
+                        showImages: NovelStore.shared
+                            .openingTextShowsImages(
+                                for: item)),
                     baseURL: novelText.pageURL)
             } else {
                 installStorageBridge(for: effectiveLoadURL)
@@ -19835,8 +19909,10 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
             isLoading = true
             showingNovelText = true
             let showImages = NovelStore.shared
-                .registration(for: itemID)?.showsNovelImages
-                ?? true
+                .registration(for: itemID).map {
+                    NovelStore.shared
+                        .openingTextShowsImages(for: $0)
+                } ?? true
             captureCurrentStorage { [weak self] in
                 guard let self else { return }
                 self.installStorageBridge(for: url)
@@ -19908,8 +19984,10 @@ final class WebPage: NSObject, ObservableObject, WKNavigationDelegate, WKUIDeleg
             showTransientMessage(
                 "通信できなかったため保存ページを表示しています")
             let showImages = NovelStore.shared
-                .registration(for: itemID)?.showsNovelImages
-                ?? true
+                .registration(for: itemID).map {
+                    NovelStore.shared
+                        .openingTextShowsImages(for: $0)
+                } ?? true
             installStorageBridge(for: novelText.pageURL)
             webView.loadHTMLString(
                 novelText.record.displayHTML(
@@ -20263,6 +20341,17 @@ struct BrowserView: View {
         items.first(where: { $0.id == session.currentID }) ?? item
     }
 
+    /// Wi-Fi-only setting on mobile data: fetching
+    /// needs the confirmation first. One judgement
+    /// for the reload button's flow and for opening
+    /// an unsaved episode from the saved-episodes
+    /// contents.
+    private func needsNetworkConfirmation() -> Bool {
+        session.refreshWiFiJudgement()
+        return effectiveTiming(currentItem) == .wifiOnly
+            && !session.isWiFi
+    }
+
     private func startNovelControllerIfNeeded() {
         if novelStore.isNovel(currentItem) {
             let page = session.page(for: currentItem, timing: effectiveTiming(currentItem), globalPageZoom: globalPageZoom, onChecked: onChecked)
@@ -20278,7 +20367,11 @@ struct BrowserView: View {
         NavigationStack {
             VStack(spacing: 0) {
                 if isNovel && novelStore.settings.barPosition == "top" {
-                    NovelBarView(controller: novelController)
+                    NovelBarView(
+                        controller: novelController,
+                        needsNetworkConfirmation: {
+                            needsNetworkConfirmation()
+                        })
                 }
                 ZStack(alignment: .top) {
                     if currentItem.url != nil {
@@ -20294,7 +20387,11 @@ struct BrowserView: View {
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 if isNovel && novelStore.settings.barPosition != "top" {
-                    NovelBarView(controller: novelController)
+                    NovelBarView(
+                        controller: novelController,
+                        needsNetworkConfirmation: {
+                            needsNetworkConfirmation()
+                        })
                 }
             }
             .onAppear {
@@ -20404,9 +20501,7 @@ struct BrowserView: View {
                 }
                 ToolbarItemGroup(placement: .topBarTrailing) {
                     Button {
-                        session.refreshWiFiJudgement()
-                        let timing = effectiveTiming(currentItem)
-                        if timing == .wifiOnly && !session.isWiFi {
+                        if needsNetworkConfirmation() {
                             showingReloadAccessPrompt = true
                         } else {
                             page.loadFromNetwork()
@@ -20616,24 +20711,58 @@ private struct BrowserSiteMenuView: View {
                         Label(
                             controller.isTextDisplay
                                 ? "ページ表示にする"
-                                : "本文テキスト表示にする",
+                                : "テキスト表示にする",
                             systemImage: controller.isTextDisplay
                                 ? "doc.richtext" : "text.alignleft")
                     }
-                    if NovelStore.shared.domainSettings(
-                        for: item).keepsBodyImages {
-                        Button {
-                            var updated = item
-                            updated.novelShowImages =
-                                !item.showsNovelImages
-                            onUpdateItem(updated)
-                        } label: {
-                            Label(
-                                "画像を表示する",
-                                systemImage: item.showsNovelImages
-                                    ? "checkmark" : "photo")
+                    Menu {
+                        Picker(
+                            "開くときの表示",
+                            selection: Binding(
+                                get: {
+                                    item.novelOpeningDisplayChoice
+                                },
+                                set: { choice in
+                                    var updated = item
+                                    updated.novelOpeningDisplay =
+                                        choice == "domain"
+                                        ? nil : choice
+                                    // The opening choice
+                                    // now carries image
+                                    // visibility, so the
+                                    // older image choice
+                                    // stops applying.
+                                    updated.novelShowImages =
+                                        nil
+                                    onUpdateItem(updated)
+                                })
+                        ) {
+                            Text("ドメインの設定に従う")
+                                .tag("domain")
+                            ForEach(
+                                NovelOpeningDisplay.allCases
+                            ) { display in
+                                Text(display.label)
+                                    .tag(display.rawValue)
+                            }
                         }
+                        .tint(.primary)
+                    } label: {
+                        Label(
+                            "開くときの表示",
+                            systemImage: "doc.richtext")
                     }
+                }
+                Button {
+                    onEdit()
+                } label: {
+                    Label("編集", systemImage: "pencil")
+                }
+                ShareLink(item: url) {
+                    Label("共有", systemImage: "square.and.arrow.up")
+                }
+                if isNovel {
+                    Divider()
                     if let record = controller.currentNovelText {
                         Button {
                             UIPasteboard.general.string =
@@ -20683,16 +20812,6 @@ private struct BrowserSiteMenuView: View {
                                     systemImage: "doc.badge.plus")
                             }
                         }
-                        if state.hasArchive,
-                           state.hasNovelText {
-                            Button(role: .destructive) {
-                                showingHTMLDeleteConfirm = true
-                            } label: {
-                                Label(
-                                    "HTML削除",
-                                    systemImage: "trash")
-                            }
-                        }
                         // Shown only while this page is
                         // held saved (page data or
                         // extracted text) with the source
@@ -20739,16 +20858,18 @@ private struct BrowserSiteMenuView: View {
                                     systemImage: "arrow.clockwise")
                             }
                         }
+                        if state.hasArchive,
+                           state.hasNovelText {
+                            Button(role: .destructive) {
+                                showingHTMLDeleteConfirm = true
+                            } label: {
+                                Label(
+                                    "HTML削除",
+                                    systemImage: "trash")
+                            }
+                        }
                     }
                     Divider()
-                }
-                Button {
-                    onEdit()
-                } label: {
-                    Label("編集", systemImage: "pencil")
-                }
-                ShareLink(item: url) {
-                    Label("共有", systemImage: "square.and.arrow.up")
                 }
                 Button(role: .destructive) {
                     onClose()

@@ -1242,6 +1242,51 @@ enum NovelBodyExtractionService {
             linkRecord: prepared.linkRecord)
     }
 
+    /// Extracts every saved episode page of this
+    /// work that holds page data but no body text
+    /// yet, from the saved data alone: the same
+    /// no-fetch extraction as the site menu's
+    /// 「テキスト抽出」, run for the whole work when
+    /// the list updates the site, so pages saved
+    /// before the markers were registered gain
+    /// their text without being opened one by one.
+    /// Contents pages are not episode pages and
+    /// never enter the list; login screens and
+    /// domains without markers extract nothing,
+    /// by `prepare`'s judgement. With a deadline
+    /// (batch updates) the rest waits for the next
+    /// update; without one, pages are yielded
+    /// between so the screen stays responsive.
+    /// Returns how many pages gained text.
+    @discardableResult
+    static func extractMissingSavedPages(
+        item: LinkItem, deadline: Date? = nil
+    ) async -> Int {
+        let store = NovelStore.shared
+        guard store.settings.enabled,
+              store.isNovel(item),
+              store.domainSettings(for: item)
+                .canExtractBodyText
+        else { return 0 }
+        var extracted = 0
+        for pageURL in store.savedEpisodeURLs(for: item) {
+            if Task.isCancelled { break }
+            if let deadline, Date() >= deadline { break }
+            let state = PageArchiveStore.savedPageState(
+                itemID: item.id, registeredURL: item.url,
+                pageURL: pageURL)
+            guard state.hasArchive,
+                  !state.hasNovelText
+            else { continue }
+            if await reextractSavedPage(
+                item: item, pageURL: pageURL) {
+                extracted += 1
+            }
+            await Task.yield()
+        }
+        return extracted
+    }
+
     /// Kept images the saved data did not already
     /// hold: each is fetched from its URL (following
     /// redirects, with the browser's cookies and the

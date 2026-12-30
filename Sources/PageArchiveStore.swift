@@ -3451,9 +3451,13 @@ enum PageArchiveStore {
             hasNovelText: page.hasNovelText)
     }
 
-    /// Every recorded title/previous/next of a site's
-    /// saved pages, for building the episode chain
-    /// without parsing each page again.
+    /// Every saved page of a site with its recorded
+    /// title/previous/next, for building the episode
+    /// chain and the saved-episodes contents without
+    /// parsing each page again. Pages carrying no
+    /// record yet are included with empty fields, so
+    /// callers can tell saved-but-not-extracted from
+    /// not saved at all.
     static func recordedNovelLinks(
         itemID: UUID, registeredURL: URL?
     ) -> [RecordedNovelLinks] {
@@ -3461,13 +3465,8 @@ enum PageArchiveStore {
         defer { lock.unlock() }
         let context = makeContext(
             itemID: itemID, registeredURL: registeredURL)
-        return savedPagesLocked(context).compactMap { page in
-            guard page.novelTitle != nil
-                    || page.novelPreviousURL != nil
-                    || page.novelNextURL != nil
-                    || page.hasNovelText
-            else { return nil }
-            return RecordedNovelLinks(
+        return savedPagesLocked(context).map { page in
+            RecordedNovelLinks(
                 pageURL: page.pageURL,
                 title: page.novelTitle,
                 previousURL: page.novelPreviousURL.flatMap {

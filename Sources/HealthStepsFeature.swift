@@ -763,9 +763,7 @@ struct HealthStepsSettingsSection: View {
                 }
                 failureTexts
             } else {
-                Text("オンにすると歩数の読み取り許可を求めます。日ごとは目標達成で1ポイント、週ごとは1週間の合計が目標×7歩以上で7ポイントです。")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                SettingsExplanationView("オンにすると歩数の読み取り許可を求めます。日ごとは目標達成で1ポイント、週ごとは1週間の合計が目標×7歩以上で7ポイントです。")
                 if let status = store.statusText {
                     Text(status)
                         .font(.caption)
