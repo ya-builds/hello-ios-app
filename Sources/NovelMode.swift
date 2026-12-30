@@ -415,7 +415,16 @@ struct NovelDomainSettings: Codable, Equatable {
     init() {}
 
     /// Initial value for a brand-new / reset settings:
-    /// fetch defaults plus the initial wordings.
+    /// fetch defaults plus the initial wordings. This
+    /// is the shared base of the four initial domains,
+    /// so their common initial values live here once:
+    /// page data is discarded after a successful
+    /// extraction. Existing domains keep whatever
+    /// they record (unrecorded still reads as keep);
+    /// this value enters only for a brand-new / reset
+    /// settings, a missing initial domain added by
+    /// hand, or the explicit "初期を登録" button
+    /// while the choice is still unrecorded.
     static func initial() -> NovelDomainSettings {
         var settings = NovelDomainSettings()
         settings.previousWording = initialPreviousWording
@@ -428,6 +437,7 @@ struct NovelDomainSettings: Codable, Equatable {
         settings.chapterHeadingWording = []
         settings.bodyStartWording = []
         settings.bodyEndWording = []
+        settings.bodyDiscardPageData = true
         settings.bodyExtractionWaitSeconds = 0
         return settings
     }
@@ -526,7 +536,7 @@ struct NovelDomainSettings: Codable, Equatable {
     /// `p-novel-episode__text js-novel-body` in the
     /// saved page, after the page fills it in).
     static func alphapolisInitial() -> NovelDomainSettings {
-        var settings = NovelDomainSettings()
+        var settings = initial()
         settings.previousWording = [
             NovelWording(text: "前の話"),
         ]
@@ -581,7 +591,7 @@ struct NovelDomainSettings: Codable, Equatable {
     /// domain-carrying pattern together (AND) pick
     /// them out.
     static func berrysCafeInitial() -> NovelDomainSettings {
-        var settings = NovelDomainSettings()
+        var settings = initial()
         settings.previousWording = [
             NovelWording(text: "前へ"),
         ]
@@ -9113,6 +9123,17 @@ struct NovelDomainSettingsView: View {
                 forDomain: domain)?.waitSeconds ?? 0) > 0
     }
 
+    /// Whether the initial discard choice is still
+    /// unrecorded, so the initial-marker button can
+    /// fill it in even when every marker list is
+    /// already filled. A recorded choice (off
+    /// included) is never overwritten.
+    private var initialBodyDiscardUnrecorded: Bool {
+        settings.bodyDiscardPageData == nil
+            && initialSettings?.bodyDiscardPageData
+                == true
+    }
+
     private var anyBodyWordingListEmpty: Bool {
         let lists = wordingLoaded
             ? [chapterTitleWordings,
@@ -9208,7 +9229,8 @@ struct NovelDomainSettingsView: View {
             return store.initialBodyWording(
                     forDomain: domain) != nil
                 && (anyBodyWordingListEmpty
-                    || initialBodyWaitUnrecorded)
+                    || initialBodyWaitUnrecorded
+                    || initialBodyDiscardUnrecorded)
         case .regex:
             return regexCount == 0
                 && initial.episodeRegexPatterns.contains {
@@ -9460,9 +9482,10 @@ struct NovelDomainSettingsView: View {
     /// Registers this domain's initial set into one
     /// frame, filling only the lists that are still
     /// empty. The body frame also records the
-    /// initial extraction wait while no wait is
-    /// recorded; a wait already set (0 included) is
-    /// never overwritten.
+    /// initial extraction wait and the initial
+    /// discard choice while they are unrecorded;
+    /// a value already set (wait 0 and discard off
+    /// included) is never overwritten.
     private func registerInitial(
         _ group: NovelDomainSettingGroup
     ) {
@@ -9511,13 +9534,24 @@ struct NovelDomainSettingsView: View {
             bodyEndWordings = filled(
                 bodyEndWordings,
                 initial.effectiveBodyEndWording)
-            if settings.bodyExtractionWaitSeconds == nil,
-               let wait = store.initialBodyWording(
-                    forDomain: domain)?.waitSeconds {
+            if settings.bodyExtractionWaitSeconds == nil
+                || settings.bodyDiscardPageData == nil {
                 store.updateSettings { all in
                     var next = all.domainSettings[domain]
                         ?? NovelDomainSettings()
-                    next.bodyExtractionWaitSeconds = wait
+                    if next.bodyExtractionWaitSeconds
+                        == nil,
+                       initial
+                        .effectiveBodyExtractionWaitSeconds
+                        > 0 {
+                        next.bodyExtractionWaitSeconds =
+                            initial
+                            .effectiveBodyExtractionWaitSeconds
+                    }
+                    if next.bodyDiscardPageData == nil {
+                        next.bodyDiscardPageData =
+                            initial.bodyDiscardPageData
+                    }
                     all.domainSettings[domain] = next
                 }
             }
@@ -9638,7 +9672,7 @@ struct NovelDomainSettingsView: View {
         case .contentsWording:
             return "空になっている目次前へ文言・目次次へ文言・目次1話目文言に、このドメインの初期文言を登録します。すでに登録されている文言はそのまま残ります。登録したあとは自由に編集できます。"
         case .bodyText:
-            return "空になっている話タイトル目印・章見出し目印・本文開始目印・本文終了目印に、このドメインの初期目印を登録します。本文抽出までの待ち時間が未設定なら、初期値も登録します。すでに登録されている目印と待ち時間はそのまま残ります。登録したあとは自由に編集できます。"
+            return "空になっている話タイトル目印・章見出し目印・本文開始目印・本文終了目印に、このドメインの初期目印を登録します。「抽出できたらページデータを破棄する」と本文抽出までの待ち時間が未設定なら、初期値（破棄するはオン）も登録します。すでに登録されている目印と設定はそのまま残ります。登録したあとは自由に編集できます。"
         case .regex:
             return "小説ページ正規表現に、このドメインの初期の正規表現を登録します。登録したあとは自由に編集できます。"
         }
@@ -9653,7 +9687,7 @@ struct NovelDomainSettingsView: View {
         case .contentsWording:
             return "このドメインの目次前へ文言と目次次へ文言と目次1話目文言を全部空にします。前へ・次へ文言、本文目印、小説ページ正規表現は消えません。クリアしたあと、初期を登録したり他のドメインから追加したりできます。"
         case .bodyText:
-            return "このドメインの話タイトル目印・章見出し目印・本文開始目印・本文終了目印を全部空にします。抽出済みの本文テキストと保存ページは消えません。前へ・次へ文言、目次文言、小説ページ正規表現、ふりがな・画像・待ち時間などの本文テキスト設定も消えません。"
+            return "このドメインの話タイトル目印・章見出し目印・本文開始目印・本文終了目印を全部空にします。抽出済みの本文テキストと保存ページは消えません。前へ・次へ文言、目次文言、小説ページ正規表現、ふりがな・画像・ページデータの破棄・待ち時間などの本文テキスト設定も消えません。"
         case .regex:
             return "このドメインの小説ページ正規表現を全部空にします。前へ・次へ文言、目次文言、本文目印は消えません。クリアしたあと、初期を登録したり他のドメインから追加したりできます。"
         }
@@ -10025,7 +10059,7 @@ struct NovelDomainSettingsView: View {
                     count: bodyWordingCount)
             }
         } footer: {
-            SettingsExplanationView("本文テキスト抽出：目印の範囲を本文として保存します。ページを保存するとき、話タイトル目印の要素を話タイトルとして別に記録し、本文開始目印の要素から本文終了目印の要素の終わりまでを本文テキストとして抽出します。章見出し目印は、保存済みの話の目次で章の見出しをリンクなしで出すための目印です。目次ページを保存したときと、章の最初のページを保存・抽出したときに記録し、目次はその記録だけを見て作ります。見出しが変わったときだけ目次へ追加し、同じ見出しが続く間は追加しません。作品名など本文の範囲の外にあるものは入りません。話タイトルがないページは本文だけになります。目印は要素のid・class・文言のどれかで指定でき、上から順に判定します。本文開始と本文終了の両方が登録されているときだけ抽出します。目印に合わないページは抽出せず、保存ページをそのまま表示します。「画像を残す」がオンのときは、保存データの中にある本文範囲の画像を抽出結果へ保存します（保存データの中にない画像は本文テキストに入らず、取り直しもされません）。「抽出できたらページデータを破棄する」がオンのときは、抽出できたページのページデータを破棄します。抽出できなかったページのページデータは残ります。画像データが取れていない画像があっても破棄します。残した画像を表示するかは、表示切替（画像あり／画像なし）で決まります。「本文抽出までの待ち時間」は、ページの読み込みが終わってから保存・抽出する前に待つ秒数で、本文が後から読み込まれるサイト用です（初期値は0秒、アルファポリスだけ3秒）。")
+            SettingsExplanationView("本文テキスト抽出：目印の範囲を本文として保存します。ページを保存するとき、話タイトル目印の要素を話タイトルとして別に記録し、本文開始目印の要素から本文終了目印の要素の終わりまでを本文テキストとして抽出します。章見出し目印は、保存済みの話の目次で章の見出しをリンクなしで出すための目印です。目次ページを保存したときと、章の最初のページを保存・抽出したときに記録し、目次はその記録だけを見て作ります。見出しが変わったときだけ目次へ追加し、同じ見出しが続く間は追加しません。作品名など本文の範囲の外にあるものは入りません。話タイトルがないページは本文だけになります。目印は要素のid・class・文言のどれかで指定でき、上から順に判定します。本文開始と本文終了の両方が登録されているときだけ抽出します。目印に合わないページは抽出せず、保存ページをそのまま表示します。「画像を残す」がオンのときは、保存データの中にある本文範囲の画像を抽出結果へ保存します（保存データの中にない画像は本文テキストに入らず、取り直しもされません）。「抽出できたらページデータを破棄する」がオンのときは、抽出できたページのページデータを破棄します。初期登録4ドメイン（なろう、カクヨム、ベリーズカフェ、アルファポリス）では初期値はオンで、すでに登録されているドメインの設定は自動では変わりません（未設定のときに「初期を登録」を押すとオンになります）。抽出できなかったページのページデータは残ります。画像データが取れていない画像があっても破棄します。残した画像を表示するかは、表示切替（画像あり／画像なし）で決まります。「本文抽出までの待ち時間」は、ページの読み込みが終わってから保存・抽出する前に待つ秒数で、本文が後から読み込まれるサイト用です（初期値は0秒、アルファポリスだけ3秒）。")
         }
     }
 

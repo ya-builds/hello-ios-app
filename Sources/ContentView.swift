@@ -11188,10 +11188,11 @@ struct ContentView: View {
     }
 
     /// One schedule-list row for a site: start / complete
-    /// icon, name, duration, and the timeline
-    /// at the right edge. Opening, swipes and the long
-    /// press menu are the list's own, shared with the
-    /// simple list.
+    /// icon, name, duration, the update / page-count
+    /// line and latest-check mark the simple list
+    /// shows, and the timeline at the right edge.
+    /// Opening, swipes and the long press menu are
+    /// the list's own, shared with the simple list.
     private func scheduleSiteRow(
         _ item: LinkItem, input: ScheduleTimingInput,
         timeline: ScheduleTimeline?
@@ -11211,6 +11212,7 @@ struct ContentView: View {
         } else {
             icon = .none
         }
+        let heldNumbers = heldNovelNumbers(for: item)
         return ScheduleRow(
             name: (item.isLinkBroken == true ? "⚠️ " : "")
                 + item.title,
@@ -11222,7 +11224,11 @@ struct ContentView: View {
             isDimmed: item.isDoneToday || item.isSkippedToday,
             updateState: siteUpdateDisplayState(for: item),
             prefetchProgressText: prefetchProgressText(for: item),
-            onStopChecking: { stopCheckItem = item })
+            onStopChecking: { stopCheckItem = item },
+            siteItem: item,
+            novelDifference: heldNumbers?.difference ?? 0,
+            novelProgressText: heldNumbers?.progressText,
+            onCheck: { requestCheck(item) })
     }
 
     /// One schedule-list row for a task, the same shape
@@ -16550,7 +16556,7 @@ extension URL: @retroactive Identifiable { public var id: String { absoluteStrin
 struct ChangelogView: View {
     @Environment(\.dismiss) private var dismiss
     private let entries: [(version: String, items: [String])] = [
-        ("7.113", ["バックアップ欄の表示とタップ範囲を直しました。", "診断画面の表示を見直しました。", "予定一覧の時刻が更新されない問題を直しました。", "小説の大きい文字で折り返し表示を直しました。", "サイトを追加の名前と初期値を見直しました。", "新しいタスクの既定値を見直しました。", "タスクの写真の位置を見直しました。", "目次ページだけの登録から更新を始められるようにしました。", "繰り返し設定の削除の表示を見直しました。", "サイトの長押しメニューを見直しました。", "目次から1話目を設定できるようにしました。", "小説サイトも再生の対象にしました。", "再生中のボタンの表示を見直しました。"]),
+        ("7.113", ["バックアップ欄の表示とタップ範囲を直しました。", "診断画面の表示を見直しました。", "予定一覧の時刻が更新されない問題を直しました。", "小説の大きい文字で折り返し表示を直しました。", "サイトを追加の名前と初期値を見直しました。", "新しいタスクの既定値を見直しました。", "タスクの写真の位置を見直しました。", "目次ページだけの登録から更新を始められるようにしました。", "繰り返し設定の削除の表示を見直しました。", "サイトの長押しメニューを見直しました。", "目次から1話目を設定できるようにしました。", "小説サイトも再生の対象にしました。", "再生中のボタンの表示を見直しました。", "小説のページデータ破棄の既定値を見直しました。", "予定一覧に更新日時とページ数を表示しました。"]),
         ("7.112", ["予定一覧でタグ絞り込みが効くようにし、行のタグ表示を消しました。", "編集画面で実績の開始・終了時刻を直せるようにしました。", "完了した時刻と実績時間の登録を見直しました。", "テーマに合わせて行の背景色が変わるようにし、色見本を直しました。", "水色などの単色テーマと、イベントテーマを追加しました。"]),
         ("7.111", ["予定一覧を追加しました。", "完了した時刻を表示するようにしました。", "お掃除で抽出済みHTMLを消せるようにしました。", "同期コピー先の登録と、設定画面の説明文の開閉を見直しました。", "関係ないファイルの読み込みをエラーにするようにしました。"]),
         ("7.110", ["小説画面からサイトを更新できるようにしました。", "小説の更新確認と表示を見直しました。", "一覧の一括更新で、順番待ちのサイトも分かるようにしました。", "小説画面のメニューから、開いているページを登録できるようにしました。"]),
@@ -18110,6 +18116,31 @@ struct NovelUpdateDot: View {
     }
 }
 
+/// The latest-check mark shared by the site row,
+/// card and schedule-list row, with the novel
+/// update dot on its corner. The schedule list
+/// uses the compact size so the mark fits beside
+/// the duration without crowding the timeline.
+struct LatestCheckButton: View {
+    let difference: Int
+    var isCompact: Bool = false
+    let action: () -> Void
+
+    var body: some View {
+        Button { action() } label: {
+            Image(systemName: "arrow.clockwise")
+                .font(isCompact
+                      ? .caption.weight(.semibold) : .body)
+        }
+        .buttonStyle(.borderless)
+        .fixedSize()
+        .overlay(alignment: .topTrailing) {
+            NovelUpdateDot(difference: difference)
+        }
+        .accessibilityLabel("最新確認")
+    }
+}
+
 /// How one site row/card presents its update.
 /// `updating` is actually being checked or
 /// prefetched; `queued` and `awaitingPrefetch`
@@ -18257,17 +18288,9 @@ struct LinkRow: View {
                 .fixedSize()
                 .accessibilityLabel("\(item.title)を済みにする")
             }
-            Button {
-                onCheck()
-            } label: {
-                Image(systemName: "arrow.clockwise")
-            }
-            .buttonStyle(.borderless)
-            .fixedSize()
-            .overlay(alignment: .topTrailing) {
-                NovelUpdateDot(difference: novelDifference)
-            }
-            .accessibilityLabel("最新確認")
+            LatestCheckButton(
+                difference: novelDifference,
+                action: onCheck)
             Image(systemName: "chevron.right")
                 .fixedSize()
                 .font(.caption.weight(.semibold))
@@ -18301,7 +18324,10 @@ enum ScheduleRowIcon {
 /// the start / complete icon on the left, the name
 /// (one line) over the duration (one line)
 /// in the middle, and the
-/// start / end timeline at the right edge. Rows
+/// start / end timeline at the right edge. A site
+/// row adds the simple list's update / page-count
+/// line and latest-check mark under the duration;
+/// a task row keeps the two middle lines. Rows
 /// without a timeline keep the same right width empty
 /// so the names stay aligned. The timeline width
 /// grows with the text size instead of shrinking the
@@ -18326,6 +18352,14 @@ struct ScheduleRow: View {
     var updateState: SiteUpdateDisplayState = .idle
     var prefetchProgressText: String? = nil
     var onStopChecking: (() -> Void)? = nil
+    /// Site rows only: the simple list's update /
+    /// page-count line and latest-check mark. The
+    /// numbers are the held record the simple list
+    /// reads, never counted while drawing.
+    var siteItem: LinkItem? = nil
+    var novelDifference: Int = 0
+    var novelProgressText: String? = nil
+    var onCheck: (() -> Void)? = nil
 
     var body: some View {
         HStack(spacing: 12) {
@@ -18340,7 +18374,30 @@ struct ScheduleRow: View {
                     .truncationMode(.tail)
                     .frame(maxWidth: .infinity,
                            alignment: .leading)
-                if let durationText {
+                if siteItem != nil {
+                    HStack(spacing: 6) {
+                        if let durationText {
+                            Text(durationText)
+                                .font(.caption)
+                                .foregroundStyle(palette.secondary)
+                                .lineLimit(1)
+                                .fixedSize()
+                        }
+                        Spacer(minLength: 0)
+                        if let onCheck {
+                            LatestCheckButton(
+                                difference: novelDifference,
+                                isCompact: true,
+                                action: onCheck)
+                        }
+                    }
+                    if let siteItem {
+                        SiteCardBottomLine(
+                            item: siteItem,
+                            novelProgressText: novelProgressText,
+                            showsLastOpened: false)
+                    }
+                } else if let durationText {
                     Text(durationText)
                         .font(.caption)
                         .foregroundStyle(palette.secondary)
@@ -18529,16 +18586,9 @@ struct LinkCard: View {
                     .buttonStyle(.borderless)
                     .accessibilityLabel("\(item.title)を済みにする")
                 }
-                Button {
-                    onCheck()
-                } label: {
-                    Image(systemName: "arrow.clockwise")
-                }
-                .buttonStyle(.borderless)
-                .overlay(alignment: .topTrailing) {
-                    NovelUpdateDot(difference: novelDifference)
-                }
-                .accessibilityLabel("最新確認")
+                LatestCheckButton(
+                    difference: novelDifference,
+                    action: onCheck)
                 if item.isDoneToday {
                     Image(systemName: "checkmark.circle.fill")
                         .foregroundStyle(.green)
@@ -18609,6 +18659,10 @@ struct SiteCardBottomLine: View {
     let item: LinkItem
     var timingLabel: String? = nil
     var novelProgressText: String? = nil
+    /// The schedule list shows only the update /
+    /// page-count part of this line, without the
+    /// last-opened part the row and card show.
+    var showsLastOpened: Bool = true
 
     var body: some View {
         combinedText
@@ -18620,7 +18674,9 @@ struct SiteCardBottomLine: View {
     }
 
     private var combinedText: Text {
-        var text = Text(lastOpenedText(item.lastOpenedAt) + "・")
+        var text = Text(showsLastOpened
+                        ? lastOpenedText(item.lastOpenedAt) + "・"
+                        : "")
             + Text(lastCheckedText(item.lastCheckedAt))
                 .foregroundColor(
                     isStale(item.lastCheckedAt)
@@ -18641,10 +18697,11 @@ struct SiteCardBottomLine: View {
     }
 
     private var accessibilityText: String {
-        var parts = [
-            lastOpenedText(item.lastOpenedAt),
-            lastCheckedText(item.lastCheckedAt)
-        ]
+        var parts: [String] = []
+        if showsLastOpened {
+            parts.append(lastOpenedText(item.lastOpenedAt))
+        }
+        parts.append(lastCheckedText(item.lastCheckedAt))
         if let timingLabel { parts.append(timingLabel) }
         if let novelProgressText {
             parts.append("ページ数 \(novelProgressText)")
